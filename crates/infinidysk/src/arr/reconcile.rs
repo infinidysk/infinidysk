@@ -542,7 +542,7 @@ impl Discovery {
     async fn read_links(
         &self,
         settings: &crate::config::Settings,
-        mut candidates: Vec<(usize, PathBuf)>,
+        candidates: Vec<(usize, PathBuf)>,
         check_dirs: bool,
     ) -> Result<(Vec<(usize, ItemId)>, usize), String> {
         let resolver = library::PointerResolver::load(self.queue.db(), settings).await?;
@@ -558,9 +558,9 @@ impl Discovery {
                         Ok(None) => "folder is empty".to_owned(),
                         Err(error) => error.to_string(),
                     };
-                    tracing::warn!(path = %d.path, %reason, "skipped a library folder");
+                    // A known pointer can still be readable when listing the folder is denied.
+                    tracing::warn!(path = %d.path, %reason, "could not confirm the library folder is populated");
                     unreadable += 1;
-                    candidates.retain(|(_, path)| !path.starts_with(&d.path));
                 }
             }
             let mut linked = Vec::new();
