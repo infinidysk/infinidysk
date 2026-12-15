@@ -1,8 +1,9 @@
-//! One-time importers from C# 1.x (`/config`) and altmount installs, each isolated in
-//! its own folder so it deletes cleanly once retired.
+//! One-time importers from C# 1.x (`/config`), altmount, and Decypharr installs, each
+//! isolated in its own folder so it deletes cleanly once retired.
 
 pub mod altmount;
 pub mod csharp;
+pub mod decypharr;
 pub mod model;
 mod pg_copy;
 pub mod writer;
