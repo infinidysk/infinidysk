@@ -716,6 +716,78 @@ async fn deep_propfind_outlives_the_history_row() {
 }
 
 #[tokio::test]
+async fn decypharr_streams_bind_signatures_to_one_item_and_url_base() {
+    let data: Vec<u8> = (0..10_000)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let (_server, _app, file, _, vfs) = setup(&data).await;
+    let db = vfs.db().clone();
+    let id = "00112233-4455-6677-8899-aabbccddeeff/0123456789abcdef";
+    let sig = "be08f3245ba31044e61bc1e843493f18d4eb64301a3c281493b06192f97dfa33";
+    let hash = infinidysk_webdav::altmount_download_key_verifier(sig);
+    let path = "__all__/1/1.mkv".to_owned();
+    db.import_legacy_paths(&[(path.clone(), file.id)])
+        .await
+        .unwrap();
+    db.import_decypharr_streams(&[(path, id.into(), hash.clone())])
+        .await
+        .unwrap();
+    let streams = infinidysk_webdav::DecypharrStreams::load(&db, "/dp")
+        .await
+        .unwrap();
+    let uses = Arc::new(AtomicU64::new(0));
+    let dav = Arc::new(WebDav {
+        vfs: Arc::clone(&vfs),
+        queue: Arc::new(Queue::new(db, Arc::new(Client::new([])))),
+        access: RwLock::new(Access {
+            auth: Auth::Basic {
+                user: "user".into(),
+                password: "pass".into(),
+            },
+            download_key: Some("key".into()),
+            link_key: None,
+            strm_key: None,
+            previous_strm: Vec::new(),
+            legacy_strm: None,
+            altmount_strm: None,
+            trusted_proxies: Vec::new(),
+        }),
+    });
+    let app = router(Arc::clone(&dav));
+
+    let url = format!("/dp/stream/{id}/1%20%23.mkv?s={sig}");
+    let denied = send(&app, "GET", &url, &[], Vec::new()).await;
+    assert!(!denied.status().is_success());
+    dav.access.write().unwrap().altmount_strm = Some(AltmountStrm {
+        decypharr: Some(Arc::new(streams)),
+        key_hashes: Vec::new(),
+        uses: Arc::clone(&uses),
+    });
+    for bad in [
+        url.replace(sig, &hash),
+        url.replace("/dp/", "/wrong/"),
+        url.replace(id, "1/2"),
+        format!("{url}&s={sig}"),
+    ] {
+        let r = send(&app, "GET", &bad, &[], Vec::new()).await;
+        assert!(!r.status().is_success());
+    }
+    assert_eq!(uses.load(Ordering::Relaxed), 0);
+    let r = send(&app, "GET", &url, &[("range", "bytes=100-199")], Vec::new()).await;
+    assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body(r).await, data[100..200]);
+    let r = send(&app, "HEAD", &url.replace("1%20%23", "2"), &[], Vec::new()).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body(r).await.len(), 0);
+    assert_eq!(uses.load(Ordering::Relaxed), 2);
+    uses.store(infinidysk_webdav::ALTMOUNT_RETIRED_BIT, Ordering::Release);
+    assert_eq!(
+        send(&app, "GET", &url, &[], Vec::new()).await.status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
 async fn altmount_stream_and_legacy_paths_enforce_flags_keys_and_counters() {
     let sha256_hex = |s: &str| {
         let mut h = String::with_capacity(64);
@@ -786,6 +858,7 @@ async fn altmount_stream_and_legacy_paths_enforce_flags_keys_and_counters() {
     // Turn on ONLY `altmount_strm` (keeping `legacy_paths` VFS flag OFF) to verify
     // `/api/files/stream` works independently and counts only STRM uses.
     dav.access.write().unwrap().altmount_strm = Some(AltmountStrm {
+        decypharr: None,
         key_hashes: vec![key_verifier.clone()],
         uses: Arc::clone(&strm_uses),
     });
@@ -1027,6 +1100,7 @@ async fn altmount_stream_resolves_literal_plus_ampersand_and_embedded_key_collis
             previous_strm: Vec::new(),
             legacy_strm: None,
             altmount_strm: Some(AltmountStrm {
+                decypharr: None,
                 key_hashes: vec![sha256_hex(&download_key)],
                 uses: Arc::new(AtomicU64::new(0)),
             }),

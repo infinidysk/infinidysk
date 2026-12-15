@@ -494,3 +494,47 @@ async fn resume_allows_remount_and_password_rotation_but_rechecks_planned_metada
     ));
     assert!(!db.has_legacy_paths().await.unwrap());
 }
+
+#[tokio::test]
+async fn signed_streams_use_entry_file_ids_and_resume_without_storing_credentials() {
+    use infinidysk_import::decypharr::prepare;
+    let copy = TempDir::new();
+    let source = fixture_dir("v272");
+    for sub in ["db", "usenet/meta"] {
+        fs::create_dir_all(copy.path().join(sub)).unwrap();
+    }
+    for file in ["db/entries.db", "db/items.db", "usenet/meta/nzo-2.meta"] {
+        fs::copy(source.join(file), copy.path().join(file)).unwrap();
+    }
+    let mut cfg: serde_json::Value =
+        serde_json::from_slice(&fs::read(source.join("config.json")).unwrap()).unwrap();
+    cfg["strm"]["enabled"] = true.into();
+    cfg["strm"]["path"] = "/export".into();
+    fs::write(
+        copy.path().join("config.json"),
+        serde_json::to_vec(&cfg).unwrap(),
+    )
+    .unwrap();
+    let before = snapshot_tree(copy.path());
+    let install = prepare(copy.path(), |_| {}).await.unwrap();
+    let db = infinidysk_db::Db::connect("sqlite::memory:").await.unwrap();
+    let client = infinidysk_nntp::Client::new([]);
+    let result = install.apply(&db, &client, |_| {}).await.unwrap();
+    assert_eq!(result.files, 1);
+    for _ in 0..2 {
+        assert_eq!(install.install_streams(&db).await.unwrap(), 1);
+        let streams = db.decypharr_streams().await.unwrap();
+        assert_eq!(streams.len(), 1);
+        let (id, verifier, item) = &streams[0];
+        assert!(id.starts_with("nzo-2/"));
+        let sig = install.config().stream_signature(id).unwrap();
+        assert_ne!(verifier, &sig);
+        assert_eq!(verifier.len(), 64);
+        assert_eq!(*item, db.legacy_path_entries().await.unwrap()[0].1);
+        assert_eq!(
+            install.config().stream_prefix().as_deref(),
+            Some("/decypharr")
+        );
+    }
+    assert_eq!(before, snapshot_tree(copy.path()));
+}

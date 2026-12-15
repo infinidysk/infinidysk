@@ -335,6 +335,13 @@ async fn decypharr_postgres_resume_reuses_the_offline_archive_and_mapping() {
     let client = Client::new([]);
     let first = install.apply(&db, &client, |_| {}).await.unwrap();
     let entries = db.legacy_path_entries().await.unwrap();
+    let verifier = "0".repeat(64);
+    let stream = (entries[0].0.clone(), "1/2".to_owned(), verifier.clone());
+    assert_eq!(db.import_decypharr_streams(&[stream]).await.unwrap(), 1);
+    assert_eq!(
+        db.decypharr_streams().await.unwrap(),
+        vec![("1/2".into(), verifier, entries[0].1)]
+    );
     let progress = std::cell::Cell::new(None);
     let second = install
         .apply(&db, &client, |p| {

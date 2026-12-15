@@ -191,10 +191,11 @@ pub struct Rclone {
     pub mount_path: String,
 }
 
-/// No `Debug`: `config.json` also carries `strm.secret` (intentionally not deserialized).
+/// No `Debug`: contains the source signing secret.
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Strm {
+    pub(super) secret: String,
     pub enabled: bool,
     pub path: String,
     pub delivery_mode: String,
