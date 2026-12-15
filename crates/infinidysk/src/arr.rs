@@ -778,7 +778,7 @@ impl Known {
             return CategoryMatch::Pending;
         }
         let folder = folder.to_lowercase();
-        let matches = |binding| {
+        let categories = |binding| {
             let mut categories = Vec::new();
             for (client, _) in self.clients.iter().filter(|(_, b)| *b == binding) {
                 categories.extend(client.categories.iter().map(|(name, _)| name.clone()));
@@ -786,13 +786,20 @@ impl Known {
                     categories.push(String::new());
                 }
             }
-            protected_folders(&categories, &sab.manual_category).contains(&folder)
+            categories
         };
-        if matches(ArrBinding::Verified) {
+        let matches = |categories: &[String]| {
+            protected_folders(categories, &sab.manual_category).contains(&folder)
+        };
+        let verified = categories(ArrBinding::Verified);
+        // SAB files `*` or no category under the manual category of the time. After
+        // `manual_category` changes, older downloads sit in a folder we cannot name,
+        // so any folder may be one (like `client_delete`).
+        if verified.iter().any(|c| c == "*" || c.trim().is_empty()) || matches(&verified) {
             return CategoryMatch::Owned;
         }
         match &self.error {
-            None if matches(ArrBinding::Unverified) => CategoryMatch::Failed(
+            None if matches(&categories(ArrBinding::Unverified)) => CategoryMatch::Failed(
                 "cannot verify category ownership because the SAB API key is masked".into(),
             ),
             None => CategoryMatch::Other,
@@ -1001,30 +1008,31 @@ mod tests {
                 ("Sports", ArrBinding::Verified),
                 ("separate", ArrBinding::Other),
                 ("masked", ArrBinding::Unverified),
-                ("*", ArrBinding::Verified),
             ],
         );
         assert_eq!(
             state.owns_folder(&arr, &sab, "sports"),
             CategoryMatch::Owned
         );
-        assert_eq!(
-            state.owns_folder(&arr, &sab, "manual"),
-            CategoryMatch::Owned
-        );
         assert!(matches!(
             state.owns_folder(&arr, &sab, "masked"),
             CategoryMatch::Failed(_)
         ));
-        for folder in ["separate", "unrelated"] {
+        for folder in ["separate", "unrelated", "manual"] {
             assert_eq!(state.owns_folder(&arr, &sab, folder), CategoryMatch::Other);
+        }
+        // A default category may have used an earlier manual folder of any name.
+        let default = known(&arr, &sab.api_key.0, &[("*", ArrBinding::Verified)]);
+        state.clients.extend(default.clients);
+        for folder in ["manual", "old-manual", "unrelated"] {
+            assert_eq!(state.owns_folder(&arr, &sab, folder), CategoryMatch::Owned);
         }
         state.clients[3].0.categories.clear();
         state.clients[3].0.uncategorized = true;
-        assert_eq!(
-            state.owns_folder(&arr, &sab, "manual"),
-            CategoryMatch::Owned
-        );
+        for folder in ["manual", "old-manual"] {
+            assert_eq!(state.owns_folder(&arr, &sab, folder), CategoryMatch::Owned);
+        }
+        state.clients.truncate(3);
         state.checking = true;
         assert_eq!(
             state.owns_folder(&arr, &sab, "unrelated"),
