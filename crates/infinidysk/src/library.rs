@@ -3101,19 +3101,21 @@ fn check_pointer(
         }
         (Pointer::Strm(text), Entry::File(len)) if len <= MAX_STRM_BYTES => {
             match root.read_to_string(path, MAX_STRM_BYTES) {
-                Ok(read) => {
-                    if let Some((item, known)) = equivalent
-                        && let Some((id, _, index)) = strm_item(&read, known)
-                        && id == item
-                    {
-                        return Ok(if index != 0 {
-                            Check::PreviousKey(index)
-                        } else {
-                            Check::Same
-                        });
-                    }
-                    read == *text
-                }
+                // A target must still play, so it needs an accepted key even when
+                // it holds the journal's bytes: a revoked key no longer opens `/view`.
+                Ok(read) => match equivalent {
+                    Some((item, known)) => match strm_item(&read, known) {
+                        Some((id, _, index)) if id == item => {
+                            return Ok(if index != 0 {
+                                Check::PreviousKey(index)
+                            } else {
+                                Check::Same
+                            });
+                        }
+                        _ => false,
+                    },
+                    None => read == *text,
+                },
                 Err(e) if e.kind() == io::ErrorKind::InvalidData => false,
                 Err(e) => return Err(e),
             }
@@ -3736,6 +3738,42 @@ mod tests {
             "a rewritten earlier-form STRM keeps its size"
         );
         assert_eq!(rekey(&url(&legacy), "key"), url(&hmac));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_target_signed_with_a_revoked_key_does_not_match() {
+        let dir = temp();
+        let item = ItemId::new();
+        let ids = item.ids_path();
+        let url = |key: &str| {
+            let key = infinidysk_webdav::strm_key(key, &ids);
+            format!("http://h/view/{ids}?downloadKey={key}&extension=mkv")
+        };
+        let known = |keys: &[&str]| Known {
+            mount_dirs: vec!["/mnt".to_owned()],
+            keys: keys.iter().map(|&k| k.to_owned()).collect(),
+            legacy: false,
+            skip: Vec::new(),
+        };
+        let path = dir.join("a.strm");
+        let written = url("old");
+        fs::write(&path, &written).unwrap();
+        let root = Root::below(std::slice::from_ref(&dir), &path).unwrap();
+        let pointer = Pointer::Strm(written);
+        let check =
+            |keys: &[&str]| destination(&root, &path, &pointer, item, &known(keys)).unwrap();
+        assert!(check(&["old"]) == Check::Same);
+        assert!(check(&["new", "old"]) == Check::PreviousKey(1));
+        assert!(
+            check(&["new"]) == Check::Different,
+            "the journal's bytes alone do not make a revoked target usable"
+        );
+        assert_eq!(
+            holds(&root, &path, &pointer).unwrap(),
+            Some(true),
+            "a source is still matched by its exact text"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

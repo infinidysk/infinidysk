@@ -213,6 +213,8 @@ impl Fixture {
             })
             .collect();
         settings.imports.strm_dir = root.join("strm").display().to_string();
+        // Generated at startup; `/view` refuses every STRM without one.
+        settings.imports.strm_key.0 = "key".to_owned();
         config.save(settings.clone()).await.unwrap();
         let config = Arc::new(RwLock::new(config));
         let client = Arc::new(Client::new([]));
@@ -289,6 +291,14 @@ impl Fixture {
         let target = format!("{}/{}", self.mount.display(), id.ids_path());
         std::os::unix::fs::symlink(target, path).unwrap();
         id
+    }
+
+    /// The STRM a conversion writes for `item`, signed with the current key.
+    async fn strm(&self, item: ItemId) -> String {
+        super::Target::of(&self.library.settings().await)
+            .strm(item, "a.mkv")
+            .text()
+            .to_owned()
     }
 
     /// A STRM in C#'s earlier key form, signed with `key`.
@@ -490,6 +500,7 @@ async fn a_write_that_lands_late_is_finished_from_the_journal() {
     let source = f.movies.join("a.mkv");
     let target = f.movies.join("a.strm");
     let item = f.link(&source);
+    let written = f.strm(item).await;
     let original = std::fs::read_link(&source)
         .unwrap()
         .to_string_lossy()
@@ -502,7 +513,7 @@ async fn a_write_that_lands_late_is_finished_from_the_journal() {
         from_link: true,
         to_link: false,
         original,
-        written: "http://x/view/a.mkv?downloadKey=k".to_owned(),
+        written: written.clone(),
         owners: "[]".to_owned(),
         reason: None,
     };
@@ -538,10 +549,7 @@ async fn a_write_that_lands_late_is_finished_from_the_journal() {
         std::fs::symlink_metadata(&source).is_err(),
         "the old form is gone"
     );
-    assert_eq!(
-        std::fs::read_to_string(&target).unwrap(),
-        "http://x/view/a.mkv?downloadKey=k"
-    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), written);
     assert_eq!(f.db.conversions().await.unwrap().len(), 0);
 }
 
@@ -686,6 +694,7 @@ async fn a_late_write_for_a_changed_source_is_kept_and_reported() {
     let source = f.movies.join("a.mkv");
     let target = f.movies.join("a.strm");
     let item = f.link(&source);
+    let written = f.strm(item).await;
     let original = std::fs::read_link(&source)
         .unwrap()
         .to_string_lossy()
@@ -698,7 +707,7 @@ async fn a_late_write_for_a_changed_source_is_kept_and_reported() {
         from_link: true,
         to_link: false,
         original,
-        written: "http://x/view/a.mkv?downloadKey=k".to_owned(),
+        written: written.clone(),
         owners: "[]".to_owned(),
         reason: None,
     };
@@ -730,10 +739,7 @@ async fn a_late_write_for_a_changed_source_is_kept_and_reported() {
         .await;
     assert!(matches!(left, Ok(false)), "the row is undone");
     assert_eq!(waiting, None);
-    assert_eq!(
-        std::fs::read_to_string(&target).unwrap(),
-        "http://x/view/a.mkv?downloadKey=k"
-    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), written);
     let progress = f.library.lock().progress.clone();
     assert_eq!(progress.problems_total, 1);
     assert_eq!(progress.problems[0].path, source.display().to_string());
@@ -976,8 +982,8 @@ async fn a_resumed_row_keeps_a_target_it_did_not_write_beside_a_replaced_source(
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    let written = "http://x/view/a.mkv?downloadKey=k";
-    std::fs::write(&target, written).unwrap();
+    let written = f.strm(item).await;
+    std::fs::write(&target, &written).unwrap();
     let c = Conversion {
         source: source.display().to_string(),
         target: target.display().to_string(),
@@ -986,7 +992,7 @@ async fn a_resumed_row_keeps_a_target_it_did_not_write_beside_a_replaced_source(
         from_link: true,
         to_link: false,
         original,
-        written: written.to_owned(),
+        written: written.clone(),
         owners: "[]".to_owned(),
         reason: None,
     };
@@ -1027,7 +1033,7 @@ async fn a_failed_publication_leaves_the_source_and_competing_target_intact() {
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    let written = "http://x/view/a.mkv?downloadKey=k";
+    let written = f.strm(item).await;
     let c = Conversion {
         source: source.display().to_string(),
         target: target.display().to_string(),
@@ -1036,7 +1042,7 @@ async fn a_failed_publication_leaves_the_source_and_competing_target_intact() {
         from_link: true,
         to_link: false,
         original,
-        written: written.to_owned(),
+        written: written.clone(),
         owners: "[]".to_owned(),
         reason: None,
     };
@@ -1064,6 +1070,7 @@ async fn a_write_that_fails_after_it_landed_keeps_its_intent() {
     let source = f.movies.join("a.mkv");
     let target = f.movies.join("a.strm");
     let item = f.link(&source);
+    let written = f.strm(item).await;
     let original = std::fs::read_link(&source)
         .unwrap()
         .to_string_lossy()
@@ -1076,7 +1083,7 @@ async fn a_write_that_fails_after_it_landed_keeps_its_intent() {
         from_link: true,
         to_link: false,
         original,
-        written: "http://x/view/a.mkv?downloadKey=k".to_owned(),
+        written: written.clone(),
         owners: "[]".to_owned(),
         reason: None,
     };
@@ -1117,6 +1124,7 @@ async fn a_landed_target_whose_folder_cannot_be_synced_keeps_its_source() {
     let source = f.movies.join("a.mkv");
     let target = f.movies.join("a.strm");
     let item = f.link(&source);
+    let written = f.strm(item).await;
     let original = std::fs::read_link(&source)
         .unwrap()
         .to_string_lossy()
@@ -1129,7 +1137,7 @@ async fn a_landed_target_whose_folder_cannot_be_synced_keeps_its_source() {
         from_link: true,
         to_link: false,
         original,
-        written: "http://x/view/a.mkv?downloadKey=k".to_owned(),
+        written: written.clone(),
         owners: "[]".to_owned(),
         reason: None,
     };
@@ -1187,7 +1195,7 @@ async fn a_resumed_row_keeps_a_target_whose_source_is_gone() {
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    let written = "http://x/view/a.mkv?downloadKey=k";
+    let written = f.strm(item).await;
     let c = Conversion {
         source: source.display().to_string(),
         target: target.display().to_string(),
@@ -1196,13 +1204,13 @@ async fn a_resumed_row_keeps_a_target_whose_source_is_gone() {
         from_link: true,
         to_link: false,
         original,
-        written: written.to_owned(),
+        written: written.clone(),
         owners: "[]".to_owned(),
         reason: None,
     };
     f.db.put_conversion(&c).await.unwrap();
     std::fs::remove_file(&source).unwrap();
-    std::fs::write(&target, written).unwrap();
+    std::fs::write(&target, &written).unwrap();
 
     let mut waiting = None;
     let cancel = tokio_util::sync::CancellationToken::new();

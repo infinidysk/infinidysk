@@ -378,9 +378,17 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
     )
     .await
     .unwrap();
+    // What the converter writes: signed with the current key, which `/view` accepts.
+    let (_, key) = admin(addr, "GET", "/api/v1/settings/keys/imports.strm_key", "").await;
+    let key = key["value"].as_str().unwrap().to_owned();
+    let written = |item: &Item| {
+        let ids = item.id.ids_path();
+        let signed = infinidysk_webdav::strm_key(&key, &ids);
+        format!("http://media.example/view/{ids}?downloadKey={signed}&extension=mkv")
+    };
     // A crash after writing h's STRM and before moving on.
     let h_strm = season.join("h.strm");
-    fs::write(&h_strm, "written before the crash").unwrap();
+    fs::write(&h_strm, written(&h)).unwrap();
     db.put_conversion(&Conversion {
         source: season.join("h.mkv").display().to_string(),
         target: h_strm.display().to_string(),
@@ -389,7 +397,7 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
         from_link: true,
         to_link: false,
         original: pointer(&h),
-        written: "written before the crash".to_owned(),
+        written: written(&h),
         owners: "[]".to_owned(),
         reason: None,
     })
@@ -399,7 +407,7 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
     let gone = root.join("gone");
     fs::create_dir_all(&gone).unwrap();
     let k_strm = gone.join("k.strm");
-    fs::write(&k_strm, "written before the crash").unwrap();
+    fs::write(&k_strm, written(&k)).unwrap();
     db.record_owner(sonarr_id, k.id, None, "/gone/k.strm", Some(job))
         .await
         .unwrap();
@@ -415,7 +423,7 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
         from_link: true,
         to_link: false,
         original: pointer(&k),
-        written: "written before the crash".to_owned(),
+        written: written(&k),
         owners: owned.to_string(),
         reason: None,
     })
@@ -454,7 +462,7 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
         "Chaptarr's file stays a symlink, pointed at the mount"
     );
     assert!(fs::symlink_metadata(season.join("b.strm")).is_err());
-    assert_eq!(strm_of("h.strm"), "written before the crash");
+    assert_eq!(strm_of("h.strm"), written(&h));
     assert!(
         fs::symlink_metadata(season.join("h.mkv")).is_err(),
         "the interrupted conversion finished"
@@ -506,10 +514,7 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
         1,
         "and is listed once"
     );
-    assert_eq!(
-        fs::read_to_string(&k_strm).unwrap(),
-        "written before the crash"
-    );
+    assert_eq!(fs::read_to_string(&k_strm).unwrap(), written(&k));
     assert_eq!(
         db.item_owners(k.id).await.unwrap()[0].1.path,
         "/gone/k.strm",
