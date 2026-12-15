@@ -183,7 +183,7 @@ export function PinList({ cache }: { cache: Schemas["DiskCacheStatus"] }) {
                       {data.entries.map((pin) => (
                         <TableRow key={pin.item_id}>
                           <TableCell className="w-full max-w-0 whitespace-normal">
-                            <Link to={`/explorer?item=${pin.item_id}`} className="font-mono break-words hover:underline">{pin.path}</Link>
+                            <Link to={`/explorer?item=${pin.item_id}`} className="block min-h-6 w-fit max-w-full py-0.5 font-mono break-words hover:underline">{pin.path}</Link>
                           </TableCell>
                           <TableCell className="w-28"><PinBadge state={pin.state} /></TableCell>
                         </TableRow>
