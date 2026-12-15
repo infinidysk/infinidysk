@@ -211,10 +211,17 @@ async fn library_dir_scan_matches_importable_links_and_isolates_debrid_and_dir_s
     .unwrap();
     symlink(&outside, lib.join("linked-dir")).unwrap();
 
-    // Importable __all__ link (absolute).
+    // Importable __all__ links (two distinct symlinks to the same file must both count,
+    // while matched_files stays deduplicated).
     symlink("/mnt/decypharr/__all__/100/1.mkv", show_dir.join("ep1.mkv")).unwrap();
+    symlink(
+        "/mnt/decypharr/__all__/100/1.mkv",
+        show_dir.join("ep1-copy.mkv"),
+    )
+    .unwrap();
     // Importable nzbs/ link (relative, using backslash-welded filename).
-    let depth = show_dir.components().count();
+    let canonical_show = fs::canonicalize(&show_dir).unwrap();
+    let depth = canonical_show.components().count();
     let mut rel = PathBuf::new();
     for _ in 0..depth {
         rel.push("..");
@@ -237,22 +244,41 @@ async fn library_dir_scan_matches_importable_links_and_isolates_debrid_and_dir_s
     // Unrelated symlink outside /mnt/decypharr -> ignored.
     symlink("/other/disk/file.mkv", show_dir.join("unrelated.mkv")).unwrap();
 
+    // Symlinked intermediate `alias -> real/lib` with `alias/../other` must resolve via
+    // filesystem semantics rather than lexical `..` stripping.
+    let real_parent = tmp.path().join("real");
+    let real_lib = real_parent.join("lib");
+    let real_other = real_parent.join("other");
+    fs::create_dir_all(&real_lib).unwrap();
+    fs::create_dir_all(&real_other).unwrap();
+    symlink(&real_lib, tmp.path().join("alias")).unwrap();
+    symlink(
+        "/mnt/decypharr/__all__/105/8.mkv",
+        real_other.join("ep8.mkv"),
+    )
+    .unwrap();
+    let alias_other = tmp.path().join("alias").join("..").join("other");
+
     let missing = tmp.path().join("does-not-exist");
-    // Pass `lib` as a relative path from `current_dir` so relative symlink resolution
-    // against a relative `--library-dir` root is exercised directly.
+    // Pass `lib` as a relative path AND overlap it with `show_dir` to ensure directory
+    // deduplication prevents double-counting links across overlapping roots.
     let cwd = std::env::current_dir().unwrap();
     let rel_lib = relative_path(&cwd, &lib);
     assert!(rel_lib.is_relative(), "{}", rel_lib.display());
 
-    let report = survey_with_library_dirs(&fixture_dir("v272"), &[rel_lib, missing], |_| {})
-        .await
-        .unwrap();
+    let report = survey_with_library_dirs(
+        &fixture_dir("v272"),
+        &[rel_lib, show_dir, alias_other, missing],
+        |_| {},
+    )
+    .await
+    .unwrap();
     let links = report.library_links.expect("library_links populated");
-    assert_eq!(links.roots_scanned, 1);
+    assert_eq!(links.roots_scanned, 3);
     assert_eq!(links.roots_unreadable, 1);
-    assert_eq!(links.matched_all_links, 1);
+    assert_eq!(links.matched_all_links, 3);
     assert_eq!(links.matched_nzbs_links, 1);
-    assert_eq!(links.matched_files, 2);
+    assert_eq!(links.matched_files, 3);
     assert_eq!(links.other_mount_links, 2);
 }
 
@@ -352,7 +378,20 @@ async fn hostile_and_corrupt_inputs_fail_safely_or_isolate_per_job() {
         assert_eq!(report.needs_probe, 3);
     }
 
-    // 6. Symlinked config.json or .meta inside source dir is never followed.
+    // 5b. Empty 0-byte .meta is reported as unreadable/corrupt, never as legacy.
+    {
+        let tmp = TempDir::new();
+        copy_dir_recursive(&base, tmp.path());
+        fs::write(tmp.path().join("usenet/meta/nzo-1.meta"), b"").unwrap();
+        let report = survey(tmp.path(), |_| {}).await.unwrap();
+        assert_eq!(report.meta_legacy_files, 0);
+        assert_eq!(report.meta_unreadable_files, 1);
+        assert!(!report.skipped.contains_key(&Skip::LegacyMetaFormat));
+        assert_eq!(report.failures.get("empty .meta file"), Some(&1));
+        assert_eq!(report.needs_probe, 3);
+    }
+
+    // 6. Symlinked config.json, intermediate usenet/, or .meta inside source dir is never followed.
     {
         let tmp = TempDir::new();
         copy_dir_recursive(&base, tmp.path());
@@ -361,6 +400,15 @@ async fn hostile_and_corrupt_inputs_fail_safely_or_isolate_per_job() {
         symlink(&real_cfg, tmp.path().join("config.json")).unwrap();
         let err = survey(tmp.path(), |_| {}).await.unwrap_err();
         assert!(matches!(err, Error::Config), "{err}");
+    }
+    {
+        let tmp = TempDir::new();
+        copy_dir_recursive(&base, tmp.path());
+        let real_usenet = tmp.path().join("data-usenet");
+        fs::rename(tmp.path().join("usenet"), &real_usenet).unwrap();
+        symlink(&real_usenet, tmp.path().join("usenet")).unwrap();
+        let err = survey(tmp.path(), |_| {}).await.unwrap_err();
+        assert!(matches!(err, Error::Io { .. }), "{err}");
     }
     {
         let tmp = TempDir::new();

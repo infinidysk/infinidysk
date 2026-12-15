@@ -73,6 +73,9 @@ pub fn is_codec_v2(data: &[u8]) -> bool {
 
 /// Decodes a full codec v2 `.meta` blob (header + all segment maps).
 pub fn decode_v2(data: &[u8]) -> Result<NzbMeta, DecodeError> {
+    if data.is_empty() {
+        return Err(DecodeError::Corrupt("empty .meta file"));
+    }
     if !is_codec_v2(data) {
         return Err(DecodeError::LegacyProto);
     }
@@ -439,7 +442,10 @@ mod tests {
     #[test]
     fn rejects_non_v2_as_legacy_and_rejects_trailing_bytes() {
         assert_eq!(decode_v2(b"\x0a\x03abc"), Err(DecodeError::LegacyProto));
-        assert_eq!(decode_v2(b""), Err(DecodeError::LegacyProto));
+        assert_eq!(
+            decode_v2(b""),
+            Err(DecodeError::Corrupt("empty .meta file"))
+        );
 
         // Build a minimal valid v2 blob, then corrupt trailing bytes in header.
         let mut hdr = Vec::new();

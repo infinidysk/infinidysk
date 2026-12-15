@@ -4,6 +4,8 @@
 //! Shared by the read-only survey and (in later phases) the apply path so survey counts
 //! match what apply imports.
 
+use std::collections::HashSet;
+
 use infinidysk_core::{ByteRange, FileMeta, FilePart, MultipartFile, Segment, Segments};
 
 use super::codec::NzbFileMeta;
@@ -296,6 +298,12 @@ fn offline_part(
         return None;
     }
 
+    // One article cannot occupy two positions in the same posted volume.
+    let mut seen_ids = HashSet::with_capacity(m);
+    if !run.iter().all(|s| seen_ids.insert(s.id)) {
+        return None;
+    }
+
     let mut items = Vec::with_capacity(m);
     for seg in &run[..m - 1] {
         items.push(Segment {
@@ -509,6 +517,24 @@ mod tests {
         );
         assert_eq!(
             classify(&file),
+            Outcome::Probe {
+                estimated_probes: 2
+            }
+        );
+
+        // Non-adjacent duplicate IDs (A, B, A) in one volume run must also probe, not go offline.
+        let p = 750_000;
+        let non_adjacent = base_file(
+            "rar",
+            true,
+            vec![
+                seg(1, "dup@test", p - 64, 0, 64),
+                seg(2, "mid@test", p, p - 64, 0),
+                seg(3, "dup@test", 200_000, 2 * p - 64, 0),
+            ],
+        );
+        assert_eq!(
+            classify(&non_adjacent),
             Outcome::Probe {
                 estimated_probes: 2
             }

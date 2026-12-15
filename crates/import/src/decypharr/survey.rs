@@ -7,11 +7,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::File as FsFile;
 use std::io::Read as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 
 use super::appendstore::{StoreIndex, read_value_from};
 use super::codec::{self, DecodeError};
-use super::config::{ArrSummary, Config, FolderNaming, ProviderCatalogSummary};
+use super::config::{ArrSummary, Config, FolderNaming, ProviderCatalogSummary, custom_url_base_of};
 use super::meta::{self, Outcome, Skip};
 use super::proto::{self, EntryProto};
 use super::{
@@ -149,6 +150,12 @@ struct NzbEntryRecord {
     attr_folder: String,
 }
 
+enum EntrySlot {
+    Nzb(Box<NzbEntryRecord>),
+    NonNzb,
+    Conflict,
+}
+
 struct PendingFile {
     folder: String,
     filename: String,
@@ -160,30 +167,39 @@ fn survey_blocking(
     library_dirs: &[PathBuf],
     progress: &tokio::sync::watch::Sender<(u64, Option<u64>)>,
 ) -> Result<Survey, Error> {
-    let config_path = dir.join("config.json");
-    let root_canon =
-        std::fs::canonicalize(dir).map_err(|_| Error::NoConfig(config_path.clone()))?;
-    let config = read_config(&root_canon, &config_path)?;
-
-    let db_dir = dir.join("db");
-    let db_canon = verify_regular_dir(&root_canon, &db_dir).map_err(|e| {
+    let raw_config_path = dir.join("config.json");
+    let root_canon = std::fs::canonicalize(dir).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            Error::NoDbDir(db_dir)
+            Error::NoConfig(raw_config_path)
         } else {
             Error::Io {
-                path: db_dir,
+                path: dir.to_owned(),
+                source: e,
+            }
+        }
+    })?;
+    let config_path = root_canon.join("config.json");
+    let config = read_config(&root_canon, &config_path)?;
+
+    let db_dir = root_canon.join("db");
+    let db_canon = verify_regular_dir(&root_canon, &db_dir).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Error::NoDbDir(dir.join("db"))
+        } else {
+            Error::Io {
+                path: dir.join("db"),
                 source: e,
             }
         }
     })?;
 
-    let meta_dir = dir.join("usenet").join("meta");
+    let meta_dir = root_canon.join("usenet").join("meta");
     let meta_canon = verify_regular_dir(&root_canon, &meta_dir).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            Error::NoMetaDir(meta_dir)
+            Error::NoMetaDir(dir.join("usenet").join("meta"))
         } else {
             Error::Io {
-                path: meta_dir,
+                path: dir.join("usenet").join("meta"),
                 source: e,
             }
         }
@@ -219,24 +235,29 @@ fn survey_blocking(
         (s.queue_active_nzbs, s.queue_failed_nzbs) = count_queue_nzbs(queue)?;
     }
 
-    let nzbs_dir = dir.join("usenet").join("nzbs");
+    let nzbs_dir = root_canon.join("usenet").join("nzbs");
     (s.staged_nzb_files, s.staged_nzbs_incomplete) = count_staged_nzbs(&root_canon, &nzbs_dir);
 
     // Inventory `.meta` files on disk so we can classify v2 vs legacy and report unmatched ones.
     let meta_files = scan_meta_dir(&meta_canon, &mut s);
 
-    // Decode all live `entries.db` records once.
+    // Decode all live `entries.db` records in deterministic key order, marking any
+    // case-insensitive key collisions as `EntrySlot::Conflict` so neither wins silently.
+    let mut entry_keys: Vec<&String> = entries_store.entries.keys().collect();
+    entry_keys.sort();
     let mut entries_reader = entries_store.open_reader()?;
-    let mut nzb_entries: HashMap<String, NzbEntryRecord> = HashMap::new();
-    let mut non_nzb_keys: HashSet<String> = HashSet::new();
-    for (key, live) in &entries_store.entries {
+    let mut entry_slots: HashMap<String, EntrySlot> = HashMap::new();
+    let mut referenced_stems: HashSet<String> = HashSet::new();
+    for key in entry_keys {
+        let live = &entries_store.entries[key];
         let raw = read_value_from(&mut entries_reader, live, "entries")?;
         let entry = proto::decode_entry(&raw).map_err(|reason| Error::Database {
             name: "entries",
             reason,
         })?;
         s.entries_total += 1;
-        if entry.protocol.eq_ignore_ascii_case("nzb") {
+        let lower = key.to_ascii_lowercase();
+        let slot = if entry.protocol.eq_ignore_ascii_case("nzb") {
             s.entries_nzb += 1;
             if entry.bad {
                 s.entries_bad += 1;
@@ -247,14 +268,20 @@ fn survey_blocking(
                 entry.action.to_ascii_lowercase()
             };
             *s.entries_by_action.entry(action).or_default() += 1;
+            referenced_stems.insert(entry.info_hash.clone());
             let attr_folder = live.attributes.get("name").cloned().unwrap_or_default();
-            nzb_entries.insert(
-                key.to_ascii_lowercase(),
-                NzbEntryRecord { entry, attr_folder },
-            );
+            EntrySlot::Nzb(Box::new(NzbEntryRecord { entry, attr_folder }))
         } else {
             s.entries_non_nzb += 1;
-            non_nzb_keys.insert(key.to_ascii_lowercase());
+            EntrySlot::NonNzb
+        };
+        match entry_slots.entry(lower) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                e.insert(EntrySlot::Conflict);
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(slot);
+            }
         }
     }
 
@@ -293,13 +320,20 @@ fn survey_blocking(
                 continue;
             }
             let lower_hash = file_proto.info_hash.to_ascii_lowercase();
-            if non_nzb_keys.contains(&lower_hash) {
-                s.visible_files_non_nzb += 1;
-                continue;
-            }
-            let Some(rec) = nzb_entries.get(&lower_hash) else {
-                s.record_failure("visible file references missing entry");
-                continue;
+            let rec = match entry_slots.get(&lower_hash) {
+                Some(EntrySlot::NonNzb) => {
+                    s.visible_files_non_nzb += 1;
+                    continue;
+                }
+                Some(EntrySlot::Conflict) => {
+                    s.record_failure("conflicting case-insensitive entry keys");
+                    continue;
+                }
+                Some(EntrySlot::Nzb(rec)) => rec,
+                None => {
+                    s.record_failure("visible file references missing entry");
+                    continue;
+                }
             };
 
             let filename = if file_proto.name.is_empty() {
@@ -396,10 +430,6 @@ fn survey_blocking(
     let total_jobs = u64::try_from(pending_by_job.len()).unwrap_or(u64::MAX);
     let _ = progress.send((0, Some(total_jobs)));
 
-    let mut referenced_stems: HashSet<String> = nzb_entries
-        .values()
-        .map(|rec| rec.entry.info_hash.clone())
-        .collect();
     let mut importable_paths: HashSet<(String, String)> = HashSet::new();
 
     for (idx, (job_id, files)) in pending_by_job.into_iter().enumerate() {
@@ -464,9 +494,10 @@ fn count_queue_nzbs(queue: &StoreIndex) -> Result<(u64, u64), Error> {
         if !entry.protocol.eq_ignore_ascii_case("nzb") {
             continue;
         }
+        // Decypharr sets `status = downloaded` before the download action (e.g. symlink
+        // creation) finishes, and sets `is_complete = true` afterward.
         let completed = entry.is_complete
             || entry.status.eq_ignore_ascii_case("completed")
-            || entry.status.eq_ignore_ascii_case("downloaded")
             || entry.state.eq_ignore_ascii_case("completed");
         if completed {
             continue;
@@ -579,8 +610,8 @@ fn scan_meta_dir(meta_canon: &Path, s: &mut Survey) -> HashSet<String> {
         let mut magic = [0u8; 1];
         match FsFile::open(entry.path()).and_then(|mut f| f.read(&mut magic)) {
             Ok(1) if magic[0] == codec::CODEC_MAGIC_V2 => s.meta_v2_files += 1,
-            Ok(_) => s.meta_legacy_files += 1,
-            Err(_) => s.meta_unreadable_files += 1,
+            Ok(1) => s.meta_legacy_files += 1,
+            Ok(_) | Err(_) => s.meta_unreadable_files += 1,
         }
     }
     stems
@@ -732,13 +763,10 @@ fn scan_library_dirs(
     let mut out = LibraryLinks::default();
     let mount_prefix = mount_dir.trim_end_matches('/');
     let mut matched_set: HashSet<(String, String)> = HashSet::new();
+    let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
 
     for root in roots {
-        let Ok(abs_root) = std::path::absolute(root).map(|p| lexical_normalize(&p)) else {
-            out.roots_unreadable += 1;
-            continue;
-        };
-        let Ok(meta) = std::fs::symlink_metadata(&abs_root) else {
+        let Ok(meta) = std::fs::symlink_metadata(root) else {
             out.roots_unreadable += 1;
             continue;
         };
@@ -746,10 +774,21 @@ fn scan_library_dirs(
             out.roots_unreadable += 1;
             continue;
         }
+        let Ok(abs_root) = std::fs::canonicalize(root) else {
+            out.roots_unreadable += 1;
+            continue;
+        };
         out.roots_scanned += 1;
 
         let mut stack = vec![abs_root];
         while let Some(dir) = stack.pop() {
+            let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
+                out.dirs_unreadable += 1;
+                continue;
+            };
+            if !visited_dirs.insert((dir_meta.dev(), dir_meta.ino())) {
+                continue;
+            }
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 out.dirs_unreadable += 1;
                 continue;
@@ -1024,7 +1063,7 @@ impl fmt::Display for Survey {
                 "STRM export is enabled: STRM cutover is not yet supported by symlink migration",
             );
         }
-        if !self.url_base.is_empty() && self.url_base != "/" {
+        if custom_url_base_of(&self.url_base).is_some() {
             notes.push(
                 "non-empty url_base configured: update SAB client URLs in Arrs after cutover",
             );
@@ -1089,6 +1128,7 @@ mod tests {
         let nzbs = dir.join("usenet/nzbs");
         std::fs::create_dir_all(&nzbs).unwrap();
         let root_canon = std::fs::canonicalize(&dir).unwrap();
+        let nzbs = root_canon.join("usenet/nzbs");
 
         // job1 has both .nzb and .nzb.processing -> counts once.
         std::fs::write(nzbs.join("job1.nzb"), b"<nzb/>").unwrap();
@@ -1139,12 +1179,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("infinidysk-queue-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let root_canon = std::fs::canonicalize(&dir).unwrap();
-        let qpath = dir.join("queue.db");
+        let qpath = root_canon.join("queue.db");
 
         let active = EntryProto {
             protocol: "nzb".to_owned(),
             info_hash: "q1".to_owned(),
             status: "downloading".to_owned(),
+            ..EntryProto::default()
+        };
+        let downloaded_unfinished = EntryProto {
+            protocol: "nzb".to_owned(),
+            info_hash: "q4".to_owned(),
+            status: "downloaded".to_owned(),
+            is_complete: false,
             ..EntryProto::default()
         };
         let failed = EntryProto {
@@ -1165,6 +1212,7 @@ mod tests {
             &qpath,
             &[
                 ("q1", &active.encode_to_vec()),
+                ("q4", &downloaded_unfinished.encode_to_vec()),
                 ("q2", &failed.encode_to_vec()),
                 ("q3", &done.encode_to_vec()),
             ],
@@ -1173,7 +1221,73 @@ mod tests {
         let store = StoreIndex::open(&root_canon, &qpath, "queue").unwrap();
         let counts = count_queue_nzbs(&store).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(counts, (1, 1));
+        assert_eq!(counts, (2, 1));
+    }
+
+    #[test]
+    fn case_insensitive_entry_key_collisions_fail_deterministically() {
+        use prost::Message as _;
+
+        let dir = std::env::temp_dir().join(format!("infinidysk-case-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("db")).unwrap();
+        std::fs::create_dir_all(dir.join("usenet/meta")).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"url_base":"///","mount":{"mount_path":"/mnt/d"}}"#,
+        )
+        .unwrap();
+
+        let mk_file = |name: &str, hash: &str| proto::FileProto {
+            name: name.to_owned(),
+            size: 4096,
+            info_hash: hash.to_owned(),
+            ..proto::FileProto::default()
+        };
+        let nzb_abc = EntryProto {
+            protocol: "nzb".to_owned(),
+            info_hash: "ABC".to_owned(),
+            name: "300".to_owned(),
+            files: HashMap::from([("1.mkv".to_owned(), mk_file("1.mkv", "ABC"))]),
+            ..EntryProto::default()
+        };
+        let deb_abc = EntryProto {
+            protocol: "torrent".to_owned(),
+            info_hash: "abc".to_owned(),
+            name: "300".to_owned(),
+            files: HashMap::from([("2.mkv".to_owned(), mk_file("2.mkv", "abc"))]),
+            ..EntryProto::default()
+        };
+        let item = proto::EntryItemProto {
+            name: "300".to_owned(),
+            files: HashMap::from([("1.mkv".to_owned(), mk_file("1.mkv", "ABC"))]),
+            size: 4096,
+        };
+
+        write_test_store(
+            &dir.join("db/entries.db"),
+            &[
+                ("ABC", &nzb_abc.encode_to_vec()),
+                ("abc", &deb_abc.encode_to_vec()),
+            ],
+        );
+        write_test_store(&dir.join("db/items.db"), &[("300", &item.encode_to_vec())]);
+
+        let (tx, _rx) = tokio::sync::watch::channel((0, None));
+        let report = survey_blocking(&dir, &[], &tx).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            report
+                .failures
+                .get("conflicting case-insensitive entry keys"),
+            Some(&1)
+        );
+        assert_eq!(report.visible_files_non_nzb, 0);
+        assert_eq!(report.importable_files(), 0);
+        assert!(
+            !report.to_string().contains("non-empty url_base configured"),
+            "slash-only url_base should not trigger SAB URL note"
+        );
     }
 
     #[test]

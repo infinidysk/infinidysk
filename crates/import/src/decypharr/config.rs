@@ -297,8 +297,7 @@ impl Config {
     /// Non-empty custom `url_base` trimmed of leading/trailing `/`.
     #[must_use]
     pub fn custom_url_base(&self) -> Option<&str> {
-        let trimmed = self.url_base.trim().trim_matches('/');
-        (!trimmed.is_empty()).then_some(trimmed)
+        custom_url_base_of(&self.url_base)
     }
 
     /// Whether any debrid service is configured alongside Usenet.
@@ -421,8 +420,7 @@ impl Config {
         let mut summary = ArrSummary::default();
         for a in &self.arrs {
             let host = a.host.trim();
-            let valid_url = host.starts_with("http://") || host.starts_with("https://");
-            if !valid_url || a.token.trim().is_empty() {
+            if !has_valid_http_host(host) || a.token.trim().is_empty() {
                 summary.incomplete += 1;
                 continue;
             }
@@ -451,6 +449,46 @@ impl Config {
 pub(super) fn non_empty(s: &str) -> Option<&str> {
     let s = s.trim();
     (!s.is_empty()).then_some(s)
+}
+
+pub(super) fn custom_url_base_of(url_base: &str) -> Option<&str> {
+    let trimmed = url_base.trim().trim_matches('/');
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// Checks that `url` is an `http://` or `https://` URL with a non-empty host component.
+fn has_valid_http_host(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if hostport.is_empty() || hostport.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    if let Some(bracketed) = hostport.strip_prefix('[') {
+        let Some((ipv6, after)) = bracketed.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty() {
+            return false;
+        }
+        return after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    }
+    let (host, port) = match hostport.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (hostport, None),
+    };
+    if host.is_empty() {
+        return false;
+    }
+    port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 #[cfg(test)]
@@ -497,6 +535,8 @@ mod tests {
                     {"name": "Books", "host": "http://readarr:8787", "token": "k3"},
                     {"name": "Custom", "host": "http://10.0.0.5:9000", "token": "k4"},
                     {"name": "sonarr-proxy", "host": "http://radarr:7878", "token": "k5"},
+                    {"name": "Sonarr", "host": "http://", "token": "k6"},
+                    {"name": "Radarr", "host": "https:///api", "token": "k7"},
                     {"name": "Auto", "host": "", "token": "", "source": "auto"}
                 ]
             }"#,
@@ -516,7 +556,7 @@ mod tests {
                 prowlarr_skipped: 1,
                 readarr_skipped: 1,
                 unknown_profile: 2,
-                incomplete: 1,
+                incomplete: 3,
             }
         );
     }

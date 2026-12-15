@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crc::{CRC_32_ISCSI, Crc};
 
-use super::{Error, MAX_DB_BYTES};
+use super::{Error, MAX_DB_BYTES, verify_no_symlinks_under};
 
 const LOG_MAGIC: &[u8; 4] = b"HYBR";
 const LOG_HEADER_SIZE: u64 = 16;
@@ -69,6 +69,24 @@ impl StoreIndex {
                     });
                 }
             }
+        }
+
+        if let Err(err) = verify_no_symlinks_under(root_canon, path) {
+            return Err(match err.kind() {
+                std::io::ErrorKind::NotFound => Error::NoDatabase(path.to_owned()),
+                std::io::ErrorKind::InvalidData => Error::Database {
+                    name,
+                    reason: "database path traverses a symlink",
+                },
+                std::io::ErrorKind::PermissionDenied => Error::Database {
+                    name,
+                    reason: "database path lies outside source root",
+                },
+                _ => Error::Io {
+                    path: path.to_owned(),
+                    source: err,
+                },
+            });
         }
 
         let meta = match std::fs::symlink_metadata(path) {

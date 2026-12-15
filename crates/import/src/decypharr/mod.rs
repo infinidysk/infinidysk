@@ -61,13 +61,49 @@ pub enum Error {
     Task(#[from] tokio::task::JoinError),
 }
 
-/// Checks that `path` is a regular file (never a symlink) whose canonical location stays
-/// inside `root_canon`, then reads at most `limit` bytes.
+/// Verifies that `path` lies lexically below `root_canon` and that no component from
+/// `root_canon` down to `path` (inclusive) is a symlink or traversal segment.
+pub(super) fn verify_no_symlinks_under(root_canon: &Path, path: &Path) -> std::io::Result<()> {
+    let rel = path.strip_prefix(root_canon).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "path lies outside source root",
+        )
+    })?;
+    let mut cur = root_canon.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                cur.push(part);
+                let meta = std::fs::symlink_metadata(&cur)?;
+                if meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "symlink encountered inside source root",
+                    ));
+                }
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "path lies outside source root",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks that `path` is a regular file (with no symlink at any component below
+/// `root_canon`) whose canonical location stays inside `root_canon`, then reads at most
+/// `limit` bytes.
 pub(super) fn read_regular_limited(
     root_canon: &Path,
     path: &Path,
     limit: u64,
 ) -> std::io::Result<Vec<u8>> {
+    verify_no_symlinks_under(root_canon, path)?;
     let meta = std::fs::symlink_metadata(path)?;
     if !meta.file_type().is_file() {
         return Err(std::io::Error::new(
@@ -106,8 +142,10 @@ pub(super) fn is_safe_component(name: &str) -> bool {
     matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
 }
 
-/// Checks that `dir` is a real directory (not a symlink) inside `root_canon`.
+/// Checks that `dir` is a real directory inside `root_canon` with no symlink in any
+/// component below `root_canon`.
 pub(super) fn verify_regular_dir(root_canon: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+    verify_no_symlinks_under(root_canon, dir)?;
     let meta = std::fs::symlink_metadata(dir)?;
     if !meta.file_type().is_dir() {
         return Err(std::io::Error::new(
