@@ -71,6 +71,11 @@ async fn mixed_mount(old: &str, cache: &str, default: &str) -> anyhow::Result<St
         "/infinidysk-usenet",
     ] {
         let path = Path::new(candidate);
+        // Skip a candidate that cannot be resolved, such as a dangling link.
+        // A config folder or old mount that cannot be resolved stays fatal.
+        if config::resolved_mount(path).await.is_err() {
+            continue;
+        }
         if !config::mounts_overlap(config_dir, path).await?
             && !config::mounts_overlap(Path::new(old), path).await?
         {
@@ -290,6 +295,23 @@ mod tests {
         // Config under /mnt and the old mount at /media rule out both folders.
         let saved = mixed_mount("/media", "/mnt/cache", &default).await.unwrap();
         assert_eq!(saved, "/infinidysk-usenet");
+    }
+
+    #[tokio::test]
+    async fn mixed_mount_skips_a_default_that_is_a_dangling_link() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let dangling = dir.join("mount");
+        std::os::unix::fs::symlink(dir.join("missing"), &dangling).unwrap();
+        let saved = mixed_mount(
+            "/mnt/decypharr",
+            "/config/cache",
+            &dangling.display().to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved, "/mnt/infinidysk-usenet");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

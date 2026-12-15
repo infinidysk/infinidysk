@@ -1407,7 +1407,7 @@ pub(crate) const DECYPHARR_MIXED_MOUNT: &str = "upgrade.decypharr_mixed_mount";
 
 // A mount directory may be created at startup. Resolve its longest existing
 // prefix, failing closed on dangling symlinks and inaccessible directories.
-async fn resolved_mount(path: &Path) -> Result<PathBuf, Error> {
+pub(crate) async fn resolved_mount(path: &Path) -> Result<PathBuf, Error> {
     let unresolved = || {
         invalid(
             "mount.dir",
