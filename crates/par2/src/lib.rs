@@ -910,6 +910,18 @@ impl ShadowScanner {
         self.discards = kept;
     }
 
+    /// Keeps the first rank-preview memory refusal so a skipped row is not silently lost.
+    fn record_preview_refusal(&mut self, result: &Result<bool, Error>) {
+        if let Err(Error::Memory { required, limit }) = *result
+            && self.pending_error.is_none()
+        {
+            self.pending_error = Some(RecoveryError::Overflow(Overflow::Memory {
+                required,
+                limit,
+            }));
+        }
+    }
+
     fn record_pending_digest(
         &mut self,
         norm: u32,
@@ -1023,7 +1035,8 @@ impl ShadowScanner {
                             .iter()
                             .map(OwnedRecovery::exponent)
                             .collect();
-                        match rank.is_independent_with(&extra, exponent, cancelled) {
+                        let preview_limit = spare_total.saturating_sub(self.retained_bytes());
+                        match rank.is_independent_with(&extra, exponent, preview_limit, cancelled) {
                             Ok(true) => {
                                 let norm = exponent % 65_535;
                                 let digest_need = if self.pending_digests.contains_key(&norm)
@@ -1075,7 +1088,8 @@ impl ShadowScanner {
                                 }
                             }
                             Err(Error::Cancelled) => return Err(RecoveryError::Cancelled),
-                            Ok(false) | Err(_) => {
+                            result @ (Ok(false) | Err(_)) => {
+                                self.record_preview_refusal(&result);
                                 // Track dependent candidate in parallel without stopping header
                                 // scanning, so a truncated dependent candidate cannot hide a
                                 // valid independent target row inside its claimed span.
@@ -1273,7 +1287,10 @@ impl ShadowScanner {
                 .iter()
                 .map(OwnedRecovery::exponent)
                 .collect();
-            match rank.is_independent_with(&extra, exponent, cancelled) {
+            let preview_limit = spare_total
+                .saturating_sub(self.retained_bytes())
+                .saturating_sub(data.capacity());
+            match rank.is_independent_with(&extra, exponent, preview_limit, cancelled) {
                 Ok(true) => {
                     data.drain(..data_start);
                     let mut pkt_hasher = Md5::new();
@@ -1294,7 +1311,8 @@ impl ShadowScanner {
                     return Ok(());
                 }
                 Err(Error::Cancelled) => return Err(RecoveryError::Cancelled),
-                Ok(false) | Err(_) => {
+                result @ (Ok(false) | Err(_)) => {
+                    self.record_preview_refusal(&result);
                     let avail = spare_total
                         .saturating_sub(self.retained_bytes())
                         .saturating_sub(data.capacity());

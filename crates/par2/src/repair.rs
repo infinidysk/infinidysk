@@ -559,11 +559,13 @@ impl<'a> Rank<'a> {
     }
 
     /// `true` when `exponent` is linearly independent of `self` plus `extra` exponents,
-    /// without modifying `self`.
+    /// without modifying `self`. Stores only the reduced `extra` rows, never a copy of the
+    /// basis, and refuses with [`Error::Memory`] when they need more than `limit` bytes.
     pub(crate) fn is_independent_with(
         &mut self,
         extra: &[u32],
         exponent: u32,
+        limit: usize,
         cancelled: &impl Fn() -> bool,
     ) -> Result<bool, Error> {
         if extra.is_empty() {
@@ -572,16 +574,67 @@ impl<'a> Rank<'a> {
         if self.full() {
             return Ok(false);
         }
-        let mut temp = Self {
-            missing: self.missing,
-            basis: self.basis.clone(),
-            scratch: self.scratch.clone(),
-            pivots: self.pivots.clone(),
-        };
-        for &e in extra {
-            temp.add_exponent(e, cancelled)?;
+        let count = self.missing.len();
+        let rows = extra.len().min(count - self.pivots.len());
+        let required = Self::preview_bytes(count, rows).ok_or(Error::Memory {
+            required: usize::MAX,
+            limit,
+        })?;
+        if required > limit {
+            return Err(Error::Memory { required, limit });
         }
-        temp.is_independent(exponent, cancelled)
+        // `preview_bytes` checked `rows * count`, and at most `rows` rows are pushed below.
+        let mut extra_basis: Vec<u16> = reserved(rows * count)?;
+        let mut extra_pivots: Vec<usize> = reserved(rows)?;
+        for &e in extra {
+            if self.pivots.len() + extra_pivots.len() == count {
+                return Ok(false);
+            }
+            if let Some(pivot) = self.reduce_past(&extra_basis, &extra_pivots, e, cancelled)? {
+                let inverse = FIELD.inverse(self.scratch[pivot]);
+                extra_basis.extend(self.scratch.iter().map(|&value| FIELD.mul(value, inverse)));
+                extra_pivots.push(pivot);
+            }
+        }
+        if self.pivots.len() + extra_pivots.len() == count {
+            return Ok(false);
+        }
+        Ok(self
+            .reduce_past(&extra_basis, &extra_pivots, exponent, cancelled)?
+            .is_some())
+    }
+
+    /// Heap bytes [`Self::is_independent_with`] allocates for `rows` extra rows.
+    fn preview_bytes(count: usize, rows: usize) -> Option<usize> {
+        rows.checked_mul(count)?
+            .checked_mul(size_of::<u16>())?
+            .checked_add(rows.checked_mul(size_of::<usize>())?)
+    }
+
+    /// Loads `exponent` into `scratch` and reduces it against the basis.
+    fn load_and_eliminate(
+        &mut self,
+        exponent: u32,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(), Error> {
+        for (entry, &input) in self.scratch.iter_mut().zip(self.missing) {
+            *entry = FIELD.pow(FIELD.constants[input], exponent);
+        }
+        eliminate(&mut self.scratch, &self.basis, &self.pivots, cancelled)
+    }
+
+    /// Like [`Self::reduce`], then also against `extra_basis` rows, which must already be
+    /// reduced against the basis and against each earlier extra row.
+    fn reduce_past(
+        &mut self,
+        extra_basis: &[u16],
+        extra_pivots: &[usize],
+        exponent: u32,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Option<usize>, Error> {
+        self.load_and_eliminate(exponent, cancelled)?;
+        eliminate(&mut self.scratch, extra_basis, extra_pivots, cancelled)?;
+        Ok(self.scratch.iter().position(|&value| value != 0))
     }
 
     fn reduce(
@@ -589,20 +642,10 @@ impl<'a> Rank<'a> {
         exponent: u32,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Option<usize>, Error> {
-        let count = self.missing.len();
         if self.full() {
             return Ok(None);
         }
-        for (entry, &input) in self.scratch.iter_mut().zip(self.missing) {
-            *entry = FIELD.pow(FIELD.constants[input], exponent);
-        }
-        for (row, &pivot) in self.pivots.iter().enumerate() {
-            check_cancel(cancelled)?;
-            let coefficient = self.scratch[pivot];
-            for column in pivot..count {
-                self.scratch[column] ^= FIELD.mul(coefficient, self.basis[row * count + column]);
-            }
-        }
+        self.load_and_eliminate(exponent, cancelled)?;
         Ok(self.scratch.iter().position(|&value| value != 0))
     }
 
@@ -624,6 +667,24 @@ impl<'a> Rank<'a> {
         self.pivots.push(pivot);
         Ok(true)
     }
+}
+
+/// Reduces `scratch` against echelon rows `basis` with first nonzero columns `pivots`.
+fn eliminate(
+    scratch: &mut [u16],
+    basis: &[u16],
+    pivots: &[usize],
+    cancelled: &impl Fn() -> bool,
+) -> Result<(), Error> {
+    let count = scratch.len();
+    for (row, &pivot) in pivots.iter().enumerate() {
+        check_cancel(cancelled)?;
+        let coefficient = scratch[pivot];
+        for column in pivot..count {
+            scratch[column] ^= FIELD.mul(coefficient, basis[row * count + column]);
+        }
+    }
+    Ok(())
 }
 
 fn invert_exponents(
@@ -693,5 +754,57 @@ mod tests {
         assert!(!rank.full());
         assert!(rank.add_exponent(1, &never).expect("never cancelled"));
         assert!(rank.full());
+    }
+
+    #[test]
+    fn independence_preview_matches_a_rank_with_the_extra_rows_added() {
+        let missing = [0, 1, 5, 7];
+        let never = || false;
+        let extras: &[&[u32]] = &[&[1], &[1, 13_107], &[1, 2], &[1, 2, 3]];
+        for &extra in extras {
+            let mut rank = Rank::new(&missing).expect("missing indices are sorted and in range");
+            rank.add_exponent(0, &never).expect("never cancelled");
+            for exponent in 0..64 {
+                let mut expected =
+                    Rank::new(&missing).expect("missing indices are sorted and in range");
+                expected.add_exponent(0, &never).expect("never cancelled");
+                for &e in extra {
+                    expected.add_exponent(e, &never).expect("never cancelled");
+                }
+                let want = expected
+                    .is_independent(exponent, &never)
+                    .expect("never cancelled");
+                let got = rank
+                    .is_independent_with(extra, exponent, usize::MAX, &never)
+                    .expect("unlimited preview");
+                assert_eq!(got, want, "extra {extra:?}, exponent {exponent}");
+            }
+            assert_eq!(
+                rank.pivots.len(),
+                1,
+                "the preview leaves the basis unchanged"
+            );
+        }
+    }
+
+    #[test]
+    fn independence_preview_refuses_rows_over_the_limit() {
+        let missing = [0, 1, 5, 7];
+        let never = || false;
+        let mut rank = Rank::new(&missing).expect("missing indices are sorted and in range");
+        rank.add_exponent(0, &never).expect("never cancelled");
+        let required = Rank::preview_bytes(missing.len(), 2).expect("small preview");
+        assert_eq!(
+            rank.is_independent_with(&[1, 2], 3, required - 1, &never),
+            Err(super::Error::Memory {
+                required,
+                limit: required - 1,
+            })
+        );
+        assert_eq!(
+            rank.is_independent_with(&[1, 2], 3, required, &never),
+            Ok(true)
+        );
+        assert_eq!(rank.is_independent_with(&[], 1, 0, &never), Ok(true));
     }
 }
