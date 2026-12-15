@@ -3302,8 +3302,32 @@ mod tests {
     /// `database`. Preserves supported SSL modes and `PGPORT`/`PGSSLMODE` fallbacks
     /// (defaulting to Npgsql's `Prefer` when unset) and rejects unsupported certificate or
     /// connection overrides without leaking credentials.
+    ///
+    /// A URL without a password takes the one `SQLx` resolves for `database` from
+    /// `PGPASSWORD`, `PGPASSFILE` or `~/.pgpass`, so the importer authenticates exactly
+    /// like `SQLx` does when it creates the fixture. A URL password still wins.
     fn npgsql_connection_string(url: &str, database: &str) -> Result<String, String> {
-        npgsql_connection_string_with(url, database, |key| std::env::var(key).ok())
+        use std::str::FromStr as _;
+
+        use sqlx::ConnectOptions as _;
+
+        let mut parsed = reqwest::Url::parse(url)
+            .map_err(|_| "INFINIDYSK_TEST_POSTGRES_URL is not a valid PostgreSQL URL".to_owned())?;
+        if parsed.password().is_none() {
+            let target = crate::database::test_postgres_url(url, database);
+            let resolved = sqlx::postgres::PgConnectOptions::from_str(&target)
+                .map_err(|_| {
+                    "INFINIDYSK_TEST_POSTGRES_URL is not a valid PostgreSQL URL".to_owned()
+                })?
+                .to_url_lossy();
+            if let Some(password) = resolved.password() {
+                // Already percent-encoded by SQLx; the translation below decodes it once.
+                parsed.set_password(Some(password)).map_err(|()| {
+                    "1.x PostgreSQL import test requires a TCP host in the URL".to_owned()
+                })?;
+            }
+        }
+        npgsql_connection_string_with(parsed.as_str(), database, |key| std::env::var(key).ok())
     }
 
     fn npgsql_connection_string_with(
@@ -3472,53 +3496,6 @@ mod tests {
         Some((admin, admin_url, name, connection))
     }
 
-    /// `pairs` plus the process's `PGPASSWORD` and the password files `SQLx` would read,
-    /// so the importer authenticates like `SQLx` does when the test URL has no password. A
-    /// URL password still wins: the connection string's `Password` key comes first in the
-    /// importer.
-    ///
-    /// `SQLx` reads `PGPASSFILE` first and falls back to `~/.pgpass` when that file is
-    /// missing, unreadable or has no matching line. The importer reads one file, so both
-    /// are copied, in that order, into one file in `dir`: the first matching line wins in
-    /// both. The file goes in as `PGPASSFILE`, never as `HOME`: `HOME` would also turn on
-    /// the importer's default `~/.postgresql` client certificate, which `SQLx` does not use.
-    fn vars_with_pg_auth(dir: &std::path::Path, pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-
-        let mut out = vars(pairs);
-        if let Ok(value) = std::env::var("PGPASSWORD") {
-            out.push(("PGPASSWORD".to_owned(), value));
-        }
-        let files = [
-            std::env::var_os("PGPASSFILE").map(std::path::PathBuf::from),
-            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".pgpass")),
-        ];
-        let mut combined = String::new();
-        for text in files
-            .into_iter()
-            .flatten()
-            .filter_map(|path| std::fs::read_to_string(path).ok())
-        {
-            combined.push_str(text.trim_start_matches('\u{feff}'));
-            if !combined.ends_with('\n') {
-                combined.push('\n');
-            }
-        }
-        if !combined.is_empty() {
-            let path = dir.join("test.pgpass");
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-                .and_then(|mut file| file.write_all(combined.as_bytes()))
-                .unwrap();
-            out.push(("PGPASSFILE".to_owned(), path.display().to_string()));
-        }
-        out
-    }
-
     async fn drop_databases(admin: sqlx::PgPool, names: &[&str]) {
         for database in names {
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -3540,14 +3517,11 @@ mod tests {
         let dir = v1_dir();
         // The cache folder this import checks; a 1.x mount at /config/cache does not hold it.
         let cache = dir.join("cache").display().to_string();
-        let vars = vars_with_pg_auth(
-            &dir,
-            &[
-                ("DATABASE_PROVIDER", "postgres"),
-                ("DATABASE_CONNECTION_STRING", &connection),
-                ("MOUNT_DIR", "/config/cache"),
-            ],
-        );
+        let vars = vars(&[
+            ("DATABASE_PROVIDER", "postgres"),
+            ("DATABASE_CONNECTION_STRING", &connection),
+            ("MOUNT_DIR", "/config/cache"),
+        ]);
         let target = format!("infinidysk_test_{}", uuid::Uuid::new_v4().simple());
         let target_url = crate::database::test_postgres_url(&admin_url, &target);
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {target}")))
@@ -3636,13 +3610,10 @@ mod tests {
             };
             let dir = v1_dir();
             let cache = dir.join("cache").display().to_string();
-            let vars = vars_with_pg_auth(
-                &dir,
-                &[
-                    ("DATABASE_PROVIDER", "postgres"),
-                    ("DATABASE_CONNECTION_STRING", &connection),
-                ],
-            );
+            let vars = vars(&[
+                ("DATABASE_PROVIDER", "postgres"),
+                ("DATABASE_CONNECTION_STRING", &connection),
+            ]);
             let db = Db::connect("sqlite::memory:").await.unwrap();
             let review = || async {
                 let config: HashMap<String, String> =
