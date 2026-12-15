@@ -60,6 +60,14 @@ impl Db {
         Ok(())
     }
 
+    /// A rebuilt request finished on the current layout.
+    pub async fn clear_cache_pin_failure(&self, item: ItemId) -> Result<(), Error> {
+        let _writing = self.write_permit().await;
+        on!(self, pool => sqlx::query("UPDATE cache_pins SET failed = FALSE WHERE item_id = $1 AND failed")
+            .bind(item.0).execute(pool).await?.rows_affected());
+        Ok(())
+    }
+
     pub async fn remove_cache_pin(&self, item: ItemId, source: &str) -> Result<(), Error> {
         let _writing = self.write_permit().await;
         on!(self, pool => sqlx::query("DELETE FROM cache_pins WHERE item_id = $1 AND source = $2")
@@ -100,6 +108,9 @@ mod tests {
         assert!(db.save_cache_pin(id, "app", Some(5), rev).await.unwrap());
         db.fail_cache_pin(id).await.unwrap();
         assert!(db.cache_pins(0).await.unwrap().iter().all(|p| p.failed));
+        db.clear_cache_pin_failure(id).await.unwrap();
+        assert!(db.cache_pins(0).await.unwrap().iter().all(|p| !p.failed));
+        db.fail_cache_pin(id).await.unwrap();
         assert!(db.save_cache_pin(id, "app", Some(10), rev).await.unwrap());
         let live = db.cache_pins(5).await.unwrap();
         assert_eq!(live.len(), 2);

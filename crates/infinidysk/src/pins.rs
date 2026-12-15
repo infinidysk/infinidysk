@@ -315,7 +315,14 @@ impl Pins {
         let last = job.ready + 1 == job.articles.len();
         let result = if result.is_ok() && last {
             match admin.vfs.db().item_meta_generation(id).await {
-                Ok(Some(r)) if Some(r) == job.revision => Ok(()),
+                // A rebuilt layout recovers a saved failure. Clear it so a
+                // restart restores the request as active.
+                Ok(Some(r)) if Some(r) == job.revision => admin
+                    .vfs
+                    .db()
+                    .clear_cache_pin_failure(id)
+                    .await
+                    .map_err(|_| PinError::Unavailable),
                 Ok(_) => {
                     job.reason = Some("File metadata changed. Retry the pin.");
                     job.retry = None;
