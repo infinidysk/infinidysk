@@ -1774,6 +1774,9 @@ impl Library {
         loop {
             // A late import may have changed a file ID or added an owner
             // since we took the snapshot. Check both current and saved paths.
+            // ponytail: read before the folder gate, and Arr owner writes do not
+            // take that gate, so an owner recorded during the wait is missed.
+            // Ordering webhook and reconcile owner writes with the gate closes it.
             let source_owned = c.state == MOVED
                 && db
                     .item_owners(c.item)
