@@ -1874,18 +1874,31 @@ async fn fetch(
     } else {
         let resend = progress.clone();
         let body = request(client, source, id, &priority, expect, probe, progress).await;
+        // A clipped tail explicitly asks for a prefix. In strict mode use only
+        // bytes verified at that offset, never a fallback copy or padding.
+        let strict_prefix = strict
+            && !segment.trusted
+            && expect.is_some_and(|e| {
+                e.min_len != 0 && u64::from(e.min_len) == segment.size && e.max_len == u32::MAX
+            });
         match body {
+            Ok((mut data, from_provider)) if strict_prefix => {
+                data.truncate(size);
+                Ok((data, false, from_provider))
+            }
             // No provider has a copy that fits an untrusted guess: play one as posted.
-            Err(error) if !segment.trusted && !hole.speculative => match &*error {
-                Error::Placement(placement) => {
-                    unresolved(segment, hole, expect, placement);
-                    hole.expect.set(None);
-                    request(client, source, id, &priority, None, probe, resend)
-                        .await
-                        .map(|(data, from_provider)| (data, true, from_provider))
+            Err(error) if !strict_prefix && !segment.trusted && !hole.speculative => {
+                match &*error {
+                    Error::Placement(placement) => {
+                        unresolved(segment, hole, expect, placement);
+                        hole.expect.set(None);
+                        request(client, source, id, &priority, None, probe, resend)
+                            .await
+                            .map(|(data, from_provider)| (data, true, from_provider))
+                    }
+                    _ => Err(error),
                 }
-                _ => Err(error),
-            },
+            }
             body => body.map(|(data, from_provider)| (data, false, from_provider)),
         }
     };

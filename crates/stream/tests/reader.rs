@@ -3438,3 +3438,41 @@ fn assert_retained_prefetch_was_not_hedged(trace: &Trace) {
         "retained prefetch stalled on the ended head's gate"
     );
 }
+
+#[tokio::test]
+async fn strict_tail_reads_only_a_verified_prefix_at_the_requested_offset() {
+    let corpus = Corpus::generate(1025, 1, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (client, _) = setup(&corpus, &server);
+    for cache in [None, Some(Arc::new(Cache::new(true, 1 << 20)))] {
+        for (size, expect, valid) in [
+            (7, Expect::at_least(0, 7), true),
+            (7, Expect::at_least(1, 7), false),
+            (7, Expect::exact(0, 7), false),
+            (7, Expect::at(0), false),
+            (16_385, Expect::at_least(0, 16_385), false),
+        ] {
+            let layout = Arc::new(Layout::new(vec![Segment {
+                message_id: corpus.articles[0].message_id.clone(),
+                size,
+                expect: Some(expect),
+                trusted: false,
+            }]));
+            let mut reader = SegmentReader::new(Arc::clone(&client), layout, 1).with_strict();
+            if let Some(cache) = &cache {
+                reader = reader.with_cache(Arc::clone(cache));
+            }
+            let mut got = Vec::new();
+            let result = reader.read_to_end(&mut got).await;
+            if valid {
+                assert_eq!(result.unwrap(), 7);
+                assert_eq!(&got, &corpus.data[..7]);
+            } else {
+                assert!(result.is_err(), "{expect:?}");
+                assert_eq!(got, [] as [u8; 0]);
+            }
+        }
+    }
+}
