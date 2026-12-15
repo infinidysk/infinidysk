@@ -50,14 +50,38 @@ impl Config {
         if base.is_empty() {
             return Some(String::new());
         }
+        // Match the raw URI path. Accept literal RFC 3986 pchar bytes only.
         if base.split('/').any(|part| {
             matches!(part, "" | "." | "..")
                 || !part
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&b))
         }) {
             return None;
         }
         Some(format!("/{base}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn stream_prefix_accepts_literal_path_characters_only() {
+        let mut config = Config {
+            url_base: "/dp+usenet/!$&'()*,;=:@-._~/".into(),
+            ..Config::default()
+        };
+        assert_eq!(
+            config.stream_prefix().as_deref(),
+            Some("/dp+usenet/!$&'()*,;=:@-._~")
+        );
+        for base in [
+            "dp//x", "dp/.", "../dp", "dp%2Fx", "dp+x?", "dp#x", "dp x", "dp\\x",
+        ] {
+            config.url_base = base.into();
+            assert_eq!(config.stream_prefix(), None, "{base}");
+        }
     }
 }

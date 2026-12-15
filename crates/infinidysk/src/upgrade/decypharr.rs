@@ -349,6 +349,7 @@ mod tests {
         }
         let mut input: serde_json::Value =
             serde_json::from_slice(&std::fs::read(fixture.join("config.json")).unwrap()).unwrap();
+        input["url_base"] = "/dp+usenet/".into();
         input["strm"] =
             serde_json::json!({"enabled":true, "path":"/export", "secret":"sample-key"});
         std::fs::write(
@@ -374,7 +375,7 @@ mod tests {
             !cfg.values()
                 .any(|value| value.contains("sample-key") || value.contains(&sig))
         );
-        let url = format!("http://old/decypharr/stream/{}/1?s={sig}", rows[0].0);
+        let url = format!("http://old/dp+usenet/stream/{}/1?s={sig}", rows[0].0);
         assert_eq!(access.decypharr.unwrap().match_url(&url), Some(rows[0].2));
         saver.finish(std::time::Duration::from_secs(2)).await;
         std::fs::remove_dir_all(dir).unwrap();
