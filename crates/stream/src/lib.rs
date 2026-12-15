@@ -517,6 +517,8 @@ pub struct SegmentReader {
     /// Demand of the opening window head; initial read-ahead waits briefly for it to
     /// claim a connection before racing it for connections.
     head_gate: Option<Demand>,
+    /// Finish an uninterrupted read from the same copy, even if a pin recovers it.
+    continuing: Option<usize>,
     current: Option<(Buffered, Option<Held>)>,
     /// The segment read before `current`, kept outside the budget so reads that arrive
     /// slightly out of order (kernel readahead) do not reset the window.
@@ -542,9 +544,6 @@ pub struct SegmentReader {
     waiting: Option<(usize, Instant)>,
     /// When the last [`Event::Sample`] was recorded.
     sampled: Option<Instant>,
-    /// The head segment whose whole body differs from streamed bytes the reader
-    /// already took; the read fails once and the next is served from the whole body.
-    diverged: Option<usize>,
     /// Runtime the fetches run on, so a CRC observer started from `Drop` outside it
     /// can still be spawned.
     runtime: Option<Handle>,
@@ -578,6 +577,7 @@ impl SegmentReader {
             consumed: 0,
             initial,
             head_gate: None,
+            continuing: None,
             current: None,
             previous: None,
             latencies: VecDeque::with_capacity(LATENCY_SAMPLES),
@@ -595,7 +595,6 @@ impl SegmentReader {
             item: None,
             waiting: None,
             sampled: None,
-            diverged: None,
             runtime: None,
         }
     }
@@ -1115,27 +1114,35 @@ impl SegmentReader {
         self.cached_hedge_delay
     }
 
-    /// Requeues a removed head so it streams in and skips the budget, as a
-    /// fetch the reader waits on may.
-    fn refetch_head(&mut self) {
+    /// Replace just the head, keeping read-ahead. A blocking retry skips the budget.
+    fn refetch_head(
+        &mut self,
+        cx: &mut Context<'_>,
+        index: usize,
+        previous: Option<Partial>,
+    ) -> Poll<io::Result<()>> {
+        self.head = index;
         let gap_epoch = self.gap_epoch();
-        let (client, layout, cache, hole, index) = (
-            Arc::clone(&self.client),
-            Arc::clone(&self.layout),
-            self.cache.clone(),
-            self.hole(self.head, gap_epoch),
-            self.head,
-        );
+        let client = Arc::clone(&self.client);
+        let layout = Arc::clone(&self.layout);
+        let cache = self.cache.clone();
+        let hole = self.hole(index, gap_epoch);
         let wait = Some(Arc::new(Wait::default()));
         let probe = self.probe(index, wait.clone(), false);
         probe.step(Step::Queued);
-        let wanted = Arc::new(AtomicBool::new(true));
-        let (tx, rx) = mpsc::unbounded_channel();
-        let progress = Progress {
-            tx,
-            wanted: Arc::clone(&wanted),
+        let (progress, partial) = if let Some(mut old) = previous.filter(|p| !p.served.is_empty()) {
+            // Compare the replacement with every byte already delivered before serving more.
+            old.stopped = true;
+            (None, old)
+        } else {
+            let wanted = Arc::new(AtomicBool::new(true));
+            let (tx, rx) = mpsc::unbounded_channel();
+            let progress = Progress {
+                tx,
+                wanted: Arc::clone(&wanted),
+            };
+            (Some(progress), Partial::new(rx, wanted))
         };
-        let partial = Partial::new(rx, wanted);
         let expect = Arc::new(Mutex::new(None));
         let hole = Hole {
             expect: ExpectPolicy::Head(Arc::clone(&expect)),
@@ -1157,7 +1164,7 @@ impl SegmentReader {
                     source,
                     &layout.segments[index],
                     Some(&probe),
-                    Some(progress),
+                    progress,
                     &hole,
                     Mode::Stream(demand),
                 )
@@ -1183,9 +1190,11 @@ impl SegmentReader {
             blocker: Some(blocker),
             wait,
         });
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 
-    /// The head segment, from its fetch or from a hedge that beat it.
+    /// Polls the head or its hedge. The caller removes the head once either wins.
     fn poll_head(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Fetched>> {
         let now = Instant::now();
         let head = self
@@ -1219,13 +1228,7 @@ impl SegmentReader {
                     self.hedge = None;
                     self.recheck_at = None;
                     self.hedge_after = None;
-                    let mut head_partial = None;
-                    if let Some(head) = self.pending.pop_front() {
-                        head.task.abort();
-                        head_partial = head.partial;
-                    }
-                    self.diverged = diverged(head_partial.as_ref(), &(data.clone(), None, filled))
-                        .then_some(self.head);
+                    head.task.abort();
                     self.clear_head();
                     self.note(Event::HedgeWon {
                         segment: segment_id(self.head),
@@ -1247,7 +1250,6 @@ impl SegmentReader {
         if self.hedge.is_none()
             && let Some(head_err) = self.pending.front_mut().and_then(|head| head.failed.take())
         {
-            self.pending.pop_front();
             self.recheck_at = None;
             self.hedge_after = None;
             let settled = self.settle(head_err, gap_epoch);
@@ -1267,10 +1269,8 @@ impl SegmentReader {
         {
             match result.map_err(io::Error::other).and_then(|r| r) {
                 Ok((fetched, took, from_provider)) => {
-                    let head_partial = self.pending.pop_front().and_then(|head| head.partial);
                     self.drop_hedge();
                     self.clear_head();
-                    self.diverged = diverged(head_partial.as_ref(), &fetched).then_some(self.head);
                     if !fetched.2 && from_provider {
                         self.record_latency(took);
                     }
@@ -1288,14 +1288,6 @@ impl SegmentReader {
                         head.failed = Some(error);
                         return Poll::Pending;
                     }
-                    // Read-ahead that failed while nobody waited gets one fetch on demand.
-                    if first && !self.strict && is_transient(&error) {
-                        self.pending.pop_front();
-                        self.refetch_head();
-                        cx.waker().wake_by_ref();
-                        return Poll::Pending;
-                    }
-                    self.pending.pop_front();
                     self.drop_hedge();
                     let settled = self.settle(error, gap_epoch);
                     self.clear_head();
@@ -1454,8 +1446,9 @@ impl SegmentReader {
     fn poll_segment(&mut self, cx: &mut Context<'_>, index: usize) -> Poll<io::Result<()>> {
         if self.buffered(index).is_some_and(|held| {
             held.filler_epoch
-                .is_none_or(|epoch| self.gap_epoch() == epoch)
+                .is_none_or(|epoch| self.continuing == Some(index) || self.gap_epoch() == epoch)
         }) {
+            self.continuing = Some(index);
             return Poll::Ready(Ok(()));
         }
         if let Some((held, _)) = self.current.take() {
@@ -1464,11 +1457,26 @@ impl SegmentReader {
         }
         self.align(index);
         self.schedule(index);
-        let gap_epoch = self.pending[0].gap_epoch;
+        let first = !self.pending[0].waited;
         let Poll::Ready(result) = self.poll_head(cx) else {
             return Poll::Pending;
         };
+        let Fetch {
+            gap_epoch, partial, ..
+        } = self
+            .pending
+            .pop_front()
+            .expect("poll_head completed the queued head");
         self.head += 1;
+        // Retry failed read-ahead once on demand, or a stale provider failure
+        // after a pin made a new local copy available to a waiting reader.
+        if let Err(error) = &result
+            && !self.strict
+            && (first || self.gap_epoch() != gap_epoch)
+            && is_transient(error)
+        {
+            return self.refetch_head(cx, index, partial);
+        }
         // A failed segment is fetched again by the next read at this position.
         let data = result?;
         if let Some(gaps) = self.gaps.as_ref().filter(|_| !self.strict) {
@@ -1486,13 +1494,7 @@ impl SegmentReader {
                 };
                 match gaps.filled(gap_epoch, index, sizes, may_repair) {
                     Ok(true) => (),
-                    Ok(false) => {
-                        // Only the stale filler needs a new fetch. Keep the rest of read-ahead.
-                        self.head = index;
-                        self.refetch_head();
-                        cx.waker().wake_by_ref();
-                        return Poll::Pending;
-                    }
+                    Ok(false) => return self.refetch_head(cx, index, partial),
                     Err(error) => {
                         if let Some(suppressed) = gaps.log() {
                             tracing::warn!(reason = %error, suppressed, "stopping a read over too much damage");
@@ -1513,14 +1515,16 @@ impl SegmentReader {
         }
         self.note(Event::Served { segment });
         self.consumed = self.consumed.saturating_add(1);
+        let diverged = diverged(partial.as_ref(), &data);
         let segment = Buffered {
             index,
             data: data.0,
             filler_epoch: data.2.then_some(gap_epoch),
         };
         self.current = Some((segment, data.1));
+        self.continuing = Some(index);
         self.schedule(index);
-        if self.diverged.take().is_some() {
+        if diverged {
             tracing::warn!(
                 segment = index,
                 reason = "a provider's copy differs from bytes already read",
@@ -1710,9 +1714,13 @@ impl AsyncSeek for SegmentReader {
             SeekFrom::End(delta) => self.layout.len().checked_add_signed(delta),
             SeekFrom::Current(delta) => self.pos.checked_add_signed(delta),
         };
-        self.pos = pos.ok_or_else(|| {
+        let pos = pos.ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "seek before start of file")
         })?;
+        if self.pos != pos {
+            self.continuing = None;
+            self.pos = pos;
+        }
         // Release the head's blocking claim immediately if the seek leaves the head
         // segment (including EOF), while keeping `head.demand` so seeking back re-promotes.
         // Its hedge always waits in the blocking lane, so it stops too; seeking back
@@ -2211,13 +2219,17 @@ mod tests {
                 .with_cache(Arc::clone(&cache))
                 .with_gaps(Arc::clone(&gaps))
         };
+        let mut data = [0xff; 3];
+        let mut waiting = open();
+        assert!(waiting.read(&mut data).now_or_never().is_none());
+        // Complete this already blocking request with a timeout after the pin.
+        waiting.pending[0].task.abort();
         let mut paused = open();
         let delayed = paused.hole(0, paused.gap_epoch());
         let _ = gap(&layout.segments[0], &delayed, 3, &Error::NotFound);
         let mut held = open();
-        let mut data = [0; 3];
-        held.read_exact(&mut data).await.unwrap();
-        assert_eq!(data, [0; 3]);
+        held.read_exact(&mut data[..1]).await.unwrap();
+        assert_eq!(data[0], 0);
         paused.align(0);
         paused.schedule(0);
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2239,8 +2251,14 @@ mod tests {
             },
         );
         gaps.clear_playback_gaps();
+        held.read_exact(&mut data[1..]).await.unwrap();
+        assert_eq!(data, [0; 3], "finish the segment with the same copy");
         held.rewind().await.unwrap();
         held.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"abc");
+        waiting.pending[0].task =
+            tokio::spawn(async { Err(io::Error::other(Arc::new(Error::Timeout))) });
+        waiting.read_exact(&mut data).await.unwrap();
         assert_eq!(&data, b"abc");
         paused.read_exact(&mut data).await.unwrap();
         assert_eq!(&data, b"abc");
