@@ -158,6 +158,9 @@ struct RescanBudget {
     hashed_fail: usize,
     /// At least one candidate packet was skipped due to the failed-MD5 budget.
     limited: bool,
+    /// Bytes admitted shadow discards may hash, charged up front because they run in
+    /// parallel and would otherwise only be charged after they fail.
+    discard_hashed: usize,
 }
 
 impl RescanBudget {
@@ -173,6 +176,21 @@ impl RescanBudget {
             return false;
         }
         self.max_end = candidate_max_end;
+        true
+    }
+
+    /// Admits a large dependent shadow discard that may hash up to `len` bytes, keeping all
+    /// in-flight discard hashing within the same O(n) allowance as failed MD5 checks.
+    /// Uses its own counter so a refused discard never blocks an independent target row.
+    fn admit_discard(&mut self, len: usize) -> bool {
+        let budget = self
+            .max_end
+            .saturating_mul(FAILED_HASH_FACTOR)
+            .saturating_add(FAILED_HASH_SLACK);
+        if self.discard_hashed.saturating_add(len) > budget {
+            return false;
+        }
+        self.discard_hashed += len;
         true
     }
 
@@ -1099,7 +1117,9 @@ impl ShadowScanner {
                                     fed_discards = offset;
                                 }
                                 let avail = spare_total.saturating_sub(self.retained_bytes());
-                                if grow(&mut self.discards, 1, avail).is_ok() {
+                                if grow(&mut self.discards, 1, avail).is_ok()
+                                    && (!large || rescan_budget.admit_discard(pkt_len))
+                                {
                                     let pkt_md5: Id =
                                         buf[16..32].try_into().expect("16-byte slice");
                                     let mut pkt_hasher = Md5::new();
@@ -1308,7 +1328,9 @@ impl ShadowScanner {
                     let avail = spare_total
                         .saturating_sub(self.retained_bytes())
                         .saturating_sub(data.capacity());
-                    if grow(&mut self.discards, 1, avail).is_ok() {
+                    if grow(&mut self.discards, 1, avail).is_ok()
+                        && (!large || rescan_budget.admit_discard(pkt_len))
+                    {
                         let pkt_md5: Id = header68[16..32].try_into().expect("16-byte slice");
                         let mut pkt_hasher = Md5::new();
                         pkt_hasher.update(&header68[32..HEADER + 4]);
@@ -2723,6 +2745,56 @@ mod tests {
         h[8..16].copy_from_slice(&len.to_le_bytes());
         h[48..64].copy_from_slice(MAIN);
         h
+    }
+
+    #[test]
+    fn overlapping_dependent_shadow_discards_stay_within_the_rescan_budget() {
+        // Dependent target headers every 68 bytes inside a stream shorter than one slice.
+        // Unbounded, each one starts a discard that hashes to the end of the stream.
+        const SLICE: usize = 1 << 20;
+        let set = [9u8; 16];
+        let pkt_len = (HEADER + 4 + SLICE) as u64;
+        let mut header = [0u8; HEADER + 4];
+        header[..8].copy_from_slice(MAGIC);
+        header[8..16].copy_from_slice(&pkt_len.to_le_bytes());
+        header[32..48].copy_from_slice(&set);
+        header[48..64].copy_from_slice(RECOVERY);
+        let mut input = Vec::new();
+        while input.len() < 256 << 10 {
+            input.extend_from_slice(&header);
+        }
+
+        let missing = [0, 1];
+        let never = || false;
+        let mut rank = Rank::new(&missing).expect("missing indices are sorted and in range");
+        rank.add_exponent(0, &never).expect("never cancelled");
+        let mut budget = RescanBudget::default();
+        let mut shadow = ShadowScanner::default();
+        for (i, chunk) in input.chunks(RECOVERY_SCAN_CHUNK).enumerate() {
+            let fed = shadow.feed(
+                chunk,
+                i * RECOVERY_SCAN_CHUNK,
+                set,
+                SLICE,
+                Some(HEADER + 4 + SLICE),
+                &BTreeMap::new(),
+                &mut budget,
+                &mut rank,
+                usize::MAX,
+                &never,
+            );
+            assert!(fed.is_ok(), "never cancelled");
+        }
+
+        let ceiling = (input.len() + HEADER + 4 + SLICE)
+            .saturating_mul(FAILED_HASH_FACTOR)
+            .saturating_add(FAILED_HASH_SLACK);
+        assert!(budget.discard_hashed <= ceiling);
+        assert!(
+            shadow.discards.len() <= 5,
+            "{} discards in flight",
+            shadow.discards.len()
+        );
     }
 
     #[test]
