@@ -1908,7 +1908,7 @@ impl Library {
 
                 // A durable target can still be moved or replaced by another writer.
                 // Never rely on the journal alone, even when the source is gone.
-                let previous = match destination(&root, &target, &to, item, &known)? {
+                match destination(&root, &target, &to, item, &known)? {
                     // The owners point at the target and the source may be gone. Rolling
                     // back would point them at a missing path and drop the retry record.
                     Check::Missing | Check::Different
@@ -1924,24 +1924,28 @@ impl Library {
                     Check::PreviousKey(index) if state == MOVED && retained != Some(index) => {
                         return Ok(Step::PreviousKey(index));
                     }
-                    Check::PreviousKey(index) => Some(index),
-                    _ => None,
+                    Check::Same | Check::PreviousKey(_) => {}
+                }
+                let original = holds(&root, &source, &from)?;
+                // The pass read its keys when it started. The current key, a replaced
+                // key or C#'s form may have changed since, so check the target against
+                // what `/view` accepts now, just before the unlink.
+                // ponytail: no lock is held across the unlink, because a hung
+                // folder would then block `/view` or revocation; a revocation
+                // between this check and the unlink still wins the race.
+                let plays = || {
+                    io::Result::Ok(
+                        to.is_link() || plays_now(&root, &target, &to, item, &dav, &known)?,
+                    )
                 };
-                match holds(&root, &source, &from)? {
+                match original {
                     Some(true) if source_owned => {
                         Ok(Step::conflict(&target, "an Arr still owns the source"))
                     }
-                    // The key may have been revoked during the folder wait. `/view`
-                    // reads the live list, so check that one just before the unlink.
-                    // ponytail: no lock is held across the unlink, because a hung
-                    // folder would then block `/view` or revocation; a revocation
-                    // between this check and the unlink still wins the race.
-                    Some(true)
-                        if state == MOVED
-                            && previous.is_some_and(|i| !accepts(&dav, &known.keys[i])) =>
-                    {
-                        Ok(Step::conflict(&target, "the target's STRM key was revoked"))
-                    }
+                    Some(true) if state == MOVED && !plays()? => Ok(Step::conflict(
+                        &target,
+                        "the target's STRM key is no longer accepted",
+                    )),
                     Some(true) => {
                         if state == MOVED {
                             root.remove(&source, usize::MAX)?;
@@ -3089,14 +3093,31 @@ impl Check {
     }
 }
 
-/// Whether `/view` still accepts the replaced STRM `key`.
-fn accepts(dav: &WebDav, key: &str) -> bool {
-    dav.access
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .previous_strm
-        .iter()
-        .any(|(k, _)| k == key)
+/// Whether `/view` accepts the STRM at `path` now, without counting a use.
+fn plays_now(
+    root: &Root,
+    path: &Path,
+    pointer: &Pointer,
+    item: ItemId,
+    dav: &WebDav,
+    known: &Known,
+) -> io::Result<bool> {
+    let live = {
+        let access = dav.access.read().unwrap_or_else(PoisonError::into_inner);
+        // `/view` refuses every STRM without a current key.
+        let Some(current) = access.strm_key.clone() else {
+            return Ok(false);
+        };
+        Known {
+            mount_dirs: known.mount_dirs.clone(),
+            keys: std::iter::once(current)
+                .chain(access.previous_strm.iter().map(|(k, _)| k.clone()))
+                .collect(),
+            legacy: access.legacy_strm.is_some(),
+            skip: Vec::new(),
+        }
+    };
+    Ok(destination(root, path, pointer, item, &live)?.matches())
 }
 
 /// Whether `path` still holds the exact pointer. A missing path returns `None`.

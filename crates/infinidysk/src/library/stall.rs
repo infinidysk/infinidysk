@@ -933,6 +933,65 @@ async fn replay_keeps_the_source_when_the_target_key_was_revoked() {
     assert_eq!(f.library.lock().progress.problems_total, 1);
 }
 
+/// The pass reads its keys when it starts. A target `/view` stopped accepting since,
+/// because the current key changed or C#'s form was turned off, keeps the source.
+#[tokio::test]
+async fn replay_keeps_the_source_when_view_stopped_accepting_the_target() {
+    for legacy in [false, true] {
+        let f = Fixture::new().await;
+        let source = f.tv.join("a.mkv");
+        let target = f.tv.join("a.strm");
+        let item = f.link(&source);
+        let original = std::fs::read_link(&source)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let written = f.strm(item).await;
+        let text = if legacy {
+            let ids = item.ids_path();
+            let key = infinidysk_webdav::legacy_strm_key("key", &ids);
+            format!("http://x/view/{ids}?downloadKey={key}")
+        } else {
+            written.clone()
+        };
+        std::fs::write(&target, &text).unwrap();
+        let row = Conversion {
+            source: source.display().to_string(),
+            target: target.display().to_string(),
+            item,
+            state: super::MOVED,
+            from_link: true,
+            to_link: false,
+            original,
+            written,
+            owners: "[]".into(),
+            reason: None,
+        };
+        f.db.put_conversion(&row).await.unwrap();
+        if legacy {
+            f.library.parts.dav.access.write().unwrap().legacy_strm = Some(Arc::default());
+        }
+        let mut pass = f.pass().await;
+        {
+            let mut access = f.library.parts.dav.access.write().unwrap();
+            if legacy {
+                access.legacy_strm = None;
+            } else {
+                access.strm_key = Some("other".to_owned());
+            }
+        }
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let replay = f
+            .library
+            .finish_unfinished(&mut pass, &mut None, &cancel)
+            .await;
+        assert!(matches!(replay, Ok(false)), "legacy: {legacy}");
+        assert!(source.is_symlink(), "legacy: {legacy}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
+        assert_eq!(f.library.lock().progress.problems_total, 1);
+    }
+}
+
 #[tokio::test]
 async fn a_conflict_skips_the_walk_and_late_import_and_keeps_the_old_key() {
     let f = Fixture::new().await;
