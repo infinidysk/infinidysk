@@ -882,7 +882,9 @@ impl ShadowScanner {
         if self.discards.is_empty() || chunk.is_empty() {
             return;
         }
+        // `retained_bytes` no longer sees the taken vector or `kept`, so charge both here.
         let active = std::mem::take(&mut self.discards);
+        let active_bytes = active.capacity() * size_of::<ShadowDiscard>();
         let mut kept = Vec::new();
         for mut discard in active {
             let take = chunk.len().min(discard.remaining);
@@ -894,11 +896,12 @@ impl ShadowScanner {
                 kept.push(discard);
             } else if <[u8; 16]>::from(discard.pkt_hasher.finalize()) == discard.pkt_md5 {
                 let payload_md5: Id = discard.payload_hasher.finalize().into();
+                let discard_bytes = active_bytes + kept.capacity() * size_of::<ShadowDiscard>();
                 self.record_pending_digest(
                     discard.exponent % 65_535,
                     payload_md5,
                     existing_digests,
-                    spare_total,
+                    spare_total.saturating_sub(discard_bytes),
                 );
             } else if discard.len > SMALL_PACKET {
                 rescan_budget.record_failure(discard.len);
