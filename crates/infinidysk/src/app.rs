@@ -464,7 +464,10 @@ pub async fn serve_with(
     } = start_providers(&db, &settings, boot, &cancel).await?;
     let optimize_task = spawn_optimize(db.clone(), cancel.clone());
     let now = infinidysk_db::now_ms();
-    db.expire_cache_pins(now).await?;
+    // `cache_pins` skips expired rows and the pin monitor purges them later.
+    if let Err(error) = db.expire_cache_pins(now).await {
+        warn!(reason = %error, "could not remove expired cache pins at startup");
+    }
     let pin_rows = db.cache_pins(now).await?;
     let cache = build_cache(&tuning, &client, !pin_rows.is_empty()).await;
     let queue = Arc::new(Queue::new(db.clone(), Arc::clone(&client)));
