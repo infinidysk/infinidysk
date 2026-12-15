@@ -20,7 +20,7 @@ use super::{
     folders, holds, link_item, mount_dirs, mount_up, parse_strm, put, resolve_link, stored,
     try_stored,
 };
-use crate::config::{LibraryDir, Settings};
+use crate::config::{ConfigStore, LibraryDir, Settings};
 use crate::confined::Root;
 use crate::handoff::MAX_STRM_BYTES;
 use crate::upgrade::{
@@ -501,8 +501,13 @@ impl Library {
     }
 
     /// `completed_scan` is the wake generation and the library folders of the pass that
-    /// just finished.
-    async fn tick_compatibility(&self, now: i64, completed_scan: Option<(u64, &[LibraryDir])>) {
+    /// just finished, plus the settings the caller read before its write permit, in the
+    /// order a settings save takes them. The caller keeps that guard through retirement.
+    async fn tick_compatibility(
+        &self,
+        now: i64,
+        completed_scan: Option<(u64, &[LibraryDir], &ConfigStore)>,
+    ) {
         let _uses = ALTMOUNT_USES.lock().await;
         let _guard = self.altmount.lock().await;
         if let Some(uses) = self.parts.vfs.legacy_paths_uses() {
@@ -521,17 +526,13 @@ impl Library {
         {
             // The regular tick precedes the scan. At expiry, force a fresh pass
             // and retire only from that pass, unless another scan was requested.
-            // Keep settings saves out until retirement commits. The sweep lock
-            // serializes wake requests, but a settings writer does not take it.
-            let scanned_config = if let Some((wake_gen, dirs)) = completed_scan
-                && wake_gen == self.altmount_wake_gen.load(Ordering::Acquire)
-            {
-                let config = self.parts.config.read().await;
-                (config.settings().imports.library_dirs == dirs).then_some(config)
-            } else {
-                None
-            };
-            if self.parts.path_source == PathSource::Decypharr && scanned_config.is_none() {
+            // The caller's settings guard keeps saves out until retirement commits.
+            // The sweep lock serializes wake requests, but a settings writer does not take it.
+            let scanned = completed_scan.is_some_and(|(wake_gen, dirs, config)| {
+                wake_gen == self.altmount_wake_gen.load(Ordering::Acquire)
+                    && config.settings().imports.library_dirs == dirs
+            });
+            if self.parts.path_source == PathSource::Decypharr && !scanned {
                 self.altmount_paths_sweep
                     .store(SWEEP_UNVERIFIED, Ordering::Release);
             } else if counter
@@ -1358,9 +1359,14 @@ impl Library {
                 .clean_ms
                 .is_some_and(|clean| clean + GRACE_MS <= now)
         {
+            // Settings before the write permit, the order a settings save takes them.
+            let config = self.parts.config.read().await;
             let _writing = self.parts.db.write_permit().await;
-            self.tick_compatibility(now, Some((wake_gen, &settings.imports.library_dirs)))
-                .await;
+            self.tick_compatibility(
+                now,
+                Some((wake_gen, &settings.imports.library_dirs, &*config)),
+            )
+            .await;
         }
     }
 
@@ -2459,9 +2465,11 @@ mod tests {
         let deadline = view.retires_ms.unwrap();
         // A folder saved during the pass is not covered by it.
         let wake_gen = library.altmount_wake_gen.load(Ordering::Acquire);
+        let config = library.parts.config.read().await;
         library
-            .tick_compatibility(deadline, Some((wake_gen, &[])))
+            .tick_compatibility(deadline, Some((wake_gen, &[], &*config)))
             .await;
+        drop(config);
         assert!(h.db.has_legacy_paths().await.unwrap());
         library.tick_altmount(deadline).await;
         assert!(h.db.has_legacy_paths().await.unwrap());
