@@ -377,7 +377,13 @@ impl PointerResolver {
         })
     }
 
-    /// Maintenance already walks a canonical root and resolves each link.
+    /// Resolves a link at `path` reading `text` as the library sweep does, so a relative
+    /// link keeps the configured spelling of a mount reached through an alias.
+    pub(crate) fn resolve_link(&self, path: &Path, text: &str) -> io::Result<PathBuf> {
+        resolve_link(path, text, &self.mount_dirs)
+    }
+
+    /// The imported item a link resolved by [`Self::resolve_link`] points to.
     pub(crate) fn imported_link(&self, resolved: &Path) -> Option<ItemId> {
         self.altmount.as_ref()?.match_symlink(resolved)
     }

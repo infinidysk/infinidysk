@@ -234,7 +234,8 @@ fn read_folders(
         {
             return Err(Stop::Reason(format!("library folder {shown} is empty")));
         }
-        walk.dir(&resolved)?;
+        // Walk the configured spelling, so relative links resolve as the sweep does.
+        walk.dir(root)?;
     }
     if strm_dir.is_dir() && !roots.iter().any(|r| strm_dir.starts_with(r)) {
         walk.dir(strm_dir)?;
@@ -269,7 +270,10 @@ impl Walk<'_> {
             }
             if meta.is_symlink() {
                 let target = fs::read_link(&path).map_err(|e| failed(e, &path))?;
-                let resolved = library::normalize(&dir.join(target));
+                let resolved = self
+                    .resolver
+                    .resolve_link(&path, &target.to_string_lossy())
+                    .map_err(|e| failed(e, &path))?;
                 let imported = self.resolver.imported_link(&resolved);
                 self.pointers
                     .add_link(imported, &resolved.to_string_lossy());
@@ -456,8 +460,12 @@ mod tests {
 
         let root =
             std::env::temp_dir().join(format!("infinidysk-altmount-maint-{}", Uuid::new_v4()));
-        let library = root.join("library");
-        fs::create_dir_all(library.join("100")).unwrap();
+        // The library and the saved mount share an alias; the walk must keep its spelling.
+        let volume = root.join("volume");
+        fs::create_dir_all(volume.join("library/100")).unwrap();
+        let alias = root.join("alias");
+        symlink(&volume, &alias).unwrap();
+        let library = alias.join("library");
         let db = Db::connect("sqlite::memory:").await.unwrap();
         let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
         let link_item = Item::child(&content, "1.mkv", ItemKind::NzbFile).unwrap();
@@ -479,7 +487,7 @@ mod tests {
         let download_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let verifier = infinidysk_webdav::altmount_download_key_verifier(download_key);
         let paths_json = serde_json::to_string(&crate::upgrade::AltmountPaths {
-            mount_dir: "/mnt/altmount".to_owned(),
+            mount_dir: alias.join("old").display().to_string(),
             uses: 0,
             last_used_ms: None,
         })
@@ -503,7 +511,7 @@ mod tests {
         .unwrap();
 
         symlink(
-            "/mnt/altmount/complete/movies/100/1.mkv",
+            "../../old/complete/movies/100/1.mkv",
             library.join("100/1.mkv"),
         )
         .unwrap();
