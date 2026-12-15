@@ -252,10 +252,7 @@ impl Pins {
             let row = current[&id];
             job.path.clone_from(&row.path);
             let revision = row.meta_blob.map(BlobId).zip(row.generation);
-            if row.failed
-                && job.revision == revision
-                && job.reason.is_some()
-                && job.retry.is_none()
+            if row.failed && job.revision == revision && job.reason.is_some() && job.retry.is_none()
             {
                 // The saved failure still applies to this revision. A
                 // visibility change alone keeps the job and its matching
