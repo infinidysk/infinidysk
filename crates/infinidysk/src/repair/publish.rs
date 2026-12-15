@@ -153,10 +153,15 @@ impl Publisher {
         anyhow::ensure!(!stopped.is_cancelled(), "repair stopped before publication");
 
         let (paused, publication) = loop {
-            if let Some(claim) = self.claim
-                && self.repairs.db.par2_cancelled(claim).await?
-            {
-                return Err(refused());
+            // No COMMIT has started, so a stop may drop a SELECT waiting on a lock.
+            if let Some(claim) = self.claim {
+                let cancelled = tokio::select! {
+                    cancelled = self.repairs.db.par2_cancelled(claim) => cancelled?,
+                    () = stopped.cancelled() => return Err(refused()),
+                };
+                if cancelled {
+                    return Err(refused());
+                }
             }
             // Drain old health/import observations before taking any item writers.
             let paused = tokio::select! {
