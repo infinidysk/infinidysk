@@ -3628,7 +3628,7 @@ async fn cache_pin_serves_offline_after_restart_and_releases_only_the_last_sourc
             .await
             .unwrap()
     );
-    db.fail_cache_pin(exact_id).await.unwrap();
+    db.fail_cache_pin(exact_id, revision).await.unwrap();
     drop(db);
     let (addr, cancel, server, _) = launch_at(path, None, [], false).await;
     wait_ready(addr, &pin).await;

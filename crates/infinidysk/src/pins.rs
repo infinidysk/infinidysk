@@ -320,7 +320,7 @@ impl Pins {
                 Ok(Some(r)) if Some(r) == job.revision => admin
                     .vfs
                     .db()
-                    .clear_cache_pin_failure(id)
+                    .clear_cache_pin_failure(id, r)
                     .await
                     .map_err(|_| PinError::Unavailable),
                 Ok(_) => {
@@ -374,7 +374,8 @@ impl Pins {
                         | PinError::Conflict
                         | PinError::Placement(_)
                         | PinError::Capacity { disk: false, .. }
-                ) && admin.vfs.db().fail_cache_pin(id).await.is_ok()
+                ) && let Some(revision) = job.revision
+                    && admin.vfs.db().fail_cache_pin(id, revision).await.is_ok()
                 {
                     if let Some(lease) = &mut job.lease {
                         lease.release_missing();

@@ -18,8 +18,9 @@ pub struct CachePin {
 
 impl Db {
     pub async fn cache_pins(&self, now: i64) -> Result<Vec<CachePin>, Error> {
-        let sql = "SELECT p.item_id, p.source, p.expires_at, p.failed, i.path, i.meta_blob, \
-                   b.generation, (i.health_state = $1) AS hidden FROM cache_pins p \
+        let sql = "SELECT p.item_id, p.source, p.expires_at, \
+                   COALESCE(p.failed_blob = i.meta_blob AND p.failed_generation = b.generation, \
+                   FALSE) AS failed, i.path, i.meta_blob, b.generation, (i.health_state = $1) AS hidden FROM cache_pins p \
                    JOIN items i ON p.item_id = i.id LEFT JOIN blobs b ON b.id = i.meta_blob \
                    WHERE p.expires_at IS NULL OR p.expires_at > $2 ORDER BY p.item_id, p.source";
         Ok(on!(self, pool => sqlx::query_as(sql)
@@ -45,7 +46,8 @@ impl Db {
                 .bind(revision.0.0).bind(revision.1).bind(HealthState::Hidden as i16)
                 .execute(&mut *tx).await?.rows_affected() != 0;
             if saved {
-                sqlx::query("UPDATE cache_pins SET failed = FALSE WHERE item_id = $1 AND failed")
+                sqlx::query("UPDATE cache_pins SET failed_blob = NULL, failed_generation = NULL \
+                             WHERE item_id = $1 AND failed_blob IS NOT NULL")
                     .bind(item.0).execute(&mut *tx).await?;
             }
             tx.commit().await?;
@@ -53,18 +55,27 @@ impl Db {
         }))
     }
 
-    pub async fn fail_cache_pin(&self, item: ItemId) -> Result<(), Error> {
+    /// The failure applies only while the file stays at `revision`.
+    pub async fn fail_cache_pin(&self, item: ItemId, revision: (BlobId, i64)) -> Result<(), Error> {
         let _writing = self.write_permit().await;
-        on!(self, pool => sqlx::query("UPDATE cache_pins SET failed = TRUE WHERE item_id = $1")
-            .bind(item.0).execute(pool).await?.rows_affected());
+        let sql =
+            "UPDATE cache_pins SET failed_blob = $2, failed_generation = $3 WHERE item_id = $1";
+        on!(self, pool => sqlx::query(sql).bind(item.0).bind(revision.0.0).bind(revision.1)
+            .execute(pool).await?.rows_affected());
         Ok(())
     }
 
-    /// A rebuilt request finished on the current layout.
-    pub async fn clear_cache_pin_failure(&self, item: ItemId) -> Result<(), Error> {
+    /// A rebuilt request finished on `revision`.
+    pub async fn clear_cache_pin_failure(
+        &self,
+        item: ItemId,
+        revision: (BlobId, i64),
+    ) -> Result<(), Error> {
         let _writing = self.write_permit().await;
-        on!(self, pool => sqlx::query("UPDATE cache_pins SET failed = FALSE WHERE item_id = $1 AND failed")
-            .bind(item.0).execute(pool).await?.rows_affected());
+        let sql = "UPDATE cache_pins SET failed_blob = NULL, failed_generation = NULL \
+                   WHERE item_id = $1 AND failed_blob = $2 AND failed_generation = $3";
+        on!(self, pool => sqlx::query(sql).bind(item.0).bind(revision.0.0).bind(revision.1)
+            .execute(pool).await?.rows_affected());
         Ok(())
     }
 
@@ -106,11 +117,25 @@ mod tests {
         );
         assert!(db.save_cache_pin(id, "manual", None, rev).await.unwrap());
         assert!(db.save_cache_pin(id, "app", Some(5), rev).await.unwrap());
-        db.fail_cache_pin(id).await.unwrap();
+        db.fail_cache_pin(id, rev).await.unwrap();
         assert!(db.cache_pins(0).await.unwrap().iter().all(|p| p.failed));
-        db.clear_cache_pin_failure(id).await.unwrap();
+        db.clear_cache_pin_failure(id, (rev.0, rev.1 + 1))
+            .await
+            .unwrap();
+        assert!(
+            db.cache_pins(0).await.unwrap().iter().all(|p| p.failed),
+            "another revision's recovery keeps the failure"
+        );
+        db.clear_cache_pin_failure(id, rev).await.unwrap();
         assert!(db.cache_pins(0).await.unwrap().iter().all(|p| !p.failed));
-        db.fail_cache_pin(id).await.unwrap();
+        db.fail_cache_pin(id, rev).await.unwrap();
+        db.update_blob(blob, b"repaired").await.unwrap();
+        assert!(
+            db.cache_pins(0).await.unwrap().iter().all(|p| !p.failed),
+            "a failure applies only to the revision that failed"
+        );
+        let rev = db.item_meta_generation(id).await.unwrap().unwrap();
+        db.fail_cache_pin(id, rev).await.unwrap();
         assert!(db.save_cache_pin(id, "app", Some(10), rev).await.unwrap());
         let live = db.cache_pins(5).await.unwrap();
         assert_eq!(live.len(), 2);
