@@ -10,14 +10,22 @@ use infinidysk_nntp::patch::Durable;
 use infinidysk_vfs::{Vfs, WriteLease};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use super::Repairs;
+
+/// Only admission conflicts yield an attempt. Storage errors must still count.
+#[derive(Debug, thiserror::Error)]
+#[error("waiting for a previous FUSE refresh")]
+pub(super) struct RefreshBusy;
 
 #[derive(Clone)]
 pub struct Publisher {
     pub(super) claim: Option<infinidysk_db::repair_jobs::Claim>,
+    tasks: TaskTracker,
+    pub(super) shutdown: CancellationToken,
     repairs: Arc<Repairs>,
-    vfs: Arc<Vfs>,
+    pub(super) vfs: Arc<Vfs>,
     #[cfg(target_os = "linux")]
     mount: Option<Arc<infinidysk_mount::Invalidator>>,
 }
@@ -37,6 +45,8 @@ impl Publisher {
         );
         Ok(Self {
             claim: None,
+            tasks: TaskTracker::new(),
+            shutdown: CancellationToken::new(),
             repairs,
             vfs,
             #[cfg(target_os = "linux")]
@@ -49,6 +59,13 @@ impl Publisher {
     pub fn with_mount(mut self, mount: Arc<infinidysk_mount::Invalidator>) -> Self {
         self.mount = Some(mount);
         self
+    }
+
+    /// Stop retrying kernel notifications and drain admitted commits.
+    pub(super) async fn shutdown(&self) {
+        self.shutdown.cancel();
+        self.tasks.close();
+        self.tasks.wait().await;
     }
 
     /// Publish one job's repaired articles and refreshed metadata under one fence.
@@ -68,17 +85,19 @@ impl Publisher {
         );
         let (publisher, stopped) = (self.clone(), stopped.clone());
         let (settle, settled) = oneshot::channel();
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             let mut settle = Some(settle);
             let result = publisher
                 .complete(source, receipts, metadata, &stopped, &mut settle)
                 .await;
-            if let Err(error) = &result {
+            // The worker reports pre-commit failures. Report an error here only
+            // if it happened after handoff or the worker stopped listening.
+            let undelivered = match settle {
+                Some(sender) => sender.send(result).err(),
+                None => Some(result),
+            };
+            if let Some(Err(error)) = undelivered {
                 tracing::warn!(reason = %error, "repair publication did not finish");
-            }
-            if let Some(settle) = settle {
-                // The caller may have stopped waiting; the publication stands either way.
-                let _ = settle.send(result);
             }
         });
         settled
@@ -134,6 +153,16 @@ impl Publisher {
         anyhow::ensure!(!stopped.is_cancelled(), "repair stopped before publication");
 
         let (paused, publication) = loop {
+            // No COMMIT has started, so a stop may drop a SELECT waiting on a lock.
+            if let Some(claim) = self.claim {
+                let cancelled = tokio::select! {
+                    cancelled = self.repairs.db.par2_cancelled(claim) => cancelled?,
+                    () = stopped.cancelled() => return Err(refused()),
+                };
+                if cancelled {
+                    return Err(refused());
+                }
+            }
             // Drain old health/import observations before taking any item writers.
             let paused = tokio::select! {
                 paused = self.repairs.db.pause_writes() => paused,
@@ -156,6 +185,9 @@ impl Publisher {
                         () = stopped.cancelled() => return Err(refused()),
                     };
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::ResourceBusy => {
+                    return Err(RefreshBusy.into());
+                }
                 Err(error) => return Err(error.into()),
             }
         };
@@ -163,9 +195,17 @@ impl Publisher {
             writers = publication.writers() => writers,
             () = stopped.cancelled() => return Err(refused()),
         };
+        let commit = self.commit(
+            receipts,
+            &source,
+            &patches,
+            metadata.as_deref(),
+            &mut lifecycle,
+        );
         #[cfg(target_os = "linux")]
-        if let Some(mount) = &self.mount {
-            let mut native = mount.prepare(&mut writers)?;
+        if let Some(mount) = &self.mount
+            && let Some(mut native) = mount.capture(&mut writers)?
+        {
             let blocked = tokio::select! {
                 result = native.block() => result,
                 () = stopped.cancelled() => {
@@ -182,46 +222,35 @@ impl Publisher {
                 native.abort();
                 return Err(refused());
             }
-            let committed = self
-                .commit(receipts, &source, &patches, metadata.as_deref())
-                .await;
+            let committed = commit.await;
             // Writes resume once SQL settles; delivery stays fenced until invalidation.
             drop(paused);
-            // Other publications, eviction and backups do not wait for invalidation.
+            if matches!(committed, Ok(false)) {
+                native.abort();
+                return committed;
+            }
+            // A SQL error can leave the outcome uncertain. Reconcile those
+            // writes too, independent of a caller cancelling after COMMIT.
+            let refresh = native.finish(&publication, &self.shutdown);
+            // Serialize manual restarts with registration, never with kernel I/O.
             drop(lifecycle);
-            // Report the SQL result before invalidation. Only these items' writers wait for
-            // it, so their old bytes stay fenced; shutdown drops this task and them.
-            let mut committed = Some(committed);
-            if let (Some(settle), Some(committed)) = (settle.take(), committed.take()) {
+            if let Some(settle) = settle.take() {
                 let _ = settle.send(committed);
             }
-            // An uncertain COMMIT may be visible. Reconcile delivery even on SQL errors.
-            let mut result = native.apply().await;
-            if let Err(error) = &result {
-                tracing::warn!(reason = %error, "repair publication is waiting for FUSE invalidation");
-            }
-            while result.is_err() {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                result = match mount.prepare(&mut writers) {
-                    Ok(plan) => plan.apply().await,
-                    Err(error) => Err(error),
-                };
-            }
-            // Wake affected new opens only after every old delivery has retired.
-            drop(writers);
-            drop(publication);
-            // `None`: the result was already reported above.
-            return committed.unwrap_or(Ok(true));
+            refresh?.await?;
+            return Ok(true);
         }
         // The last point that may refuse. From here on the caller observes the result.
         anyhow::ensure!(!stopped.is_cancelled(), "repair stopped before publication");
         let armed = WriteLease::arm(&mut writers);
-        let committed = self
-            .commit(receipts, &source, &patches, metadata.as_deref())
-            .await;
+        let committed = commit.await;
         drop(paused);
         drop(lifecycle);
-        armed.retire()?.acknowledge_after(async { Ok(()) }).await?;
+        if matches!(committed, Ok(false)) {
+            armed.abort();
+        } else {
+            armed.retire()?.acknowledge_after(async { Ok(()) }).await?;
+        }
         drop(writers);
         drop(publication);
         committed
@@ -235,24 +264,24 @@ impl Publisher {
         source: &Source,
         patches: &[Patch],
         metadata: Option<&[u8]>,
+        published: &mut Option<infinidysk_db::repair_jobs::Claim>,
     ) -> Result<bool> {
         let db = &self.repairs.db;
-        if !patches.is_empty() || self.claim.is_some() {
+        let coverage = self.claim.filter(|_| metadata.is_some());
+        if !patches.is_empty() || coverage.is_some() {
             let replacements = receipts
                 .iter()
                 .filter_map(|receipt| receipt.replaces().map(|old| (receipt.patch().id, old)))
                 .collect();
-            return db
-                .publish_replacements(
-                    receipts,
-                    source,
-                    patches,
-                    metadata,
-                    replacements,
-                    self.claim,
-                )
+            let committed = db
+                .publish_replacements(receipts, source, patches, metadata, replacements, coverage)
                 .await
                 .context("repair references could not be published");
+            // A lost COMMIT reply can still mean the repair is visible.
+            if !matches!(committed, Ok(false)) && self.claim.is_some() {
+                *published = self.claim;
+            }
+            return committed;
         }
         let Some(metadata) = metadata else {
             return Ok(true);

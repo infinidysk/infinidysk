@@ -3845,6 +3845,7 @@ export interface components {
             /** Format: int64 */
             next_at: number;
             reason: string;
+            refresh_pending: boolean;
             state: string;
             /** Format: int64 */
             stored_bytes: number;
@@ -3872,6 +3873,11 @@ export interface components {
         };
         Par2Status: {
             enabled: boolean;
+            /**
+             * @description A saved repair still waits for the FUSE mount to refresh, even when
+             *     `repair` is absent because its coverage is stale. Repairs wait for it.
+             */
+            refresh_pending: boolean;
             repair?: components["schemas"]["Par2Job"] | null;
             verification?: components["schemas"]["Par2Job"] | null;
         };
