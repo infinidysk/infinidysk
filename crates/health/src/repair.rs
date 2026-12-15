@@ -1021,23 +1021,31 @@ impl Health {
     /// This fallback never records an import.
     fn category_fallback(&self, item: &Item) -> Option<Lookup> {
         let folder = item.path.strip_prefix("/content/")?.split_once('/')?.0;
-        let mut waiting = None;
+        let mut failure = None;
         for arr in self.arr.borrow().iter().filter(|a| a.profile.link_only()) {
             match (self.category_owner)(arr, folder) {
-                Some(true) => {
+                crate::CategoryMatch::Owned => {
                     return Some(Lookup::Unrepairable(format!(
                         "{} uses this category but cannot be asked for a replacement",
                         arr.name
                     )));
                 }
-                Some(false) => {}
-                None => waiting = Some(arr.name.clone()),
+                crate::CategoryMatch::Other => {}
+                crate::CategoryMatch::Pending => {
+                    failure.get_or_insert_with(|| Lookup::Failed {
+                        message: format!("waiting to check {} category ownership", arr.name),
+                        transient: true,
+                    });
+                }
+                crate::CategoryMatch::Failed(reason) => {
+                    failure = Some(Lookup::Failed {
+                        message: format!("{} discovery failed: {reason}", arr.name),
+                        transient: false,
+                    });
+                }
             }
         }
-        waiting.map(|name| Lookup::Failed {
-            message: format!("waiting for {name} category discovery"),
-            transient: true,
-        })
+        failure
     }
 
     /// Remembers the release so the queue refuses it if the Arr grabs it again.

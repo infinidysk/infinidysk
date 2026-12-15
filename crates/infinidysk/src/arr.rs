@@ -15,6 +15,7 @@ use std::time::Duration;
 use infinidysk_arr::{self as arr, Arr, Profile, SabClient};
 use infinidysk_core::media::{self, Kind};
 use infinidysk_db::{Change, Db, Item, ListingChange, now_ms};
+use infinidysk_health::CategoryMatch;
 use infinidysk_queue::Queue;
 use serde::Serialize;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
@@ -141,7 +142,7 @@ struct Known {
     /// `clients` may be outdated for remove unread downloads.
     checking: bool,
     version: Option<String>,
-    error: Option<String>,
+    error: Option<Arc<arr::Error>>,
     /// Enabled SAB clients, without their keys.
     clients: Vec<(SabClient, ArrBinding)>,
     webhook_url: Option<String>,
@@ -420,7 +421,7 @@ impl Discovery {
                 tracing::warn!(arr = %arr.name, reason = %error, "Arr discovery failed");
                 (
                     (!error.is_transient()).then(|| (None, Vec::new())),
-                    Some(error.to_string()),
+                    Some(Arc::new(error)),
                 )
             }
         };
@@ -681,7 +682,7 @@ impl Discovery {
                 name: k.arr.name.clone(),
                 checked_at_ms: k.checked_at_ms,
                 version: k.version.clone(),
-                error: k.error.clone(),
+                error: k.error.as_ref().map(ToString::to_string),
                 clients: k
                     .clients
                     .iter()
@@ -719,11 +720,15 @@ impl Discovery {
 
     /// Only verified clients protect downloads by category. An incomplete
     /// discovery cannot establish that a category is safe to delete from.
-    pub(crate) fn owns_folder(&self, arr: &Arr, folder: &str) -> Option<bool> {
-        let config = self.config.try_read().ok()?;
+    pub(crate) fn owns_folder(&self, arr: &Arr, folder: &str) -> CategoryMatch {
+        let Ok(config) = self.config.try_read() else {
+            return CategoryMatch::Pending;
+        };
         self.lock()
-            .get(&arr.id)?
-            .owns_folder(arr, &config.settings().sab, folder)
+            .get(&arr.id)
+            .map_or(CategoryMatch::Pending, |known| {
+                known.owns_folder(arr, &config.settings().sab, folder)
+            })
     }
 
     /// The categories that download clients of `enabled` Arrs use when they are, or may
@@ -764,13 +769,13 @@ fn unread_categories(
 }
 
 impl Known {
-    fn owns_folder(&self, arr: &Arr, sab: &crate::config::Sab, folder: &str) -> Option<bool> {
+    fn owns_folder(&self, arr: &Arr, sab: &crate::config::Sab, folder: &str) -> CategoryMatch {
         if self.arr != *arr
             || self.sab_key != sab.api_key.0
             || self.checking
             || self.checked_at_ms.is_none()
         {
-            return None;
+            return CategoryMatch::Pending;
         }
         let mut categories = Vec::new();
         for (client, binding) in &self.clients {
@@ -781,9 +786,14 @@ impl Known {
                 }
             }
         }
-        let owns =
-            protected_folders(&categories, &sab.manual_category).contains(&folder.to_lowercase());
-        (owns || self.error.is_none()).then_some(owns)
+        if protected_folders(&categories, &sab.manual_category).contains(&folder.to_lowercase()) {
+            return CategoryMatch::Owned;
+        }
+        match &self.error {
+            None => CategoryMatch::Other,
+            Some(error) if error.is_transient() => CategoryMatch::Pending,
+            Some(error) => CategoryMatch::Failed(error.to_string()),
+        }
     }
 }
 
@@ -989,22 +999,58 @@ mod tests {
                 ("*", ArrBinding::Verified),
             ],
         );
-        assert_eq!(state.owns_folder(&arr, &sab, "sports"), Some(true));
-        assert_eq!(state.owns_folder(&arr, &sab, "manual"), Some(true));
+        assert_eq!(
+            state.owns_folder(&arr, &sab, "sports"),
+            CategoryMatch::Owned
+        );
+        assert_eq!(
+            state.owns_folder(&arr, &sab, "manual"),
+            CategoryMatch::Owned
+        );
         for folder in ["separate", "masked", "unrelated"] {
-            assert_eq!(state.owns_folder(&arr, &sab, folder), Some(false));
+            assert_eq!(state.owns_folder(&arr, &sab, folder), CategoryMatch::Other);
         }
         state.clients[3].0.categories.clear();
         state.clients[3].0.uncategorized = true;
-        assert_eq!(state.owns_folder(&arr, &sab, "manual"), Some(true));
+        assert_eq!(
+            state.owns_folder(&arr, &sab, "manual"),
+            CategoryMatch::Owned
+        );
         state.checking = true;
-        assert_eq!(state.owns_folder(&arr, &sab, "unrelated"), None);
+        assert_eq!(
+            state.owns_folder(&arr, &sab, "unrelated"),
+            CategoryMatch::Pending
+        );
         state.checking = false;
-        state.error = Some("offline".into());
-        assert_eq!(state.owns_folder(&arr, &sab, "sports"), Some(true));
-        assert_eq!(state.owns_folder(&arr, &sab, "unrelated"), None);
+        state.error = Some(Arc::new(arr::Error::Rejected {
+            status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            url: arr.url.clone(),
+            reason: "offline".into(),
+        }));
+        assert_eq!(
+            state.owns_folder(&arr, &sab, "sports"),
+            CategoryMatch::Owned
+        );
+        assert_eq!(
+            state.owns_folder(&arr, &sab, "unrelated"),
+            CategoryMatch::Pending
+        );
+        let error = arr::Error::WrongApp {
+            expected: "Sportarr",
+            found: "Sonarr".into(),
+        };
+        let reason = error.to_string();
+        state.clients.clear();
+        state.error = Some(Arc::new(error));
+        assert_eq!(
+            state.owns_folder(&arr, &sab, "sports"),
+            CategoryMatch::Failed(reason)
+        );
         state.sab_key.push('x');
-        assert_eq!(state.owns_folder(&arr, &sab, "sports"), None);
+        assert_eq!(
+            state.owns_folder(&arr, &sab, "sports"),
+            CategoryMatch::Pending
+        );
     }
 
     #[test]
@@ -1067,7 +1113,7 @@ mod tests {
             ..sonarr.clone()
         };
         assert_eq!(unread_categories(&map, &[changed], "k"), None);
-        map.get_mut(&sonarr.id).unwrap().error = Some("down".to_owned());
+        map.get_mut(&sonarr.id).unwrap().error = Some(Arc::new(arr::Error::Unexpected("down")));
         assert_eq!(
             unread_categories(&map, std::slice::from_ref(&sonarr), "k"),
             None

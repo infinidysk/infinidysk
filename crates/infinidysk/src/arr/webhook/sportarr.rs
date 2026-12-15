@@ -34,14 +34,20 @@ impl Drop for Library {
 async fn sportarr(truncate: Arc<AtomicBool>) -> Arr {
     let api = Router::new()
         .route("/api/v3/system/status", get(|| async { Json(json!({"sportarrVersion":"4.1.13"})) }))
-        .route("/api/leagues", get(|| async { Json(json!([{"id":12}])) }))
+        .route("/api/leagues", get(|| async { Json(json!([{"id":11},{"id":12}])) }))
+        .route("/api/leagues/11/events", get(|| async {
+            Json(json!({"page":1,"pageSize":1000,"totalPages":0,"totalRecords":0,"records":[]}))
+        }))
         .route("/api/leagues/12/events", get(move |Query(q): Query<HashMap<String, String>>| async move {
             assert_eq!(q["showAll"], "true");
             assert_eq!(q["includeMissing"], "true");
             assert_eq!(q["pageSize"], "1000");
             let page: usize = q["page"].parse().unwrap();
             let records = match page {
-                1 => json!([{"files":[{"id":7,"filePath":"/data/a.mkv","exists":false}]}]),
+                1 => json!([{"files":[
+                    {"id":6,"filePath":"/data/blocked/a.mkv"},
+                    {"id":7,"filePath":"/data/a.mkv","exists":false}
+                ]}]),
                 2 if truncate.load(Ordering::Relaxed) => json!([]),
                 2 => json!([{"files":[{"id":8,"filePath":"/data/b.strm"}]}]),
                 _ => panic!("unexpected page"),
@@ -139,7 +145,17 @@ async fn sportarr_imports_follow_links_without_releasing_items() {
 
     deliver(&discovery, &arr, replacement).await;
     assert_eq!(db.owners(arr.id).await.unwrap().len(), 0);
-    deliver(&discovery, &arr, job).await;
+    // ENOTDIR is deterministic even as root. The delivery must leave the FIFO
+    // and still adopt the second, readable link.
+    fs::write(lib.0.join("blocked"), []).unwrap();
+    let mixed = json!({"eventType":"Download","downloadId":job.to_string(),
+        "episodeFiles":[{"path":"/data/blocked/a.mkv"},{"path":"/data/a.mkv"}]});
+    assert!(
+        discovery
+            .apply(&db, &arr, mixed.to_string().as_bytes())
+            .await
+            .is_ok()
+    );
     assert_eq!(db.owner_jobs(first.id).await.unwrap(), [(arr.id, job)]);
     db.record_owner(
         arr.id,
@@ -154,7 +170,41 @@ async fn sportarr_imports_follow_links_without_releasing_items() {
     assert_eq!(reconcile().await, [arr.id]);
     assert_eq!(db.owner_file(arr.id, first.id).await.unwrap(), None);
     truncate.store(false, Ordering::Relaxed);
-    assert_eq!(reconcile().await, Vec::<Uuid>::new());
+    // A bad pointer leaves the scan due for retry without losing other adoptions.
+    assert_eq!(discovery.reconcile(vec![arr.clone()]).await, [arr.id]);
+    assert_eq!(db.owner_file(arr.id, other.id).await.unwrap(), Some(8));
+    let backfilled = || async {
+        db.config()
+            .await
+            .unwrap()
+            .iter()
+            .any(|(key, _)| key == infinidysk_health::BACKFILLED_KEY)
+    };
+    assert!(!backfilled().await);
+    fs::remove_file(lib.0.join("blocked")).unwrap();
+    // A daily run covers the startup request for this instance only.
+    discovery.request_reconcile(arr.id);
+    let unrelated = Uuid::now_v7();
+    discovery.request_reconcile(unrelated);
+    assert_eq!(
+        discovery.reconcile(vec![arr.clone()]).await,
+        Vec::<Uuid>::new()
+    );
+    assert!(backfilled().await);
+    assert_eq!(
+        *discovery.reconcile_requests.lock().unwrap(),
+        [unrelated].into()
+    );
+    assert!(
+        discovery
+            .apply(&db, &arr, br#"{"eventType":"Rename"}"#)
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        *discovery.reconcile_requests.lock().unwrap(),
+        [unrelated, arr.id].into()
+    );
     assert_eq!(db.owner_file(arr.id, first.id).await.unwrap(), Some(7));
     assert_eq!(db.owner_file(arr.id, other.id).await.unwrap(), Some(8));
     assert_eq!(
@@ -202,9 +252,19 @@ async fn sportarr_imports_follow_links_without_releasing_items() {
             .any(|o| o.item == first.id && o.path == "/data/a.mkv")
     );
     // An upgrade can also name a different path. Ignore a path still in use.
+    fs::write(lib.0.join("blocked"), []).unwrap();
+    db.record_owner(
+        arr.id,
+        next.id,
+        Some(10),
+        "/data/blocked/old.mkv",
+        Some(replacement),
+    )
+    .await
+    .unwrap();
     let upgrade = json!({"eventType":"Download","downloadId":job.to_string(),
         "episodeFile":{"path":"/data/a.mkv"},
-        "deletedFiles":[{"path":"/data/missing.mkv"},{"path":"/data/b.strm"}]});
+        "deletedFiles":[{"path":"/data/blocked/old.mkv"},{"path":"/data/missing.mkv"},{"path":"/data/b.strm"}]});
     assert!(
         discovery
             .apply(&db, &arr, upgrade.to_string().as_bytes())
@@ -216,6 +276,7 @@ async fn sportarr_imports_follow_links_without_releasing_items() {
         Vec::<Uuid>::new()
     );
     assert!(db.item(absent.id).await.unwrap().is_some());
+    assert_eq!(db.owner_file(arr.id, next.id).await.unwrap(), Some(10));
     assert_eq!(db.owner_file(arr.id, other.id).await.unwrap(), Some(8));
 
     // Another instance cannot adopt a download that already has a recorded owner.
