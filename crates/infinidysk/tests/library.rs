@@ -30,10 +30,16 @@ async fn admin(addr: SocketAddr, method: &str, path: &str, body: &str) -> (Strin
          Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream.write_all(request.as_bytes()).await.unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).await.unwrap();
+    // A stalled response must fail the test instead of hanging it.
+    let response = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        response
+    })
+    .await
+    .unwrap();
     let (head, body) = response.split_once("\r\n\r\n").unwrap();
     let status = head.lines().next().unwrap().to_owned();
     (status, serde_json::from_str(body).unwrap_or(Value::Null))
@@ -130,6 +136,15 @@ fn link(path: &Path, target: &str) {
 
 type Server = tokio::task::JoinHandle<anyhow::Result<infinidysk::app::Exit>>;
 
+/// Waits for a cancelled server to stop, but not forever.
+async fn join(server: Server) {
+    tokio::time::timeout(Duration::from_secs(30), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 /// Serves the app on `root/infinidysk.sqlite`, its mount at `mount`, admin key `adminkey`.
 async fn boot(root: &Path, mount: &Path) -> (SocketAddr, CancellationToken, Server) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -194,7 +209,7 @@ async fn a_strm_folder_that_fails_its_check_keeps_the_preview() {
     );
 
     cancel.cancel();
-    server.await.unwrap().unwrap();
+    join(server).await;
     let _ = fs::remove_dir_all(root);
 }
 
@@ -285,7 +300,7 @@ fn freeze_child(root: &Path) {
         admin(addr, "GET", "/api/v1/library", "").await;
         println!("CHECKED");
         cancel.cancel();
-        server.await.unwrap().unwrap();
+        join(server).await;
     });
 }
 
@@ -588,7 +603,7 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
 
     db.close().await;
     cancel.cancel();
-    server.await.unwrap().unwrap();
+    join(server).await;
     let _ = fs::remove_dir_all(root);
 }
 
@@ -653,7 +668,7 @@ async fn restart_keeps_a_replacement_until_check_can_retry_the_move() {
             assert_eq!(view["state"], "cancelled");
         }
         shutdown.cancel();
-        server.await.unwrap().unwrap();
+        join(server).await;
         fs::rename(parked, &lib).unwrap();
 
         let instance = ItemId::new().0;
@@ -825,7 +840,7 @@ async fn restart_keeps_a_replacement_until_check_can_retry_the_move() {
             [(instance, "/tv/d.strm".to_owned(), Some(18))]
         );
         shutdown.cancel();
-        server.await.unwrap().unwrap();
+        join(server).await;
         db.close().await;
         fs::remove_dir_all(root).unwrap();
     }
