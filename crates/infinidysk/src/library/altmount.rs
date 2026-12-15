@@ -1361,12 +1361,14 @@ impl Library {
         {
             // Settings before the write permit, the order a settings save takes them.
             let config = self.parts.config.read().await;
-            let _writing = self.parts.db.write_permit().await;
+            let writing = self.parts.db.write_permit().await;
             self.tick_compatibility(
                 now,
                 Some((wake_gen, &settings.imports.library_dirs, &*config)),
             )
             .await;
+            drop(writing);
+            drop(config);
         }
     }
 
