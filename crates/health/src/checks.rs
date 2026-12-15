@@ -267,8 +267,12 @@ impl Health {
         // requests none. Until it is requested the verdict keeps a retry, so a failed
         // request brings the check back, also with routine checks off.
         let follow_up = wants_par2 || wants_probe;
+        let routine = next.next_check;
         if follow_up {
             pending = Recheck::Deferred;
+            // The retry is due soon, so a restart before the work is queued does not
+            // wait for the routine check. The routine date returns once it is queued.
+            next.next_check = Some(now + MINUTE_MS);
         }
         let finish = Finish {
             metadata,
@@ -289,6 +293,7 @@ impl Health {
         if !follow_up {
             return Ok(());
         }
+        next.next_check = routine;
         let mut retry = Recheck::None;
         // Pending work absorbs new damage. A job that found the release whole or repaired
         // it before this check began cannot have covered what it found.

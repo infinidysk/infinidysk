@@ -342,6 +342,10 @@ async fn a_degraded_item_queues_par2_without_asking_arr_to_replace_it() {
         Recheck::None,
         "the queued job clears the retry kept until it was requested"
     );
+    assert!(
+        status.next_check.unwrap() - status.last_check.unwrap() > 50 * 60 * 1000,
+        "the queued job restores the routine date"
+    );
     assert!(calls.0.lock().unwrap().is_empty());
     assert_eq!(
         db.par2_result(infinidysk_db::repair::Owner::Item(item.id), false)
