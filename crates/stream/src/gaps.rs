@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -23,6 +24,7 @@ const PAUSE_AFTER: usize = 3;
 
 #[derive(Debug, Default)]
 pub struct Gaps {
+    epoch: AtomicU64,
     state: Mutex<State>,
 }
 
@@ -63,7 +65,14 @@ impl Gaps {
 
     /// A completed pin has recovered the holes discovered by playback.
     pub fn clear_playback_gaps(&self) {
-        self.lock().clear_playback_gaps();
+        let mut state = self.lock();
+        state.clear_playback_gaps();
+        self.epoch.fetch_add(1, Ordering::Release);
+        drop(state);
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
     }
 
     /// Nothing happened for so long that the state may be dropped.
@@ -78,11 +87,15 @@ impl Gaps {
         state.known.contains(&index) || state.found.contains(&index)
     }
 
-    pub(crate) fn found(&self, index: usize) {
+    pub(crate) fn found(&self, index: usize, epoch: u64) -> bool {
         let mut state = self.lock();
+        if self.epoch() != epoch {
+            return false;
+        }
         state.expire();
         state.found.insert(index);
         state.last_event = Some(Instant::now());
+        true
     }
 
     pub(crate) fn repaired(&self, index: usize) {
@@ -129,13 +142,18 @@ impl Gaps {
     /// The reader moved onto the filled segment `index` of a file with segment `sizes`;
     /// fails once the file has more damage than playback should paper over. Recorded
     /// holes that `may_repair` are not counted until playback fills them.
+    /// Returns false if a pin recovered the segment while this fill was queued.
     pub(crate) fn filled(
         &self,
+        epoch: u64,
         index: usize,
         sizes: impl FnOnce() -> Vec<u64>,
         may_repair: impl Fn(usize) -> bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let mut state = self.lock();
+        if self.epoch() != epoch {
+            return Ok(false);
+        }
         state.expire();
         let now = Instant::now();
         state.found.insert(index);
@@ -177,7 +195,7 @@ impl Gaps {
                 return Err(io::Error::other(reason));
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Whether to warn about this file now, and how many warnings were held back before it.
@@ -236,17 +254,20 @@ mod tests {
     async fn fails_fills_in_a_row_until_a_good_read_or_expiry() {
         let gaps = Gaps::default();
         gaps.refresh(BTreeSet::new(), false);
-        assert!(gaps.filled(5, SIZES, |_| false).is_ok());
-        assert!(gaps.filled(9, SIZES, |_| false).is_ok());
+        assert!(gaps.filled(0, 5, SIZES, |_| false).is_ok());
+        assert!(gaps.filled(0, 9, SIZES, |_| false).is_ok());
         gaps.good();
-        assert!(gaps.filled(20, SIZES, |_| false).is_ok());
-        assert!(gaps.filled(21, SIZES, |_| false).is_ok());
-        assert!(gaps.filled(22, SIZES, |_| false).is_err(), "third in a row");
+        assert!(gaps.filled(0, 20, SIZES, |_| false).is_ok());
+        assert!(gaps.filled(0, 21, SIZES, |_| false).is_ok());
+        assert!(
+            gaps.filled(0, 22, SIZES, |_| false).is_err(),
+            "third in a row"
+        );
         assert!(gaps.is_hole(22));
 
         tokio::time::advance(IN_A_ROW_WINDOW).await;
         assert!(
-            gaps.filled(23, SIZES, |_| false).is_ok(),
+            gaps.filled(0, 23, SIZES, |_| false).is_ok(),
             "older fills left the run"
         );
         tokio::time::advance(EXPIRY).await;
@@ -279,15 +300,15 @@ mod tests {
         let gaps = Gaps::default();
         gaps.refresh((1..=63).map(|i| i * 10).collect(), true);
         assert!(
-            gaps.filled(700, SIZES, |_| false).is_ok(),
+            gaps.filled(0, 700, SIZES, |_| false).is_ok(),
             "64 holes are within the cap"
         );
         gaps.good();
-        assert!(gaps.filled(710, SIZES, |_| false).is_err(), "65 are not");
+        assert!(gaps.filled(0, 710, SIZES, |_| false).is_err(), "65 are not");
 
         gaps.refresh(BTreeSet::new(), true);
         assert!(
-            gaps.filled(0, SIZES, |_| false).is_err(),
+            gaps.filled(0, 0, SIZES, |_| false).is_err(),
             "the first segment"
         );
     }
@@ -299,12 +320,12 @@ mod tests {
         let gaps = Gaps::default();
         gaps.refresh([5, 50, 70].into(), true);
         let repairable = |i| i == 50 || i == 70;
-        assert!(gaps.filled(5, sizes, repairable).is_ok());
+        assert!(gaps.filled(0, 5, sizes, repairable).is_ok());
         gaps.good();
-        assert!(gaps.filled(50, sizes, repairable).is_ok());
+        assert!(gaps.filled(0, 50, sizes, repairable).is_ok());
         gaps.good();
         assert!(
-            gaps.filled(70, sizes, repairable).is_err(),
+            gaps.filled(0, 70, sizes, repairable).is_err(),
             "repairs that are not there count once filled"
         );
     }
@@ -313,7 +334,7 @@ mod tests {
     async fn a_found_hole_metadata_records_and_then_clears_is_asked_about_again() {
         let gaps = Gaps::default();
         gaps.refresh(BTreeSet::new(), false);
-        assert!(gaps.filled(5, SIZES, |_| false).is_ok());
+        assert!(gaps.filled(0, 5, SIZES, |_| false).is_ok());
         gaps.refresh([5].into(), false);
         assert!(gaps.is_hole(5));
         gaps.refresh(BTreeSet::new(), false);
@@ -328,13 +349,13 @@ mod tests {
         let sizes = || vec![10; 100];
         let gaps = Gaps::default();
         gaps.refresh(BTreeSet::new(), true);
-        assert!(gaps.filled(50, sizes, |_| true).is_ok());
+        assert!(gaps.filled(0, 50, sizes, |_| true).is_ok());
         gaps.good();
         gaps.refresh([50, 70].into(), true);
-        assert!(gaps.filled(5, sizes, |_| true).is_ok());
+        assert!(gaps.filled(0, 5, sizes, |_| true).is_ok());
         gaps.good();
         assert!(
-            gaps.filled(70, sizes, |_| true).is_err(),
+            gaps.filled(0, 70, sizes, |_| true).is_err(),
             "the hole filled before the refresh still counts"
         );
     }
@@ -348,6 +369,6 @@ mod tests {
         // A second open of the same revision still reads both holes from metadata.
         gaps.refresh([0, 50].into(), true);
         assert!(!gaps.is_hole(0));
-        assert!(gaps.filled(50, sizes, |_| false).is_ok());
+        assert!(gaps.filled(0, 50, sizes, |_| false).is_ok());
     }
 }
