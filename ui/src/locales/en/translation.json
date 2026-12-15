@@ -96,12 +96,12 @@
     },
     "failed": {
       "cause": "What went wrong",
-      "description": "Your C# data was not changed. Until the import succeeds, the download client and WebDAV answer “unavailable”, so your Arrs and media servers wait instead of seeing an empty library.",
       "hint": "Fix the cause first, for example a provider that cannot be reached or a missing folder. A large install takes a few minutes; restarting also retries.",
+      "import_description": "Your source data was not changed. Until the import succeeds, the download client and WebDAV answer “unavailable”, so your Arrs and media servers wait instead of seeing an empty library.",
+      "import_title": "Import failed",
       "retry": "Retry the import",
       "retrying": "Importing…",
-      "tab": "Upgrade failed",
-      "title": "Upgrading from your C# install failed"
+      "tab": "Upgrade failed"
     },
     "mismatch": "Passwords do not match.",
     "or": "or",
@@ -140,8 +140,8 @@
       "estimating": "Estimating…",
       "finishing": "Finalizing import",
       "phase": {
-        "checking": "Checking 1.x files",
-        "copying": "Copying 1.x PostgreSQL data",
+        "checking_source": "Checking source files",
+        "copying_source": "Copying PostgreSQL data",
         "directories": "Writing folders",
         "files": "Importing files",
         "nzbs": "Storing NZBs"
@@ -853,20 +853,6 @@
     }
   },
   "library": {
-    "altmount_paths": {
-      "plain_one": "altmount symlinks still play: {{count, number}} use; {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
-      "plain_other": "altmount symlinks still play: {{count, number}} uses; {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
-      "stop_confirm": "Stop accepting",
-      "stop_label": "Stop accepting now",
-      "stop_message": "Play a migrated item first to verify playback. altmount symlinks that were not rewritten stop playing right away, and reverse rollback ends once both altmount options stop.",
-      "stop_title": "Stop accepting altmount symlinks?",
-      "stops_on_one": "altmount symlinks still play: {{count, number}} use; {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
-      "stops_on_other": "altmount symlinks still play: {{count, number}} uses; {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
-      "used_one": "altmount symlinks still play: {{count, number}} use, last {{last}}; {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
-      "used_other": "altmount symlinks still play: {{count, number}} uses, last {{last}}; {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
-      "used_stops_on_one": "altmount symlinks still play: {{count, number}} use, last {{last}}; {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
-      "used_stops_on_other": "altmount symlinks still play: {{count, number}} uses, last {{last}}; {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again."
-    },
     "altmount_reminder": "Verify playback of migrated items before stopping altmount compatibility or removing your altmount config backup.",
     "altmount_strm": {
       "plain_one": "altmount STRM links still play: {{count, number}} use; {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
@@ -906,6 +892,21 @@
       "rewritten": "Rewritten in place",
       "title": "Library conversion",
       "waiting": "Waiting for a rescan"
+    },
+    "imported_paths": {
+      "plain_one": "{{source}} symlinks are still accepted. Used {{count, number}} time. {{rewritten, number}} rewritten in the library. They stop 7 days after a clean library scan or the last use, whichever comes later.",
+      "plain_other": "{{source}} symlinks are still accepted. Used {{count, number}} times. {{rewritten, number}} rewritten in the library. They stop 7 days after a clean library scan or the last use, whichever comes later.",
+      "stop_altmount": "Play a migrated item first to verify playback. altmount symlinks that were not rewritten stop playing right away, and reverse rollback ends once both altmount options stop.",
+      "stop_confirm": "Stop accepting",
+      "stop_decypharr": "Verify playback first. Any remaining Decypharr symlinks will stop working, and you will lose the option to roll back the rewritten links.",
+      "stop_label": "Stop accepting now",
+      "stop_title": "Stop accepting {{source}} symlinks?",
+      "stops_on_one": "{{source}} symlinks are still accepted. Used {{count, number}} time. {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
+      "stops_on_other": "{{source}} symlinks are still accepted. Used {{count, number}} times. {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
+      "used_one": "{{source}} symlinks are still accepted. Used {{count, number}} time, last {{last}}. {{rewritten, number}} rewritten in the library. They stop 7 days after a clean library scan or the last use, whichever comes later.",
+      "used_other": "{{source}} symlinks are still accepted. Used {{count, number}} times, last {{last}}. {{rewritten, number}} rewritten in the library. They stop 7 days after a clean library scan or the last use, whichever comes later.",
+      "used_stops_on_one": "{{source}} symlinks are still accepted. Used {{count, number}} time, last {{last}}. {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
+      "used_stops_on_other": "{{source}} symlinks are still accepted. Used {{count, number}} times, last {{last}}. {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again."
     },
     "key": {
       "revoke_confirm": "Revoke",
@@ -1007,6 +1008,7 @@
       "altmount_paths_stopped": "altmount symlinks no longer play",
       "altmount_strm_stopped": "altmount STRM links no longer play",
       "checking": "Checking the library",
+      "decypharr_paths_stopped": "Decypharr symlinks are no longer accepted",
       "legacy_stopped": "Earlier links no longer play",
       "revoked": "Previous keys revoked",
       "started": "Conversion started",
@@ -1305,7 +1307,7 @@
     "import_report": {
       "copied": "Copied",
       "copy": "Copy",
-      "description": "What the upgrade from C# carried over and what it left behind.",
+      "summary": "What the import carried over and what it left behind.",
       "title": "Import report"
     },
     "now": {
@@ -1405,10 +1407,10 @@
       "unhealthy_other": "{{count, number}} unhealthy"
     },
     "upgrade": {
+      "completed_description": "Review the report for skipped files and settings that need your attention.",
+      "completed_title": "Import complete",
       "dismiss": "Dismiss",
       "done": "Done",
-      "imported_description": "Your files, history, queue and settings were carried over. The report lists what was left behind and where empty values came from.",
-      "imported_title": "Imported from your C# install",
       "leftovers_description": "Once you have checked that 2.x plays your library, review it on System. System shows which paths you can delete and estimates their size.",
       "leftovers_title": "Some 1.x data is still in your config folder",
       "view_import_report": "View import report",

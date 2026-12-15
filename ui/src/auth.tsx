@@ -81,8 +81,8 @@ export function Gate({ children }: { children: ReactNode }) {
 
 type CountedStage = Exclude<Schemas["UpgradeStage"], "finishing">;
 const upgradePhases: Record<CountedStage, MessageKey> = {
-  copying: "auth.upgrade.phase.copying",
-  checking: "auth.upgrade.phase.checking",
+  copying: "auth.upgrade.phase.copying_source",
+  checking: "auth.upgrade.phase.checking_source",
   directories: "auth.upgrade.phase.directories",
   nzbs: "auth.upgrade.phase.nzbs",
   files: "auth.upgrade.phase.files",
@@ -276,8 +276,8 @@ function UpgradeFailed({ status }: { status: Schemas["UpgradeStatus"] }) {
         <div className="flex flex-col items-center gap-3 text-center">
           <img src="/mark.svg" alt="" className="size-12" />
           <div>
-            <h1 className="text-xl font-medium tracking-tight">{t("auth.failed.title")}</h1>
-            <p className="text-muted-foreground mt-1">{t("auth.failed.description")}</p>
+            <h1 className="text-xl font-medium tracking-tight">{t("auth.failed.import_title")}</h1>
+            <p className="text-muted-foreground mt-1">{t("auth.failed.import_description")}</p>
           </div>
         </div>
         <Alert variant="destructive">
