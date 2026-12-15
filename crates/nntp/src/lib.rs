@@ -29,7 +29,8 @@ pub use article::{
 };
 pub use bandwidth::Bandwidth;
 pub use client::{
-    BodySink, Client, HedgeHint, Lease, Provider, ProviderBudget, RepairKey, RepairLookup,
+    BodySink, Client, HedgeHint, ImportChecks, Lease, Provider, ProviderBudget, RepairKey,
+    RepairLookup,
 };
 pub use connection::{
     Connection, ConnectionStats, Endpoint, Phase, Progress, ProviderRoute, Streamed, Timing,

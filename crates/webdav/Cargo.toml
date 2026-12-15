@@ -23,7 +23,7 @@ percent-encoding.workspace = true
 quick-xml.workspace = true
 serde.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "macros", "sync"] }
 tracing.workspace = true
 
 [dev-dependencies]

@@ -55,6 +55,7 @@ pub(crate) const TABLES: &[(&str, Key)] = &[
     ("blobs", Key::One("id")),
     ("repair_patches", Key::One("id")),
     ("items", Key::One("id")),
+    ("cache_pins", Key::Two("item_id", "source")),
     ("queue", Key::One("id")),
     ("repair_jobs", Key::One("id")),
     ("repair_coverage", Key::Two("job_id", "item_id")),

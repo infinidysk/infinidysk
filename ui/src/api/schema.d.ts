@@ -480,6 +480,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/files/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Resolve an exact virtual path to the underlying file, without opening it. */
+        get: operations["resolve_file"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/files/{id}": {
         parameters: {
             query?: never;
@@ -569,6 +586,25 @@ export interface paths {
         post: operations["post_par2_repair"];
         /** Cancels the PAR2 repair of one file; with none queued or running, nothing changes. */
         delete: operations["delete_par2_repair"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/files/{id}/pin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Show local coverage, progress and the sources keeping this file. */
+        get: operations["get_pin"];
+        /** Pin a file on disk or renew one source. Wait for pinned before relying on local playback. */
+        put: operations["put_pin"];
+        post?: never;
+        /** Release only this source. The last removal returns entries to normal eviction. */
+        delete: operations["delete_pin"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1210,6 +1246,23 @@ export interface paths {
         };
         /** Presets, effective tuning and live cache counters. */
         get: operations["get_performance"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/pins": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List files with active requests, including pending and failed pins. */
+        get: operations["get_pins"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2490,11 +2543,15 @@ export interface components {
         DeliveryView: "fuse" | "webdav";
         /** @description Sizes are bytes; counters are since the disk cache started. */
         DiskCacheStatus: {
+            /** Format: int64 */
+            available_bytes: number;
             /**
              * Format: int64
              * @description The size limit, lowered so the volume keeps 1 GB free.
              */
             capacity_bytes: number;
+            /** Format: int64 */
+            committed_bytes: number;
             dir: string;
             /**
              * Format: int64
@@ -2522,6 +2579,8 @@ export interface components {
              * @description Segments not read for this long are deleted.
              */
             max_age_hours: number;
+            /** Format: int64 */
+            protected_bytes: number;
             /** @description Why it is enabled but not running; the rest is 0 then. */
             reason?: string | null;
             /** Format: int64 */
@@ -2601,6 +2660,7 @@ export interface components {
             /** Format: int64 */
             next_check?: number | null;
             path: string;
+            pin_state?: components["schemas"]["PinState"] | null;
             /**
              * Format: int64
              * @description Files only.
@@ -3845,6 +3905,7 @@ export interface components {
             /** Format: int64 */
             next_at: number;
             reason: string;
+            refresh_pending: boolean;
             state: string;
             /** Format: int64 */
             stored_bytes: number;
@@ -3872,6 +3933,11 @@ export interface components {
         };
         Par2Status: {
             enabled: boolean;
+            /**
+             * @description A saved repair still waits for the FUSE mount to refresh, even when
+             *     `repair` is absent because its coverage is stale. Repairs wait for it.
+             */
+            refresh_pending: boolean;
             repair?: components["schemas"]["Par2Job"] | null;
             verification?: components["schemas"]["Par2Job"] | null;
         };
@@ -3966,6 +4032,47 @@ export interface components {
             missing_hits: number;
             /** @description Every preset's values, to show what picking one changes. */
             presets: components["schemas"]["PresetView"][];
+        };
+        PinFailure: {
+            /** Format: int64 */
+            available_bytes?: number | null;
+            code: string;
+            error: string;
+            /** Format: int64 */
+            required_bytes?: number | null;
+        };
+        PinPage: {
+            entries: components["schemas"]["PinStatus"][];
+            total: number;
+        };
+        PinRequest: {
+            /**
+             * Format: int64
+             * @description Positive duration from acceptance. Omit for an indefinite pin.
+             */
+            ttl_seconds?: number | null;
+        };
+        PinSource: {
+            /** Format: int64 */
+            expires_at?: number | null;
+            name: string;
+        };
+        /** @enum {string} */
+        PinState: "unpinned" | "queued" | "pinning" | "pinned" | "failed";
+        PinStatus: {
+            /**
+             * Format: int64
+             * @description Latest expiry in Unix milliseconds. Null while held indefinitely.
+             */
+            expires_at?: number | null;
+            /** Format: uuid */
+            item_id: string;
+            path: string;
+            reason?: string | null;
+            segments_ready: number;
+            segments_total: number;
+            sources: components["schemas"]["PinSource"][];
+            state: components["schemas"]["PinState"];
         };
         /** @description Bytes and requests in one bucket starting at `ts`. */
         Point: {
@@ -4666,6 +4773,10 @@ export interface components {
              * @description Usage to start from, for data already used elsewhere this period.
              */
             used_bytes?: number;
+        };
+        ResolvedFile: {
+            /** Format: uuid */
+            item_id: string;
         };
         /**
          * @description CPU and memory of infinidysk's cgroup (the whole container under Docker), and of this
@@ -6440,6 +6551,36 @@ export interface operations {
             };
         };
     };
+    resolve_file: {
+        parameters: {
+            query: {
+                /** @description Absolute virtual file path, optionally prefixed by the configured mount directory. */
+                path: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResolvedFile"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     get_file: {
         parameters: {
             query?: never;
@@ -6717,6 +6858,133 @@ export interface operations {
                 content?: never;
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_pin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PinStatus"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    put_pin: {
+        parameters: {
+            query: {
+                /** @description Stable name for this automation. The explorer uses manual. */
+                source: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PinRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PinStatus"];
+                };
+            };
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PinStatus"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PinFailure"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PinFailure"];
+                };
+            };
+        };
+    };
+    delete_pin: {
+        parameters: {
+            query: {
+                /** @description Stable name for this automation. The explorer uses manual. */
+                source: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -7776,6 +8044,30 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PerformanceView"];
+                };
+            };
+        };
+    };
+    get_pins: {
+        parameters: {
+            query?: {
+                source?: string;
+                state?: components["schemas"]["PinState"];
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PinPage"];
                 };
             };
         };

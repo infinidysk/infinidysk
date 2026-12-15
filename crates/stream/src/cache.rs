@@ -21,7 +21,7 @@ use infinidysk_nntp::{
 use quick_cache::sync::DefaultLifecycle;
 use quick_cache::{OptionsBuilder, Weighter};
 
-use crate::disk::{Disk, DiskStats, Posted};
+use crate::disk::{Disk, DiskStats, PinArticle, PinError, PinLease, PinMode, Posted};
 
 /// Typical article size, to size the cache's index up front.
 const TYPICAL_SEGMENT: u64 = 700 * 1024;
@@ -87,6 +87,9 @@ pub struct Cache {
     disk: RwLock<Option<Arc<Disk>>>,
     /// The directory and reason the configured disk tier did not start.
     disk_failure: Mutex<Option<(PathBuf, String)>>,
+    /// A failed startup open must keep eviction gated even if a settings
+    /// apply reopens the directory before the pin worker retries.
+    retry_restore: AtomicBool,
     inflight: Mutex<Inflight>,
     memory_hits: AtomicU64,
     disk_hits: AtomicU64,
@@ -200,6 +203,88 @@ pub struct CacheStats {
 }
 
 impl Cache {
+    pub async fn reserve_pin(
+        &self,
+        articles: &[PinArticle],
+        mode: PinMode,
+    ) -> Result<PinLease, PinError> {
+        let Some(disk) = self.disk() else {
+            return Err(if self.retrying_restore() {
+                PinError::Unavailable
+            } else {
+                PinError::Disabled
+            });
+        };
+        disk.reserve(articles, mode).await
+    }
+
+    #[must_use]
+    pub fn retrying_restore(&self) -> bool {
+        self.retry_restore.load(Ordering::Acquire)
+    }
+
+    pub fn finish_restoring_pins(&self) {
+        self.retry_restore.store(false, Ordering::Release);
+        if let Some(disk) = self.disk() {
+            disk.restoring.store(false, Ordering::Release);
+        }
+    }
+
+    #[must_use]
+    pub fn damage_epoch(&self) -> u64 {
+        self.disk().map_or(0, |d| d.damage.load(Ordering::Acquire))
+    }
+
+    /// Foreground readers never wait for a pin. A pin may reuse an existing
+    /// flight or memory hit but must still wait for the disk acknowledgment.
+    pub async fn fill_pin(&self, client: &Client, article: &PinArticle) -> Result<(), PinError> {
+        let disk = self.disk().ok_or(PinError::Disabled)?;
+        if disk.verify(article).await? {
+            return Ok(());
+        }
+        let fits = |entry: &Entry| entry.fits(Some(article.expect));
+        let mut local = self.memory.get(&article.id).filter(fits);
+        if local.is_none() {
+            let flight = self
+                .inflight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .flights
+                .get(&article.id)
+                .and_then(|f| f.future.upgrade());
+            if let Some(flight) = flight
+                && let Ok((entry, _)) = flight.await
+                && fits(&entry)
+            {
+                local = Some(entry);
+            }
+        }
+        let entry = if let Some(entry) = local {
+            entry
+        } else {
+            let body = client
+                .provider_body_with(
+                    &article.id,
+                    Workload::Health,
+                    None,
+                    None,
+                    Some(article.expect),
+                )
+                .await
+                .map_err(|e| {
+                    if matches!(e, Error::NotFound) || e.is_bad_copy() {
+                        PinError::Missing
+                    } else {
+                        PinError::Provider
+                    }
+                })?;
+            Entry::new(&body)
+        };
+        disk.write_pin(article, entry.posted, entry.data).await
+    }
+}
+
+impl Cache {
     pub fn new(memory_enabled: bool, memory_bytes: u64) -> Self {
         let options = OptionsBuilder::new()
             .shards(4)
@@ -222,6 +307,7 @@ impl Cache {
             pause: Mutex::default(),
             disk: RwLock::default(),
             disk_failure: Mutex::default(),
+            retry_restore: AtomicBool::new(false),
             inflight: Mutex::default(),
             memory_hits: AtomicU64::new(0),
             disk_hits: AtomicU64::new(0),
@@ -236,6 +322,12 @@ impl Cache {
     /// in memory. A new disk directory starts empty; one that cannot be written leaves
     /// the disk tier off with a warning.
     pub async fn configure(&self, config: &CacheConfig) {
+        self.configure_for_start(config, self.retrying_restore())
+            .await;
+    }
+
+    /// Keep startup eviction behind the restoration of persisted reservations.
+    pub async fn configure_for_start(&self, config: &CacheConfig, restoring: bool) {
         self.set_memory(config.memory_enabled, config.memory_bytes);
         let current = self.disk();
         let mut failure = None;
@@ -246,7 +338,14 @@ impl Cache {
                 Some(disk)
             }
             (Some(want), current) => {
-                match Disk::open(want.dir.clone(), want.max_bytes, want.max_age.as_secs()).await {
+                match Disk::open_for_cache(
+                    want.dir.clone(),
+                    want.max_bytes,
+                    want.max_age.as_secs(),
+                    restoring,
+                )
+                .await
+                {
                     Ok(disk) => {
                         // A symlinked or relative path reopens the same instance.
                         if current.is_some_and(|current| !Arc::ptr_eq(&current, &disk)) {
@@ -259,11 +358,14 @@ impl Cache {
                         Some(disk)
                     }
                     Err(error) => {
-                        tracing::warn!(
-                            dir = %want.dir.display(),
-                            reason = %error,
-                            "disk cache disabled: directory is not writable"
-                        );
+                        if !self.retrying_restore() {
+                            tracing::warn!(
+                                dir = %want.dir.display(),
+                                reason = %error,
+                                "disk cache disabled: directory is not writable"
+                            );
+                        }
+                        self.retry_restore.store(restoring, Ordering::Release);
                         failure = Some((want.dir.clone(), error.to_string()));
                         None
                     }

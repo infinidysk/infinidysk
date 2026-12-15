@@ -48,7 +48,7 @@ pub use inspect::{
 };
 pub use progress::{Progress, Snapshot, Step};
 
-/// Requests in flight per import, across all its steps.
+/// Per-job limit for body reads and verification. Existence STATs share a client window.
 const CONCURRENCY: usize = 16;
 /// Futures one [`join_all`] runs at once: enough to keep every request slot busy.
 const WINDOW: usize = 4 * CONCURRENCY;
@@ -548,8 +548,7 @@ impl Job {
         })
     }
 
-    /// Takes a request slot, traced from now until [`Job::done`].
-    async fn slot(&self) -> (Option<tokio::sync::SemaphorePermit<'_>>, Probe) {
+    fn probe(&self) -> Probe {
         let probe = Probe {
             trace: Some(Arc::new(Trace::new(REQUEST_EVENTS))),
             wait: None,
@@ -560,6 +559,12 @@ impl Job {
             held: Some(Arc::clone(&self.progress.held)),
         };
         probe.step(trace::Step::Queued);
+        probe
+    }
+
+    /// Takes a request slot, traced from now until [`Job::done`].
+    async fn slot(&self) -> (Option<tokio::sync::SemaphorePermit<'_>>, Probe) {
+        let probe = self.probe();
         let slot = self.requests.acquire().await.ok();
         probe.step(trace::Step::Budgeted);
         (slot, probe)

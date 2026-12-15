@@ -31,6 +31,8 @@ mod history;
 mod import;
 pub use import::LegacyPathItem;
 mod items;
+mod pins;
+pub use pins::CachePin;
 pub mod legacy_repairs;
 mod library;
 mod maintenance;

@@ -1,16 +1,16 @@
-//! Article requests of an import: bodies and STATs, each holding one of the job's request
-//! slots (a per-job concurrency limit), and the bounded join that runs them. Only body
+//! Body reads use the job's slots. The existence sample shares STAT slots across jobs. Only body
 //! fetches count against an inspection's article budget.
 
 use std::future::Future;
 
+use infinidysk_core::trace::Probe;
 use infinidysk_nntp::{Body, Expect, Workload};
 use tokio::task::JoinSet;
 
 use super::{Error, Job, STAT_ATTEMPTS, WINDOW};
 
 /// Runs `futures` concurrently, returning results in input order. Requests are bounded by
-/// the job's budget in [`fetch`] and [`stat`], so nested calls do not multiply it.
+/// the job's budget in [`fetch`], so nested calls do not multiply it.
 /// At most [`WINDOW`] of them run at once.
 pub(super) async fn join_all<'a, T, F, I>(futures: I) -> Vec<T>
 where
@@ -90,13 +90,28 @@ pub(super) async fn fetch(job: &Job, id: &str, begin: Option<u64>) -> Result<Opt
 }
 
 /// Whether any provider has the article; inconclusive answers are retried.
-pub(super) async fn stat(job: &Job, id: &str) -> Result<bool, Error> {
+pub(super) async fn stat(job: &Job, id: &str, probe: &Probe) -> Result<bool, Error> {
     use infinidysk_nntp::Error as E;
-    let (_slot, probe) = job.slot().await;
     let mut attempt = 0;
     let found = loop {
         job.progress.request();
-        let found = job.client.stat(id, Workload::Queue, Some(&probe)).await;
+        // Client::stat checks local repairs first. Bound that possible full body
+        // read with the job budget, releasing it before waiting on the network.
+        let repair = if job.client.has_repair_lookup() {
+            let _slot = job.requests.acquire().await;
+            job.client.repaired(id, None).await
+        } else {
+            Ok(None)
+        };
+        let found = match repair {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => {
+                job.client
+                    .provider_stat(id, Workload::Queue, Some(probe))
+                    .await
+            }
+            Err(error) => Err(error),
+        };
         job.progress.answer();
         match found {
             Ok(()) => break Ok(true),
@@ -110,6 +125,6 @@ pub(super) async fn stat(job: &Job, id: &str) -> Result<bool, Error> {
             }
         }
     };
-    job.done(&probe);
+    job.done(probe);
     found
 }

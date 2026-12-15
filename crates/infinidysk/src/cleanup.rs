@@ -42,7 +42,7 @@ pub async fn run(
     };
     // Arrs whose reconciliation failed, retried hourly instead of at the next daily run.
     let mut retry = Vec::new();
-    // Failed requested runs; kept apart because only daily retries may mark the backfill done.
+    // Requested runs outside the daily retry list cannot complete the backfill.
     let mut retry_asked: Vec<Uuid> = Vec::new();
     let mut retry_at = RetryClock::default();
     loop {
@@ -77,11 +77,10 @@ pub async fn run(
                         arrs.borrow().iter().filter(|a| ids.contains(&a.id)).cloned().collect()
                     };
                     let due = pick(&retry);
-                    retry_asked.retain(|id| !retry.contains(id));
                     let asked = pick(&retry_asked);
                     let _writing = db.write_permit().await;
                     retry = discovery.reconcile(due).await;
-                    retry_asked = discovery.reconcile_each(asked).await;
+                    retry_asked = discovery.reconcile_each(asked, &mut retry).await;
                 }
             }
             () = wake.notified() => {
@@ -96,13 +95,9 @@ pub async fn run(
                     .cloned()
                     .collect();
                 let _writing = db.write_permit().await;
-                let failed = discovery.reconcile_each(due).await;
+                let failed = discovery.reconcile_each(due, &mut retry).await;
                 retry_asked.retain(|id| !asked.contains(id));
-                for id in failed {
-                    if !retry_asked.contains(&id) {
-                        retry_asked.push(id);
-                    }
-                }
+                retry_asked.extend(failed.into_iter().filter(|id| !retry.contains(id)));
             }
         }
     }

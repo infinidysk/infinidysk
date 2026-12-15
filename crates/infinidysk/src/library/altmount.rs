@@ -331,18 +331,23 @@ impl PointerResolver {
 
     /// The item pointed to by `path`, checking native pointers first and then active
     /// altmount symlinks / STRM files.
-    pub(crate) fn pointed(&self, path: &Path) -> Option<ItemId> {
-        if let Some(item) = super::pointed(path, &self.mount_dirs) {
-            return Some(item);
+    pub(crate) fn pointed(&self, path: &Path) -> io::Result<Option<ItemId>> {
+        let meta = match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        if let Some(item) = super::pointed(path, &meta, &self.mount_dirs)? {
+            return Ok(Some(item));
         }
-        let matcher = self.altmount.as_ref()?;
-        let meta = fs::symlink_metadata(path).ok()?;
-        match matcher.classify_entry(path, &meta).ok()? {
+        let Some(matcher) = &self.altmount else {
+            return Ok(None);
+        };
+        Ok(match matcher.classify_entry(path, &meta)? {
             Some(AltmountMatch::Symlink { item, .. } | AltmountMatch::Strm { item, .. }) => {
                 Some(item)
             }
             Some(AltmountMatch::AmbiguousStrm) | None => None,
-        }
+        })
     }
 
     /// Resolves an altmount symlink target directly (for maintenance walks that already

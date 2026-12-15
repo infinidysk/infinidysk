@@ -3420,3 +3420,607 @@ async fn sab_server_stats_reads_the_wired_metrics_store() {
     cancel.cancel();
     server.await.unwrap().unwrap();
 }
+
+struct ShutdownTempDir(std::path::PathBuf);
+
+impl ShutdownTempDir {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("infinidysk-{tag}-{}", ItemId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for ShutdownTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A graceful restart (`POST /api/v1/restart`) while both an active and a stalled `WebDAV`
+/// playback connection are open still returns 202, drains playback cleanly, persists the
+/// qualifying read time, clears the unread recording marker and preserves the observation
+/// window across the next start.
+#[tokio::test]
+async fn graceful_restart_during_webdav_playback_keeps_unread_observation_window() {
+    use infinidysk_core::{BlobId, FileMeta, NzbFile, Segment, Segments, blob};
+    use infinidysk_testkit::{Corpus, LoopbackServer, post};
+
+    const FLOOR_KEY: &str = "maintenance.unread_observed_since_ms";
+    const RECORDING_KEY: &str = "maintenance.unread_recording";
+    const FLOOR: &str = "1000";
+    // 8 MiB: exceeds loopback TCP buffers for a stalled reader and streams many 256 KiB chunks.
+    const ARTICLE: usize = 32 * 1024;
+    const SEGMENTS: usize = 256;
+    // `admin:pw`
+    const BASIC: &str = "Basic YWRtaW46cHc=";
+
+    let data = Corpus::generate(1025, SEGMENTS, ARTICLE).data;
+    let articles = post("shut", "clip.mkv", &data, ARTICLE);
+    let nntp = LoopbackServer::start(articles.clone()).await.unwrap();
+
+    let home = ShutdownTempDir::new("unread-restart-playback");
+    let db_path = home.0.join("app.sqlite");
+    let db = infinidysk_db::Db::connect(&format!("sqlite:{}", db_path.display()))
+        .await
+        .unwrap();
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let tv = Item::child(&content, "tv", ItemKind::Directory).unwrap();
+    let job = Item::child(&tv, "job", ItemKind::Directory).unwrap();
+    let meta = FileMeta::Nzb(NzbFile {
+        segments: Segments {
+            items: articles
+                .iter()
+                .enumerate()
+                .map(|(i, a)| Segment {
+                    id: a.message_id.clone(),
+                    size: u32::try_from(ARTICLE.min(data.len() - i * ARTICLE)).unwrap(),
+                    fallbacks: Vec::new(),
+                })
+                .collect(),
+            sizes_trusted: true,
+            ..Segments::default()
+        },
+        proof: None,
+    });
+    let blob_id = BlobId::new();
+    let meta_bytes = blob::encode_meta(&meta).unwrap();
+    let mut media = Item::child(&job, "clip.mkv", ItemKind::NzbFile).unwrap();
+    media.size = Some(meta.size());
+    media.meta_blob = Some(blob_id);
+    db.insert(&[tv], &[]).await.unwrap();
+    let history = HistoryEntry {
+        id: JobId::new(),
+        created_at: 1,
+        file_name: "job.nzb".into(),
+        job_name: "job".into(),
+        category: "tv".into(),
+        status: JobStatus::Completed,
+        total_bytes: meta.size(),
+        download_seconds: 1,
+        fail_message: None,
+        download_dir: Some(job.id),
+        nzb_blob: None,
+        storage: None,
+    };
+    db.add_history(&history, &[job, media.clone()], &[(blob_id, &meta_bytes)])
+        .await
+        .unwrap();
+    db.write_config(&[(FLOOR_KEY, FLOOR)], &[RECORDING_KEY])
+        .await
+        .unwrap();
+    db.close().await;
+
+    let providers = json!([{
+        "id": uuid::Uuid::now_v7(),
+        "name": "loopback",
+        "hostname": "127.0.0.1",
+        "port": nntp.addr().port(),
+        "tls": false,
+        "username": "",
+        "password": "",
+        "max_connections": 4,
+        "pipeline_depth": 4,
+        "priority": 0,
+        "enabled": true
+    }])
+    .to_string();
+    let (addr, _cancel, server, database_url) = launch_at(
+        db_path.clone(),
+        None,
+        [
+            ("INFINIDYSK__PROVIDERS", providers.clone()),
+            ("INFINIDYSK__MOUNT__FUSE", "false".to_owned()),
+        ],
+        false,
+    )
+    .await;
+
+    let req = format!(
+        "GET /content/tv/job/clip.mkv HTTP/1.1\r\nHost: x\r\nAuthorization: {BASIC}\r\nConnection: close\r\n\r\n"
+    );
+
+    // 1. Active playback: read headers + >1% of the 8 MiB file (qualifying read), then trickle.
+    let mut active = TcpStream::connect(addr).await.unwrap();
+    active.write_all(req.as_bytes()).await.unwrap();
+    let mut initial = vec![0_u8; 128 * 1024];
+    let mut got = 0;
+    while got < initial.len() {
+        let n = tokio::time::timeout(Duration::from_secs(5), active.read(&mut initial[got..]))
+            .await
+            .expect("active stream delivers initial bytes")
+            .unwrap();
+        assert!(n > 0, "active stream closed before initial read");
+        got += n;
+    }
+    assert!(initial.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    let active_task = tokio::spawn(async move {
+        let mut total = got;
+        let mut buf = [0_u8; 16 * 1024];
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            match active.read(&mut buf).await {
+                Ok(0) | Err(_) => return total,
+                Ok(n) => total += n,
+            }
+        }
+    });
+
+    // 2. Stalled playback: read only the status line, then stop draining the socket.
+    let mut stalled = TcpStream::connect(addr).await.unwrap();
+    stalled.write_all(req.as_bytes()).await.unwrap();
+    let mut status_line = [0_u8; 15];
+    tokio::time::timeout(Duration::from_secs(5), stalled.read_exact(&mut status_line))
+        .await
+        .expect("stalled stream receives status line")
+        .unwrap();
+    assert_eq!(&status_line, b"HTTP/1.1 200 OK");
+
+    // Wait until both WebDAV reads are registered before restarting.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (code, body) = tokio::time::timeout_at(
+            deadline.into(),
+            send(addr, &admin_request("GET", "/api/v1/reads", "")),
+        )
+        .await
+        .expect("reads request answered before the deadline");
+        assert_eq!(code, "HTTP/1.1 200 OK");
+        let reads: Vec<Value> = serde_json::from_str(&body).unwrap();
+        if reads.len() == 2 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected 2 open reads, got {}",
+            reads.len()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Trigger graceful restart; acknowledgement must still succeed with 202.
+    let (code, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        send(addr, &admin_request("POST", "/api/v1/restart", "")),
+    )
+    .await
+    .expect("restart request answered");
+    assert_eq!(code, "HTTP/1.1 202 Accepted");
+
+    let exit = tokio::time::timeout(Duration::from_secs(15), server)
+        .await
+        .expect("server stopped promptly during playback")
+        .unwrap()
+        .unwrap();
+    assert_eq!(exit, Exit::Restart);
+
+    let active_bytes = tokio::time::timeout(Duration::from_secs(5), active_task)
+        .await
+        .expect("active playback connection ended")
+        .unwrap();
+    assert!(
+        active_bytes < data.len(),
+        "active stream should be interrupted before finishing all {} bytes (got {active_bytes})",
+        data.len()
+    );
+    drop(stalled);
+
+    // Check database state: marker cleared, floor preserved, qualifying read persisted.
+    let db = infinidysk_db::Db::connect(&database_url).await.unwrap();
+    let config: std::collections::HashMap<String, String> =
+        db.config().await.unwrap().into_iter().collect();
+    assert_eq!(
+        config.get(FLOOR_KEY).map(String::as_str),
+        Some(FLOOR),
+        "observation floor must survive graceful restart during playback"
+    );
+    assert!(
+        !config.contains_key(RECORDING_KEY),
+        "recording marker must be cleared after clean shutdown"
+    );
+    let saved_read = db.note_external_read(media.id, 1).await.unwrap();
+    assert!(
+        saved_read.is_some_and(|t| t > 1),
+        "qualifying WebDAV read time must be saved before shutdown: {saved_read:?}"
+    );
+    db.close().await;
+
+    // A subsequent start keeps the stored floor instead of restarting the window.
+    let (addr2, cancel2, server2, _) = launch_at(
+        db_path,
+        None,
+        [
+            ("INFINIDYSK__PROVIDERS", providers),
+            ("INFINIDYSK__MOUNT__FUSE", "false".to_owned()),
+        ],
+        false,
+    )
+    .await;
+    // Wait until the second start has completed startup (including `Unread::load` and
+    // `Unread::record`) and is serving HTTP before stopping it.
+    let (ready_code, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        send(addr2, &admin_request("GET", "/api/v1/status", "")),
+    )
+    .await
+    .expect("second start became ready");
+    assert_eq!(ready_code, "HTTP/1.1 200 OK");
+    cancel2.cancel();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), server2)
+            .await
+            .expect("second start stopped")
+            .unwrap()
+            .unwrap(),
+        Exit::Stopped
+    );
+    let db = infinidysk_db::Db::connect(&database_url).await.unwrap();
+    let config: std::collections::HashMap<String, String> =
+        db.config().await.unwrap().into_iter().collect();
+    assert_eq!(config.get(FLOOR_KEY).map(String::as_str), Some(FLOOR));
+    assert!(!config.contains_key(RECORDING_KEY));
+    db.close().await;
+}
+
+/// An unrelated slow HTTP request that outlives the 5 s HTTP drain does not reset the
+/// remove-unread observation window when no tracked media read remains open.
+#[tokio::test]
+async fn unrelated_slow_http_request_past_drain_still_keeps_unread_window() {
+    const FLOOR_KEY: &str = "maintenance.unread_observed_since_ms";
+    const RECORDING_KEY: &str = "maintenance.unread_recording";
+    const FLOOR: &str = "1000";
+    // `admin:pw`
+    const BASIC: &str = "Basic YWRtaW46cHc=";
+
+    let home = ShutdownTempDir::new("unread-unrelated-http");
+    let db_path = home.0.join("app.sqlite");
+    let db = infinidysk_db::Db::connect(&format!("sqlite:{}", db_path.display()))
+        .await
+        .unwrap();
+    db.write_config(&[(FLOOR_KEY, FLOOR)], &[RECORDING_KEY])
+        .await
+        .unwrap();
+    db.close().await;
+
+    let (addr, cancel, server, database_url) = launch_at(
+        db_path,
+        None,
+        [("INFINIDYSK__MOUNT__FUSE", "false".to_owned())],
+        false,
+    )
+    .await;
+
+    // Hold open an unrelated PUT request body that never completes, forcing the 5 s HTTP
+    // drain to time out without opening any VFS read session.
+    let mut slow_upload = TcpStream::connect(addr).await.unwrap();
+    slow_upload
+        .write_all(
+            format!(
+                "PUT /nzbs/tv/slow.nzb HTTP/1.1\r\nHost: x\r\nAuthorization: {BASIC}\r\n\
+                 Content-Length: 1000\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    // Confirm the server is accepting requests before triggering shutdown.
+    let (ready_code, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        send(addr, &admin_request("GET", "/api/v1/status", "")),
+    )
+    .await
+    .expect("status request answered");
+    assert_eq!(ready_code, "HTTP/1.1 200 OK");
+
+    let stopping = std::time::Instant::now();
+    cancel.cancel();
+    let exit = tokio::time::timeout(Duration::from_secs(15), server)
+        .await
+        .expect("server stopped after HTTP drain timeout")
+        .unwrap()
+        .unwrap();
+    assert_eq!(exit, Exit::Stopped);
+    // Only an in-flight request holds graceful shutdown for the whole 5 s drain; an idle or
+    // undispatched connection closes at once. So this proves the drain deadline fired.
+    assert!(
+        stopping.elapsed() >= Duration::from_millis(4_500),
+        "the slow PUT must hold shutdown until the HTTP drain deadline, stopped after {:?}",
+        stopping.elapsed()
+    );
+    drop(slow_upload);
+
+    let db = infinidysk_db::Db::connect(&database_url).await.unwrap();
+    let config: std::collections::HashMap<String, String> =
+        db.config().await.unwrap().into_iter().collect();
+    assert_eq!(
+        config.get(FLOOR_KEY).map(String::as_str),
+        Some(FLOOR),
+        "unrelated slow HTTP must not reset the observation window"
+    );
+    assert!(
+        !config.contains_key(RECORDING_KEY),
+        "recording marker must be cleared when no tracked reads remained open"
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn cache_pin_serves_offline_after_restart_and_releases_only_the_last_source() {
+    use infinidysk_core::{BlobId, FileMeta, NzbFile, Segment, Segments, blob};
+    use infinidysk_testkit::{LoopbackServer, post};
+    async fn wait_ready(addr: SocketAddr, path: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut poll = tokio::time::interval(Duration::from_millis(50));
+            loop {
+                poll.tick().await;
+                let (code, body) = send(addr, &admin_request("GET", path, "")).await;
+                assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+                let view: Value = serde_json::from_str(&body).unwrap();
+                match view["state"].as_str() {
+                    Some("pinned") => {
+                        assert_eq!(view["segments_ready"], 3);
+                        break;
+                    }
+                    Some("queued" | "pinning") => (),
+                    Some("failed") => assert_eq!(
+                        view["reason"],
+                        "The disk cache or file metadata is unavailable."
+                    ),
+                    _ => panic!("{body}"),
+                }
+            }
+        })
+        .await
+        .expect("pin should finish");
+    }
+    let root = std::env::temp_dir().join(format!("pin-api-{}", ItemId::new()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("test.sqlite");
+    let data: Vec<u8> = (0..3072).map(|i| u8::try_from(i % 251).unwrap()).collect();
+    let posts = post("test-pin", "item.bin", &data, 1024);
+    // The file ends one byte before the end of its final posted article.
+    let data = &data[..3071];
+    let meta = FileMeta::Nzb(NzbFile {
+        segments: Segments {
+            items: posts
+                .iter()
+                .enumerate()
+                .map(|(i, p)| Segment {
+                    id: p.message_id.clone(),
+                    size: if i == 2 { 1023 } else { 1024 },
+                    fallbacks: Vec::new(),
+                })
+                .collect(),
+            sizes_trusted: false,
+            ..Segments::default()
+        },
+        proof: None,
+    });
+    let provider = LoopbackServer::start(posts.clone()).await.unwrap();
+    let (first, start) = provider.hold_article(&posts[0].message_id);
+    let (last, finish) = provider.hold_article(&posts[2].message_id);
+    let (addr, cancel, server, url) = launch_at(path.clone(), None, [], false).await;
+    let (_, body) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+    let mut settings = serde_json::from_str::<Value>(&body).unwrap()["settings"].take();
+    settings["providers"] =
+        json!([{"hostname":"127.0.0.1","port":provider.addr().port(),"tls":false}]);
+    settings["performance"]["disk_cache_enabled"] = json!(true);
+    settings["performance"]["memory_cache_enabled"] = json!(false);
+    settings["performance"]["disk_cache_dir"] = json!(root.join("cache"));
+    settings["health"]["enabled"] = json!(false);
+    let (code, body) = send(
+        addr,
+        &admin_request("PUT", "/api/v1/settings", &settings.to_string()),
+    )
+    .await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let db = infinidysk_db::Db::connect(&url).await.unwrap();
+    let parent = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let mut item = Item::child(&parent, "item.bin", ItemKind::NzbFile).unwrap();
+    let blob = BlobId::new();
+    item.meta_blob = Some(blob);
+    item.size = Some(data.len() as u64);
+    let mut exact = Item::child(&parent, "exact.bin", ItemKind::NzbFile).unwrap();
+    exact.id = ItemId(uuid::Uuid::from_u128(42));
+    assert!(
+        exact.id < item.id,
+        "the failed job must sort first on restart"
+    );
+    let exact_blob = BlobId::new();
+    exact.meta_blob = Some(exact_blob);
+    exact.size = item.size;
+    let exact_id = exact.id;
+    let strict = format!("/api/v1/files/{exact_id}/pin?source=manual");
+    let mut strict_meta = meta.clone();
+    strict_meta.segment_lists_mut()[0].sizes_trusted = true;
+    db.insert(
+        &[item.clone(), exact],
+        &[
+            (blob, &blob::encode_meta(&meta).unwrap()),
+            (exact_blob, &blob::encode_meta(&strict_meta).unwrap()),
+        ],
+    )
+    .await
+    .unwrap();
+    let (_, body) = send(
+        addr,
+        &admin_request(
+            "GET",
+            "/api/v1/files/resolve?path=%2Fcontent%2Fitem.bin",
+            "",
+        ),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["item_id"],
+        json!(item.id)
+    );
+    let pin = format!("/api/v1/files/{}/pin", item.id);
+    let app = format!("{pin}?source=next-up");
+    let manual = format!("{pin}?source=manual");
+    assert_eq!(
+        status(addr, &admin_request("PUT", &pin, "{}")).await,
+        "HTTP/1.1 400 Bad Request"
+    );
+    assert_eq!(
+        status(addr, &admin_request("PUT", &app, r#"{"ttl_seconds":0}"#)).await,
+        "HTTP/1.1 400 Bad Request"
+    );
+    let (code, body) = send(
+        addr,
+        &admin_request("PUT", &app, r#"{"ttl_seconds":604800}"#),
+    )
+    .await;
+    assert_eq!(code, "HTTP/1.1 202 Accepted", "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["state"],
+        "queued"
+    );
+    // Join before the final fetch, then release the stricter pin while
+    // its length check is in flight. The remaining pin can use the body.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        first.await.unwrap();
+        assert_eq!(
+            status(addr, &admin_request("PUT", &strict, "{}")).await,
+            "HTTP/1.1 202 Accepted"
+        );
+        start.send(()).unwrap();
+        last.await.unwrap();
+        assert_eq!(
+            status(addr, &admin_request("DELETE", &strict, "")).await,
+            "HTTP/1.1 204 No Content"
+        );
+        finish.send(()).unwrap();
+    })
+    .await
+    .unwrap();
+    wait_ready(addr, &pin).await;
+    let (code, body) = send(addr, &admin_request("PUT", &app, r#"{"ttl_seconds":3600}"#)).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let renewed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(renewed["sources"].as_array().unwrap().len(), 1);
+    assert!(renewed["expires_at"].as_i64().unwrap() > infinidysk_db::now_ms());
+    let (_, body) = send(
+        addr,
+        &admin_request("GET", "/api/v1/files?path=%2Fcontent", ""),
+    )
+    .await;
+    let listing: Value = serde_json::from_str(&body).unwrap();
+    let entry = listing["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["item_id"] == json!(item.id))
+        .expect("the pinned file appears alongside the category directories");
+    assert_eq!(entry["pin_state"], "pinned");
+    assert_eq!(provider.body_commands(), 4);
+    assert_eq!(
+        status(addr, &admin_request("PUT", &manual, "{}")).await,
+        "HTTP/1.1 200 OK"
+    );
+    assert_eq!(
+        status(addr, &admin_request("DELETE", &app, "")).await,
+        "HTTP/1.1 204 No Content"
+    );
+    let (_, body) = send(
+        addr,
+        &admin_request("GET", "/api/v1/pins?source=manual", ""),
+    )
+    .await;
+    let page: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(page["total"], 1);
+    assert_eq!(
+        page["entries"][0]["sources"],
+        json!([{"name":"manual","expires_at":null}])
+    );
+    settings["performance"]["disk_cache_enabled"] = json!(false);
+    assert_eq!(
+        status(
+            addr,
+            &admin_request("PUT", "/api/v1/settings", &settings.to_string())
+        )
+        .await,
+        "HTTP/1.1 409 Conflict"
+    );
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+    drop(provider);
+    // A failed request can share the first two copies, but its shorter
+    // final length must not disqualify the ready file during restoration.
+    strict_meta.segment_lists_mut()[0].items[2].size -= 1;
+    db.update_blob(exact_blob, &blob::encode_meta(&strict_meta).unwrap())
+        .await
+        .unwrap();
+    let revision = db.item_meta_generation(exact_id).await.unwrap().unwrap();
+    assert!(
+        db.save_cache_pin(exact_id, "manual", None, revision)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    db.fail_cache_pin(exact_id, revision).await.unwrap();
+    drop(db);
+    // Keep the cache path unavailable at startup, then restore the volume.
+    let dir = root.join("cache");
+    let saved = root.join("offline");
+    std::fs::rename(&dir, &saved).unwrap();
+    std::fs::write(&dir, b"blocked").unwrap();
+    let (addr, cancel, server, _) = launch_at(path, None, [], false).await;
+    let (_, body) = send(addr, &admin_request("GET", &pin, "")).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["state"],
+        "failed"
+    );
+    let restored = root.join("restored");
+    std::os::unix::fs::symlink(&saved, &restored).unwrap();
+    std::fs::rename(&restored, &dir).unwrap();
+    wait_ready(addr, &pin).await;
+    for (range, expected) in [("", data), ("Range: bytes=932-1111\r\n", &data[932..1112])] {
+        let request = format!(
+            "GET /content/item.bin HTTP/1.1\r\nHost: x\r\nAuthorization: Basic YWRtaW46cHc=\r\n{range}Connection: close\r\n\r\n"
+        );
+        let (head, body) = exchange(addr, &request).await;
+        assert_eq!(body, expected, "{head}");
+    }
+    assert_eq!(
+        status(addr, &admin_request("DELETE", &manual, "")).await,
+        "HTTP/1.1 204 No Content"
+    );
+    let (_, body) = send(addr, &admin_request("GET", "/api/v1/status", "")).await;
+    let view: Value = serde_json::from_str(&body).unwrap();
+    let retained = view["disk_cache"]["committed_bytes"].as_u64().unwrap();
+    // All three articles have equal length and equal-length IDs.
+    let used = view["disk_cache"]["used_bytes"].as_u64().unwrap();
+    assert_eq!(retained * 3, used * 2);
+    assert_eq!(
+        status(addr, &admin_request("DELETE", &strict, "")).await,
+        "HTTP/1.1 204 No Content"
+    );
+    let (_, body) = send(addr, &admin_request("GET", "/api/v1/status", "")).await;
+    let view: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(view["disk_cache"]["committed_bytes"], 0);
+    assert!(view["disk_cache"]["used_bytes"].as_u64().unwrap() > 0);
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

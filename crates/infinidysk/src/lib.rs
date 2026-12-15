@@ -21,6 +21,7 @@ pub mod logs;
 mod maintenance;
 pub mod metrics;
 mod oidc;
+mod pins;
 mod probe;
 mod provider_status;
 mod provider_test;
