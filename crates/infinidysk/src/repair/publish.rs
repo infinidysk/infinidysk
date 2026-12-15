@@ -199,9 +199,8 @@ impl Publisher {
         );
         #[cfg(target_os = "linux")]
         if let Some(mount) = &self.mount
-            && !mount.offline()
+            && let Some(mut native) = mount.capture(&mut writers)?
         {
-            let mut native = mount.prepare(&mut writers)?;
             let blocked = tokio::select! {
                 result = native.block() => result,
                 () = stopped.cancelled() => {

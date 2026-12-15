@@ -98,15 +98,30 @@ impl Invalidator {
     /// Capture before publication, after the writers drain old replies.
     /// A remount during publication must fail instead of acknowledging another session.
     pub fn prepare<'a>(&'a self, writers: &'a mut [WriteLease]) -> io::Result<Invalidation<'a>> {
-        let mounted = self.session()?;
+        self.capture(writers)?.ok_or_else(unavailable)
+    }
+
+    /// Like `prepare`, but reads the session once: `None` when the mount loop
+    /// confirmed it is offline. Admission is closed, so a later session cannot
+    /// have cached the old bytes. A teardown after this read does not fail the
+    /// plan: `block` and `finish` accept a confirmed offline mount.
+    pub fn capture<'a>(
+        &'a self,
+        writers: &'a mut [WriteLease],
+    ) -> io::Result<Option<Invalidation<'a>>> {
+        let mounted = match &*lock(&self.mounted) {
+            Session::Offline => return Ok(None),
+            Session::Ready(mount) if !mount.stopping.is_cancelled() => Arc::clone(mount),
+            _ => return Err(unavailable()),
+        };
         let items: BTreeSet<_> = writers.iter().map(WriteLease::item).collect();
         let aliases = mounted.aliases(&items);
-        Ok(Invalidation {
+        Ok(Some(Invalidation {
             registry: self,
             mounted,
             aliases,
             writers: WriteLease::arm(writers),
-        })
+        }))
     }
 }
 
@@ -117,7 +132,11 @@ impl Invalidation<'_> {
     /// error, do not commit; call `abort`.
     pub async fn block(&mut self) -> io::Result<()> {
         self.writers.block();
-        invalidate(self.registry, &self.mounted, &self.aliases).await
+        match invalidate(self.registry, &self.mounted, &self.aliases).await {
+            // The mount stopped after the snapshot; no kernel cache is left.
+            Err(_) if self.registry.offline() => Ok(()),
+            result => result,
+        }
     }
 
     /// Release admission only when SQL did not commit and delivery bytes did not change.
@@ -788,6 +807,28 @@ mod tests {
         assert!(Arc::ptr_eq(&invalidator.session().unwrap(), &new));
         invalidator.stopped(&new.inodes);
         assert!(invalidator.offline());
+    }
+
+    #[tokio::test]
+    async fn a_mount_stopping_after_the_snapshot_does_not_fail_publication() {
+        let vfs = vfs().await;
+        let item = ItemId::new();
+        let fence = vfs.read_fence(item);
+        let mut writers = [fence.write().await];
+        let invalidator = Invalidator::default();
+        assert_eq!(
+            invalidator.capture(&mut writers).err().unwrap().kind(),
+            io::ErrorKind::NotConnected
+        );
+        invalidator.starting();
+        assert!(invalidator.capture(&mut writers).unwrap().is_none());
+        let mount = mounted(Box::new(|_| Box::pin(async { Ok(()) })), item, &vfs);
+        *lock(&invalidator.mounted) = Session::Ready(Arc::clone(&mount));
+        let mut publication = invalidator.capture(&mut writers).unwrap().unwrap();
+        invalidator.stopped(&mount.inodes);
+        publication.block().await.unwrap();
+        publication.abort();
+        drop(writers);
     }
 
     #[tokio::test]
