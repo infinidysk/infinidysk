@@ -14,7 +14,7 @@ use axum::Json;
 use axum::extract::{Request, State};
 use infinidysk_core::{ItemId, JobId};
 use infinidysk_db::{Db, Defect, HealthResult, HealthState, Item, JobStatus, Recheck, Repair};
-use infinidysk_health::{Arr, Health, Profile, Settings, Unverified};
+use infinidysk_health::{Arr, CategoryMatch, Health, Profile, Settings, Unverified};
 use infinidysk_nntp::{Articles, Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_queue::import::{self, Output, Verifier};
 use infinidysk_queue::{Queue, Submission};
@@ -4035,4 +4035,70 @@ async fn a_replacement_requested_for_a_file_with_its_budget_spent_tries_par2() {
         .await
         .unwrap();
     assert!(job.is_some(), "a PAR2 repair was requested");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sportarr_category_protects_a_download_before_link_adoption() {
+    let (articles, len) = mkv("s");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    for (owns, expected) in [
+        (CategoryMatch::Pending, Some((HealthState::Repairing, 0))),
+        (
+            CategoryMatch::Failed("wrong app".into()),
+            Some((HealthState::Repairing, 1)),
+        ),
+        (CategoryMatch::Owned, Some((HealthState::ActionNeeded, 0))),
+        (CategoryMatch::Other, None),
+    ] {
+        let (db, item, _) = import(&server, &articles, len).await;
+        let (_tx, arr) = watch::channel(vec![Arr {
+            id: uuid::Uuid::nil(),
+            name: "sports".into(),
+            profile: Profile::Sportarr,
+            url: "http://127.0.0.1:9".into(),
+            api_key: "test".into(),
+        }]);
+        let (_settings_tx, settings) = watch::channel(Settings::default());
+        let health = Health::new(db.clone(), client(&server), arr, settings)
+            .unwrap()
+            .with_category_owner(move |_, folder| {
+                assert_eq!(folder, "tv");
+                owns.clone()
+            });
+        assert!(health.request_repair(item.id).await.unwrap());
+        assert!(health.step().await.unwrap());
+        assert_eq!(
+            db.health(item.id)
+                .await
+                .unwrap()
+                .map(|(_, status)| (status.state, status.repair_attempts)),
+            expected
+        );
+        if expected == Some((HealthState::Repairing, 1)) {
+            for _ in 0..2 {
+                let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+                status.next_check = Some(0);
+                db.set_health(item.id, &status, Recheck::None)
+                    .await
+                    .unwrap();
+                assert!(health.step().await.unwrap());
+            }
+            let (_, status) = db.health(item.id).await.unwrap().unwrap();
+            assert_eq!(status.state, HealthState::ActionNeeded);
+            let checks = db
+                .health_checks(infinidysk_db::HealthFilter::default(), 10)
+                .await
+                .unwrap();
+            assert!(
+                checks
+                    .iter()
+                    .any(|(check, _)| check.repair == Repair::ActionNeeded
+                        && check.message.as_deref() == Some("sports discovery failed: wrong app"))
+            );
+        }
+        assert_eq!(
+            db.owner_instances(item.id).await.unwrap(),
+            Vec::<uuid::Uuid>::new()
+        );
+    }
 }

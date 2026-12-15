@@ -3,6 +3,7 @@
 //! make present files look deleted.
 
 use reqwest::Method;
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{Arr, Error, Profile, Session, fetch, version};
@@ -17,8 +18,7 @@ pub struct LibraryFile {
     pub path: String,
 }
 
-/// Every file in the Arr's library; `None` for profiles without a file listing
-/// (Sportarr).
+/// Every file in the Arr's library; `None` when absence cannot prove deletion.
 pub async fn files(http: &reqwest::Client, arr: &Arr) -> Result<Option<Vec<LibraryFile>>, Error> {
     // Also proves the URL still answers as this profile.
     let version = version(http, arr).await?;
@@ -75,4 +75,105 @@ fn parse(list: &[Value]) -> Result<Vec<LibraryFile>, Error> {
             })
         })
         .collect()
+}
+
+/// Bound both the response buffered for one page and the number of requests
+/// accepted from a misconfigured server.
+const MAX_PAGE_BYTES: usize = 32_000_000;
+const MAX_PAGES: usize = 10_000;
+
+async fn listing<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+) -> Result<T, Error> {
+    let mut response = crate::accepted(request).await?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > MAX_PAGE_BYTES - bytes.len() {
+            return Err(Error::Unexpected("Sportarr listing too large"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| Error::Unexpected("invalid Sportarr listing"))
+}
+
+#[derive(Deserialize)]
+struct League {
+    id: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EventPage {
+    page: usize,
+    page_size: usize,
+    total_records: usize,
+    total_pages: usize,
+    records: Vec<Event>,
+}
+
+#[derive(Deserialize)]
+struct Event {
+    files: Vec<EventFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EventFile {
+    id: i64,
+    file_path: String,
+}
+
+/// Files to check for links. Keep this separate from [`files`]: a league walk
+/// cannot prove a file is gone, since events can have no league.
+pub async fn link_candidates(http: &reqwest::Client, arr: &Arr) -> Result<Vec<LibraryFile>, Error> {
+    if !arr.profile.link_only() {
+        return Err(Error::Unexpected("expected a link-only profile"));
+    }
+    version(http, arr).await?;
+    let session = Session::open(http, arr).await?;
+    let leagues: Vec<League> = listing(session.library_list("leagues")).await?;
+    let mut files = Vec::new();
+    let mut remaining = MAX_PAGES;
+    for league in leagues {
+        let path = format!("leagues/{}/events", league.id);
+        let mut total = None;
+        let mut seen = 0;
+        for page in 1..=MAX_PAGES {
+            remaining = remaining
+                .checked_sub(1)
+                .ok_or(Error::Unexpected("too many Sportarr pages"))?;
+            let response: EventPage = listing(
+                session
+                    .library_list(&path)
+                    .query(&[("showAll", true), ("includeMissing", true)])
+                    .query(&[("page", page), ("pageSize", 1000)]),
+            )
+            .await?;
+            let size = response.page_size;
+            let count = response.total_records;
+            if response.page != page
+                || !(1..=1000).contains(&size)
+                || response.total_pages != count.div_ceil(size)
+                || response.total_pages > MAX_PAGES
+                || total.get_or_insert((count, size)) != &(count, size)
+                || response.records.len() != size.min(count - seen)
+            {
+                return Err(Error::Unexpected("incomplete Sportarr event listing"));
+            }
+            seen += response.records.len();
+            for file in response.records.into_iter().flat_map(|event| event.files) {
+                if file.file_path.is_empty() {
+                    return Err(Error::Unexpected("Sportarr file without path"));
+                }
+                files.push(LibraryFile {
+                    id: file.id,
+                    path: file.file_path,
+                });
+            }
+            if seen == count {
+                break;
+            }
+        }
+    }
+    Ok(files)
 }

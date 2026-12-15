@@ -1428,6 +1428,7 @@
       "check_title": "Check article availability?",
       "label": "Article availability and PAR2 repair",
       "needs_nzb": "Reconstruction needs the original NZB. Availability checks need no PAR2 proof.",
+      "refresh_pending": "A saved repair is waiting for the FUSE mount to refresh.",
       "repair": "Repair with PAR2",
       "repair_message": "This can read a complete recovery set and saves verified replacement articles in your config folder. Existing library paths stay in place.",
       "repair_title": "Repair original articles?"

@@ -70,6 +70,8 @@ pub(super) enum Outcome {
     /// Another repair changed stored articles during a check of an unchanged file.
     /// The check runs again at once and does not count.
     Restarted,
+    /// A previous publication still holds an item or the last refresh slot.
+    RefreshBusy,
     Cancelled,
     Unavailable(String),
     /// Provider, storage or time-limit failure, retried after the cooldown.
@@ -88,7 +90,10 @@ pub(super) struct Finish {
 
 impl Outcome {
     pub(super) fn finish(self, attempts: i32, now: i64) -> Option<Finish> {
-        let yielded = matches!(self, Self::Yielded | Self::Interrupted | Self::Restarted);
+        let yielded = matches!(
+            self,
+            Self::Yielded | Self::Interrupted | Self::Restarted | Self::RefreshBusy
+        );
         let hashes = |hash_only| if hash_only { HASH_ONLY } else { "" }.to_owned();
         let (state, reason, retry, outcome) = match self {
             Self::Escalated => return None,
@@ -112,6 +117,12 @@ impl Outcome {
                 4,
                 "Another repair changed saved articles; checking again.".to_owned(),
                 Some(now),
+                0,
+            ),
+            Self::RefreshBusy => (
+                4,
+                "Waiting for a previous FUSE refresh.".to_owned(),
+                Some(now + 60_000),
                 0,
             ),
             Self::Cancelled => (6, "cancelled".to_owned(), None, 0),
@@ -244,10 +255,13 @@ impl Repairs {
             tracing::warn!(reason = %error, "repair requests could not be resumed");
             tokio::select! { () = cancel.cancelled() => return, () = tokio::time::sleep(Duration::from_secs(5)) => {} }
         }
+        // A dropped worker must also release any pending kernel refreshes.
+        let _stop_refresh = publisher.shutdown.clone().drop_guard();
         tokio::join!(
             self.run_lane(&client, &publisher, &health, &cancel, true),
             self.run_lane(&client, &publisher, &health, &cancel, false),
         );
+        publisher.shutdown().await;
     }
 
     async fn run_lane(
@@ -299,7 +313,7 @@ impl Repairs {
         }
     }
 
-    async fn attempt(
+    pub(super) async fn attempt(
         self: &Arc<Self>,
         client: &Arc<Client>,
         publisher: &Publisher,
@@ -339,6 +353,7 @@ impl Repairs {
             _ if stopped.is_cancelled() && cancel.is_cancelled() => Outcome::Interrupted,
             _ if expired => Outcome::Failed("repair time limit reached".to_owned()),
             _ if stopped.is_cancelled() => Outcome::Cancelled,
+            Err(error) if error.is::<super::publish::RefreshBusy>() => Outcome::RefreshBusy,
             Err(error) => match error.downcast_ref::<Unavailable>() {
                 Some(Unavailable(detail)) => match progress.current_phase() {
                     "" => Outcome::Unavailable(format!("repair unavailable: {detail}")),
@@ -382,6 +397,7 @@ impl Repairs {
                 let stale = observed.is_some() && stable.is_none();
                 if finish.yielded || stale {
                     // One statement, so a failed save cannot defer without the refund.
+                    let now = now_ms();
                     return self
                         .db
                         .yield_par2(
@@ -394,7 +410,8 @@ impl Repairs {
                             },
                             transferred,
                             stored,
-                            now_ms(),
+                            now,
+                            finish.retry.unwrap_or(now),
                         )
                         .await;
                 }
@@ -526,6 +543,9 @@ impl Repairs {
         let nzb = job
             .nzb_blob
             .context(unavailable("original NZB is missing"))?;
+        if publisher.vfs.repair_publication_busy(BlobId(nzb)) {
+            return Ok(Outcome::RefreshBusy);
+        }
         let owner = if let Some(id) = job.item_id {
             infinidysk_db::repair::Owner::Item(infinidysk_core::ItemId(id))
         } else {
@@ -827,7 +847,7 @@ impl Repairs {
             );
             progress.phase("Publishing repaired articles");
             let mut publisher = publisher.clone();
-            publisher.claim = metadata_changed.then(|| job.claim());
+            publisher.claim = Some(job.claim());
             let published = publisher
                 .publish(source.clone(), receipts, metadata, cancel)
                 .await?;

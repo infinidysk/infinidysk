@@ -301,15 +301,25 @@ async fn an_analysis_read_waits_for_an_armed_publication_to_finish() {
             .is_err(),
         "the read waits while publication is unfinished"
     );
-    armed
+    let refresh = armed
         .retire()
         .unwrap()
-        .acknowledge_after(async { Ok(()) })
-        .await
-        .unwrap();
+        .defer_refresh(&publication)
+        .unwrap()
+        .acknowledge_after(async { Ok(()) });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(15), &mut reading)
+            .await
+            .is_err(),
+        "the read must keep waiting after the global slot is released"
+    );
+    refresh.await.unwrap();
     drop(writers);
     drop(publication);
-    reading.await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(1), reading)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(next, data[17..48]);
 }
 
