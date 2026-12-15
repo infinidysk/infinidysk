@@ -2136,6 +2136,23 @@ impl Metrics {
         }
 
         let c = self.sources.cache.stats();
+        if let Some(disk) = &c.disk {
+            for (name, help, value) in [
+                (
+                    "cache_protected_bytes",
+                    "Disk cache bytes protected by pins.",
+                    disk.protected_bytes,
+                ),
+                (
+                    "cache_committed_bytes",
+                    "Protected and reserved disk cache bytes.",
+                    disk.committed_bytes,
+                ),
+            ] {
+                family(&mut out, name, "gauge", help);
+                let _ = writeln!(out, "infinidysk_{name} {value}");
+            }
+        }
         family(
             &mut out,
             "cache_hits_total",

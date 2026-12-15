@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use infinidysk_core::trace::{Probe, SlotTracker};
 use infinidysk_nntp::{
-    Client, Downloads, Endpoint, Error, Expect, Phase, Pool, PoolConfig, Progress, Provider,
-    TlsMode, Usage, Workload,
+    Client, Downloads, Endpoint, Error, Expect, HedgeHint, Phase, Pool, PoolConfig, Progress,
+    Provider, TlsMode, Usage, Workload,
 };
 use infinidysk_testkit::{Article, Corpus, Impairment, LoopbackServer, placed, post};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1575,6 +1575,11 @@ async fn used_up_quota_falls_back_and_is_never_forced() {
     );
 
     client.replace([metered()]);
+    let hint = HedgeHint {
+        provider: Some(0),
+        connection: None,
+    };
+    assert!(!client.can_hedge_for(&corpus.articles[0].message_id, 1024, hint));
     assert!(matches!(
         body(&client, &corpus.articles[0].message_id).await,
         Err(Error::QuotaExhausted)
@@ -2938,4 +2943,280 @@ async fn retired_idle_backup_budget_stays_tracked_for_in_flight_cascade() {
     })
     .await
     .expect("new totals appear once the cascaded request finishes");
+}
+
+#[tokio::test]
+async fn import_checks_share_one_fifo_across_replacements_and_cancellation() {
+    use std::task::{Context, Waker};
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let pools = |limit| {
+        let shared = Downloads::new(limit);
+        [
+            provider(1, 0, None, &shared),
+            provider(2, 0, None, &shared),
+            provider(3, 1, None, &Downloads::new(4)),
+        ]
+    };
+    let client = Client::new(pools(1));
+    let a = client.begin_import_checks();
+    let b = client.begin_import_checks();
+    let mut first = Box::pin(a.acquire());
+    let std::task::Poll::Ready(held) = first.as_mut().poll(&mut cx) else {
+        panic!("one slot should be available");
+    };
+    let mut next = Box::pin(b.acquire());
+    let mut last = Box::pin(a.acquire());
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    assert!(last.as_mut().poll(&mut cx).is_pending());
+
+    // Growth must grant the first waiter without waiting for an old slot.
+    client.replace(pools(2));
+    assert!(last.as_mut().poll(&mut cx).is_pending());
+    let std::task::Poll::Ready(second) = next.as_mut().poll(&mut cx) else {
+        panic!("replacement did not wake the first waiter");
+    };
+    client.replace(pools(1));
+    drop(held);
+    assert!(last.as_mut().poll(&mut cx).is_pending());
+    drop(last);
+    let mut waiting = Box::pin(b.acquire());
+    assert!(waiting.as_mut().poll(&mut cx).is_pending());
+    drop(second);
+    // Cancel after the grant but before the waiter consumes it.
+    drop(waiting);
+    client.retire([]);
+    let mut recovery = Box::pin(a.acquire());
+    assert!(recovery.as_mut().poll(&mut cx).is_ready());
+}
+
+#[tokio::test]
+async fn playback_keeps_configured_peer_order_under_uneven_background_stat_load() {
+    let corpus = Corpus::generate(1025, 8, ARTICLE_SIZE);
+    let a = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let b = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let make = |key: &str, port: u16| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+            priority: 0,
+            key: key.into(),
+            name: key.into(),
+            backbone: None,
+        }
+    };
+    let client = Arc::new(Client::new([
+        make("a", a.addr().port()),
+        make("b", b.addr().port()),
+    ]));
+    client.prewarm(8).await;
+
+    // Three held background STATs put 2 on `a` and 1 on `b`, leaving warm idle sockets on both.
+    let (a0_arrived, a0_release) = a.hold_stat(&corpus.articles[0].message_id);
+    let (b1_arrived, b1_release) = b.hold_stat(&corpus.articles[1].message_id);
+    let (a2_arrived, a2_release) = a.hold_stat(&corpus.articles[2].message_id);
+    let stat0 = {
+        let client = Arc::clone(&client);
+        let id = corpus.articles[0].message_id.clone();
+        tokio::spawn(async move { client.stat(&id, Workload::Queue, None).await })
+    };
+    tokio::time::timeout(Duration::from_secs(2), a0_arrived)
+        .await
+        .expect("first STAT should land on a")
+        .unwrap();
+    let stat1 = {
+        let client = Arc::clone(&client);
+        let id = corpus.articles[1].message_id.clone();
+        tokio::spawn(async move { client.stat(&id, Workload::Queue, None).await })
+    };
+    tokio::time::timeout(Duration::from_secs(2), b1_arrived)
+        .await
+        .expect("second STAT should balance to b")
+        .unwrap();
+    let stat2 = {
+        let client = Arc::clone(&client);
+        let id = corpus.articles[2].message_id.clone();
+        tokio::spawn(async move { client.stat(&id, Workload::Queue, None).await })
+    };
+    tokio::time::timeout(Duration::from_secs(2), a2_arrived)
+        .await
+        .expect("third STAT should land on a")
+        .unwrap();
+
+    // Even with `a` carrying more background STAT load, playback still starts on `a`.
+    let (s3_arrived, s3_release) = a.hold_article(&corpus.articles[3].message_id);
+    let stream0 = {
+        let client = Arc::clone(&client);
+        let id = corpus.articles[3].message_id.clone();
+        tokio::spawn(async move { client.body(&id, Workload::Stream, None).await })
+    };
+    tokio::time::timeout(Duration::from_secs(2), s3_arrived)
+        .await
+        .expect("first playback read should pick configured-first ready peer a")
+        .unwrap();
+
+    // A second concurrent playback read spreads to `b` via stream load.
+    client
+        .body(&corpus.articles[4].message_id, Workload::Stream, None)
+        .await
+        .unwrap();
+    assert_eq!(a.body_commands(), 1);
+    assert_eq!(b.body_commands(), 1);
+
+    // Once `stream0` finishes, stream load returns to zero and playback picks `a` again.
+    let _ = s3_release.send(());
+    stream0.await.unwrap().unwrap();
+    client
+        .body(&corpus.articles[5].message_id, Workload::Stream, None)
+        .await
+        .unwrap();
+    assert_eq!(a.body_commands(), 2);
+    assert_eq!(b.body_commands(), 1);
+
+    // Background work still balances by total load (`b` has 1 busy vs `a`'s 2).
+    let stats_before_a = a.stat_commands();
+    let stats_before_b = b.stat_commands();
+    client
+        .stat(&corpus.articles[6].message_id, Workload::Queue, None)
+        .await
+        .unwrap();
+    assert_eq!(a.stat_commands(), stats_before_a);
+    assert_eq!(b.stat_commands(), stats_before_b + 1);
+
+    let _ = a0_release.send(());
+    let _ = b1_release.send(());
+    let _ = a2_release.send(());
+    stat0.await.unwrap().unwrap();
+    stat1.await.unwrap().unwrap();
+    stat2.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn playback_avoids_background_saturated_peer_when_same_priority_peer_is_ready() {
+    let corpus = Corpus::generate(1025, 6, ARTICLE_SIZE);
+    let a = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let b = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let make = |key: &str, port: u16| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+            priority: 0,
+            key: key.into(),
+            name: key.into(),
+            backbone: None,
+        }
+    };
+    let client = Arc::new(Client::new([
+        make("a", a.addr().port()),
+        make("b", b.addr().port()),
+    ]));
+    client.prewarm(4).await;
+
+    // Two STATs fill both sockets of `a` (saturated); one STAT leaves an idle socket on `b`.
+    let (a0_arrived, a0_release) = a.hold_stat(&corpus.articles[0].message_id);
+    let (b1_arrived, b1_release) = b.hold_stat(&corpus.articles[1].message_id);
+    let (a2_arrived, a2_release) = a.hold_stat(&corpus.articles[2].message_id);
+    let stat0 = {
+        let client = Arc::clone(&client);
+        let id = corpus.articles[0].message_id.clone();
+        tokio::spawn(async move { client.stat(&id, Workload::Queue, None).await })
+    };
+    tokio::time::timeout(Duration::from_secs(2), a0_arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    let stat1 = {
+        let client = Arc::clone(&client);
+        let id = corpus.articles[1].message_id.clone();
+        tokio::spawn(async move { client.stat(&id, Workload::Queue, None).await })
+    };
+    tokio::time::timeout(Duration::from_secs(2), b1_arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    let stat2 = {
+        let client = Arc::clone(&client);
+        let id = corpus.articles[2].message_id.clone();
+        tokio::spawn(async move { client.stat(&id, Workload::Queue, None).await })
+    };
+    tokio::time::timeout(Duration::from_secs(2), a2_arrived)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // `a` has no idle or spare socket, so `can_hedge` and playback pick ready peer `b`.
+    assert!(client.can_hedge(u32::try_from(ARTICLE_SIZE).unwrap()));
+    client
+        .body(&corpus.articles[3].message_id, Workload::Stream, None)
+        .await
+        .unwrap();
+    assert_eq!(a.body_commands(), 0);
+    assert_eq!(b.body_commands(), 1);
+
+    // Cancelling an in-flight stream request on `b` still drains and clears stream load.
+    let (b4_arrived, b4_release) = b.hold_article(&corpus.articles[4].message_id);
+    let cancelled = {
+        let client = Arc::clone(&client);
+        let id = corpus.articles[4].message_id.clone();
+        tokio::spawn(async move { client.body(&id, Workload::Stream, None).await })
+    };
+    tokio::time::timeout(Duration::from_secs(2), b4_arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    cancelled.abort();
+    let _ = b4_release.send(());
+    let _ = a0_release.send(());
+    let _ = b1_release.send(());
+    let _ = a2_release.send(());
+    stat0.await.unwrap().unwrap();
+    stat1.await.unwrap().unwrap();
+    stat2.await.unwrap().unwrap();
+    // Wait until the drained reply finishes and releases its ticket.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.connections().1 < 4 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    client
+        .body(&corpus.articles[5].message_id, Workload::Stream, None)
+        .await
+        .unwrap();
+    assert_eq!(a.body_commands(), 1);
 }

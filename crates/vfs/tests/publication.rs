@@ -273,6 +273,31 @@ async fn a_retry_without_the_shared_patch_reacquires_a_blocked_alias() {
 }
 
 #[tokio::test]
+async fn open_racing_with_final_session_seal_returns_shutting_down() {
+    let (vfs, items, _, _) = setup().await;
+    let write = vfs.read_fence(items[0].id).write().await;
+    let node = Node::Item(items[0].clone());
+    // Pause `open` inside metadata/fence loading, before `Sessions::start`.
+    let mut opening = Box::pin(vfs.open(&node, origin()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(15), &mut opening)
+            .await
+            .is_err()
+    );
+    assert!(
+        vfs.sessions().seal_and_check_empty(),
+        "no session is open before sealing"
+    );
+    drop(write);
+    assert!(
+        matches!(opening.await, Err(infinidysk_vfs::Error::ShuttingDown)),
+        "late registration after sealing must fail with ShuttingDown"
+    );
+    assert!(vfs.sessions().open().is_empty());
+    assert!(vfs.sessions().take_ended().is_empty());
+}
+
+#[tokio::test]
 async fn deferred_refresh_still_protects_a_shared_article_across_nzbs() {
     let (vfs, items, nzb, patch) = setup().await;
     let alias = Node::Item(items[1].clone());

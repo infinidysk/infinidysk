@@ -525,14 +525,19 @@ mod tests {
                 }),
             });
             assert!(
-                std::future::poll_fn(|cx| Poll::Ready(reader.poll_head(cx)))
+                std::future::poll_fn(|cx| Poll::Ready(reader.poll_segment(cx, 0)))
                     .await
                     .is_pending()
             );
             assert!(reader.pending[0].failed.is_some());
             release.send(()).unwrap();
             // No providers are installed, so even a retry must terminate.
-            let result = std::future::poll_fn(|cx| reader.poll_head(cx)).await;
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                std::future::poll_fn(|cx| reader.poll_segment(cx, 0)),
+            )
+            .await
+            .unwrap();
             assert!(matches!(result, Err(ref error) if crate::is_transient(error)));
             assert!(reader.pending.is_empty());
             let queued = trace

@@ -725,6 +725,69 @@ impl AsyncSeek for CryptReader {
     }
 }
 
+/// Articles and revision captured together under the playback read lease.
+pub struct PinLayout {
+    pub generation: i64,
+    pub version: Option<crate::ReadVersion>,
+    pub articles: Vec<infinidysk_stream::PinArticle>,
+}
+
+/// Use the same volume offsets as playback. Synthetic holes have no cache
+/// key. A separate repair can change, so it cannot stand in for a disk pin.
+impl crate::Vfs {
+    pub async fn pin_layout(&self, item: &infinidysk_db::Item) -> Result<Option<PinLayout>, Error> {
+        let opening = self.opening(item).await?;
+        let mut articles = Vec::new();
+        for run in opening.meta.runs() {
+            if !run.segments.missing.is_empty() || !run.segments.corrupt.is_empty() {
+                return Ok(None);
+            }
+            let expects = Expect::for_run(run.segments, run.offset, run.data.clone());
+            let mut at = run.offset;
+            for (segment, expected) in run.segments.items.iter().zip(expects) {
+                let start = at;
+                at = at.saturating_add(u64::from(segment.size));
+                // Playback never reads an article outside the file's data, even
+                // when a trusted run gives it a placement.
+                if at <= run.data.start || start >= run.data.end {
+                    continue;
+                }
+                let Some(placement) = expected else {
+                    return Ok(None);
+                };
+                if segment.id.is_empty()
+                    || segment.size == 0
+                    || segment.size as usize > infinidysk_nntp::MAX_DECODED_LEN
+                {
+                    return Ok(None);
+                }
+                articles.push(infinidysk_stream::PinArticle {
+                    id: Arc::from(segment.id.as_str()),
+                    expect: placement,
+                });
+            }
+        }
+        Ok((!articles.is_empty()).then_some(PinLayout {
+            generation: opening.generation,
+            version: opening.version,
+            articles,
+        }))
+    }
+
+    /// Keep the shared gap state registered for readers that outlive a pin.
+    pub fn pin_ready(&self, id: infinidysk_core::ItemId) {
+        if let Some((version, gaps)) = self
+            .gaps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id)
+            && version.as_ref().is_none_or(crate::ReadVersion::is_current)
+        {
+            gaps.clear_playback_gaps();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::process::Command;

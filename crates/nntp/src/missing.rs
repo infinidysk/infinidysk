@@ -29,16 +29,20 @@ fn key(group: &str, message_id: &str) -> String {
 
 impl Missing {
     pub(crate) fn contains(&self, group: &str, message_id: &str) -> bool {
-        let now = Instant::now();
-        let hit = self
-            .lock()
-            .expires
-            .get(key(group, message_id).as_str())
-            .is_some_and(|&at| at > now);
+        let hit = self.peek(group, message_id);
         if hit {
             self.hits.fetch_add(1, Ordering::Relaxed);
         }
         hit
+    }
+
+    /// A capacity check has not served a request and must not count a cache hit.
+    pub(crate) fn peek(&self, group: &str, message_id: &str) -> bool {
+        let now = Instant::now();
+        self.lock()
+            .expires
+            .get(key(group, message_id).as_str())
+            .is_some_and(|&at| at > now)
     }
 
     pub(crate) fn insert(&self, group: &str, message_id: &str) {

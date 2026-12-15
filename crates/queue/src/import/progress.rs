@@ -2,7 +2,7 @@
 //! snapshot the queue shows.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use infinidysk_core::trace::SlotTracker;
@@ -56,6 +56,7 @@ impl Step {
 #[derive(Debug)]
 pub struct Progress {
     started: Instant,
+    waiting_for_check: AtomicBool,
     answered: AtomicU64,
     pub(super) issued: AtomicU64,
     /// Download slots held and admission waits in flight, per provider id.
@@ -70,6 +71,7 @@ impl Default for Progress {
     fn default() -> Self {
         Self {
             started: Instant::now(),
+            waiting_for_check: AtomicBool::new(false),
             answered: AtomicU64::new(0),
             issued: AtomicU64::new(0),
             held: Arc::default(),
@@ -90,7 +92,27 @@ pub struct Snapshot {
     pub eta: Option<Duration>,
 }
 
+/// At most one slot acquisition is pending per import.
+struct CheckWait<'a>(&'a AtomicBool);
+
+impl Drop for CheckWait<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl Progress {
+    pub(super) fn wait_for_check(&self) -> impl Drop + '_ {
+        self.waiting_for_check.store(true, Ordering::Release);
+        CheckWait(&self.waiting_for_check)
+    }
+
+    /// A refill wait must not mask a stalled probe, including a local repair read.
+    pub(crate) fn only_waiting_for_check(&self) -> bool {
+        self.waiting_for_check.load(Ordering::Acquire)
+            && self.issued.load(Ordering::Relaxed) == self.answered()
+    }
+
     /// Provider requests answered so far.
     pub fn answered(&self) -> u64 {
         self.answered.load(Ordering::Relaxed)

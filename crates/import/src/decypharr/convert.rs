@@ -46,12 +46,13 @@ struct Article {
     file_size: u64,
 }
 
-struct Probes<'a> {
+struct Probes<'a, 'b> {
+    fetched: &'b mut u64,
     client: &'a Client,
     articles: HashMap<&'a str, Article>,
 }
 
-impl<'a> Probes<'a> {
+impl<'a> Probes<'a, '_> {
     async fn get(&mut self, id: &'a str) -> Result<Article, ConversionError> {
         if let Some(article) = self.articles.get(id) {
             return Ok(*article);
@@ -59,6 +60,7 @@ impl<'a> Probes<'a> {
         if self.articles.len() >= MAX_PROBES {
             return Err(ConversionError::ProbeLimit);
         }
+        *self.fetched += 1;
         let body = probe::article(self.client, id)
             .await
             .map_err(|error| match error {
@@ -192,10 +194,19 @@ fn part(segments: Segments, offset: u64, start: u64, end: u64) -> FilePart {
 /// Convert one live file selected from a completed manifest. The caller must use
 /// the returned size, which can differ from an estimated plain-media length.
 pub async fn convert(file: &NzbFileMeta, client: &Client) -> Result<FileMeta, ConversionError> {
+    convert_counted(file, client, &mut 0).await
+}
+
+pub(super) async fn convert_counted(
+    file: &NzbFileMeta,
+    client: &Client,
+    fetched: &mut u64,
+) -> Result<FileMeta, ConversionError> {
     let segs = meta::validate(file)?;
     let plan = meta::plan(file, &segs)?;
     let count = plan.runs.len();
     let mut probes = Probes {
+        fetched,
         client,
         articles: HashMap::new(),
     };

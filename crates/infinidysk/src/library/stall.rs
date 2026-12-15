@@ -232,6 +232,7 @@ impl Fixture {
         let discovery =
             Arc::new(Discovery::new(Arc::clone(&config), Arc::clone(&sab.probes), queue).unwrap());
         let mut library = Library::load(Parts {
+            path_source: crate::upgrade::PathSource::Altmount,
             db: db.clone(),
             vfs,
             handoff,

@@ -3999,3 +3999,51 @@ async fn a_blocked_member_of_an_encrypted_rar_set_is_left_out_before_it_is_mappe
     reader.read_to_end(&mut all).await.unwrap();
     assert!(all == video);
 }
+
+#[tokio::test]
+async fn the_watchdog_counts_a_hung_stat_but_not_waiting_for_a_check_slot() {
+    use infinidysk_queue::import::Step;
+
+    let articles = post("sample", "media.mkv", &mkv(4000, 1), 1000);
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (arrived, _release) = server.hold_stat(&articles[0].message_id);
+    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    let (queue, client) = queue_budgeted(&[&server], &path, 4, 1).await;
+    let stall = Duration::from_millis(300);
+    let queue = queue.with_stall_timeout(stall);
+    let submission = Submission {
+        file_name: "job.nzb",
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    queue
+        .enqueue(&submission, &nzb(&[("media.mkv", &articles, 4000, 1000)]))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let checks = client.begin_import_checks();
+        let slot = checks.acquire().await;
+        let attempt = queue.process_next();
+        tokio::pin!(attempt);
+        tokio::select! {
+            _ = &mut attempt => panic!("attempt ended before checking"),
+            () = async {
+                while !queue.progress().iter().any(|(_, snapshot)| snapshot.step == Step::Checking) {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        // There is no provider wait yet. Even two watchdog intervals must pass.
+        assert!(tokio::time::timeout(2 * stall, &mut attempt).await.is_err());
+        assert_eq!(server.stat_commands(), 0);
+        drop(slot);
+        tokio::select! {
+            _ = &mut attempt => panic!("attempt ended before the first STAT arrived"),
+            result = arrived => result.unwrap(),
+        }
+        // The attempt now owns a hung request and has a refill queued.
+        assert!(attempt.await);
+        assert_eq!(queue.db().queue().await.unwrap()[0].stuck_count, 1);
+    }).await.unwrap();
+}

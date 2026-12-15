@@ -107,13 +107,28 @@ Next steps in the docs:
 - Backup and restore for SQLite, [scheduled maintenance jobs](https://www.infinidysk.com/v2/operate/maintenance/) (including unread download cleanup) and Prometheus metrics
 - Read traces and support packs for playback problems
 - Updates from the System page for installs that run the release archive: a signed download, and the previous version comes back when the new one does not start
-- One-time importers for your 1.x config, library and history, and for an existing altmount install (SQLite or PostgreSQL)
+- One-time imports from 1.x, altmount (SQLite or PostgreSQL) and [Decypharr Usenet libraries](#migrate-a-decypharr-usenet-library)
 
 **Not in 2.x yet**
 
 Addon routes, search, indexers, Prowlarr, Watchtower, Preflight and Warden are not in 2.x yet. The [feature comparison](https://www.infinidysk.com/v2/whats-new/#feature-comparison) has the full list.
 
 Compressed archives cannot be streamed. infinidysk detects them and fails the import with a clear reason.
+
+## Migrate a Decypharr Usenet library
+
+Use a stopped Decypharr 2.5–2.7.2 data directory or a consistent snapshot. Keep a backup of the directory and your library symlinks. Leave Decypharr’s folder naming unchanged.
+
+1. Pause Arr automation and automatic trash removal. Drain the queue and stop Decypharr. Mount the source read-only at `/source` and give infinidysk a fresh `/config`.
+2. Run `infinidysk import-report --from decypharr /source --library-dir /library`. Repeat `--library-dir` for other roots. This reads the source without contacting providers. Check skipped files, the old mount path, Arr matches and provider credentials. Environment-only Decypharr settings are absent from the snapshot.
+3. Set `INFINIDYSK_IMPORT_FROM=decypharr:/source` and start infinidysk. A Usenet-only install can reuse the old mount so existing `__all__` links work during migration. **For a mixed debrid and Usenet library, use a separate mount**, for example `INFINIDYSK__MOUNT__DIR=/mnt/infinidysk`. Keep Decypharr stopped until the rewrite finishes. The old mount stays reserved for debrid on later starts, including after rollback support expires.
+4. If a provider is unavailable, correct the connection settings and retry with the same snapshot. A restart resumes committed work. A changed source requires the original snapshot or a fresh destination.
+5. Create the admin account. Check the report on **System** and configure the library folders under **Settings → Imports**. Give infinidysk write access to these folders. Update the SAB URL and key in each Arr. Check the new WebDAV credentials and any previous URL prefix.
+6. Verify playback, an archive seek, an existing Arr item and a new grab. Wait for the library scan to rewrite matching symlinks to `.ids`. Remove the import variable and read-only source mount after success. On mixed installs, restart Decypharr for debrid only and verify its links before resuming automation and trash removal.
+
+Only completed Usenet files with usable metadata migrate. Direct mount mode, local downloads, signed STRM links, encrypted or compressed archive members, pending jobs and SAB history do not migrate. Imported files lack original NZBs for export, reprocessing and PAR2 repair. The importer may fetch up to 64 articles per file to verify sizes. The destination can use SQLite or PostgreSQL.
+
+The scan accepts old `nzbs/` links only under the Decypharr mount. The new mount keeps its own `/nzbs`. Rollback is available until a complete clean scan and seven days without legacy playback, or until you choose **Stop accepting now**. To revert, stop infinidysk and run `infinidysk import-rollback --to decypharr --dry-run` with the same config and library mounts. Check the counts, then repeat without `--dry-run` and restart Decypharr. This restores matching symlinks as absolute `<old mount>/__all__/<folder>/<file>` links, including links that used relative paths or `nzbs/`. Keep your backup for exact restoration.
 
 ## Reporting problems
 
