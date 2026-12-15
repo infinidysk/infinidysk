@@ -200,7 +200,9 @@ impl Db {
     ) -> Result<(), Error> {
         let sql = "INSERT INTO arr_owners (instance_id, item_id, file_id, path, job_id) \
                    VALUES ($1, $2, $3, $4, $5) ON CONFLICT (instance_id, item_id) DO UPDATE \
-                   SET file_id = excluded.file_id, path = excluded.path, job_id = excluded.job_id";
+                   SET file_id = excluded.file_id, path = excluded.path, job_id = excluded.job_id, \
+                   remap_pending = arr_owners.remap_pending AND arr_owners.path = excluded.path \
+                   AND arr_owners.file_id IS NOT DISTINCT FROM excluded.file_id";
         on!(self, pool => {
             sqlx::query(sql)
                 .bind(instance)
@@ -311,7 +313,8 @@ impl Db {
     /// in-place override replaced the id without removing the file on disk; returns whether
     /// an owner held it.
     pub async fn clear_owner_file(&self, instance: Uuid, file_id: i64) -> Result<bool, Error> {
-        let sql = "UPDATE arr_owners SET file_id = NULL WHERE instance_id = $1 AND file_id = $2";
+        let sql = "UPDATE arr_owners SET file_id = NULL, remap_pending = FALSE \
+                   WHERE instance_id = $1 AND file_id = $2";
         let cleared = on!(self, pool => {
             sqlx::query(sql)
                 .bind(instance)
@@ -335,12 +338,12 @@ impl Db {
         path: &str,
     ) -> Result<(), Error> {
         // One statement, so the cleared owner moves only while no owner holds the id.
-        const BY_FILE: &str = "UPDATE arr_owners SET path = $4 \
-                               WHERE instance_id = $1 AND (file_id = $2 OR (file_id IS NULL \
+        const BY_FILE: &str = "UPDATE arr_owners SET path = $4, remap_pending = FALSE \
+                               WHERE path <> $4 AND instance_id = $1 AND (file_id = $2 OR (file_id IS NULL \
                                AND path = $3 AND NOT EXISTS (SELECT 1 FROM arr_owners o \
                                WHERE o.instance_id = $1 AND o.file_id = $2)))";
-        const BY_PATH: &str =
-            "UPDATE arr_owners SET path = $3 WHERE instance_id = $1 AND path = $2";
+        const BY_PATH: &str = "UPDATE arr_owners SET path = $3, remap_pending = FALSE \
+                               WHERE path <> $3 AND instance_id = $1 AND path = $2";
         on!(self, pool => {
             match file_id {
                 Some(id) => sqlx::query(BY_FILE).bind(instance).bind(id).bind(previous).bind(path),
@@ -430,7 +433,8 @@ impl Db {
         owner: &ArrOwner,
         file_id: i64,
     ) -> Result<(), Error> {
-        let sql = "UPDATE arr_owners SET file_id = $5 WHERE instance_id = $1 AND item_id = $2 \
+        let sql = "UPDATE arr_owners SET file_id = $5, remap_pending = FALSE \
+                   WHERE instance_id = $1 AND item_id = $2 AND file_id IS DISTINCT FROM $5 \
                    AND file_id IS NOT DISTINCT FROM $3 AND path = $4";
         on!(self, pool => {
             sqlx::query(sql)
@@ -466,17 +470,19 @@ impl Db {
     }
 
     /// Moves Arr `instance`'s file that is `item` from `from` to `to`, waiting for a new
-    /// file id when `pending`. Does nothing when it is no longer at `from`.
+    /// file id when `pending`. A later import may have reused the same path.
     pub async fn move_owner(
         &self,
         instance: Uuid,
         item: ItemId,
+        file_id: Option<i64>,
         from: &str,
         to: &str,
         pending: bool,
     ) -> Result<(), Error> {
         let sql = "UPDATE arr_owners SET path = $4, remap_pending = $5 \
-                   WHERE instance_id = $1 AND item_id = $2 AND path = $3";
+                   WHERE instance_id = $1 AND item_id = $2 AND path = $3 \
+                   AND file_id IS NOT DISTINCT FROM $6";
         on!(self, pool => {
             sqlx::query(sql)
                 .bind(instance)
@@ -484,30 +490,37 @@ impl Db {
                 .bind(from)
                 .bind(to)
                 .bind(pending)
+                .bind(file_id)
                 .execute(pool)
                 .await?;
         });
         Ok(())
     }
 
-    /// Gives Arr `instance`'s file that is `item` the id its rescan gave it.
+    /// Apply the rescan only if the recorded owner is still at the destination.
     pub async fn settle_owner(
         &self,
         instance: Uuid,
         item: ItemId,
+        previous: Option<i64>,
+        path: &str,
         file_id: i64,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let sql = "UPDATE arr_owners SET file_id = $3, remap_pending = FALSE \
-                   WHERE instance_id = $1 AND item_id = $2";
-        on!(self, pool => {
+                   WHERE instance_id = $1 AND item_id = $2 AND path = $4 \
+                   AND file_id IS NOT DISTINCT FROM $5";
+        let updated = on!(self, pool => {
             sqlx::query(sql)
                 .bind(instance)
                 .bind(item.0)
                 .bind(file_id)
+                .bind(path)
+                .bind(previous)
                 .execute(pool)
-                .await?;
+                .await?
+                .rows_affected()
         });
-        Ok(())
+        Ok(updated > 0)
     }
 
     /// How many Arr files wait for a new file id, of `instance` or of any.

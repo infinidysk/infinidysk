@@ -1,0 +1,113 @@
+use infinidysk_core::{ItemId, ItemKind};
+use infinidysk_db::{Conversion, ConversionOwner, Db, Item};
+use uuid::Uuid;
+
+/// A stale rollback must leave a newer move alone. A failed rollback must
+/// leave the journal and every owner together for another attempt.
+pub(super) async fn conversion_rollback(db: &Db, url: &str) {
+    const FAIL: &str = "CREATE UNIQUE INDEX fail_restore ON arr_owners (path) \
+                        WHERE path = '/test/a.mkv' AND file_id IS DISTINCT FROM 99";
+    const CLEAR: &str = "DROP INDEX fail_restore";
+    let content = db
+        .item(ItemId::CONTENT)
+        .await
+        .expect("query")
+        .expect("root");
+    let file = Item::child(&content, "rollback.mkv", ItemKind::NzbFile).expect("file");
+    db.insert(std::slice::from_ref(&file), &[])
+        .await
+        .expect("insert");
+    let row = Conversion {
+        source: "/test/a.mkv".into(),
+        target: "/test/a.strm".into(),
+        item: file.id,
+        state: 2,
+        from_link: true,
+        to_link: false,
+        original: file.id.ids_path(),
+        written: "pointer".into(),
+        owners: "[]".into(),
+        reason: None,
+    };
+    db.put_conversion(&row).await.expect("journal");
+    let owners = [None, Some(7), Some(8), Some(9)].map(|file_id| ConversionOwner {
+        instance: Uuid::now_v7(),
+        file_id,
+        from: &row.source,
+        to: &row.target,
+    });
+    for owner in &owners {
+        db.record_owner(owner.instance, file.id, owner.file_id, owner.from, None)
+            .await
+            .expect("owner");
+    }
+    // Arr assigned a new ID at the fourth owner's source before replay.
+    db.record_owner(owners[3].instance, file.id, Some(99), &row.source, None)
+        .await
+        .expect("reimport");
+    for owner in &owners {
+        db.move_owner(
+            owner.instance,
+            file.id,
+            owner.file_id,
+            owner.from,
+            owner.to,
+            true,
+        )
+        .await
+        .expect("move");
+    }
+    let stale = Conversion {
+        state: 3,
+        ..row.clone()
+    };
+    assert!(
+        !db.rollback_conversion(&stale, &owners)
+            .await
+            .expect("stale")
+    );
+    assert_eq!(db.remap_pending(None).await.expect("pending"), 3);
+
+    // Fail the second restore after the first has already succeeded.
+    if url.starts_with("sqlite:") {
+        let raw = sqlx::SqlitePool::connect(url).await.expect("open");
+        sqlx::query(FAIL).execute(&raw).await.expect("index");
+        assert!(db.rollback_conversion(&row, &owners).await.is_err());
+        sqlx::query(CLEAR).execute(&raw).await.expect("drop");
+        raw.close().await;
+    } else {
+        let raw = sqlx::PgPool::connect(url).await.expect("open");
+        sqlx::query(FAIL).execute(&raw).await.expect("index");
+        assert!(db.rollback_conversion(&row, &owners).await.is_err());
+        sqlx::query(CLEAR).execute(&raw).await.expect("drop");
+        raw.close().await;
+    }
+    assert_eq!(
+        db.conversions().await.expect("journal"),
+        std::slice::from_ref(&row)
+    );
+    assert_eq!(db.remap_pending(None).await.expect("pending"), 3);
+
+    // A new import at the target must not inherit a pending rescan.
+    db.record_owner(owners[2].instance, file.id, Some(77), &row.target, None)
+        .await
+        .expect("reimport");
+    assert!(
+        !db.settle_owner(owners[2].instance, file.id, Some(8), &row.target, 88)
+            .await
+            .expect("stale rescan")
+    );
+    assert!(
+        db.rollback_conversion(&row, &owners)
+            .await
+            .expect("rollback")
+    );
+    assert!(!db.rollback_conversion(&row, &owners).await.expect("repeat"));
+    assert_eq!(db.conversions().await.expect("journal").len(), 0);
+    assert_eq!(db.remap_pending(None).await.expect("pending"), 0);
+    for (i, owner) in owners.iter().enumerate() {
+        let files = db.owners(owner.instance).await.expect("owners");
+        assert_eq!(files[0].path, if i == 2 { owner.to } else { owner.from });
+        assert_eq!(files[0].file_id, [None, Some(7), Some(77), Some(99)][i]);
+    }
+}

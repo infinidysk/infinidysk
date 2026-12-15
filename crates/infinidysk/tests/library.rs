@@ -549,3 +549,188 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
     server.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(root);
 }
+
+/// Both a saved run and a cancelled one replay interrupted moves on startup.
+/// Only the saved run should also walk the rest of the library.
+#[tokio::test]
+async fn restart_keeps_a_replacement_until_check_can_retry_the_move() {
+    for cancelled in [false, true] {
+        let root = std::env::temp_dir().join(format!("infinidysk-replay-{}", ItemId::new()));
+        let (lib, mount) = (root.join("lib"), root.join("mnt"));
+        fs::create_dir_all(&lib).unwrap();
+        fs::create_dir_all(mount.join(".ids")).unwrap();
+        let (addr, shutdown, server) = boot(&root, &mount).await;
+        let (_, view) = admin(addr, "GET", "/api/v1/settings", "").await;
+        let mut settings = view["settings"].clone();
+        settings["imports"]["library_dirs"] = json!([{ "path": lib, "arr_path": "/tv" }]);
+        settings["imports"]["strm_dir"] = json!(root.join("strm"));
+        settings["network"]["public_url"] = json!("http://media.example");
+        settings["health"]["enabled"] = json!(false);
+        let (code, _) = admin(addr, "PUT", "/api/v1/settings", &settings.to_string()).await;
+        assert_eq!(code, "HTTP/1.1 200 OK");
+        let db = Db::connect(&format!(
+            "sqlite:{}",
+            root.join("infinidysk.sqlite").display()
+        ))
+        .await
+        .unwrap();
+        let parent = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let items = [
+            "a.mkv",
+            "b.mkv",
+            "c.mkv",
+            "z.mkv",
+            "replacement.mkv",
+            "other.mkv",
+        ]
+        .map(|name| Item::child(&parent, name, ItemKind::NzbFile).unwrap());
+        db.insert(&items, &[]).await.unwrap();
+        let [published, written, removed, original, replacement, other] = &items;
+        let pointer = |item: &Item| format!("{}/{}", mount.display(), item.id.ids_path());
+        for item in &items[..4] {
+            link(&lib.join(&item.name), &pointer(item));
+        }
+        convert(addr, json!({ "strategy": "strm" })).await;
+
+        // Keep the saved walk waiting until cancellation or shutdown.
+        let parked = root.join("parked");
+        fs::rename(&lib, &parked).unwrap();
+        admin(addr, "POST", "/api/v1/library/check", "").await;
+        until(addr, "missing folder", |v| v["state"] == "waiting").await;
+        if cancelled {
+            let (_, view) = admin(addr, "POST", "/api/v1/library/cancel", "").await;
+            assert_eq!(view["state"], "cancelled");
+        }
+        shutdown.cancel();
+        server.await.unwrap().unwrap();
+        fs::rename(parked, &lib).unwrap();
+
+        let instance = ItemId::new().0;
+        // Arr reported an import at the source after WRITTEN. In one run
+        // this owner is new, in the other it has a different file ID.
+        db.record_owner(instance, written.id, Some(12), "/tv/b.mkv", None)
+            .await
+            .unwrap();
+        // After unlink, a late import at the old name must not move the
+        // other Arr's owner back to a source that is gone.
+        let late = ItemId::new().0;
+        db.record_owner(instance, removed.id, Some(14), "/tv/c.strm", None)
+            .await
+            .unwrap();
+        db.record_owner(late, removed.id, Some(16), "/tv/c.mkv", None)
+            .await
+            .unwrap();
+        db.record_owner(instance, original.id, Some(7), "/tv/z.mkv", None)
+            .await
+            .unwrap();
+        db.move_owner(
+            instance,
+            original.id,
+            Some(7),
+            "/tv/z.mkv",
+            "/tv/z.strm",
+            true,
+        )
+        .await
+        .unwrap();
+        let owner = |instance, stem: &str, file_id| {
+            json!({
+                "instance": instance, "from": format!("/tv/{stem}.mkv"), "to": format!("/tv/{stem}.strm"),
+                "file_id": file_id, "media": null, "details": null, "monitor": [], "settled": false,
+            })
+        };
+        // Interrupt at publication, WRITTEN, just after unlink, and after
+        // the owner move with a different item now at the source path.
+        for (item, state) in [(published, 1), (written, 2), (removed, 3), (original, 3)] {
+            let source = lib.join(&item.name);
+            let target = source.with_extension("strm");
+            if item != removed {
+                link(
+                    &source,
+                    &pointer(if item == original { replacement } else { item }),
+                );
+            }
+            db.put_conversion(&Conversion {
+                source: source.display().to_string(),
+                target: target.display().to_string(),
+                item: item.id,
+                state,
+                from_link: true,
+                to_link: false,
+                original: pointer(item),
+                written: fs::read_to_string(&target).unwrap(),
+                owners: if item == original {
+                    json!([owner(instance, "z", 7)]).to_string()
+                } else if item == written && !cancelled {
+                    json!([owner(instance, "b", 11)]).to_string()
+                } else if item == removed {
+                    json!([owner(instance, "c", 14), owner(late, "c", 15)]).to_string()
+                } else {
+                    "[]".into()
+                },
+                reason: None,
+            })
+            .await
+            .unwrap();
+        }
+        let old = fs::read(lib.join("z.strm")).unwrap();
+        link(&lib.join(&other.name), &pointer(other));
+        let (addr, shutdown, server) = boot(&root, &mount).await;
+        let expected = if cancelled { "cancelled" } else { "idle" };
+        let view = until(addr, "recovered", |v| {
+            v["state"] == expected
+                && v["progress"]["problems_total"] == 2
+                && v["pending_remaps"] == 0
+        })
+        .await;
+        assert_eq!(view["progress"]["rescans_total"], 0);
+        assert!(
+            db.item_owners(removed.id)
+                .await
+                .unwrap()
+                .iter()
+                .any(|(id, file)| *id == instance && file.path == "/tv/c.strm")
+        );
+        assert_eq!(
+            db.item_owners(original.id).await.unwrap()[0].1.path,
+            "/tv/z.mkv"
+        );
+        assert_eq!(
+            fs::read_link(lib.join("z.mkv")).unwrap(),
+            PathBuf::from(pointer(replacement))
+        );
+        assert_eq!(fs::read(lib.join("z.strm")).unwrap(), old);
+        assert_eq!(lib.join("other.strm").exists(), !cancelled);
+        assert_eq!(
+            db.item_owners(written.id).await.unwrap()[0].1.path,
+            "/tv/b.mkv"
+        );
+        for item in &items[..3] {
+            assert_eq!(lib.join(&item.name).is_symlink(), item == written);
+            assert!(lib.join(&item.name).with_extension("strm").exists());
+        }
+        assert_eq!(db.conversions().await.unwrap().len(), 0);
+
+        fs::rename(lib.join("z.strm"), root.join("saved.strm")).unwrap();
+        admin(addr, "POST", "/api/v1/library/check", "").await;
+        let view = until(addr, "retried", |v| v["state"] == "idle").await;
+        assert_eq!(view["progress"]["problems_total"], 0);
+        assert!(!lib.join("b.mkv").is_symlink());
+        assert_eq!(
+            db.item_owners(written.id).await.unwrap()[0].1.path,
+            "/tv/b.strm"
+        );
+        assert!(
+            fs::read_to_string(lib.join("z.strm"))
+                .unwrap()
+                .contains(&replacement.id.ids_path())
+        );
+        assert!(fs::symlink_metadata(lib.join("z.mkv")).is_err());
+        assert!(lib.join("other.strm").exists());
+        assert_eq!(db.conversions().await.unwrap().len(), 0);
+        shutdown.cancel();
+        server.await.unwrap().unwrap();
+        db.close().await;
+        fs::remove_dir_all(root).unwrap();
+    }
+}

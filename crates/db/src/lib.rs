@@ -55,7 +55,7 @@ pub use health::{
     Repair, Structural, UserAction, UserRequest,
 };
 pub use history::{HistoryEntry, HistoryQuery, JobStatus};
-pub use library::Conversion;
+pub use library::{Conversion, ConversionOwner};
 pub use maintenance::{UnlinkedRecord, UnreadMember, UnreadRoot};
 pub use media_probe::{Defect, MediaProbe, ProbeAttempt, ProbeOutcome};
 pub use metrics::latest_metrics_schema;

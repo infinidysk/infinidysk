@@ -21,8 +21,8 @@ use tower::ServiceExt as _;
 
 use super::gate::Gates;
 use super::{
-    ConversionState, Fault, INTENT, KEYS_KEY, Library, Next, Parts, PreviewRequest, PreviousKey,
-    Run, SWEEP_KEY, Sweep, folders,
+    ConversionState, Fault, INTENT, KEYS_KEY, Library, Next, Parts, Pass, PreviewRequest,
+    PreviousKey, Run, SWEEP_KEY, Sweep,
 };
 use crate::arr::Discovery;
 use crate::config::{ConfigStore, LibraryDir};
@@ -113,6 +113,8 @@ enum Fail {
     Before,
     /// The write goes through; the sync of a target a later run finds in place fails.
     Sync,
+    /// A competing symlink appears after lookup and before publication.
+    Competing(ItemId),
 }
 
 static FAILS: Mutex<Vec<(PathBuf, Fail)>> = Mutex::new(Vec::new());
@@ -149,6 +151,10 @@ pub(super) fn fail_point(
 
     match fail(path) {
         None | Some(Fail::Sync) => put(),
+        Some(Fail::Competing(item)) => {
+            std::os::unix::fs::symlink(format!("../mnt/{}", item.ids_path()), path)?;
+            put()
+        }
         Some(Fail::Landed) => {
             put()?;
             Err(crate::confined::unsynced(std::io::Error::other(
@@ -253,6 +259,11 @@ impl Fixture {
             tv,
             movies,
         }
+    }
+
+    async fn pass(&self) -> Pass {
+        let settings = self.library.settings().await;
+        Pass::new(&settings, self.library.known(&settings).await)
     }
 
     /// What an Arr does to grab a release: `mode=addfile`.
@@ -496,11 +507,10 @@ async fn a_write_that_lands_late_is_finished_from_the_journal() {
         reason: None,
     };
     f.db.put_conversion(&c).await.unwrap();
-    let settings = f.library.settings().await;
     let hung = Hung::new(&f.movies);
     let stepped = f
         .library
-        .steps(c, Vec::new(), false, &folders(&settings))
+        .steps(c, Vec::new(), false, &mut f.pass().await)
         .await;
     assert!(matches!(stepped, Err(Fault::Stalled(_))));
     let journal = f.db.conversions().await.unwrap();
@@ -520,7 +530,7 @@ async fn a_write_that_lands_late_is_finished_from_the_journal() {
     let cancel = tokio_util::sync::CancellationToken::new();
     let left = f
         .library
-        .finish_unfinished(&settings, &mut waiting, &cancel)
+        .finish_unfinished(&mut f.pass().await, &mut waiting, &cancel)
         .await;
     assert!(matches!(left, Ok(false)), "the move finished");
     assert_eq!(waiting, None);
@@ -669,10 +679,9 @@ async fn a_run_cancelled_late_in_its_pass_stays_cancelled() {
     assert_eq!(f.job().0, ConversionState::Cancelled);
 }
 
-/// The source changed after a write that landed late: the next run takes the written
-/// target back with the journal row instead of leaving it beside the new source.
+/// Even without a restart, the published target may now be the only pointer left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_late_write_for_a_changed_source_is_taken_back() {
+async fn a_late_write_for_a_changed_source_is_kept_and_reported() {
     let f = Fixture::new().await;
     let source = f.movies.join("a.mkv");
     let target = f.movies.join("a.strm");
@@ -694,11 +703,10 @@ async fn a_late_write_for_a_changed_source_is_taken_back() {
         reason: None,
     };
     f.db.put_conversion(&c).await.unwrap();
-    let settings = f.library.settings().await;
     let hung = Hung::new(&f.movies);
     let stepped = f
         .library
-        .steps(c, Vec::new(), false, &folders(&settings))
+        .steps(c, Vec::new(), false, &mut f.pass().await)
         .await;
     assert!(matches!(stepped, Err(Fault::Stalled(_))));
     drop(hung);
@@ -708,21 +716,33 @@ async fn a_late_write_for_a_changed_source_is_taken_back() {
         "the write landed after the converter gave up"
     );
 
-    // An Arr replaces the source meanwhile.
+    // An Arr replaces the source and installs a byte-identical target.
+    let replacement = f.movies.join("replacement");
+    std::fs::copy(&target, &replacement).unwrap();
+    std::fs::rename(replacement, &target).unwrap();
     std::fs::remove_file(&source).unwrap();
     let replaced = f.link(&source);
     let mut waiting = None;
     let cancel = tokio_util::sync::CancellationToken::new();
     let left = f
         .library
-        .finish_unfinished(&settings, &mut waiting, &cancel)
+        .finish_unfinished(&mut f.pass().await, &mut waiting, &cancel)
         .await;
     assert!(matches!(left, Ok(false)), "the row is undone");
     assert_eq!(waiting, None);
-    assert!(
-        std::fs::symlink_metadata(&target).is_err(),
-        "the late target is taken back"
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "http://x/view/a.mkv?downloadKey=k"
     );
+    let progress = f.library.lock().progress.clone();
+    assert_eq!(progress.problems_total, 1);
+    assert_eq!(progress.problems[0].path, source.display().to_string());
+    assert!(
+        progress.problems[0]
+            .reason
+            .contains(&target.display().to_string())
+    );
+    assert!(!progress.problems[0].reason.contains("downloadKey"));
     assert!(
         std::fs::read_link(&source)
             .unwrap()
@@ -730,6 +750,217 @@ async fn a_late_write_for_a_changed_source_is_taken_back() {
             .contains(&replaced.ids_path()),
         "the new source stays"
     );
+    assert_eq!(f.db.conversions().await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn replay_keeps_the_source_when_the_target_disappeared_or_changed() {
+    let f = Fixture::new().await;
+    let settings = f.library.settings().await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    for state in [super::WRITTEN, super::MOVED] {
+        for replaced in [false, true] {
+            let source = f.movies.join(format!("{state}-{replaced}.mkv"));
+            let target = source.with_extension("strm");
+            let item = f.link(&source);
+            let original = std::fs::read_link(&source).unwrap();
+            let written = super::Target::of(&settings).strm(item, "a.mkv");
+            if replaced {
+                // It even names the same item, but the key is foreign.
+                std::fs::write(
+                    &target,
+                    format!("http://x/view/{}?downloadKey=other", item.ids_path()),
+                )
+                .unwrap();
+            }
+            f.db.put_conversion(&Conversion {
+                source: source.display().to_string(),
+                target: target.display().to_string(),
+                item,
+                state,
+                from_link: true,
+                to_link: false,
+                original: original.display().to_string(),
+                written: written.text().to_owned(),
+                owners: "[]".to_owned(),
+                reason: None,
+            })
+            .await
+            .unwrap();
+            for _ in 0..2 {
+                let result = f
+                    .library
+                    .finish_unfinished(&mut f.pass().await, &mut None, &cancel)
+                    .await;
+                assert!(matches!(result, Ok(false)));
+                assert_eq!(std::fs::read_link(&source).unwrap(), original);
+                assert_eq!(target.exists(), replaced);
+                assert_eq!(f.db.conversions().await.unwrap().len(), 0);
+            }
+        }
+    }
+    assert_eq!(f.library.lock().progress.problems_total, 4);
+}
+
+#[tokio::test]
+async fn a_competing_link_is_reused_only_for_the_same_item() {
+    let f = Fixture::new().await;
+    let (source, text) = seed_old_strm(&f).await;
+    let item = super::parse_strm(&text).unwrap().0;
+    let target = source.with_extension("");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    for winner in [ItemId::new(), item] {
+        FAILS
+            .lock()
+            .unwrap()
+            .push((target.clone(), Fail::Competing(winner)));
+        f.library.start(Run::default()).await;
+        f.library.convert(&cancel).await;
+        FAILS.lock().unwrap().retain(|(p, _)| *p != target);
+        assert_eq!(
+            std::fs::read_link(&target).unwrap(),
+            PathBuf::from(format!("../mnt/{}", winner.ids_path()))
+        );
+        assert_eq!(f.db.conversions().await.unwrap().len(), 0);
+        if winner == item {
+            assert!(!source.exists());
+            assert_eq!(f.library.lock().progress.converted, 1);
+        } else {
+            assert_eq!(std::fs::read_to_string(&source).unwrap(), text);
+            assert_eq!(f.library.lock().progress.problems_total, 1);
+            std::fs::remove_file(&target).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn replay_waits_for_the_keys_that_recognize_an_equivalent_target() {
+    let f = Fixture::new().await;
+    let (target, text) = seed_old_strm(&f).await;
+    let item = super::parse_strm(&text).unwrap().0;
+    let source = target.with_extension("");
+    let original = format!("{}/{}", f.mount.display(), item.ids_path());
+    std::os::unix::fs::symlink(&original, &source).unwrap();
+    let row = Conversion {
+        source: source.display().to_string(),
+        target: target.display().to_string(),
+        item,
+        state: super::WRITTEN,
+        from_link: true,
+        to_link: false,
+        original,
+        written: super::Target::of(&f.library.settings().await)
+            .strm(item, "a.mkv")
+            .text()
+            .to_owned(),
+        owners: "[]".into(),
+        reason: None,
+    };
+    f.db.put_conversion(&row).await.unwrap();
+    let mut keys: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    keys[0].rewritten_ms = Some(1);
+    f.db.write_config(&[(KEYS_KEY, "invalid")], &[])
+        .await
+        .unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    assert_eq!(f.library.convert(&cancel).await, Next::Later);
+    assert_eq!(f.db.conversions().await.unwrap(), [row]);
+    assert!(source.is_symlink());
+
+    f.library.store(KEYS_KEY, &keys).await;
+    let mut pass = f.pass().await;
+    let replay = f
+        .library
+        .finish_unfinished(&mut pass, &mut None, &cancel)
+        .await;
+    assert!(matches!(replay, Ok(false)));
+    assert_eq!(
+        pass.kept.files, 1,
+        "the reused STRM still needs the old key"
+    );
+    assert!(std::fs::symlink_metadata(&source).is_err());
+    assert_eq!(std::fs::read_to_string(target).unwrap(), text);
+    assert_eq!(f.db.conversions().await.unwrap().len(), 0);
+    f.library.tick().await;
+    let saved: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    assert_eq!(saved[0].rewritten_ms, None);
+}
+
+#[tokio::test]
+async fn a_conflict_skips_the_walk_and_late_import_and_keeps_the_old_key() {
+    let f = Fixture::new().await;
+    let (source, text) = seed_old_strm(&f).await;
+    let item = super::parse_strm(&text).unwrap().0;
+    let target = source.with_extension("");
+    // Same item, but a STRM body at the path that should hold a symlink.
+    std::fs::write(&target, &text).unwrap();
+    let to = super::Target::of(&f.library.settings().await).link(item);
+    let c = Conversion {
+        source: source.display().to_string(),
+        target: target.display().to_string(),
+        item,
+        state: super::MOVED,
+        from_link: false,
+        to_link: true,
+        original: text.clone(),
+        written: to.text().to_owned(),
+        owners: "[]".into(),
+        reason: None,
+    };
+    f.db.put_conversion(&c).await.unwrap();
+    f.library
+        .parts
+        .discovery
+        .imported
+        .lock()
+        .unwrap()
+        .push(c.source);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    f.library.start(Run::default()).await;
+    assert_eq!(f.library.convert(&cancel).await, Next::Again);
+    assert_eq!(f.library.lock().progress.problems_total, 1);
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), text);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
+    assert_eq!(f.db.conversions().await.unwrap().len(), 0);
+    let keys: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    assert_eq!(keys[0].rewritten_ms, None);
+    assert_eq!(f.library.convert(&cancel).await, Next::Idle);
+}
+
+#[tokio::test]
+async fn an_unreadable_target_keeps_the_move_for_retry() {
+    let f = Fixture::new().await;
+    let source = f.movies.join("a.mkv");
+    let target = source.with_extension("strm");
+    let item = f.link(&source);
+    let original = std::fs::read_link(&source).unwrap();
+    let written = super::Target::of(&f.library.settings().await).strm(item, "a.mkv");
+    if !Fixture::unreadable(&target, written.text()) {
+        return;
+    }
+    let c = Conversion {
+        source: source.display().to_string(),
+        target: target.display().to_string(),
+        item,
+        state: super::MOVED,
+        from_link: true,
+        to_link: false,
+        original: original.display().to_string(),
+        written: written.text().to_owned(),
+        owners: "[]".into(),
+        reason: None,
+    };
+    f.db.put_conversion(&c).await.unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    f.library.start(Run::default()).await;
+    assert_eq!(f.library.convert(&cancel).await, Next::Later);
+    assert_eq!(std::fs::read_link(&source).unwrap(), original);
+    assert_eq!(f.db.conversions().await.unwrap(), [c]);
+    let problem = f.library.lock().progress.problems[0].reason.clone();
+    assert!(problem.contains(&format!("checking target {}", target.display())));
+    Fixture::readable(&target);
+    assert_eq!(f.library.convert(&cancel).await, Next::Again);
+    assert!(std::fs::symlink_metadata(&source).is_err());
     assert_eq!(f.db.conversions().await.unwrap().len(), 0);
 }
 
@@ -764,12 +995,11 @@ async fn a_resumed_row_keeps_a_target_it_did_not_write_beside_a_replaced_source(
     std::fs::remove_file(&source).unwrap();
     let replaced = f.link(&source);
 
-    let settings = f.library.settings().await;
     let mut waiting = None;
     let cancel = tokio_util::sync::CancellationToken::new();
     let left = f
         .library
-        .finish_unfinished(&settings, &mut waiting, &cancel)
+        .finish_unfinished(&mut f.pass().await, &mut waiting, &cancel)
         .await;
     assert!(matches!(left, Ok(false)), "the row is done");
     assert_eq!(
@@ -787,13 +1017,8 @@ async fn a_resumed_row_keeps_a_target_it_did_not_write_beside_a_replaced_source(
     assert_eq!(f.db.conversions().await.unwrap().len(), 0);
 }
 
-/// A write that fails before it put anything in place does not make the target ours,
-/// even when the target cannot be read afterwards: the pointer an Arr puts there later
-/// stays when the source is replaced.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_write_that_fails_before_it_landed_does_not_own_the_target() {
-    use std::os::unix::fs::PermissionsExt as _;
-
+#[tokio::test]
+async fn a_failed_publication_leaves_the_source_and_competing_target_intact() {
     let f = Fixture::new().await;
     let source = f.movies.join("a.mkv");
     let target = f.movies.join("a.strm");
@@ -816,42 +1041,19 @@ async fn a_write_that_fails_before_it_landed_does_not_own_the_target() {
         reason: None,
     };
     f.db.put_conversion(&c).await.unwrap();
-    let settings = f.library.settings().await;
     FAILS.lock().unwrap().push((target.clone(), Fail::Before));
     let stepped = f
         .library
-        .steps(c, Vec::new(), false, &folders(&settings))
+        .steps(c, Vec::new(), false, &mut f.pass().await)
         .await;
     FAILS.lock().unwrap().retain(|(p, _)| *p != target);
     assert!(matches!(stepped, Err(Fault::File(_))), "the write failed");
-    assert!(
-        !f.library.wrote().contains(&target),
-        "a write that failed before it landed does not own the target"
-    );
-    let unreadable = std::fs::read(&target).is_err();
-    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
-    if !unreadable {
-        // Root reads it anyway; there is nothing to check.
-        return;
-    }
-
-    // An Arr puts the pointer there and replaces the source.
-    std::fs::write(&target, written).unwrap();
-    std::fs::remove_file(&source).unwrap();
-    f.link(&source);
-    let mut waiting = None;
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let left = f
-        .library
-        .finish_unfinished(&settings, &mut waiting, &cancel)
-        .await;
-    assert!(matches!(left, Ok(false)));
-    assert_eq!(
-        std::fs::read_to_string(&target).unwrap(),
-        written,
-        "the target stays"
-    );
     assert_eq!(f.db.conversions().await.unwrap().len(), 0);
+    assert_eq!(std::fs::metadata(&target).unwrap().len(), 0);
+    assert_eq!(
+        std::fs::read_link(source).unwrap(),
+        f.mount.join(item.ids_path())
+    );
 }
 
 /// A write that fails after its target landed (the folder's sync failed) keeps its row
@@ -879,11 +1081,10 @@ async fn a_write_that_fails_after_it_landed_keeps_its_intent() {
         reason: None,
     };
     f.db.put_conversion(&c).await.unwrap();
-    let settings = f.library.settings().await;
     FAILS.lock().unwrap().push((target.clone(), Fail::Landed));
     let stepped = f
         .library
-        .steps(c, Vec::new(), false, &folders(&settings))
+        .steps(c, Vec::new(), false, &mut f.pass().await)
         .await;
     FAILS.lock().unwrap().retain(|(p, _)| *p != target);
     assert!(matches!(stepped, Err(Fault::File(_))));
@@ -896,7 +1097,7 @@ async fn a_write_that_fails_after_it_landed_keeps_its_intent() {
     let cancel = tokio_util::sync::CancellationToken::new();
     let left = f
         .library
-        .finish_unfinished(&settings, &mut waiting, &cancel)
+        .finish_unfinished(&mut f.pass().await, &mut waiting, &cancel)
         .await;
     assert!(matches!(left, Ok(false)), "the next run finishes the move");
     assert!(target.exists());
@@ -933,11 +1134,10 @@ async fn a_landed_target_whose_folder_cannot_be_synced_keeps_its_source() {
         reason: None,
     };
     f.db.put_conversion(&c).await.unwrap();
-    let settings = f.library.settings().await;
     FAILS.lock().unwrap().push((target.clone(), Fail::Landed));
     let stepped = f
         .library
-        .steps(c, Vec::new(), false, &folders(&settings))
+        .steps(c, Vec::new(), false, &mut f.pass().await)
         .await;
     FAILS.lock().unwrap().retain(|(p, _)| *p != target);
     assert!(matches!(stepped, Err(Fault::File(_))));
@@ -948,7 +1148,7 @@ async fn a_landed_target_whose_folder_cannot_be_synced_keeps_its_source() {
     let cancel = tokio_util::sync::CancellationToken::new();
     let left = f
         .library
-        .finish_unfinished(&settings, &mut waiting, &cancel)
+        .finish_unfinished(&mut f.pass().await, &mut waiting, &cancel)
         .await;
     FAILS.lock().unwrap().retain(|(p, _)| *p != target);
     assert!(matches!(left, Ok(true)), "the row is left for a later run");
@@ -963,7 +1163,7 @@ async fn a_landed_target_whose_folder_cannot_be_synced_keeps_its_source() {
 
     let left = f
         .library
-        .finish_unfinished(&settings, &mut waiting, &cancel)
+        .finish_unfinished(&mut f.pass().await, &mut waiting, &cancel)
         .await;
     assert!(matches!(left, Ok(false)), "the next run finishes the move");
     assert!(target.exists());
@@ -1004,12 +1204,11 @@ async fn a_resumed_row_keeps_a_target_whose_source_is_gone() {
     std::fs::remove_file(&source).unwrap();
     std::fs::write(&target, written).unwrap();
 
-    let settings = f.library.settings().await;
     let mut waiting = None;
     let cancel = tokio_util::sync::CancellationToken::new();
     let left = f
         .library
-        .finish_unfinished(&settings, &mut waiting, &cancel)
+        .finish_unfinished(&mut f.pass().await, &mut waiting, &cancel)
         .await;
     assert!(matches!(left, Ok(false)), "the row is done");
     assert_eq!(waiting, None);
@@ -1369,7 +1568,7 @@ async fn a_sweep_with_a_missing_library_folder_is_not_clean() {
 }
 
 /// A resumed row whose source cannot be read stays for a later run: an earlier attempt's
-/// write may have landed, and only the row can take it back.
+/// write may have landed, so the row waits until the source can be checked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_resumed_row_with_an_unreadable_source_stays() {
     let f = Fixture::new().await;
@@ -1391,12 +1590,11 @@ async fn a_resumed_row_with_an_unreadable_source_stays() {
         reason: None,
     };
     f.db.put_conversion(&c).await.unwrap();
-    let settings = f.library.settings().await;
     let mut waiting = None;
     let cancel = tokio_util::sync::CancellationToken::new();
     let left = f
         .library
-        .finish_unfinished(&settings, &mut waiting, &cancel)
+        .finish_unfinished(&mut f.pass().await, &mut waiting, &cancel)
         .await;
     Fixture::readable(&source);
     assert!(matches!(left, Ok(true)), "the row is left for a later run");

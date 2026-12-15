@@ -14,7 +14,7 @@ use infinidysk_core::ItemId;
 use nix::errno::Errno;
 use nix::fcntl::{AT_FDCWD, AtFlags, OFlag, openat, readlinkat, renameat};
 use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat, mkdirat};
-use nix::unistd::{Gid, Uid, UnlinkatFlags, fchown, fchownat, fsync, symlinkat, unlinkat};
+use nix::unistd::{Gid, Uid, UnlinkatFlags, fchown, fchownat, fsync, linkat, symlinkat, unlinkat};
 
 const DIR: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_DIRECTORY)
@@ -27,6 +27,36 @@ pub enum Entry {
     File(u64),
     Link,
     Other,
+}
+
+#[derive(Clone, Copy)]
+pub enum Publish {
+    Replace,
+    Create,
+}
+
+impl Publish {
+    /// Publish a prepared entry in its own directory. A competing creator must
+    /// win even if it appeared after the converter last checked the name.
+    fn install(self, dir: &OwnedFd, tmp: &OsStr, name: &OsStr) -> io::Result<()> {
+        if matches!(self, Self::Replace) {
+            return Ok(renameat(dir, tmp, dir, name)?);
+        }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            use nix::fcntl::{RenameFlags, renameat2};
+            match renameat2(dir, tmp, dir, name, RenameFlags::RENAME_NOREPLACE) {
+                Ok(()) => return Ok(()),
+                Err(Errno::ENOSYS | Errno::EINVAL | Errno::EOPNOTSUPP) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        // linkat creates the name exclusively. Empty flags link the symlink
+        // itself, even when its target is missing. The folder still needs sync
+        // if removing the private name fails after publication.
+        linkat(dir, tmp, dir, name, AtFlags::empty())?;
+        unlinkat(dir, tmp, UnlinkatFlags::NoRemoveDir).map_err(unsynced)
+    }
 }
 
 /// A write or link that is in place, but whose folder could not be synced, so it may not
@@ -107,6 +137,17 @@ impl Root {
         owner: (u32, u32),
         after: Option<SystemTime>,
     ) -> io::Result<()> {
+        self.write_with(path, bytes, owner, after, Publish::Replace)
+    }
+
+    pub fn write_with(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        owner: (u32, u32),
+        after: Option<SystemTime>,
+        publish: Publish,
+    ) -> io::Result<()> {
         let (dirs, name) = self.split(path)?;
         let chain = self.dirs(&dirs, Some(owner))?;
         let dir = last(&chain);
@@ -129,8 +170,7 @@ impl Root {
             }
             file.sync_all()?;
             own(&file, owner)?;
-            renameat(dir, tmp.as_os_str(), dir, name)?;
-            io::Result::Ok(())
+            publish.install(dir, &tmp, name)
         })();
         if written.is_err() {
             let _ = unlinkat(dir, tmp.as_os_str(), UnlinkatFlags::NoRemoveDir);
@@ -140,7 +180,13 @@ impl Root {
     }
 
     /// Points the symlink `path` at `target` through a temporary link, durably.
-    pub fn link(&self, path: &Path, target: &str, (uid, gid): (u32, u32)) -> io::Result<()> {
+    pub fn link(
+        &self,
+        path: &Path,
+        target: &str,
+        (uid, gid): (u32, u32),
+        publish: Publish,
+    ) -> io::Result<()> {
         let (dirs, name) = self.split(path)?;
         let chain = self.dirs(&dirs, None)?;
         let dir = last(&chain);
@@ -157,8 +203,7 @@ impl Root {
                     AtFlags::AT_SYMLINK_NOFOLLOW,
                 )?;
             }
-            renameat(dir, tmp.as_os_str(), dir, name)?;
-            io::Result::Ok(())
+            publish.install(dir, &tmp, name)
         })();
         if linked.is_err() {
             let _ = unlinkat(dir, tmp.as_os_str(), UnlinkatFlags::NoRemoveDir);
@@ -348,6 +393,34 @@ mod tests {
     }
 
     #[test]
+    fn create_preserves_a_competing_file_or_dangling_link() {
+        let tmp = scratch();
+        let dir = tmp.join("root");
+        let root = Root::open(&dir).unwrap();
+        let file = dir.join("a.strm");
+        let link = dir.join("b.mkv");
+        fs::write(&file, "first").unwrap();
+        symlink("missing", &link).unwrap();
+        let owner = (0, 0);
+        for path in [&file, &link] {
+            let error = root
+                .write_with(path, b"new", owner, None, Publish::Create)
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+            let error = root.link(path, "new", owner, Publish::Create).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(fs::read_to_string(file).unwrap(), "first");
+        assert_eq!(fs::read_link(link).unwrap(), Path::new("missing"));
+        assert_eq!(
+            fs::read_dir(dir).unwrap().count(),
+            2,
+            "no temporary entries"
+        );
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
     fn refuses_a_symlinked_folder_below_the_root() {
         let tmp = scratch();
         let owner = {
@@ -362,7 +435,10 @@ mod tests {
             .write(&tmp.join("root/sub/a.strm"), b"x", owner)
             .unwrap_err();
         assert!(error.to_string().contains("is a symlink"), "{error}");
-        assert!(root.link(&tmp.join("root/sub/a"), "t", owner).is_err());
+        assert!(
+            root.link(&tmp.join("root/sub/a"), "t", owner, Publish::Replace)
+                .is_err()
+        );
         assert!(root.remove(&tmp.join("root/sub/kept.strm"), 0).is_err());
         assert!(root.entry(&tmp.join("root/sub/kept.strm")).is_err());
         assert_eq!(

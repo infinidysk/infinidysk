@@ -24,6 +24,7 @@ mod fold;
 mod health;
 mod history;
 mod items;
+mod library;
 mod maintenance;
 mod media_probe;
 mod replacements;
@@ -751,9 +752,13 @@ async fn exercise(db: &Db) {
     db.record_owner(b, ep.id, None, "/tv2/S/e.mkv", None)
         .await
         .expect("record");
+    db.move_owner(a, ep.id, Some(7), "/tv/S/e.mkv", "/tv/S/e.mkv", true)
+        .await
+        .expect("pending");
     db.rename_owner(a, Some(7), "/tv/S/e.mkv", "/tv/S/f.mkv")
         .await
         .expect("rename");
+    assert!(!db.item_remap_pending(ep.id).await.expect("renamed"));
     let forget = |arr, which| async move { db.forget_owners(arr, &which).await.expect("forget") };
     assert_eq!(forget(a, OwnedFile::Path("/tv/S/e.mkv".into())).await, []);
     let mut owners = db.owner_instances(ep.id).await.expect("query");
@@ -773,7 +778,11 @@ async fn exercise(db: &Db) {
     );
     // An in-place override clears the file id while keeping ownership; a rename or delete
     // under the new id still matches by path.
+    db.move_owner(a, ep.id, Some(7), "/tv/S/f.mkv", "/tv/S/f.mkv", true)
+        .await
+        .expect("pending");
     assert!(db.clear_owner_file(a, 7).await.expect("clear"));
+    assert!(!db.item_remap_pending(ep.id).await.expect("cleared"));
     assert!(
         !db.clear_owner_file(a, 7).await.expect("clear"),
         "nothing left to clear"
@@ -1106,6 +1115,7 @@ async fn sqlite_storage_round_trips() {
     let url = format!("sqlite:{}", path.display());
     let db = Db::connect(&url).await.expect("connect");
     exercise(&db).await;
+    library::conversion_rollback(&db, &url).await;
     adoption_during_cleanup_keeps_the_item(&db, &url).await;
     let names = unicode_names(&db).await;
     unicode_names_match(&db, &names).await;
@@ -1168,6 +1178,7 @@ async fn postgres_storage_round_trips() {
     let url = format!("{base}/{name}");
     let db = Db::connect(&url).await.expect("connect");
     exercise(&db).await;
+    library::conversion_rollback(&db, &url).await;
     adoption_during_cleanup_keeps_the_item(&db, &url).await;
     let names = unicode_names(&db).await;
     unicode_names_match(&db, &names).await;

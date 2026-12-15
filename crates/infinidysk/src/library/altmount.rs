@@ -21,7 +21,7 @@ use super::{
     try_stored,
 };
 use crate::config::Settings;
-use crate::confined::Root;
+use crate::confined::{Publish, Root};
 use crate::handoff::MAX_STRM_BYTES;
 use crate::upgrade::{
     ALTMOUNT_PATHS_KEY, ALTMOUNT_STRM_KEY, ALTMOUNT_USES, AltmountPaths, AltmountStrm,
@@ -1081,7 +1081,7 @@ impl Library {
                                 if holds(&root_fd, &at, &from)? != Some(true) {
                                     return Ok(false);
                                 }
-                                put(&root_fd, &at, &want, owner)?;
+                                put(&root_fd, &at, &want, owner, Publish::Replace)?;
                                 Ok(true)
                             })
                             .await;
@@ -1741,7 +1741,9 @@ pub async fn rollback_altmount(
                 return Ok(false);
             }
             match &op.to {
-                Pointer::Link(target) => root.link(&op.path, target, opts.owner)?,
+                Pointer::Link(target) => {
+                    root.link(&op.path, target, opts.owner, Publish::Replace)?;
+                }
                 Pointer::Strm(url) => {
                     root.write_fresher(&op.path, url.as_bytes(), opts.owner, old_mtime)?;
                 }
