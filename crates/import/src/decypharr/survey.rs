@@ -27,6 +27,7 @@ pub struct LibraryLinks {
     pub roots_scanned: u64,
     pub roots_unreadable: u64,
     pub dirs_unreadable: u64,
+    pub links_unreadable: u64,
     pub matched_all_links: u64,
     pub matched_nzbs_links: u64,
     pub other_mount_links: u64,
@@ -299,11 +300,9 @@ fn survey_blocking(
             name: "items",
             reason,
         })?;
-        let folder = if item.name.is_empty() {
-            item_key.as_str()
-        } else {
-            item.name.as_str()
-        };
+        // Decypharr resolves library folders by the items.db key.
+        let folder = item_key.as_str();
+        let folder_conflict = !item.name.is_empty() && item.name != folder;
 
         let mut file_keys: Vec<&String> = item.files.keys().collect();
         file_keys.sort();
@@ -335,6 +334,12 @@ fn survey_blocking(
                     continue;
                 }
             };
+
+            if folder_conflict {
+                s.visible_files_nzb += 1;
+                s.record_failure("folder key disagrees with item name");
+                continue;
+            }
 
             let filename = if file_proto.name.is_empty() {
                 file_key.as_str()
@@ -456,12 +461,9 @@ fn survey_blocking(
     )
     .unwrap_or(u64::MAX);
 
-    if !library_dirs.is_empty() {
-        s.library_links = Some(scan_library_dirs(
-            library_dirs,
-            &s.mount_dir,
-            &importable_paths,
-        ));
+    let mount = Path::new(&s.mount_dir);
+    if !library_dirs.is_empty() && mount.is_absolute() {
+        s.library_links = Some(scan_library_dirs(library_dirs, mount, &importable_paths));
     }
 
     Ok(s)
@@ -528,8 +530,7 @@ fn strip_suffix_ignore_ascii_case<'a>(value: &'a str, suffix: &str) -> Option<&'
 }
 
 /// Counts distinct pending/in-flight staged NZB jobs in `usenet/nzbs/`, deduplicating
-/// companion markers (`.nzb` + `.nzb.processing`) and excluding jobs with `.processed`
-/// or `.failed` markers (matching Decypharr's `ClaimNewNZBs`).
+/// companion markers. Decypharr checks terminal markers only for unclaimed NZBs.
 fn count_staged_nzbs(root_canon: &Path, nzbs_dir: &Path) -> (u64, bool) {
     let resolved = match verify_regular_dir(root_canon, nzbs_dir) {
         Ok(dir) => dir,
@@ -539,7 +540,8 @@ fn count_staged_nzbs(root_canon: &Path, nzbs_dir: &Path) -> (u64, bool) {
     let Ok(entries) = std::fs::read_dir(resolved) else {
         return (0, true);
     };
-    let mut staged_ids: HashSet<String> = HashSet::new();
+    let mut staged_ids = HashSet::new();
+    let mut plain_ids = HashSet::new();
     let mut terminal_ids: HashSet<String> = HashSet::new();
     let mut incomplete = false;
     for entry in entries {
@@ -560,23 +562,29 @@ fn count_staged_nzbs(root_canon: &Path, nzbs_dir: &Path) -> (u64, bool) {
         };
         if let Some(stem) = strip_suffix_ignore_ascii_case(name, ".nzb.processed")
             .or_else(|| strip_suffix_ignore_ascii_case(name, ".nzb.failed"))
-            .or_else(|| strip_suffix_ignore_ascii_case(name, ".processed"))
-            .or_else(|| strip_suffix_ignore_ascii_case(name, ".failed"))
         {
             if !stem.is_empty() {
                 terminal_ids.insert(stem.to_owned());
             }
+        } else if let Some(stem) = strip_suffix_ignore_ascii_case(name, ".nzb")
+            && !stem.is_empty()
+        {
+            plain_ids.insert(stem.to_owned());
         } else if let Some(stem) = strip_suffix_ignore_ascii_case(name, ".nzb.importing")
             .or_else(|| strip_suffix_ignore_ascii_case(name, ".nzb.processing"))
             .or_else(|| strip_suffix_ignore_ascii_case(name, ".processing"))
-            .or_else(|| strip_suffix_ignore_ascii_case(name, ".nzb"))
             .or_else(|| strip_suffix_ignore_ascii_case(name, ".queued"))
             && !stem.is_empty()
         {
             staged_ids.insert(stem.to_owned());
         }
     }
-    let count = u64::try_from(staged_ids.difference(&terminal_ids).count()).unwrap_or(u64::MAX);
+    staged_ids.extend(
+        plain_ids
+            .into_iter()
+            .filter(|id| !terminal_ids.contains(id)),
+    );
+    let count = u64::try_from(staged_ids.len()).unwrap_or(u64::MAX);
     (count, incomplete)
 }
 
@@ -757,11 +765,10 @@ fn classify_job(
 
 fn scan_library_dirs(
     roots: &[PathBuf],
-    mount_dir: &str,
+    mount: &Path,
     importable: &HashSet<(String, String)>,
 ) -> LibraryLinks {
     let mut out = LibraryLinks::default();
-    let mount_prefix = mount_dir.trim_end_matches('/');
     let mut matched_set: HashSet<(String, String)> = HashSet::new();
     let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
 
@@ -808,6 +815,7 @@ fn scan_library_dirs(
                 } else if ft.is_symlink() {
                     let link_path = entry.path();
                     let Ok(target) = std::fs::read_link(&link_path) else {
+                        out.links_unreadable += 1;
                         continue;
                     };
                     let resolved = if target.is_absolute() {
@@ -815,7 +823,11 @@ fn scan_library_dirs(
                     } else {
                         lexical_normalize(&dir.join(&target))
                     };
-                    let Some(rel) = strip_mount_prefix(&resolved, mount_prefix) else {
+                    let Ok(relative) = resolved.strip_prefix(mount) else {
+                        continue;
+                    };
+                    let Some(rel) = relative.to_str() else {
+                        out.other_mount_links += 1;
                         continue;
                     };
                     if let Some((folder, file)) = split_two(rel.strip_prefix("__all__/"))
@@ -852,15 +864,6 @@ fn lexical_normalize(path: &Path) -> PathBuf {
         }
     }
     out
-}
-
-fn strip_mount_prefix<'a>(resolved: &'a Path, mount_prefix: &str) -> Option<&'a str> {
-    if mount_prefix.is_empty() {
-        return None;
-    }
-    let s = resolved.to_str()?;
-    let rest = s.strip_prefix(mount_prefix)?;
-    rest.strip_prefix('/')
 }
 
 fn split_two(rest: Option<&str>) -> Option<(&str, &str)> {
@@ -1030,14 +1033,20 @@ impl fmt::Display for Survey {
         if let Some(links) = &self.library_links {
             writeln!(
                 f,
-                "  library links ({} roots scanned, {} unreadable roots, {} unreadable folders): {} __all__/ links, {} nzbs/ links ({} distinct importable files), {} other links under old mount",
+                "  library links ({} roots scanned, {} unreadable roots, {} unreadable folders, {} unreadable links): {} __all__/ links, {} nzbs/ links ({} distinct importable files), {} other links under old mount",
                 links.roots_scanned,
                 links.roots_unreadable,
                 links.dirs_unreadable,
+                links.links_unreadable,
                 links.matched_all_links,
                 links.matched_nzbs_links,
                 links.matched_files,
                 links.other_mount_links
+            )?;
+        } else if !Path::new(&self.mount_dir).is_absolute() {
+            writeln!(
+                f,
+                "  library links: unavailable (set an absolute Decypharr mount path in the config.json snapshot)"
             )?;
         } else {
             writeln!(
@@ -1141,10 +1150,18 @@ mod tests {
         std::fs::write(nzbs.join("job4.nzb"), b"<nzb/>").unwrap();
         std::fs::write(nzbs.join("job4.nzb.processed"), b"").unwrap();
 
+        assert_eq!(count_staged_nzbs(&root_canon, &nzbs), (2, false));
+
+        // A terminal marker only suppresses a plain .nzb with the same name.
+        std::fs::write(nzbs.join("job2.nzb.failed"), b"").unwrap();
+        std::fs::write(nzbs.join("job3.queued"), b"").unwrap();
+        std::fs::write(nzbs.join("job4.nzb.processing"), b"").unwrap();
+        std::fs::write(nzbs.join("job5.nzb"), b"<nzb/>").unwrap();
+        std::fs::write(nzbs.join("job5.failed"), b"").unwrap();
         let (count, incomplete) = count_staged_nzbs(&root_canon, &nzbs);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!incomplete);
-        assert_eq!(count, 2);
+        assert_eq!(count, 5);
     }
 
     fn write_test_store(path: &Path, records: &[(&str, &[u8])]) {
@@ -1291,7 +1308,7 @@ mod tests {
     }
 
     #[test]
-    fn items_join_rejects_missing_entry_file_size_conflict_and_entry_byte_range() {
+    fn items_join_rejects_conflicting_folders_and_inconsistent_files() {
         use prost::Message as _;
 
         let dir = std::env::temp_dir().join(format!("infinidysk-join-{}", uuid::Uuid::new_v4()));
@@ -1370,13 +1387,22 @@ mod tests {
             &dir.join("db/entries.db"),
             &[("job-1", &entry.encode_to_vec())],
         );
-        write_test_store(&dir.join("db/items.db"), &[("200", &item.encode_to_vec())]);
+        // The same payload under another key must never publish the original paths twice.
+        let payload = item.encode_to_vec();
+        write_test_store(
+            &dir.join("db/items.db"),
+            &[("200", &payload), ("201", &payload)],
+        );
 
         let (tx, _rx) = tokio::sync::watch::channel((0, None));
         let report = survey_blocking(&dir, &[], &tx).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert_eq!(report.visible_files_nzb, 3);
+        assert_eq!(report.visible_files_nzb, 6);
+        assert_eq!(
+            report.failures.get("folder key disagrees with item name"),
+            Some(&3)
+        );
         assert_eq!(
             report.failures.get("visible file missing from entry"),
             Some(&1)

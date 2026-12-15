@@ -458,37 +458,21 @@ pub(super) fn custom_url_base_of(url_base: &str) -> Option<&str> {
 
 /// Checks that `url` is an `http://` or `https://` URL with a non-empty host component.
 fn has_valid_http_host(url: &str) -> bool {
+    // URL parsing recovers malformed input like "https:///api" and a trailing colon.
+    // Require an explicit authority before letting the parser check the host and port.
     let Some((scheme, rest)) = url.split_once("://") else {
         return false;
     };
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || authority.is_empty()
+        || authority.ends_with(':')
+        || authority.contains('\\')
+        || authority.bytes().any(|b| b.is_ascii_whitespace())
+    {
         return false;
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-    if hostport.is_empty() || hostport.bytes().any(|b| b.is_ascii_whitespace()) {
-        return false;
-    }
-    if let Some(bracketed) = hostport.strip_prefix('[') {
-        let Some((ipv6, after)) = bracketed.split_once(']') else {
-            return false;
-        };
-        if ipv6.is_empty() {
-            return false;
-        }
-        return after.is_empty()
-            || after
-                .strip_prefix(':')
-                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
-    }
-    let (host, port) = match hostport.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (hostport, None),
-    };
-    if host.is_empty() {
-        return false;
-    }
-    port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    url::Url::parse(url).is_ok_and(|parsed| parsed.has_host())
 }
 
 #[cfg(test)]
@@ -559,6 +543,24 @@ mod tests {
                 incomplete: 3,
             }
         );
+    }
+
+    #[test]
+    fn arr_inference_requires_a_valid_http_authority() {
+        let cfg = Config::parse(
+            r#"{"arrs":[
+                {"name":"Sonarr","host":"http:sonarr/?next=https://other","token":"k"},
+                {"name":"Sonarr","host":"http://sonarr:99999","token":"k"},
+                {"name":"Sonarr","host":"http://[invalid]:8989","token":"k"},
+                {"name":"Sonarr","host":"http://sonarr:","token":"k"},
+                {"name":"Sonarr","host":"https://[::1]:8989/base","token":"k"}
+            ]}"#,
+        )
+        .unwrap();
+        let (arrs, summary) = cfg.infer_arrs();
+        assert_eq!(summary.incomplete, 4);
+        assert_eq!(summary.matched, 1);
+        assert_eq!(arrs[0].1.host, "https://[::1]:8989/base");
     }
 
     #[test]

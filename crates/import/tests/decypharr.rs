@@ -195,6 +195,32 @@ async fn golden_v25_and_v272_fixtures_survey_identically_and_never_mutate_source
 }
 
 #[tokio::test]
+async fn library_scan_distinguishes_an_unknown_mount_from_the_filesystem_root() {
+    let tmp = TempDir::new();
+    let source = tmp.path().join("source");
+    copy_dir_recursive(&fixture_dir("v272"), &source);
+    let lib = tmp.path().join("library");
+    fs::create_dir(&lib).unwrap();
+    symlink("/__all__/100/1.mkv", lib.join("1.mkv")).unwrap();
+
+    let config = source.join("config.json");
+    fs::write(&config, "{}").unwrap();
+    let report = survey_with_library_dirs(&source, std::slice::from_ref(&lib), |_| {})
+        .await
+        .unwrap();
+    assert!(report.library_links.is_none());
+    assert!(report.to_string().contains("library links: unavailable"));
+
+    fs::write(&config, r#"{"mount":{"mount_path":"/"}}"#).unwrap();
+    let report = survey_with_library_dirs(&source, &[lib], |_| {})
+        .await
+        .unwrap();
+    let links = report.library_links.unwrap();
+    assert_eq!(links.matched_all_links, 1);
+    assert_eq!(links.matched_files, 1);
+}
+
+#[tokio::test]
 async fn library_dir_scan_matches_importable_links_and_isolates_debrid_and_dir_symlinks() {
     let tmp = TempDir::new();
     let lib = tmp.path().join("library");
