@@ -349,7 +349,9 @@ impl Disk {
         let copy = match read {
             Ok(file) => super::decode(file, &article.id).ok(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(_) => return Err(PinError::Unavailable),
+            // Keep the unreadable copy until the writer can atomically
+            // replace it with a body that fits every current owner.
+            Err(_) => return Ok(false),
         };
         // Another owner may have joined or left during the read.
         let valid = {
@@ -476,9 +478,25 @@ mod tests {
             .unwrap();
         assert_eq!(disk.stats().committed_bytes, 0);
 
+        // An unreadable copy stays in place until a checked replacement lands.
+        // A symlink loop fails to read even when the test runs as root.
+        let path = disk.path(k);
+        let held = disk
+            .reserve(std::slice::from_ref(&a), PinMode::New)
+            .await
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        assert!(!disk.verify(&a).await.unwrap());
+        assert!(path.is_symlink());
+        disk.write_pin(&a, posted, Bytes::from_static(b"abcd"))
+            .await
+            .unwrap();
+        assert!(held.intact());
+        drop(held);
+
         // Leave the header and file length intact. Only the checksum can
         // distinguish this copy from a ready one after restart.
-        let path = disk.path(k);
         let mut file = std::fs::read(&path).unwrap();
         *file.last_mut().unwrap() ^= 1;
         std::fs::write(&path, file).unwrap();

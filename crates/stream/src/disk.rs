@@ -840,9 +840,7 @@ impl Disk {
                         extra,
                         extra,
                     )?;
-                }
-                if bytes != p.bytes {
-                    index.committed = index.committed - p.bytes + bytes;
+                    index.committed += extra;
                     index.pins.get_mut(&key).ok_or(PinError::Conflict)?.bytes = bytes;
                 }
             } else if pin {
@@ -900,6 +898,10 @@ impl Disk {
                 p.verified = pin
                     && p.required()
                         .admits(write.posted.offset, write.data.len() as u64);
+                // A shorter replacement frees space only after the rename.
+                let excess = p.bytes - bytes;
+                p.bytes = bytes;
+                index.committed -= excess;
             }
             (
                 index.total,
