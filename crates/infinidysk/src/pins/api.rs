@@ -21,7 +21,7 @@ pub(super) fn reason(error: &PinError) -> &'static str {
     match error {
         PinError::Disabled => "Enable the disk cache in Performance settings.",
         PinError::Indexing => "The disk cache is still starting. Try again shortly.",
-        PinError::Conflict => "An article conflicts with another pin.",
+        PinError::Conflict | PinError::Placement(_) => "An article conflicts with another pin.",
         PinError::Capacity { disk: false, .. } => {
             "Release other pins or increase the disk cache size."
         }
@@ -46,7 +46,7 @@ fn refused(error: &PinError) -> Response {
     let (status, code) = match error {
         PinError::Disabled => (StatusCode::CONFLICT, "disabled"),
         PinError::Indexing => (StatusCode::SERVICE_UNAVAILABLE, "indexing"),
-        PinError::Conflict => (StatusCode::CONFLICT, "placement"),
+        PinError::Conflict | PinError::Placement(_) => (StatusCode::CONFLICT, "placement"),
         PinError::Capacity { disk: false, .. } => (StatusCode::CONFLICT, "cache_limit"),
         PinError::Capacity { disk: true, .. } => (StatusCode::CONFLICT, "disk_space"),
         PinError::Missing => (StatusCode::CONFLICT, "needs_repair"),

@@ -3449,22 +3449,27 @@ async fn cache_pin_serves_offline_after_restart_and_releases_only_the_last_sourc
     let path = root.join("test.sqlite");
     let data: Vec<u8> = (0..3072).map(|i| u8::try_from(i % 251).unwrap()).collect();
     let posts = post("test-pin", "item.bin", &data, 1024);
+    // The file ends one byte before the end of its final posted article.
+    let data = &data[..3071];
     let meta = FileMeta::Nzb(NzbFile {
         segments: Segments {
             items: posts
                 .iter()
-                .map(|p| Segment {
+                .enumerate()
+                .map(|(i, p)| Segment {
                     id: p.message_id.clone(),
-                    size: 1024,
+                    size: if i == 2 { 1023 } else { 1024 },
                     fallbacks: Vec::new(),
                 })
                 .collect(),
-            sizes_trusted: true,
+            sizes_trusted: false,
             ..Segments::default()
         },
         proof: None,
     });
-    let provider = LoopbackServer::start(posts).await.unwrap();
+    let provider = LoopbackServer::start(posts.clone()).await.unwrap();
+    let (first, start) = provider.hold_article(&posts[0].message_id);
+    let (last, finish) = provider.hold_article(&posts[2].message_id);
     let (addr, cancel, server, url) = launch_at(path.clone(), None, [], false).await;
     let (_, body) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
     let mut settings = serde_json::from_str::<Value>(&body).unwrap()["settings"].take();
@@ -3486,9 +3491,19 @@ async fn cache_pin_serves_offline_after_restart_and_releases_only_the_last_sourc
     let blob = BlobId::new();
     item.meta_blob = Some(blob);
     item.size = Some(data.len() as u64);
+    let mut exact = Item::child(&parent, "exact.bin", ItemKind::NzbFile).unwrap();
+    let exact_blob = BlobId::new();
+    exact.meta_blob = Some(exact_blob);
+    exact.size = item.size;
+    let strict = format!("/api/v1/files/{}/pin?source=manual", exact.id);
+    let mut strict_meta = meta.clone();
+    strict_meta.segment_lists_mut()[0].sizes_trusted = true;
     db.insert(
-        std::slice::from_ref(&item),
-        &[(blob, &blob::encode_meta(&meta).unwrap())],
+        &[item.clone(), exact],
+        &[
+            (blob, &blob::encode_meta(&meta).unwrap()),
+            (exact_blob, &blob::encode_meta(&strict_meta).unwrap()),
+        ],
     )
     .await
     .unwrap();
@@ -3526,6 +3541,24 @@ async fn cache_pin_serves_offline_after_restart_and_releases_only_the_last_sourc
         serde_json::from_str::<Value>(&body).unwrap()["state"],
         "queued"
     );
+    // Join before the final fetch, then release the stricter pin while
+    // its length check is in flight. The remaining pin can use the body.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        first.await.unwrap();
+        assert_eq!(
+            status(addr, &admin_request("PUT", &strict, "{}")).await,
+            "HTTP/1.1 202 Accepted"
+        );
+        start.send(()).unwrap();
+        last.await.unwrap();
+        assert_eq!(
+            status(addr, &admin_request("DELETE", &strict, "")).await,
+            "HTTP/1.1 204 No Content"
+        );
+        finish.send(()).unwrap();
+    })
+    .await
+    .unwrap();
     wait_ready(addr, &pin).await;
     let (code, body) = send(addr, &admin_request("PUT", &app, r#"{"ttl_seconds":3600}"#)).await;
     assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
@@ -3545,7 +3578,7 @@ async fn cache_pin_serves_offline_after_restart_and_releases_only_the_last_sourc
         .find(|e| e["item_id"] == json!(item.id))
         .expect("the pinned file appears alongside the category directories");
     assert_eq!(entry["pin_state"], "pinned");
-    assert_eq!(provider.body_commands(), 3);
+    assert_eq!(provider.body_commands(), 4);
     assert_eq!(
         status(addr, &admin_request("PUT", &manual, "{}")).await,
         "HTTP/1.1 200 OK"
@@ -3580,10 +3613,7 @@ async fn cache_pin_serves_offline_after_restart_and_releases_only_the_last_sourc
     drop(provider);
     let (addr, cancel, server, _) = launch_at(path, None, [], false).await;
     wait_ready(addr, &pin).await;
-    for (range, expected) in [
-        ("", &data[..]),
-        ("Range: bytes=932-1111\r\n", &data[932..1112]),
-    ] {
+    for (range, expected) in [("", data), ("Range: bytes=932-1111\r\n", &data[932..1112])] {
         let request = format!(
             "GET /content/item.bin HTTP/1.1\r\nHost: x\r\nAuthorization: Basic YWRtaW46cHc=\r\n{range}Connection: close\r\n\r\n"
         );

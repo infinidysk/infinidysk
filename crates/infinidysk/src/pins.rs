@@ -133,7 +133,7 @@ impl Pins {
             });
             job.sources.insert(row.source, row.expires_at);
             if row.failed {
-                job.reason = Some("An article is unavailable. Retry to check again.");
+                job.reason = Some("The pin could not finish. Retry to check again.");
             }
         }
         for (&id, job) in &mut jobs {
@@ -181,19 +181,18 @@ impl Pins {
         &self,
         admin: &Admin,
         check_damage: bool,
+        purge: bool,
     ) -> Result<(), infinidysk_db::Error> {
         let mut jobs = self.jobs.lock().await;
+        let now = now_ms();
+        // Release expired reservations even while the database is unavailable.
+        jobs.retain(|_, job| job.expire(now));
+        let db = admin.vfs.db();
+        if purge {
+            db.expire_cache_pins(now).await?;
+        }
         if jobs.is_empty() {
             return Ok(());
-        }
-        let now = now_ms();
-        let db = admin.vfs.db();
-        let due = jobs
-            .values()
-            .any(|j| j.sources.values().flatten().any(|&d| d <= now));
-        if due {
-            jobs.retain(|_, job| job.expire(now));
-            db.expire_cache_pins(now).await?;
         }
         let rows = db.cache_pins(now).await?;
         let mut current = BTreeMap::new();
@@ -242,7 +241,9 @@ impl Pins {
             .iter()
             .filter(|(_, job)| job.active(now))
             .min_by_key(|(id, _)| (Some(**id) <= after, **id))?;
-        let work = (id, job.articles[job.ready].clone(), job.cancel.clone());
+        let mut article = job.articles[job.ready].clone();
+        article.expect = job.lease.as_ref()?.required(&article.id)?;
+        let work = (id, article, job.cancel.clone());
         drop(jobs);
         Some(work)
     }
@@ -252,11 +253,16 @@ impl Pins {
         admin: &Admin,
         id: ItemId,
         token: &CancellationToken,
+        article: &PinArticle,
         result: Result<(), PinError>,
     ) {
         let mut jobs = self.jobs.lock().await;
+        let now = now_ms();
+        if result.is_err() {
+            jobs.retain(|_, job| job.expire(now));
+        }
         let Some(job) = jobs.get_mut(&id) else { return };
-        if token.is_cancelled() || job.hidden || !job.active(now_ms()) {
+        if token.is_cancelled() || !job.active(now) {
             return;
         }
         match result {
@@ -287,13 +293,25 @@ impl Pins {
                 job.ready += 1;
             }
             Err(e) => {
+                if job
+                    .lease
+                    .as_ref()
+                    .is_none_or(|lease| lease.stale(article, &e))
+                {
+                    return;
+                }
                 let reason = api::reason(&e);
                 if job.reason != Some(reason) {
                     tracing::warn!(%id,reason,"could not finish disk cache pin");
                 }
                 job.reason = Some(reason);
-                if matches!(e, PinError::Missing | PinError::Conflict)
-                    && admin.vfs.db().fail_cache_pin(id).await.is_ok()
+                if matches!(
+                    e,
+                    PinError::Missing
+                        | PinError::Conflict
+                        | PinError::Placement(_)
+                        | PinError::Capacity { disk: false, .. }
+                ) && admin.vfs.db().fail_cache_pin(id).await.is_ok()
                 {
                     if let Some(lease) = &mut job.lease {
                         lease.release_missing();
@@ -311,9 +329,14 @@ impl Pins {
     async fn monitor(&self, admin: &Admin) {
         let mut damage = admin.live.cache().damage_epoch();
         let mut warned = false;
+        let mut last_purge = Instant::now();
         loop {
             let epoch = admin.live.cache().damage_epoch();
-            if let Err(e) = self.reconcile(admin, epoch != damage).await {
+            let purge = last_purge.elapsed() >= Duration::from_secs(60);
+            if purge {
+                last_purge = Instant::now();
+            }
+            if let Err(e) = self.reconcile(admin, epoch != damage, purge).await {
                 if !warned {
                     tracing::warn!(reason=%e,"could not check disk cache pins");
                 }
@@ -350,7 +373,7 @@ impl Pins {
                 tokio::select! {
                     () = cancel.cancelled() => (),
                     result = cache.fill_pin(&admin.client, &article) => {
-                        self.complete(admin, id, &cancel, result).await;
+                        self.complete(admin, id, &cancel, &article, result).await;
                     }
                 }
             } else {

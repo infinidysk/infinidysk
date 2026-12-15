@@ -179,6 +179,9 @@ impl Index {
         self.total += entry.bytes;
         self.count += 1;
         if let Some(p) = self.pins.get_mut(&key) {
+            // The startup scan can discover the actual size after reservation.
+            self.committed += entry.bytes.saturating_sub(p.bytes);
+            p.bytes = p.bytes.max(entry.bytes);
             p.entry = Some(entry);
             self.protected += entry.bytes;
         } else {
@@ -547,7 +550,9 @@ impl Disk {
 
 /// `limit`, lowered so the volume keeps [`RESERVE`] free.
 fn capped(limit: u64, held: u64, free: Option<u64>) -> u64 {
-    free.map_or(limit, |free| limit.min(held + free.saturating_sub(RESERVE)))
+    free.map_or(limit, |free| {
+        limit.min(held.saturating_add(free).saturating_sub(RESERVE))
+    })
 }
 
 /// Bytes free for unprivileged writes on the volume holding `dir`, or its nearest
@@ -778,17 +783,31 @@ impl Disk {
         }
         let bytes = (HEADER + write.message_id.len() + write.data.len()) as u64;
         let (held, committed, ordinary) = {
-            let index = self.lock();
+            let mut index = self.lock();
             if let Some(p) = index.pins.get(&key) {
-                if !pin
-                    || !p
-                        .expect
-                        .admits(write.posted.offset, write.data.len() as u64)
-                {
+                if !pin {
                     return Err(PinError::Conflict);
+                }
+                let required = p.required();
+                if !required.admits(write.posted.offset, write.data.len() as u64) {
+                    return Err(PinError::Placement(required));
                 }
                 if p.verified {
                     return Ok(());
+                }
+                // Charge an inexact tail before the writer allocates its file.
+                if bytes > p.bytes {
+                    let extra = bytes - p.bytes;
+                    index.check_room(
+                        self.max_bytes.load(Ordering::Relaxed),
+                        free_space(&self.dir).ok_or(PinError::Unavailable)?,
+                        extra,
+                        extra,
+                    )?;
+                }
+                if bytes != p.bytes {
+                    index.committed = index.committed - p.bytes + bytes;
+                    index.pins.get_mut(&key).ok_or(PinError::Conflict)?.bytes = bytes;
                 }
             } else if pin {
                 return Err(PinError::Conflict);
@@ -838,7 +857,7 @@ impl Disk {
             index.insert(key, Entry { bytes, used: now() });
             if let Some(p) = index.pins.get_mut(&key) {
                 p.verified = pin
-                    && p.expect
+                    && p.required()
                         .admits(write.posted.offset, write.data.len() as u64);
             }
             (

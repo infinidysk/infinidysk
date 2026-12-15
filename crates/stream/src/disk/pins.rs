@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use infinidysk_nntp::Expect;
+use infinidysk_nntp::{Expect, MAX_DECODED_LEN};
 
 use super::{Disk, Entry, HEADER, Index, RESERVE, free_space, key};
 
@@ -15,8 +15,11 @@ pub struct PinArticle {
 }
 
 impl PinArticle {
-    pub(super) fn bytes(&self) -> u64 {
-        (HEADER + self.id.len()) as u64 + u64::from(self.expect.max_len)
+    // The last article of an untrusted run may extend beyond the file.
+    // Reserve at least the required span, or the entire known copy.
+    fn bytes(&self, entry: Option<&Entry>) -> u64 {
+        let minimum = (HEADER + self.id.len()) as u64 + u64::from(self.expect.min_len);
+        entry.map_or(minimum, |e| e.bytes.max(minimum))
     }
 }
 
@@ -25,6 +28,7 @@ pub enum PinError {
     Disabled,
     Indexing,
     Conflict,
+    Placement(Expect),
     Capacity {
         required: u64,
         available: u64,
@@ -38,35 +42,69 @@ pub enum PinError {
 pub(super) struct Protected {
     pub entry: Option<Entry>,
     pub verified: bool,
-    pub expect: Expect,
-    bytes: u64,
-    references: usize,
+    first: Expect,
+    shared: Vec<Expect>,
+    pub(super) bytes: u64,
+}
+
+// Exact lengths and minimum lengths can describe the same posted article.
+fn overlap(mut a: Expect, b: Expect) -> Result<Expect, PinError> {
+    a.min_len = a.min_len.max(b.min_len);
+    a.max_len = a.max_len.min(b.max_len);
+    if a.offset != b.offset || a.min_len > a.max_len {
+        return Err(PinError::Conflict);
+    }
+    Ok(a)
+}
+
+impl Protected {
+    pub(super) fn required(&self) -> Expect {
+        self.shared.iter().fold(self.first, |mut e, other| {
+            e.min_len = e.min_len.max(other.min_len);
+            e.max_len = e.max_len.min(other.max_len);
+            e
+        })
+    }
 }
 
 /// Dropping the last reservation returns entries, with their original age,
 /// to the ordinary eviction list.
 pub struct PinLease {
     disk: Arc<Disk>,
-    keys: Vec<u128>,
+    keys: Vec<(u128, Expect)>,
 }
 
 impl PinLease {
+    /// What a fetch must satisfy for all current owners of this article.
+    #[must_use]
+    pub fn required(&self, id: &str) -> Option<Expect> {
+        self.disk.lock().pins.get(&key(id)).map(Protected::required)
+    }
+
+    #[must_use]
+    pub fn stale(&self, article: &PinArticle, error: &PinError) -> bool {
+        // The owners can change twice between fetch, write and completion.
+        // A failure only applies if all three used the same requirement.
+        self.required(&article.id) != Some(article.expect)
+            || matches!(error, PinError::Placement(required) if *required != article.expect)
+    }
+
     #[must_use]
     pub fn intact(&self) -> bool {
         let index = self.disk.lock();
         self.keys
             .iter()
-            .all(|k| index.pins.get(k).is_some_and(|p| p.verified))
+            .all(|(k, _)| index.pins.get(k).is_some_and(|p| p.verified))
     }
 
     /// A permanent failure must not hold space for data that never arrived.
     pub fn release_missing(&mut self) {
         let mut index = self.disk.lock();
-        self.keys.retain(|k| {
-            if index.pins[k].entry.is_some() {
+        self.keys.retain(|&(k, expect)| {
+            if index.pins[&k].entry.is_some() {
                 return true;
             }
-            index.release(*k);
+            index.release(k, expect);
             false
         });
     }
@@ -75,29 +113,40 @@ impl PinLease {
 impl Drop for PinLease {
     fn drop(&mut self) {
         let mut index = self.disk.lock();
-        for k in &self.keys {
-            index.release(*k);
+        for &(k, expect) in &self.keys {
+            index.release(k, expect);
         }
     }
 }
 
 impl Index {
-    fn release(&mut self, k: u128) {
+    fn release(&mut self, k: u128, expect: Expect) {
         let Some(p) = self.pins.get_mut(&k) else {
             return;
         };
-        p.references -= 1;
-        if p.references == 0 {
+        if p.shared.is_empty() {
             self.committed -= p.bytes;
             if let Some(entry) = p.entry {
                 self.protected -= entry.bytes;
                 self.entries.insert(k, entry);
             }
             self.pins.remove(&k);
+            return;
         }
+        let old = p.required().min_len;
+        if let Some(i) = p.shared.iter().position(|e| *e == expect) {
+            p.shared.swap_remove(i);
+        } else {
+            p.first = p.shared.swap_remove(0);
+        }
+        // Only an unfilled reservation can shrink below the old minimum.
+        let minimum = p.bytes - u64::from(old - p.required().min_len);
+        let bytes = minimum.max(p.entry.map_or(0, |entry| entry.bytes));
+        self.committed -= p.bytes - bytes;
+        p.bytes = bytes;
     }
 
-    fn check_room(
+    pub(super) fn check_room(
         &self,
         limit: u64,
         free: u64,
@@ -148,13 +197,17 @@ impl Disk {
         for article in articles {
             if article.id.is_empty()
                 || article.id.len() > u16::MAX as usize
-                || article.expect.min_len != article.expect.max_len
-                || distinct
-                    .insert(key(&article.id), article)
-                    .is_some_and(|old| old.expect != article.expect || old.id != article.id)
+                || article.expect.min_len as usize > MAX_DECODED_LEN
             {
                 return Err(PinError::Conflict);
             }
+            let a = distinct
+                .entry(key(&article.id))
+                .or_insert_with(|| article.clone());
+            if a.id != article.id {
+                return Err(PinError::Conflict);
+            }
+            a.expect = overlap(a.expect, article.expect)?;
         }
         let free = free_space(&self.dir);
         let mut index = self.lock();
@@ -162,12 +215,17 @@ impl Disk {
         let mut missing = 0_u64;
         for (&k, a) in &distinct {
             if let Some(p) = index.pins.get(&k) {
-                if p.expect != a.expect {
+                let required = overlap(p.required(), a.expect)?;
+                let payload = p.bytes - (HEADER + a.id.len()) as u64;
+                if p.verified && !required.admits(required.offset, payload) {
                     return Err(PinError::Conflict);
                 }
+                let extra = a.bytes(None).saturating_sub(p.bytes);
+                additional = additional.checked_add(extra).ok_or(PinError::Conflict)?;
+                missing += extra;
                 continue;
             }
-            let bytes = a.bytes();
+            let bytes = a.bytes(index.entries.get(&k));
             additional = additional.checked_add(bytes).ok_or(PinError::Conflict)?;
             if index.entries.get(&k).is_none_or(|e| e.bytes != bytes) {
                 missing = missing.saturating_add(bytes);
@@ -187,9 +245,10 @@ impl Disk {
             .ok_or(PinError::Conflict)?;
         let mut keys = Vec::with_capacity(distinct.len());
         for (k, a) in distinct {
-            keys.push(k);
+            keys.push((k, a.expect));
             if let Some(p) = index.pins.get_mut(&k) {
-                p.references += 1;
+                p.shared.push(a.expect);
+                p.bytes = p.bytes.max(a.bytes(None));
             } else {
                 let entry = index.entries.remove(&k);
                 index.protected += entry.map_or(0, |e| e.bytes);
@@ -197,10 +256,10 @@ impl Disk {
                     k,
                     Protected {
                         entry,
-                        expect: a.expect,
-                        bytes: a.bytes(),
+                        first: a.expect,
+                        shared: Vec::new(),
+                        bytes: a.bytes(entry.as_ref()),
                         verified: false,
-                        references: 1,
                     },
                 );
             }
@@ -221,9 +280,6 @@ impl Disk {
         {
             let index = self.lock();
             let pin = index.pins.get(&k).ok_or(PinError::Conflict)?;
-            if pin.expect != article.expect {
-                return Err(PinError::Conflict);
-            }
             if pin.verified {
                 return Ok(true);
             }
@@ -233,7 +289,7 @@ impl Disk {
             drop(index);
         }
         let path = self.path(k);
-        let size = article.bytes();
+        let size = (HEADER + article.id.len() + MAX_DECODED_LEN) as u64;
         let read = tokio::task::spawn_blocking(move || {
             use std::io::Read;
             let mut data = Vec::new();
@@ -244,26 +300,26 @@ impl Disk {
         })
         .await
         .map_err(|_| PinError::Unavailable)?;
-        let valid = match read {
-            Ok(file) => super::decode(file, &article.id).is_ok_and(|(data, posted)| {
-                article.expect.admits(posted.offset, data.len() as u64)
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        let copy = match read {
+            Ok(file) => super::decode(file, &article.id).ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(_) => return Err(PinError::Unavailable),
         };
+        // Another owner may have joined or left during the read.
+        let valid = {
+            let mut index = self.lock();
+            let pin = index.pins.get_mut(&k).ok_or(PinError::Conflict)?;
+            let required = pin.required();
+            let valid = copy
+                .is_some_and(|(data, posted)| required.admits(posted.offset, data.len() as u64));
+            pin.verified = valid;
+            drop(index);
+            valid
+        };
         if !valid {
-            // A missing or damaged copy must not count as local coverage
-            // if the provider cannot replace it.
             self.discard(k, changes).await;
             return Ok(false);
         }
-        let mut index = self.lock();
-        let pin = index.pins.get_mut(&k).ok_or(PinError::Conflict)?;
-        if pin.expect != article.expect {
-            return Err(PinError::Conflict);
-        }
-        pin.verified = true;
-        drop(index);
         drop(changes);
         Ok(true)
     }
@@ -293,7 +349,7 @@ impl Disk {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Posted;
+    use super::super::{Posted, capped};
     use super::*;
     use bytes::Bytes;
     use std::time::Duration;
@@ -311,6 +367,7 @@ mod tests {
             total: 10,
             ..Index::default()
         };
+        assert_eq!(capped(20, 10, Some(RESERVE - 4)), 6);
         assert_eq!(index.check_room(20, RESERVE, 10, 0), Ok(()));
         assert_eq!(index.check_room(20, RESERVE, 10, 10), Ok(()));
         assert_eq!(
@@ -356,7 +413,7 @@ mod tests {
         assert!(disk.verify(&a).await.unwrap());
         assert!(!disk.verify(&b).await.unwrap());
         lease.release_missing();
-        assert_eq!(disk.stats().committed_bytes, a.bytes());
+        assert_eq!(disk.stats().committed_bytes, a.bytes(None));
         drop(lease);
         assert_eq!(disk.lock().entries[&k].used, 1);
 
@@ -378,9 +435,11 @@ mod tests {
     #[tokio::test]
     async fn shared_pins_charge_once_and_outlive_eviction() {
         let dir = std::env::temp_dir().join(format!("pin-{}", infinidysk_core::ItemId::new()));
-        let a = article("a");
+        let mut a = article("a");
+        a.expect = Expect::at_least(0, 3);
         let b = article("b");
-        let disk = Disk::open(dir.clone(), a.bytes(), 3600).await.unwrap();
+        let minimum = a.bytes(None);
+        let disk = Disk::open(dir.clone(), minimum, 3600).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             while disk.indexing.load(Ordering::Acquire) {
                 tokio::task::yield_now().await;
@@ -405,17 +464,46 @@ mod tests {
             Err(PinError::Conflict)
         ));
         let second = disk.reserve(&[a.clone(), a.clone()], false).unwrap();
-        assert_eq!(disk.stats().committed_bytes, a.bytes());
-        disk.write_pin(
-            &a,
-            Posted {
-                offset: 0,
-                announced: 4,
-            },
-            Bytes::from_static(b"abcd"),
-        )
-        .await
-        .unwrap();
+        let posted = Posted {
+            offset: 0,
+            announced: 4,
+        };
+        let body = Bytes::from_static(b"abcd");
+        assert_eq!(
+            disk.write_pin(&a, posted, body.clone()).await,
+            Err(PinError::Capacity {
+                required: 1,
+                available: 0,
+                disk: false
+            })
+        );
+        assert_eq!(disk.stats().committed_bytes, minimum);
+        assert_eq!(disk.stats().bytes, 0);
+        disk.set_limits(minimum + 1, 3600);
+        let exact = article("a");
+        let whole = disk.reserve(std::slice::from_ref(&exact), false).unwrap();
+        assert_eq!(disk.stats().committed_bytes, minimum + 1);
+        assert_eq!(first.required(&a.id), Some(exact.expect));
+        // The exact owner joined after the fetch started and left after
+        // the writer rejected the shorter body, before completion ran.
+        let rejected = disk
+            .write_pin(&a, posted, body.slice(..3))
+            .await
+            .unwrap_err();
+        drop(whole);
+        assert!(first.stale(&a, &rejected));
+        assert_eq!(disk.stats().committed_bytes, minimum);
+        disk.write_pin(&a, posted, body).await.unwrap();
+        let whole = disk.reserve(std::slice::from_ref(&exact), false).unwrap();
+        assert!(whole.intact());
+        drop(whole);
+        let mut too_short = exact;
+        too_short.expect = Expect::exact(0, 3);
+        assert!(matches!(
+            disk.reserve(&[too_short], false),
+            Err(PinError::Conflict)
+        ));
+        assert_eq!(disk.stats().committed_bytes, minimum + 1);
         assert!(first.intact());
         drop(first);
         disk.set_limits(0, 0);

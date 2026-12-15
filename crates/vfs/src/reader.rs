@@ -755,7 +755,7 @@ impl crate::Vfs {
                 }
                 articles.push(infinidysk_stream::PinArticle {
                     id: Arc::from(segment.id.as_str()),
-                    expect: Expect::exact(placement.offset, segment.size),
+                    expect: placement,
                 });
             }
         }
