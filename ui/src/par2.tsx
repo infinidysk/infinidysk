@@ -220,10 +220,10 @@ export function Par2Actions({ id, hasNzb }: { id: string; hasNzb: boolean }) {
       {act.isError && <Failure error={act.error} />}
       {!enabled && <EnableHint className="text-muted-foreground text-xs" />}
       {!hasNzb && <p className="text-muted-foreground text-xs">{t("par2.actions.needs_nzb")}</p>}
-      {status.data?.refresh_pending && !status.data.repair && (
-        <p className="text-muted-foreground text-xs">{t("par2.actions.refresh_pending")}</p>
-      )}
       <div role="status" className="text-muted-foreground space-y-1 text-xs">
+        {status.data?.refresh_pending && !status.data.repair && (
+          <p>{t("par2.actions.refresh_pending")}</p>
+        )}
         {([false, true] as const).map((verify) => {
           const job = verify ? status.data?.verification : status.data?.repair;
           return (
