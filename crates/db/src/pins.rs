@@ -27,15 +27,20 @@ impl Db {
             .bind(HealthState::Hidden as i16).bind(now).fetch_all(pool).await?))
     }
 
-    /// The layout must still be the one for which we reserved space.
+    /// The layout must still be the one for which we reserved space. A
+    /// `ttl_ms` starts after write admission. Returns the saved deadline, or
+    /// `None` when the file is no longer at `revision`.
     pub async fn save_cache_pin(
         &self,
         item: ItemId,
         source: &str,
-        expiry: Option<i64>,
+        ttl_ms: Option<i64>,
         revision: (BlobId, i64),
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<Option<i64>>, Error> {
         let _writing = self.write_permit().await;
+        // The caller checked `ttl_ms` against an earlier clock. Only a TTL within
+        // the admission wait of the timestamp limit saturates.
+        let expiry = ttl_ms.map(|ms| crate::now_ms().saturating_add(ms));
         let sql = "INSERT INTO cache_pins (item_id, source, expires_at) \
                    SELECT i.id, $2, $3 FROM items i JOIN blobs b ON i.meta_blob = b.id \
                    WHERE i.id = $1 AND b.id = $4 AND b.generation = $5 AND i.health_state <> $6 \
@@ -51,7 +56,7 @@ impl Db {
                     .bind(item.0).execute(&mut *tx).await?;
             }
             tx.commit().await?;
-            saved
+            saved.then_some(expiry)
         }))
     }
 
@@ -110,13 +115,23 @@ mod tests {
         file.meta_blob = Some(blob);
         db.insert(&[file], &[(blob, b"data")]).await.unwrap();
         let rev = db.item_meta_generation(id).await.unwrap().unwrap();
-        assert!(
-            !db.save_cache_pin(id, "old", None, (rev.0, rev.1 + 1))
+        assert_eq!(
+            db.save_cache_pin(id, "old", None, (rev.0, rev.1 + 1))
                 .await
-                .unwrap()
+                .unwrap(),
+            None
         );
-        assert!(db.save_cache_pin(id, "manual", None, rev).await.unwrap());
-        assert!(db.save_cache_pin(id, "app", Some(5), rev).await.unwrap());
+        assert_eq!(
+            db.save_cache_pin(id, "manual", None, rev).await.unwrap(),
+            Some(None)
+        );
+        let before = crate::now_ms();
+        let app = db
+            .save_cache_pin(id, "app", Some(5_000), rev)
+            .await
+            .unwrap();
+        let deadline = app.flatten().unwrap();
+        assert!((before + 5_000..=crate::now_ms() + 5_000).contains(&deadline));
         db.fail_cache_pin(id, rev).await.unwrap();
         assert!(db.cache_pins(0).await.unwrap().iter().all(|p| p.failed));
         db.clear_cache_pin_failure(id, (rev.0, rev.1 + 1))
@@ -136,11 +151,16 @@ mod tests {
         );
         let rev = db.item_meta_generation(id).await.unwrap().unwrap();
         db.fail_cache_pin(id, rev).await.unwrap();
-        assert!(db.save_cache_pin(id, "app", Some(10), rev).await.unwrap());
-        let live = db.cache_pins(5).await.unwrap();
+        let deadline = db
+            .save_cache_pin(id, "app", Some(10), rev)
+            .await
+            .unwrap()
+            .flatten()
+            .unwrap();
+        let live = db.cache_pins(deadline - 1).await.unwrap();
         assert_eq!(live.len(), 2);
         assert!(live.iter().all(|p| !p.failed));
-        db.expire_cache_pins(10).await.unwrap();
+        db.expire_cache_pins(deadline).await.unwrap();
         let left = db.cache_pins(0).await.unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].source, "manual");

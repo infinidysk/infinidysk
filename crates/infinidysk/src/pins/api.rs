@@ -124,6 +124,11 @@ impl PinRequest {
             })
             .transpose()
     }
+
+    /// Call after [`Self::expiry`] has accepted the duration.
+    fn ttl_ms(&self) -> Option<i64> {
+        self.ttl_seconds.map(|ttl| ttl.saturating_mul(1000))
+    }
 }
 
 #[derive(Serialize, ToSchema, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -262,11 +267,13 @@ pub(crate) async fn put_pin(
             }
             pending = Some(job);
         }
-        // Start the duration after the reservation and admission waits.
-        let expiry = req.expiry(now_ms())?;
-        if !db.save_cache_pin(id, &source, expiry, revision).await? {
+        // The database starts the duration after the reservation and admission waits.
+        let Some(expiry) = db
+            .save_cache_pin(id, &source, req.ttl_ms(), revision)
+            .await?
+        else {
             return Err(Fail::NotFound);
-        }
+        };
         if let Some(job) = pending {
             jobs.insert(id, job);
         }

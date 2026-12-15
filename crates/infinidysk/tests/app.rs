@@ -3627,6 +3627,7 @@ async fn cache_pin_serves_offline_after_restart_and_releases_only_the_last_sourc
         db.save_cache_pin(exact_id, "manual", None, revision)
             .await
             .unwrap()
+            .is_some()
     );
     db.fail_cache_pin(exact_id, revision).await.unwrap();
     drop(db);
