@@ -821,8 +821,13 @@ async fn a_competing_link_is_reused_only_for_the_same_item() {
     let target = source.with_extension("");
     let cancel = tokio_util::sync::CancellationToken::new();
     let valid = PathBuf::from("../mnt").join(item.ids_path());
+    // The wrong item resolves too, so only the item check can refuse it.
+    let other = ItemId::new().ids_path();
+    let mounted = f.mount.join(&other);
+    std::fs::create_dir_all(mounted.parent().unwrap()).unwrap();
+    std::fs::write(mounted, "").unwrap();
     for winner in [
-        PathBuf::from("../mnt").join(ItemId::new().ids_path()),
+        PathBuf::from("../mnt").join(&other),
         PathBuf::from("missing/..").join(&valid),
         valid.clone(),
     ] {
@@ -2329,6 +2334,17 @@ async fn a_replacement_source_during_target_sync_is_kept() {
     );
 }
 
+/// An Arr that refuses every request, so a remap stays pending for a known reason
+/// and no request waits for the client timeout.
+async fn refusing_arr() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app =
+        axum::Router::new().fallback(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE });
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url
+}
+
 /// A failed reverse conversion keeps the earlier pending remap until the reverse move
 /// finishes, so rolling back the reverse move does not orphan the pending owner.
 #[tokio::test]
@@ -2353,7 +2369,7 @@ async fn a_failed_reverse_move_preserves_the_earlier_pending_remap() {
         from: from.clone(),
         to: to.clone(),
         media: Some(super::Media::Series(3)),
-        details: serde_json::json!({"quality": {}}),
+        details: serde_json::json!({"quality": {"id": 4}}),
         monitor: vec![7],
         settled: false,
         was_pending: false,
@@ -2383,7 +2399,7 @@ async fn a_failed_reverse_move_preserves_the_earlier_pending_remap() {
         id: instance,
         name: "sonarr".to_owned(),
         profile: crate::config::ArrProfile::Sonarr,
-        url: "http://127.0.0.1:9".to_owned(),
+        url: refusing_arr().await,
         api_key: crate::config::Secret(uuid::Uuid::now_v7().to_string()),
         enabled: true,
     });
@@ -2403,10 +2419,16 @@ async fn a_failed_reverse_move_preserves_the_earlier_pending_remap() {
     assert!(target.is_symlink());
     assert!(source.is_file());
     let rows = f.db.conversions().await.unwrap();
-    assert!(
-        rows.iter()
-            .any(|r| r.state == super::MOVED && r.source == to)
-    );
+    let reverse = rows
+        .iter()
+        .find(|r| r.state == super::MOVED && r.source == to)
+        .expect("the reverse move is journaled");
+    // The reverse row carries what the rescan resets, or a rollback could not restore it.
+    let owners: Vec<super::Owned> = serde_json::from_str(&reverse.owners).unwrap();
+    assert_eq!(owners.len(), 1);
+    assert_eq!(owners[0].details, serde_json::json!({"quality": {"id": 4}}));
+    assert_eq!(owners[0].monitor, [7]);
+    assert_eq!(owners[0].media, Some(super::Media::Series(3)));
     assert!(
         rows.contains(&row),
         "the original pending remap must stay while the reverse move is in flight"
@@ -2547,7 +2569,7 @@ async fn reusing_a_source_path_does_not_overwrite_a_pending_remap() {
         id: instance,
         name: "sonarr".to_owned(),
         profile: crate::config::ArrProfile::Sonarr,
-        url: "http://127.0.0.1:9".to_owned(),
+        url: refusing_arr().await,
         api_key: crate::config::Secret(uuid::Uuid::now_v7().to_string()),
         enabled: true,
     });
