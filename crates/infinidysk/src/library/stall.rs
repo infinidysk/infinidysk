@@ -913,7 +913,7 @@ async fn the_first_tick_checks_a_restored_strm_before_retiring_its_key() {
         from_link: true,
         to_link: false,
         original: format!("{}/{}", f.mount.display(), item.ids_path()),
-        written: super::rekey(&text, "key"),
+        written: f.strm(item).await,
         owners: "[]".into(),
         reason: Some("the Arr path changed".into()),
     };
