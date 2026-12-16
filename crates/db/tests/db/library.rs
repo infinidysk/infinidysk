@@ -29,7 +29,20 @@ pub(super) async fn conversion_rollback(db: &Db, url: &str) {
         owners: "[]".into(),
         reason: None,
     };
-    db.put_conversion(&row).await.expect("journal");
+    assert!(db.insert_conversion(&row).await.expect("journal"));
+    let competing = Conversion {
+        target: "/test/other.strm".into(),
+        state: 1,
+        ..row.clone()
+    };
+    assert!(
+        !db.insert_conversion(&competing).await.expect("conflict"),
+        "a new move for the same source must not overwrite an existing row"
+    );
+    assert_eq!(
+        db.conversions().await.expect("journal"),
+        std::slice::from_ref(&row)
+    );
     let owners = [None, Some(7), Some(8), Some(9)].map(|file_id| ConversionOwner {
         instance: Uuid::now_v7(),
         file_id,

@@ -65,6 +65,33 @@ impl From<ConversionRow> for Conversion {
 }
 
 impl Db {
+    /// Records a new library conversion journal row without overwriting an existing
+    /// row for the same source path. Returns `false` if one already exists.
+    pub async fn insert_conversion(&self, c: &Conversion) -> Result<bool, Error> {
+        let sql = "INSERT INTO library_files (source, target, item_id, state, from_link, \
+                   to_link, original, written, owners, reason, updated_at) \
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+                   ON CONFLICT (source) DO NOTHING";
+        let inserted = on!(self, pool => {
+            sqlx::query(sql)
+                .bind(&c.source)
+                .bind(&c.target)
+                .bind(c.item.0)
+                .bind(c.state)
+                .bind(c.from_link)
+                .bind(c.to_link)
+                .bind(&c.original)
+                .bind(&c.written)
+                .bind(&c.owners)
+                .bind(&c.reason)
+                .bind(now_ms())
+                .execute(pool)
+                .await?
+                .rows_affected()
+        });
+        Ok(inserted > 0)
+    }
+
     /// Records or updates a library conversion journal row.
     pub async fn put_conversion(&self, c: &Conversion) -> Result<(), Error> {
         let sql = "INSERT INTO library_files (source, target, item_id, state, from_link, \
