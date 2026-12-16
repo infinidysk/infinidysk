@@ -582,6 +582,32 @@ impl Db {
         Ok(())
     }
 
+    /// The accepted request whose wait playback interrupted. Only a known,
+    /// matching download can continue that attempt and its media charges.
+    pub async fn queued_replacement(
+        &self,
+        item: ItemId,
+        instance: Uuid,
+        kind: &str,
+        requested: i64,
+        download: &str,
+    ) -> Result<Option<Uuid>, Error> {
+        if download.trim().is_empty() {
+            return Ok(None);
+        }
+        let sql = "SELECT id FROM replacement_attempts \
+                   WHERE item_id = $1 AND instance_id = $2 AND kind = $3 \
+                   AND requested_at = $4 AND awaited = $5";
+        Ok(on!(self, pool => sqlx::query_scalar(sql)
+            .bind(item.0)
+            .bind(instance)
+            .bind(kind)
+            .bind(requested)
+            .bind(download_key(download))
+            .fetch_optional(pool)
+            .await?))
+    }
+
     /// The attempt through Arr `instance` that asked for or tracked `item`'s replacement at
     /// or after `since` (Unix ms), if one did. Attempts the request closed with it keep
     /// their own earlier time; of several at one time, the newest started.

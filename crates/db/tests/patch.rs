@@ -1669,6 +1669,9 @@ async fn playback_after_a_patch_reset_keeps_the_arr_acknowledgment_once() {
             let Admission::Allowed { attempt, .. } = admission else {
                 panic!("first replacement must be admitted");
             };
+            if !suspect {
+                db.await_download(attempt, Some("queued")).await.unwrap();
+            }
             db.evict_patch(patch.id).await.unwrap();
             let observed = if suspect {
                 let (meta, generation) = db.item_meta_generation(id).await.unwrap().unwrap();
@@ -1697,6 +1700,7 @@ async fn playback_after_a_patch_reset_keeps_the_arr_acknowledgment_once() {
             );
 
             response.state = HealthState::Hidden;
+            response.hidden_until = Some(123);
             let request = HealthCheck {
                 created_at: 3,
                 item_id: id,
@@ -1722,9 +1726,18 @@ async fn playback_after_a_patch_reset_keeps_the_arr_acknowledgment_once() {
                     .unwrap()
             );
             let mut expected = reported;
+            expected.hidden_until = response.hidden_until;
             expected.repair_attempts += 1;
             expected.repair_request += 1;
             assert_eq!(db.health(id).await.unwrap().unwrap().1, expected);
+            let queued = |arr, at, key| db.queued_replacement(id, arr, "episode", at, key);
+            assert_eq!(
+                queued(arr, 3, "QUEUED").await.unwrap(),
+                (!suspect).then_some(attempt)
+            );
+            assert_eq!(queued(arr, 3, "different").await.unwrap(), None);
+            assert_eq!(queued(arr, 2, "queued").await.unwrap(), None);
+            assert_eq!(queued(other_arr, 3, "queued").await.unwrap(), None);
             assert_eq!(db.waiting_replacement(id, arr).await.unwrap(), None);
             assert_eq!(
                 db.hiding_replacement(id, arr, 3).await.unwrap(),

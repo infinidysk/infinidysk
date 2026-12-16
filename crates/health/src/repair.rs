@@ -22,6 +22,7 @@ const ARR_RETRY_MS: i64 = HOUR_MS;
 /// Retry delay for a repair held back by the shared search limit.
 const SEARCH_WAIT_MS: i64 = infinidysk_db::SEARCH_WINDOW_MS;
 const REPAIR_BUDGET: i16 = 3;
+const BUDGET_SPENT: &str = "repeated replacements brought no working copy";
 const REJECT_FOR_MS: i64 = 14 * DAY_MS;
 const REJECT_IDS: usize = 200;
 
@@ -55,9 +56,9 @@ impl Health {
         if !settings.auto_repair {
             return self.give_up(item, status, "automatic repair is off").await;
         }
-        if !self.par2 && status.repair_attempts >= REPAIR_BUDGET {
-            let reason = "repeated replacements brought no working copy";
-            return self.give_up(item, status, reason).await;
+        let exhausted = status.repair_attempts >= REPAIR_BUDGET;
+        if !self.par2 && exhausted && status.hidden_until.is_none() {
+            return self.give_up(item, status, BUDGET_SPENT).await;
         }
         let now = now_ms();
         if (self.in_use)(item.id) {
@@ -73,53 +74,12 @@ impl Health {
             let reason = "its Arr is rescanning a converted library file";
             return self.retry(item, status, reason, true).await;
         }
-        let lookup = if status.repair_attempts >= REPAIR_BUDGET {
-            Lookup::Unrepairable("repeated replacements brought no working copy".to_owned())
-        } else {
-            self.released(writing, self.owner(item)).await?
-        };
-        if self.par2 && matches!(lookup, Lookup::Unowned(_) | Lookup::Unrepairable(_)) {
-            let owner = infinidysk_db::repair::Owner::Item(item.id);
-            let result = self.db.par2_result(owner, false).await?;
-            let pending = match result {
-                Some(job) if job.pending() => true,
-                Some(job)
-                    if matches!(job.state, 2 | 3 | 5 | 6)
-                        && status.last_check.unwrap_or(0) <= job.updated_at =>
-                {
-                    let next = HealthStatus {
-                        state: HealthState::Unchecked,
-                        next_check: Some(now),
-                        ..status
-                    };
-                    let finish = Finish::default();
-                    self.finish(item, &next, status.recheck, Recheck::User, finish)
-                        .await?;
-                    return Ok(());
-                }
-                // A loss confirmed after a success is new damage; failures and cancels stand.
-                Some(job) if matches!(job.state, 2 | 3) => {
-                    match self.db.retry_par2(job.claim(), now).await {
-                        Ok(_) | Err(infinidysk_db::Error::RepairQueueFull) => true,
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-                Some(_) => false,
-                None => match self.db.request_par2(owner, false, now).await {
-                    Ok(job) => job.is_some(),
-                    Err(infinidysk_db::Error::RepairQueueFull) => true,
-                    Err(error) => return Err(error.into()),
-                },
-            };
-            if pending {
-                let next = HealthStatus {
-                    next_check: Some(now + MINUTE_MS),
-                    ..status
-                };
-                self.wait(item, &next, status.recheck).await?;
-                return Ok(());
-            }
+        // An accepted replacement can still be in the queue after playback
+        // confirms the damage. Only a new request needs room in the budget.
+        if exhausted && status.hidden_until.is_none() {
+            return self.budget_spent(item, status).await;
         }
+        let lookup = self.released(writing, self.owner(item)).await?;
         let (arr, owner, job, job_name) = match lookup {
             Lookup::Found {
                 arr,
@@ -127,6 +87,16 @@ impl Health {
                 job,
                 job_name,
             } => (arr, owner, job, job_name),
+            Lookup::Failed { message, transient } => {
+                if exhausted && !transient {
+                    return self.budget_spent(item, status).await;
+                }
+                return self.retry(item, status, &message, transient).await;
+            }
+            _ if exhausted => return self.budget_spent(item, status).await,
+            Lookup::Unowned(_) | Lookup::Unrepairable(_) if self.try_par2(item, status).await? => {
+                return Ok(());
+            }
             Lookup::Unowned(reason) => {
                 return match settings.unowned_action {
                     UnownedAction::Delete => {
@@ -146,9 +116,6 @@ impl Health {
             Lookup::Unrepairable(reason) => {
                 return self.give_up(item, status, &reason).await;
             }
-            Lookup::Failed { message, transient } => {
-                return self.retry(item, status, &message, transient).await;
-            }
         };
         let (kind, ids) = owner.searches();
         let job_id = job.map(|j| j.to_string());
@@ -157,6 +124,9 @@ impl Health {
             .and_then(|b| (b.arr == arr.id).then_some(b.since));
         // A file the Arr already replaced asks for nothing and counts against no limit.
         if owner.replaced() {
+            if status.hidden_until.is_some() {
+                return self.resume_wait(item, status).await;
+            }
             // An unread history leaves the attempt waiting; the hourly look reads it again.
             let attempt = self
                 .end_grab_wait(item, &arr, &owner, writing)
@@ -171,7 +141,7 @@ impl Health {
         }
         // A fallback whose search may not have reached the Arr is finished on the attempt
         // that paid for it; it is not a new replacement.
-        if let Some(attempt) = self.db.pending_fallback(item.id, arr.id).await? {
+        if !exhausted && let Some(attempt) = self.db.pending_fallback(item.id, arr.id).await? {
             let finished = self
                 .finish_fallback(item, &arr, &owner, job_id.as_deref(), attempt, writing)
                 .await?;
@@ -204,6 +174,7 @@ impl Health {
                 .await?;
                 let next = match replacement.underway().await? {
                     Some(underway) => Next::Underway(underway),
+                    None if exhausted => Next::BudgetSpent,
                     None => Next::Ask(replacement.plan(resume).await?),
                 };
                 Ok::<_, arr::Error>((replacement, next))
@@ -211,17 +182,39 @@ impl Health {
             .await;
         let (replacement, plan) = match checked {
             Ok((replacement, Next::Ask(plan))) => (replacement, plan),
+            Ok((_, Next::BudgetSpent)) => return self.budget_spent(item, status).await,
             Ok((_, Next::Underway(underway))) => {
                 let download = match &underway {
                     arr::Underway::Queued { download } => download.as_deref(),
                     arr::Underway::Imported => None,
                 };
+                if let (Some(until), Some(download)) = (status.hidden_until, download)
+                    && let Some(attempt) = self
+                        .db
+                        .queued_replacement(
+                            item.id,
+                            arr.id,
+                            kind,
+                            until.saturating_sub(HIDDEN_WAIT_MS),
+                            download,
+                        )
+                        .await?
+                {
+                    self.resume_wait(item, status).await?;
+                    return self.report_linked(attempt).await;
+                }
+                if exhausted {
+                    return self.budget_spent(item, status).await;
+                }
                 let attempt = self.awaiting(item, &arr, kind, ids, download, now).await?;
                 self.hide(item, status, &arr, &job_name, Some(attempt), now)
                     .await?;
                 return self.report_linked(attempt).await;
             }
             Err(error) => {
+                if exhausted && !error.is_transient() {
+                    return self.budget_spent(item, status).await;
+                }
                 let message = format!("{}: {error}", arr.name);
                 return self
                     .retry(item, status, &message, error.is_transient())
@@ -345,6 +338,72 @@ impl Health {
                 None => Ok(()),
             },
         }
+    }
+
+    /// The Arr already accepted this request. Keep its deadline, charge and history.
+    async fn resume_wait(&self, item: &Item, status: HealthStatus) -> Result<(), Error> {
+        let next = HealthStatus {
+            state: HealthState::Hidden,
+            next_check: Some(now_ms()),
+            ..status
+        };
+        self.wait(item, &next, status.recheck).await
+    }
+
+    async fn budget_spent(&self, item: &Item, status: HealthStatus) -> Result<(), Error> {
+        if self.try_par2(item, status).await? {
+            return Ok(());
+        }
+        self.give_up(item, status, BUDGET_SPENT).await
+    }
+
+    /// Whether the PAR2 fallback scheduled another step for the file.
+    async fn try_par2(&self, item: &Item, status: HealthStatus) -> Result<bool, Error> {
+        if !self.par2 {
+            return Ok(false);
+        }
+        let now = now_ms();
+        let owner = infinidysk_db::repair::Owner::Item(item.id);
+        let result = self.db.par2_result(owner, false).await?;
+        let pending = match result {
+            Some(job) if job.pending() => true,
+            Some(job)
+                if matches!(job.state, 2 | 3 | 5 | 6)
+                    && status.last_check.unwrap_or(0) <= job.updated_at =>
+            {
+                let next = HealthStatus {
+                    state: HealthState::Unchecked,
+                    next_check: Some(now),
+                    ..status
+                };
+                let finish = Finish::default();
+                self.finish(item, &next, status.recheck, Recheck::User, finish)
+                    .await?;
+                return Ok(true);
+            }
+            // A loss confirmed after a success is new damage; failures and cancels stand.
+            Some(job) if matches!(job.state, 2 | 3) => {
+                match self.db.retry_par2(job.claim(), now).await {
+                    Ok(_) | Err(infinidysk_db::Error::RepairQueueFull) => true,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Some(_) => false,
+            None => match self.db.request_par2(owner, false, now).await {
+                Ok(job) => job.is_some(),
+                Err(infinidysk_db::Error::RepairQueueFull) => true,
+                Err(error) => return Err(error.into()),
+            },
+        };
+        if pending {
+            let next = HealthStatus {
+                next_check: Some(now + MINUTE_MS),
+                ..status
+            };
+            self.wait(item, &next, status.recheck).await?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Ends a repair step that a limit stopped: `action_needed` at the replacement limit,
@@ -1131,6 +1190,7 @@ impl GrabWait {
 /// What a repair does after its reads: ask the Arr as planned, or wait for the
 /// replacement it already has.
 enum Next {
+    BudgetSpent,
     Ask(arr::Plan),
     Underway(arr::Underway),
 }

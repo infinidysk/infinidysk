@@ -178,7 +178,8 @@ pub struct HealthStatus {
     /// Unix milliseconds; also when a repair or reconciliation step is next due.
     pub next_check: Option<i64>,
     pub repair_attempts: i16,
-    /// Unix milliseconds.
+    /// Deadline of an accepted Arr replacement, in Unix milliseconds. Playback
+    /// can keep the file visible until a check confirms it still needs repair.
     pub hidden_until: Option<i64>,
     pub recheck: Recheck,
     /// Unix milliseconds of the first confirmed article miss; stored only while `suspect`.
@@ -674,11 +675,13 @@ impl Db {
                         .await?
                         .rows_affected() == 1
                 {
-                    // A check that read the old budget must start over.
-                    sqlx::query("UPDATE items SET reset_repair_request = NULL, \
+                    // Retain the original wait for reconciliation if the recheck
+                    // confirms the damage. A check with the old budget starts over.
+                    sqlx::query("UPDATE items SET reset_repair_request = NULL, hidden_until = $2, \
                                  repair_request = repair_request + 1, \
                                  repair_attempts = repair_attempts + 1 WHERE id = $1")
                         .bind(id.0)
+                        .bind(status.hidden_until)
                         .execute(&mut *tx)
                         .await?;
                     sqlx::query(superseded).bind(id.0).execute(&mut *tx).await?;
