@@ -260,6 +260,10 @@ struct Owned {
     /// Episodes or the movie to monitor again.
     monitor: Vec<i64>,
     settled: bool,
+    /// Whether it still waited for an earlier restore before this move; a
+    /// rollback keeps it waiting. Rows journaled before this field read `false`.
+    #[serde(default)]
+    was_pending: bool,
 }
 
 impl Owned {
@@ -1761,6 +1765,7 @@ impl Library {
                 details: Value::Null,
                 monitor: Vec::new(),
                 settled: false,
+                was_pending: owner.remap_pending,
             };
             // On a reverse move the last rescan may have dropped the old ID
             // without picking up the new path. Its journal still has the details.
@@ -2120,6 +2125,7 @@ impl Library {
                 file_id: o.file_id,
                 from: &o.from,
                 to: &o.to,
+                pending: o.was_pending,
             })
             .collect();
         let closed = self

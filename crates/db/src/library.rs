@@ -29,6 +29,8 @@ pub struct ConversionOwner<'a> {
     pub file_id: Option<i64>,
     pub from: &'a str,
     pub to: &'a str,
+    /// Whether the owner waited for a restore before the move.
+    pub pending: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -123,7 +125,7 @@ impl Db {
         let remove = "DELETE FROM library_files WHERE source = $1 AND target = $2 \
                       AND item_id = $3 AND state = $4 AND from_link = $5 AND to_link = $6 \
                       AND original = $7 AND written = $8 AND owners = $9";
-        let restore = "UPDATE arr_owners SET path = $1, remap_pending = FALSE \
+        let restore = "UPDATE arr_owners SET path = $1, remap_pending = $6 \
                        WHERE instance_id = $2 AND item_id = $3 AND path = $4 \
                        AND file_id IS NOT DISTINCT FROM $5";
         on!(self, pool => {
@@ -151,6 +153,7 @@ impl Db {
                     .bind(c.item.0)
                     .bind(owner.to)
                     .bind(owner.file_id)
+                    .bind(owner.pending)
                     .execute(&mut *tx)
                     .await?;
             }

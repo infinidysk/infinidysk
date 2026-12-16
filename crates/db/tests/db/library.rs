@@ -35,6 +35,8 @@ pub(super) async fn conversion_rollback(db: &Db, url: &str) {
         file_id,
         from: &row.source,
         to: &row.target,
+        // This owner waited for an earlier restore before the move.
+        pending: file_id == Some(7),
     });
     for owner in &owners {
         db.record_owner(owner.instance, file.id, owner.file_id, owner.from, None)
@@ -104,11 +106,13 @@ pub(super) async fn conversion_rollback(db: &Db, url: &str) {
     );
     assert!(!db.rollback_conversion(&row, &owners).await.expect("repeat"));
     assert_eq!(db.conversions().await.expect("journal").len(), 0);
-    assert_eq!(db.remap_pending().await.expect("pending"), 0);
+    // Only the owner that waited before the move still waits.
+    assert_eq!(db.remap_pending().await.expect("pending"), 1);
     for (i, owner) in owners.iter().enumerate() {
         let files = db.owners(owner.instance).await.expect("owners");
         assert_eq!(files[0].path, if i == 2 { owner.to } else { owner.from });
         assert_eq!(files[0].file_id, [None, Some(7), Some(77), Some(99)][i]);
+        assert_eq!(files[0].remap_pending, i == 1);
     }
 
     // Reconciliation reads the stale owner before a move, then sees the new
