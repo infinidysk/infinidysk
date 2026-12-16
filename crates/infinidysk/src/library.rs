@@ -3604,7 +3604,7 @@ fn resolve_link(path: &Path, text: &str, mounts: &[String]) -> io::Result<PathBu
         .unwrap_or_else(|| Path::new("."));
     let real = fs::canonicalize(parent)?;
     let resolved = normalize(&real.join(target));
-    if real == parent || mounts.iter().any(|m| resolved.starts_with(m)) {
+    if mounts.iter().any(|m| resolved.starts_with(m)) {
         return Ok(resolved);
     }
 
@@ -4655,6 +4655,45 @@ mod tests {
         assert_eq!(
             destination(&root, &link, &journal, item, &known).unwrap(),
             Check::Different
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn relative_links_from_a_real_library_match_an_aliased_mount() {
+        let dir = fs::canonicalize(temp()).unwrap();
+        fs::create_dir_all(dir.join("lib")).unwrap();
+        fs::create_dir_all(dir.join("physical")).unwrap();
+        std::os::unix::fs::symlink(dir.join("physical"), dir.join("mnt")).unwrap();
+        let mount = dir.join("mnt");
+        let mounts = [mount.display().to_string()];
+        let link = dir.join("lib/a.mkv");
+        assert_eq!(
+            resolve_link(&link, "../physical/.ids/1", &mounts).unwrap(),
+            mount.join(".ids/1")
+        );
+        // A link outside every mount keeps its physical path.
+        assert_eq!(
+            resolve_link(&link, "../old/.ids/1", &mounts).unwrap(),
+            dir.join("old/.ids/1")
+        );
+
+        let item = ItemId::new();
+        let ids = item.ids_path();
+        let mounted = dir.join("physical").join(&ids);
+        fs::create_dir_all(mounted.parent().unwrap()).unwrap();
+        fs::write(mounted, "").unwrap();
+        std::os::unix::fs::symlink(format!("../physical/{ids}"), &link).unwrap();
+        let root = Root::open(&dir.join("lib")).unwrap();
+        let known = Known {
+            mount_dir: mount.display().to_string(),
+            mount_dirs: mounts.into(),
+            ..Known::default()
+        };
+        let expected = Pointer::Link(format!("{}/{ids}", mount.display()));
+        assert_eq!(
+            destination(&root, &link, &expected, item, &known).unwrap(),
+            Check::Same
         );
         fs::remove_dir_all(dir).unwrap();
     }
