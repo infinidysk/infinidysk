@@ -2374,7 +2374,9 @@ impl Library {
                 // The Arr can replace the file before its webhook reaches us.
                 // A rescan matching the path alone cannot identify the item.
                 let path = Path::new(&c.target);
-                let check = match pass.destination(&self.gates, c).await {
+                // A key revoked during the rescan must stop the owner settling.
+                let (dav, handoff) = (&self.parts.dav, &self.parts.handoff);
+                let check = match pass.plays_now(&self.gates, c, dav, handoff).await {
                     Ok(check) => check,
                     Err(error) => {
                         // A failed read can retry automatically, even after restart.
@@ -2384,7 +2386,7 @@ impl Library {
                     }
                 };
                 if !check.matches() {
-                    let reason = format!("{} no longer points to the converted item", o.to);
+                    let reason = format!("{} no longer plays the converted item", o.to);
                     self.progress(|p| p.problem(path, &reason));
                     c.reason = Some(reason);
                     continue;
@@ -3753,16 +3755,32 @@ impl Pass {
         self.blocked.insert(PathBuf::from(&c.target));
     }
 
-    async fn destination(&self, gates: &Gates, c: &Conversion) -> Result<Check, Gated> {
-        check_destination(
-            gates,
-            &self.folders,
-            Path::new(&c.target),
-            Pointer::new(c.to_link, c.written.clone()),
-            c.item,
-            &self.known,
-        )
-        .await
+    /// Whether the journaled target plays now: a STRM under the public URL and
+    /// keys `/view` accepts now, not those the pass started with.
+    async fn plays_now(
+        &self,
+        gates: &Gates,
+        c: &Conversion,
+        dav: &Arc<WebDav>,
+        handoff: &Arc<handoff::Writer>,
+    ) -> Result<Check, Gated> {
+        let target = PathBuf::from(&c.target);
+        let folder = folder_of(&self.folders, &target);
+        let folders = Arc::clone(&self.folders);
+        let known = Arc::clone(&self.known);
+        let (dav, handoff) = (Arc::clone(dav), Arc::clone(handoff));
+        let (to, item) = (Pointer::new(c.to_link, c.written.clone()), c.item);
+        gates
+            .run(&folder, move |_| {
+                let root = Root::below(&folders, &target)?;
+                if to.is_link() {
+                    destination(&root, &target, &to, item, &known)
+                } else {
+                    let url = || handoff.public_url();
+                    plays_now(&root, &target, &to, item, &dav, url, &known)
+                }
+            })
+            .await
     }
 
     /// A replacement can still use an old key, even for another item or URL.
