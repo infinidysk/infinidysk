@@ -143,7 +143,7 @@ impl Outcome {
 pub(super) struct Progress {
     pub(super) memory: usize,
     pub(super) store_bytes: u64,
-    phase: Mutex<&'static str>,
+    phase: Arc<Mutex<&'static str>>,
     watch: Arc<infinidysk_core::wait::Watch>,
     stored: AtomicU64,
     verified: AtomicU64,
@@ -158,7 +158,7 @@ impl Default for Progress {
         Self {
             memory: MEMORY_BYTES,
             store_bytes: STORE_BYTES,
-            phase: Mutex::new(""),
+            phase: Arc::new(Mutex::new("")),
             watch: Arc::default(),
             stored: AtomicU64::default(),
             verified: AtomicU64::default(),
@@ -626,7 +626,8 @@ impl Repairs {
         let total_memory = progress.memory;
         // Eviction makes room before writes, so the whole store is the allowance.
         let retained_bytes = progress.store_bytes;
-        progress.phase("Discovering PAR2 files");
+        progress.phase("Checking original NZB");
+        let phase = Arc::clone(&progress.phase);
         let (nzb, reader, parity, nzb_bytes, mut limits) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let decoded = blob::decode_nzb_limited(&raw, 16_000_000).context(unavailable(
@@ -655,6 +656,8 @@ impl Repairs {
                     comparisons: 10_000_000,
                     retained_bytes,
                 };
+                // The current phase also appears in the saved stop reason.
+                *phase.lock().unwrap_or_else(PoisonError::into_inner) = "Discovering PAR2 files";
                 let (reader, parity, limits, _) = runtime
                     .block_on(repair::discover_with_parity(
                         &client_for_discovery,
