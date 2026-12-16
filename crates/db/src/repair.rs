@@ -46,9 +46,10 @@ pub async fn rollback_patch_ids(
         return Err(Error::Corrupt("unrecognized rollback database version"));
     }
     if patches {
+        // A damaged covering index can disagree with the row read by article ID.
         // A malformed ID fails decoding without buffering an oversized value.
         let mut rows = sqlx::query_scalar::<_, Uuid>(
-            "SELECT CASE WHEN typeof(id) = 'blob' AND length(id) = 16 THEN id END FROM repair_patches",
+            "SELECT CASE WHEN typeof(id) = 'blob' AND length(id) = 16 THEN id END FROM repair_patches NOT INDEXED",
         ).fetch(&mut conn);
         while let Some(id) = rows.try_next().await? {
             if !visit(infinidysk_core::PatchId(id)) {
