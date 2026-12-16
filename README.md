@@ -82,6 +82,8 @@ For headless installs, every setting can be configured with environment variable
 | **Image** | `ghcr.io/infinidysk/infinidysk-next`, for Linux x64 and arm64 |
 | **Tags** | `latest` and `v2` follow the newest stable 2.x release, `v2.x.y` pins one release, `edge` carries pre-release test builds, and `nightly` builds daily from `main`. See [Image tags](https://www.infinidysk.com/v2/#image). |
 
+Automatic cleanup of a disconnected FUSE mount needs Linux 3.15 or later. On older kernels, the mount owner must detach the old mount before infinidysk can mount again.
+
 Next steps in the docs:
 
 1. [Run with Docker](https://www.infinidysk.com/v2/install/docker/) or [on Kubernetes with Helm](charts/infinidysk/README.md)
