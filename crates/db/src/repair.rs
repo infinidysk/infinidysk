@@ -14,6 +14,52 @@ use crate::{
 /// Bound the descriptors held for one atomic publication.
 pub const MAX_PATCHES: usize = 1024;
 
+/// Visit the patches in an offline SQLite rollback copy without migrating
+/// it. The caller excludes writers and checks for journals before opening.
+/// Discard the entire result if a read fails or the visitor stops early.
+pub async fn rollback_patch_ids(
+    path: &std::path::Path,
+    mut visit: impl FnMut(infinidysk_core::PatchId) -> bool,
+) -> Result<(), Error> {
+    use futures_util::TryStreamExt as _;
+    use sqlx::{ConnectOptions as _, sqlite::SqliteConnectOptions};
+
+    let mut conn = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .immutable(true)
+        .connect()
+        .await?;
+    let (version, dirty, patches): (i64, bool, bool) = sqlx::query_as(
+        "SELECT MAX(version), EXISTS(SELECT 1 FROM _sqlx_migrations WHERE NOT success), \
+         EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'repair_patches') \
+         FROM _sqlx_migrations",
+    )
+    .fetch_one(&mut conn)
+    .await?;
+    // Migration 10 introduced repair_patches. A contradictory catalog
+    // cannot prove which repairs the saved database needs.
+    if dirty
+        || !(1..=crate::latest_sqlite_schema()).contains(&version)
+        || patches != (version >= 10)
+    {
+        return Err(Error::Corrupt("unrecognized rollback database version"));
+    }
+    if patches {
+        // A malformed ID fails decoding without buffering an oversized value.
+        let mut rows = sqlx::query_scalar::<_, Uuid>(
+            "SELECT CASE WHEN typeof(id) = 'blob' AND length(id) = 16 THEN id END FROM repair_patches",
+        ).fetch(&mut conn);
+        while let Some(id) = rows.try_next().await? {
+            if !visit(infinidysk_core::PatchId(id)) {
+                return Err(Error::Interrupted);
+            }
+        }
+    }
+    conn.close().await?;
+    Ok(())
+}
+
 /// Changed repair bytes start structural evidence over; the hold stays until a walk clears it.
 const FORGET_DEFECTS: &str = "UPDATE media_probes SET defect_offset = NULL, defect_size = NULL, \
      defect_seen_at = NULL, defect_source = NULL \

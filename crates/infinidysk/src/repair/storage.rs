@@ -4,11 +4,51 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
+use infinidysk_core::PatchId;
 use infinidysk_db::Db;
 use infinidysk_vfs::Vfs;
 use tokio_util::sync::CancellationToken;
 
 use super::{READERS, Repairs};
+
+/// Rollback copies are made at boot and stay offline. Never open them through
+/// `Db::connect`, which would migrate the catalog and change its journal.
+async fn read_rollback(
+    path: &Path,
+    ids: &mut Vec<PatchId>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    // Bound the combined list of 16-byte IDs. On overflow keep everything.
+    const MAX_IDS: usize = 1 << 18;
+    // Immutable mode ignores uncheckpointed changes. Opening in WAL mode
+    // instead could create or modify shared memory beside the saved copy.
+    for suffix in ["-wal", "-journal"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        anyhow::ensure!(
+            !tokio::fs::try_exists(sidecar).await?,
+            "rollback database has a journal"
+        );
+    }
+    let meta = match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(
+        meta.is_file() && meta.len() > 0,
+        "invalid rollback database"
+    );
+    infinidysk_db::repair::rollback_patch_ids(path, |id| {
+        if ids.len() == MAX_IDS || cancel.is_cancelled() {
+            return false;
+        }
+        ids.push(id);
+        true
+    })
+    .await?;
+    Ok(())
+}
 
 impl Repairs {
     /// Payload bytes a backup embeds: only repairs the live catalog references.
@@ -97,21 +137,33 @@ impl Repairs {
         Ok(())
     }
 
-    /// A retained older database may still reference repair files the live one dropped.
-    pub(super) async fn retains_old_database(&self) -> Result<bool> {
-        if self
-            .path
-            .with_file_name(crate::database::PRE_POSTGRES)
-            .try_exists()?
-        {
-            return Ok(true);
-        }
-        if let Some(stats) = self.db.sqlite_stats().await? {
-            let undo = std::path::PathBuf::from(format!("{}.before-restore", stats.path.display()));
-            // The old live database pins its patches while undo remains available.
-            return Ok(undo.try_exists()?);
-        }
-        Ok(false)
+    /// Keep the union across cutover and restore. An undo copy can still
+    /// exist after switching to PostgreSQL. A failed rename can also leave
+    /// the original SQLite file beside the cutover copy.
+    pub(super) async fn rollback_patches(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<PatchId>> {
+        let mut ids = Vec::new();
+        let live = if let Some(stats) = self.db.sqlite_stats().await? {
+            stats.path
+        } else {
+            let path = self.path.with_file_name(crate::database::DEFAULT_SQLITE);
+            read_rollback(&path, &mut ids, cancel)
+                .await
+                .context("cannot read the previous SQLite database")?;
+            path
+        };
+        let undo = crate::backup::boot::Paths { live }.undo();
+        let cutover = self.path.with_file_name(crate::database::PRE_POSTGRES);
+        read_rollback(&cutover, &mut ids, cancel)
+            .await
+            .context("cannot read the pre-PostgreSQL database")?;
+        read_rollback(&undo, &mut ids, cancel)
+            .await
+            .context("cannot read the database kept for undo")?;
+        ids.sort_unstable();
+        Ok(ids)
     }
 
     /// Called before delivery starts. Keep embedded bytes until the store is durable.
@@ -166,14 +218,20 @@ impl Repairs {
             lifecycle = Arc::clone(&self.lifecycle).lock_owned() => lifecycle,
             () = cancel.cancelled() => anyhow::bail!("cleanup cancelled"),
         };
+        if !self.path.try_exists()? {
+            return Ok(0);
+        }
+        let retained = match self.rollback_patches(cancel).await {
+            Ok(ids) => ids,
+            Err(error) => {
+                tracing::warn!(reason = %error, "repair cleanup paused to protect rollback files");
+                return Ok(0);
+            }
+        };
         let paused = tokio::select! {
             paused = self.db.pause_writes() => paused,
             () = cancel.cancelled() => anyhow::bail!("cleanup cancelled"),
         };
-        // The retained SQLite database shares the repair directory after a cutover.
-        if !self.path.try_exists()? || self.retains_old_database().await? {
-            return Ok(0);
-        }
         let (nzbs, articles) = vfs.repair_pins();
         // Reconcile uncertain commits before taking the authoritative keep snapshot.
         self.db.drain_repair_writes().await?;
@@ -206,6 +264,9 @@ impl Repairs {
             let _guards = (lifecycle, paused);
             repairs.store(u64::MAX)?.prune(
                 |id| {
+                    if retained.binary_search(&id).is_ok() {
+                        return Ok(None);
+                    }
                     runtime.block_on(async {
                         use infinidysk_nntp::patch::Error;
                         let source =

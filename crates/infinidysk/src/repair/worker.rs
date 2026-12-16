@@ -924,16 +924,6 @@ impl Repairs {
             staging = Arc::clone(&self.lifecycle).lock_owned() => staging,
             () = cancel.cancelled() => anyhow::bail!("repair stopped before saving articles"),
         };
-        // A retained older database may still read any stored repair, so keep them all.
-        let retained = self.retains_old_database().await?;
-        let full = move || -> anyhow::Error {
-            unavailable(if retained {
-                "the repair store is full, and a retained older database still uses its repairs"
-            } else {
-                "repaired articles exceed the repair store"
-            })
-            .into()
-        };
         let repairs = Arc::clone(self);
         let stopped = cancel.clone();
         let runtime = tokio::runtime::Handle::current();
@@ -952,10 +942,26 @@ impl Repairs {
                 }
                 needed = needed.saturating_add(patch::Store::charge(patch)?);
             }
+            // Staging and cleanup share the lifecycle lock. Only inspect
+            // rollback catalogs when this write actually needs eviction.
+            let retained = if needed <= capacity && store.used_bytes()? > capacity - needed {
+                runtime.block_on(repairs.rollback_patches(&stopped)).map_err(|error| {
+                    unavailable(format!("repair store full. Eviction paused to protect retained repairs: {error}"))
+                })?
+            } else {
+                Vec::new()
+            };
+            let full = || -> anyhow::Error {
+                unavailable(if retained.is_empty() {
+                    "repaired articles exceed the repair store"
+                } else {
+                    "the repair store is full. Repairs needed for rollback cannot be evicted"
+                }).into()
+            };
             match store.evict(
                 needed,
                 |id| {
-                    if retained {
+                    if retained.binary_search(&id).is_ok() {
                         return Ok(false);
                     }
                     runtime
