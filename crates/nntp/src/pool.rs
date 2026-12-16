@@ -459,6 +459,9 @@ impl Request {
                         StallOutcome::PromptMiss
                     }),
                     Err(Error::Timeout) => Some(StallOutcome::Timeout),
+                    // A status line slower than the stall threshold counts even when the
+                    // reply then fails (e.g. a late 400 that the transport retries).
+                    _ if stalled => Some(StallOutcome::Timeout),
                     _ => None,
                 }
             } else {
