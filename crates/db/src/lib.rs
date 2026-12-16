@@ -606,6 +606,10 @@ pub(crate) use release_nzb;
 /// Deletes item `$id` (a `Uuid`), its subtree, the job folders this leaves empty, and the
 /// blobs nothing references anymore, in `$tx`. Evaluates to how many of `$id` and the
 /// folders above it went. With `climb = false`, folders above `$id` stay, even empty.
+///
+/// `$tx` must be started with [`Db::begin_write`]: this macro reads before deleting, so a
+/// deferred SQLite transaction can fail with `SQLITE_BUSY_SNAPSHOT` (517) when another
+/// writer commits in between.
 macro_rules! delete_subtree {
     ($db:expr, $tx:ident, $id:expr) => {
         delete_subtree!($db, $tx, $id, climb = true)
@@ -617,6 +621,8 @@ macro_rules! delete_subtree {
             .bind(id)
             .fetch_all(&mut *$tx)
             .await?;
+        #[cfg(test)]
+        $crate::pause_after_subtree_read().await;
         let mut parent: Option<Uuid> = if climb {
             sqlx::query_scalar("SELECT parent_id FROM items WHERE id = $1")
                 .bind(id)
@@ -1217,6 +1223,45 @@ pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+pub(crate) struct SubtreeReadPause {
+    entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    resume: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+#[cfg(test)]
+impl SubtreeReadPause {
+    pub(crate) fn new(
+        entered: tokio::sync::oneshot::Sender<()>,
+        resume: tokio::sync::oneshot::Receiver<()>,
+    ) -> Self {
+        Self {
+            entered: std::sync::Mutex::new(Some(entered)),
+            resume: std::sync::Mutex::new(Some(resume)),
+        }
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static AFTER_SUBTREE_READ: Arc<SubtreeReadPause>;
+}
+
+#[cfg(test)]
+pub(crate) async fn pause_after_subtree_read() {
+    let Ok(pause) = AFTER_SUBTREE_READ.try_with(Arc::clone) else {
+        return;
+    };
+    let entered = pause.entered.lock().expect("pause lock").take();
+    if let Some(tx) = entered {
+        let _ = tx.send(());
+    }
+    let resume = pause.resume.lock().expect("pause lock").take();
+    if let Some(rx) = resume {
+        let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
+    }
 }
 
 #[cfg(test)]

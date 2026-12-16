@@ -124,7 +124,7 @@ impl Db {
     /// references anymore.
     pub async fn delete_item(&self, id: ItemId) -> Result<(), Error> {
         let removed = on!(self, pool => {
-            let mut tx = pool.begin().await?;
+            let mut tx = pool.begin_with(self.begin_write()).await?;
             let removed = delete_subtree!(self, tx, id.0);
             tx.commit().await?;
             removed
@@ -345,5 +345,111 @@ impl Db {
     pub async fn job_dir(&self, job: JobId) -> Result<Option<String>, Error> {
         let sql = "SELECT path FROM items WHERE job_id = $1";
         Ok(on!(self, pool => sqlx::query_scalar(sql).bind(job.0).fetch_optional(pool).await?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::str::FromStr as _;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use sqlx::sqlite::SqliteConnectOptions;
+    use sqlx::{ConnectOptions as _, Connection as _};
+    use tokio::sync::oneshot;
+
+    use super::*;
+    use crate::{AFTER_SUBTREE_READ, SubtreeReadPause};
+
+    struct TempSqlite(PathBuf);
+
+    impl Drop for TempSqlite {
+        fn drop(&mut self) {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_item_holds_sqlite_write_lock_before_reading_subtree() {
+        const WAIT: Duration = Duration::from_secs(5);
+
+        let temp = TempSqlite(
+            std::env::temp_dir().join(format!("infinidysk-db-delete-{}.sqlite", ItemId::new())),
+        );
+        let url = format!("sqlite:{}", temp.0.display());
+        let db = Db::connect(&url).await.expect("connect");
+
+        let content = db
+            .item(ItemId::CONTENT)
+            .await
+            .expect("root")
+            .expect("seeded");
+        let mut dir = Item::child(&content, "job", ItemKind::Directory).expect("dir");
+        let nzb = BlobId::new();
+        dir.nzb_blob = Some(nzb);
+        let mut file = Item::child(&dir, "a.mkv", ItemKind::NzbFile).expect("file");
+        let meta = BlobId::new();
+        file.meta_blob = Some(meta);
+        file.nzb_blob = Some(nzb);
+        db.insert(
+            &[dir.clone(), file.clone()],
+            &[(nzb, b"nzb"), (meta, b"meta")],
+        )
+        .await
+        .expect("insert");
+
+        let mut other = SqliteConnectOptions::from_str(&url)
+            .expect("sqlite url")
+            .busy_timeout(Duration::ZERO)
+            .connect()
+            .await
+            .expect("other connection");
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        let pause = Arc::new(SubtreeReadPause::new(entered_tx, resume_rx));
+        let delete_db = db.clone();
+        let file_id = file.id;
+        let delete = tokio::spawn(
+            AFTER_SUBTREE_READ.scope(pause, async move { delete_db.delete_item(file_id).await }),
+        );
+
+        tokio::time::timeout(WAIT, entered_rx)
+            .await
+            .expect("timed out waiting for subtree read")
+            .expect("subtree read did not signal");
+
+        let competing = sqlx::query("INSERT INTO blobs (id, data) VALUES ($1, $2)")
+            .bind(Uuid::now_v7())
+            .bind(b"concurrent".as_slice())
+            .execute(&mut other)
+            .await;
+
+        resume_tx.send(()).expect("resume delete_item");
+
+        let deleted = tokio::time::timeout(WAIT, delete)
+            .await
+            .expect("timed out waiting for delete_item")
+            .expect("delete_item task");
+
+        other.close().await.expect("close other");
+
+        deleted.expect("delete_item survives a concurrent writer");
+        let err = competing.expect_err(
+            "delete_item must already hold the SQLite write lock before reading the subtree",
+        );
+        let code = err
+            .as_database_error()
+            .and_then(sqlx::error::DatabaseError::code);
+        assert_eq!(code.as_deref(), Some("5"), "{err}");
+
+        assert!(db.item(file.id).await.expect("query file").is_none());
+        assert!(db.item(dir.id).await.expect("query dir").is_none());
+        assert!(db.blob(meta).await.expect("query meta").is_none());
+
+        db.close().await;
     }
 }
