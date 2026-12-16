@@ -6,13 +6,13 @@ use infinidysk_core::{BlobId, FileMeta, ItemId, JobId, blob, media};
 use infinidysk_db::{
     Blocklisted, Db, Finish, HealthResult, HealthState, HealthStatus, Item, Recheck, Repair,
     now_ms,
-    replacements::{Admission, REPLACEMENT_LIMIT, REPLACEMENT_WINDOW_MS},
+    replacements::{Admission, REPLACEMENT_LIMIT, REPLACEMENT_WINDOW_MS, RepairStep},
 };
 
 use crate::checks::history_row;
 use crate::{
-    Arr, BACKFILLED_KEY, DAY_MS, Error, HOUR_MS, Health, MINUTE_MS, REPAIRED, SUSPECT_RECHECK_MS,
-    Settings, TARGET, UnownedAction, Writing,
+    Arr, BACKFILLED_KEY, DAY_MS, Error, HOUR_MS, Health, MINUTE_MS, REPAIRED, Settings, TARGET,
+    UnownedAction, Writing,
 };
 
 const HIDDEN_WAIT_MS: i64 = DAY_MS;
@@ -44,6 +44,27 @@ enum Lookup {
 }
 
 impl Health {
+    /// Check the live sessions again after each Arr or database wait. No
+    /// playback lock is kept while waiting for the network.
+    pub(super) fn playback_retry(&self, item: &Item, status: HealthStatus) -> Option<i64> {
+        let delay = (self.repair_delay)(item.id, status.manual_repair)?;
+        let ms = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX).max(1);
+        Some(now_ms().saturating_add(ms))
+    }
+
+    async fn defer_repair(
+        &self,
+        item: &Item,
+        status: HealthStatus,
+        until: i64,
+    ) -> Result<(), Error> {
+        tracing::debug!(target: TARGET, path = %item.path, reason = "playback hold", retry_at = until, "repair waits");
+        self.db
+            .postpone_health(item.id, until, status.repair_request)
+            .await?;
+        Ok(())
+    }
+
     /// One step of §7.1 for a `repairing` file. `status` may be older than a reset of the
     /// file, so its blocklist marker is never written back; see [`Db::set_blocklisted`].
     pub(super) async fn repair(
@@ -61,14 +82,11 @@ impl Health {
             return self.give_up(item, status, BUDGET_SPENT).await;
         }
         let now = now_ms();
-        if (self.in_use)(item.id) {
-            tracing::debug!(target: TARGET, path = %item.path, "file is open; repair waits");
-            let next = HealthStatus {
-                next_check: Some(now + SUSPECT_RECHECK_MS),
-                ..status
-            };
-            self.wait(item, &next, status.recheck).await?;
-            return Ok(());
+        // PAR2 can still repair the item without removing the viewer's file.
+        if !self.par2
+            && let Some(until) = self.playback_retry(item, status)
+        {
+            return self.defer_repair(item, status, until).await;
         }
         if self.db.item_remap_pending(item.id).await? {
             let reason = "its Arr is rescanning a converted library file";
@@ -80,6 +98,11 @@ impl Health {
             return self.budget_spent(item, status).await;
         }
         let lookup = self.released(writing, self.owner(item)).await?;
+        if !matches!(lookup, Lookup::Unowned(_) | Lookup::Unrepairable(_))
+            && let Some(until) = self.playback_retry(item, status)
+        {
+            return self.defer_repair(item, status, until).await;
+        }
         let (arr, owner, job, job_name) = match lookup {
             Lookup::Found {
                 arr,
@@ -100,15 +123,25 @@ impl Health {
             Lookup::Unowned(reason) => {
                 return match settings.unowned_action {
                     UnownedAction::Delete => {
-                        tracing::warn!(target: TARGET, path = %item.path, reason = %reason, "deleted a broken file no Arr can replace");
-                        self.record(
+                        if let Some(until) = self.playback_retry(item, status) {
+                            return self.defer_repair(item, status, until).await;
+                        }
+                        let check = history_row(
                             item,
                             HealthResult::Missing,
                             Repair::Deleted,
                             &format!("{reason}; deleted"),
-                        )
-                        .await?;
-                        Ok(self.db.delete_item(item.id).await?)
+                        );
+                        if self
+                            .db
+                            .delete_after_check(&check, status.repair_request, || {
+                                self.playback_retry(item, status)
+                            })
+                            .await?
+                        {
+                            tracing::warn!(target: TARGET, path = %item.path, reason = %reason, "deleted a broken file no Arr can replace");
+                        }
+                        Ok(())
                     }
                     UnownedAction::ActionNeeded => self.give_up(item, status, &reason).await,
                 };
@@ -143,13 +176,22 @@ impl Health {
         // that paid for it; it is not a new replacement.
         if !exhausted && let Some(attempt) = self.db.pending_fallback(item.id, arr.id).await? {
             let finished = self
-                .finish_fallback(item, &arr, &owner, job_id.as_deref(), attempt, writing)
+                .finish_fallback(
+                    item,
+                    status,
+                    &arr,
+                    &owner,
+                    job_id.as_deref(),
+                    attempt,
+                    writing,
+                )
                 .await?;
             return match finished {
                 Fallback::Sent(attempt) => {
                     self.hide(item, status, &arr, &job_name, Some(attempt), now_ms())
                         .await
                 }
+                Fallback::Deferred(until) => self.defer_repair(item, status, until).await,
                 Fallback::Capped(until) => self.give_up(item, status, &capped(until)).await,
                 Fallback::SearchLimited => self.search_limited(item, &arr, status).await,
                 Fallback::Failed(error) => {
@@ -208,6 +250,9 @@ impl Health {
                 if exhausted {
                     return self.budget_spent(item, status).await;
                 }
+                if let Some(until) = self.playback_retry(item, status) {
+                    return self.defer_repair(item, status, until).await;
+                }
                 let attempt = self.awaiting(item, &arr, kind, ids, download, now).await?;
                 self.hide(item, status, &arr, &job_name, Some(attempt), now)
                     .await?;
@@ -227,22 +272,19 @@ impl Health {
         // search, so the shared search limit applies in the same decision. A resumed
         // blocklist sends nothing until its wait ends without a grab, so it is admitted
         // only then: media the file newly covers is charged only by a call that covers it.
+        let defer = || self.playback_retry(item, status);
         let attempt = if matches!(plan, arr::Plan::Resume { .. }) {
             None
         } else {
-            let (now, path, id) = (now_ms(), &item.path, item.id);
-            // The Arr's own search after the blocklist may grab a replacement. Until the
-            // wait tells which download that is, no import links the attempt, so the
-            // wait starts with the admission.
-            let admission = if matches!(plan, arr::Plan::Blocklist { since: Some(_), .. }) {
-                self.db
-                    .begin_waiting_replacement(id, path, arr.id, kind, ids, now)
-                    .await?
+            let step = if matches!(plan, arr::Plan::Blocklist { since: Some(_), .. }) {
+                RepairStep::Wait
             } else {
-                self.db
-                    .begin_replacement(id, path, arr.id, kind, ids, true, now)
-                    .await?
+                RepairStep::Replace(None)
             };
+            let admission = self
+                .db
+                .admit_repair(item, arr.id, kind, ids, step, defer)
+                .await?;
             match admission {
                 Admission::Allowed { attempt, .. } => Some(attempt),
                 limited => return self.limited(item, status, &arr, limited).await,
@@ -253,6 +295,9 @@ impl Health {
         let mut ended = Ok(());
         let asked: Result<Asked, arr::Error> = self
             .released(writing, async {
+                if let Some(until) = defer() {
+                    return Ok(Asked::Deferred(until));
+                }
                 let since = replacement.blocklist(plan).await?;
                 if since != resume {
                     // Stored before the wait, so a restart during it does not blocklist again.
@@ -270,16 +315,20 @@ impl Health {
                 if let Some(grabbed) = replacement.grabbed(since).await? {
                     return Ok(Asked::Grabbed(grabbed));
                 }
+                if since.is_some()
+                    && let Some(until) = defer()
+                {
+                    return Ok(Asked::Deferred(until));
+                }
                 let attempt = if let Some(attempt) = attempt {
                     attempt
                 } else {
                     // The delete is the resumed repair's first call; the permit is held for
                     // its admission only.
                     let _writing = self.db.write_permit().await;
-                    let now = now_ms();
                     admitted = self
                         .db
-                        .begin_replacement(item.id, &item.path, arr.id, kind, ids, true, now)
+                        .admit_repair(item, arr.id, kind, ids, RepairStep::Replace(None), defer)
                         .await
                         .map(Some);
                     let Ok(Some(Admission::Allowed { attempt, .. })) = admitted else {
@@ -297,7 +346,23 @@ impl Health {
                         return Ok(Asked::Stopped);
                     }
                 }
-                replacement.delete_and_search().await?;
+                if let Some(until) = defer() {
+                    // A blocklist with no grab wait has no 'since' marker.
+                    // Resume at the delete instead of sending it again.
+                    if matches!(plan, arr::Plan::Blocklist { since: None, .. }) {
+                        let _writing = self.db.write_permit().await;
+                        ended = self.db.start_fallback(attempt, now_ms()).await;
+                    }
+                    return Ok(Asked::Deferred(until));
+                }
+                replacement.delete().await?;
+                if let Some(until) = defer() {
+                    // The delete reached the Arr. Its search still belongs to this attempt.
+                    let _writing = self.db.write_permit().await;
+                    ended = self.db.start_fallback(attempt, now_ms()).await;
+                    return Ok(Asked::Deferred(until));
+                }
+                replacement.search().await?;
                 Ok(Asked::Deleted(attempt))
             })
             .await;
@@ -334,6 +399,7 @@ impl Health {
                 self.hide(item, status, &arr, &job_name, Some(attempt), now)
                     .await
             }
+            Asked::Deferred(until) => self.defer_repair(item, status, until).await,
             Asked::Stopped => match admitted {
                 Some(limited) => self.limited(item, status, &arr, limited).await,
                 // Only a failed write stops without an admission; returned above.
@@ -419,6 +485,7 @@ impl Health {
     ) -> Result<(), Error> {
         match admission {
             Admission::Allowed { .. } => Ok(()),
+            Admission::Deferred { until } => self.defer_repair(item, status, until).await,
             Admission::Capped { until } => self.give_up(item, status, &capped(until)).await,
             Admission::SearchLimited => self.search_limited(item, arr, status).await,
         }
@@ -446,9 +513,11 @@ impl Health {
     /// charged, as any continued attempt does. Every read, the session's included, is done
     /// before anything is charged, so a failed read costs no slot, and nothing is charged
     /// while the Arr already searches the media or has a replacement queued.
+    #[allow(clippy::too_many_arguments)] // The owner and its pending attempt share the playback guard.
     async fn finish_fallback(
         &self,
         item: &Item,
+        status: HealthStatus,
         arr: &Arr,
         owner: &arr::Owner,
         job: Option<&str>,
@@ -465,34 +534,49 @@ impl Health {
             Err(error) => return Ok(Fallback::Failed(error)),
         };
         let (kind, ids) = owner.searches();
-        let now = now_ms();
-        let attempt = if owner.holds_file() {
-            let (path, id) = (&item.path, item.id);
-            match self
-                .db
-                .charge_replacement(attempt, id, path, arr.id, kind, ids, true, now)
-                .await?
-            {
-                Admission::Allowed { attempt, .. } => attempt,
-                Admission::Capped { until } => return Ok(Fallback::Capped(until)),
-                Admission::SearchLimited => return Ok(Fallback::SearchLimited),
-            }
-        } else if self.db.reserve_searches(arr.id, kind, ids, now).await? {
-            attempt
+        let defer = || self.playback_retry(item, status);
+        let step = if owner.holds_file() {
+            RepairStep::Replace(Some(attempt))
         } else {
-            return Ok(Fallback::SearchLimited);
+            RepairStep::Search(attempt)
         };
-        let sent = async {
-            pending.delete().await?;
-            pending.search().await
+        let attempt = match self
+            .db
+            .admit_repair(item, arr.id, kind, ids, step, defer)
+            .await?
+        {
+            Admission::Allowed { attempt, .. } => attempt,
+            Admission::Deferred { until } => return Ok(Fallback::Deferred(until)),
+            Admission::Capped { until } => return Ok(Fallback::Capped(until)),
+            Admission::SearchLimited => return Ok(Fallback::SearchLimited),
         };
-        Ok(match self.released(writing, sent).await {
-            Ok(()) => {
-                tracing::info!(target: TARGET, path = %item.path, arr = %arr.name, "finished a fallback search that had not reached the Arr");
-                Fallback::Sent(attempt)
-            }
-            Err(error) => Fallback::Failed(error),
-        })
+        Ok(
+            match self
+                .released(writing, Self::send_fallback(&pending, defer))
+                .await
+            {
+                Ok(Some(until)) => Fallback::Deferred(until),
+                Ok(None) => Fallback::Sent(attempt),
+                Err(error) => Fallback::Failed(error),
+            },
+        )
+    }
+
+    /// A hold between the two calls leaves the fallback pending. On resume
+    /// the Arr tells us whether the file is gone and the search is running.
+    async fn send_fallback(
+        pending: &arr::FailedReplacement<'_>,
+        defer: impl Fn() -> Option<i64>,
+    ) -> Result<Option<i64>, arr::Error> {
+        if let Some(until) = defer() {
+            return Ok(Some(until));
+        }
+        pending.delete().await?;
+        if let Some(until) = defer() {
+            return Ok(Some(until));
+        }
+        pending.search().await?;
+        Ok(None)
     }
 
     /// The attempt that waits for the replacement Arr `arr` already has for `item`. A
@@ -746,6 +830,7 @@ impl Health {
         };
         match (again, lookup) {
             (Again::Searched, _) => return Ok(()),
+            (Again::Deferred(until), _) => return self.defer_repair(item, status, until).await,
             (_, Lookup::Found { arr, owner, .. }) if owner.replaced() => {
                 // A file imported while the attempt still waited for the Arr's grab is
                 // linked now, so its outcome is known. A history the Arr could not give
@@ -837,7 +922,11 @@ impl Health {
             return Ok(Again::No);
         };
         let pending = self.db.pending_fallback(item.id, arr.id).await?;
-        if (self.in_use)(item.id) || self.db.item_remap_pending(item.id).await? {
+        let defer = || self.playback_retry(item, status);
+        if let Some(until) = defer() {
+            return Ok(Again::Deferred(until));
+        }
+        if self.db.item_remap_pending(item.id).await? {
             return Ok(if pending.is_some() {
                 Again::Pending
             } else {
@@ -847,7 +936,7 @@ impl Health {
         let job = job.map(|j| j.to_string());
         if let Some(attempt) = pending {
             let finished = self
-                .finish_fallback(item, arr, owner, job.as_deref(), attempt, writing)
+                .finish_fallback(item, status, arr, owner, job.as_deref(), attempt, writing)
                 .await?;
             return match finished {
                 Fallback::Sent(attempt) => {
@@ -855,6 +944,7 @@ impl Health {
                     Ok(Again::Searched)
                 }
                 // Its delete needs room, so nothing was sent; the file waits (§7.1).
+                Fallback::Deferred(until) => Ok(Again::Deferred(until)),
                 Fallback::Capped(_) => {
                     tracing::info!(target: TARGET, path = %item.path, arr = %arr.name, "replacement limit reached; not searching again");
                     Ok(Again::No)
@@ -885,7 +975,6 @@ impl Health {
                 return Ok(Again::retry(&error));
             }
         };
-        let now = now_ms();
         let (kind, ids) = owner.searches();
         // Deleting is destructive. It continues the attempt that hid the file, which
         // charged nothing when the Arr had queued that replacement by itself; media the
@@ -893,21 +982,17 @@ impl Health {
         // user's unused grant.
         let requested = hidden_until.saturating_sub(HIDDEN_WAIT_MS);
         // The search limit is part of the same decision.
-        let (path, id) = (&item.path, item.id);
-        let admission = match self.db.hiding_replacement(id, arr.id, requested).await? {
-            Some(attempt) => {
-                self.db
-                    .charge_replacement(attempt, id, path, arr.id, kind, ids, true, now)
-                    .await?
-            }
-            None => {
-                self.db
-                    .begin_replacement(id, path, arr.id, kind, ids, true, now)
-                    .await?
-            }
-        };
+        let prior = self
+            .db
+            .hiding_replacement(item.id, arr.id, requested)
+            .await?;
+        let admission = self
+            .db
+            .admit_repair(item, arr.id, kind, ids, RepairStep::Fallback(prior), defer)
+            .await?;
         let attempt = match admission {
             Admission::Allowed { attempt, .. } => attempt,
+            Admission::Deferred { until } => return Ok(Again::Deferred(until)),
             Admission::Capped { .. } => {
                 tracing::info!(target: TARGET, path = %item.path, arr = %arr.name, "replacement limit reached; not searching again");
                 return Ok(Again::No);
@@ -917,17 +1002,16 @@ impl Health {
                 return Ok(Again::No);
             }
         };
-        // Both limits admitted it: the fallback starts before its first call, and stays
-        // pending until its search reached the Arr. A delete that went through before the
-        // search failed is then not mistaken for a new replacement.
-        self.db.start_fallback(attempt, now).await?;
-        let sent = async {
-            failed.delete().await?;
-            failed.search().await
-        };
-        if let Err(error) = self.released(writing, sent).await {
-            tracing::warn!(target: TARGET, path = %item.path, arr = %arr.name, reason = %error, "could not search again after a failed replacement");
-            return Ok(Again::retry(&error));
+        match self
+            .released(writing, Self::send_fallback(&failed, defer))
+            .await
+        {
+            Ok(Some(until)) => return Ok(Again::Deferred(until)),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(target: TARGET, path = %item.path, arr = %arr.name, reason = %error, "could not search again after a failed replacement");
+                return Ok(Again::retry(&error));
+            }
         }
         tracing::info!(target: TARGET, path = %item.path, arr = %arr.name, "replacement failed; deleted the file in the Arr and searching again");
         self.searched_again(item, status, arr, attempt).await?;
@@ -1200,6 +1284,7 @@ enum Next {
 
 /// How a repair's calls after its admission ended.
 enum Asked {
+    Deferred(i64),
     /// The Arr's own search grabbed or queued a replacement.
     Grabbed(arr::Grabbed),
     /// The file was deleted in the Arr and searched, as this attempt.
@@ -1210,6 +1295,7 @@ enum Asked {
 
 /// What [`Health::search_again`] did for a hidden file.
 enum Again {
+    Deferred(i64),
     /// It searched again, and wrote the file's state.
     Searched,
     /// It could not tell or could not finish, and looks again in an hour: the Arr was
@@ -1235,6 +1321,7 @@ impl Again {
 
 /// How [`Health::finish_fallback`] ended.
 enum Fallback {
+    Deferred(i64),
     /// The search reached the Arr, or the Arr already searches; as this attempt.
     Sent(uuid::Uuid),
     /// Its delete needed room past the replacement limit; allowed from this time on.

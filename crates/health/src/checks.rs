@@ -372,7 +372,9 @@ impl Health {
         finish.from_repair = item.health_state == HealthState::Repairing;
         let written = self
             .db
-            .finish_health(item.id, next, handled, pending, finish)
+            .finish_health_unless_playing(item.id, next, handled, pending, finish, || {
+                self.playback_retry(item, *next)
+            })
             .await?;
         if !written {
             tracing::debug!(target: TARGET, path = %item.path, "newer work superseded this health step");

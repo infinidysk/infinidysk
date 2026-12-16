@@ -297,7 +297,16 @@ async fn serves_content_links_ids_and_queued_nzbs() {
     assert!(analyzed == plain, "strict analysis bytes");
     drop(analysis);
     let fetched = server.body_commands();
+    assert_eq!(
+        vfs.sessions().repair_delay(a.id, true),
+        None,
+        "analysis is not playback"
+    );
     assert!(read_all(&vfs, &node).await == plain, "plain sequential");
+    assert!(
+        vfs.sessions().repair_delay(a.id, true).is_some(),
+        "a cache hit protects the file"
+    );
     assert_eq!(
         server.body_commands(),
         fetched,

@@ -1200,13 +1200,10 @@ fn gate_health(
         let vfs = Arc::clone(vfs);
         move || vfs.sessions().has_open()
     };
-    let in_use = {
-        let vfs = Arc::clone(vfs);
-        move |id| vfs.sessions().open().iter().any(|s| s.item == id)
-    };
+    let playback = Arc::clone(vfs.sessions());
     let mut health = health
         .with_gates(importing.clone(), streaming.clone())
-        .with_in_use(in_use);
+        .with_repair_delay(move |id, manual| playback.repair_delay(id, manual));
     let busy = {
         let (importing, streaming) = (importing.clone(), streaming.clone());
         move || importing() || streaming()

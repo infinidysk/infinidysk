@@ -730,11 +730,21 @@ impl<'a> Replacement<'a> {
         own_search(&self.s, job, self.owner, since, self.wait).await
     }
 
+    /// Deletes the owner's file if it still holds one.
+    pub async fn delete(&self) -> Result<(), Error> {
+        delete(&self.s, self.owner).await
+    }
+
+    /// Searches after deletion, once the caller has rechecked playback.
+    pub async fn search(&self) -> Result<(), Error> {
+        search(&self.s, self.owner).await
+    }
+
     /// Deletes our file and searches its media, the step after [`Self::grabbed`] found
     /// nothing.
     pub async fn delete_and_search(&self) -> Result<(), Error> {
-        delete(&self.s, self.owner).await?;
-        search(&self.s, self.owner).await
+        self.delete().await?;
+        self.search().await
     }
 
     /// [`Self::grabbed`], then [`Self::delete_and_search`] when it found nothing.

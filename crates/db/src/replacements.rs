@@ -39,7 +39,27 @@ pub enum Admission {
     /// The replacement limit had room, but some piece of media had
     /// [`crate::SEARCH_LIMIT`] searches in the search window. Nothing was charged.
     SearchLimited,
+    /// The file became busy before dispatch. The transaction spent nothing.
+    Deferred { until: i64 },
 }
+
+/// The next Arr action. A fallback starts in its admission transaction so
+/// a late playback hold can roll back its marker and both charges together.
+#[derive(Clone, Copy)]
+pub enum RepairStep {
+    /// Blocklist and wait for the Arr's own grab.
+    Wait,
+    /// A new or continued destructive call.
+    Replace(Option<Uuid>),
+    /// Start a fallback after a failed download.
+    Fallback(Option<Uuid>),
+    /// The delete already reached the Arr. Only the search limit applies.
+    Search(Uuid),
+}
+
+const START_FALLBACK: &str = "UPDATE replacement_attempts \
+                   SET awaited = NULL, eligible_from = $2, fallback_pending = $2, \
+                   grab_wait = NULL WHERE id = $1";
 
 /// The form a download id is stored and compared in. The Arr may report the id of one of
 /// our jobs in any form a UUID has, and the import webhook names it hyphenated, so a UUID
@@ -261,8 +281,18 @@ impl Db {
         search: bool,
         now: i64,
     ) -> Result<Admission, Error> {
-        self.admit(item, path, instance, kind, ids, search, now, None, false)
-            .await
+        self.admit(
+            item,
+            path,
+            instance,
+            kind,
+            ids,
+            search,
+            now,
+            RepairStep::Replace(None),
+            || None,
+        )
+        .await
     }
 
     /// [`Self::begin_replacement`] for a repair whose first call is a blocklist, which
@@ -281,8 +311,18 @@ impl Db {
         ids: &[i64],
         now: i64,
     ) -> Result<Admission, Error> {
-        self.admit(item, path, instance, kind, ids, true, now, None, true)
-            .await
+        self.admit(
+            item,
+            path,
+            instance,
+            kind,
+            ids,
+            true,
+            now,
+            RepairStep::Wait,
+            || None,
+        )
+        .await
     }
 
     /// Continues `attempt`, which asked for or tracked `item`'s replacement, for another
@@ -314,8 +354,33 @@ impl Db {
             ids,
             search,
             now,
-            Some(attempt),
-            false,
+            RepairStep::Replace(Some(attempt)),
+            || None,
+        )
+        .await
+    }
+
+    /// Health's admission for a call that triggers a search. Check playback
+    /// after waiting for both limits, before committing either charge.
+    pub async fn admit_repair(
+        &self,
+        item: &crate::Item,
+        instance: Uuid,
+        kind: &str,
+        ids: &[i64],
+        step: RepairStep,
+        defer: impl Fn() -> Option<i64>,
+    ) -> Result<Admission, Error> {
+        self.admit(
+            item.id,
+            &item.path,
+            instance,
+            kind,
+            ids,
+            true,
+            crate::now_ms(),
+            step,
+            defer,
         )
         .await
     }
@@ -330,8 +395,8 @@ impl Db {
         ids: &[i64],
         search: bool,
         now: i64,
-        continued: Option<Uuid>,
-        wait: bool,
+        step: RepairStep,
+        defer: impl Fn() -> Option<i64>,
     ) -> Result<Admission, Error> {
         let ids: BTreeSet<i64> = ids.iter().copied().collect();
         let since = now.saturating_sub(REPLACEMENT_WINDOW_MS);
@@ -344,6 +409,26 @@ impl Db {
         };
         let admission = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
+            if let Some(until) = defer() {
+                tx.rollback().await?;
+                return Ok(Admission::Deferred { until });
+            }
+            let continued = match step {
+                RepairStep::Wait => None,
+                RepairStep::Replace(prior) | RepairStep::Fallback(prior) => prior,
+                RepairStep::Search(attempt) => {
+                    if !crate::reserve_in!(tx, instance, kind, &ids, now) {
+                        tx.rollback().await?;
+                        return Ok(Admission::SearchLimited);
+                    }
+                    if let Some(until) = defer() {
+                        tx.rollback().await?;
+                        return Ok(Admission::Deferred { until });
+                    }
+                    tx.commit().await?;
+                    return Ok(Admission::Allowed { attempt, new: false, granted: false });
+                }
+            };
             // The continued attempt is the Arr's own, never a grant. One pruned meanwhile
             // is started again as a new request: the item's grant or unfinished attempt
             // is taken, as when nothing is continued. So is one that has its successor:
@@ -470,18 +555,24 @@ impl Db {
                         .execute(&mut *tx)
                         .await?;
                 }
-                if wait {
-                    sqlx::query("UPDATE replacement_attempts SET grab_wait = $2 WHERE id = $1")
+                let marker = match step {
+                    RepairStep::Wait => Some("UPDATE replacement_attempts SET grab_wait = $2 WHERE id = $1"),
+                    RepairStep::Fallback(_) => Some(START_FALLBACK),
+                    _ => None,
+                };
+                if let Some(marker) = marker {
+                    sqlx::query(marker)
                         .bind(attempt)
                         .bind(now)
                         .execute(&mut *tx)
                         .await?;
                 }
-                tx.commit().await?;
-                Admission::Allowed {
-                    attempt,
-                    new,
-                    granted,
+                if let Some(until) = defer() {
+                    tx.rollback().await?;
+                    Admission::Deferred { until }
+                } else {
+                    tx.commit().await?;
+                    Admission::Allowed { attempt, new, granted }
                 }
             }
         });
@@ -635,9 +726,7 @@ impl Db {
     /// fallback stays pending ([`Self::pending_fallback`]) until
     /// [`crate::Finish::replaced`] records that its search reached the Arr.
     pub async fn start_fallback(&self, attempt: Uuid, now: i64) -> Result<(), Error> {
-        let sql = "UPDATE replacement_attempts \
-                   SET awaited = NULL, eligible_from = $2, fallback_pending = $2, \
-                   grab_wait = NULL WHERE id = $1";
+        let sql = START_FALLBACK;
         let _serial = self.replacements.lock().await;
         on!(self, pool => sqlx::query(sql)
             .bind(attempt)

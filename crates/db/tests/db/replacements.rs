@@ -917,6 +917,7 @@ pub(super) async fn replacement_charges(db: &Db) {
     use infinidysk_db::replacements::{Admission, REPLACEMENT_WINDOW_MS};
     const W: i64 = REPLACEMENT_WINDOW_MS;
     const DAY: i64 = 86_400_000;
+    deferred_admission(db).await;
     let arr = uuid::Uuid::now_v7();
     let begin = |item: ItemId, ids: &'static [i64], at: i64| {
         db.begin_replacement(item, "/content/y.mkv", arr, "episode", ids, false, at)
@@ -1309,5 +1310,53 @@ pub(super) async fn replacement_charges(db: &Db) {
     );
     db.prune_replacements(i64::MAX).await.expect("prune");
     assert_eq!(db.replacement_result(file.id).await.expect("query"), None);
+    db.delete_item(file.id).await.expect("delete");
+}
+
+/// The first check passes. A reader returns while the transaction is
+/// reserving the search, before any Arr call has been dispatched.
+async fn deferred_admission(db: &Db) {
+    use infinidysk_db::replacements::{Admission, RepairStep};
+    let now = infinidysk_db::now_ms();
+    let arr = uuid::Uuid::now_v7();
+    let file = requested_file(db, "held.mkv", arr, now).await;
+    assert!(db.request_repair(file.id, now).await.expect("grant"));
+    for step in [
+        RepairStep::Wait,
+        RepairStep::Fallback(None),
+        RepairStep::Search(uuid::Uuid::now_v7()),
+    ] {
+        let checked = std::cell::Cell::new(false);
+        let result = db
+            .admit_repair(&file, arr, "episode", &[31], step, || {
+                checked.replace(true).then_some(123)
+            })
+            .await
+            .expect("admission");
+        assert_eq!(result, Admission::Deferred { until: 123 });
+        assert!(
+            db.health(file.id)
+                .await
+                .expect("read")
+                .expect("file")
+                .1
+                .manual_repair
+        );
+        assert_eq!(
+            db.pending_fallback(file.id, arr).await.expect("fallback"),
+            None
+        );
+        assert_eq!(
+            db.waiting_replacement(file.id, arr).await.expect("wait"),
+            None
+        );
+    }
+    for _ in 0..infinidysk_db::SEARCH_LIMIT {
+        assert!(
+            db.reserve_searches(arr, "episode", &[31], now)
+                .await
+                .expect("room")
+        );
+    }
     db.delete_item(file.id).await.expect("delete");
 }

@@ -413,6 +413,7 @@ async fn exhausted_arr_attempts_fall_back_to_par2() {
     let (_settings_tx, settings) = watch::channel(Settings::default());
     let health = Health::new(db.clone(), client(&server), arr, settings)
         .unwrap()
+        .with_repair_delay(|_, _| Some(Duration::from_mins(15)))
         .with_par2();
     let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
     status.state = HealthState::Repairing;
@@ -446,7 +447,7 @@ async fn exhausted_arr_attempts_give_up_without_par2_even_while_open() {
     let (_settings_tx, settings) = watch::channel(Settings::default());
     let health = Health::new(db.clone(), client(&server), arr, settings)
         .unwrap()
-        .with_in_use(move |id| id == item.id);
+        .with_repair_delay(move |id, _| (id == item.id).then_some(Duration::from_mins(15)));
     let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
     status.state = HealthState::Repairing;
     status.repair_attempts = 3;
@@ -969,7 +970,7 @@ async fn open_file_is_not_repaired() {
     let (_settings_tx, settings) = watch::channel(Settings::default());
     let health = Health::new(db.clone(), client(&server), arr, settings)
         .unwrap()
-        .with_in_use(move |id| id == item.id);
+        .with_repair_delay(move |id, _| (id == item.id).then_some(Duration::from_mins(15)));
 
     assert!(health.request_repair(item.id).await.unwrap());
     assert!(health.step().await.unwrap());
@@ -2187,8 +2188,21 @@ async fn failed_replacement(scenario: Scenario) {
     } else {
         server
     };
+    let history = Arc::clone(&log);
+    let hold = Arc::new(AtomicBool::new(false));
+    let playing = Arc::clone(&hold);
     let health = Health::new(db.clone(), client(&server), arr, settings)
         .unwrap()
+        .with_repair_delay(move |_, _| {
+            (playing.load(Ordering::Relaxed)
+                && history
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|call| call.contains("eventType=4")))
+            .then_some(Duration::from_mins(1))
+        })
         .with_arr_wait(Duration::from_secs(1));
 
     let count = |f: &dyn Fn(&str) -> bool| log.0.lock().unwrap().iter().filter(|c| f(c)).count();
@@ -2393,6 +2407,24 @@ async fn failed_replacement(scenario: Scenario) {
     }
     phase.store(2, Ordering::Relaxed);
     fail_search.store(true, Ordering::Relaxed);
+    if matches!(scenario, Scenario::Plain) {
+        log.0
+            .lock()
+            .unwrap()
+            .retain(|call| !call.contains("eventType=4"));
+        hold.store(true, Ordering::Relaxed);
+        let status = reconcile().await;
+        assert_eq!(status.state, HealthState::Hidden);
+        assert_eq!(status.hidden_until, hidden.hidden_until);
+        assert_eq!((count(&delete), count(&search)), (0, 0));
+        assert!(
+            db.pending_fallback(item.id, uuid::Uuid::nil())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        hold.store(false, Ordering::Relaxed);
+    }
     if unreadable {
         fail_read.store(true, Ordering::Relaxed);
         let status = reconcile().await;
@@ -3381,13 +3413,13 @@ async fn a_failed_step_does_not_postpone_a_repair_requested_meanwhile() {
     let health = Health::new(db.clone(), client(&server), arr, settings)
         .unwrap()
         .with_arr_wait(Duration::ZERO)
-        .with_in_use(move |_| {
+        .with_repair_delay(move |_, _| {
             if !failed.swap(true, Ordering::Relaxed) {
                 arrived_tx.lock().unwrap().send(()).unwrap();
                 release_rx.lock().unwrap().recv().unwrap();
                 panic!("the step fails");
             }
-            true
+            Some(Duration::from_mins(15))
         });
     let health = Arc::new(health);
     let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
@@ -3552,9 +3584,11 @@ async fn a_refused_manual_repair_retires_its_grant() {
     );
 }
 
-/// Holds the Arr's first queue read until released, then answers it with `fail` as a 503.
+/// Stops one Arr request until released, optionally answering it with a 503.
 #[derive(Default)]
 struct QueueGate {
+    at: &'static str,
+    playing: AtomicBool,
     arrived: Notify,
     release: Notify,
     fail: AtomicBool,
@@ -3562,22 +3596,36 @@ struct QueueGate {
 }
 
 /// [`sonarr`] behind a [`QueueGate`], with `gate` and its log.
-async fn queue_held() -> (Log, Arc<QueueGate>, watch::Receiver<Vec<Arr>>) {
+async fn queue_held(at: &'static str) -> (Log, Arc<QueueGate>, watch::Receiver<Vec<Arr>>) {
     async fn arr(
         State((log, gate)): State<(Log, Arc<QueueGate>)>,
         req: Request,
     ) -> Result<Json<Value>, axum::http::StatusCode> {
-        if req.uri().path() == "/api/v3/queue/details" && !gate.held.swap(true, Ordering::Relaxed) {
+        let call = format!("{} {}", req.method(), req.uri().path());
+        if call == gate.at && !gate.held.swap(true, Ordering::Relaxed) {
             gate.arrived.notify_one();
             gate.release.notified().await;
             if gate.fail.load(Ordering::Relaxed) {
                 return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
             }
         }
+        if call == "GET /api/v3/command" {
+            return Ok(Json(json!([])));
+        }
+        // A successful delete left the episode waiting for its search.
+        if gate.at.starts_with("DELETE")
+            && call == "GET /api/v3/episode/5"
+            && log.1.load(Ordering::Relaxed)
+        {
+            return Ok(Json(json!({ "episodeFileId": 0 })));
+        }
         Ok(sonarr(State(log), req).await)
     }
     let log: Log = Arc::default();
-    let gate: Arc<QueueGate> = Arc::default();
+    let gate = Arc::new(QueueGate {
+        at,
+        ..QueueGate::default()
+    });
     let app = axum::Router::new()
         .fallback(arr)
         .with_state((Arc::clone(&log), Arc::clone(&gate)));
@@ -3587,6 +3635,13 @@ async fn queue_held() -> (Log, Arc<QueueGate>, watch::Receiver<Vec<Arr>>) {
 /// An owned file whose automatic repair is due, with a [`Health`] that repairs it through
 /// a [`queue_held`] Sonarr.
 async fn held_repair(prefix: &str) -> (Db, Item, Arc<Health>, Arc<QueueGate>, Log, LoopbackServer) {
+    held_repair_at(prefix, "GET /api/v3/queue/details").await
+}
+
+async fn held_repair_at(
+    prefix: &str,
+    at: &'static str,
+) -> (Db, Item, Arc<Health>, Arc<QueueGate>, Log, LoopbackServer) {
     let (articles, len) = mkv(prefix);
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
     let (db, item, job) = import(&server, &articles, len).await;
@@ -3599,11 +3654,18 @@ async fn held_repair(prefix: &str) -> (Db, Item, Arc<Health>, Arc<QueueGate>, Lo
     )
     .await
     .unwrap();
-    let (log, gate, arr) = queue_held().await;
+    let (log, gate, arr) = queue_held(at).await;
+    let playback = Arc::clone(&gate);
     let (settings_tx, settings) = watch::channel(Settings::default());
     std::mem::forget(settings_tx);
     let health = Health::new(db.clone(), client(&server), arr, settings)
         .unwrap()
+        .with_repair_delay(move |_, _| {
+            playback
+                .playing
+                .load(Ordering::Relaxed)
+                .then_some(Duration::from_secs(73))
+        })
         .with_arr_wait(Duration::ZERO);
     let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
     status.state = HealthState::Repairing;
@@ -3612,6 +3674,62 @@ async fn held_repair(prefix: &str) -> (Db, Item, Arc<Health>, Arc<QueueGate>, Lo
         .await
         .unwrap();
     (db, item, Arc::new(health), gate, log, server)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn playback_during_an_arr_call_defers_the_next_action_without_replaying_it() {
+    const CALLS: [&str; 4] = [
+        "GET /api/v3/queue/details",
+        "POST /api/v3/history/failed/11",
+        "DELETE /api/v3/episodefile/7",
+        "POST /api/v3/command",
+    ];
+    for (sent, at) in CALLS.into_iter().enumerate() {
+        let (db, item, health, gate, log, _server) = held_repair_at("range", at).await;
+        let mutations = || {
+            log.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| !call.starts_with("GET "))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let worker = Arc::clone(&health);
+        let step = tokio::spawn(async move { worker.step().await.unwrap() });
+        tokio::time::timeout(Duration::from_secs(10), gate.arrived.notified())
+            .await
+            .unwrap();
+        let read = infinidysk_db::now_ms();
+        gate.playing.store(true, Ordering::Relaxed);
+        gate.release.notify_one();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), step)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+        assert_eq!(status.state, HealthState::Repairing, "{at}");
+        assert!(
+            (read + 73_000..=infinidysk_db::now_ms() + 73_000)
+                .contains(&status.next_check.unwrap()),
+            "{at}: {status:?}"
+        );
+        assert_eq!(status.repair_attempts, i16::from(sent == 3), "{at}");
+        assert_eq!(mutations(), CALLS[1..=sent], "{at}");
+
+        gate.playing.store(false, Ordering::Relaxed);
+        status.next_check = Some(0);
+        db.set_health(item.id, &status, Recheck::None)
+            .await
+            .unwrap();
+        assert!(health.step().await.unwrap());
+        let (_, status) = db.health(item.id).await.unwrap().unwrap();
+        assert_eq!(mutations(), CALLS[1..], "{at}");
+        assert_eq!(status.state, HealthState::Hidden, "{at}: {status:?}");
+        assert_eq!(status.repair_attempts, 1, "{at}");
+    }
 }
 
 /// The user asks for a repair while an automatic one reads the Arr's queue, which then
@@ -4205,6 +4323,52 @@ async fn a_replacement_requested_with_automatic_repair_off_needs_action_again() 
         (Repair::ActionNeeded, Some("automatic repair is off"))
     );
     assert!(calls.0.lock().unwrap().is_empty(), "no Arr was asked");
+}
+
+#[tokio::test]
+async fn startup_protects_unowned_files_after_a_terminal_par2_result_until_an_explicit_request() {
+    for terminal in [5, 6] {
+        let (articles, len) = mkv("startup");
+        let server = LoopbackServer::start(articles.clone()).await.unwrap();
+        let (db, item, _) = import(&server, &articles, len).await;
+        let owner = infinidysk_db::repair::Owner::Item(item.id);
+        db.request_par2(owner, false, 1).await.unwrap().unwrap();
+        let claim = db.claim_par2(1).await.unwrap().unwrap().claim();
+        db.finish_par2(claim, terminal, "", 0, 0, 2, None, 0)
+            .await
+            .unwrap();
+        let (_arr_tx, arr) = watch::channel(vec![]);
+        let (_tx, settings) = watch::channel(Settings::default());
+        let health = Health::new(db.clone(), client(&server), arr, settings)
+            .unwrap()
+            .with_par2()
+            .with_repair_delay(|_, manual| (!manual).then_some(Duration::from_mins(15)));
+        let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+        status.state = HealthState::Repairing;
+        status.next_check = Some(0);
+        status.last_check = Some(1);
+        db.set_health(item.id, &status, Recheck::None)
+            .await
+            .unwrap();
+        assert!(health.step().await.unwrap());
+        let (_, mut checked) = db.health(item.id).await.unwrap().unwrap();
+        assert_eq!(checked.state, HealthState::Unchecked);
+        // Damage was confirmed after the PAR2 result. Deletion must wait.
+        checked.last_check = Some(3);
+        checked.state = HealthState::Repairing;
+        checked.next_check = Some(0);
+        db.set_health(item.id, &checked, checked.recheck)
+            .await
+            .unwrap();
+        assert!(health.step().await.unwrap());
+        let (_, held) = db.health(item.id).await.unwrap().unwrap();
+        assert_eq!(held.state, HealthState::Repairing);
+        assert_eq!(held.repair_attempts, 0);
+        assert!(held.next_check.unwrap() > infinidysk_db::now_ms());
+        assert!(health.request_repair(item.id).await.unwrap());
+        assert!(health.step().await.unwrap());
+        assert!(db.item(item.id).await.unwrap().is_none());
+    }
 }
 
 /// A re-check from Needs action resets the repair budget, so a file that is still broken

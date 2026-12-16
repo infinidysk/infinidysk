@@ -622,11 +622,13 @@ async fn webdav_stream_preserves_first_bytes_and_ranges() {
     let data: Vec<u8> = (0..150 * ARTICLE + 123)
         .map(|i| u8::try_from(i * 13 % 251).unwrap())
         .collect();
-    let (_server, app, _, _, _) = setup(&data).await;
+    let (_server, app, item, _, vfs) = setup(&data).await;
     let path = "/content/tv/my%20job/a.mkv";
     let r = send(&app, "GET", path, &[("authorization", BASIC)], Vec::new()).await;
     assert_eq!(r.status(), StatusCode::OK);
     assert!(body(r).await == data, "whole file");
+    assert!(!vfs.sessions().has_open());
+    assert!(vfs.sessions().repair_delay(item.id, true).is_some());
     for (range, from) in [("bytes=1001-", 1001), ("bytes=300000-", 300_000)] {
         let headers = [("authorization", BASIC), ("range", range)];
         let r = send(&app, "GET", path, &headers, Vec::new()).await;
