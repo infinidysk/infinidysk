@@ -250,6 +250,7 @@ impl Health {
                     };
                     next.state = state;
                     next.repair_attempts = 0;
+                    next.hidden_until = None;
                     next.next_check =
                         Some(cadence(item.release_date.unwrap_or(item.created_at), now));
                     history = Some(history_row(item, result, Repair::None, message));

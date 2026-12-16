@@ -178,7 +178,8 @@ pub struct HealthStatus {
     /// Unix milliseconds; also when a repair or reconciliation step is next due.
     pub next_check: Option<i64>,
     pub repair_attempts: i16,
-    /// Unix milliseconds.
+    /// Deadline of an accepted Arr replacement, in Unix milliseconds. Playback
+    /// can keep the file visible until a check confirms it still needs repair.
     pub hidden_until: Option<i64>,
     pub recheck: Recheck,
     /// Unix milliseconds of the first confirmed article miss; stored only while `suspect`.
@@ -188,8 +189,8 @@ pub struct HealthStatus {
     /// while the file stays `repairing` and clears it otherwise.
     pub blocklisted: Option<Blocklisted>,
     /// Revision of work that supersedes a running check. Playback reports, manual
-    /// repair requests, action resets, patch resets and PAR2 wake-ups advance it
-    /// even when the stored holes, priority and due time are unchanged.
+    /// repair requests, action resets, patch resets, PAR2 wake-ups and late Arr
+    /// acknowledgments advance it even when the holes, priority and due time are unchanged.
     pub repair_request: i64,
 }
 
@@ -498,7 +499,13 @@ impl Db {
     ) -> Result<bool, Error> {
         // Action needed (6) still runs checks. Invalidate an old result without
         // changing its schedule. Leave repairs, replacements and ignored files alone.
-        let sql = "UPDATE items SET repair_request = repair_request + 1, reset_repair_request = NULL, \
+        // A reset saves the nonnegative revision of the interrupted repair.
+        // Playback keeps only its right to acknowledge an Arr reply. Store the
+        // bitwise complement (negative even for revision zero) once so another
+        // report cannot restore the right to hide the file.
+        let sql = "UPDATE items SET repair_request = repair_request + 1, \
+                   reset_repair_request = CASE WHEN reset_repair_request >= 0 \
+                       THEN ~reset_repair_request ELSE reset_repair_request END, \
                    recheck_requested = CASE WHEN health_state = 6 THEN recheck_requested ELSE 2 END, \
                    health_state = CASE WHEN $3 AND health_state <> 6 THEN 3 ELSE health_state END, \
                    suspect_since = CASE WHEN $3 AND health_state <> 6 AND \
@@ -564,6 +571,9 @@ impl Db {
     /// `finish` names. Patch resets keep the interrupted repair's revision until
     /// a step finishes or a newer request supersedes it. Only [`Finish::from_repair`]
     /// can use that revision. Checks always need the current revision.
+    /// If playback superseded the repair, an accepted Arr request still commits
+    /// its attempt, budget charge and history once. This returns true for that
+    /// acknowledgment while leaving the file visible and its playback recheck due.
     ///
     /// With [`Finish::ends_repair`], the file's unused grant is retired, so no later
     /// automatic repair uses it, and its unfinished attempts and pending fallbacks are
@@ -606,6 +616,12 @@ impl Db {
         let superseded = "UPDATE replacement_attempts \
                           SET requested_at = COALESCE(eligible_from, created_at), grab_wait = NULL \
                           WHERE item_id = $1 AND instance_id IS NOT NULL AND requested_at IS NULL";
+        // The item lock protects the interrupted revision. Only the accepted
+        // attempt or its pending fallback can spend a unit of repair budget.
+        let acknowledge = "UPDATE replacement_attempts \
+                           SET requested_at = $2, fallback_pending = NULL, grab_wait = NULL \
+                           WHERE id = $1 AND item_id = $3 AND instance_id IS NOT NULL \
+                           AND (requested_at IS NULL OR fallback_pending IS NOT NULL)";
         let suspect_since = status
             .suspect_since
             .filter(|_| status.state == HealthState::Suspect);
@@ -644,6 +660,38 @@ impl Db {
                 && *request != status.repair_request
                 && !(from_repair && *interrupted == Some(status.repair_request))
             {
+                // Only the repair displaced by report_playback may acknowledge.
+                // A later manual repair can carry the same playback priority.
+                if from_repair
+                    && *interrupted == Some(!status.repair_request)
+                    && let (Some((attempt, at)), Some(row)) = (replaced, check)
+                    && row.item_id == id
+                    && row.repair == Repair::ReplacementRequested
+                    && sqlx::query(acknowledge)
+                        .bind(attempt)
+                        .bind(at)
+                        .bind(id.0)
+                        .execute(&mut *tx)
+                        .await?
+                        .rows_affected() == 1
+                {
+                    // Retain the original wait for reconciliation if the recheck
+                    // confirms the damage. A check with the old budget starts over.
+                    sqlx::query("UPDATE items SET reset_repair_request = NULL, hidden_until = $2, \
+                                 repair_request = repair_request + 1, \
+                                 repair_attempts = repair_attempts + 1 WHERE id = $1")
+                        .bind(id.0)
+                        .bind(status.hidden_until)
+                        .execute(&mut *tx)
+                        .await?;
+                    sqlx::query(superseded).bind(id.0).execute(&mut *tx).await?;
+                    bind_health_check!(sqlx::query(INSERT_HEALTH_CHECK), row)
+                        .execute(&mut *tx)
+                        .await?;
+                    tx.commit().await?;
+                    self.notify(Change::Health);
+                    return Ok(true);
+                }
                 tx.rollback().await?;
                 return Ok(false);
             }
@@ -1175,7 +1223,7 @@ pub enum HealthResult {
 #[repr(i16)]
 pub enum Repair {
     None = 0,
-    /// An Arr accepted a replacement request; the item is hidden meanwhile.
+    /// An Arr accepted a replacement request.
     ReplacementRequested = 1,
     /// The replacement arrived and the item was deleted.
     Replaced = 2,

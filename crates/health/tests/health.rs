@@ -1837,6 +1837,47 @@ async fn a_grab_seen_after_the_blocklist_links_only_its_own_file() {
     failed_replacement(Scenario::Grabbed).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_download_after_playback_keeps_its_charge_and_fallback() {
+    for spent in [1, 2] {
+        failed_replacement(Scenario::Playback {
+            spent,
+            same: true,
+            failed: false,
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_different_download_after_playback_cannot_use_the_previous_charge() {
+    for spent in [1, 2] {
+        failed_replacement(Scenario::Playback {
+            spent,
+            same: false,
+            failed: false,
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_download_after_playback_searches_again_on_its_attempt() {
+    for spent in [1, 2] {
+        failed_replacement(Scenario::Playback {
+            spent,
+            same: true,
+            failed: true,
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clean_check_after_playback_ends_the_replacement_wait() {
+    failed_replacement(Scenario::PlaybackPassed).await;
+}
+
 /// A limit that is full before a repair starts.
 #[derive(Clone, Copy)]
 enum Limit {
@@ -1846,8 +1887,12 @@ enum Limit {
 
 /// Fills the replacement limit of `episode` with attempts of other files.
 async fn fill_limit(db: &Db, episode: i64) {
+    fill_remaining(db, episode, 0).await;
+}
+
+async fn fill_remaining(db: &Db, episode: i64, used: usize) {
     let now = infinidysk_db::now_ms();
-    for _ in 0..infinidysk_db::replacements::REPLACEMENT_LIMIT {
+    for _ in used..infinidysk_db::replacements::REPLACEMENT_LIMIT {
         let admission = db
             .begin_replacement(
                 ItemId::new(),
@@ -1870,6 +1915,14 @@ async fn fill_limit(db: &Db, episode: i64) {
 /// What a [`failed_replacement`] run sets up.
 #[derive(Clone, Copy)]
 enum Scenario {
+    /// Playback supersedes the repair while the Arr acts on its blocklist.
+    /// With `failed`, the accepted download failed and left the queue before the repair.
+    Playback {
+        spent: i16,
+        same: bool,
+        failed: bool,
+    },
+    PlaybackPassed,
     /// The repair blocklists, and the grab it brings fails.
     Plain,
     /// As `Plain`, and the Arr queues another replacement once the first fails.
@@ -1903,6 +1956,7 @@ enum Scenario {
 /// The fake Arr of [`failed_replacement`].
 #[derive(Clone)]
 struct FakeArr {
+    playback: Option<(Db, ItemId, infinidysk_core::PatchId)>,
     log: Log,
     phase: Arc<AtomicU8>,
     queued: bool,
@@ -1923,6 +1977,7 @@ async fn failed_replacement(scenario: Scenario) {
     async fn arr(State(fake): State<FakeArr>, req: Request) -> axum::response::Response {
         use axum::response::IntoResponse as _;
         let FakeArr {
+            playback,
             log,
             phase,
             queued,
@@ -2002,6 +2057,10 @@ async fn failed_replacement(scenario: Scenario) {
             return Json(json!({})).into_response();
         }
         if call.starts_with("POST /api/v3/history/failed/") {
+            if let Some((db, id, patch)) = playback {
+                assert_eq!(db.evict_patch(patch).await.unwrap().len(), 1);
+                assert!(db.report_playback(id, None).await.unwrap());
+            }
             phase.store(1, Ordering::Relaxed);
         }
         let phase = phase.load(Ordering::Relaxed);
@@ -2022,6 +2081,9 @@ async fn failed_replacement(scenario: Scenario) {
                 json!({ "records": [{ "id": 41, "downloadId": "new", "data": {} }] })
             }
             "GET /api/v3/history?downloadId=new&eventType=4&pageSize=1" => json!({ "records": [] }),
+            c if c.starts_with("GET /api/v3/queue/details") && phase == 4 => {
+                json!([{ "downloadId": "NEW" }])
+            }
             c if c.starts_with("GET /api/v3/queue/details")
                 && ((phase == 2 && queued) || phase == 3) =>
             {
@@ -2078,7 +2140,27 @@ async fn failed_replacement(scenario: Scenario) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let grabbed_at = jiff::Timestamp::now().to_string();
+    let playback = if matches!(
+        scenario,
+        Scenario::Playback { .. } | Scenario::PlaybackPassed
+    ) {
+        let patch = patch(&articles, len);
+        let source = db
+            .repair_source(infinidysk_db::repair::Owner::Item(item.id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            db.publish_patches((), &source, std::slice::from_ref(&patch))
+                .await
+                .unwrap()
+        );
+        Some((db.clone(), item.id, patch.id))
+    } else {
+        None
+    };
     let app = axum::Router::new().fallback(arr).with_state(FakeArr {
+        playback,
         log: Arc::clone(&log),
         phase: Arc::clone(&phase),
         queued,
@@ -2098,6 +2180,13 @@ async fn failed_replacement(scenario: Scenario) {
         api_key: "k".to_owned(),
     }]);
     let (_settings_tx, settings) = watch::channel(Settings::default());
+    let server = if matches!(scenario, Scenario::Playback { .. }) {
+        let mut gone = articles;
+        gone.remove(1);
+        LoopbackServer::start(gone).await.unwrap()
+    } else {
+        server
+    };
     let health = Health::new(db.clone(), client(&server), arr, settings)
         .unwrap()
         .with_arr_wait(Duration::from_secs(1));
@@ -2130,6 +2219,9 @@ async fn failed_replacement(scenario: Scenario) {
     }
     // Start an automatic repair with no manual grant past the limit.
     let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    if let Scenario::Playback { spent, .. } = scenario {
+        status.repair_attempts = spent;
+    }
     status.state = HealthState::Repairing;
     status.next_check = Some(0);
     db.set_health(item.id, &status, Recheck::None)
@@ -2137,6 +2229,97 @@ async fn failed_replacement(scenario: Scenario) {
         .unwrap();
     assert!(health.step().await.unwrap());
     let hidden = db.health(item.id).await.unwrap().unwrap().1;
+    if matches!(scenario, Scenario::PlaybackPassed) {
+        assert!(hidden.hidden_until.is_some());
+        assert!(health.step().await.unwrap());
+        let (_, checked) = db.health(item.id).await.unwrap().unwrap();
+        assert_eq!(checked.state, HealthState::Healthy);
+        assert_eq!((checked.repair_attempts, checked.hidden_until), (0, None));
+        return;
+    }
+    if let Scenario::Playback {
+        spent,
+        same,
+        failed,
+    } = scenario
+    {
+        assert_eq!(
+            (hidden.state, hidden.recheck),
+            (HealthState::Unchecked, Recheck::Playback)
+        );
+        assert_eq!(hidden.repair_attempts, spent + 1);
+        let attempt = || db.hiding_replacement(item.id, uuid::Uuid::nil(), 0);
+        let original = attempt().await.unwrap().unwrap();
+        fill_remaining(&db, 5, 1).await;
+        // Confirm the damage after the first miss interval.
+        health.report(item.id, &[1], &[]).await.unwrap();
+        let (_, mut reported) = db.health(item.id).await.unwrap().unwrap();
+        reported.suspect_since = Some(0);
+        assert!(
+            db.set_health(item.id, &reported, Recheck::None)
+                .await
+                .unwrap()
+        );
+        assert!(health.step().await.unwrap());
+        assert_eq!(
+            db.health(item.id).await.unwrap().unwrap().1.state,
+            HealthState::Repairing
+        );
+        phase.store(
+            match (failed, same) {
+                (true, _) => 2,
+                (false, true) => 4,
+                (false, false) => 3,
+            },
+            Ordering::Relaxed,
+        );
+        assert!(health.step().await.unwrap());
+        let resumed = db.health(item.id).await.unwrap().unwrap().1;
+        assert_eq!(
+            (count(&blocklist), count(&delete), count(&search)),
+            (1, 0, 0)
+        );
+        if failed {
+            // The accepted wait resumes, so the hidden look finds the failure.
+            assert_eq!(resumed.state, HealthState::Hidden);
+            assert_eq!(resumed.repair_attempts, spent + 1);
+            assert_eq!(resumed.hidden_until, hidden.hidden_until);
+            let status = reconcile().await;
+            assert_eq!((count(&delete), count(&search)), (1, 1));
+            assert_eq!(status.state, HealthState::Hidden);
+            assert_eq!(status.repair_attempts, resumed.repair_attempts);
+            assert_eq!(attempt().await.unwrap().unwrap(), original);
+            return;
+        }
+        if !same && spent == 2 {
+            assert_eq!(resumed.state, HealthState::ActionNeeded);
+            assert_eq!(resumed.repair_attempts, 3);
+            return;
+        }
+        assert_eq!(resumed.state, HealthState::Hidden);
+        assert_eq!(resumed.repair_attempts, spent + if same { 1 } else { 2 });
+        assert_eq!(health.stats().repaired, if same { 1 } else { 2 });
+        let checks = db.item_checks(item.id, 10).await.unwrap();
+        assert_eq!(
+            checks
+                .iter()
+                .filter(|c| c.repair == Repair::ReplacementRequested)
+                .count(),
+            if same { 1 } else { 2 }
+        );
+        assert_eq!(attempt().await.unwrap().unwrap() == original, same);
+        if same {
+            assert_eq!(resumed.hidden_until, hidden.hidden_until);
+        }
+        phase.store(2, Ordering::Relaxed);
+        let status = reconcile().await;
+        assert_eq!(
+            (count(&delete), count(&search)),
+            (usize::from(same), usize::from(same))
+        );
+        assert_eq!(status.repair_attempts, resumed.repair_attempts);
+        return;
+    }
     if full_at_start.is_some() {
         let calls = log.0.lock().unwrap().clone();
         assert_eq!(hidden.state, HealthState::Hidden, "{calls:?}");
