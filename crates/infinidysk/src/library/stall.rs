@@ -2160,7 +2160,7 @@ async fn a_resumed_sweep_is_not_clean() {
 /// the keys the pass started with, so a replaced key is kept before the source goes.
 #[tokio::test]
 async fn the_live_check_names_the_key_that_signs_the_target() {
-    use super::{Check, Known, Pointer, Root, plays_now};
+    use super::{Check, Known, Pointer, Retiring, Root, plays_now};
     let f = Fixture::new().await;
     let (path, text) = seed_old_strm(&f).await;
     let item = super::parse_strm(&text).unwrap().item;
@@ -2188,10 +2188,432 @@ async fn the_live_check_names_the_key_that_signs_the_target() {
         )
         .unwrap()
     };
-    assert!(check(&[&current, old]) == Check::PreviousKey(1));
+    assert_eq!(
+        check(&[&current, old]),
+        Check::Retiring(Retiring {
+            key: Some(1),
+            legacy: false,
+        })
+    );
     // The pass started while the replaced key was still the current one.
-    assert!(check(&[old]) == Check::PreviousKey(0));
-    assert!(check(&[&current]) == Check::Different);
+    assert_eq!(
+        check(&[old]),
+        Check::Retiring(Retiring {
+            key: Some(0),
+            legacy: false,
+        })
+    );
+    assert_eq!(check(&[&current]), Check::Different);
     std::fs::write(&path, f.strm(item).await).unwrap();
-    assert!(check(&[&current]) == Check::Same);
+    assert_eq!(check(&[&current]), Check::Same);
+    // A legacy signature is flagged as retiring even when signed with the current key.
+    f.library.parts.dav.access.write().unwrap().legacy_strm = Some(Arc::default());
+    let ids = item.ids_path();
+    let legacy_sig = infinidysk_webdav::legacy_strm_key(&current, &ids);
+    std::fs::write(
+        &path,
+        format!("http://x/view/{ids}?downloadKey={legacy_sig}"),
+    )
+    .unwrap();
+    assert_eq!(
+        check(&[&current]),
+        Check::Retiring(Retiring {
+            key: None,
+            legacy: true,
+        })
+    );
+}
+
+/// A source replaced while `sync_target` stalls must not be unlinked or rolled back onto.
+#[tokio::test]
+async fn a_replacement_source_during_target_sync_is_kept() {
+    let f = Fixture::with_stall(LIMIT * 3).await;
+    let (source, target) = seed_moved_strm(&f).await;
+    let mut pass = f.pass().await;
+    let hung = Hung::new(&target);
+    let other = f.movies.join("other.mkv");
+    f.link(&other);
+    let replacement = std::fs::read_link(&other).unwrap();
+    let replace_source = async {
+        hung.entered().await;
+        std::fs::rename(&other, &source).unwrap();
+        assert_eq!(std::fs::read_link(&source).unwrap(), replacement);
+        drop(hung);
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut waiting = None;
+    let replay = f
+        .library
+        .finish_unfinished(&mut pass, &mut waiting, &cancel);
+    let (result, ()) = tokio::time::timeout(LIMIT, async { tokio::join!(replay, replace_source) })
+        .await
+        .expect("replay did not finish after releasing target sync");
+    assert!(
+        matches!(result, Ok(true)),
+        "expected the row to stay held after the source changed"
+    );
+    assert!(source.is_symlink());
+    assert_eq!(std::fs::read_link(&source).unwrap(), replacement);
+    assert_eq!(f.db.conversions().await.unwrap().len(), 1);
+    let progress = f.library.lock().progress.clone();
+    assert_eq!(progress.problems_total, 1);
+    assert!(
+        progress.problems[0]
+            .reason
+            .contains("the original source disappeared or changed"),
+        "{}",
+        progress.problems[0].reason
+    );
+}
+
+/// A failed reverse conversion keeps the earlier pending remap until the reverse move
+/// finishes, so rolling back the reverse move does not orphan the pending owner.
+#[tokio::test]
+async fn a_failed_reverse_move_preserves_the_earlier_pending_remap() {
+    let f = Fixture::new().await;
+    let (source, original) = seed_old_strm(&f).await;
+    let item = super::parse_strm(&original).unwrap().item;
+    std::fs::remove_file(&source).unwrap();
+    let source = f.tv.join("a.strm");
+    let target = f.tv.join("a.mkv");
+    let written = super::Target::of(&f.library.settings().await)
+        .link(item)
+        .text()
+        .to_owned();
+    std::os::unix::fs::symlink(&written, &target).unwrap();
+    let from = source.display().to_string();
+    let to = target.display().to_string();
+    let instance = uuid::Uuid::now_v7();
+    let owner = super::Owned {
+        instance,
+        file_id: Some(5),
+        from: from.clone(),
+        to: to.clone(),
+        media: Some(super::Media::Series(3)),
+        details: serde_json::json!({"quality": {}}),
+        monitor: vec![7],
+        settled: false,
+        was_pending: false,
+    };
+    let row = Conversion {
+        source: from.clone(),
+        target: to.clone(),
+        item,
+        state: super::CONVERTED,
+        from_link: false,
+        to_link: true,
+        original,
+        written,
+        owners: serde_json::to_string(&[owner]).unwrap(),
+        reason: Some("rescan missed the file".into()),
+    };
+    f.db.record_owner(instance, item, Some(5), &from, None)
+        .await
+        .unwrap();
+    f.db.move_owner(instance, item, Some(5), &from, &to, true)
+        .await
+        .unwrap();
+    f.db.put_conversion(&row).await.unwrap();
+    let mut settings = f.library.settings().await;
+    settings.imports.strategy = super::ImportStrategy::Strm;
+    settings.arr_instances.push(crate::config::ArrInstance {
+        id: instance,
+        name: "sonarr".to_owned(),
+        profile: crate::config::ArrProfile::Sonarr,
+        url: "http://127.0.0.1:9".to_owned(),
+        api_key: crate::config::Secret(uuid::Uuid::now_v7().to_string()),
+        enabled: true,
+    });
+    f.library
+        .parts
+        .config
+        .write()
+        .await
+        .save(settings)
+        .await
+        .unwrap();
+    f.library.start(Run::default()).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    FAILS.lock().unwrap().push((source.clone(), Fail::Sync));
+    let _ = f.library.convert(&cancel).await;
+    FAILS.lock().unwrap().retain(|(p, _)| *p != source);
+    assert!(target.is_symlink());
+    assert!(source.is_file());
+    let rows = f.db.conversions().await.unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r.state == super::MOVED && r.source == to)
+    );
+    assert!(
+        rows.contains(&row),
+        "the original pending remap must stay while the reverse move is in flight"
+    );
+    assert_eq!(f.db.remap_pending().await.unwrap(), 1);
+    assert_eq!(f.db.item_owners(item).await.unwrap()[0].1.path, from);
+
+    // Lose the unsynced target. Replaying rolls back the reverse move and must keep `row`.
+    std::fs::remove_file(&source).unwrap();
+    let _ = f.library.convert(&cancel).await;
+    assert_eq!(f.db.item_owners(item).await.unwrap()[0].1.path, to);
+    assert_eq!(f.db.remap_pending().await.unwrap(), 1);
+    assert_eq!(
+        f.db.conversions().await.unwrap(),
+        std::slice::from_ref(&row)
+    );
+
+    // Once the reverse move succeeds instead, the superseded row is cleaned up.
+    f.library.start(Run::default()).await;
+    let _ = f.library.convert(&cancel).await;
+    let after = f.db.conversions().await.unwrap();
+    assert!(!after.contains(&row));
+    assert!(
+        after
+            .iter()
+            .any(|r| r.state == super::CONVERTED && r.source == to)
+    );
+}
+
+/// Startup checks and rollbacks both keep the signing key of an unfinished STRM source.
+#[tokio::test]
+async fn startup_tick_and_rollback_keep_the_key_of_a_journaled_strm_source() {
+    let f = Fixture::with_stall(LIMIT * 3).await;
+    let (source, text) = seed_old_strm(&f).await;
+    let item = super::parse_strm(&text).unwrap().item;
+    let target = source.with_extension("");
+    let to = super::Target::of(&f.library.settings().await).link(item);
+    let row = Conversion {
+        source: source.display().to_string(),
+        target: target.display().to_string(),
+        item,
+        state: super::MOVED,
+        from_link: false,
+        to_link: true,
+        original: text.clone(),
+        written: to.text().to_owned(),
+        owners: "[]".into(),
+        reason: None,
+    };
+    f.db.put_conversion(&row).await.unwrap();
+    let mut keys: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    keys[0].rewritten_ms = Some(1);
+    f.library.store(KEYS_KEY, &keys).await;
+    f.library.publish_keys(&keys);
+
+    // Startup tick before recovery must keep the key without opening unrelated folders.
+    let mount = Hung::new(&f.mount);
+    let completed = Hung::new(&f.root.join("strm"));
+    tokio::time::timeout(LIMIT, f.library.tick())
+        .await
+        .expect("checking a journaled STRM source waited on an unrelated folder");
+    let saved: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].rewritten_ms, None);
+    drop(mount);
+    drop(completed);
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let _ = f.library.convert(&cancel).await;
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), text);
+    assert!(!target.is_symlink());
+    assert_eq!(f.db.conversions().await.unwrap().len(), 0);
+
+    // Rolling back before tick must also clear the key's deadline before deleting the row.
+    f.db.put_conversion(&row).await.unwrap();
+    f.library.store(KEYS_KEY, &keys).await;
+    f.library.publish_keys(&keys);
+    let _ = f.library.convert(&cancel).await;
+    assert_eq!(f.db.conversions().await.unwrap().len(), 0);
+    let saved: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].rewritten_ms, None);
+    f.library.tick().await;
+    let saved: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    assert_eq!(saved.len(), 1);
+}
+
+/// A file reappearing at the source path of a pending Arr remap must not overwrite it.
+#[tokio::test]
+async fn reusing_a_source_path_does_not_overwrite_a_pending_remap() {
+    let f = Fixture::new().await;
+    let (source, original) = seed_old_strm(&f).await;
+    let item = super::parse_strm(&original).unwrap().item;
+    let target = source.with_extension("");
+    let written = super::Target::of(&f.library.settings().await)
+        .link(item)
+        .text()
+        .to_owned();
+    std::os::unix::fs::symlink(&written, &target).unwrap();
+    let from = source.display().to_string();
+    let to = target.display().to_string();
+    let instance = uuid::Uuid::now_v7();
+    let owner = super::Owned {
+        instance,
+        file_id: Some(5),
+        from: from.clone(),
+        to: to.clone(),
+        media: Some(super::Media::Series(3)),
+        details: serde_json::json!({"quality": {}}),
+        monitor: vec![7],
+        settled: false,
+        was_pending: false,
+    };
+    let row = Conversion {
+        source: from.clone(),
+        target: to.clone(),
+        item,
+        state: super::CONVERTED,
+        from_link: false,
+        to_link: true,
+        original,
+        written,
+        owners: serde_json::to_string(&[owner]).unwrap(),
+        reason: Some("rescan missed the file".into()),
+    };
+    f.db.record_owner(instance, item, Some(5), &from, None)
+        .await
+        .unwrap();
+    f.db.move_owner(instance, item, Some(5), &from, &to, true)
+        .await
+        .unwrap();
+    f.db.put_conversion(&row).await.unwrap();
+    let mut settings = f.library.settings().await;
+    settings.arr_instances.push(crate::config::ArrInstance {
+        id: instance,
+        name: "sonarr".to_owned(),
+        profile: crate::config::ArrProfile::Sonarr,
+        url: "http://127.0.0.1:9".to_owned(),
+        api_key: crate::config::Secret(uuid::Uuid::now_v7().to_string()),
+        enabled: true,
+    });
+    f.library
+        .parts
+        .config
+        .write()
+        .await
+        .save(settings)
+        .await
+        .unwrap();
+    f.library.start(Run::default()).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let _ = f.library.convert(&cancel).await;
+    assert!(source.is_file());
+    assert!(target.is_symlink());
+    assert_eq!(f.db.remap_pending().await.unwrap(), 1);
+    assert_eq!(f.db.conversions().await.unwrap(), [row]);
+    let progress = f.library.lock().progress.clone();
+    assert_eq!(progress.problems_total, 1);
+    assert!(
+        progress.problems[0].reason.contains("is still open"),
+        "{}",
+        progress.problems[0].reason
+    );
+    let keys: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    assert_eq!(keys[0].rewritten_ms, None);
+}
+
+/// Reusing a legacy STRM cancels C#'s legacy form retirement, and startup ticks keep it
+/// while an unfinished journal row still holds a legacy STRM source.
+#[tokio::test]
+async fn a_reused_legacy_strm_cancels_legacy_retirement() {
+    let f = Fixture::new().await;
+    let (original, prev) = seed_old_strm(&f).await;
+    let item = super::parse_strm(&prev).unwrap().item;
+    std::fs::remove_file(&original).unwrap();
+    let source = f.tv.join("a.mkv");
+    let target = f.tv.join("a.strm");
+    let ids = item.ids_path();
+    let path = f.mount.join(&ids);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"data").unwrap();
+    std::os::unix::fs::symlink(&path, &source).unwrap();
+    f.library.parts.dav.access.write().unwrap().legacy_strm = Some(Arc::default());
+    let mut cfg = f.library.settings().await;
+    cfg.imports.strategy = super::ImportStrategy::Strm;
+    f.library
+        .parts
+        .config
+        .write()
+        .await
+        .save(cfg.clone())
+        .await
+        .unwrap();
+    let signature = infinidysk_webdav::legacy_strm_key(&cfg.imports.strm_key.0, &ids);
+    let text = format!(
+        "{}/view/{ids}?downloadKey={signature}",
+        cfg.network.public_url
+    );
+    std::fs::write(&target, &text).unwrap();
+    f.library
+        .store(
+            SWEEP_KEY,
+            &Sweep {
+                clean_ms: Some(1),
+                next_ms: i64::MAX,
+                ..Sweep::default()
+            },
+        )
+        .await;
+    f.library.imports().push(source.display().to_string());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    f.library.tick().await;
+    assert!(f.library.legacy_accepted());
+    assert!(source.exists());
+    assert_eq!(f.library.convert(&cancel).await, Next::Again);
+    assert!(!source.exists());
+    f.library.tick().await;
+    assert!(
+        f.library.legacy_accepted(),
+        "C#'s legacy STRM form must stay accepted after reusing a legacy STRM"
+    );
+    let swept: Sweep = f.library.stored(SWEEP_KEY).await.unwrap();
+    assert_eq!(swept.clean_ms, None);
+    assert_eq!(swept.next_ms, 0);
+    let pass = f.pass().await;
+    let root = super::Root::below(&pass.folders, &target).unwrap();
+    let check = super::plays_now(
+        &root,
+        &target,
+        &super::Pointer::Strm(text.clone()),
+        item,
+        &f.library.parts.dav,
+        || f.library.parts.handoff.public_url(),
+        &pass.known,
+    )
+    .unwrap();
+    assert_eq!(
+        check,
+        super::Check::Retiring(super::Retiring {
+            key: None,
+            legacy: true,
+        })
+    );
+
+    // An unfinished STRM->symlink move whose source is a legacy STRM also blocks retirement.
+    let link_target = f.tv.join("a.mkv");
+    let row = Conversion {
+        source: target.display().to_string(),
+        target: link_target.display().to_string(),
+        item,
+        state: super::MOVED,
+        from_link: false,
+        to_link: true,
+        original: text,
+        written: path.display().to_string(),
+        owners: "[]".into(),
+        reason: None,
+    };
+    f.db.put_conversion(&row).await.unwrap();
+    f.library
+        .store(
+            SWEEP_KEY,
+            &Sweep {
+                clean_ms: Some(1),
+                ..Sweep::default()
+            },
+        )
+        .await;
+    f.library.tick().await;
+    assert!(f.library.legacy_accepted());
+    let swept: Sweep = f.library.stored(SWEEP_KEY).await.unwrap();
+    assert_eq!(swept.clean_ms, None);
 }
