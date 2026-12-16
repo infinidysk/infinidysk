@@ -581,7 +581,21 @@ async fn stale_retries(db: &Db) {
         .await
         .unwrap();
     let owner = Owner::Item(item.id);
-    let id = db.request_par2(owner, false, 10).await.unwrap().unwrap();
+    let mut check = infinidysk_db::repair_jobs::DegradedCheck {
+        started: 9,
+        repair_request: db.health(item.id).await.unwrap().unwrap().1.repair_request,
+        metadata: db.item_meta_generation(item.id).await.unwrap().unwrap(),
+    };
+    // A new blob generation alone must prevent creation.
+    db.update_blob(meta, b"updated").await.unwrap();
+    assert_eq!(db.queue_repair(owner, 10, Some(check)).await.unwrap(), None);
+    assert!(db.par2_result(owner, false).await.unwrap().is_none());
+    check.metadata = db.item_meta_generation(item.id).await.unwrap().unwrap();
+    let id = db
+        .queue_repair(owner, 10, Some(check))
+        .await
+        .unwrap()
+        .unwrap();
     let job = |db: &Db| {
         let db = db.clone();
         async move { db.par2_result(owner, false).await.unwrap().unwrap() }
@@ -590,7 +604,17 @@ async fn stale_retries(db: &Db) {
     db.finish_par2(claimed.claim(), 3, "repaired", 0, 0, 11, None, 0)
         .await
         .unwrap();
+    // A playback report can supersede a later check without changing metadata.
+    check.started = 12;
+    let repeated = infinidysk_db::HealthMetadata {
+        id: meta,
+        generation: check.metadata.1,
+        changed: None,
+    };
+    assert!(db.report_playback(item.id, Some(repeated)).await.unwrap());
+    assert_eq!(db.queue_repair(owner, 12, Some(check)).await.unwrap(), None);
     let observed = job(db).await;
+    assert_eq!(observed.state, 3);
     db.restart_par2(id, 12).await.unwrap();
     db.cancel_par2(id, 13).await.unwrap();
     assert!(!db.retry_par2(observed.claim(), 14).await.unwrap());

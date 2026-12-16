@@ -57,6 +57,25 @@ pub(crate) const ITEM: &str = "SELECT b.id, b.generation, m.id, m.generation FRO
 pub(crate) const QUEUE: &str = "SELECT b.id, b.generation FROM queue q \
     JOIN blobs b ON b.id = q.nzb_blob WHERE q.id = $1";
 
+// Leaving Repairing (4) makes the file checkable. Give those checks a new
+// revision, but remember the Arr step's revision across further resets and
+// wake-ups. Hidden (5) files stay hidden and keep their reconciliation step.
+macro_rules! reset_patch_items {
+    ($filter:literal) => {
+        concat!(
+            "UPDATE items SET reset_repair_request = CASE WHEN health_state = 4 THEN repair_request \
+             ELSE reset_repair_request END, \
+             repair_request = repair_request + CASE WHEN health_state = 5 THEN 0 ELSE 1 END, \
+             health_state = CASE WHEN health_state = 5 THEN 5 ELSE 0 END, \
+             next_health_check = 0, recheck_requested = CASE WHEN recheck_requested = 2 THEN 2 ELSE 1 END, \
+             blocklist_arr = NULL, blocklist_since = NULL, \
+             user_action = CASE WHEN health_state = 6 THEN NULL ELSE user_action END, \
+             user_action_at = CASE WHEN health_state = 6 THEN NULL ELSE user_action_at END \
+             WHERE health_state <> 7 AND ", $filter
+        )
+    };
+}
+
 macro_rules! capture {
     ($executor:expr, $owner:expr) => {
         match $owner {
@@ -212,7 +231,9 @@ impl Db {
     /// Makes every file of the NZB that owns repair `id` due for a check, forgetting any
     /// blocklisted release: the repaired metadata starts a new repair.
     pub async fn recheck_missing_repair(&self, id: infinidysk_core::PatchId) -> Result<(), Error> {
-        on!(self, pool => sqlx::query("UPDATE items SET health_state = CASE WHEN health_state = 5 THEN 5 ELSE 0 END, next_health_check = 0, recheck_requested = CASE WHEN recheck_requested = 2 THEN 2 ELSE 1 END, blocklist_arr = NULL, blocklist_since = NULL, user_action = CASE WHEN health_state = 6 THEN NULL ELSE user_action END, user_action_at = CASE WHEN health_state = 6 THEN NULL ELSE user_action_at END WHERE health_state <> 7 AND nzb_blob = (SELECT nzb_blob FROM repair_patches WHERE id = $1)")
+        let sql =
+            reset_patch_items!("nzb_blob = (SELECT nzb_blob FROM repair_patches WHERE id = $1)");
+        on!(self, pool => sqlx::query(sql)
             .bind(id.0).execute(pool).await?.rows_affected());
         Ok(())
     }
@@ -306,7 +327,7 @@ impl Db {
                 tx.rollback().await?;
                 return Ok(Vec::new());
             };
-            let items = sqlx::query_as("UPDATE items SET health_state = CASE WHEN health_state = 5 THEN 5 ELSE 0 END, next_health_check = 0, recheck_requested = CASE WHEN recheck_requested = 2 THEN 2 ELSE 1 END, blocklist_arr = NULL, blocklist_since = NULL, user_action = CASE WHEN health_state = 6 THEN NULL ELSE user_action END, user_action_at = CASE WHEN health_state = 6 THEN NULL ELSE user_action_at END WHERE nzb_blob = $1 AND kind <> 1 AND health_state <> 7 RETURNING id, path")
+            let items = sqlx::query_as(reset_patch_items!("nzb_blob = $1 AND kind <> 1 RETURNING id, path"))
                 .bind(nzb).fetch_all(&mut *tx).await?;
             sqlx::query(FORGET_DEFECTS).bind(nzb).execute(&mut *tx).await?;
             let committed = tx.commit().await;

@@ -219,6 +219,84 @@ async fn a_check_keeps_its_result_when_another_blob_changes_during_provider_read
     assert!(result.last_check.is_some());
 }
 
+#[tokio::test]
+async fn a_check_cannot_clear_a_new_or_repeated_playback_report() {
+    for par2 in [false, true] {
+        let (mut articles, len) = mkv("playback-race");
+        let server = LoopbackServer::start(articles.clone()).await.unwrap();
+        let (db, item, _) = import(&server, &articles, len).await;
+        let (_arr, arr) = watch::channel(Vec::new());
+        let (_settings, settings) = watch::channel(Settings::default());
+        let health = Health::new(db.clone(), client(&server), arr.clone(), settings.clone())
+            .unwrap()
+            .with_analyzer(Arc::new(|_| panic!("playback recheck must run first")));
+        let health = Arc::new(if par2 { health.with_par2() } else { health });
+        db.request_recheck(item.id, Recheck::User).await.unwrap();
+        let (meta, generation) = db.item_meta_generation(item.id).await.unwrap().unwrap();
+        // First a clean check, then a check that would clear the same hole.
+        let mut first_miss = None;
+        for _ in 0..2 {
+            let (arrived, release) = server.hold_article(&articles[0].message_id);
+            let worker = Arc::clone(&health);
+            let checking = tokio::spawn(async move { worker.step().await.unwrap() });
+            tokio::time::timeout(Duration::from_secs(2), arrived)
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), health.report(item.id, &[1], &[]))
+                .await
+                .expect("a provider read must not hold the database write lock")
+                .unwrap();
+            let reported = db.health(item.id).await.unwrap().unwrap().1;
+            assert_eq!(reported.state, HealthState::Suspect);
+            assert_eq!(reported.recheck, Recheck::Playback);
+            let since = reported.suspect_since.unwrap();
+            assert_eq!(*first_miss.get_or_insert(since), since);
+            release.send(()).unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), checking)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            );
+            assert_eq!(db.health(item.id).await.unwrap().unwrap().1, reported);
+            assert_eq!(db.item_checks(item.id, 1).await.unwrap(), []);
+            assert_eq!(
+                db.item_meta_generation(item.id).await.unwrap(),
+                Some((meta, generation + 1))
+            );
+            assert_eq!(health.stats().healthy, 0);
+            assert_eq!(db.media_probe(item.id).await.unwrap().requested_at, None);
+        }
+        assert!(health.step().await.unwrap());
+        assert_eq!(
+            db.item_meta_generation(item.id).await.unwrap(),
+            Some((meta, generation + 2))
+        );
+        let (_, status) = db.health(item.id).await.unwrap().unwrap();
+        assert_eq!(
+            (status.state, status.recheck),
+            (HealthState::Healthy, Recheck::None)
+        );
+        assert!(db.next_media_probe().await.unwrap().is_some());
+        health.report(item.id, &[1], &[]).await.unwrap();
+        assert!(db.next_media_probe().await.unwrap().is_none());
+        articles.remove(1);
+        let partial = LoopbackServer::start(articles).await.unwrap();
+        let miss = Health::new(db.clone(), client(&partial), arr, settings).unwrap();
+        assert!(miss.step().await.unwrap());
+        let (_, status) = db.health(item.id).await.unwrap().unwrap();
+        assert_eq!(
+            (status.state, status.recheck),
+            (HealthState::Suspect, Recheck::None)
+        );
+        assert!(db.next_media_probe().await.unwrap().is_none());
+        assert!(health.request_check(item.id).await.unwrap());
+        assert!(health.step().await.unwrap());
+        assert!(db.next_media_probe().await.unwrap().is_some());
+    }
+}
+
 /// A repair the user asks for while a check reads the file wins over the check's older
 /// result: the file stays repairing, and the request keeps its grant.
 #[tokio::test]
@@ -278,6 +356,15 @@ async fn a_degraded_item_queues_par2_without_asking_arr_to_replace_it() {
     assert!(health.step().await.unwrap());
     let (_, status) = db.health(item.id).await.unwrap().unwrap();
     assert_eq!(status.state, HealthState::Degraded);
+    assert_eq!(
+        status.recheck,
+        Recheck::None,
+        "the queued job clears the retry kept until it was requested"
+    );
+    assert!(
+        status.next_check.unwrap() - status.last_check.unwrap() > 50 * 60 * 1000,
+        "the queued job restores the routine date"
+    );
     assert!(calls.0.lock().unwrap().is_empty());
     assert_eq!(
         db.par2_result(infinidysk_db::repair::Owner::Item(item.id), false)
