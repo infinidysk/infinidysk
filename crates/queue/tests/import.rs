@@ -4305,26 +4305,28 @@ async fn protected_source_file_starting_with_par2_magic_is_preserved() {
     assert_eq!(report.files[0].planned_name, "fixture.bin");
     assert_eq!(report.files[0].source, import::NameSource::Par2);
 
-    // Same protected source file with realistic yEnc overhead (>5% in the NZB) so `matched`
-    // misses the 5% naming window; exact decoded length still protects it from parity exclusion.
-    let posted_src = post("src", "fixture.bin", &payload, 16 << 10);
-    let posted_par = post("par", "outer.par2", &outer_par2, 16 << 10);
-    let xml = nzb(&[
-        ("fixture.bin", &posted_src, payload.len() + 200, 16 << 10),
-        ("outer.par2", &posted_par, outer_par2.len(), 16 << 10),
-    ]);
-    let (report, history, db) =
-        inspect_then_import_nzb(&xml, [posted_src, posted_par].concat(), None).await;
-    assert_eq!(
-        history.status,
-        JobStatus::Completed,
-        "{:?}",
-        history.fail_message
-    );
-    assert!(report.manifest_complete && report.failure.is_none());
-    assert_eq!(published(&db).await, vec![("fixture.bin".to_owned(), len)]);
-    assert_eq!(report.files.len(), 1);
-    assert_eq!(report.files[0].planned_name, "fixture.bin");
+    // The NZB size falls outside the naming window. The decoded length and hash
+    // still identify the source, even when the prefix spans three articles.
+    for size in [16 << 10, 512] {
+        let posted_src = post("src", "fixture.bin", &payload, size);
+        let posted_par = post("par", "outer.par2", &outer_par2, 16 << 10);
+        let xml = nzb(&[
+            ("fixture.bin", &posted_src, payload.len() + 200, size),
+            ("outer.par2", &posted_par, outer_par2.len(), 16 << 10),
+        ]);
+        let (report, history, db) =
+            inspect_then_import_nzb(&xml, [posted_src, posted_par].concat(), None).await;
+        assert_eq!(
+            history.status,
+            JobStatus::Completed,
+            "{:?}",
+            history.fail_message
+        );
+        assert!(report.manifest_complete && report.failure.is_none());
+        assert_eq!(published(&db).await, vec![("fixture.bin".to_owned(), len)]);
+        assert_eq!(report.files.len(), 1);
+        assert_eq!(report.files[0].planned_name, "fixture.bin");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

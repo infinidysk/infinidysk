@@ -732,8 +732,11 @@ async fn plan(
         .map(|(i, (file, first))| {
             let head = first.as_ref().map(|_| job.head(&file.segments[0].id));
             let hash_16k = first.as_ref().zip(head.as_ref()).and_then(|(b, head)| {
-                let whole_16k = b.len >= 16 << 10 || b.len == b.file_size;
-                (b.offset == 0 && whole_16k).then(|| infinidysk_par2::hash_16k(head))
+                if b.offset == 0 && (b.len >= HEAD as u64 || b.len == b.file_size) {
+                    Some(infinidysk_par2::hash_16k(head))
+                } else {
+                    par2.split_hashes.get(&i).copied()
+                }
             });
             let matched = hash_16k.and_then(|hash| {
                 let bytes = file.bytes();

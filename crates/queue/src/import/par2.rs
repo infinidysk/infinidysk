@@ -1,13 +1,14 @@
 //! PAR2 index files of a release: the names, sizes and hashes they give its files.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use infinidysk_core::Par2Proof;
 
 use super::articles::fetch;
 use super::{
-    Error, First, Held, Job, PAR2_MAGIC, PAR2_MAX_ARTICLES, PAR2_MAX_BYTES, PAR2_TOTAL_ARTICLES,
-    PAR2_TOTAL_BYTES,
+    Error, First, HEAD, Held, Job, PAR2_MAGIC, PAR2_MAX_ARTICLES, PAR2_MAX_BYTES,
+    PAR2_TOTAL_ARTICLES, PAR2_TOTAL_BYTES,
 };
 use crate::names::{self, Kind};
 use crate::nzb::Nzb;
@@ -17,6 +18,8 @@ use crate::nzb::Nzb;
 pub(super) struct Par2 {
     pub(super) files: Vec<(Option<infinidysk_par2::Id>, u64, infinidysk_par2::File)>,
     pub(super) parity: Vec<bool>,
+    /// Prefix hashes completed by reading more than one article for metadata.
+    pub(super) split_hashes: HashMap<usize, infinidysk_par2::Id>,
 }
 
 /// Files described by every PAR2 index file of the release, with their set's slice size;
@@ -36,7 +39,7 @@ pub(super) async fn read_par2(
             .and_then(Held::data)
             .filter(|data| data.starts_with(PAR2_MAGIC))
             .cloned()?;
-        Some((data, first.file_size.max(nzb.files[i].bytes())))
+        Some((data, first.file_size))
     };
     let mut candidates: Vec<usize> = (0..firsts.len()).filter(|&i| par2(i).is_some()).collect();
     candidates.sort_by_key(|&i| {
@@ -48,6 +51,7 @@ pub(super) async fn read_par2(
     });
     let mut files: Vec<(Option<infinidysk_par2::Id>, u64, infinidysk_par2::File)> = Vec::new();
     let mut parity = vec![false; nzb.files.len()];
+    let mut split_hashes = HashMap::new();
     let mut seen: HashMap<_, usize> = HashMap::new();
     let (mut articles, mut bytes) = (0, 0);
     let mut skipped = Vec::new();
@@ -57,9 +61,10 @@ pub(super) async fn read_par2(
             skipped.push(i);
             continue;
         }
-        let Some((data, max_size)) = par2(i) else {
+        let Some((data, file_size)) = par2(i) else {
             continue;
         };
+        let max_size = file_size.max(nzb.files[i].bytes());
         let mut reader = infinidysk_par2::Reader::default();
         let limit = PAR2_MAX_BYTES.min(PAR2_TOTAL_BYTES - bytes);
         if !reader.push_bounded(&data, limit) {
@@ -69,6 +74,9 @@ pub(super) async fn read_par2(
             }
             continue;
         }
+        // A protected source can itself contain PAR2 packets. Complete its prefix
+        // only from contiguous bytes the index reader already needs.
+        let mut prefix = Cow::Borrowed(data.as_ref());
         let mut segments_read = 1usize;
         for segment in nzb.files[i]
             .segments
@@ -89,7 +97,16 @@ pub(super) async fn read_par2(
             if !reader.push_bounded(&body.data, limit) {
                 break;
             }
+            if prefix.len() < HEAD && body.offset == prefix.len() as u64 {
+                let take = body.data.len().min(HEAD - prefix.len());
+                prefix.to_mut().extend_from_slice(&body.data[..take]);
+            }
             segments_read += 1;
+        }
+        if let Cow::Owned(prefix) = prefix
+            && (prefix.len() == HEAD || prefix.len() as u64 == file_size)
+        {
+            split_hashes.insert(i, infinidysk_par2::hash_16k(&prefix));
         }
         let has_unread = segments_read < nzb.files[i].segments.len();
         parity[i] = reader.volume_set(0).is_some()
@@ -127,13 +144,14 @@ pub(super) async fn read_par2(
     let known: Vec<_> = files.iter().filter_map(|f| f.0).collect();
     let mut unread = false;
     for i in skipped {
-        let Some((data, max_size)) = par2(i) else {
+        let Some((data, file_size)) = par2(i) else {
             continue;
         };
         let set = if names::classify(nzb.files[i].name()) == Kind::Par2 {
             data.get(32..48)
                 .and_then(|set| infinidysk_par2::Id::try_from(set).ok())
         } else {
+            let max_size = file_size.max(nzb.files[i].bytes());
             let set = par2_prefix_set(&data, nzb.files[i].segments.len() > 1, max_size);
             parity[i] = set.is_some();
             set
@@ -147,7 +165,11 @@ pub(super) async fn read_par2(
             file.0 = None;
         }
     }
-    Ok(Par2 { files, parity })
+    Ok(Par2 {
+        files,
+        parity,
+        split_hashes,
+    })
 }
 
 /// Recovery set ID proven from an already-fetched PAR2 prefix: a checksum-validated packet
