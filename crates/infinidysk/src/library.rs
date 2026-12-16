@@ -3833,10 +3833,9 @@ mod tests {
         let dir = temp();
         let item = ItemId::new();
         let ids = item.ids_path();
-        let url = |key: &str| {
-            let key = infinidysk_webdav::strm_key(key, &ids);
-            format!("http://h/view/{ids}?downloadKey={key}&extension=mkv")
-        };
+        let previous = Uuid::new_v4().simple().to_string();
+        let current = Uuid::new_v4().simple().to_string();
+        let signature = infinidysk_webdav::strm_key(&previous, &ids);
         let known = |keys: &[&str]| Known {
             mount_dirs: vec!["/mnt".to_owned()],
             keys: keys.iter().map(|&k| k.to_owned()).collect(),
@@ -3844,16 +3843,16 @@ mod tests {
             skip: Vec::new(),
         };
         let path = dir.join("a.strm");
-        let written = url("old");
+        let written = format!("http://h/view/{ids}?downloadKey={signature}&extension=mkv");
         fs::write(&path, &written).unwrap();
         let root = Root::below(std::slice::from_ref(&dir), &path).unwrap();
         let pointer = Pointer::Strm(written);
         let check =
             |keys: &[&str]| destination(&root, &path, &pointer, item, &known(keys)).unwrap();
-        assert!(check(&["old"]) == Check::Same);
-        assert!(check(&["new", "old"]) == Check::PreviousKey(1));
+        assert!(check(&[&previous]) == Check::Same);
+        assert!(check(&[&current, &previous]) == Check::PreviousKey(1));
         assert!(
-            check(&["new"]) == Check::Different,
+            check(&[&current]) == Check::Different,
             "the journal's bytes alone do not make a revoked target usable"
         );
         assert_eq!(
