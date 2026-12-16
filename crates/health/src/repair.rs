@@ -182,7 +182,9 @@ impl Health {
             .await;
         let (replacement, plan) = match checked {
             Ok((replacement, Next::Ask(plan))) => (replacement, plan),
-            Ok((_, Next::BudgetSpent)) => return self.budget_spent(item, status).await,
+            // Only an accepted wait gets here at the budget. Its download left the queue,
+            // so the hidden look checks whether it failed and searches on the same attempt.
+            Ok((_, Next::BudgetSpent)) => return self.resume_wait(item, status).await,
             Ok((_, Next::Underway(underway))) => {
                 let download = match &underway {
                     arr::Underway::Queued { download } => download.as_deref(),
@@ -1190,6 +1192,7 @@ impl GrabWait {
 /// What a repair does after its reads: ask the Arr as planned, or wait for the
 /// replacement it already has.
 enum Next {
+    /// The budget is spent and the Arr has no replacement queued for the accepted wait.
     BudgetSpent,
     Ask(arr::Plan),
     Underway(arr::Underway),

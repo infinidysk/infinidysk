@@ -1840,15 +1840,35 @@ async fn a_grab_seen_after_the_blocklist_links_only_its_own_file() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_same_download_after_playback_keeps_its_charge_and_fallback() {
     for spent in [1, 2] {
-        failed_replacement(Scenario::Playback { spent, same: true }).await;
+        failed_replacement(Scenario::Playback {
+            spent,
+            same: true,
+            failed: false,
+        })
+        .await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_different_download_after_playback_cannot_use_the_previous_charge() {
     for spent in [1, 2] {
-        failed_replacement(Scenario::Playback { spent, same: false }).await;
+        failed_replacement(Scenario::Playback {
+            spent,
+            same: false,
+            failed: false,
+        })
+        .await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_download_after_playback_at_the_budget_searches_again() {
+    failed_replacement(Scenario::Playback {
+        spent: 2,
+        same: true,
+        failed: true,
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1894,9 +1914,11 @@ async fn fill_remaining(db: &Db, episode: i64, used: usize) {
 #[derive(Clone, Copy)]
 enum Scenario {
     /// Playback supersedes the repair while the Arr acts on its blocklist.
+    /// With `failed`, the accepted download failed and left the queue before the repair.
     Playback {
         spent: i16,
         same: bool,
+        failed: bool,
     },
     PlaybackPassed,
     /// The repair blocklists, and the grab it brings fails.
@@ -2213,7 +2235,12 @@ async fn failed_replacement(scenario: Scenario) {
         assert_eq!((checked.repair_attempts, checked.hidden_until), (0, None));
         return;
     }
-    if let Scenario::Playback { spent, same } = scenario {
+    if let Scenario::Playback {
+        spent,
+        same,
+        failed,
+    } = scenario
+    {
         assert_eq!(
             (hidden.state, hidden.recheck),
             (HealthState::Unchecked, Recheck::Playback)
@@ -2236,13 +2263,32 @@ async fn failed_replacement(scenario: Scenario) {
             db.health(item.id).await.unwrap().unwrap().1.state,
             HealthState::Repairing
         );
-        phase.store(if same { 4 } else { 3 }, Ordering::Relaxed);
+        phase.store(
+            match (failed, same) {
+                (true, _) => 2,
+                (false, true) => 4,
+                (false, false) => 3,
+            },
+            Ordering::Relaxed,
+        );
         assert!(health.step().await.unwrap());
         let resumed = db.health(item.id).await.unwrap().unwrap().1;
         assert_eq!(
             (count(&blocklist), count(&delete), count(&search)),
             (1, 0, 0)
         );
+        if failed {
+            // The spent budget resumes the wait, so the hidden look finds the failure.
+            assert_eq!(resumed.state, HealthState::Hidden);
+            assert_eq!(resumed.repair_attempts, spent + 1);
+            assert_eq!(resumed.hidden_until, hidden.hidden_until);
+            let status = reconcile().await;
+            assert_eq!((count(&delete), count(&search)), (1, 1));
+            assert_eq!(status.state, HealthState::Hidden);
+            assert_eq!(status.repair_attempts, resumed.repair_attempts);
+            assert_eq!(attempt().await.unwrap().unwrap(), original);
+            return;
+        }
         if !same && spent == 2 {
             assert_eq!(resumed.state, HealthState::ActionNeeded);
             assert_eq!(resumed.repair_attempts, 3);
