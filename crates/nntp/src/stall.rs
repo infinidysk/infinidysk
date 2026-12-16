@@ -169,10 +169,13 @@ impl StallAttempt {
         }
         let demoted = {
             let mut state = self.0.guard.lock();
-            let is_probe = self
-                .0
-                .probe
-                .is_some_and(|token| state.probing && state.probe_token == token);
+            let is_probe = match self.0.probe {
+                // A manual retry reset the guard while this probe was in flight; its
+                // outcome belongs to the cleared state and must not count as a stall.
+                Some(token) if !(state.probing && state.probe_token == token) => return false,
+                Some(_) => true,
+                None => false,
+            };
             state.record(outcome, is_probe, Instant::now())
         };
         if demoted {
@@ -450,5 +453,24 @@ mod tests {
         drop(probe);
         assert!(guard.probe_due());
         assert!(guard.attempt(false).is_some());
+    }
+
+    #[test]
+    fn probe_invalidated_by_reset_records_nothing() {
+        let guard = Arc::new(StallGuard::new());
+        guard.lock().demoted_until = Some(Instant::now());
+        let probe = guard.attempt(false).unwrap();
+        assert!(probe.is_probe());
+
+        // Manual retry clears demotion while the probe is in flight.
+        guard.reset();
+        assert!(!probe.finish(StallOutcome::Timeout));
+        assert_eq!(guard.lock().stalls, 0, "stale probe timeout must not count");
+
+        // An ordinary attempt after the reset still records.
+        let ordinary = guard.attempt(false).unwrap();
+        assert!(!ordinary.is_probe());
+        assert!(!ordinary.finish(StallOutcome::Timeout));
+        assert_eq!(guard.lock().stalls, 1);
     }
 }
