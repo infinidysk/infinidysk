@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::{
     DELETE_UNUSED_BLOB, Db, Error, Ordering, Pool, RELEASE_NZB, now_ms, on, release_nzb,
-    repair::{Owner, capture, supersede_check},
+    repair::{Owner, capture},
 };
 
 /// Pending (queued, running and deferred) jobs, checks and repairs together. A check
@@ -436,8 +436,9 @@ impl Db {
     pub async fn wake_par2(&self, nzb: BlobId, now: i64) -> Result<(), Error> {
         on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            sqlx::query(concat!("UPDATE items SET ", supersede_check!(),
-                ", next_health_check = $2 WHERE nzb_blob = $1 AND kind <> 1"))
+            sqlx::query("UPDATE items SET next_health_check = $2, \
+                         repair_request = repair_request + CASE WHEN health_state IN (0, 1, 2, 3, 6) \
+                         THEN 1 ELSE 0 END WHERE nzb_blob = $1 AND kind <> 1")
                 .bind(nzb.0).bind(now).execute(&mut *tx).await?;
             sqlx::query("UPDATE queue SET retry_at = $2 WHERE nzb_blob = $1")
                 .bind(nzb.0).bind(now).execute(&mut *tx).await?;

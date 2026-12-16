@@ -204,6 +204,8 @@ pub struct HealthMetadata<'a> {
 /// What [`Db::finish_health`] writes with a health step's status.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Finish<'a> {
+    /// The step started in `repairing` and can finish across automatic patch resets.
+    pub from_repair: bool,
     /// Check the observation even when a clean check leaves the blob unchanged.
     pub metadata: Option<HealthMetadata<'a>>,
     /// Queue media analysis with the passing verdict.
@@ -496,7 +498,7 @@ impl Db {
     ) -> Result<bool, Error> {
         // Action needed (6) still runs checks. Invalidate an old result without
         // changing its schedule. Leave repairs, replacements and ignored files alone.
-        let sql = "UPDATE items SET repair_request = repair_request + 1, \
+        let sql = "UPDATE items SET repair_request = repair_request + 1, reset_repair_request = NULL, \
                    recheck_requested = CASE WHEN health_state = 6 THEN recheck_requested ELSE 2 END, \
                    health_state = CASE WHEN $3 AND health_state <> 6 THEN 3 ELSE health_state END, \
                    suspect_since = CASE WHEN $3 AND health_state <> 6 AND \
@@ -559,8 +561,9 @@ impl Db {
     }
 
     /// Stores a health step's result as [`Self::set_health_recheck`] does, with what
-    /// `finish` names. Returns false without writing if the metadata or request
-    /// revision changed since the step read it.
+    /// `finish` names. Patch resets keep the interrupted repair's revision until
+    /// a step finishes or a newer request supersedes it. Only [`Finish::from_repair`]
+    /// can use that revision. Checks always need the current revision.
     ///
     /// With [`Finish::ends_repair`], the file's unused grant is retired, so no later
     /// automatic repair uses it, and its unfinished attempts and pending fallbacks are
@@ -577,10 +580,15 @@ impl Db {
         pending: Recheck,
         finish: Finish<'_>,
     ) -> Result<bool, Error> {
-        const STORED: &str = "SELECT path, health_state, repair_request FROM items WHERE id = $1";
-        const STORED_LOCKED: &str =
-            "SELECT path, health_state, repair_request FROM items WHERE id = $1 FOR UPDATE";
+        const STORED: &str = "SELECT path, health_state, repair_request, reset_repair_request \
+                              FROM items WHERE id = $1";
+        const STORED_LOCKED: &str = "SELECT path, health_state, repair_request, reset_repair_request \
+                                     FROM items WHERE id = $1 FOR UPDATE";
+        // An interrupted repair consumes its saved revision once. Supersede
+        // any check that read the reset file before this response arrived.
         let sql = "UPDATE items SET health_state = $2, last_health_check = $3, \
+                   repair_request = repair_request + CASE WHEN reset_repair_request = $12 THEN 1 ELSE 0 END, \
+                   reset_repair_request = NULL, \
                    next_health_check = $4, repair_attempts = $5, hidden_until = $6, \
                    recheck_requested = CASE WHEN recheck_requested = $7 THEN $9 \
                    ELSE recheck_requested END, suspect_since = $8, \
@@ -607,6 +615,7 @@ impl Db {
             STORED
         };
         let Finish {
+            from_repair,
             metadata,
             analyze,
             check,
@@ -627,13 +636,13 @@ impl Db {
         let now = now_ms();
         let before: Option<(String, i16)> = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            let before: Option<(String, i16, i64)> = sqlx::query_as(stored)
+            let before: Option<(String, i16, i64, Option<i64>)> = sqlx::query_as(stored)
                 .bind(id.0)
                 .fetch_optional(&mut *tx)
                 .await?;
-            if before
-                .as_ref()
-                .is_some_and(|(_, _, request)| *request != status.repair_request)
+            if let Some((_, _, request, interrupted)) = &before
+                && *request != status.repair_request
+                && !(from_repair && *interrupted == Some(status.repair_request))
             {
                 tx.rollback().await?;
                 return Ok(false);
@@ -651,6 +660,7 @@ impl Db {
                 .bind(pending as i16)
                 .bind(status.state == HealthState::Repairing)
                 .bind(status.state.ends_user_action())
+                .bind(status.repair_request)
                 .execute(&mut *tx)
                 .await?;
             if let Some((attempt, now)) = replaced {
@@ -692,7 +702,7 @@ impl Db {
                     .execute(&mut *tx).await?;
             }
             if let Some(verdict) = verdict
-                && let Some((path, _, _)) = &before
+                && let Some((path, ..)) = &before
             {
                 sqlx::query(replacements::KEEP_RESULT)
                     .bind(id.0)
@@ -706,7 +716,7 @@ impl Db {
                 replacements::report_in!(tx, id.0, verdict.result, message, now);
             }
             tx.commit().await?;
-            before.map(|(path, state, _)| (path, state))
+            before.map(|(path, state, ..)| (path, state))
         });
         if metadata.is_some_and(|m| m.changed.is_some()) {
             self.blob_epoch.fetch_add(1, Ordering::Release);

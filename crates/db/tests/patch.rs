@@ -1568,6 +1568,62 @@ async fn evicting_a_live_repair_rechecks_its_items_and_invalidates_caches() {
     }
 }
 
+#[tokio::test]
+async fn repeated_patch_resets_keep_the_arr_response_but_supersede_checks() {
+    use infinidysk_db::{Finish, HealthState, Recheck};
+
+    for fixture in fixtures().await {
+        let (db, id) = (&fixture.db, fixture.file.id);
+        let repair = patch();
+        assert!(
+            db.publish_patches((), &fixture.source().await, slice::from_ref(&repair))
+                .await
+                .unwrap()
+        );
+        let finish = Finish {
+            from_repair: true,
+            ..Finish::default()
+        };
+        let complete = |status| async move {
+            db.finish_health(id, &status, Recheck::None, Recheck::None, finish)
+                .await
+                .unwrap()
+        };
+        // New requests still supersede a repair that a reset interrupted.
+        assert!(db.request_repair(id, 1).await.unwrap());
+        let (_, first) = db.health(id).await.unwrap().unwrap();
+        db.recheck_missing_repair(repair.id).await.unwrap();
+        assert!(db.request_repair(id, 2).await.unwrap());
+        assert!(!complete(first).await);
+        let (_, second) = db.health(id).await.unwrap().unwrap();
+        db.recheck_missing_repair(repair.id).await.unwrap();
+        assert!(db.report_playback(id, None).await.unwrap());
+        assert!(!complete(second).await);
+
+        assert!(db.request_repair(id, 3).await.unwrap());
+        let (_, mut arr) = db.health(id).await.unwrap().unwrap();
+        assert_eq!(arr.state, HealthState::Repairing);
+        db.recheck_missing_repair(repair.id).await.unwrap();
+        let (_, mut check) = db.health(id).await.unwrap().unwrap();
+        assert_eq!(check.state, HealthState::Unchecked);
+        assert_eq!(db.evict_patch(repair.id).await.unwrap().len(), 1);
+        check.state = HealthState::Healthy;
+        assert!(!db.set_health(id, &check, check.recheck).await.unwrap());
+        db.wake_par2(fixture.nzb, 4).await.unwrap();
+        let (_, late) = db.health(id).await.unwrap().unwrap();
+        arr.state = HealthState::Hidden;
+        assert!(!db.set_health(id, &arr, Recheck::None).await.unwrap());
+        assert!(complete(arr).await);
+        assert!(!complete(arr).await, "the response can only commit once");
+        assert!(!db.set_health(id, &late, late.recheck).await.unwrap());
+        assert_eq!(
+            db.health(id).await.unwrap().unwrap().1.state,
+            HealthState::Hidden
+        );
+        fixture.close().await;
+    }
+}
+
 /// A patch reset starts a file that needed action over on its own, so the request the
 /// user made for it before no longer waits or shows.
 #[tokio::test]

@@ -57,20 +57,16 @@ pub(crate) const ITEM: &str = "SELECT b.id, b.generation, m.id, m.generation FRO
 pub(crate) const QUEUE: &str = "SELECT b.id, b.generation FROM queue q \
     JOIN blobs b ON b.id = q.nzb_blob WHERE q.id = $1";
 
-// Supersede checks in the same write as the new due time. Repairing (4) and
-// hidden (5) files run Arr steps whose results still need to be recorded.
-macro_rules! supersede_check {
-    () => {
-        "repair_request = repair_request + CASE WHEN health_state IN (0, 1, 2, 3, 6) THEN 1 ELSE 0 END"
-    };
-}
-pub(crate) use supersede_check;
-
+// Leaving Repairing (4) makes the file checkable. Give those checks a new
+// revision, but remember the Arr step's revision across further resets and
+// wake-ups. Hidden (5) files stay hidden and keep their reconciliation step.
 macro_rules! reset_patch_items {
     ($filter:literal) => {
         concat!(
-            "UPDATE items SET ", supersede_check!(),
-            ", health_state = CASE WHEN health_state = 5 THEN 5 ELSE 0 END, \
+            "UPDATE items SET reset_repair_request = CASE WHEN health_state = 4 THEN repair_request \
+             ELSE reset_repair_request END, \
+             repair_request = repair_request + CASE WHEN health_state = 5 THEN 0 ELSE 1 END, \
+             health_state = CASE WHEN health_state = 5 THEN 5 ELSE 0 END, \
              next_health_check = 0, recheck_requested = CASE WHEN recheck_requested = 2 THEN 2 ELSE 1 END, \
              blocklist_arr = NULL, blocklist_since = NULL, \
              user_action = CASE WHEN health_state = 6 THEN NULL ELSE user_action END, \

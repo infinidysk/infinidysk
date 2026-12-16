@@ -286,8 +286,8 @@ impl Health {
             check: history.as_ref(),
             ends_repair: passed,
             verdict: kept.map(check_verdict),
-            replaced: None,
             structural,
+            ..Finish::default()
         };
         if !self
             .finish(item, &next, status.recheck, pending, finish)
@@ -366,8 +366,9 @@ impl Health {
         next: &HealthStatus,
         handled: Recheck,
         pending: Recheck,
-        finish: Finish<'_>,
+        mut finish: Finish<'_>,
     ) -> Result<bool, Error> {
+        finish.from_repair = item.health_state == HealthState::Repairing;
         let written = self
             .db
             .finish_health(item.id, next, handled, pending, finish)
