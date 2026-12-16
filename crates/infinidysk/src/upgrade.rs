@@ -1270,6 +1270,12 @@ pub struct AltmountPaths {
 /// - `1`: stores `sha256(download_key)` (`sha256(sha256(api_key))`)
 pub const ALTMOUNT_STRM_VERSION: u8 = 1;
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DecypharrExport {
+    pub path: String,
+    pub route: String,
+}
+
 /// Saved compatibility state for altmount's `/api/files/stream` STRM URLs.
 /// Stores lowercase hex SHA-256 verifiers of altmount's `download_key`
 /// (`sha256(sha256(api_key))`), never raw API keys or replayable `download_key` tokens.
@@ -1280,7 +1286,7 @@ pub struct AltmountStrm {
     /// Original altmount origin or Decypharr URL base.
     pub origin: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decypharr_export: Option<String>,
+    pub decypharr_export: Option<DecypharrExport>,
     pub key_hashes: Vec<String>,
     pub uses: u64,
     pub last_used_ms: Option<i64>,
@@ -1363,7 +1369,13 @@ pub async fn altmount_strm(db: &Db) -> Option<(infinidysk_webdav::AltmountStrm, 
     let source = PathSource::from_config(&config);
     let mut state = stored_altmount_strm(config)?;
     let decypharr = if source == PathSource::Decypharr {
-        match infinidysk_webdav::DecypharrStreams::load(db, &state.origin).await {
+        match infinidysk_webdav::DecypharrStreams::load(
+            db,
+            &state.origin,
+            state.decypharr_export.as_ref().map(|e| e.route.as_str()),
+        )
+        .await
+        {
             Ok(streams) => Some(Arc::new(streams)),
             Err(error) => {
                 tracing::warn!(reason = %error, "could not load Decypharr STRM verifiers");

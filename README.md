@@ -134,9 +134,9 @@ The scan accepts old `nzbs/` links only under the Decypharr mount. The new mount
 
 ### Signed Decypharr STRM files
 
-For exports with stable file IDs, keep the original `strm.secret`, `strm.path`, `strm.enabled` and `url_base` in the stopped snapshot. Check the signed identity count in the startup report. The database stores a verifier for each imported file. The signing secret stays in the source.
+For exports with stable file IDs, keep the original `strm.secret`, `strm.path`, `strm.enabled`, `app_url` and `url_base` in the stopped snapshot. Check the signed identity count in the startup report. The database stores a verifier for each imported file. The signing secret stays in the source.
 
-1. Copy the STRM tree to a new, writable library folder. Keep the original export outside every library folder. Decypharr manages that tree and can overwrite edits. Use a different path for the copy, including inside containers.
+1. Mount the original export read-only at the exact `strm.path` Decypharr used. For example, if that path was `/export`, add `/host/path/export:/export:ro` to the infinidysk volumes. Keep it mounted through the rewrite and any rollback so infinidysk can check for overlapping mounts. Use a separate writable copy as the library folder. A second bind mount of the same files is unsafe.
 2. Route the old `/stream/` URLs to infinidysk, preserving any URL base and query string. In a mixed library, keep debrid playback on Decypharr. If both use the same URL, keep the old service reachable until the copied Usenet links have been rewritten.
 3. Set **Network → Public URL** and add the copy under **Settings → Imports**. The scan rewrites matching signed URLs to native per-item links. Other files stay unchanged. Verify playback and seeking from the copy. Signed links have their own use count and seven-day retirement period, independent of symlinks.
 4. To roll back before retirement, stop infinidysk and run `infinidysk import-rollback --to decypharr --decypharr-dir /source --decypharr-url https://old.example --dry-run`. Supply the old origin without a path. The command reads the URL base and signing secret from the backup. Check the counts and repeat without `--dry-run`. As with symlinks, keep a backup for exact restoration.

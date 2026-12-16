@@ -43,9 +43,31 @@ impl Config {
         Some(sig)
     }
 
-    /// The request path prefix before /stream. An empty prefix serves at the root.
+    /// Decypharr appends `url_base` to `app_url` unless it is already present.
     #[must_use]
     pub fn stream_prefix(&self) -> Option<String> {
+        let route = self.stream_route()?;
+        if self.app_url.is_empty() {
+            return Some(route);
+        }
+        let url = url::Url::parse(&self.app_url).ok()?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.has_host()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return None;
+        }
+        let mut path = url.path().trim_end_matches('/').to_owned();
+        if !path.ends_with(&route) {
+            path.push_str(&route);
+        }
+        Some(path)
+    }
+
+    /// Backend prefix when a proxy strips the external path.
+    #[must_use]
+    pub fn stream_route(&self) -> Option<String> {
         let base = self.url_base.trim_matches('/');
         if base.is_empty() {
             return Some(String::new());
@@ -77,6 +99,14 @@ mod tests {
             config.stream_prefix().as_deref(),
             Some("/dp+usenet/!$&'()*,;=:@-._~")
         );
+        for app in [
+            "https://old.example/media/",
+            "https://old.example/media/dp+usenet",
+        ] {
+            config.app_url = app.into();
+            config.url_base = "/dp+usenet/".into();
+            assert_eq!(config.stream_prefix().as_deref(), Some("/media/dp+usenet"));
+        }
         for base in [
             "dp//x", "dp/.", "../dp", "dp%2Fx", "dp+x?", "dp#x", "dp x", "dp\\x",
         ] {

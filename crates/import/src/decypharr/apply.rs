@@ -131,6 +131,7 @@ impl Manifest {
         ));
         if cfg.strm_active() {
             field(&cfg.strm.secret);
+            field(&cfg.app_url);
         }
         for cat in &cfg.categories {
             field(cat);

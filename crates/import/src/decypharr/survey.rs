@@ -1207,7 +1207,7 @@ impl fmt::Display for Survey {
             notes.push("STRM export needs the original signing secret, export path and a valid URL base in config.json");
         } else if self.strm_ready {
             notes.push(
-                "STRM export is enabled. Use a separate writable copy of the export as a library folder. Check the source signing key and URL base before cutover.",
+                "STRM export is enabled. Mount the original export read-only at strm.path and use a separate writable copy as a library folder. Check the source signing key and URL base before cutover.",
             );
         }
         if custom_url_base_of(&self.url_base).is_some() {

@@ -286,6 +286,15 @@ struct RouterState {
 }
 
 impl WebDav {
+    fn signed_stream(&self, uri: &Uri) -> Option<(AltmountStrm, ImportedTarget)> {
+        if !uri.path().contains("/stream/") {
+            return None;
+        }
+        let strm = self.access().altmount_strm.clone()?;
+        let item = strm.decypharr.as_ref()?.resolve(uri)?;
+        Some((strm, ImportedTarget::Item(item)))
+    }
+
     fn access(&self) -> RwLockReadGuard<'_, Access> {
         self.access.read().unwrap_or_else(PoisonError::into_inner)
     }
@@ -330,6 +339,9 @@ async fn view(
     uri: Uri,
 ) -> Response {
     let dav = &state.dav;
+    if let Some((strm, target)) = dav.signed_stream(&uri) {
+        return serve_imported(state, method, &headers, &extensions, strm, target).await;
+    }
     let Some(path) = decode(uri.path()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -571,23 +583,17 @@ fn decode_form(value: &str) -> Option<String> {
 async fn dav(State(state): State<RouterState>, request: Request) -> Response {
     let dav = &state.dav;
     if matches!(*request.method(), Method::GET | Method::HEAD)
-        && request.uri().path().contains("/stream/")
+        && let Some((strm, target)) = dav.signed_stream(request.uri())
     {
-        let strm = dav.access().altmount_strm.clone();
-        if let Some(strm) = strm
-            && let Some(streams) = &strm.decypharr
-            && let Some(item) = streams.resolve(request.uri())
-        {
-            return serve_imported(
-                state,
-                request.method().clone(),
-                request.headers(),
-                request.extensions(),
-                strm,
-                ImportedTarget::Item(item),
-            )
-            .await;
-        }
+        return serve_imported(
+            state,
+            request.method().clone(),
+            request.headers(),
+            request.extensions(),
+            strm,
+            target,
+        )
+        .await;
     }
     if !authorized(&dav.access().auth, request.headers()) {
         return (

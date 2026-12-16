@@ -732,7 +732,7 @@ async fn decypharr_streams_bind_signatures_to_one_item_and_url_base() {
     db.import_decypharr_streams(&[(path, id.into(), hash.clone())])
         .await
         .unwrap();
-    let streams = infinidysk_webdav::DecypharrStreams::load(&db, "/dp")
+    let streams = infinidysk_webdav::DecypharrStreams::load(&db, "/media/view", Some("/view"))
         .await
         .unwrap();
     let uses = Arc::new(AtomicU64::new(0));
@@ -755,7 +755,7 @@ async fn decypharr_streams_bind_signatures_to_one_item_and_url_base() {
     });
     let app = router(Arc::clone(&dav));
 
-    let url = format!("/dp/stream/{id}/1%20%23.mkv?s={sig}");
+    let url = format!("/view/stream/{id}/1%20%23.mkv?s={sig}");
     let denied = send(&app, "GET", &url, &[], Vec::new()).await;
     assert!(!denied.status().is_success());
     dav.access.write().unwrap().altmount_strm = Some(AltmountStrm {
@@ -765,7 +765,7 @@ async fn decypharr_streams_bind_signatures_to_one_item_and_url_base() {
     });
     for bad in [
         url.replace(sig, &hash),
-        url.replace("/dp/", "/wrong/"),
+        url.replace("/view/", "/wrong/"),
         url.replace(id, "1/2"),
         format!("{url}&s={sig}"),
     ] {
@@ -776,7 +776,15 @@ async fn decypharr_streams_bind_signatures_to_one_item_and_url_base() {
     let r = send(&app, "GET", &url, &[("range", "bytes=100-199")], Vec::new()).await;
     assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(body(r).await, data[100..200]);
-    let r = send(&app, "HEAD", &url.replace("1%20%23", "2"), &[], Vec::new()).await;
+    let r = send(
+        &app,
+        "HEAD",
+        &url.replace("/view/", "/media/view/")
+            .replace("1%20%23", "2"),
+        &[],
+        Vec::new(),
+    )
+    .await;
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(body(r).await.len(), 0);
     assert_eq!(uses.load(Ordering::Relaxed), 2);

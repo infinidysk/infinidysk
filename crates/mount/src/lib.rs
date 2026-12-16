@@ -481,6 +481,57 @@ fn shared(mountinfo: &str, dir: &Path) -> Option<bool> {
         .map(|(_, shared)| shared)
 }
 
+/// Compare two canonical directory trees in filesystem coordinates, including
+/// bind mounts below either root. Call on a blocking worker.
+pub fn bind_mounts_overlap(a: &Path, b: &Path) -> std::io::Result<bool> {
+    const LIMIT: u64 = 8_000_000;
+    let mut table = String::new();
+    std::fs::File::open("/proc/self/mountinfo")?
+        .take(LIMIT + 1)
+        .read_to_string(&mut table)?;
+    if table.len() as u64 > LIMIT {
+        return Err(std::io::Error::other("mount table is too large to check"));
+    }
+    trees_overlap(&table, a, b)
+}
+
+fn trees_overlap(table: &str, a: &Path, b: &Path) -> std::io::Result<bool> {
+    let left = backing_paths(table, a)?;
+    let right = backing_paths(table, b)?;
+    Ok(left.iter().any(|(dev, path)| {
+        right
+            .iter()
+            .any(|(other, dir)| dev == other && (path.starts_with(dir) || dir.starts_with(path)))
+    }))
+}
+
+// The root field is relative to the filesystem, unlike the container's mount
+// point. Keep the deepest covering mount plus mounts inside the walked tree.
+fn backing_paths<'a>(table: &'a str, dir: &Path) -> std::io::Result<Vec<(&'a str, PathBuf)>> {
+    let invalid = || std::io::Error::other("could not determine the backing mount");
+    let mut covering = None;
+    let mut paths = Vec::new();
+    for line in table.lines() {
+        let mut fields = line.split(' ');
+        let device = fields.nth(2).ok_or_else(invalid)?;
+        let root = fields.next().ok_or_else(invalid)?;
+        let point = unescape(fields.next().ok_or_else(invalid)?);
+        if let Ok(suffix) = dir.strip_prefix(&point) {
+            let depth = point.as_os_str().len();
+            if covering
+                .as_ref()
+                .is_none_or(|(previous, _)| depth >= *previous)
+            {
+                covering = Some((depth, (device, unescape(root).join(suffix))));
+            }
+        } else if point.starts_with(dir) {
+            paths.push((device, unescape(root)));
+        }
+    }
+    paths.push(covering.ok_or_else(invalid)?.1);
+    Ok(paths)
+}
+
 /// Undoes mountinfo's octal escapes (`\040` for a space).
 fn unescape(bytes: &[u8]) -> PathBuf {
     use std::os::unix::ffi::OsStringExt as _;
@@ -2156,6 +2207,23 @@ mod tests {
         ] {
             assert_eq!(container(None, false, Some(environ)), None, "{environ:?}");
         }
+    }
+
+    #[test]
+    fn bind_of_a_category_aliases_the_export_even_without_a_shared_parent() {
+        let table = "1 0 0:1 / / rw - overlay overlay rw\n\
+                     2 1 8:1 /data /source ro - ext4 /dev/sda1 ro\n\
+                     3 1 8:1 /data/export\\040dir/category /copy/category rw - ext4 /dev/sda1 rw\n\
+                     4 1 8:1 /data/export\\040dir2 /sibling rw - ext4 /dev/sda1 rw\n\
+                     5 1 8:2 /data/export\\040dir /other rw - ext4 /dev/sdb1 rw\n";
+        let export = Path::new("/source/export dir");
+        for alias in ["/copy/category", "/copy/category/sub", "/copy"] {
+            assert!(trees_overlap(table, export, Path::new(alias)).unwrap());
+        }
+        for copy in ["/sibling", "/other"] {
+            assert!(!trees_overlap(table, export, Path::new(copy)).unwrap());
+        }
+        assert!(trees_overlap("", export, Path::new("/copy")).is_err());
     }
 
     #[test]

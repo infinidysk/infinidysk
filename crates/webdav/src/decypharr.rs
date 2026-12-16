@@ -7,11 +7,16 @@ use infinidysk_core::ItemId;
 #[derive(Debug)]
 pub struct DecypharrStreams {
     prefix: String,
+    route: Option<String>,
     entries: HashMap<String, (String, ItemId)>,
 }
 
 impl DecypharrStreams {
-    pub async fn load(db: &infinidysk_db::Db, base: &str) -> Result<Self, infinidysk_db::Error> {
+    pub async fn load(
+        db: &infinidysk_db::Db,
+        base: &str,
+        route: Option<&str>,
+    ) -> Result<Self, infinidysk_db::Error> {
         let entries = db
             .decypharr_streams()
             .await?
@@ -20,6 +25,7 @@ impl DecypharrStreams {
             .collect();
         Ok(Self {
             prefix: format!("{base}/stream/"),
+            route: route.filter(|r| *r != base).map(|r| format!("{r}/stream/")),
             entries,
         })
     }
@@ -34,7 +40,11 @@ impl DecypharrStreams {
     }
 
     pub(super) fn resolve(&self, uri: &Uri) -> Option<ItemId> {
-        let (identity, name) = uri.path().strip_prefix(&self.prefix)?.rsplit_once('/')?;
+        let (identity, name) = uri
+            .path()
+            .strip_prefix(&self.prefix)
+            .or_else(|| uri.path().strip_prefix(self.route.as_ref()?))?
+            .rsplit_once('/')?;
         let sig = uri.query()?.strip_prefix("s=")?;
         if name.is_empty() || sig.len() != 64 {
             return None;

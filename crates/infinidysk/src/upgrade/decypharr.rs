@@ -177,7 +177,7 @@ pub(super) async fn import(
     );
     let signed = install.install_streams(db).await?;
     if streams {
-        notes.push(format!("{signed} signed STRM identities imported. Keep the old URL reachable and configure a public URL before adding a writable copy of the export to library folders. Never add the original export."));
+        notes.push(format!("{signed} signed STRM identities imported. Keep the old URL reachable and configure a public URL. Mount the original export read-only at strm.path and add only a separate writable copy to library folders."));
     }
     ConfigStore::save_import(db.clone(), saved, default_cache_dir).await?;
     let mut report = survey.to_string();
@@ -202,7 +202,13 @@ pub(super) async fn import(
                     .config()
                     .stream_prefix()
                     .ok_or(infinidysk_import::decypharr::Error::Streams)?,
-                decypharr_export: Some(install.config().strm.path.clone()),
+                decypharr_export: Some(super::DecypharrExport {
+                    path: install.config().strm.path.clone(),
+                    route: install
+                        .config()
+                        .stream_route()
+                        .ok_or(infinidysk_import::decypharr::Error::Streams)?,
+                }),
                 ..super::AltmountStrm::default()
             })?,
         ));
@@ -349,6 +355,7 @@ mod tests {
         }
         let mut input: serde_json::Value =
             serde_json::from_slice(&std::fs::read(fixture.join("config.json")).unwrap()).unwrap();
+        input["app_url"] = "https://old/media".into();
         input["url_base"] = "/dp+usenet/".into();
         input["strm"] =
             serde_json::json!({"enabled":true, "path":"/export", "secret":"sample-key"});
@@ -376,7 +383,12 @@ mod tests {
                 .any(|value| value.contains("sample-key") || value.contains(&sig))
         );
         let url = format!("http://old/dp+usenet/stream/{}/1?s={sig}", rows[0].0);
-        assert_eq!(access.decypharr.unwrap().match_url(&url), Some(rows[0].2));
+        let streams = access.decypharr.unwrap();
+        assert_eq!(streams.match_url(&url), Some(rows[0].2));
+        assert_eq!(
+            streams.match_url(&url.replace("old/", "old/media/")),
+            Some(rows[0].2)
+        );
         saver.finish(std::time::Duration::from_secs(2)).await;
         std::fs::remove_dir_all(dir).unwrap();
     }

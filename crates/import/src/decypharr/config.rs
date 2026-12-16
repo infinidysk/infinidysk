@@ -120,6 +120,7 @@ fn clean_folder(value: &str) -> String {
 #[serde(default)]
 pub struct Config {
     pub url_base: String,
+    pub app_url: String,
     pub folder_naming: String,
     pub default_download_action: String,
     pub download_folder: String,

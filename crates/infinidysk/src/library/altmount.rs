@@ -329,12 +329,15 @@ impl PointerResolver {
             dirs.dedup();
         }
         let altmount = if paths_enabled || strm_enabled {
-            let legacy_paths: HashMap<String, ItemId> = db
-                .legacy_path_entries()
-                .await
-                .map_err(|e| format!("could not load imported legacy_paths: {e}"))?
-                .into_iter()
-                .collect();
+            let legacy_paths = if paths_enabled || source == PathSource::Altmount {
+                db.legacy_path_entries()
+                    .await
+                    .map_err(|e| format!("could not load imported legacy_paths: {e}"))?
+                    .into_iter()
+                    .collect()
+            } else {
+                HashMap::new()
+            };
             let mut matcher = AltmountMatcher::new(
                 dirs.clone(),
                 strm_state
@@ -349,9 +352,13 @@ impl PointerResolver {
                 && let Some(cfg) = strm_state
             {
                 matcher.decypharr_streams = Some(std::sync::Arc::new(
-                    infinidysk_webdav::DecypharrStreams::load(db, &cfg.origin)
-                        .await
-                        .map_err(|e| e.to_string())?,
+                    infinidysk_webdav::DecypharrStreams::load(
+                        db,
+                        &cfg.origin,
+                        cfg.decypharr_export.as_ref().map(|e| e.route.as_str()),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?,
                 ));
             }
             Some(matcher)
@@ -489,35 +496,60 @@ fn walk_dir(
 
 // Decypharr reconciles its own export. Never rewrite that tree in place.
 async fn separate_export(gates: &Gates, original: &Path, root: &Path) -> Result<bool, Gated> {
-    async fn resolve(gates: &Gates, folder: &Path) -> Result<PathBuf, Gated> {
-        let path = folder.to_owned();
-        gates
-            .run(folder, move |_| {
-                crate::config::resolve_mount_blocking(&path)
-            })
-            .await
-    }
-
-    // Each worker holds its own folder's gate even if the caller times out.
     if crate::config::paths_overlap(original, root) {
         return Ok(false);
     }
-    let export = resolve(gates, original).await?;
-    let library = resolve(gates, root).await?;
-    Ok(!crate::config::paths_overlap(&export, &library))
+    // Each worker holds its own folder's gate even if the caller times out.
+    let source = original.to_owned();
+    let export = gates
+        .run(original, move |_| {
+            // A missing export may be visible only inside Decypharr's container.
+            // Its nearest existing parent cannot identify the backing filesystem.
+            let path = fs::canonicalize(&source)?;
+            if !fs::metadata(&path)?.is_dir() {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+            Ok(path)
+        })
+        .await
+        .map_err(|error| match error {
+            Gated::Failed(reason) => Gated::Failed(format!(
+                "Mount the original Decypharr export read-only at its configured path ({reason})"
+            )),
+            stalled @ Gated::Stalled(_) => stalled,
+        })?;
+    let path = root.to_owned();
+    gates
+        .run(root, move |_| {
+            let library = crate::config::resolve_mount_blocking(&path)?;
+            let overlap = crate::config::paths_overlap(&export, &library);
+            #[cfg(target_os = "linux")]
+            let overlap = overlap || infinidysk_mount::bind_mounts_overlap(&export, &library)?;
+            Ok(!overlap)
+        })
+        .await
 }
 
-async fn sweep_root(gates: &Gates, export: Option<&str>, root: &str) -> Result<bool, Gated> {
-    if let Some(original) = export
-        && !separate_export(gates, Path::new(original), Path::new(root)).await?
+async fn strm_root_for(
+    gates: &Gates,
+    settings: &Settings,
+    cfg: &AltmountStrm,
+) -> Result<Option<String>, Gated> {
+    if let Some(export) = &cfg.decypharr_export {
+        for dir in &settings.imports.library_dirs {
+            if !separate_export(gates, Path::new(&export.path), Path::new(&dir.path)).await? {
+                return Err(Gated::Failed(
+                    "Choose a separate writable copy of the Decypharr export as a library folder"
+                        .into(),
+                ));
+            }
+        }
+    } else if !settings.imports.strm_dir.is_empty()
+        && dir_exists(gates, &settings.imports.strm_dir).await?
     {
-        warn!(
-            reason = "Choose a separate writable copy of the Decypharr export as a library folder",
-            "skipping the original STRM export"
-        );
-        return Ok(false);
+        return Ok(Some(settings.imports.strm_dir.clone()));
     }
-    dir_exists(gates, root).await
+    Ok(None)
 }
 
 struct CompletedScan<'a> {
@@ -1086,17 +1118,19 @@ impl Library {
             }
         }
 
-        // Only the STRM pass needs the completed STRM folder: when it cannot be read, that
-        // pass waits an hour and the symlink pass goes on without it.
+        // A stalled export delays only STRM migration. Symlinks use the library roots.
         let mut strm_root = None;
-        if strm_due
-            && self.parts.path_source == PathSource::Altmount
-            && !settings.imports.strm_dir.is_empty()
-        {
-            match dir_exists(&self.gates, &settings.imports.strm_dir).await {
-                Ok(true) => strm_root = Some(settings.imports.strm_dir.clone()),
-                Ok(false) => {}
-                Err(_) => {
+        if let Some(cfg) = &strm_cfg {
+            let checked = tokio::select! {
+                () = cancel.cancelled() => return,
+                result = strm_root_for(&self.gates, &settings, cfg) => result,
+            };
+            match checked {
+                Ok(root) => strm_root = root,
+                Err(error) => {
+                    if let Gated::Failed(reason) = error {
+                        warn!(reason, "deferring STRM migration");
+                    }
                     strm_due = false;
                     self.defer_altmount_sweeps(
                         false,
@@ -1114,9 +1148,6 @@ impl Library {
             }
         }
 
-        let export = strm_cfg
-            .as_ref()
-            .and_then(|cfg| cfg.decypharr_export.as_deref());
         let mut matcher = AltmountMatcher::new(
             known_mounts,
             strm_cfg
@@ -1149,7 +1180,7 @@ impl Library {
         for dir in &settings.imports.library_dirs {
             let inspected = tokio::select! {
                 () = cancel.cancelled() => return,
-                result = sweep_root(&self.gates, export, &dir.path) => result,
+                result = dir_exists(&self.gates, &dir.path) => result,
             };
             match inspected {
                 Ok(true) => roots.push((dir.path.clone(), false)),
@@ -1899,7 +1930,7 @@ pub async fn rollback_imported(
     for root in &roots {
         if let Some(original) = strm_cfg
             .as_ref()
-            .and_then(|cfg| cfg.decypharr_export.as_deref())
+            .and_then(|cfg| cfg.decypharr_export.as_ref().map(|e| e.path.as_str()))
         {
             anyhow::ensure!(
                 separate_export(&gates, Path::new(original), root)
@@ -2620,7 +2651,7 @@ mod tests {
 
     #[tokio::test]
     async fn signed_decypharr_streams_rewrite_and_roll_back_after_symlinks_retire() {
-        let h = Harness::new("http://new", None, None).await;
+        let h = Harness::new("http://new", Some(Arc::new(AtomicU64::new(0))), None).await;
         let item = h.add_item("1.mkv", "__all__/1/1.mkv").await;
         let id = "00112233-4455-6677-8899-aabbccddeeff/0123456789abcdef";
         let sig = "be08f3245ba31044e61bc1e843493f18d4eb64301a3c281493b06192f97dfa33";
@@ -2632,13 +2663,21 @@ mod tests {
         symlink(&h.lib_dir, &original).unwrap();
         let state = serde_json::to_string(&AltmountStrm {
             version: ALTMOUNT_STRM_VERSION,
-            origin: "/dp".into(),
-            decypharr_export: Some(original.display().to_string()),
+            origin: "/media/dp".into(),
+            decypharr_export: Some(crate::upgrade::DecypharrExport {
+                path: original.display().to_string(),
+                route: "/dp".into(),
+            }),
             ..Default::default()
         })
         .unwrap();
         let source = PathSource::Decypharr;
-        h.db.write_config(&[(source.strm_key(), &state)], &[])
+        let paths = serde_json::to_string(&AltmountPaths {
+            mount_dir: h.old_mount_dir.display().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        h.db.write_config(&[(source.strm_key(), &state), (source.key(), &paths)], &[])
             .await
             .unwrap();
         let (access, saver) = crate::upgrade::altmount_strm(&h.db).await.unwrap();
@@ -2649,7 +2688,7 @@ mod tests {
         })
         .await;
         let settings = h.config.read().await.settings().clone();
-        let url = format!("http://old/dp/stream/{id}/1.mkv?s={sig}");
+        let url = format!("http://old/media/dp/stream/{id}/1.mkv?s={sig}");
         let link = h.lib_dir.join("1.strm");
         let foreign = h.lib_dir.join("2.strm");
         let bad = url.replace("/dp/", "/other/");
@@ -2661,7 +2700,28 @@ mod tests {
         let cancel = CancellationToken::new();
         library.sweep_altmount(&cancel).await;
         assert_eq!(fs::read_to_string(&link).unwrap(), url);
-        fs::remove_file(original).unwrap();
+        assert!(
+            library
+                .altmount_paths_view()
+                .await
+                .unwrap()
+                .retires_ms
+                .is_some()
+        );
+        assert!(
+            library
+                .altmount_strm_view()
+                .await
+                .unwrap()
+                .retires_ms
+                .is_none()
+        );
+        library.retire_altmount_paths().await.unwrap();
+        fs::remove_file(&original).unwrap();
+        library.wake_altmount_sweeps().await;
+        library.sweep_altmount(&cancel).await;
+        assert_eq!(fs::read_to_string(&link).unwrap(), url);
+        fs::create_dir(&original).unwrap();
         library.wake_altmount_sweeps().await;
         library.sweep_altmount(&cancel).await;
         assert_eq!(fs::read_to_string(&foreign).unwrap(), bad);
@@ -2678,9 +2738,17 @@ mod tests {
             decypharr_url: Some("http://old".into()),
             ..Default::default()
         };
-        fs::write(&config, r#"{"url_base":"dp","strm":{"secret":"wrong"}}"#).unwrap();
+        fs::write(
+            &config,
+            r#"{"app_url":"http://old/media","url_base":"dp","strm":{"secret":"wrong"}}"#,
+        )
+        .unwrap();
         assert!(rollback_imported(&h.db, &settings, &opts).await.is_err());
-        fs::write(&config, r#"{"url_base":"dp","strm":{"secret":"fixture"}}"#).unwrap();
+        fs::write(
+            &config,
+            r#"{"app_url":"http://old/media","url_base":"dp","strm":{"secret":"fixture"}}"#,
+        )
+        .unwrap();
         assert_eq!(
             rollback_imported(&h.db, &settings, &opts)
                 .await
@@ -2690,10 +2758,17 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&link).unwrap(), native);
         opts.dry_run = false;
+        fs::remove_dir(&original).unwrap();
+        let err = rollback_imported(&h.db, &settings, &opts)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Decypharr export"));
+        assert_eq!(fs::read_to_string(&link).unwrap(), native);
+        fs::create_dir(&original).unwrap();
         rollback_imported(&h.db, &settings, &opts).await.unwrap();
         let restored = fs::read_to_string(&link).unwrap();
         assert_eq!(resolver.altmount_strm(&restored), vec![item.id]);
-        assert!(restored.starts_with("http://old/dp/stream/"));
+        assert!(restored.starts_with("http://old/media/dp/stream/"));
         library.wake_altmount_sweeps().await;
         library.sweep_altmount(&cancel).await;
         library.wake_altmount_sweeps().await;
