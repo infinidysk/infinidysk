@@ -2813,7 +2813,14 @@ async fn repair_restores_a_sliced_file_and_its_plaintext() {
 }
 
 #[tokio::test]
-async fn worker_refuses_releases_over_16_gb_without_reading_from_providers() {
+async fn worker_checks_the_16_gb_limit_before_discovery_only_for_repair() {
+    // The data accounts for 15,999,999,999 bytes. Parity determines admission.
+    worker_size_case(2, false).await;
+    worker_size_case(1, false).await;
+    worker_size_case(2, true).await;
+}
+
+async fn worker_size_case(parity_bytes: u32, verify_only: bool) {
     use std::time::Duration;
 
     use infinidysk_core::{FileMeta, ItemKind, NzbFile, Segment, Segments, blob};
@@ -2824,30 +2831,31 @@ async fn worker_refuses_releases_over_16_gb_without_reading_from_providers() {
 
     let f = Fixture::new().await;
     let index = post("oversized-index", "set.par2", b"PAR2\0PKT", 8);
-    // 2,000 x 8 MB + 1 byte = 16,000,000,001 bytes across the NZB's listed articles.
+    let index_id = index[0].message_id.clone();
+    let size = |i| 8_000_000 - u32::from(i == 2_000);
     let mut segments_xml = String::new();
     for i in 1..=2_000u32 {
         use std::fmt::Write as _;
         let _ = write!(
             segments_xml,
-            "<segment bytes=\"8000000\" number=\"{i}\">big-{i}@test</segment>"
+            "<segment bytes=\"{}\" number=\"{i}\">big-{i}@test</segment>",
+            size(i)
         );
     }
     let xml = format!(
         "<nzb>\
          <file subject=\"big.bin\"><segments>{segments_xml}</segments></file>\
          <file subject=\"set.par2\"><segments>\
-         <segment bytes=\"1\" number=\"1\">{}</segment>\
+         <segment bytes=\"{parity_bytes}\" number=\"1\">{index_id}</segment>\
          </segments></file>\
-         </nzb>",
-        index[0].message_id
+         </nzb>"
     );
     let meta = FileMeta::Nzb(NzbFile {
         segments: Segments {
-            items: (1..=2_000)
+            items: (1..=2_000u32)
                 .map(|i| Segment {
                     id: format!("big-{i}@test"),
-                    size: 8_000_000,
+                    size: size(i),
                     fallbacks: Vec::new(),
                 })
                 .collect(),
@@ -2862,7 +2870,7 @@ async fn worker_refuses_releases_over_16_gb_without_reading_from_providers() {
     let (nzb, meta_id) = (BlobId::new(), BlobId::new());
     item.nzb_blob = Some(nzb);
     item.meta_blob = Some(meta_id);
-    item.size = Some(16_000_000_000);
+    item.size = Some(15_999_999_999);
     f.db.insert(
         &[item.clone()],
         &[
@@ -2914,32 +2922,41 @@ async fn worker_refuses_releases_over_16_gb_without_reading_from_providers() {
     let publisher = Publisher::new(Arc::clone(&repairs), vfs).unwrap();
     let (_arr_tx, arr) = watch::channel(vec![]);
     let (_settings_tx, settings) = watch::channel(infinidysk_health::Settings::default());
-    let health =
-        infinidysk_health::Health::new(f.db.clone(), Arc::clone(&client), arr, settings).unwrap();
-
-    f.db.request_par2(Owner::Item(item.id), false, 0)
+    let health = Arc::new(
+        infinidysk_health::Health::new(f.db.clone(), Arc::clone(&client), arr, settings).unwrap(),
+    );
+    let owner = Owner::Item(item.id);
+    f.db.request_par2(owner, verify_only, 0)
         .await
         .unwrap()
         .unwrap();
     let job = f.db.claim_par2(1).await.unwrap().unwrap();
-    let error = repairs
-        .perform(
-            &client,
-            &publisher,
-            &health,
-            &job,
-            &tokio_util::sync::CancellationToken::new(),
-            &worker::Progress::default(),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        error.downcast_ref::<worker::Unavailable>().is_some(),
-        "oversized release must be terminal: {error:?}"
-    );
-    assert!(error.to_string().contains("16 GB release size"), "{error}");
-    assert_eq!(server.body_commands(), 0);
-    assert_eq!(server.stat_commands(), 0);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        repairs.attempt(&client, &publisher, &health, &job, &cancel),
+    )
+    .await
+    .unwrap();
+    let saved = f.db.par2_result(owner, verify_only).await.unwrap().unwrap();
+    if verify_only {
+        assert!(server.stat_commands() > 0, "{saved:?}");
+        assert_eq!(saved.outcome, infinidysk_db::repair_jobs::DAMAGED);
+    } else if parity_bytes == 1 {
+        assert!(server.body_counts().contains_key(&index_id), "{saved:?}");
+        // The stub index is deliberately incomplete. Discovery really did start.
+        assert!(saved.reason.contains("Discovering PAR2 files"), "{saved:?}");
+    } else {
+        assert_eq!((saved.state, saved.attempts, saved.outcome), (5, 1, 0));
+        assert_eq!(saved.next_at, saved.updated_at);
+        assert_eq!((saved.transferred_bytes, saved.stored_bytes), (0, 0));
+        assert_eq!(server.peak_connections(), 0);
+        assert_eq!(server.body_commands(), 0);
+        assert_eq!(server.stat_commands(), 0);
+        assert_eq!(f.db.repair_files(None).await.unwrap(), []);
+        assert!(saved.reason.contains("16 GB release size"), "{saved:?}");
+        assert!(saved.reason.contains("Checking original NZB"), "{saved:?}");
+    }
     drop(publisher);
     drop(repairs);
     drop(client);
