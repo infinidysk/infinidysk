@@ -34,6 +34,8 @@ use crate::app::Boot;
 pub const BOOT_FILE: &str = "database.toml";
 pub const DEFAULT_SQLITE: &str = "infinidysk.sqlite";
 pub const PRE_POSTGRES: &str = "infinidysk.sqlite.pre-postgres";
+// Keep the missing-boot-file safeguard after an operator deletes the SQLite copy.
+const RETIRED: &str = "infinidysk.sqlite.pre-postgres.retired";
 
 const HEADER: &str =
     "# Written by infinidysk. INFINIDYSK_DATABASE_URL, when set, overrides this file.\n";
@@ -165,11 +167,11 @@ pub enum Source {
 }
 
 /// `INFINIDYSK_DATABASE_URL`, else the boot file's URL, else the default SQLite file.
-/// Refuses to start empty when a switch left only the renamed SQLite file behind.
+/// Refuses to start empty after a switch, even if the SQLite copy was deleted.
 ///
 /// # Errors
 ///
-/// Only the renamed SQLite file is left.
+/// A switch has no database selection or the config folder cannot be checked.
 pub fn choose(
     env_url: Option<String>,
     file: &BootFile,
@@ -182,12 +184,22 @@ pub fn choose(
         return Ok((url.clone(), Source::BootFile));
     }
     let sqlite = config.join(DEFAULT_SQLITE);
-    if !sqlite.exists() && config.join(PRE_POSTGRES).exists() {
-        bail!(
-            "This install moved to PostgreSQL, but {} is missing. Restore it, \
-             or rename {PRE_POSTGRES} to {DEFAULT_SQLITE} to go back to SQLite.",
-            config.join(BOOT_FILE).display()
-        );
+    if !sqlite.try_exists()? {
+        let path = config.join(BOOT_FILE);
+        if config.join(PRE_POSTGRES).try_exists()? {
+            bail!(
+                "This install moved to PostgreSQL, but {} is missing. Restore it, \
+                 or rename {PRE_POSTGRES} to {DEFAULT_SQLITE} to go back to SQLite.",
+                path.display()
+            );
+        }
+        if config.join(RETIRED).try_exists()? {
+            bail!(
+                "This install moved to PostgreSQL and the SQLite copy was deleted. \
+                 Restore {} before starting infinidysk.",
+                path.display()
+            );
+        }
     }
     Ok((crate::app::sqlite_url(&sqlite), Source::Default))
 }
@@ -771,6 +783,7 @@ impl Migrator {
                 .clone()
                 .or_else(|| status.migration.as_ref().map(|(_, target)| target.clone())),
             migration,
+            rollback: None,
         }
     }
 
@@ -1043,6 +1056,116 @@ async fn reconcile(
     Ok(was_cutover.then(|| "change capture was interrupted; copying again".to_owned()))
 }
 
+impl Migrator {
+    /// Runs on a blocking thread. A failed or partial rename can leave two
+    /// databases or separate a WAL from its database. Leave those to the operator.
+    fn rollback(&self) -> Option<SqliteRollback> {
+        if self.source == Source::Env || !self.db.is_postgres() {
+            return None;
+        }
+        let blocked = |reason: &str| {
+            Some(SqliteRollback::Blocked {
+                reason: reason.to_owned(),
+            })
+        };
+        let meta = match fs::symlink_metadata(self.config.join(PRE_POSTGRES)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Ok(meta) if meta.is_file() && meta.nlink() == 1 => meta,
+            _ => {
+                return blocked(
+                    "Check the saved SQLite file and its permissions before deleting it.",
+                );
+            }
+        };
+        for name in [DEFAULT_SQLITE, PRE_POSTGRES] {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                if name == PRE_POSTGRES && suffix.is_empty() {
+                    continue;
+                }
+                let path = self.config.join(format!("{name}{suffix}"));
+                if !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+                {
+                    return blocked(
+                        "Check the SQLite files in the config folder. Another database or a journal may still be present.",
+                    );
+                }
+            }
+        }
+        // The boot file normally holds one URL. Don't try to parse an arbitrary
+        // replacement on a settings read or while confirming deletion.
+        let boot = self.config.join(BOOT_FILE);
+        if !matches!(fs::symlink_metadata(boot), Ok(meta) if meta.is_file() && meta.len() <= 1_000_000)
+            || !matches!(BootFile::load(&self.config), Ok(saved) if saved.migration.is_none()
+                && saved.url.is_some() && saved.url == self.file.blocking_lock().url)
+        {
+            return blocked(
+                "Restore database.toml for the current PostgreSQL database before deleting the SQLite copy.",
+            );
+        }
+        Some(SqliteRollback::Ready {
+            revision: format!(
+                "{}-{}-{}-{}-{}",
+                meta.dev(),
+                meta.ino(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+                meta.len()
+            ),
+            size_bytes: meta.len(),
+        })
+    }
+
+    fn delete_rollback(&self, revision: &str) -> Result<(), Fail> {
+        let _control = self.control.blocking_lock();
+        let check = || match self.rollback() {
+            Some(SqliteRollback::Ready {
+                revision: current, ..
+            }) if current == revision => Ok(()),
+            Some(SqliteRollback::Blocked { reason }) => Err(Fail::Conflict(reason)),
+            _ => Err(Fail::Conflict(
+                "The SQLite copy changed or is no longer available. Refresh the page.".to_owned(),
+            )),
+        };
+        check()?;
+        let dir = &self.config;
+        let marker = dir.join(RETIRED);
+        // Make the replacement startup guard durable before unlinking the old one.
+        // A failed sync or unlink can leave a marker beside the copy. Allow a retry.
+        let guard = || -> io::Result<()> {
+            match File::create_new(&marker) {
+                Ok(file) => file.sync_all()?,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&marker)?;
+                    if !meta.is_file() || meta.nlink() != 1 || meta.len() != 0 {
+                        return Err(e);
+                    }
+                    File::open(&marker)?.sync_all()?;
+                }
+                Err(e) => return Err(e),
+            }
+            sync_dir(dir)
+        };
+        guard().map_err(|error| {
+            warn!(reason = %error, "could not save the PostgreSQL startup marker");
+            Fail::Failed(
+                "Could not save the PostgreSQL startup marker. The SQLite copy was kept."
+                    .to_owned(),
+            )
+        })?;
+        check()?;
+        fs::remove_file(dir.join(PRE_POSTGRES)).map_err(|error| {
+            warn!(reason = %error, "could not delete the SQLite copy");
+            Fail::Failed(
+                "Could not delete the SQLite copy. Check the config folder permissions.".to_owned(),
+            )
+        })?;
+        sync_dir(dir).map_err(|error| {
+            warn!(reason = %error, "could not sync the config folder after deleting the SQLite copy");
+            Fail::Failed("The SQLite copy was deleted but the change may not survive a restart.".to_owned())
+        })
+    }
+}
+
 /// Renames `infinidysk.sqlite` and its `-wal` / `-shm` files to `…pre-postgres`. Only warns.
 fn retire(dir: &Path) {
     for suffix in ["", "-wal", "-shm"] {
@@ -1292,6 +1415,15 @@ pub struct DatabaseView {
     /// `user@host:port/database` of the PostgreSQL database in use or being copied to.
     target: Option<String>,
     migration: Option<MigrationView>,
+    /// SQLite copy saved by a completed switch to PostgreSQL.
+    rollback: Option<SqliteRollback>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SqliteRollback {
+    Ready { revision: String, size_bytes: u64 },
+    Blocked { reason: String },
 }
 
 #[derive(Serialize, ToSchema)]
@@ -1361,8 +1493,31 @@ pub struct CutoverProgress {
 /// Which database runs, and any move to PostgreSQL.
 #[utoipa::path(get, path = "/api/v1/database", tag = "database",
     responses((status = 200, body = DatabaseView)))]
-pub async fn get_database(State(admin): State<Arc<Admin>>) -> Json<DatabaseView> {
-    Json(admin.database.view())
+pub async fn get_database(State(admin): State<Arc<Admin>>) -> Result<Json<DatabaseView>, Fail> {
+    let mut view = admin.database.view();
+    if admin.database.db.is_postgres() && !view.env_managed {
+        let database = Arc::clone(&admin.database);
+        view.rollback = tokio::task::spawn_blocking(move || database.rollback())
+            .await
+            .map_err(|_| Fail::Internal)?;
+    }
+    Ok(Json(view))
+}
+
+/// Deletes the saved SQLite copy only if it still matches the operator's selection.
+#[utoipa::path(delete, path = "/api/v1/database/rollback/{revision}", tag = "database",
+    params(("revision" = String, Path)),
+    responses((status = 204, description = "Deleted"), (status = 409, body = ApiError),
+        (status = 500, body = ApiError)))]
+pub async fn delete_rollback(
+    State(admin): State<Arc<Admin>>,
+    axum::extract::Path(revision): axum::extract::Path<String>,
+) -> Result<StatusCode, Fail> {
+    let database = Arc::clone(&admin.database);
+    tokio::task::spawn_blocking(move || database.delete_rollback(&revision))
+        .await
+        .map_err(|_| Fail::Internal)??;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Connects to a PostgreSQL database and says whether infinidysk can move to it. Read-only.
@@ -2504,6 +2659,91 @@ mod tests {
         let (_, url, source) = select(None, &dir.0).expect("select");
         assert_eq!(url, pg.url);
         assert_eq!(source, Source::BootFile);
+        pg.drop().await;
+    }
+
+    #[tokio::test]
+    async fn delete_only_the_confirmed_sqlite_copy_and_keep_the_startup_guard() {
+        let Some(pg) = Pg::create().await else {
+            return;
+        };
+        let dir = Dir::new();
+        let mut boot = boot(&dir.0);
+        let db = sqlite(&dir.0).await;
+        copy_to(&db, &pg).await;
+        request(&db, &dir.0, &pg.url, MigrationState::Cutover).await;
+        let switched = cut(db, &boot, &dir.0, short()).await.expect("switch");
+        let migrator = Migrator::new(
+            switched.db.clone(),
+            &boot,
+            &dir.0,
+            switched.file.clone(),
+            short(),
+            None,
+        );
+        boot.database_source = Source::Env;
+        let env = Migrator::new(
+            switched.db.clone(),
+            &boot,
+            &dir.0,
+            switched.file.clone(),
+            short(),
+            None,
+        );
+        tokio::task::spawn_blocking(move || {
+            let dir = &migrator.config;
+            let Some(SqliteRollback::Ready {
+                revision,
+                size_bytes,
+            }) = migrator.rollback()
+            else {
+                panic!("expected a saved SQLite copy");
+            };
+            assert!(size_bytes > 0);
+            let refused = |m: &Migrator, revision| {
+                assert!(matches!(
+                    m.delete_rollback(revision),
+                    Err(Fail::Conflict(_))
+                ));
+                assert!(renamed(dir));
+            };
+            refused(&env, &revision);
+            refused(&migrator, "old-copy");
+            let wal = dir.join(format!("{PRE_POSTGRES}-wal"));
+            fs::write(&wal, b"").expect("wal");
+            refused(&migrator, &revision);
+            fs::remove_file(wal).expect("remove wal");
+            let boot_file = dir.join(BOOT_FILE);
+            fs::remove_file(&boot_file).expect("remove settings");
+            refused(&migrator, &revision);
+            switched.file.save(dir, owner()).expect("restore settings");
+            let undo = crate::backup::boot::Paths {
+                live: dir.join(DEFAULT_SQLITE),
+            }
+            .undo();
+            fs::write(&undo, b"undo").expect("undo");
+            fail_next_dir_sync();
+            assert!(matches!(
+                migrator.delete_rollback(&revision),
+                Err(Fail::Failed(_))
+            ));
+            assert!(renamed(dir));
+            assert!(migrator.delete_rollback(&revision).is_ok());
+            assert!(!renamed(dir));
+            assert_eq!(fs::read(undo).expect("undo"), b"undo");
+            assert_eq!(select(None, dir).expect("restart").2, Source::BootFile);
+            fs::remove_file(boot_file).expect("lose settings");
+            let Err(error) = select(None, dir) else {
+                panic!("started empty")
+            };
+            assert!(error.to_string().contains(BOOT_FILE));
+            assert!(!error.to_string().contains("rename"));
+            fs::write(dir.join(DEFAULT_SQLITE), b"restored").expect("restore SQLite");
+            assert_eq!(select(None, dir).expect("restored").2, Source::Default);
+        })
+        .await
+        .expect("check rollback");
+        switched.db.close().await;
         pg.drop().await;
     }
 
