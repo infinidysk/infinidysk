@@ -934,7 +934,12 @@ async fn the_first_tick_checks_a_restored_strm_before_retiring_its_key() {
     assert_eq!(saved.len(), 1);
     assert_eq!(saved[0].rewritten_ms, None);
 
-    // An unreadable one keeps every replaced key.
+    // An unreadable one keeps every replaced key, not only the first.
+    keys.push(PreviousKey {
+        key: "older".to_owned(),
+        ..keys[0].clone()
+    });
+    f.library.publish_keys(&keys);
     let parked = f.root.join("restored");
     std::fs::rename(&target, &parked).unwrap();
     std::os::unix::fs::symlink(&parked, &target).unwrap();
@@ -943,8 +948,8 @@ async fn the_first_tick_checks_a_restored_strm_before_retiring_its_key() {
         .await
         .expect("checking a journaled STRM waited on an unrelated folder");
     let saved: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
-    assert_eq!(saved.len(), 1);
-    assert_eq!(saved[0].rewritten_ms, None);
+    assert_eq!(saved.len(), 2);
+    assert!(saved.iter().all(|k| k.rewritten_ms.is_none()));
 
     // The same unresolved Arr conflict must not pin a key after a rewrite.
     // Only journaled targets count: an old-key STRM elsewhere in the
