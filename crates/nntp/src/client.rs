@@ -1280,7 +1280,7 @@ impl Client {
                 .backbone
                 .as_deref()
                 .is_none_or(|b| !missed.contains(&b))
-                && !self.missing.contains(other.group(), message_id)
+                && !self.missing.peek(other.group(), message_id)
                 && !other.provider.pool.exhausted()
                 && !other.provider.pool.blocked()
                 && other.breaker.may_attempt(false)
