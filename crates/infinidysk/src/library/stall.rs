@@ -2127,11 +2127,10 @@ async fn the_live_check_names_the_key_that_signs_the_target() {
     let f = Fixture::new().await;
     let (path, text) = seed_old_strm(&f).await;
     let item = super::parse_strm(&text).unwrap().item;
-    {
-        let mut access = f.library.parts.dav.access.write().unwrap();
-        access.strm_key = Some("key".to_owned());
-        access.previous_strm = vec![("old".to_owned(), Arc::default())];
-    }
+    let current = f.library.settings().await.imports.strm_key.0;
+    let previous: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    f.library.publish_keys(&previous);
+    let old = &previous[0].key;
     let root = Root::below(std::slice::from_ref(&f.tv), &path).unwrap();
     let pointer = Pointer::Strm(text);
     let check = |keys: &[&str]| {
@@ -2152,37 +2151,10 @@ async fn the_live_check_names_the_key_that_signs_the_target() {
         )
         .unwrap()
     };
-    assert!(check(&["key", "old"]) == Check::PreviousKey(1));
+    assert!(check(&[&current, old]) == Check::PreviousKey(1));
     // The pass started while the replaced key was still the current one.
-    assert!(check(&["old"]) == Check::PreviousKey(0));
-    assert!(check(&["key"]) == Check::Different);
-    std::fs::write(
-        &path,
-        format!(
-            "http://x/view/{}?downloadKey={}",
-            item.ids_path(),
-            infinidysk_webdav::strm_key("key", &item.ids_path())
-        ),
-    )
-    .unwrap();
-    let current = Pointer::Strm(std::fs::read_to_string(&path).unwrap());
-    let pass = Known {
-        public_url: "http://x".to_owned(),
-        keys: vec!["key".to_owned()],
-        ..Known::default()
-    };
-    let url = "http://x".to_owned();
-    assert!(
-        plays_now(
-            &root,
-            &path,
-            &current,
-            item,
-            &f.library.parts.dav,
-            || url,
-            &pass
-        )
-        .unwrap()
-            == Check::Same
-    );
+    assert!(check(&[old]) == Check::PreviousKey(0));
+    assert!(check(&[&current]) == Check::Different);
+    std::fs::write(&path, f.strm(item).await).unwrap();
+    assert!(check(&[&current]) == Check::Same);
 }

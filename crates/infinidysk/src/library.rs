@@ -4371,7 +4371,7 @@ mod tests {
         let item = ItemId::new();
         let known = Known {
             mount_dirs: vec!["/mnt/old".to_owned(), "/mnt/new".to_owned()],
-            keys: vec!["key".to_owned()],
+            keys: vec![Uuid::new_v4().simple().to_string()],
             legacy: true,
             ..Known::default()
         };
@@ -4403,23 +4403,24 @@ mod tests {
         );
         assert_eq!(check(&link("c.mkv", &format!("/elsewhere/{ids}"))), None);
         let url = |key: &str| format!("http://h/view/{ids}?downloadKey={key}&extension=mkv");
-        let hmac = infinidysk_webdav::strm_key("key", &ids);
-        let legacy = infinidysk_webdav::legacy_strm_key("key", &ids);
+        let signing_key = &known.keys[0];
+        let hmac = infinidysk_webdav::strm_key(signing_key, &ids);
+        let legacy = infinidysk_webdav::legacy_strm_key(signing_key, &ids);
         assert_eq!(check(&file("d.strm", &url(&hmac))), Some((item, false)));
         assert_eq!(check(&file("e.strm", &url(&legacy))), Some((item, true)));
         assert_eq!(check(&file("f.strm", &url("forged"))), None);
         assert_eq!(check(&file("g.strm", &"x".repeat(9000))), None);
         assert_eq!(
-            rekey(&url(&legacy), "key").len(),
+            rekey(&url(&legacy), signing_key).len(),
             url(&legacy).len(),
             "a rewritten earlier-form STRM keeps its size"
         );
-        assert_eq!(rekey(&url(&legacy), "key"), url(&hmac));
+        assert_eq!(rekey(&url(&legacy), signing_key), url(&hmac));
         // A field spelled with encoding is rewritten in the plain spelling.
         let encoded = format!("%{:02X}{}", legacy.as_bytes()[0], &legacy[1..]);
         let spelled = format!("http://h/view/{ids}?download%4Bey={encoded}&extension=mkv");
         assert_eq!(check(&file("h.strm", &spelled)), Some((item, true)));
-        assert_eq!(rekey(&spelled, "key"), url(&hmac));
+        assert_eq!(rekey(&spelled, signing_key), url(&hmac));
         fs::remove_dir_all(dir).unwrap();
     }
 
