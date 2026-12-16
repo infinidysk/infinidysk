@@ -187,9 +187,9 @@ pub struct HealthStatus {
     /// only: [`Db::set_blocklisted`] stores it, and [`Db::set_health`] keeps the stored one
     /// while the file stays `repairing` and clears it otherwise.
     pub blocklisted: Option<Blocklisted>,
-    /// Revision of work that supersedes a running check. A playback report raises it
-    /// even when the same holes and recheck priority are already stored, as do
-    /// [`Db::request_repair`] and [`Db::restart_action_needed`]. Status writes compare it.
+    /// Revision of work that supersedes a running check. Playback reports, manual
+    /// repair requests, action resets, patch resets and PAR2 wake-ups advance it
+    /// even when the stored holes, priority and due time are unchanged.
     pub repair_request: i64,
 }
 
@@ -503,7 +503,7 @@ impl Db {
                        (health_state <> 3 OR EXISTS (SELECT 1 FROM media_probes \
                        WHERE item_id = $1 AND structural_hold <> 0)) THEN $2 ELSE suspect_since END \
                    WHERE id = $1 AND health_state IN (0, 1, 2, 3, 6) RETURNING health_state";
-        on!(self, pool => {
+        let updated = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             if matches!(self.pool, Pool::Postgres(_)) {
                 sqlx::query("SELECT id FROM items WHERE id = $1 FOR UPDATE")
@@ -517,11 +517,14 @@ impl Db {
                     .bind(id.0).execute(&mut *tx).await?;
             }
             tx.commit().await?;
+            state.is_some()
         });
         if metadata.is_some_and(|m| m.changed.is_some()) {
             self.blob_epoch.fetch_add(1, Ordering::Release);
         }
-        self.notify(Change::Health);
+        if updated {
+            self.notify(Change::Health);
+        }
         Ok(true)
     }
 
@@ -747,8 +750,8 @@ impl Db {
     /// A newer report, eviction or wake-up keeps its state and due time. Returns false
     /// without writing when one came in.
     ///
-    /// The retry date must still lie ahead. A wake-up writes the time it runs, so a
-    /// wake-up that wrote the same date has already passed it and must stay due.
+    /// A slow enqueue can outlast its retry date. A PAR2 wake advances the revision
+    /// even when it sets that exact date, so no clock comparison is needed.
     pub async fn reschedule_health(
         &self,
         id: ItemId,
@@ -761,7 +764,7 @@ impl Db {
                    recheck_requested = CASE WHEN recheck_requested = $6 THEN $7 \
                    ELSE recheck_requested END \
                    WHERE id = $1 AND repair_request = $3 AND health_state = $4 \
-                   AND next_health_check = $5 AND next_health_check > $8";
+                   AND next_health_check = $5";
         let changed = on!(self, pool => sqlx::query(sql)
             .bind(id.0)
             .bind(next_check)
@@ -770,7 +773,6 @@ impl Db {
             .bind(committed.next_check)
             .bind(Recheck::Deferred as i16)
             .bind(pending as i16)
-            .bind(now_ms())
             .execute(pool)
             .await?
             .rows_affected());

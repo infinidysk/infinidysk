@@ -261,7 +261,10 @@ impl Health {
         // A file that passes needs no repair, so the repair it had (none was asked for
         // since this check read the file) has ended.
         let passed = matches!(kept, Some(HealthResult::Healthy | HealthResult::Degraded));
-        let wants_par2 = kept == Some(HealthResult::Degraded) && self.par2 && settings.auto_repair;
+        let wants_par2 = kept == Some(HealthResult::Degraded)
+            && self.par2
+            && settings.auto_repair
+            && item.nzb_blob.is_some();
         // Analysis commits with the verdict. PAR2 admission follows it, so keep a
         // retry until admission succeeds even with routine checks off.
         let routine = next.next_check;
@@ -302,7 +305,9 @@ impl Health {
                 metadata: (blob_id, generation + i64::from(changed.is_some())),
             };
             let (date, retry) = match self.db.queue_repair(owner, now, Some(check)).await {
-                Ok(_) => (routine, Recheck::None),
+                Ok(Some(_)) => (routine, Recheck::None),
+                // The source or check changed. Leave its retry or newer wake-up intact.
+                Ok(None) => return Ok(()),
                 Err(infinidysk_db::Error::RepairQueueFull) => {
                     (Some(now_ms() + MINUTE_MS), Recheck::Deferred)
                 }

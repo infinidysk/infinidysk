@@ -1614,9 +1614,18 @@ async fn a_patch_reset_forgets_the_request_for_a_file_that_needed_action() {
         );
         assert_eq!(db.awaiting_user_action().await.unwrap(), 0);
         requested_then_gave_up().await;
+        // A check that already read the patch must not clear the eviction recheck.
+        let (_, mut late) = db.health(id).await.unwrap().unwrap();
+        late.state = HealthState::Healthy;
         assert_eq!(
             db.evict_patch(repair.id).await.unwrap(),
             [(id, fixture.file.path.clone())]
+        );
+        assert!(!db.set_health(id, &late, Recheck::User).await.unwrap());
+        let (_, reset) = db.health(id).await.unwrap().unwrap();
+        assert_eq!(
+            (reset.state, reset.recheck),
+            (HealthState::Unchecked, Recheck::User)
         );
         assert_eq!(db.awaiting_user_action().await.unwrap(), 0);
         fixture.close().await;

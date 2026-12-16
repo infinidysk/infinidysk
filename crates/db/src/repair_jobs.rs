@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::{
     DELETE_UNUSED_BLOB, Db, Error, Ordering, Pool, RELEASE_NZB, now_ms, on, release_nzb,
-    repair::{Owner, capture},
+    repair::{Owner, capture, supersede_check},
 };
 
 /// Pending (queued, running and deferred) jobs, checks and repairs together. A check
@@ -436,7 +436,8 @@ impl Db {
     pub async fn wake_par2(&self, nzb: BlobId, now: i64) -> Result<(), Error> {
         on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            sqlx::query("UPDATE items SET next_health_check = $2 WHERE nzb_blob = $1 AND kind <> 1")
+            sqlx::query(concat!("UPDATE items SET ", supersede_check!(),
+                ", next_health_check = $2 WHERE nzb_blob = $1 AND kind <> 1"))
                 .bind(nzb.0).bind(now).execute(&mut *tx).await?;
             sqlx::query("UPDATE queue SET retry_at = $2 WHERE nzb_blob = $1")
                 .bind(nzb.0).bind(now).execute(&mut *tx).await?;
@@ -491,7 +492,10 @@ impl Db {
             };
             // The owner and both blobs are locked through the enqueue.
             if let Some(check) = check {
-                let Owner::Item(item) = owner else { return Ok(None) };
+                let Owner::Item(item) = owner else {
+                    tx.rollback().await?;
+                    return Ok(None);
+                };
                 let revision: i64 = sqlx::query_scalar("SELECT repair_request FROM items WHERE id = $1")
                     .bind(item.0).fetch_one(&mut *tx).await?;
                 if revision != check.repair_request || source.metadata != Some(check.metadata) {

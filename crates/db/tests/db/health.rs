@@ -36,6 +36,7 @@ pub(super) async fn first_checks(db: &Db) {
     let mut broken = Item::child(&dir, "b.mp4", ItemKind::NzbFile).expect("valid");
     let meta = BlobId::new();
     broken.meta_blob = Some(meta);
+    broken.nzb_blob = Some(job.nzb_blob);
     let healthy = FirstCheck {
         status: HealthStatus {
             state: HealthState::Healthy,
@@ -184,21 +185,24 @@ pub(super) async fn first_checks(db: &Db) {
         (manual.recheck, manual.next_check),
         (Recheck::Deferred, Some(20))
     );
-    // A wake-up writes the time it runs. One that wrote the step's retry date has passed
-    // it, so the file stays due.
+    let degraded = HealthStatus {
+        state: HealthState::Degraded,
+        suspect_since: None,
+        ..manual
+    };
     assert!(
-        !db.reschedule_health(id, &manual, Some(99), Recheck::None)
+        db.set_health_recheck(id, &degraded, Recheck::Deferred, Recheck::Deferred)
             .await
-            .expect("reschedule after a wake-up")
+            .expect("commit degraded verdict")
     );
-    assert_eq!(
-        db.health(id).await.expect("query").expect("stored").1,
-        manual
-    );
+    // A slow enqueue may finish past its deadline. The retry still belongs
+    // to this step until a newer write supersedes it.
     let retry = now_ms() + 60_000;
-    db.postpone_health(id, retry, reported.repair_request)
-        .await
-        .expect("postpone with a retry ahead");
+    assert!(
+        db.reschedule_health(id, &degraded, Some(retry), Recheck::Deferred)
+            .await
+            .expect("back off after a slow enqueue")
+    );
     let (_, manual) = db.health(id).await.expect("query").expect("stored");
 
     // A restored schedule replaces only the retry date its step left. A newer write that
@@ -227,8 +231,21 @@ pub(super) async fn first_checks(db: &Db) {
             manual
         );
     }
+    // Simulate a wake at the exact retry timestamp, even if the scheduler's
+    // clock still reads an earlier time. The state and deadline stay identical.
+    db.wake_par2(job.nzb_blob, retry).await.expect("wake");
     assert!(
-        db.reschedule_health(id, &manual, Some(99), Recheck::None)
+        !db.reschedule_health(id, &manual, Some(99), Recheck::None)
+            .await
+            .expect("restore after wake")
+    );
+    let (_, woken) = db.health(id).await.expect("query").expect("stored");
+    assert_eq!(
+        (woken.next_check, woken.recheck),
+        (Some(retry), Recheck::Deferred)
+    );
+    assert!(
+        db.reschedule_health(id, &woken, Some(99), Recheck::None)
             .await
             .expect("reschedule current step")
     );
@@ -238,7 +255,7 @@ pub(super) async fn first_checks(db: &Db) {
         HealthStatus {
             next_check: Some(99),
             recheck: Recheck::None,
-            ..manual
+            ..woken
         }
     );
 }
