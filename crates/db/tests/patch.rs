@@ -1625,6 +1625,63 @@ async fn repeated_patch_resets_keep_the_arr_response_but_supersede_checks() {
     }
 }
 
+#[tokio::test]
+async fn playback_after_a_patch_reset_keeps_the_arr_acknowledgment_once() {
+    use infinidysk_db::{
+        Finish, HealthCheck, HealthResult, HealthState, Recheck, Repair, replacements::Admission,
+    };
+
+    for fixture in fixtures().await {
+        let (db, id) = (&fixture.db, fixture.file.id);
+        let patch = patch();
+        assert!(
+            db.publish_patches((), &fixture.source().await, slice::from_ref(&patch))
+                .await
+                .unwrap()
+        );
+        let arr = uuid::Uuid::now_v7();
+        assert!(db.request_repair(id, 1).await.unwrap());
+        let (_, mut response) = db.health(id).await.unwrap().unwrap();
+        let Admission::Allowed { attempt, .. } = db
+            .begin_replacement(id, &fixture.file.path, arr, "episode", &[1], true, 2)
+            .await
+            .unwrap()
+        else {
+            panic!("first replacement must be admitted");
+        };
+        db.evict_patch(patch.id).await.unwrap();
+        assert!(db.report_playback(id, None).await.unwrap());
+        let (_, reported) = db.health(id).await.unwrap().unwrap();
+        assert_eq!(reported.recheck, Recheck::Playback);
+
+        response.state = HealthState::Hidden;
+        let request = HealthCheck {
+            created_at: 3,
+            item_id: id,
+            path: fixture.file.path.clone(),
+            result: HealthResult::Missing,
+            repair: Repair::ReplacementRequested,
+            message: None,
+        };
+        let finish = Finish {
+            from_repair: true,
+            check: Some(&request),
+            replaced: Some((attempt, 3)),
+            ..Finish::default()
+        };
+        let accept = || db.finish_health(id, &response, response.recheck, Recheck::None, finish);
+        assert!(accept().await.unwrap());
+        assert!(!accept().await.unwrap());
+        assert_eq!(db.health(id).await.unwrap().unwrap().1, reported);
+        assert_eq!(
+            db.hiding_replacement(id, arr, 3).await.unwrap(),
+            Some(attempt)
+        );
+        assert_eq!(db.item_checks(id, 10).await.unwrap(), [request]);
+        fixture.close().await;
+    }
+}
+
 /// A patch reset starts a file that needed action over on its own, so the request the
 /// user made for it before no longer waits or shows.
 #[tokio::test]

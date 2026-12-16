@@ -471,9 +471,10 @@ impl Health {
     /// which the Arr calls before this can outlast: the request keeps its state and due
     /// time, and its repair runs next. That repair finds what this step left at the Arr
     /// (a queued or imported replacement, a deleted file) and goes on from there;
-    /// `attempt` stays unfinished for it, as after a restart. The history row commits
-    /// with the state, so it is written once, and the release is remembered once however
-    /// often it is rejected ([`Db::reject_release`]).
+    /// `attempt` stays unfinished for it, as after a restart. If playback took over
+    /// after a patch reset, the attempt and its history still commit once and
+    /// the file stays visible for the recheck. The release is remembered once
+    /// however often it is rejected ([`Db::reject_release`]).
     async fn hide(
         &self,
         item: &Item,
@@ -509,9 +510,9 @@ impl Health {
             .await?
         {
             self.count(REPAIRED);
-            tracing::info!(target: TARGET, path = %item.path, arr = %arr.name, "replacement requested; hiding the file");
+            tracing::info!(target: TARGET, path = %item.path, arr = %arr.name, "replacement requested");
         } else {
-            tracing::info!(target: TARGET, path = %item.path, arr = %arr.name, "a repair was requested while the Arr was asked for a replacement; it runs next");
+            tracing::debug!(target: TARGET, path = %item.path, arr = %arr.name, "newer health work superseded the replacement request");
         }
         Ok(())
     }

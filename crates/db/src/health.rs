@@ -564,6 +564,9 @@ impl Db {
     /// `finish` names. Patch resets keep the interrupted repair's revision until
     /// a step finishes or a newer request supersedes it. Only [`Finish::from_repair`]
     /// can use that revision. Checks always need the current revision.
+    /// If playback superseded the repair, an accepted Arr request still commits
+    /// its own attempt and history once. This returns true for that acknowledgment
+    /// while leaving the file visible and its playback recheck due.
     ///
     /// With [`Finish::ends_repair`], the file's unused grant is retired, so no later
     /// automatic repair uses it, and its unfinished attempts and pending fallbacks are
@@ -606,6 +609,13 @@ impl Db {
         let superseded = "UPDATE replacement_attempts \
                           SET requested_at = COALESCE(eligible_from, created_at), grab_wait = NULL \
                           WHERE item_id = $1 AND instance_id IS NOT NULL AND requested_at IS NULL";
+        // A playback report can take over an unchecked (0) file after a reset
+        // and make it suspect (3). A manual repair (4) resumes its own attempt.
+        let acknowledge = "UPDATE replacement_attempts SET requested_at = $2, fallback_pending = NULL \
+                           WHERE id = $1 AND item_id = $3 AND instance_id IS NOT NULL \
+                           AND (requested_at IS NULL OR fallback_pending IS NOT NULL) \
+                           AND EXISTS (SELECT 1 FROM items WHERE id = $3 AND health_state IN (0, 3) \
+                                       AND recheck_requested = $4)";
         let suspect_since = status
             .suspect_since
             .filter(|_| status.state == HealthState::Suspect);
@@ -644,6 +654,26 @@ impl Db {
                 && *request != status.repair_request
                 && !(from_repair && *interrupted == Some(status.repair_request))
             {
+                if from_repair
+                    && let (Some((attempt, at)), Some(row)) = (replaced, check)
+                    && row.item_id == id
+                    && row.repair == Repair::ReplacementRequested
+                    && sqlx::query(acknowledge)
+                        .bind(attempt)
+                        .bind(at)
+                        .bind(id.0)
+                        .bind(Recheck::Playback as i16)
+                        .execute(&mut *tx)
+                        .await?
+                        .rows_affected() == 1
+                {
+                    bind_health_check!(sqlx::query(INSERT_HEALTH_CHECK), row)
+                        .execute(&mut *tx)
+                        .await?;
+                    tx.commit().await?;
+                    self.notify(Change::Health);
+                    return Ok(true);
+                }
                 tx.rollback().await?;
                 return Ok(false);
             }
@@ -1175,7 +1205,7 @@ pub enum HealthResult {
 #[repr(i16)]
 pub enum Repair {
     None = 0,
-    /// An Arr accepted a replacement request; the item is hidden meanwhile.
+    /// An Arr accepted a replacement request.
     ReplacementRequested = 1,
     /// The replacement arrived and the item was deleted.
     Replaced = 2,
