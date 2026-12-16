@@ -2434,35 +2434,20 @@ async fn staging_and_cleanup_keep_the_union_of_cutover_and_undo_repairs() {
     let f = Fixture::new().await;
     let (repairs, vfs, reader) = delivery(&f).await;
     drop(reader);
-    let (old, used) = two_read_repairs(&f, &repairs).await;
+    let (old, _) = two_read_repairs(&f, &repairs).await;
     let cutover = f.root.join(crate::database::PRE_POSTGRES);
     let undo = f.root.join("data.sqlite.before-restore");
+    // Each snapshot is the sole remaining owner of a different repair.
+    f.db.evict_patch(f.patch.id).await.unwrap();
     f.db.backup_into(&cutover, || false).await.unwrap();
     f.db.evict_patch(old.id).await.unwrap();
+    f.publish().await;
     f.db.backup_into(&undo, || false).await.unwrap();
+    f.db.evict_patch(f.patch.id).await.unwrap();
     let cancel = tokio_util::sync::CancellationToken::new();
     let store = repairs.store(u64::MAX).unwrap();
     let mut next = f.patch.clone();
     next.id = PatchId::new();
-    let stage = |capacity| {
-        repairs.stage(
-            vec![(next.clone(), DATA.to_vec())],
-            BlobId::new(),
-            capacity,
-            &cancel,
-        )
-    };
-    // The oldest patch belongs only to the cutover copy. The other is shared.
-    let capacity = used + Store::charge(&next).unwrap() - 1;
-    assert!(
-        stage(capacity)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("rollback")
-    );
-    assert_eq!(store.used_bytes().unwrap(), used);
-    assert!(store.read(&next).is_err());
     assert_eq!(repairs.cleanup(&vfs, &cancel).await.unwrap(), 0);
 
     // A newer, disposable patch is the only safe candidate at capacity.
@@ -2487,7 +2472,15 @@ async fn staging_and_cleanup_keep_the_union_of_cutover_and_undo_repairs() {
     assert!(full.to_string().contains("rollback"));
     assert_eq!(store.read(&spare).unwrap().data.as_ref(), DATA);
     assert!(store.read(&next).is_err() && store.read(&extra).is_err());
-    let receipts = stage(store.used_bytes().unwrap()).await.unwrap();
+    let receipts = repairs
+        .stage(
+            vec![(next.clone(), DATA.to_vec())],
+            BlobId::new(),
+            store.used_bytes().unwrap(),
+            &cancel,
+        )
+        .await
+        .unwrap();
     assert!(store.read(&spare).is_err());
     for patch in [&old, &f.patch, &next] {
         assert_eq!(store.read(patch).unwrap().data.as_ref(), DATA);
@@ -2498,13 +2491,11 @@ async fn staging_and_cleanup_keep_the_union_of_cutover_and_undo_repairs() {
     assert!(store.read(&next).is_err());
     drop((store, repairs, vfs));
 
-    // Reopen the saved database against the same store, as on rollback.
-    let saved = Db::connect(&crate::app::sqlite_url(&cutover))
-        .await
-        .unwrap();
-    let client = Client::new([]);
-    let service = install(&client, saved.clone(), f.root.join("repairs"));
-    for article in ["stale@loopback", "repair@loopback"] {
+    // Reopen each saved database against the same store, as on rollback.
+    for (path, article) in [(&cutover, "stale@loopback"), (&undo, "repair@loopback")] {
+        let saved = Db::connect(&crate::app::sqlite_url(path)).await.unwrap();
+        let client = Client::new([]);
+        let _service = install(&client, saved.clone(), f.root.join("repairs"));
         assert_eq!(
             client
                 .repaired(article, None)
@@ -2515,11 +2506,9 @@ async fn staging_and_cleanup_keep_the_union_of_cutover_and_undo_repairs() {
                 .as_ref(),
             DATA
         );
+        saved.close().await;
     }
-    saved.close().await;
-    drop((service, client));
     std::fs::remove_file(cutover).unwrap();
-    f.db.evict_patch(f.patch.id).await.unwrap();
     let (repairs, vfs, reader) = delivery(&f).await;
     drop(reader);
     assert_eq!(repairs.cleanup(&vfs, &cancel).await.unwrap(), 1);
