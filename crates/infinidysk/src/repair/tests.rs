@@ -2534,6 +2534,22 @@ async fn staging_and_cleanup_keep_the_union_of_cutover_and_undo_repairs() {
 }
 
 #[tokio::test]
+#[cfg(target_os = "linux")]
+async fn missing_rollback_copy_requires_a_durable_directory() {
+    let f = Fixture::new().await;
+    let client = Client::new([]);
+    // procfs allows a lookup but rejects directory fsync. No files are written.
+    let repairs = install(&client, f.db.clone(), "/proc/self/repairs".into());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let error = repairs.rollback_patches(&cancel).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    f.close().await;
+}
+
+#[tokio::test]
 async fn rollback_scan_never_migrates_an_old_catalog_or_ignores_a_journal() {
     use sqlx::{ConnectOptions as _, Connection as _, sqlite::SqliteConnectOptions};
     let f = Fixture::new().await;
