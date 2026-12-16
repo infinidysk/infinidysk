@@ -2357,7 +2357,7 @@ async fn replacing_a_damaged_repair_evicts_nothing_for_its_own_bytes() {
 }
 
 #[tokio::test]
-async fn staging_keeps_every_repair_while_an_older_database_is_retained() {
+async fn staging_keeps_every_repair_when_the_rollback_database_is_unreadable() {
     let f = Fixture::new().await;
     let client = Client::new([]);
     let repairs = install(&client, f.db.clone(), f.root.join("repairs"));
@@ -2385,6 +2385,208 @@ async fn staging_keeps_every_repair_while_an_older_database_is_retained() {
         [stale]
     );
     drop((store, repairs));
+    f.close().await;
+}
+
+#[tokio::test]
+async fn failed_staging_with_an_empty_undo_copy_keeps_live_repairs() {
+    let f = Fixture::new().await;
+    let client = Client::new([]);
+    let repairs = install(&client, f.db.clone(), f.root.join("repairs"));
+    // Both live repairs arrived after the snapshot. Neither is in its catalog.
+    f.db.backup_into(&f.root.join("data.sqlite.before-restore"), || false)
+        .await
+        .unwrap();
+    let (old, used) = two_read_repairs(&f, &repairs).await;
+    let store = repairs.store(u64::MAX).unwrap();
+    let mut next = f.patch.clone();
+    next.id = PatchId::new();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let stage = |capacity| {
+        repairs.stage(
+            vec![(next.clone(), vec![0; DATA.len()])],
+            BlobId::new(),
+            capacity,
+            &cancel,
+        )
+    };
+
+    // A newer unreferenced file can make room. Fail the write after eviction.
+    let mut spare = f.patch.clone();
+    spare.id = PatchId::new();
+    drop(store.write(&spare, DATA, || false).unwrap());
+    let error = stage(store.used_bytes().unwrap()).await.unwrap_err();
+    assert!(error.to_string().contains("payload checksum"), "{error:#}");
+    assert_eq!(store.read(&old).unwrap().data.as_ref(), DATA);
+    assert_eq!(f.db.article_repairs("stale@loopback").await.unwrap(), [old]);
+    assert!(store.read(&spare).is_err());
+    // Only live files remain. Refuse the whole batch before attempting the write.
+    let error = stage(used).await.unwrap_err();
+    assert!(error.to_string().contains("rollback"), "{error:#}");
+    assert_eq!(store.used_bytes().unwrap(), used);
+    assert_eq!(store.read(&f.patch).unwrap().data.as_ref(), DATA);
+    drop((store, repairs));
+    f.close().await;
+}
+
+#[tokio::test]
+async fn staging_and_cleanup_keep_the_union_of_cutover_and_undo_repairs() {
+    let f = Fixture::new().await;
+    let (repairs, vfs, reader) = delivery(&f).await;
+    drop(reader);
+    let (old, used) = two_read_repairs(&f, &repairs).await;
+    let cutover = f.root.join(crate::database::PRE_POSTGRES);
+    let undo = f.root.join("data.sqlite.before-restore");
+    f.db.backup_into(&cutover, || false).await.unwrap();
+    f.db.evict_patch(old.id).await.unwrap();
+    f.db.backup_into(&undo, || false).await.unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let store = repairs.store(u64::MAX).unwrap();
+    let mut next = f.patch.clone();
+    next.id = PatchId::new();
+    let stage = |capacity| {
+        repairs.stage(
+            vec![(next.clone(), DATA.to_vec())],
+            BlobId::new(),
+            capacity,
+            &cancel,
+        )
+    };
+    // The oldest patch belongs only to the cutover copy. The other is shared.
+    let capacity = used + Store::charge(&next).unwrap() - 1;
+    assert!(
+        stage(capacity)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("rollback")
+    );
+    assert_eq!(store.used_bytes().unwrap(), used);
+    assert!(store.read(&next).is_err());
+    assert_eq!(repairs.cleanup(&vfs, &cancel).await.unwrap(), 0);
+
+    // A newer, disposable patch is the only safe candidate at capacity.
+    let mut spare = f.patch.clone();
+    spare.id = PatchId::new();
+    drop(store.write(&spare, DATA, || false).unwrap());
+    // Evicting the spare alone cannot fit both articles. Leave it in place.
+    let mut extra = next.clone();
+    extra.id = PatchId::new();
+    let full = repairs
+        .stage(
+            vec![
+                (next.clone(), DATA.to_vec()),
+                (extra.clone(), DATA.to_vec()),
+            ],
+            BlobId::new(),
+            store.used_bytes().unwrap(),
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+    assert!(full.to_string().contains("rollback"));
+    assert_eq!(store.read(&spare).unwrap().data.as_ref(), DATA);
+    assert!(store.read(&next).is_err() && store.read(&extra).is_err());
+    let receipts = stage(store.used_bytes().unwrap()).await.unwrap();
+    assert!(store.read(&spare).is_err());
+    for patch in [&old, &f.patch, &next] {
+        assert_eq!(store.read(patch).unwrap().data.as_ref(), DATA);
+    }
+    assert_eq!(repairs.cleanup(&vfs, &cancel).await.unwrap(), 0);
+    drop(receipts);
+    assert_eq!(repairs.cleanup(&vfs, &cancel).await.unwrap(), 1);
+    assert!(store.read(&next).is_err());
+    drop((store, repairs, vfs));
+
+    // Reopen the saved database against the same store, as on rollback.
+    let saved = Db::connect(&crate::app::sqlite_url(&cutover))
+        .await
+        .unwrap();
+    let client = Client::new([]);
+    let service = install(&client, saved.clone(), f.root.join("repairs"));
+    for article in ["stale@loopback", "repair@loopback"] {
+        assert_eq!(
+            client
+                .repaired(article, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .data
+                .as_ref(),
+            DATA
+        );
+    }
+    saved.close().await;
+    drop((service, client));
+    std::fs::remove_file(cutover).unwrap();
+    f.db.evict_patch(f.patch.id).await.unwrap();
+    let (repairs, vfs, reader) = delivery(&f).await;
+    drop(reader);
+    assert_eq!(repairs.cleanup(&vfs, &cancel).await.unwrap(), 1);
+    let store = repairs.store(u64::MAX).unwrap();
+    assert!(store.read(&old).is_err());
+    assert_eq!(store.read(&f.patch).unwrap().data.as_ref(), DATA);
+    std::fs::remove_file(undo).unwrap();
+    assert_eq!(repairs.cleanup(&vfs, &cancel).await.unwrap(), 1);
+    assert_eq!(store.used_bytes().unwrap(), 0);
+    drop((store, repairs, vfs));
+    f.close().await;
+}
+
+#[tokio::test]
+async fn rollback_scan_never_migrates_an_old_catalog_or_ignores_a_journal() {
+    use sqlx::{ConnectOptions as _, Connection as _, sqlite::SqliteConnectOptions};
+    let f = Fixture::new().await;
+    let (repairs, vfs, reader) = delivery(&f).await;
+    drop(reader);
+    let path = f.root.join(crate::database::PRE_POSTGRES);
+    let options = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true);
+    let mut conn = options.connect().await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE _sqlx_migrations(version INTEGER, success BOOLEAN);
+                   INSERT INTO _sqlx_migrations VALUES(9, true);",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    for suffix in ["-wal", "-journal"] {
+        let sidecar = f
+            .root
+            .join(format!("{}{suffix}", crate::database::PRE_POSTGRES));
+        std::fs::write(&sidecar, b"pending").unwrap();
+        assert_eq!(repairs.cleanup(&vfs, &cancel).await.unwrap(), 0);
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"pending");
+        std::fs::remove_file(sidecar).unwrap();
+    }
+    assert_eq!(
+        repairs.rollback_patches(&cancel).await.unwrap(),
+        Some(vec![])
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    // The same missing table on a newer schema, or a malformed ID among
+    // valid ones, makes the entire snapshot unreliable.
+    for change in [
+        "INSERT INTO _sqlx_migrations VALUES(10, true);",
+        "CREATE TABLE repair_patches(id BLOB); INSERT INTO repair_patches VALUES(zeroblob(16)), (zeroblob(17));",
+    ] {
+        let mut conn = options.connect().await.unwrap();
+        sqlx::raw_sql(change).execute(&mut conn).await.unwrap();
+        conn.close().await.unwrap();
+        assert_eq!(repairs.cleanup(&vfs, &cancel).await.unwrap(), 0);
+    }
+    std::fs::write(&path, before).unwrap();
+    assert_eq!(repairs.cleanup(&vfs, &cancel).await.unwrap(), 1);
+    assert!(
+        !f.root
+            .join(format!("{}-shm", crate::database::PRE_POSTGRES))
+            .exists()
+    );
+    drop((repairs, vfs));
     f.close().await;
 }
 
