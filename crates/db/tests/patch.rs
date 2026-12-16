@@ -1318,6 +1318,7 @@ async fn additive_migration_keeps_existing_files_and_starts_their_generation_at_
             ALTER TABLE blobs DROP COLUMN generation;
             ALTER TABLE items DROP COLUMN blocklist_arr;
             ALTER TABLE items DROP COLUMN blocklist_since;
+            ALTER TABLE items DROP COLUMN reset_repair_request;
             ALTER TABLE items DROP COLUMN repair_request;
             ALTER TABLE items DROP COLUMN last_read_at;
             DROP INDEX items_user_action;
