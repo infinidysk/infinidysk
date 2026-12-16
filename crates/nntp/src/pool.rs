@@ -630,6 +630,9 @@ pub(crate) struct FetchGuard<'a> {
     /// Playback stall guard paired with `defer_if_demoted` (only set when an eligible
     /// non-demoted same-priority peer can be tried before falling back here).
     pub(crate) stall: Option<(&'a Arc<StallGuard>, bool)>,
+    /// Live readiness probe for deferring a blocking permit wait onto an untried,
+    /// non-demoted same-priority peer that can admit the read right now.
+    pub(crate) peer_ready: Option<&'a (dyn Fn() -> bool + Sync)>,
 }
 
 /// Outcome of [`Pool::fetch_guarded`] when coordinated with a circuit [`Breaker`] and
@@ -1440,14 +1443,13 @@ impl Pool {
             let watch_breaker = guard
                 .filter(|g| !g.force && !attempt.as_ref().is_some_and(Attempt::is_probe))
                 .map(|g| g.breaker);
+            let not_probing = !attempt.as_ref().is_some_and(Attempt::is_probe)
+                && !stall_attempt.as_ref().is_some_and(StallAttempt::is_probe);
             let watch_stall = guard
                 .and_then(|g| g.stall)
-                .filter(|&(_, defer)| {
-                    defer
-                        && !attempt.as_ref().is_some_and(Attempt::is_probe)
-                        && !stall_attempt.as_ref().is_some_and(StallAttempt::is_probe)
-                })
+                .filter(|&(_, defer)| defer && not_probing)
                 .map(|(s, _)| s);
+            let peer_ready = guard.and_then(|g| g.peer_ready).filter(|_| not_probing);
             // A route change, circuit trip, or playback demotion wakes waiters parked in
             // admission so they move immediately onto healthy peers without holding permits.
             let waiting = Waiting::enter(tag.probe.as_ref(), provider);
@@ -1484,42 +1486,48 @@ impl Pool {
                 }
             };
             tokio::pin!(acquire);
+            let mut peer_check: Option<tokio::time::Instant> = None;
             let (download, shared_download) = loop {
                 let got = if let Some(deadline) = budget.sync() {
-                    let peer_deadline = watch_stall
+                    let peer_deadline = peer_ready
                         .and_then(|_| budget.peer_deadline(PEER_PERMIT_WAIT))
+                        .map(|base| peer_check.map_or(base, |next| next.max(base)))
                         .filter(|&peer| peer < deadline);
                     let until = peer_deadline.unwrap_or(deadline);
-                    match tokio::time::timeout_at(until, &mut acquire).await {
-                        Ok(outcome) => outcome,
-                        Err(_) => {
-                            let Some(current) = budget.sync() else {
-                                // Demoted to read-ahead while waiting.
-                                continue;
+                    if let Ok(outcome) = tokio::time::timeout_at(until, &mut acquire).await {
+                        outcome
+                    } else {
+                        let Some(current) = budget.sync() else {
+                            // Demoted to read-ahead while waiting.
+                            peer_check = None;
+                            continue;
+                        };
+                        let now = tokio::time::Instant::now();
+                        if now >= current {
+                            return match attempt {
+                                Some(attempt) => FetchOutcome::Finished(
+                                    Err(Failure::Request(Error::Unavailable)),
+                                    Some(attempt),
+                                ),
+                                None => {
+                                    FetchOutcome::Unattempted(Failure::Request(Error::Unavailable))
+                                }
                             };
-                            let now = tokio::time::Instant::now();
-                            if now >= current {
-                                return match attempt {
-                                    Some(attempt) => FetchOutcome::Finished(
-                                        Err(Failure::Request(Error::Unavailable)),
-                                        Some(attempt),
-                                    ),
-                                    None => FetchOutcome::Unattempted(Failure::Request(
-                                        Error::Unavailable,
-                                    )),
-                                };
-                            }
-                            if let Some(peer) =
-                                watch_stall.and_then(|_| budget.peer_deadline(PEER_PERMIT_WAIT))
-                                && now >= peer
-                            {
+                        }
+                        if let Some(check_ready) = peer_ready
+                            && let Some(base) = budget.peer_deadline(PEER_PERMIT_WAIT)
+                            && now >= peer_check.map_or(base, |next| next.max(base))
+                        {
+                            if check_ready() {
                                 return FetchOutcome::Deferred;
                             }
-                            // Re-promoted into a newer blocking interval with time left.
-                            continue;
+                            peer_check = Some(now + PEER_PERMIT_WAIT);
                         }
+                        // Re-promoted into a newer blocking interval, or every peer is also full.
+                        continue;
                     }
                 } else if let Some(demand) = budget.watch() {
+                    peer_check = None;
                     tokio::select! {
                         biased;
                         outcome = &mut acquire => outcome,

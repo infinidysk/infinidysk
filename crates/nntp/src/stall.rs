@@ -95,6 +95,7 @@ impl StallGuard {
                 state.probe_token = token;
                 token
             });
+            drop(state);
             (is_probe, probe)
         };
         if is_probe {
@@ -266,10 +267,8 @@ impl State {
                 // Prompt clean miss proves responsiveness while keeping the cooldown ladder.
                 *self = Self::clear(self.next_cooldown);
             }
-            StallOutcome::PromptMiss => {}
-            StallOutcome::Slow if probe => return self.demote(now),
-            StallOutcome::Slow => {}
-            StallOutcome::Timeout if probe => return self.demote(now),
+            StallOutcome::Slow | StallOutcome::Timeout if probe => return self.demote(now),
+            StallOutcome::PromptMiss | StallOutcome::Slow => {}
             StallOutcome::Timeout => {
                 if self
                     .last_stall

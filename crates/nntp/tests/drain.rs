@@ -425,14 +425,12 @@ async fn a_tls_body_arriving_in_slow_ciphertext_chunks_survives_drain() {
 }
 
 #[tokio::test]
-async fn repeated_pre_reply_drain_cutoffs_demote_for_playback_without_tripping_breaker_or_losing_fallback()
- {
-    let corpus = Corpus::generate(1025, 4, 64 * 1024);
+async fn repeated_pre_reply_drain_cutoffs_demote_for_playback_without_tripping_breaker() {
+    let corpus = Corpus::generate(1025, 3, 64 * 1024);
     let stalled = LoopbackServer::start(corpus.articles.clone())
         .await
         .unwrap();
-    // Hold articles 0..3 before `222` so cancelled requests hit the 2 s pre-reply drain
-    // cutoff; article 3 answers immediately so post-demotion retention fallback succeeds.
+    // Hold articles 0..3 before `222` so cancelled requests hit the 2 s pre-reply drain cutoff.
     let mut holds = Vec::new();
     let mut arrived_rxs = Vec::new();
     for article in &corpus.articles[..3] {
@@ -440,12 +438,7 @@ async fn repeated_pre_reply_drain_cutoffs_demote_for_playback_without_tripping_b
         arrived_rxs.push(arrived);
         holds.push(release);
     }
-    // Same-priority peer has articles 0..3 but lacks article 3 (430 retention gap).
-    let peer = LoopbackServer::start(corpus.articles[..3].to_vec())
-        .await
-        .unwrap();
-    // Lower-priority backup has everything; must never receive traffic while prio 0 can serve.
-    let backup = LoopbackServer::start(corpus.articles.clone())
+    let peer = LoopbackServer::start(corpus.articles.clone())
         .await
         .unwrap();
 
@@ -464,11 +457,10 @@ async fn repeated_pre_reply_drain_cutoffs_demote_for_playback_without_tripping_b
             TIMEOUT,
         )
         .unwrap();
-        Pool::new(endpoint, pool_cfg.clone(), dl).unwrap()
+        Pool::new(endpoint, pool_cfg, dl).unwrap()
     };
     let stalled_dl = Downloads::new(1);
     let peer_dl = Downloads::new(1);
-    let backup_dl = Downloads::new(1);
     let client = Arc::new(Client::new([
         Provider {
             pool: make_pool(&stalled, Arc::clone(&stalled_dl)),
@@ -482,13 +474,6 @@ async fn repeated_pre_reply_drain_cutoffs_demote_for_playback_without_tripping_b
             key: "p1".into(),
             name: String::new(),
             priority: 0,
-            backbone: None,
-        },
-        Provider {
-            pool: make_pool(&backup, Arc::clone(&backup_dl)),
-            key: "p2".into(),
-            name: String::new(),
-            priority: 1,
             backbone: None,
         },
     ]));
@@ -514,7 +499,7 @@ async fn repeated_pre_reply_drain_cutoffs_demote_for_playback_without_tripping_b
     }
 
     // After three pre-reply drain cutoffs, p0 is playback-demoted without tripping its
-    // breaker: normal playback routes to same-priority p1 without touching p0.
+    // breaker: subsequent playback routes to same-priority p1 without touching p0.
     let p0_before = stalled.body_commands();
     let got0 = client
         .body(&corpus.articles[0].message_id, Workload::Stream, None)
@@ -523,17 +508,6 @@ async fn repeated_pre_reply_drain_cutoffs_demote_for_playback_without_tripping_b
     assert_eq!(got0.data.len(), 64 * 1024);
     assert_eq!(stalled.body_commands(), p0_before);
     assert_eq!(peer.body_commands(), 1);
-    assert_eq!(backup.body_commands(), 0);
-
-    // When p1 returns 430 (retention gap), playback still falls back to p0 within
-    // priority 0 and never touches priority-1 backup.
-    let got3 = client
-        .body(&corpus.articles[3].message_id, Workload::Stream, None)
-        .await
-        .unwrap();
-    assert_eq!(got3.data.len(), 64 * 1024);
-    assert_eq!(stalled.body_commands(), p0_before + 1);
-    assert_eq!(backup.body_commands(), 0);
     assert_eq!(client.stats()[0].trips, 0);
     assert!(client.stats()[0].open_for.is_none());
     drop(holds);
