@@ -225,6 +225,7 @@ async fn sweep_stop_endpoints_stale_webhook_warning_and_arr_adoption_work_end_to
     })
     .unwrap();
     let strm_json = serde_json::to_string(&AltmountStrm {
+        decypharr_export: None,
         version: ALTMOUNT_STRM_VERSION,
         origin: "http://altmount:8080".to_owned(),
         key_hashes: vec![verifier],

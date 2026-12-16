@@ -108,6 +108,7 @@ pub(super) async fn import(
         );
     }
     let survey = &install.survey;
+    let streams = install.config().strm_active();
     anyhow::ensure!(
         !survey.has_direct_mount_mode(),
         "Decypharr direct mount mode is unsupported. Switch to symlinks before importing"
@@ -174,13 +175,17 @@ pub(super) async fn import(
         "Decypharr import paused because a provider was unavailable. Check provider settings and retry to resume after {} files",
         imported.files
     );
+    let signed = install.install_streams(db).await?;
+    if streams {
+        notes.push(format!("{signed} signed STRM identities imported. Keep the old URL reachable and configure a public URL. Mount the original export read-only at strm.path and add only a separate writable copy to library folders."));
+    }
     ConfigStore::save_import(db.clone(), saved, default_cache_dir).await?;
     let mut report = survey.to_string();
     for note in notes {
         let _ = writeln!(report, "  - {note}");
     }
     let _ = writeln!(report, "{imported}");
-    report.push_str("Create a new admin account and check the new WebDAV credentials. Set the new SAB key in each Arr and configure the library folders before resuming automation. Signed STRM links and the pending queue are not migrated.\n");
+    report.push_str("Create a new admin account and check the new WebDAV credentials. Set the new SAB key in each Arr and configure the library folders before resuming automation. The pending queue is not migrated.\n");
     let running = serde_json::to_string(crate::update::running())?;
     let mut set = vec![
         (DECYPHARR_STATE_KEY, "\"done\"".to_owned()),
@@ -188,6 +193,26 @@ pub(super) async fn import(
         (crate::release_notes::VERSION_KEY, running.clone()),
         (crate::release_notes::SINCE_KEY, running),
     ];
+    if signed > 0 {
+        set.push((
+            super::DECYPHARR_STRM_KEY,
+            serde_json::to_string(&super::AltmountStrm {
+                version: super::ALTMOUNT_STRM_VERSION,
+                origin: install
+                    .config()
+                    .stream_prefix()
+                    .ok_or(infinidysk_import::decypharr::Error::Streams)?,
+                decypharr_export: Some(super::DecypharrExport {
+                    path: install.config().strm.path.clone(),
+                    route: install
+                        .config()
+                        .stream_route()
+                        .ok_or(infinidysk_import::decypharr::Error::Streams)?,
+                }),
+                ..super::AltmountStrm::default()
+            })?,
+        ));
+    }
     if survey.is_mixed_library() {
         set.push((config::DECYPHARR_MIXED_MOUNT, serde_json::to_string(old)?));
     }
@@ -311,6 +336,60 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(saved, "/mnt/infinidysk-usenet");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn decypharr_startup_activates_signed_streams_only_for_imported_files() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let source = dir.join("source");
+        let config = dir.join("config");
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../import/tests/fixtures/decypharr/v272");
+        for folder in [&config, &source.join("db"), &source.join("usenet/meta")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        for file in ["db/entries.db", "db/items.db", "usenet/meta/nzo-2.meta"] {
+            std::fs::copy(fixture.join(file), source.join(file)).unwrap();
+        }
+        let mut input: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixture.join("config.json")).unwrap()).unwrap();
+        input["app_url"] = "https://old/media".into();
+        input["url_base"] = "/dp+usenet/".into();
+        input["strm"] =
+            serde_json::json!({"enabled":true, "path":"/export", "secret":"sample-key"});
+        std::fs::write(
+            source.join("config.json"),
+            serde_json::to_vec(&input).unwrap(),
+        )
+        .unwrap();
+        let vars = [(
+            IMPORT_FROM_VAR.to_owned(),
+            format!("decypharr:{}", source.display()),
+        )];
+        import_with_progress(&db, &config, &vars, "/config/cache", |_| {})
+            .await
+            .unwrap();
+        let cfg: HashMap<_, _> = db.config().await.unwrap().into_iter().collect();
+        assert!(cfg.contains_key(super::super::DECYPHARR_STRM_KEY));
+        let rows = db.decypharr_streams().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let (access, saver) = super::super::altmount_strm(&db).await.unwrap();
+        let signing = infinidysk_import::decypharr::rollback_config(&source).unwrap();
+        let sig = signing.stream_signature(&rows[0].0).unwrap();
+        assert!(
+            !cfg.values()
+                .any(|value| value.contains("sample-key") || value.contains(&sig))
+        );
+        let url = format!("http://old/dp+usenet/stream/{}/1?s={sig}", rows[0].0);
+        let streams = access.decypharr.unwrap();
+        assert_eq!(streams.match_url(&url), Some(rows[0].2));
+        assert_eq!(
+            streams.match_url(&url.replace("old/", "old/media/")),
+            Some(rows[0].2)
+        );
+        saver.finish(std::time::Duration::from_secs(2)).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 

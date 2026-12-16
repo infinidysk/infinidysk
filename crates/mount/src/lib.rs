@@ -481,6 +481,88 @@ fn shared(mountinfo: &str, dir: &Path) -> Option<bool> {
         .map(|(_, shared)| shared)
 }
 
+/// Check the export mount and compare both canonical trees, including bind
+/// mounts below either root. Call on a blocking worker.
+pub fn export_overlaps_library(
+    export: &Path,
+    library: &Path,
+    container: bool,
+) -> std::io::Result<bool> {
+    const LIMIT: u64 = 8_000_000;
+    let mut table = String::new();
+    std::fs::File::open("/proc/self/mountinfo")?
+        .take(LIMIT + 1)
+        .read_to_string(&mut table)?;
+    if table.len() as u64 > LIMIT {
+        return Err(std::io::Error::other("mount table is too large to check"));
+    }
+    trees_overlap(&table, export, library, container)
+}
+
+fn trees_overlap(
+    table: &str,
+    export: &Path,
+    library: &Path,
+    container: bool,
+) -> std::io::Result<bool> {
+    let left = backing_paths(table, export, container)?;
+    let right = backing_paths(table, library, false)?;
+    Ok(left.iter().any(|(dev, path)| {
+        right
+            .iter()
+            .any(|(other, dir)| dev == other && (path.starts_with(dir) || dir.starts_with(path)))
+    }))
+}
+
+// The root field is relative to the filesystem, unlike the container's mount
+// point. Keep the deepest covering mount plus mounts inside the walked tree.
+fn backing_paths<'a>(
+    table: &'a str,
+    dir: &Path,
+    require_read_only_mount: bool,
+) -> std::io::Result<Vec<(&'a str, PathBuf)>> {
+    let invalid = || std::io::Error::other("could not determine the backing mount");
+    let missing_export = || {
+        std::io::Error::other(
+            "Mount the original Decypharr export read-only at its exact strm.path inside the container",
+        )
+    };
+    let mut verified = false;
+    let mut covering = None;
+    let mut paths = Vec::new();
+    for line in table.lines() {
+        let mut fields = line.split(' ');
+        let device = fields.nth(2).ok_or_else(invalid)?;
+        let root = fields.next().ok_or_else(invalid)?.as_bytes();
+        let point = unescape(fields.next().ok_or_else(invalid)?.as_bytes());
+        // An image directory (even on a read-only root) cannot identify the
+        // original export. Check the exact mount's flags, not the superblock.
+        if require_read_only_mount && point == dir {
+            let options = fields.next().ok_or_else(invalid)?;
+            if verified || !options.split(',').any(|flag| flag == "ro") {
+                return Err(missing_export());
+            }
+            verified = true;
+        }
+        if let Ok(suffix) = dir.strip_prefix(&point) {
+            let depth = point.as_os_str().len();
+            if covering
+                .as_ref()
+                .is_none_or(|(previous, _)| depth >= *previous)
+            {
+                covering = Some((depth, (device, unescape(root).join(suffix))));
+            }
+        } else if point.starts_with(dir) {
+            paths.push((device, unescape(root)));
+        }
+    }
+    if require_read_only_mount && !verified {
+        return Err(missing_export());
+    }
+    paths.push(covering.ok_or_else(invalid)?.1);
+    Ok(paths)
+}
+
 /// Undoes mountinfo's octal escapes (`\040` for a space).
 fn unescape(bytes: &[u8]) -> PathBuf {
     use std::os::unix::ffi::OsStringExt as _;
@@ -2156,6 +2238,39 @@ mod tests {
         ] {
             assert_eq!(container(None, false, Some(environ)), None, "{environ:?}");
         }
+    }
+
+    #[test]
+    fn bind_of_a_category_aliases_the_export_even_without_a_shared_parent() {
+        let table = "1 0 0:1 / / rw - overlay overlay rw\n\
+                     2 1 8:1 /data /source ro - ext4 /dev/sda1 ro\n\
+                     3 1 8:1 /data/export\\040dir/category /copy/category rw - ext4 /dev/sda1 rw\n\
+                     4 1 8:1 /data/export\\040dir2 /sibling rw - ext4 /dev/sda1 rw\n\
+                     5 1 8:2 /data/export\\040dir /other rw - ext4 /dev/sdb1 rw\n";
+        let export = Path::new("/source/export dir");
+        for alias in ["/copy/category", "/copy/category/sub", "/copy"] {
+            assert!(trees_overlap(table, export, Path::new(alias), false).unwrap());
+        }
+        for copy in ["/sibling", "/other"] {
+            assert!(!trees_overlap(table, export, Path::new(copy), false).unwrap());
+        }
+        assert!(trees_overlap("", export, Path::new("/copy"), false).is_err());
+    }
+
+    #[test]
+    fn container_export_requires_its_own_read_only_mount() {
+        let table = "1 0 0:1 / / ro - overlay overlay ro\n\
+                     2 1 8:1 /data /export ro,nosuid - ext4 /dev/sda1 rw\n\
+                     3 1 8:1 /data/category /copy/category rw - ext4 /dev/sda1 rw\n\
+                     4 1 8:1 /data /writable rw - ext4 /dev/sda1 rw\n";
+        let copy = Path::new("/copy");
+        for path in ["/mnt", "/writable", "/export/category"] {
+            assert!(trees_overlap(table, Path::new(path), copy, true).is_err());
+        }
+        let export = Path::new("/export");
+        assert!(trees_overlap(table, export, copy, true).unwrap());
+        assert!(!trees_overlap(table, export, Path::new("/independent"), true).unwrap());
+        assert!(!trees_overlap(table, Path::new("/mnt"), copy, false).unwrap());
     }
 
     #[test]
