@@ -132,6 +132,18 @@ pub(super) async fn conversion_rollback(db: &Db, url: &str) {
     db.move_owner(arr, file.id, None, &row.source, &row.target, true)
         .await
         .expect("move");
+    // The stale owner already holds 10: the move keeps waiting for its own id.
+    assert!(
+        !db.settle_owner(arr, file.id, None, &row.target, 10)
+            .await
+            .expect("taken id")
+    );
+    let owners = db.owners(arr).await.expect("owners");
+    let moved = owners
+        .iter()
+        .find(|o| o.item == file.id && o.path == row.target)
+        .expect("moved owner");
+    assert_eq!((moved.file_id, moved.remap_pending), (None, true));
     for settled in [false, true] {
         if settled {
             assert!(

@@ -542,7 +542,8 @@ impl Db {
         Ok(())
     }
 
-    /// Apply the rescan only if the recorded owner is still at the destination.
+    /// Apply the rescan only if the recorded owner is still at the destination and no
+    /// other owner of Arr `instance` holds `file_id`. Otherwise the owner keeps waiting.
     pub async fn settle_owner(
         &self,
         instance: Uuid,
@@ -551,9 +552,14 @@ impl Db {
         path: &str,
         file_id: i64,
     ) -> Result<bool, Error> {
+        // Reconciliation can give a stale owner the same id first. Two owners
+        // with one id would both go when the Arr deletes that file.
         let sql = "UPDATE arr_owners SET file_id = $3, remap_pending = FALSE \
                    WHERE instance_id = $1 AND item_id = $2 AND path = $4 \
-                   AND file_id IS NOT DISTINCT FROM $5";
+                   AND file_id IS NOT DISTINCT FROM $5 \
+                   AND NOT EXISTS (SELECT 1 FROM arr_owners \
+                     WHERE instance_id = $1 AND file_id = $3 \
+                     AND NOT (item_id = $2 AND path = $4))";
         let updated = on!(self, pool => {
             sqlx::query(sql)
                 .bind(instance)

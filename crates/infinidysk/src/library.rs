@@ -2402,14 +2402,34 @@ impl Library {
                 c.reason = Some(format!("{} did not monitor {} again", arr.name, o.to));
                 continue;
             }
-            self.writing(
-                self.parts
-                    .db
-                    .settle_owner(arr.id, c.item, o.file_id, &o.to, id),
-            )
-            .await
-            .map_err(|e| Stop::Wait(e.to_string()))?;
-            o.settled = true;
+            let took = self
+                .writing(
+                    self.parts
+                        .db
+                        .settle_owner(arr.id, c.item, o.file_id, &o.to, id),
+                )
+                .await
+                .map_err(|e| Stop::Wait(e.to_string()))?;
+            if took {
+                o.settled = true;
+                continue;
+            }
+            // Either the owner left the destination, or another owner holds the
+            // new id and this one keeps waiting for a later rescan.
+            let current = self
+                .parts
+                .db
+                .item_owners(c.item)
+                .await
+                .map_err(|e| Stop::Wait(e.to_string()))?;
+            if o.at_target(&current) {
+                c.reason = Some(format!(
+                    "{} gave {} a file ID another file already has",
+                    arr.name, o.to
+                ));
+            } else {
+                o.settled = true;
+            }
         }
         stalled.map_or(Ok(()), Err)
     }
