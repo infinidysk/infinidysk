@@ -307,15 +307,23 @@ impl Root {
 
     /// The text of the file at `path`, refusing a symlink there.
     /// The file at `path`, refused as `InvalidData` when longer than `max` bytes.
+    /// A FIFO or device that replaced the file is an error, so callers stay unsure.
     pub fn read_to_string(&self, path: &Path, max: u64) -> io::Result<String> {
         let (dirs, name) = self.split(path)?;
         let chain = self.dirs(&dirs, None)?;
+        // `O_NONBLOCK` keeps a FIFO from holding the open, and the folder gate with it.
         let fd = openat(
             last(&chain),
             name,
-            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
             Mode::empty(),
         )?;
+        if kind(&fstat(&fd)?) != SFlag::S_IFREG {
+            return Err(io::Error::other(format!(
+                "{} is no longer a regular file",
+                path.display()
+            )));
+        }
         let mut text = String::new();
         File::from(fd).take(max + 1).read_to_string(&mut text)?;
         if text.len() as u64 > max {
@@ -519,6 +527,17 @@ mod tests {
             .read_to_string(&tmp.join("root/a.strm"), 4)
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn reads_refuse_a_fifo_without_waiting_for_a_writer() {
+        let tmp = scratch();
+        let fifo = tmp.join("root/a.strm");
+        nix::unistd::mkfifo(&fifo, Mode::S_IRWXU).unwrap();
+        let root = Root::open(&tmp.join("root")).unwrap();
+        let error = root.read_to_string(&fifo, 5).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
         fs::remove_dir_all(&tmp).unwrap();
     }
 
