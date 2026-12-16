@@ -118,6 +118,9 @@ impl Repairs {
             None => tracing::info!("repair cleanup resumed"),
         }
         *slot = next;
+        drop(slot);
+        // Health does not poll while idle; tell it the pause changed.
+        self.db.notify(infinidysk_db::Change::Health);
     }
 
     /// Asks the repair worker to recheck rollback copies and clean up unused repairs soon.

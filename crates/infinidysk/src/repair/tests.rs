@@ -2543,6 +2543,34 @@ async fn missing_rollback_copy_requires_a_durable_directory() {
 }
 
 #[tokio::test]
+async fn cleanup_pause_transitions_notify_health_once() {
+    use infinidysk_db::Change;
+
+    let f = Fixture::new().await;
+    let (repairs, vfs, reader) = delivery(&f).await;
+    drop(reader);
+    let mut changes = f.db.subscribe();
+    let pause = super::storage::CleanupPause {
+        database: super::storage::RollbackDatabase::Undo,
+        path: f.root.join("undo.sqlite"),
+        reason: "saved database file is empty".into(),
+        directory_sync: false,
+    };
+
+    repairs.set_cleanup_pause(Some(pause.clone()));
+    assert!(matches!(changes.try_recv(), Ok(Change::Health)));
+    // An unchanged retry stays silent.
+    repairs.set_cleanup_pause(Some(pause));
+    assert!(changes.try_recv().is_err());
+    repairs.set_cleanup_pause(None);
+    assert!(matches!(changes.try_recv(), Ok(Change::Health)));
+    repairs.set_cleanup_pause(None);
+    assert!(changes.try_recv().is_err());
+    drop((repairs, vfs));
+    f.close().await;
+}
+
+#[tokio::test]
 async fn cleanup_pause_records_affected_rollback_database_and_clears_when_resolved() {
     use super::storage::RollbackDatabase;
 
