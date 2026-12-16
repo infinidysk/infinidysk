@@ -9,7 +9,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use crate::wait::{Wait, Watch};
+use crate::wait::{Stage, Wait, Watch};
 
 /// Why a request returned no article.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -136,6 +136,21 @@ impl ReadStage {
     }
 }
 
+/// What happened after a silent read-ahead request qualified for a duplicate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rescue {
+    Observed,
+    NoBudget,
+    NoCapacity,
+    Ineligible,
+    Sent,
+    Cancelled,
+    Failed,
+    Expired,
+    Won,
+}
+
 /// How the daemon answered a read request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -193,6 +208,37 @@ pub enum Event {
         hedge: bool,
         #[serde(flatten)]
         step: Step,
+    },
+    /// First demand for a scheduled segment. It may already have usable bytes.
+    Demand {
+        segment: u32,
+    },
+    /// The reader actually returned Pending, including after a streamed prefix.
+    Blocked {
+        segment: u32,
+    },
+    /// A read returned bytes before the primary completed.
+    Partial {
+        segment: u32,
+    },
+    /// The first observation of a silent request with a later provider completion.
+    Candidate {
+        segment: u32,
+        ahead_bytes: u64,
+        stage: Stage,
+        quiet_ms: u32,
+        delay_ms: u32,
+        threshold_ms: u32,
+        provider: u16,
+        connection: u32,
+        later_segment: u32,
+        later_connection: u32,
+    },
+    /// The extra decoded-byte lease and outcome of an early attempt.
+    Rescue {
+        segment: u32,
+        outcome: Rescue,
+        budget_bytes: u32,
     },
     /// A duplicate request raced a slow `segment`.
     Hedge {
@@ -996,7 +1042,12 @@ impl Summary {
                 Event::Window { .. } => {
                     asked.get_or_insert(record.at_ns);
                 }
-                Event::Open { .. } => {}
+                Event::Open { .. }
+                | Event::Demand { .. }
+                | Event::Blocked { .. }
+                | Event::Partial { .. }
+                | Event::Candidate { .. }
+                | Event::Rescue { .. } => {}
             }
         }
         if let Some(now) = now_ns.filter(|_| !ended) {

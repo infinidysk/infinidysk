@@ -5,11 +5,17 @@
 //! - `stalled-socket-2stream`: 1-of-4 sockets stalls for 8 s under 2-stream load.
 //! - `hanging-connect`: 1 hanging reconnect (`state.connecting == 1`) with 3 live sockets.
 //! - `healthy-5mbps-guardrail`: healthy 5 MB/s 3.84 MB transfers after warm cache hits.
+//! - `paced-{mid,reply,short,healthy}`: paced sequential demand with a known target.
+//!   Compare `--rescue off`, `observe` and `on`. Optional `--connections`, `--depth`,
+//!   `--article-bytes` and `--peer` (another reader seeking during playback).
 
 #![allow(
     clippy::cast_precision_loss, // Throughput and percentile math uses f64 on bounded counts.
     clippy::too_many_lines // Self-contained benchmark scenarios read clearest inline.
 )]
+
+#[path = "stall-bench/paced.rs"]
+mod paced;
 
 use std::collections::HashMap;
 use std::error::Error as StdError;
@@ -660,6 +666,7 @@ async fn main() -> BenchResult<()> {
     let args: Vec<String> = std::env::args().collect();
     let mut scenario = String::from("all");
     let mut timeout_ms: u64 = 16_000;
+    let mut paced = paced::Config::default();
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -669,6 +676,16 @@ async fn main() -> BenchResult<()> {
             }
             "--timeout-ms" if i + 1 < args.len() => {
                 timeout_ms = args[i + 1].parse()?;
+                i += 2;
+            }
+            "--peer" => {
+                paced.peer = true;
+                i += 1;
+            }
+            arg @ ("--rescue" | "--connections" | "--depth" | "--article-bytes")
+                if i + 1 < args.len() =>
+            {
+                paced.set(arg, &args[i + 1])?;
                 i += 2;
             }
             other => {
@@ -698,6 +715,9 @@ async fn main() -> BenchResult<()> {
             "stalled-socket-2stream" => run_stalled_socket_2stream().await?,
             "hanging-connect" => run_hanging_connect().await?,
             "healthy-5mbps-guardrail" => run_healthy_5mbps_guardrail().await?,
+            "paced-mid" | "paced-reply" | "paced-short" | "paced-healthy" => {
+                tokio::time::timeout(Duration::from_millis(timeout_ms), paced.run(name)).await??
+            }
             other => {
                 return Err(format!("unknown scenario: {other}").into());
             }

@@ -289,7 +289,9 @@ async fn library_dir_scan_matches_importable_links_and_isolates_debrid_and_dir_s
     // Pass `lib` as a relative path AND overlap it with `show_dir` to ensure directory
     // deduplication prevents double-counting links across overlapping roots.
     let cwd = std::env::current_dir().unwrap();
-    let rel_lib = relative_path(&cwd, &lib);
+    let root_alias = tmp.path().join("library-alias");
+    symlink(&lib, &root_alias).unwrap();
+    let rel_lib = relative_path(&cwd, &root_alias);
     assert!(rel_lib.is_relative(), "{}", rel_lib.display());
 
     let report = survey_with_library_dirs(
@@ -446,4 +448,49 @@ async fn hostile_and_corrupt_inputs_fail_safely_or_isolate_per_job() {
         assert_eq!(report.needs_probe, 3);
         assert_eq!(report.failures.get("unreadable .meta file"), Some(&1));
     }
+}
+
+#[tokio::test]
+async fn resume_allows_remount_and_password_rotation_but_rechecks_planned_metadata() {
+    use infinidysk_import::decypharr::prepare;
+
+    let source = fixture_dir("v272");
+    let original = prepare(&source, |_| {}).await.unwrap();
+    let copy = TempDir::new();
+    copy_dir_recursive(&source, copy.path());
+    let config = copy.path().join("config.json");
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    value["usenet"]["providers"][0]["password"] = "rotated".into();
+    fs::write(config, serde_json::to_vec(&value).unwrap()).unwrap();
+    fs::write(copy.path().join("db/queue.db"), b"truncated").unwrap();
+    assert!(matches!(
+        survey(copy.path(), |_| {}).await,
+        Err(Error::Database { name: "queue", .. })
+    ));
+    let install = prepare(copy.path(), |_| {}).await.unwrap();
+    assert_eq!(
+        install.survey.importable_files(),
+        original.survey.importable_files()
+    );
+    assert!(
+        install
+            .survey
+            .to_string()
+            .contains("queue.db not inspected")
+    );
+    assert_eq!(original.source_id, install.source_id);
+
+    let meta = copy.path().join("usenet/meta/nzo-1.meta");
+    let mut bytes = fs::read(&meta).unwrap();
+    bytes.pop();
+    fs::write(meta, bytes).unwrap();
+    let changed = prepare(copy.path(), |_| {}).await.unwrap();
+    assert_ne!(changed.source_id, install.source_id);
+    let db = infinidysk_db::Db::connect("sqlite::memory:").await.unwrap();
+    let client = infinidysk_nntp::Client::new([]);
+    assert!(matches!(
+        install.apply(&db, &client, |_| {}).await,
+        Err(Error::Changed)
+    ));
+    assert!(!db.has_legacy_paths().await.unwrap());
 }

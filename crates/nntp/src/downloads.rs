@@ -789,6 +789,19 @@ impl Downloads {
         }
     }
 
+    /// An early duplicate never queues, overtakes a stream waiter, or takes the
+    /// slots that would admit one more maximum-weight blocking read.
+    pub(crate) fn try_spare(self: &Arc<Self>, weight: usize, headroom: usize) -> Option<Permit> {
+        let mut lanes = self.lock();
+        if lanes.has_live_ahead(Lane::ReadAhead) || lanes.free().saturating_sub(headroom) < weight {
+            return None;
+        }
+        lanes.held += weight;
+        self.free_hint.store(lanes.free(), Ordering::SeqCst);
+        drop(lanes);
+        Some(Permit(Some(Arc::clone(self)), weight))
+    }
+
     /// Waits for `weight` slots (capped at the total); blocking stream waiters are served
     /// before read-ahead waiters, and all stream waiters before background ones, each
     /// lane strictly in order.
@@ -929,6 +942,33 @@ impl Downloads {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn spare_admission_leaves_headroom_and_respects_both_stream_queues() {
+        let downloads = Downloads::new(6);
+        assert!(downloads.try_spare(3, 4).is_none());
+        let spare = downloads.try_spare(2, 4).unwrap();
+        assert_eq!(downloads.available_permits(), 4);
+        let head = downloads.acquire(Request::Blocking, 4).await.unwrap();
+        assert_eq!(downloads.available_permits(), 0);
+        drop((spare, head));
+
+        let demand = Demand::read_ahead();
+        for lane in [Request::Blocking, Request::Stream(&demand)] {
+            let held = downloads.acquire(Request::Blocking, 2).await.unwrap();
+            let mut waiter = Box::pin(downloads.acquire(lane, 5));
+            assert!(
+                std::future::poll_fn(|cx| std::task::Poll::Ready(waiter.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+            assert!(downloads.try_spare(1, 1).is_none());
+            drop(waiter);
+            let spare = downloads.try_spare(1, 1).unwrap();
+            drop((held, spare));
+            assert_eq!(downloads.available_permits(), 6);
+        }
+    }
 
     #[tokio::test]
     async fn streams_overtake_waiting_background_requests() {
