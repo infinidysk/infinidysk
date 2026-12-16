@@ -814,7 +814,7 @@ async fn replay_keeps_the_source_when_the_target_disappeared_or_changed() {
 async fn a_competing_link_is_reused_only_for_the_same_item() {
     let f = Fixture::new().await;
     let (source, text) = seed_old_strm(&f).await;
-    let item = super::parse_strm(&text).unwrap().0;
+    let item = super::parse_strm(&text).unwrap().item;
     let target = source.with_extension("");
     let cancel = tokio_util::sync::CancellationToken::new();
     let mounted = f.mount.join(item.ids_path());
@@ -850,7 +850,7 @@ async fn a_competing_link_is_reused_only_for_the_same_item() {
 async fn replay_waits_for_the_keys_that_recognize_an_equivalent_target() {
     let f = Fixture::new().await;
     let (target, text) = seed_old_strm(&f).await;
-    let item = super::parse_strm(&text).unwrap().0;
+    let item = super::parse_strm(&text).unwrap().item;
     let source = target.with_extension("");
     let original = format!("{}/{}", f.mount.display(), item.ids_path());
     std::os::unix::fs::symlink(&original, &source).unwrap();
@@ -904,7 +904,7 @@ async fn replay_waits_for_the_keys_that_recognize_an_equivalent_target() {
 async fn the_first_tick_checks_a_restored_strm_before_retiring_its_key() {
     let f = Fixture::with_stall(LIMIT * 3).await;
     let (target, text) = seed_old_strm(&f).await;
-    let item = super::parse_strm(&text).unwrap().0;
+    let item = super::parse_strm(&text).unwrap().item;
     let row = Conversion {
         source: target.with_extension("").display().to_string(),
         target: target.display().to_string(),
@@ -971,7 +971,7 @@ async fn the_first_tick_checks_a_restored_strm_before_retiring_its_key() {
 async fn replay_keeps_the_source_when_the_target_key_was_revoked() {
     let f = Fixture::new().await;
     let (target, text) = seed_old_strm(&f).await;
-    let item = super::parse_strm(&text).unwrap().0;
+    let item = super::parse_strm(&text).unwrap().item;
     let source = target.with_extension("");
     let original = format!("{}/{}", f.mount.display(), item.ids_path());
     std::os::unix::fs::symlink(&original, &source).unwrap();
@@ -1150,7 +1150,7 @@ async fn replay_holds_a_gone_source_when_view_stopped_accepting_the_target() {
 async fn a_conflict_skips_the_walk_and_late_import_and_keeps_the_old_key() {
     let f = Fixture::new().await;
     let (source, text) = seed_old_strm(&f).await;
-    let item = super::parse_strm(&text).unwrap().0;
+    let item = super::parse_strm(&text).unwrap().item;
     let target = source.with_extension("");
     // Same item, but a STRM body at the path that should hold a symlink.
     std::fs::write(&target, &text).unwrap();
@@ -2124,7 +2124,7 @@ async fn the_live_check_names_the_key_that_signs_the_target() {
     use super::{Check, Known, Pointer, Root, plays_now};
     let f = Fixture::new().await;
     let (path, text) = seed_old_strm(&f).await;
-    let item = super::parse_strm(&text).unwrap().0;
+    let item = super::parse_strm(&text).unwrap().item;
     {
         let mut access = f.library.parts.dav.access.write().unwrap();
         access.strm_key = Some("key".to_owned());

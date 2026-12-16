@@ -3,9 +3,11 @@
 //! STRM key, the public URL, the mount directory), tells the Arrs, and retires C#'s
 //! earlier STRM key form and replaced keys once nothing uses them.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
+use std::ops::Range;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -3402,7 +3404,8 @@ fn link_item(resolved: &Path, known: &Known) -> Option<ItemId> {
 /// The item, whether the signature uses the C# form, and its key index.
 /// The current key precedes all replaced keys in `known`.
 fn strm_item(text: &str, known: &Known) -> Option<(ItemId, bool, usize)> {
-    let (item, ids, got) = parse_strm(text)?;
+    let StrmUrl { item, ids, key, .. } = parse_strm(text)?;
+    let got = key.as_ref();
     if known.keys.is_empty() && known.mount_dirs.is_empty() {
         return Some((item, false, 0));
     }
@@ -3418,56 +3421,77 @@ fn strm_item(text: &str, known: &Known) -> Option<(ItemId, bool, usize)> {
     None
 }
 
-/// The item, `.ids/…` path and `downloadKey` of a STRM's URL.
-/// A player never sends the fragment, so a key there does not count.
-/// `None` when `/view` would refuse the query before it checks the key.
-fn parse_strm(text: &str) -> Option<(ItemId, &str, &str)> {
-    // The fields of `/view`'s query. It decodes each name and refuses a
-    // query that repeats one, even when one spelling is encoded.
+/// The parts of a STRM's URL that `/view` reads.
+#[derive(Debug, PartialEq, Eq)]
+struct StrmUrl<'a> {
+    item: ItemId,
+    /// The `.ids/…` path.
+    ids: &'a str,
+    /// The `downloadKey` as `/view` decodes it.
+    key: Cow<'a, str>,
+    /// Where the `downloadKey` field is spelled in the text, for `rekey`.
+    field: Range<usize>,
+}
+
+/// A query name or value decoded as `/view`'s form decoding does.
+fn form_decode(text: &str) -> Cow<'_, str> {
+    if text.contains(['%', '+']) {
+        percent_encoding::percent_decode_str(&text.replace('+', " "))
+            .decode_utf8_lossy()
+            .into_owned()
+            .into()
+    } else {
+        text.into()
+    }
+}
+
+/// The parts of a STRM's URL. A player never sends the fragment, so a key
+/// there does not count. `None` when `/view` would refuse the query before it
+/// checks the key.
+fn parse_strm(text: &str) -> Option<StrmUrl<'_>> {
+    // The fields of `/view`'s query. It decodes each name and value and
+    // refuses a query that repeats a name, even when one spelling is encoded.
     const FIELDS: [&str; 3] = ["downloadKey", "token", "player"];
-    let text = text.trim();
-    let text = text.split_once('#').map_or(text, |(url, _)| url);
-    let (path, query) = text.split_once('?').unwrap_or((text, ""));
+    let url = text.trim();
+    let url = url.split_once('#').map_or(url, |(url, _)| url);
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
     let (_, ids) = path.rsplit_once("/view/")?;
     let item = ItemId::from_ids_path(ids)?;
     let (mut seen, mut key) = ([false; FIELDS.len()], None);
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-        let decoded: std::borrow::Cow<'_, str> = if name.contains(['%', '+']) {
-            percent_encoding::percent_decode_str(&name.replace('+', " "))
-                .decode_utf8_lossy()
-                .into_owned()
-                .into()
-        } else {
-            name.into()
-        };
-        let Some(field) = FIELDS.iter().position(|f| *f == decoded) else {
+        let Some(field) = FIELDS.iter().position(|f| *f == form_decode(name)) else {
             continue;
         };
         if std::mem::replace(&mut seen[field], true) {
             return None;
         }
         if field == 0 {
-            // `rekey` rewrites the key by its plain spelling.
-            if name != decoded {
-                return None;
-            }
-            key = Some(value);
+            // `pair` is a slice of `text`.
+            let at = pair.as_ptr().addr() - text.as_ptr().addr();
+            key = Some((form_decode(value), at..at + pair.len()));
         }
     }
-    Some((item, ids, key?))
+    let (key, field) = key?;
+    Some(StrmUrl {
+        item,
+        ids,
+        key,
+        field,
+    })
 }
 
 /// `text` with its `downloadKey` signed by `key` in the current form.
 fn rekey(text: &str, key: &str) -> String {
-    let Some((_, ids, old)) = parse_strm(text) else {
+    let Some(url) = parse_strm(text) else {
         return text.to_owned();
     };
-    text.replacen(
-        &format!("downloadKey={old}"),
-        &format!("downloadKey={}", infinidysk_webdav::strm_key(key, ids)),
-        1,
-    )
+    let mut out = text.to_owned();
+    out.replace_range(
+        url.field,
+        &format!("downloadKey={}", infinidysk_webdav::strm_key(key, url.ids)),
+    );
+    out
 }
 
 /// `path` with `.` and `..` resolved without touching the filesystem.
@@ -4391,6 +4415,11 @@ mod tests {
             "a rewritten earlier-form STRM keeps its size"
         );
         assert_eq!(rekey(&url(&legacy), "key"), url(&hmac));
+        // A field spelled with encoding is rewritten in the plain spelling.
+        let encoded = format!("%{:02X}{}", legacy.as_bytes()[0], &legacy[1..]);
+        let spelled = format!("http://h/view/{ids}?download%4Bey={encoded}&extension=mkv");
+        assert_eq!(check(&file("h.strm", &spelled)), Some((item, true)));
+        assert_eq!(rekey(&spelled, "key"), url(&hmac));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -4475,10 +4504,25 @@ mod tests {
         let item = ItemId::new();
         let ids = item.ids_path();
         let url = |query: &str| format!("http://h/view/{ids}?{query}");
+        let parsed = |query: &str| {
+            parse_strm(&url(query)).map(|u| (u.item, u.ids.to_owned(), u.key.into_owned()))
+        };
         assert_eq!(
-            parse_strm(&url("downloadKey=a&player=p&extension=mkv")),
-            Some((item, ids.as_str(), "a"))
+            parsed("downloadKey=a&player=p&extension=mkv"),
+            Some((item, ids.clone(), "a".to_owned()))
         );
+        // `/view` decodes each name and value, so these play under key `ab`.
+        for query in [
+            "download%4Bey=ab",
+            "downloadKey=%61b",
+            "x=1&download%4bey=a%62",
+        ] {
+            assert_eq!(
+                parsed(query),
+                Some((item, ids.clone(), "ab".to_owned())),
+                "{query}"
+            );
+        }
         // `/view` refuses a repeated field before it checks the key.
         for query in [
             "downloadKey=a&downloadKey=b",
@@ -4488,7 +4532,6 @@ mod tests {
         ] {
             assert_eq!(parse_strm(&url(query)), None, "{query}");
         }
-        assert_eq!(parse_strm(&url("download%4Bey=a")), None);
     }
 
     #[test]

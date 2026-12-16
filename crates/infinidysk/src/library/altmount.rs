@@ -2314,7 +2314,7 @@ fn collect_native_pointers(
                     ));
                 }
             };
-            if let Some((item, _, _)) = parse_strm(&text) {
+            if let Some(super::StrmUrl { item, .. }) = parse_strm(&text) {
                 out.push((path, Pointer::Strm(text), item));
             }
         }
