@@ -292,6 +292,7 @@ pub(super) fn cleanup_pause_view(
     pause: super::storage::CleanupPause,
     is_postgres: bool,
     env_managed: bool,
+    undo_listed: bool,
 ) -> RepairCleanupPause {
     use super::storage::RollbackDatabase;
 
@@ -302,7 +303,8 @@ pub(super) fn cleanup_pause_view(
             RollbackDatabase::Cutover if is_postgres && !env_managed => {
                 CleanupResolution::DatabaseSettings
             }
-            RollbackDatabase::Undo if !is_postgres => CleanupResolution::BackupSettings,
+            // Backups hides the undo copy when only its sidecars remain or a restore waits.
+            RollbackDatabase::Undo if undo_listed => CleanupResolution::BackupSettings,
             RollbackDatabase::PreviousSqlite
             | RollbackDatabase::Cutover
             | RollbackDatabase::Undo => CleanupResolution::Manual,
@@ -333,10 +335,13 @@ pub struct Par2Jobs {
     responses((status = 200, body = Par2Jobs), (status = 500, body = ApiError)))]
 pub async fn get_par2_jobs(State(admin): State<Arc<Admin>>) -> Result<Json<Par2Jobs>, Fail> {
     let cleanup_pause = admin.repairs.cleanup_pause().map(|pause| {
+        let undo_listed =
+            pause.database == super::storage::RollbackDatabase::Undo && admin.backups.undo_listed();
         cleanup_pause_view(
             pause,
             admin.database.is_postgres(),
             admin.database.is_env_managed(),
+            undo_listed,
         )
     });
     Ok(Json(Par2Jobs {
@@ -452,36 +457,50 @@ mod tests {
         };
 
         assert_eq!(
-            cleanup_pause_view(make(RollbackDatabase::Cutover, false), true, false).resolution,
+            cleanup_pause_view(make(RollbackDatabase::Cutover, false), true, false, false)
+                .resolution,
             CleanupResolution::DatabaseSettings
         );
         assert_eq!(
-            cleanup_pause_view(make(RollbackDatabase::Cutover, false), true, true).resolution,
-            CleanupResolution::Manual
-        );
-        assert_eq!(
-            cleanup_pause_view(make(RollbackDatabase::Cutover, false), false, false).resolution,
-            CleanupResolution::Manual
-        );
-        assert_eq!(
-            cleanup_pause_view(make(RollbackDatabase::Undo, false), false, false).resolution,
-            CleanupResolution::BackupSettings
-        );
-        assert_eq!(
-            cleanup_pause_view(make(RollbackDatabase::Undo, false), true, false).resolution,
-            CleanupResolution::Manual
-        );
-        assert_eq!(
-            cleanup_pause_view(make(RollbackDatabase::PreviousSqlite, false), true, false)
+            cleanup_pause_view(make(RollbackDatabase::Cutover, false), true, true, false)
                 .resolution,
             CleanupResolution::Manual
         );
         assert_eq!(
-            cleanup_pause_view(make(RollbackDatabase::Cutover, true), true, false).resolution,
+            cleanup_pause_view(make(RollbackDatabase::Cutover, false), false, false, false)
+                .resolution,
+            CleanupResolution::Manual
+        );
+        assert_eq!(
+            cleanup_pause_view(make(RollbackDatabase::Undo, false), false, false, true).resolution,
+            CleanupResolution::BackupSettings
+        );
+        // Only sidecars remain, or a restore waits: Backups shows no delete control.
+        assert_eq!(
+            cleanup_pause_view(make(RollbackDatabase::Undo, false), false, false, false).resolution,
+            CleanupResolution::Manual
+        );
+        assert_eq!(
+            cleanup_pause_view(make(RollbackDatabase::Undo, false), true, false, false).resolution,
+            CleanupResolution::Manual
+        );
+        assert_eq!(
+            cleanup_pause_view(
+                make(RollbackDatabase::PreviousSqlite, false),
+                true,
+                false,
+                false
+            )
+            .resolution,
+            CleanupResolution::Manual
+        );
+        assert_eq!(
+            cleanup_pause_view(make(RollbackDatabase::Cutover, true), true, false, false)
+                .resolution,
             CleanupResolution::DirectorySync
         );
         assert_eq!(
-            cleanup_pause_view(make(RollbackDatabase::Undo, true), false, false).resolution,
+            cleanup_pause_view(make(RollbackDatabase::Undo, true), false, false, false).resolution,
             CleanupResolution::DirectorySync
         );
     }
