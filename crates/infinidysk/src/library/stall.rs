@@ -1474,6 +1474,61 @@ async fn a_landed_target_whose_folder_cannot_be_synced_keeps_its_source() {
     assert_eq!(f.db.conversions().await.unwrap().len(), 0);
 }
 
+/// A moved row reuses whatever STRM now plays at the target, which another writer may
+/// have put there unsynced. While its sync fails, the source and the row stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_row_syncs_the_target_before_it_removes_the_source() {
+    let f = Fixture::new().await;
+    let source = f.movies.join("a.mkv");
+    let target = f.movies.join("a.strm");
+    let item = f.link(&source);
+    let written = f.strm(item).await;
+    std::fs::write(&target, &written).unwrap();
+    let original = std::fs::read_link(&source)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    f.db.put_conversion(&Conversion {
+        source: source.display().to_string(),
+        target: target.display().to_string(),
+        item,
+        state: super::MOVED,
+        from_link: true,
+        to_link: false,
+        original,
+        written,
+        owners: "[]".to_owned(),
+        reason: None,
+    })
+    .await
+    .unwrap();
+    FAILS.lock().unwrap().push((target.clone(), Fail::Sync));
+    let mut waiting = None;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let left = f
+        .library
+        .finish_unfinished(&mut f.pass().await, &mut waiting, &cancel)
+        .await;
+    FAILS.lock().unwrap().retain(|(p, _)| *p != target);
+    assert!(matches!(left, Ok(true)), "the row is left for a later run");
+    assert!(
+        std::fs::symlink_metadata(&source).is_ok(),
+        "the source stays while the target is not durable"
+    );
+    assert_eq!(f.db.conversions().await.unwrap().len(), 1, "the row stays");
+
+    let left = f
+        .library
+        .finish_unfinished(&mut f.pass().await, &mut waiting, &cancel)
+        .await;
+    assert!(matches!(left, Ok(false)), "the next run finishes the move");
+    assert!(
+        std::fs::symlink_metadata(&source).is_err(),
+        "the source is removed"
+    );
+    assert_eq!(f.db.conversions().await.unwrap().len(), 0);
+}
+
 /// A row left at its intent whose source is gone while the target holds the new pointer:
 /// an Arr or a user may have finished the move while we were down. Who wrote the target
 /// is unknown and it may be the only pointer left, so it stays.

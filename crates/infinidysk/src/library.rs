@@ -2102,10 +2102,15 @@ impl Library {
                         Check::PreviousKey(index) if retained != Some(index) => {
                             Ok(Step::PreviousKey(index))
                         }
-                        check if check.matches() => {
-                            root.remove(&source, usize::MAX)?;
-                            Ok(Step::Ready)
-                        }
+                        // Another writer may have replaced the target since it
+                        // was synced. Keep the source and the row until it is.
+                        check if check.matches() => match sync_target(&root, &target, &to) {
+                            Ok(()) => {
+                                root.remove(&source, usize::MAX)?;
+                                Ok(Step::Ready)
+                            }
+                            Err(error) => Ok(Step::Held(error.to_string())),
+                        },
                         _ => Ok(Step::conflict(&target, unplayable)),
                     },
                     Some(true) => Ok(Step::Ready),
@@ -3652,25 +3657,25 @@ fn publish(
             path.display()
         )))),
         Check::Missing => Ok(Step::conflict(path, "the target disappeared")),
-        Check::Same | Check::PreviousKey(_) => {
-            // An earlier publication, or a competing writer, may not have synced
-            // the STRM or its directory. The source goes once this returns.
-            let sync = || {
-                if !to.is_link() {
-                    root.sync_file(path)?;
-                }
-                root.sync(path)
-            };
-            #[cfg(test)]
-            let synced = stall::sync_point(path, sync);
-            #[cfg(not(test))]
-            let synced = sync();
-            Ok(match synced {
-                Ok(()) => Step::Ready,
-                Err(error) => Step::Held(error.to_string()),
-            })
-        }
+        Check::Same | Check::PreviousKey(_) => Ok(match sync_target(root, path, to) {
+            Ok(()) => Step::Ready,
+            Err(error) => Step::Held(error.to_string()),
+        }),
     }
+}
+
+/// An earlier publication, or a competing writer, may not have synced the
+/// STRM or its directory. Sync both before the source goes.
+fn sync_target(root: &Root, path: &Path, to: &Pointer) -> io::Result<()> {
+    let sync = || {
+        if !to.is_link() {
+            root.sync_file(path)?;
+        }
+        root.sync(path)
+    };
+    #[cfg(test)]
+    let sync = || stall::sync_point(path, sync);
+    sync()
 }
 
 /// The folders our pointers live in: the library folders and the completed STRM directory.
