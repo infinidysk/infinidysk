@@ -24,6 +24,9 @@ static CALLS: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
 /// A write path the fake Sonarr rejects with a server error.
 static REJECT: Mutex<Option<&str>> = Mutex::new(None);
 
+/// Paths of the calls the fake Sonarr rejected.
+static REJECTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 async fn admin(addr: SocketAddr, method: &str, path: &str, body: &str) -> (String, Value) {
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nX-Api-Key: adminkey\r\n\
@@ -90,6 +93,7 @@ async fn fake_sonarr(State(lib): State<PathBuf>, req: Request) -> axum::response
     let path = req.uri().path().to_owned();
     let method = req.method().clone();
     if *REJECT.lock().unwrap() == Some(path.as_str()) {
+        REJECTED.lock().unwrap().push(path);
         return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     let body: Value = serde_json::from_slice(
@@ -579,6 +583,7 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
     assert_eq!(db.item_owners(e.id).await.unwrap()[0].1.file_id, Some(19));
     *REJECT.lock().unwrap() = Some("/api/v3/episode/monitor");
     CALLS.lock().unwrap().clear();
+    REJECTED.lock().unwrap().clear();
     admin(addr, "POST", "/api/v1/library/check", "").await;
     let view = until(addr, "monitor rejected", |v| {
         v["state"] == "idle"
@@ -587,16 +592,29 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
                 .unwrap()
                 .iter()
                 .any(|(path, _)| path == "/api/v3/episodefile/bulk")
+            && REJECTED
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|path| path == "/api/v3/episode/monitor")
     })
     .await;
     assert_eq!(view["pending_remaps"], 1);
     assert_eq!(db.item_owners(e.id).await.unwrap()[0].1.file_id, Some(19));
     *REJECT.lock().unwrap() = None;
+    CALLS.lock().unwrap().clear();
     admin(addr, "POST", "/api/v1/library/check", "").await;
     until(addr, "retried", |v| {
         v["state"] == "idle" && v["pending_remaps"] == 0
     })
     .await;
+    assert!(
+        CALLS.lock().unwrap().contains(&(
+            "/api/v3/episode/monitor".to_owned(),
+            json!({ "episodeIds": [101], "monitored": true })
+        )),
+        "the final pass sent the monitoring Sonarr accepted"
+    );
     let owners = db.item_owners(e.id).await.unwrap();
     assert_eq!(owners[0].1.path, "/tv/Show/Season 1/e.mkv");
     assert_eq!(owners[0].1.file_id, Some(9));
