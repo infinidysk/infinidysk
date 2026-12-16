@@ -3368,13 +3368,15 @@ fn strm_item(text: &str, known: &Known) -> Option<(ItemId, bool, usize)> {
 }
 
 /// The item, `.ids/…` path and `downloadKey` of a STRM's URL.
+/// A player never sends the fragment, so a key there does not count.
 fn parse_strm(text: &str) -> Option<(ItemId, &str, &str)> {
     let text = text.trim();
+    let text = text.split_once('#').map_or(text, |(url, _)| url);
     let (path, query) = text.split_once('?').unwrap_or((text, ""));
     let (_, ids) = path.rsplit_once("/view/")?;
     let item = ItemId::from_ids_path(ids)?;
     let key = query
-        .split(['&', '#'])
+        .split('&')
         .find_map(|p| p.strip_prefix("downloadKey="))?;
     Some((item, ids, key))
 }
@@ -4318,6 +4320,24 @@ mod tests {
             "a source is still matched by its exact text"
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_key_in_the_url_fragment_does_not_sign_a_strm() {
+        let item = ItemId::new();
+        let ids = item.ids_path();
+        let key = Uuid::new_v4().simple().to_string();
+        let signature = infinidysk_webdav::strm_key(&key, &ids);
+        let known = Known {
+            public_url: "http://h".to_owned(),
+            keys: vec![key],
+            ..Known::default()
+        };
+        let query = format!("http://h/view/{ids}?downloadKey={signature}&extension=mkv");
+        assert_eq!(strm_item(&query, &known), Some((item, false, 0)));
+        // A player never sends the fragment, so `/view` would get no key.
+        let fragment = format!("http://h/view/{ids}?extension=mkv#downloadKey={signature}");
+        assert_eq!(strm_item(&fragment, &known), None);
     }
 
     #[test]
