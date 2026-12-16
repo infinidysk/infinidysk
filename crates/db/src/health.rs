@@ -611,7 +611,8 @@ impl Db {
                           WHERE item_id = $1 AND instance_id IS NOT NULL AND requested_at IS NULL";
         // A playback report can take over an unchecked (0) file after a reset
         // and make it suspect (3). A manual repair (4) resumes its own attempt.
-        let acknowledge = "UPDATE replacement_attempts SET requested_at = $2, fallback_pending = NULL \
+        let acknowledge = "UPDATE replacement_attempts \
+                           SET requested_at = $2, fallback_pending = NULL, grab_wait = NULL \
                            WHERE id = $1 AND item_id = $3 AND instance_id IS NOT NULL \
                            AND (requested_at IS NULL OR fallback_pending IS NOT NULL) \
                            AND EXISTS (SELECT 1 FROM items WHERE id = $3 AND health_state IN (0, 3) \
@@ -667,6 +668,7 @@ impl Db {
                         .await?
                         .rows_affected() == 1
                 {
+                    sqlx::query(superseded).bind(id.0).execute(&mut *tx).await?;
                     bind_health_check!(sqlx::query(INSERT_HEALTH_CHECK), row)
                         .execute(&mut *tx)
                         .await?;
