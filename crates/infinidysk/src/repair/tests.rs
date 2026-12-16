@@ -2535,6 +2535,67 @@ async fn missing_rollback_copy_requires_a_durable_directory() {
         error.downcast_ref::<std::io::Error>().unwrap().kind(),
         std::io::ErrorKind::InvalidInput
     );
+    let pause = repairs.cleanup_pause().expect("directory sync pause");
+    assert_eq!(pause.database, super::storage::RollbackDatabase::Cutover);
+    assert!(pause.directory_sync);
+    assert!(pause.reason.contains("could not sync"));
+    f.close().await;
+}
+
+#[tokio::test]
+async fn cleanup_pause_records_affected_rollback_database_and_clears_when_resolved() {
+    use super::storage::RollbackDatabase;
+
+    let f = Fixture::new().await;
+    let (repairs, vfs, reader) = delivery(&f).await;
+    drop(reader);
+    let cancel = tokio_util::sync::CancellationToken::new();
+
+    // A cancelled rollback scan never records a false pause.
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    assert!(repairs.rollback_patches(&cancelled).await.is_err());
+    assert_eq!(repairs.cleanup_pause(), None);
+
+    // A journaled pre-PostgreSQL copy pauses cleanup and stays untouched on disk.
+    let cutover = f.root.join(crate::database::PRE_POSTGRES);
+    let cutover_wal = f
+        .root
+        .join(format!("{}-wal", crate::database::PRE_POSTGRES));
+    std::fs::write(&cutover, b"not-a-db").unwrap();
+    std::fs::write(&cutover_wal, b"pending").unwrap();
+    assert_eq!(repairs.cleanup(&vfs, &cancel).await.unwrap(), 0);
+    let pause = repairs.cleanup_pause().expect("cutover pause");
+    assert_eq!(pause.database, RollbackDatabase::Cutover);
+    assert_eq!(pause.path, cutover);
+    assert!(!pause.directory_sync);
+    assert!(pause.reason.contains("-wal"));
+    assert!(cutover.exists() && cutover_wal.exists());
+
+    // Removing the cutover copy exposes a separate problem on the restore undo copy.
+    std::fs::remove_file(&cutover_wal).unwrap();
+    std::fs::remove_file(&cutover).unwrap();
+    let undo = crate::backup::boot::Paths {
+        live: f.db.sqlite_stats().await.unwrap().unwrap().path,
+    }
+    .undo();
+    std::fs::write(&undo, b"").unwrap();
+    assert_eq!(repairs.cleanup(&vfs, &cancel).await.unwrap(), 0);
+    let pause = repairs.cleanup_pause().expect("undo pause");
+    assert_eq!(pause.database, RollbackDatabase::Undo);
+    assert_eq!(pause.path, undo);
+    assert!(!pause.directory_sync);
+    assert!(pause.reason.contains("empty"));
+    assert!(undo.exists());
+
+    // Once the operator removes the broken undo copy, cleanup resumes and clears the notice.
+    std::fs::remove_file(&undo).unwrap();
+    repairs.wake_cleanup();
+    assert!(repairs.take_cleanup_wake());
+    assert!(!repairs.take_cleanup_wake());
+    assert_eq!(repairs.cleanup(&vfs, &cancel).await.unwrap(), 1);
+    assert_eq!(repairs.cleanup_pause(), None);
+    drop((repairs, vfs));
     f.close().await;
 }
 
