@@ -167,13 +167,15 @@ fn mount_entry<'a>(mounts: &'a [u8], point: &Path) -> io::Result<Option<(&'a [u8
         }
         entry = Some((id, str::from_utf8(device).map_err(io::Error::other)?));
     }
-    // Lazy unmount also detaches child mounts. Children can precede their
-    // parent in mountinfo and may be visible through a different path.
-    if let Some((id, _)) = entry
-        && (descendant || lines().any(|line| line.split(|&b| b == b' ').nth(1) == Some(id)))
+    // A fresh mount would hide descendants. Lazy unmount would detach them.
+    // Check parent IDs too, since a child can appear under a different path.
+    if descendant
+        || entry.is_some_and(|(id, _)| {
+            lines().any(|line| line.split(|&b| b == b' ').nth(1) == Some(id))
+        })
     {
         return Err(io::Error::other(
-            "cannot detach a FUSE mount with child mounts",
+            "cannot use a FUSE directory with child mounts",
         ));
     }
     Ok(entry)
@@ -429,14 +431,17 @@ mod tests {
     fn child_mounts_are_detected_by_parent_id_or_path_in_either_order() {
         let point = std::path::Path::new("/mnt/disk");
         let root = "32 21 0:43 / /mnt/disk rw - fuse infinidysk rw";
-        for child in [
-            "33 32 0:44 / /another/path rw - tmpfs tmpfs rw",
-            "33 21 0:44 / /mnt/disk/subdir rw - tmpfs tmpfs rw",
+        let child = "33 21 0:44 / /mnt/disk/subdir rw - tmpfs tmpfs rw";
+        let alias = "33 32 0:44 / /another/path rw - tmpfs tmpfs rw";
+        for rows in [
+            child.to_owned(),
+            format!("{root}\n{child}"),
+            format!("{child}\n{root}"),
+            format!("{root}\n{alias}"),
+            format!("{alias}\n{root}"),
         ] {
-            for rows in [format!("{root}\n{child}"), format!("{child}\n{root}")] {
-                let error = super::mount_entry(rows.as_bytes(), point).unwrap_err();
-                assert!(error.to_string().contains("child mounts"));
-            }
+            let error = super::mount_entry(rows.as_bytes(), point).unwrap_err();
+            assert!(error.to_string().contains("child mounts"));
         }
     }
 
