@@ -5,9 +5,10 @@
 
 use std::collections::HashSet;
 
+use infinidysk_core::crypt::{BLOCK, Crypt};
 use infinidysk_core::{ByteRange, FileMeta, FilePart, MultipartFile, Segment, Segments};
 
-use super::codec::{MAX_MSGID_BYTES, MAX_SEGMENTS, NzbFileMeta};
+use super::codec::{Encryption, MAX_MSGID_BYTES, MAX_SEGMENTS, NzbFileMeta};
 use super::convert::{ConversionError, MAX_PROBES};
 
 /// Maximum Usenet message-id length accepted by `infinidysk-nntp` (without angle brackets).
@@ -30,7 +31,7 @@ impl Skip {
     pub const fn reason(self) -> &'static str {
         match self {
             Self::CompressedArchive => "compressed archive member",
-            Self::Encrypted => "encrypted archive member",
+            Self::Encrypted => "unsupported archive encryption or missing key or IV",
             Self::UnsupportedFileType => "unsupported file type",
             Self::UnexpectedByteRange => "entry has unexpected byte range",
             Self::LocalDownload => "entry uses local download action",
@@ -81,7 +82,9 @@ fn normalize_message_id(raw: &str) -> Option<&str> {
     Some(trimmed)
 }
 
-pub(super) fn validate(file: &NzbFileMeta) -> Result<Vec<ValidSeg<'_>>, ConversionError> {
+pub(super) fn validate(
+    file: &NzbFileMeta,
+) -> Result<(Vec<ValidSeg<'_>>, Option<Crypt>), ConversionError> {
     const RANGE_ERROR: ConversionError =
         ConversionError::Invalid("segment size or range is out of bounds");
     if file.is_deleted {
@@ -93,9 +96,6 @@ pub(super) fn validate(file: &NzbFileMeta) -> Result<Vec<ValidSeg<'_>>, Conversi
         _ => return Err(ConversionError::Skipped(Skip::UnsupportedFileType)),
     };
 
-    if file.is_encrypted {
-        return Err(ConversionError::Skipped(Skip::Encrypted));
-    }
     // Decypharr's processMediaFile leaves IsStored = false on plain media files.
     // Only archive members carry compression state in IsStored.
     if is_archive && !file.is_stored {
@@ -112,6 +112,21 @@ pub(super) fn validate(file: &NzbFileMeta) -> Result<Vec<ValidSeg<'_>>, Conversi
         return Err(ConversionError::Invalid("file size is out of bounds"));
     };
 
+    // Only the RAR5 parser saves a usable member key and IV. It maps the
+    // ciphertext from the first block, but reports the unpadded file size.
+    let (crypt, posted_size) = match &file.encryption {
+        Encryption::Clear => (None, file_size),
+        Encryption::Aes256 { key, iv } if file.file_type == "rar" && file.start_offset == 0 => {
+            let crypt = Crypt {
+                key: key.clone(),
+                iv: *iv,
+                size: file_size,
+            };
+            // The source length fits a positive i64, so rounding fits u64.
+            (Some(crypt), file_size.next_multiple_of(BLOCK as u64))
+        }
+        _ => return Err(ConversionError::Skipped(Skip::Encrypted)),
+    };
     let mut segs = Vec::with_capacity(file.segments.len());
     let mut cursor = 0u64;
     let mut id_budget = MAX_MSGID_BYTES;
@@ -162,13 +177,13 @@ pub(super) fn validate(file: &NzbFileMeta) -> Result<Vec<ValidSeg<'_>>, Conversi
         });
     }
 
-    if cursor != file_size {
+    if cursor != posted_size {
         return Err(ConversionError::Invalid(
             "segment ranges do not add up to the file size",
         ));
     }
 
-    Ok(segs)
+    Ok((segs, crypt))
 }
 
 /// A run borrows the validated map. Only the conversion path resolves probes.
@@ -245,7 +260,7 @@ pub(super) fn plan<'a>(
 
 /// Classify without contacting providers.
 pub fn classify(file: &NzbFileMeta) -> Outcome {
-    let result = validate(file).and_then(|segs| {
+    let result = validate(file).and_then(|(segs, crypt)| {
         let plan = plan(file, &segs)?;
         if plan.estimated_probes > 0 {
             return Ok(Outcome::Probe {
@@ -261,7 +276,7 @@ pub fn classify(file: &NzbFileMeta) -> Outcome {
             })
             .collect();
         Ok(Outcome::OfflineUntrustedTail(FileMeta::Multipart(
-            MultipartFile { parts, crypt: None },
+            MultipartFile { parts, crypt },
         )))
     });
     match result {
@@ -406,7 +421,7 @@ mod tests {
             is_deleted: false,
             is_stored,
             segment_size: 0,
-            is_encrypted: false,
+            encryption: Encryption::Clear,
             segments,
         }
     }
@@ -573,7 +588,7 @@ mod tests {
     }
 
     #[test]
-    fn compressed_7z_and_encrypted_rar_are_skipped() {
+    fn compressed_7z_and_encrypted_rar_without_a_key_are_skipped() {
         let compressed = base_file("7z", false, vec![seg(1, "c1@test", 1000, 0, 0)]);
         assert_eq!(
             classify(&compressed),
@@ -581,7 +596,7 @@ mod tests {
         );
 
         let mut encrypted = base_file("rar", true, vec![seg(1, "e1@test", 1000, 0, 0)]);
-        encrypted.is_encrypted = true;
+        encrypted.encryption = Encryption::Unsupported;
         assert_eq!(classify(&encrypted), Outcome::Skipped(Skip::Encrypted));
     }
 

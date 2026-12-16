@@ -219,6 +219,7 @@ pub struct Admin {
         library::post_library_altmount_paths_stop,
         library::post_library_decypharr_paths_stop,
         library::post_library_altmount_strm_stop,
+        library::post_library_decypharr_strm_stop,
         maintenance::get_maintenance,
         maintenance::post_run,
         maintenance::post_cancel,
@@ -488,6 +489,10 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
         .route(
             "/api/v1/library/altmount/strm/stop",
             post(library::post_library_altmount_strm_stop),
+        )
+        .route(
+            "/api/v1/library/decypharr/strm/stop",
+            post(library::post_library_decypharr_strm_stop),
         )
         .route("/api/v1/maintenance", get(maintenance::get_maintenance))
         .route("/api/v1/maintenance/cancel", post(maintenance::post_cancel))

@@ -389,16 +389,23 @@ export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) =
     () => body(api.POST("/api/v1/library/decypharr/paths/stop")),
     t("library.toast.decypharr_paths_stopped"),
   );
+  const stopDecypharrStrm = useAction(
+    () => body(api.POST("/api/v1/library/decypharr/strm/stop")),
+    t("library.toast.decypharr_strm_stopped"),
+  );
   const stopAltmountStrm = useAction(
     () => body(api.POST("/api/v1/library/altmount/strm/stop")),
     t("library.toast.altmount_strm_stopped"),
   );
   if (!v) return null;
+  const streams = v.decypharr_strm ?? v.altmount_strm;
+  const streamSource = v.decypharr_strm ? "Decypharr" : "altmount";
+  const stopStreams = v.decypharr_strm ? stopDecypharrStrm : stopAltmountStrm;
   const paths = v.decypharr_paths ?? v.altmount_paths;
   const stopPaths = v.decypharr_paths ? stopDecypharrPaths : stopAltmountPaths;
   const source = v.decypharr_paths ? "Decypharr" : "altmount";
   // The newest failure shows, so an earlier failed action does not hide a later one.
-  const failed = [cancel, check, revoke, stop, stopAltmountPaths, stopDecypharrPaths, stopAltmountStrm]
+  const failed = [cancel, check, revoke, stop, stopAltmountPaths, stopDecypharrPaths, stopAltmountStrm, stopDecypharrStrm]
     .filter((a) => a.isError)
     .sort((a, b) => b.submittedAt - a.submittedAt)[0]?.error;
   const active = v.state === "running" || v.state === "waiting";
@@ -548,40 +555,50 @@ export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) =
           />
         </div>
       )}
-      {v.altmount_strm && (
+      {streams && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs">
           <span className="text-pretty tabular-nums">
-            {v.altmount_strm.last_used_ms
-              ? v.altmount_strm.retires_ms
-                ? t("library.altmount_strm.used_stops_on", {
-                    count: v.altmount_strm.uses,
-                    last: ago(v.altmount_strm.last_used_ms),
-                    rewritten: v.altmount_strm.rewritten,
-                    day: day(v.altmount_strm.retires_ms),
+            {streams.last_used_ms
+              ? streams.retires_ms
+                ? t("library.imported_strm.used_stops_on", {
+                    source: streamSource,
+                    count: streams.uses,
+                    last: ago(streams.last_used_ms),
+                    rewritten: streams.rewritten,
+                    day: day(streams.retires_ms),
                   })
-                : t("library.altmount_strm.used", {
-                    count: v.altmount_strm.uses,
-                    last: ago(v.altmount_strm.last_used_ms),
-                    rewritten: v.altmount_strm.rewritten,
+                : t("library.imported_strm.used", {
+                    source: streamSource,
+                    count: streams.uses,
+                    last: ago(streams.last_used_ms),
+                    rewritten: streams.rewritten,
                   })
-              : v.altmount_strm.retires_ms
-                ? t("library.altmount_strm.stops_on", {
-                    count: v.altmount_strm.uses,
-                    rewritten: v.altmount_strm.rewritten,
-                    day: day(v.altmount_strm.retires_ms),
+              : streams.retires_ms
+                ? t("library.imported_strm.stops_on", {
+                    source: streamSource,
+                    count: streams.uses,
+                    rewritten: streams.rewritten,
+                    day: day(streams.retires_ms),
                   })
-                : t("library.altmount_strm.plain", {
-                    count: v.altmount_strm.uses,
-                    rewritten: v.altmount_strm.rewritten,
+                : t("library.imported_strm.plain", {
+                    source: streamSource,
+                    count: streams.uses,
+                    rewritten: streams.rewritten,
                   })}
           </span>
           <ConfirmButton
             variant="outline"
-            label={t("library.altmount_strm.stop_label")}
-            title={t("library.altmount_strm.stop_title")}
-            message={t("library.altmount_strm.stop_message")}
-            confirm={t("library.altmount_strm.stop_confirm")}
-            onConfirm={() => stopAltmountStrm.mutate()}
+            disabled={stopStreams.isPending}
+            label={
+              <>
+                {stopStreams.isPending && <Loader2 className="animate-spin" />}
+                {t("library.imported_strm.stop_label")}
+              </>
+            }
+            title={t("library.imported_strm.stop_title", { source: streamSource })}
+            message={t("library.imported_strm.stop_message", { source: streamSource })}
+            confirm={t("library.imported_strm.stop_confirm")}
+            onConfirm={() => stopStreams.mutate()}
           />
         </div>
       )}

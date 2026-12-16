@@ -120,6 +120,7 @@ fn clean_folder(value: &str) -> String {
 #[serde(default)]
 pub struct Config {
     pub url_base: String,
+    pub app_url: String,
     pub folder_naming: String,
     pub default_download_action: String,
     pub download_folder: String,
@@ -191,10 +192,11 @@ pub struct Rclone {
     pub mount_path: String,
 }
 
-/// No `Debug`: `config.json` also carries `strm.secret` (intentionally not deserialized).
+/// No `Debug`: contains the source signing secret.
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Strm {
+    pub(super) secret: String,
     pub enabled: bool,
     pub path: String,
     pub delivery_mode: String,

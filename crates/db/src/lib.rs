@@ -51,8 +51,8 @@ pub use files::{Catalogue, FileQuery, FileRow, FileSort, SubtreeStats};
 pub use handoffs::Handoff;
 pub use health::{
     ActionNeeded, ActionNeededList, Blocklisted, CheckVerdict, Finish, FirstCheck, Guarded,
-    HealthCheck, HealthFilter, HealthResult, HealthState, HealthStatus, Recheck, RejectedRelease,
-    Repair, Structural, UserAction, UserRequest,
+    HealthCheck, HealthFilter, HealthMetadata, HealthResult, HealthState, HealthStatus, Recheck,
+    RejectedRelease, Repair, Structural, UserAction, UserRequest,
 };
 pub use history::{HistoryEntry, HistoryQuery, JobStatus};
 pub use library::{Conversion, ConversionOwner};
@@ -606,6 +606,10 @@ pub(crate) use release_nzb;
 /// Deletes item `$id` (a `Uuid`), its subtree, the job folders this leaves empty, and the
 /// blobs nothing references anymore, in `$tx`. Evaluates to how many of `$id` and the
 /// folders above it went. With `climb = false`, folders above `$id` stay, even empty.
+///
+/// `$tx` must be started with [`Db::begin_write`]: this macro reads before deleting, so a
+/// deferred SQLite transaction can fail with `SQLITE_BUSY_SNAPSHOT` (517) when another
+/// writer commits in between.
 macro_rules! delete_subtree {
     ($db:expr, $tx:ident, $id:expr) => {
         delete_subtree!($db, $tx, $id, climb = true)
@@ -617,6 +621,8 @@ macro_rules! delete_subtree {
             .bind(id)
             .fetch_all(&mut *$tx)
             .await?;
+        #[cfg(test)]
+        $crate::pause_after_subtree_read().await;
         let mut parent: Option<Uuid> = if climb {
             sqlx::query_scalar("SELECT parent_id FROM items WHERE id = $1")
                 .bind(id)
@@ -1217,6 +1223,20 @@ pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static AFTER_SUBTREE_READ: Arc<tokio::sync::Barrier>;
+}
+
+#[cfg(test)]
+async fn pause_after_subtree_read() {
+    if let Ok(barrier) = AFTER_SUBTREE_READ.try_with(Arc::clone) {
+        // Let the other writer start, then wait for its write to finish.
+        barrier.wait().await;
+        barrier.wait().await;
+    }
 }
 
 #[cfg(test)]

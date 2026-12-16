@@ -808,6 +808,7 @@ impl Db {
         // A `repairing` file keeps its blocklist marker; see `Db::set_health`.
         let request = "UPDATE items SET health_state = $2, next_health_check = $3, \
                        suspect_since = NULL, repair_request = repair_request + 1, \
+                       reset_repair_request = NULL, \
                        blocklist_arr = CASE WHEN health_state = $2 THEN blocklist_arr END, \
                        blocklist_since = CASE WHEN health_state = $2 THEN blocklist_since END, \
                        user_action = CASE WHEN health_state = $4 THEN $5 ELSE user_action END, \

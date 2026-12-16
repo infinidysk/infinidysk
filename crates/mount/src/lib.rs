@@ -8,6 +8,7 @@
 #![cfg(target_os = "linux")]
 
 mod invalidate;
+mod stale;
 pub use invalidate::{Invalidation, Invalidator};
 
 use std::collections::HashMap;
@@ -35,7 +36,7 @@ use infinidysk_vfs::{
     Vfs,
 };
 use nix::libc;
-use nix::mount::{MntFlags, MsFlags, umount2};
+use nix::mount::MsFlags;
 use nix::unistd::SysconfVar;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 use tokio::sync::{Notify, oneshot, watch};
@@ -149,23 +150,26 @@ async fn run_mount(
         return;
     }
     warn_if_private(&dir).await;
+    let mut recovery = stale::Recovery::default();
     let mut delay = Duration::from_secs(1);
     loop {
-        if unmount_stale(&dir).await {
-            info!(path = %dir.display(), "cleared a stale FUSE mount; the previous session did not unmount");
-        }
         let started = Instant::now();
         match mount(
             Arc::clone(&vfs),
             Arc::clone(&invalidator),
             &config,
+            &mut recovery,
             cancel.child_token(),
         )
         .await
         {
+            Err(_) if cancel.is_cancelled() => return,
             Err(error) => {
-                warn!(path = %dir.display(), reason = %error, "FUSE mount failed");
-                state.send_modify(|s| *s = Err(error.to_string()));
+                let reason = error.to_string();
+                if state.borrow().as_ref().err() != Some(&reason) {
+                    warn!(path = %dir.display(), %reason, "FUSE mount failed");
+                    state.send_modify(|s| *s = Err(reason));
+                }
             }
             Ok((mut handle, closed)) => {
                 info!(path = %dir.display(), "FUSE mounted");
@@ -272,9 +276,13 @@ async fn mount(
     vfs: Arc<Vfs>,
     invalidator: Arc<Invalidator>,
     config: &Config,
+    recovery: &mut stale::Recovery,
     stopping: CancellationToken,
 ) -> std::io::Result<(MountHandle, oneshot::Receiver<()>)> {
-    tokio::fs::create_dir_all(&config.mount_dir).await?;
+    let _recovery_lock = tokio::select! {
+        () = stopping.cancelled() => return Err(std::io::ErrorKind::Interrupted.into()),
+        result = recovery.clear(&config.mount_dir) => result?,
+    };
     // Every opt-in INIT capability stays off. The mount is read-only, so atomic O_TRUNC,
     // POSIX ACLs and NFS export have nothing to serve. Symlink caching would be wrong:
     // a `/completed-symlinks` target comes from the item id, so a replaced item changes
@@ -301,8 +309,8 @@ async fn mount(
     fs.epoch_times = config.epoch_times;
     fs.max_background = config.max_background;
     let session = Session::new(options);
-    // The helper's connection reads requests without a blocking-pool hop each, so root
-    // uses it too and mounts directly only without fusermount3.
+    // Both Linux mount paths use Tokio's I/O driver. Prefer fusermount3 when
+    // available and keep the direct path for root on systems without it.
     let handle = if nix::unistd::geteuid().is_root() && !has_fusermount3() {
         session.mount(fs, &config.mount_dir).await?
     } else {
@@ -460,7 +468,7 @@ fn shared(mountinfo: &str, dir: &Path) -> Option<bool> {
         .lines()
         .filter_map(|line| {
             let mut fields = line.split(' ');
-            let point = unescape(fields.nth(4)?);
+            let point = unescape(fields.nth(4)?.as_bytes());
             let shared = fields
                 .skip(1)
                 .take_while(|f| *f != "-")
@@ -473,17 +481,98 @@ fn shared(mountinfo: &str, dir: &Path) -> Option<bool> {
         .map(|(_, shared)| shared)
 }
 
+/// Check the export mount and compare both canonical trees, including bind
+/// mounts below either root. Call on a blocking worker.
+pub fn export_overlaps_library(
+    export: &Path,
+    library: &Path,
+    container: bool,
+) -> std::io::Result<bool> {
+    const LIMIT: u64 = 8_000_000;
+    let mut table = String::new();
+    std::fs::File::open("/proc/self/mountinfo")?
+        .take(LIMIT + 1)
+        .read_to_string(&mut table)?;
+    if table.len() as u64 > LIMIT {
+        return Err(std::io::Error::other("mount table is too large to check"));
+    }
+    trees_overlap(&table, export, library, container)
+}
+
+fn trees_overlap(
+    table: &str,
+    export: &Path,
+    library: &Path,
+    container: bool,
+) -> std::io::Result<bool> {
+    let left = backing_paths(table, export, container)?;
+    let right = backing_paths(table, library, false)?;
+    Ok(left.iter().any(|(dev, path)| {
+        right
+            .iter()
+            .any(|(other, dir)| dev == other && (path.starts_with(dir) || dir.starts_with(path)))
+    }))
+}
+
+// The root field is relative to the filesystem, unlike the container's mount
+// point. Keep the deepest covering mount plus mounts inside the walked tree.
+fn backing_paths<'a>(
+    table: &'a str,
+    dir: &Path,
+    require_read_only_mount: bool,
+) -> std::io::Result<Vec<(&'a str, PathBuf)>> {
+    let invalid = || std::io::Error::other("could not determine the backing mount");
+    let missing_export = || {
+        std::io::Error::other(
+            "Mount the original Decypharr export read-only at its exact strm.path inside the container",
+        )
+    };
+    let mut verified = false;
+    let mut covering = None;
+    let mut paths = Vec::new();
+    for line in table.lines() {
+        let mut fields = line.split(' ');
+        let device = fields.nth(2).ok_or_else(invalid)?;
+        let root = fields.next().ok_or_else(invalid)?.as_bytes();
+        let point = unescape(fields.next().ok_or_else(invalid)?.as_bytes());
+        // An image directory (even on a read-only root) cannot identify the
+        // original export. Check the exact mount's flags, not the superblock.
+        if require_read_only_mount && point == dir {
+            let options = fields.next().ok_or_else(invalid)?;
+            if verified || !options.split(',').any(|flag| flag == "ro") {
+                return Err(missing_export());
+            }
+            verified = true;
+        }
+        if let Ok(suffix) = dir.strip_prefix(&point) {
+            let depth = point.as_os_str().len();
+            if covering
+                .as_ref()
+                .is_none_or(|(previous, _)| depth >= *previous)
+            {
+                covering = Some((depth, (device, unescape(root).join(suffix))));
+            }
+        } else if point.starts_with(dir) {
+            paths.push((device, unescape(root)));
+        }
+    }
+    if require_read_only_mount && !verified {
+        return Err(missing_export());
+    }
+    paths.push(covering.ok_or_else(invalid)?.1);
+    Ok(paths)
+}
+
 /// Undoes mountinfo's octal escapes (`\040` for a space).
-fn unescape(field: &str) -> PathBuf {
+fn unescape(bytes: &[u8]) -> PathBuf {
     use std::os::unix::ffi::OsStringExt as _;
-    let bytes = field.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if let Some(byte) = field
+        if let Some(byte) = bytes
             .get(i + 1..i + 4)
             .filter(|_| bytes[i] == b'\\')
-            .and_then(|o| u8::from_str_radix(o, 8).ok())
+            .and_then(|o| u8::from_str_radix(str::from_utf8(o).ok()?, 8).ok())
         {
             out.push(byte);
             i += 4;
@@ -493,33 +582,6 @@ fn unescape(field: &str) -> PathBuf {
         }
     }
     PathBuf::from(OsString::from_vec(out))
-}
-
-/// Lazily detaches whatever is mounted at `dir`; true when something was.
-async fn unmount_stale(dir: &Path) -> bool {
-    let result = if nix::unistd::geteuid().is_root() {
-        umount2(dir, MntFlags::MNT_DETACH).map_err(std::io::Error::from)
-    } else {
-        tokio::process::Command::new("fusermount3")
-            .arg("-uqz")
-            .arg(dir)
-            .status()
-            .await
-            // Quiet mode exits non-zero when nothing is mounted.
-            .and_then(|s| {
-                s.success()
-                    .then_some(())
-                    .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))
-            })
-    };
-    match result {
-        Ok(()) => true,
-        Err(error) if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOENT)) => false,
-        Err(error) => {
-            debug!(path = %dir.display(), reason = %error, "stale FUSE unmount failed");
-            false
-        }
-    }
 }
 
 /// Applies readahead through sysfs. Best effort: a container's read-only `/sys` keeps
@@ -2176,6 +2238,39 @@ mod tests {
         ] {
             assert_eq!(container(None, false, Some(environ)), None, "{environ:?}");
         }
+    }
+
+    #[test]
+    fn bind_of_a_category_aliases_the_export_even_without_a_shared_parent() {
+        let table = "1 0 0:1 / / rw - overlay overlay rw\n\
+                     2 1 8:1 /data /source ro - ext4 /dev/sda1 ro\n\
+                     3 1 8:1 /data/export\\040dir/category /copy/category rw - ext4 /dev/sda1 rw\n\
+                     4 1 8:1 /data/export\\040dir2 /sibling rw - ext4 /dev/sda1 rw\n\
+                     5 1 8:2 /data/export\\040dir /other rw - ext4 /dev/sdb1 rw\n";
+        let export = Path::new("/source/export dir");
+        for alias in ["/copy/category", "/copy/category/sub", "/copy"] {
+            assert!(trees_overlap(table, export, Path::new(alias), false).unwrap());
+        }
+        for copy in ["/sibling", "/other"] {
+            assert!(!trees_overlap(table, export, Path::new(copy), false).unwrap());
+        }
+        assert!(trees_overlap("", export, Path::new("/copy"), false).is_err());
+    }
+
+    #[test]
+    fn container_export_requires_its_own_read_only_mount() {
+        let table = "1 0 0:1 / / ro - overlay overlay ro\n\
+                     2 1 8:1 /data /export ro,nosuid - ext4 /dev/sda1 rw\n\
+                     3 1 8:1 /data/category /copy/category rw - ext4 /dev/sda1 rw\n\
+                     4 1 8:1 /data /writable rw - ext4 /dev/sda1 rw\n";
+        let copy = Path::new("/copy");
+        for path in ["/mnt", "/writable", "/export/category"] {
+            assert!(trees_overlap(table, Path::new(path), copy, true).is_err());
+        }
+        let export = Path::new("/export");
+        assert!(trees_overlap(table, export, copy, true).unwrap());
+        assert!(!trees_overlap(table, export, Path::new("/independent"), true).unwrap());
+        assert!(!trees_overlap(table, Path::new("/mnt"), copy, false).unwrap());
     }
 
     #[test]

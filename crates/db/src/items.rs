@@ -124,7 +124,7 @@ impl Db {
     /// references anymore.
     pub async fn delete_item(&self, id: ItemId) -> Result<(), Error> {
         let removed = on!(self, pool => {
-            let mut tx = pool.begin().await?;
+            let mut tx = pool.begin_with(self.begin_write()).await?;
             let removed = delete_subtree!(self, tx, id.0);
             tx.commit().await?;
             removed
@@ -345,5 +345,90 @@ impl Db {
     pub async fn job_dir(&self, job: JobId) -> Result<Option<String>, Error> {
         let sql = "SELECT path FROM items WHERE job_id = $1";
         Ok(on!(self, pool => sqlx::query_scalar(sql).bind(job.0).fetch_optional(pool).await?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::str::FromStr as _;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use sqlx::sqlite::SqliteConnectOptions;
+    use sqlx::{ConnectOptions as _, Connection as _};
+    use tokio::sync::Barrier;
+
+    use super::*;
+    use crate::AFTER_SUBTREE_READ;
+
+    struct TempSqlite(PathBuf);
+
+    impl Drop for TempSqlite {
+        fn drop(&mut self) {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_item_holds_sqlite_write_lock_before_reading_subtree() {
+        const WAIT: Duration = Duration::from_secs(5);
+
+        let temp = TempSqlite(
+            std::env::temp_dir().join(format!("infinidysk-db-delete-{}.sqlite", ItemId::new())),
+        );
+        let url = format!("sqlite:{}", temp.0.display());
+        let db = Db::connect(&url).await.expect("connect");
+
+        let content = db
+            .item(ItemId::CONTENT)
+            .await
+            .expect("root")
+            .expect("seeded");
+        let file = Item::child(&content, "a.mkv", ItemKind::NzbFile).expect("file");
+        db.insert(std::slice::from_ref(&file), &[])
+            .await
+            .expect("insert");
+
+        let mut other = SqliteConnectOptions::from_str(&url)
+            .expect("sqlite url")
+            .busy_timeout(Duration::ZERO)
+            .connect()
+            .await
+            .expect("other connection");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let delete = AFTER_SUBTREE_READ.scope(Arc::clone(&barrier), db.delete_item(file.id));
+        let writer = async {
+            barrier.wait().await;
+            let result = sqlx::query("INSERT INTO blobs (id, data) VALUES ($1, $2)")
+                .bind(Uuid::now_v7())
+                .bind(b"concurrent".as_slice())
+                .execute(&mut other)
+                .await;
+            barrier.wait().await;
+            result
+        };
+        let (deleted, competing) =
+            tokio::time::timeout(WAIT, async { tokio::join!(delete, writer) })
+                .await
+                .expect("timed out coordinating delete_item and the competing writer");
+
+        other.close().await.expect("close other");
+
+        deleted.expect("delete_item survives a concurrent writer");
+        let err = competing.expect_err(
+            "delete_item must already hold the SQLite write lock before reading the subtree",
+        );
+        let code = err
+            .as_database_error()
+            .and_then(sqlx::error::DatabaseError::code);
+        assert_eq!(code.as_deref(), Some("5"), "{err}");
+
+        assert!(db.item(file.id).await.expect("query file").is_none());
+
+        db.close().await;
     }
 }

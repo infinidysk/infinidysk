@@ -137,6 +137,7 @@ async fn names_written_before_the_folded_columns_are_folded_on_upgrade() {
          ALTER TABLE health_checks DROP COLUMN path_folded; \
          ALTER TABLE items DROP COLUMN blocklist_arr; \
          ALTER TABLE items DROP COLUMN blocklist_since; \
+         ALTER TABLE items DROP COLUMN reset_repair_request; \
          ALTER TABLE items DROP COLUMN repair_request; \
          ALTER TABLE items DROP COLUMN last_read_at; \
          DROP INDEX items_user_action; \

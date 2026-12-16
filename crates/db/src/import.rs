@@ -184,6 +184,37 @@ impl Db {
         Ok(rows.into_iter().map(|(p, id)| (p, ItemId(id))).collect())
     }
 
+    /// Attach signed stream identities only to committed files. Repeating this
+    /// step on resume also covers batches committed before an interruption.
+    pub async fn import_decypharr_streams(
+        &self,
+        rows: &[(String, String, String)],
+    ) -> Result<u64, Error> {
+        let sql = "UPDATE legacy_paths SET strm_identity = $1, strm_verifier = $2 WHERE path_hash = $3 AND virtual_path = $4";
+        let mut count = 0;
+        on!(self, pool => {
+            let mut tx = pool.begin().await?;
+            for (path, identity, verifier) in rows {
+                count += sqlx::query(sql).bind(identity).bind(verifier).bind(sha256_hex(path)).bind(path)
+                    .execute(&mut *tx).await?.rows_affected();
+            }
+            tx.commit().await?;
+        });
+        Ok(count)
+    }
+
+    /// (job/file identity, verifier, destination). Never store a replayable signature.
+    pub async fn decypharr_streams(&self) -> Result<Vec<(String, String, ItemId)>, Error> {
+        let sql = "SELECT strm_identity, strm_verifier, item_id FROM legacy_paths WHERE strm_identity IS NOT NULL AND strm_verifier IS NOT NULL";
+        let rows: Vec<(String, String, Uuid)> = on!(self, pool => {
+            sqlx::query_as(sql).fetch_all(pool).await?
+        });
+        Ok(rows
+            .into_iter()
+            .map(|(id, verifier, item)| (id, verifier, ItemId(item)))
+            .collect())
+    }
+
     /// Removes every row from `legacy_paths`, called once both altmount compatibility
     /// flags have retired. Returns how many rows were deleted.
     pub async fn clear_legacy_paths(&self) -> Result<u64, Error> {

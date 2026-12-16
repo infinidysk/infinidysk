@@ -2,8 +2,8 @@ use crate::replacements::requested_file;
 use crate::{remove_set, temp_sqlite};
 use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
 use infinidysk_db::{
-    Db, Defect, Finish, FirstCheck, HealthCheck, HealthResult, HealthState, HealthStatus,
-    HistoryEntry, Item, JobStatus, QueueEntry, Recheck, Repair, UserAction,
+    Db, Defect, Finish, FirstCheck, HealthCheck, HealthMetadata, HealthResult, HealthState,
+    HealthStatus, HistoryEntry, Item, JobStatus, QueueEntry, Recheck, Repair, UserAction, now_ms,
 };
 
 pub(super) async fn first_checks(db: &Db) {
@@ -33,7 +33,10 @@ pub(super) async fn first_checks(db: &Db) {
     db.enqueue(&job, b"nzb").await.expect("enqueue");
     let dir = Item::child(&content, "first", ItemKind::Directory).expect("valid");
     let good = Item::child(&dir, "a.mkv", ItemKind::NzbFile).expect("valid");
-    let broken = Item::child(&dir, "b.mp4", ItemKind::NzbFile).expect("valid");
+    let mut broken = Item::child(&dir, "b.mp4", ItemKind::NzbFile).expect("valid");
+    let meta = BlobId::new();
+    broken.meta_blob = Some(meta);
+    broken.nzb_blob = Some(job.nzb_blob);
     let healthy = FirstCheck {
         status: HealthStatus {
             state: HealthState::Healthy,
@@ -80,7 +83,7 @@ pub(super) async fn first_checks(db: &Db) {
     let checks = [(good.id, healthy.clone()), (broken.id, suspect.clone())];
     let items = [dir, good.clone(), broken.clone()];
     assert!(
-        db.finish_job(&history, &items, &[], &checks, &[])
+        db.finish_job(&history, &items, &[(meta, b"original")], &checks, &[])
             .await
             .expect("finish")
     );
@@ -112,6 +115,148 @@ pub(super) async fn first_checks(db: &Db) {
     assert_eq!(
         (probe.requested_at, probe.defect, probe.structural_hold),
         (None, Some(defect), true)
+    );
+
+    // A playback miss starts the article confirmation interval even while
+    // a container hold is pending. A late structural check must not undo it.
+    let id = broken.id;
+    let (_, generation) = db
+        .item_meta_generation(id)
+        .await
+        .expect("query")
+        .expect("stored");
+    let observed = HealthMetadata {
+        id: meta,
+        generation,
+        changed: Some(b"hole"),
+    };
+    assert!(
+        db.report_playback(id, Some(observed))
+            .await
+            .expect("report")
+    );
+    let (_, reported) = db.health(id).await.expect("query").expect("stored");
+    assert!(reported.suspect_since.is_some());
+    assert_eq!(reported.recheck, Recheck::Playback);
+    // Even with a matching request revision a stale blob cannot reinstate the hold.
+    let finish = Finish {
+        metadata: Some(HealthMetadata {
+            changed: None,
+            ..observed
+        }),
+        structural: Some(infinidysk_db::Structural {
+            defect: Some(defect),
+            hold: true,
+        }),
+        ..Finish::default()
+    };
+    let saved = db
+        .finish_health(id, &reported, Recheck::Playback, Recheck::None, finish)
+        .await
+        .expect("finish");
+    assert!(!saved);
+    assert!(!db.media_probe(id).await.expect("probe").structural_hold);
+    assert_eq!(
+        db.blob(meta).await.expect("query").expect("stored"),
+        b"hole"
+    );
+
+    // A failed step may defer its own check, never a newer playback request.
+    db.postpone_health(id, 10, suspect.status.repair_request)
+        .await
+        .expect("postpone stale step");
+    let (_, due) = db.health(id).await.expect("query").expect("stored");
+    assert_eq!(due, reported);
+    db.postpone_health(id, 10, reported.repair_request)
+        .await
+        .expect("postpone current step");
+    let (_, deferred) = db.health(id).await.expect("query").expect("stored");
+    assert_eq!(deferred.recheck, Recheck::Deferred);
+    assert_eq!(deferred.next_check, Some(10));
+    // A manual request the failed step leaves unanswered stays as a retry.
+    db.request_recheck(id, Recheck::User)
+        .await
+        .expect("request");
+    db.postpone_health(id, 20, reported.repair_request)
+        .await
+        .expect("postpone manual request");
+    let (_, manual) = db.health(id).await.expect("query").expect("stored");
+    assert_eq!(
+        (manual.recheck, manual.next_check),
+        (Recheck::Deferred, Some(20))
+    );
+    let degraded = HealthStatus {
+        state: HealthState::Degraded,
+        suspect_since: None,
+        ..manual
+    };
+    assert!(
+        db.set_health_recheck(id, &degraded, Recheck::Deferred, Recheck::Deferred)
+            .await
+            .expect("commit degraded verdict")
+    );
+    // A slow enqueue may finish past its deadline. The retry still belongs
+    // to this step until a newer write supersedes it.
+    let retry = now_ms() + 60_000;
+    assert!(
+        db.reschedule_health(id, &degraded, Some(retry), Recheck::Deferred)
+            .await
+            .expect("back off after a slow enqueue")
+    );
+    let (_, manual) = db.health(id).await.expect("query").expect("stored");
+
+    // A restored schedule replaces only the retry date its step left. A newer write that
+    // moved the date (an eviction, a wake-up) or the request revision keeps its schedule.
+    for stale in [
+        HealthStatus {
+            next_check: Some(retry - 1),
+            ..manual
+        },
+        HealthStatus {
+            repair_request: manual.repair_request - 1,
+            ..manual
+        },
+        HealthStatus {
+            state: HealthState::Healthy,
+            ..manual
+        },
+    ] {
+        assert!(
+            !db.reschedule_health(id, &stale, Some(99), Recheck::None)
+                .await
+                .expect("reschedule stale step")
+        );
+        assert_eq!(
+            db.health(id).await.expect("query").expect("stored").1,
+            manual
+        );
+    }
+    // Simulate a wake at the exact retry timestamp, even if the scheduler's
+    // clock still reads an earlier time. The state and deadline stay identical.
+    db.wake_par2(job.nzb_blob, retry).await.expect("wake");
+    assert!(
+        !db.reschedule_health(id, &manual, Some(99), Recheck::None)
+            .await
+            .expect("restore after wake")
+    );
+    let (_, woken) = db.health(id).await.expect("query").expect("stored");
+    assert_eq!(
+        (woken.next_check, woken.recheck),
+        (Some(retry), Recheck::Deferred)
+    );
+    assert!(
+        db.reschedule_health(id, &woken, Some(99), Recheck::None)
+            .await
+            .expect("reschedule current step")
+    );
+    let (_, restored) = db.health(id).await.expect("query").expect("stored");
+    assert_eq!(
+        restored,
+        HealthStatus {
+            next_check: Some(99),
+            recheck: Recheck::None,
+            ..woken
+        }
     );
 }
 

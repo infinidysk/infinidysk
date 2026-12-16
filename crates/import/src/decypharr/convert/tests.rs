@@ -43,7 +43,7 @@ fn file(kind: &str, slices: &[(i64, &str, i64, i64)]) -> NzbFileMeta {
         is_deleted: false,
         is_stored: kind != "media",
         segment_size: 0,
-        is_encrypted: false,
+        encryption: crate::decypharr::Encryption::Clear,
         segments,
     }
 }
@@ -167,6 +167,39 @@ async fn upstream_stored_archives_play_across_clipped_edges_without_probes() {
             meta::Outcome::OfflineUntrustedTail(meta.clone())
         );
         playback(&server, &meta, &data[..size], seams).await;
+    }
+}
+
+#[tokio::test]
+async fn encrypted_rar5_uses_one_chain_across_volumes_and_trims_padding() {
+    let data = (0..1310)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect::<Vec<_>>();
+    for probes in [0, 4] {
+        let mut source = fixture(archive!("13.meta"));
+        if probes > 0 {
+            // Unknown numbering forces head and tail probes on both volumes.
+            for segment in &mut source.segments {
+                segment.number += 3;
+            }
+        }
+        let articles = post("130", "1.bin", archive!("13.part1.rar"), 256)
+            .into_iter()
+            .chain(post("131", "1.bin", archive!("13.part2.rar"), 256));
+        let server = LoopbackServer::start(articles).await.unwrap();
+        let meta = convert(&source, &loopback_client(&server)).await.unwrap();
+        assert_eq!(server.body_commands(), probes);
+        assert!(meta.encrypted());
+        assert_eq!(meta.file_parts().len(), 2);
+        let expected = if probes == 0 {
+            meta::Outcome::OfflineUntrustedTail(meta.clone())
+        } else {
+            meta::Outcome::Probe {
+                estimated_probes: 4,
+            }
+        };
+        assert_eq!(meta::classify(&source), expected);
+        playback(&server, &meta, &data, &[16, 181, 437, 640, 820, 1076, 1296]).await;
     }
 }
 
@@ -491,4 +524,27 @@ async fn an_unexpected_head_probe_still_obeys_the_file_limit() {
     );
     assert_eq!(server.body_commands(), MAX_PROBES);
     assert!(!server.body_counts().contains_key("a-0@loopback"));
+}
+
+#[tokio::test]
+async fn encrypted_maps_must_cover_exactly_the_padded_member_before_probing() {
+    let mut source = fixture(archive!("13.meta"));
+    let server = LoopbackServer::start([]).await.unwrap();
+    let client = loopback_client(&server);
+    for size in [1296, 1313] {
+        source.size = size;
+        assert!(matches!(meta::classify(&source), meta::Outcome::Failed(_)));
+        assert!(matches!(convert(&source, &client).await, Err(Invalid(_))));
+    }
+    source.size = 1312;
+    assert_eq!(convert(&source, &client).await.unwrap().size(), 1312);
+    for (kind, offset) in [("media", 0), ("7z", 0), ("zip", 0), ("rar", 1)] {
+        source.file_type = kind.into();
+        source.start_offset = offset;
+        assert_eq!(
+            convert(&source, &client).await,
+            Err(ConversionError::Skipped(meta::Skip::Encrypted))
+        );
+    }
+    assert_eq!(server.body_commands(), 0);
 }

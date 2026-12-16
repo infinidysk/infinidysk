@@ -71,7 +71,10 @@ fn webdav_client(headers: &HeaderMap) -> bool {
 pub async fn serve(request: Request, next: Next) -> Response {
     let method = request.method();
     let path = request.uri().path();
-    if (method != Method::GET && method != Method::HEAD) || backend(path) {
+    if (method != Method::GET && method != Method::HEAD)
+        || backend(path)
+        || path.contains("/stream/")
+    {
         return next.run(request).await;
     }
     let name = path.trim_start_matches('/');

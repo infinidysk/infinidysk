@@ -82,6 +82,8 @@ For headless installs, every setting can be configured with environment variable
 | **Image** | `ghcr.io/infinidysk/infinidysk-next`, for Linux x64 and arm64 |
 | **Tags** | `latest` and `v2` follow the newest stable 2.x release, `v2.x.y` pins one release, `edge` carries pre-release test builds, and `nightly` builds daily from `main`. See [Image tags](https://www.infinidysk.com/v2/#image). |
 
+Automatic cleanup of a disconnected FUSE mount needs Linux 3.15 or later. On older kernels, the mount owner must detach the old mount before infinidysk can mount again.
+
 Next steps in the docs:
 
 1. [Run with Docker](https://www.infinidysk.com/v2/install/docker/) or [on Kubernetes with Helm](charts/infinidysk/README.md)
@@ -107,7 +109,7 @@ Next steps in the docs:
 - Backup and restore for SQLite, [scheduled maintenance jobs](https://www.infinidysk.com/v2/operate/maintenance/) (including unread download cleanup) and Prometheus metrics
 - Read traces and support packs for playback problems
 - Updates from the System page for installs that run the release archive: a signed download, and the previous version comes back when the new one does not start
-- One-time imports from 1.x, altmount (SQLite or PostgreSQL) and [Decypharr Usenet libraries](#migrate-a-decypharr-usenet-library)
+- One-time imports from 1.x, altmount (SQLite or PostgreSQL) and [Decypharr Usenet libraries](#migrate-a-decypharr-usenet-library) with symlinks or signed STRM files
 
 **Not in 2.x yet**
 
@@ -126,13 +128,26 @@ Use a stopped Decypharr 2.5–2.7.2 data directory or a consistent snapshot. Kee
 5. Create the admin account. Check the report on **System** and configure the library folders under **Settings → Imports**. Give infinidysk write access to these folders. Update the SAB URL and key in each Arr. Check the new WebDAV credentials and any previous URL prefix.
 6. Verify playback, an archive seek, an existing Arr item and a new grab. Wait for the library scan to rewrite matching symlinks to `.ids`. Remove the import variable and read-only source mount after success. On mixed installs, restart Decypharr for debrid only and verify its links before resuming automation and trash removal.
 
-Only completed Usenet files with usable metadata migrate. Direct mount mode, local downloads, signed STRM links, encrypted or compressed archive members, pending jobs and SAB history do not migrate. Imported files lack original NZBs for export, reprocessing and PAR2 repair. The importer may fetch up to 64 articles per file to verify sizes. The destination can use SQLite or PostgreSQL.
+Only completed Usenet files with usable metadata migrate. Encrypted stored RAR5 members can migrate when Decypharr saved the derived key, IV and complete encrypted byte ranges. Direct mount mode, local downloads, other encrypted formats, compressed archive members, pending jobs and SAB history do not migrate. Imported files lack original NZBs for export, reprocessing and PAR2 repair. The importer may fetch up to 64 articles per file to verify sizes. The destination can use SQLite or PostgreSQL.
 
 The scan accepts old `nzbs/` links only under the Decypharr mount. The new mount keeps its own `/nzbs`. Rollback is available until a complete clean scan and seven days without legacy playback, or until you choose **Stop accepting now**. To revert, stop infinidysk and run `infinidysk import-rollback --to decypharr --dry-run` with the same config and library mounts. Check the counts, then repeat without `--dry-run` and restart Decypharr. This restores matching symlinks as absolute `<old mount>/__all__/<folder>/<file>` links, including links that used relative paths or `nzbs/`. Keep your backup for exact restoration.
+
+### Signed Decypharr STRM files
+
+For exports with stable file IDs, keep the original `strm.secret`, `strm.path`, `strm.enabled`, `app_url` and `url_base` in the stopped snapshot. Check the signed identity count in the startup report. The database stores a verifier for each imported file. The signing secret stays in the source.
+
+1. Mount the original export read-only at the exact `strm.path` Decypharr used. For example, if that path was `/export`, add `/host/path/export:/export:ro` to the infinidysk volumes. In containers, both rewrite and rollback require a read-only mount at that path. Mounting only its parent directory will block both operations. Use a separate writable copy as the library folder. A second bind mount of the same files is unsafe.
+2. Route the old `/stream/` URLs to infinidysk, preserving any URL base and query string. In a mixed library, keep debrid playback on Decypharr. If both use the same URL, keep the old service reachable until the copied Usenet links have been rewritten.
+3. Set **Network → Public URL** and add the copy under **Settings → Imports**. The scan rewrites matching signed URLs to native per-item links. Other files stay unchanged. Verify playback and seeking from the copy. Signed links have their own use count and seven-day retirement period, independent of symlinks.
+4. To roll back before retirement, stop infinidysk and run `infinidysk import-rollback --to decypharr --decypharr-dir /source --decypharr-url https://old.example --dry-run`. Supply the old origin without a path. The command reads the URL base and signing secret from the backup. Check the counts and repeat without `--dry-run`. As with symlinks, keep a backup for exact restoration.
 
 ## Reporting problems
 
 See [Reporting a bug](https://www.infinidysk.com/v2/help/reporting/): the image tag, a support pack from the System page, and for playback problems a read trace. Never post provider passwords or API keys. Release names are not needed; describe the file instead (for example "stored RAR5 episode").
+
+## Contributing
+
+infinidysk does not accept direct pull requests. We gladly welcome bug reports and feature requests — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Development
 
