@@ -467,6 +467,17 @@ impl Request {
             } else {
                 None
             };
+        // Settle the stall attempt before the caller sees the reply, so a failover read
+        // that starts right after a demoting timeout already ranks this provider behind.
+        if let Some(outcome) = stall_outcome
+            && let Some(stall) = &self.tag.stall
+            && stall.finish(outcome)
+        {
+            tracing::debug!(
+                provider = self.tag.provider,
+                "demoting stalled playback provider"
+            );
+        }
         let delivered = if let Some(reply) = reply.filter(|r| !r.is_closed()) {
             reply.send(result).is_ok()
         } else {
@@ -477,15 +488,6 @@ impl Request {
             }
             false
         };
-        if let Some(outcome) = stall_outcome
-            && let Some(stall) = &self.tag.stall
-            && stall.finish(outcome)
-        {
-            tracing::debug!(
-                provider = self.tag.provider,
-                "demoting stalled playback provider"
-            );
-        }
         // Settle the original breaker attempt (preserving probe identity) when the caller
         // left before receiving the reply. A local pre-reply cleanup cutoff is dropped
         // unrecorded so a healthy slow provider is not penalized by ordinary seeks.
