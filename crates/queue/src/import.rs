@@ -730,13 +730,13 @@ async fn plan(
         .zip(firsts)
         .enumerate()
         .map(|(i, (file, first))| {
-            let matched = first.as_ref().and_then(|b| {
-                let bytes = file.bytes();
+            let head = first.as_ref().map(|_| job.head(&file.segments[0].id));
+            let hash_16k = first.as_ref().zip(head.as_ref()).and_then(|(b, head)| {
                 let whole_16k = b.len >= 16 << 10 || b.len == b.file_size;
-                if b.offset != 0 || !whole_16k {
-                    return None;
-                }
-                let hash = infinidysk_par2::hash_16k(&job.head(&file.segments[0].id));
+                (b.offset == 0 && whole_16k).then(|| infinidysk_par2::hash_16k(head))
+            });
+            let matched = hash_16k.and_then(|hash| {
+                let bytes = file.bytes();
                 let mut matches = par2.files.iter().filter(|(_, _, f)| {
                     f.hash_16k == hash && f.length <= bytes && f.length * 100 >= bytes * 95
                 });
@@ -755,19 +755,33 @@ async fn plan(
             });
             let name =
                 matched.map_or_else(|| file.name().to_owned(), |(_, _, f, _)| f.name.clone());
-            let kind = match (names::classify(&name), first.as_ref()) {
-                (Kind::Par2, _) => Kind::Par2,
-                (kind, None) => kind,
-                (kind, Some(_)) => {
+            let kind = match (names::classify(&name), first.as_ref(), head.as_deref()) {
+                (Kind::Par2, _, _) => Kind::Par2,
+                (kind, None, _) | (kind, _, None) => kind,
+                (kind, Some(b), Some(head)) => {
                     let is_rar = matches!(
-                        infinidysk_archive::detect(&job.head(&file.segments[0].id)),
+                        infinidysk_archive::detect(head),
                         Some(Format::Rar4 | Format::Rar5)
                     );
-                    let is_par2 = matched.is_none() && par2.parity[i];
+                    let protected = matched.is_some()
+                        || (par2.parity[i]
+                            && hash_16k.is_some_and(|hash| {
+                                par2.files.iter().any(|(_, _, f)| {
+                                    f.hash_16k == hash
+                                        && names::classify(&f.name) != Kind::Par2
+                                        && (f.length == b.file_size
+                                            || (file.segments.len() == 1 && f.length == b.len))
+                                })
+                            }));
+                    let is_par2 = !protected && par2.parity[i];
                     match kind {
                         Kind::Par2 => Kind::Par2,
                         Kind::Rar { .. } if is_rar => kind,
-                        Kind::Rar { .. } | Kind::Plain if is_par2 => Kind::Par2,
+                        Kind::Rar { .. } | Kind::SevenZip { volume: 0, .. } | Kind::Plain
+                            if is_par2 =>
+                        {
+                            Kind::Par2
+                        }
                         Kind::Rar { .. } => Kind::Plain,
                         Kind::Plain if is_rar => Kind::Rar {
                             set: String::new(),

@@ -28,13 +28,15 @@ pub(super) async fn read_par2(
 ) -> Result<Par2, Error> {
     // PAR2 bodies are held whole.
     let par2 = |i: usize| {
-        firsts[i].as_ref().filter(|b| b.offset == 0)?;
-        job.bodies()
+        let first = firsts[i].as_ref().filter(|b| b.offset == 0)?;
+        let data = job
+            .bodies()
             .entries
             .get(&nzb.files[i].segments[0].id)
             .and_then(Held::data)
             .filter(|data| data.starts_with(PAR2_MAGIC))
-            .cloned()
+            .cloned()?;
+        Some((data, first.file_size.max(nzb.files[i].bytes())))
     };
     let mut candidates: Vec<usize> = (0..firsts.len()).filter(|&i| par2(i).is_some()).collect();
     candidates.sort_by_key(|&i| {
@@ -55,14 +57,15 @@ pub(super) async fn read_par2(
             skipped.push(i);
             continue;
         }
-        let Some(data) = par2(i) else {
+        let Some((data, max_size)) = par2(i) else {
             continue;
         };
         let mut reader = infinidysk_par2::Reader::default();
         let limit = PAR2_MAX_BYTES.min(PAR2_TOTAL_BYTES - bytes);
         if !reader.push_bounded(&data, limit) {
             if names::classify(nzb.files[i].name()) != Kind::Par2 {
-                parity[i] = par2_prefix_set(&data, nzb.files[i].segments.len() > 1).is_some();
+                parity[i] =
+                    par2_prefix_set(&data, nzb.files[i].segments.len() > 1, max_size).is_some();
             }
             continue;
         }
@@ -90,7 +93,7 @@ pub(super) async fn read_par2(
         }
         let has_unread = segments_read < nzb.files[i].segments.len();
         parity[i] = reader.volume_set(0).is_some()
-            || truncated_header_set(&data, reader.buffered(), has_unread).is_some();
+            || truncated_header_set(&data, reader.buffered(), has_unread, max_size).is_some();
         bytes += reader.buffered();
         let index = reader.index();
         for f in index.files {
@@ -124,14 +127,14 @@ pub(super) async fn read_par2(
     let known: Vec<_> = files.iter().filter_map(|f| f.0).collect();
     let mut unread = false;
     for i in skipped {
-        let Some(data) = par2(i) else {
+        let Some((data, max_size)) = par2(i) else {
             continue;
         };
         let set = if names::classify(nzb.files[i].name()) == Kind::Par2 {
             data.get(32..48)
                 .and_then(|set| infinidysk_par2::Id::try_from(set).ok())
         } else {
-            let set = par2_prefix_set(&data, nzb.files[i].segments.len() > 1);
+            let set = par2_prefix_set(&data, nzb.files[i].segments.len() > 1, max_size);
             parity[i] = set.is_some();
             set
         };
@@ -149,20 +152,21 @@ pub(super) async fn read_par2(
 
 /// Recovery set ID proven from an already-fetched PAR2 prefix: a checksum-validated packet
 /// when one fits, or a strict 64-byte PAR2 packet header when unread segments remain.
-fn par2_prefix_set(data: &[u8], has_unread: bool) -> Option<infinidysk_par2::Id> {
+fn par2_prefix_set(data: &[u8], has_unread: bool, max_size: u64) -> Option<infinidysk_par2::Id> {
     let mut probe = infinidysk_par2::Reader::with_recovery_limit(0);
     probe.push(data);
     probe
         .volume_set(0)
-        .or_else(|| truncated_header_set(data, data.len(), has_unread))
+        .or_else(|| truncated_header_set(data, data.len(), has_unread, max_size))
 }
 
 /// Recovery set ID from a PAR2 2.0 packet header at byte 0 whose packet extends past the
-/// `buffered` bytes read so far and still has unread segments remaining.
+/// `buffered` bytes read so far, fits within `max_size`, and still has unread segments.
 fn truncated_header_set(
     head: &[u8],
     buffered: usize,
     has_unread: bool,
+    max_size: u64,
 ) -> Option<infinidysk_par2::Id> {
     const HEADER: usize = 64;
     const MAX_PACKET: u64 = 16 << 20;
@@ -178,7 +182,7 @@ fn truncated_header_set(
     }
     let len = u64::from_le_bytes(head[8..16].try_into().ok()?);
     let buffered = u64::try_from(buffered).ok()?;
-    if len < HEADER as u64 || !len.is_multiple_of(4) || len <= buffered {
+    if len < HEADER as u64 || !len.is_multiple_of(4) || len <= buffered || len > max_size {
         return None;
     }
     let kind: &[u8; 16] = head[48..64].try_into().ok()?;

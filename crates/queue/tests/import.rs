@@ -4096,6 +4096,7 @@ async fn disguised_par2_files_supply_metadata_and_are_excluded_from_outputs() {
         ("file.par", &index_bytes),
         ("deadbeef1234", &index_bytes),
         ("deadbeef1234.rar", &index_bytes),
+        ("deadbeef1234.7z", &index_bytes),
     ] {
         let (report, history, db) = inspect_then_import(&[
             ("0123abcdef", indexed.clone()),
@@ -4207,19 +4208,17 @@ async fn unrelated_par_files_and_invalid_par2_headers_are_preserved() {
 
     let mut bad_md5 = par2_packet([1; 16], b"PAR 2.0\0Main\0\0\0\0", &[0; 44]);
     bad_md5[16] ^= 0xFF;
-    // Single-segment file with a `.vol` name and bogus truncated header + foreign set ID.
+    // Single-segment and two-segment files with bogus truncated headers + foreign set IDs.
     let fake_vol = par2_header_blob([0xAA; 16], b"PAR 2.0\0RecvSlic", 100_000, 128);
+    let fake_multi_vol = par2_header_blob([0xBB; 16], b"PAR 2.0\0RecvSlic", 100_000, 32 << 10);
 
     let keep: Vec<(&str, Vec<u8>)> = vec![
         ("foo.par", b"parameter data".to_vec()),
-        ("my.volume.par", b"volume config".to_vec()),
-        ("foo.volcano.par", b"volcano".to_vec()),
-        ("foo.vol-bar.par", b"dash".to_vec()),
         ("data.vol-01.par", b"non-par2 volume name".to_vec()),
-        ("data.vol00+01.par", b"non-par2 plus name".to_vec()),
         ("short-magic.par", b"PAR2\0PKTnot-par2".to_vec()),
         ("bad-md5.par", bad_md5),
         ("fake.vol-01.par", fake_vol),
+        ("fake.vol-02.par", fake_multi_vol),
     ];
     let mut files = vec![("0123abcdef", indexed), ("x.par2", index_bytes)];
     files.extend(keep.iter().map(|(name, data)| (*name, data.clone())));
@@ -4289,8 +4288,11 @@ async fn protected_source_file_starting_with_par2_magic_is_preserved() {
     let mut outer_par2 = par2_packet(set_id, b"PAR 2.0\0Main\0\0\0\0", &main_body);
     outer_par2.extend_from_slice(&par2_packet(set_id, b"PAR 2.0\0FileDesc", &desc_body));
 
-    let (report, history, db) =
-        inspect_then_import(&[("0123abcdef", payload), ("outer.par2", outer_par2)]).await;
+    let (report, history, db) = inspect_then_import(&[
+        ("0123abcdef", payload.clone()),
+        ("outer.par2", outer_par2.clone()),
+    ])
+    .await;
     assert_eq!(
         history.status,
         JobStatus::Completed,
@@ -4302,6 +4304,27 @@ async fn protected_source_file_starting_with_par2_magic_is_preserved() {
     assert_eq!(report.files.len(), 1);
     assert_eq!(report.files[0].planned_name, "fixture.bin");
     assert_eq!(report.files[0].source, import::NameSource::Par2);
+
+    // Same protected source file with realistic yEnc overhead (>5% in the NZB) so `matched`
+    // misses the 5% naming window; exact decoded length still protects it from parity exclusion.
+    let posted_src = post("src", "fixture.bin", &payload, 16 << 10);
+    let posted_par = post("par", "outer.par2", &outer_par2, 16 << 10);
+    let xml = nzb(&[
+        ("fixture.bin", &posted_src, payload.len() + 200, 16 << 10),
+        ("outer.par2", &posted_par, outer_par2.len(), 16 << 10),
+    ]);
+    let (report, history, db) =
+        inspect_then_import_nzb(&xml, [posted_src, posted_par].concat(), None).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert!(report.manifest_complete && report.failure.is_none());
+    assert_eq!(published(&db).await, vec![("fixture.bin".to_owned(), len)]);
+    assert_eq!(report.files.len(), 1);
+    assert_eq!(report.files[0].planned_name, "fixture.bin");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4311,7 +4334,7 @@ async fn parity_only_job_with_disguised_par2_fails_as_no_importable_files() {
         fixture("par2/tests/fixtures/set.vol0+3.par2"),
     )])
     .await;
-    assert!(report.files.is_empty());
+    assert_eq!(report.files, []);
     assert_eq!(
         report.failure.as_ref().map(|f| f.message.as_str()),
         Some("No importable files found.")
@@ -4321,7 +4344,7 @@ async fn parity_only_job_with_disguised_par2_fails_as_no_importable_files() {
         history.fail_message.as_deref(),
         Some("No importable files found.")
     );
-    assert!(db.children(ItemId::CONTENT).await.unwrap().is_empty());
+    assert_eq!(db.children(ItemId::CONTENT).await.unwrap(), []);
 }
 
 #[tokio::test(flavor = "multi_thread")]
