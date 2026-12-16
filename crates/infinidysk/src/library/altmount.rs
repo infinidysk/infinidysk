@@ -518,13 +518,16 @@ async fn separate_export(gates: &Gates, original: &Path, root: &Path) -> Result<
             )),
             stalled @ Gated::Stalled(_) => stalled,
         })?;
+    #[cfg(target_os = "linux")]
+    let container = infinidysk_mount::in_container().await;
     let path = root.to_owned();
     gates
         .run(root, move |_| {
             let library = crate::config::resolve_mount_blocking(&path)?;
             let overlap = crate::config::paths_overlap(&export, &library);
             #[cfg(target_os = "linux")]
-            let overlap = overlap || infinidysk_mount::bind_mounts_overlap(&export, &library)?;
+            let overlap =
+                overlap || infinidysk_mount::export_overlaps_library(&export, &library, container)?;
             Ok(!overlap)
         })
         .await
@@ -2612,14 +2615,24 @@ mod tests {
         }
     }
 
+    async fn export_fixture(tmp: &Path) -> PathBuf {
+        // In Docker use an existing read-only mount. The guard only reads its metadata.
+        #[cfg(target_os = "linux")]
+        if infinidysk_mount::in_container().await {
+            return PathBuf::from("/sys");
+        }
+        let export = tmp.join("export");
+        tokio::fs::create_dir(&export).await.unwrap();
+        export
+    }
+
     #[tokio::test]
     async fn decypharr_overlap_stalls_are_isolated_to_each_folder() {
         use std::time::Duration;
 
         let tmp = TempDir::new("decypharr-overlap");
-        let original = tmp.path().join("export");
+        let original = export_fixture(tmp.path()).await;
         let root = tmp.path().join("library");
-        fs::create_dir(&original).unwrap();
         fs::create_dir(&root).unwrap();
         let gates = Gates::new(Duration::from_millis(200));
         for folder in [&original, &root] {
@@ -2721,7 +2734,8 @@ mod tests {
         library.wake_altmount_sweeps().await;
         library.sweep_altmount(&cancel).await;
         assert_eq!(fs::read_to_string(&link).unwrap(), url);
-        fs::create_dir(&original).unwrap();
+        let export = export_fixture(h.tmp.path()).await;
+        symlink(&export, &original).unwrap();
         library.wake_altmount_sweeps().await;
         library.sweep_altmount(&cancel).await;
         assert_eq!(fs::read_to_string(&foreign).unwrap(), bad);
@@ -2758,13 +2772,13 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&link).unwrap(), native);
         opts.dry_run = false;
-        fs::remove_dir(&original).unwrap();
+        fs::remove_file(&original).unwrap();
         let err = rollback_imported(&h.db, &settings, &opts)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("Decypharr export"));
         assert_eq!(fs::read_to_string(&link).unwrap(), native);
-        fs::create_dir(&original).unwrap();
+        symlink(&export, &original).unwrap();
         rollback_imported(&h.db, &settings, &opts).await.unwrap();
         let restored = fs::read_to_string(&link).unwrap();
         assert_eq!(resolver.altmount_strm(&restored), vec![item.id]);
