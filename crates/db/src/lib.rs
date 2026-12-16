@@ -1226,41 +1226,16 @@ pub fn now_ms() -> i64 {
 }
 
 #[cfg(test)]
-pub(crate) struct SubtreeReadPause {
-    entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    resume: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-}
-
-#[cfg(test)]
-impl SubtreeReadPause {
-    pub(crate) fn new(
-        entered: tokio::sync::oneshot::Sender<()>,
-        resume: tokio::sync::oneshot::Receiver<()>,
-    ) -> Self {
-        Self {
-            entered: std::sync::Mutex::new(Some(entered)),
-            resume: std::sync::Mutex::new(Some(resume)),
-        }
-    }
-}
-
-#[cfg(test)]
 tokio::task_local! {
-    pub(crate) static AFTER_SUBTREE_READ: Arc<SubtreeReadPause>;
+    static AFTER_SUBTREE_READ: Arc<tokio::sync::Barrier>;
 }
 
 #[cfg(test)]
-pub(crate) async fn pause_after_subtree_read() {
-    let Ok(pause) = AFTER_SUBTREE_READ.try_with(Arc::clone) else {
-        return;
-    };
-    let entered = pause.entered.lock().expect("pause lock").take();
-    if let Some(tx) = entered {
-        let _ = tx.send(());
-    }
-    let resume = pause.resume.lock().expect("pause lock").take();
-    if let Some(rx) = resume {
-        let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
+async fn pause_after_subtree_read() {
+    if let Ok(barrier) = AFTER_SUBTREE_READ.try_with(Arc::clone) {
+        // Let the other writer start, then wait for its write to finish.
+        barrier.wait().await;
+        barrier.wait().await;
     }
 }
 

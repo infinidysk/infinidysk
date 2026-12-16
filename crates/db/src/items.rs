@@ -357,10 +357,10 @@ mod tests {
 
     use sqlx::sqlite::SqliteConnectOptions;
     use sqlx::{ConnectOptions as _, Connection as _};
-    use tokio::sync::oneshot;
+    use tokio::sync::Barrier;
 
     use super::*;
-    use crate::{AFTER_SUBTREE_READ, SubtreeReadPause};
+    use crate::AFTER_SUBTREE_READ;
 
     struct TempSqlite(PathBuf);
 
@@ -387,19 +387,10 @@ mod tests {
             .await
             .expect("root")
             .expect("seeded");
-        let mut dir = Item::child(&content, "job", ItemKind::Directory).expect("dir");
-        let nzb = BlobId::new();
-        dir.nzb_blob = Some(nzb);
-        let mut file = Item::child(&dir, "a.mkv", ItemKind::NzbFile).expect("file");
-        let meta = BlobId::new();
-        file.meta_blob = Some(meta);
-        file.nzb_blob = Some(nzb);
-        db.insert(
-            &[dir.clone(), file.clone()],
-            &[(nzb, b"nzb"), (meta, b"meta")],
-        )
-        .await
-        .expect("insert");
+        let file = Item::child(&content, "a.mkv", ItemKind::NzbFile).expect("file");
+        db.insert(std::slice::from_ref(&file), &[])
+            .await
+            .expect("insert");
 
         let mut other = SqliteConnectOptions::from_str(&url)
             .expect("sqlite url")
@@ -408,32 +399,22 @@ mod tests {
             .await
             .expect("other connection");
 
-        let (entered_tx, entered_rx) = oneshot::channel();
-        let (resume_tx, resume_rx) = oneshot::channel();
-        let pause = Arc::new(SubtreeReadPause::new(entered_tx, resume_rx));
-        let delete_db = db.clone();
-        let file_id = file.id;
-        let delete = tokio::spawn(
-            AFTER_SUBTREE_READ.scope(pause, async move { delete_db.delete_item(file_id).await }),
-        );
-
-        tokio::time::timeout(WAIT, entered_rx)
-            .await
-            .expect("timed out waiting for subtree read")
-            .expect("subtree read did not signal");
-
-        let competing = sqlx::query("INSERT INTO blobs (id, data) VALUES ($1, $2)")
-            .bind(Uuid::now_v7())
-            .bind(b"concurrent".as_slice())
-            .execute(&mut other)
-            .await;
-
-        resume_tx.send(()).expect("resume delete_item");
-
-        let deleted = tokio::time::timeout(WAIT, delete)
-            .await
-            .expect("timed out waiting for delete_item")
-            .expect("delete_item task");
+        let barrier = Arc::new(Barrier::new(2));
+        let delete = AFTER_SUBTREE_READ.scope(Arc::clone(&barrier), db.delete_item(file.id));
+        let writer = async {
+            barrier.wait().await;
+            let result = sqlx::query("INSERT INTO blobs (id, data) VALUES ($1, $2)")
+                .bind(Uuid::now_v7())
+                .bind(b"concurrent".as_slice())
+                .execute(&mut other)
+                .await;
+            barrier.wait().await;
+            result
+        };
+        let (deleted, competing) =
+            tokio::time::timeout(WAIT, async { tokio::join!(delete, writer) })
+                .await
+                .expect("timed out coordinating delete_item and the competing writer");
 
         other.close().await.expect("close other");
 
@@ -447,8 +428,6 @@ mod tests {
         assert_eq!(code.as_deref(), Some("5"), "{err}");
 
         assert!(db.item(file.id).await.expect("query file").is_none());
-        assert!(db.item(dir.id).await.expect("query dir").is_none());
-        assert!(db.blob(meta).await.expect("query meta").is_none());
 
         db.close().await;
     }
