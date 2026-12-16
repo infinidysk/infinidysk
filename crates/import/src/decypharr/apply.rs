@@ -291,6 +291,7 @@ impl Install {
                 let blob_id = BlobId::new();
                 item.meta_blob = Some(blob_id);
                 item.size = Some(converted.size());
+                item.encrypted = converted.encrypted();
                 if file.added > 0 {
                     item.created_at = file.added.saturating_mul(1000);
                 }

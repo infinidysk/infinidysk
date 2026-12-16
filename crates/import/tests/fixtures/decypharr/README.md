@@ -51,3 +51,17 @@ The upstream parser reported the full member length but mapped only the
 first 655 bytes. This is a negative fixture. The importer must reject the
 incomplete map before probing. The two valid windows of a shared article
 are exercised separately by `nzo-4.meta`.
+
+## Encrypted stored RAR5 playback
+
+The two volumes for `13.meta` use the same numeric payload and article size.
+The RAR5 extra record uses KDF exponent 10, salt bytes 1 through 16 and IV
+bytes 17 through 32. The test writer used Decypharr v2.7.2's
+`parseRAR5Extra` with the synthetic password `1234`, padded the 1,310 bytes
+with two zero bytes and encrypted one AES-256-CBC chain. It split the result
+at byte 640. The article ID prefixes are `130` and `131`.
+
+`RARParser.Process` and `encodeNZBV2` produced the file map. The first
+volume skips 75 header bytes and the second skips 76. The same version's
+`Storage.AddOrUpdate` wrote `13.entries.db` and `13.items.db` for the single
+completed NZB, with job and folder `13` and a 1,310-byte file.
