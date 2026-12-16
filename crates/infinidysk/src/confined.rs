@@ -220,6 +220,26 @@ impl Root {
         fsync(last(&chain)).map_err(unsynced)
     }
 
+    /// Syncs the regular file at `path`, refusing a symlink or anything else there.
+    pub fn sync_file(&self, path: &Path) -> io::Result<()> {
+        let (dirs, name) = self.split(path)?;
+        let chain = self.dirs(&dirs, None)?;
+        // Non-blocking, so a FIFO put in its place cannot hang the open.
+        let fd = openat(
+            last(&chain),
+            name,
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )?;
+        if kind(&fstat(&fd)?) != SFlag::S_IFREG {
+            return Err(io::Error::other(format!(
+                "{} is not a regular file",
+                path.display()
+            )));
+        }
+        fsync(&fd).map_err(unsynced)
+    }
+
     /// Removes the file at `path` if there, then the folders this empties, keeping the
     /// first `keep` folders below the root.
     pub fn remove(&self, path: &Path, keep: usize) -> io::Result<()> {

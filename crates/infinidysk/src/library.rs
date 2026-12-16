@@ -3574,11 +3574,18 @@ fn publish(
         )))),
         Check::Missing => Ok(Step::conflict(path, "the target disappeared")),
         Check::Same | Check::PreviousKey(_) => {
-            // An earlier publication may have failed to sync its directory.
+            // An earlier publication, or a competing writer, may not have synced
+            // the STRM or its directory. The source goes once this returns.
+            let sync = || {
+                if !to.is_link() {
+                    root.sync_file(path)?;
+                }
+                root.sync(path)
+            };
             #[cfg(test)]
-            let synced = stall::sync_point(path, || root.sync(path));
+            let synced = stall::sync_point(path, sync);
             #[cfg(not(test))]
-            let synced = root.sync(path);
+            let synced = sync();
             Ok(match synced {
                 Ok(()) => Step::Ready,
                 Err(error) => Step::Held(error.to_string()),
