@@ -104,7 +104,7 @@ pub(super) fn stall_point(path: &Path) {
 }
 
 /// How a write in [`FAILS`] fails.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Fail {
     /// After it landed, as when the folder's sync fails.
     Landed,
@@ -114,7 +114,7 @@ enum Fail {
     /// The write goes through; the sync of a target a later run finds in place fails.
     Sync,
     /// A competing symlink appears after lookup and before publication.
-    Competing(ItemId),
+    Competing(PathBuf),
 }
 
 static FAILS: Mutex<Vec<(PathBuf, Fail)>> = Mutex::new(Vec::new());
@@ -126,7 +126,7 @@ fn fail(path: &Path) -> Option<Fail> {
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
         .find(|(p, _)| p == path)
-        .map(|(_, fail)| *fail)
+        .map(|(_, fail)| fail.clone())
 }
 
 /// The seam: runs `sync` unless the sync of the folder of `path` is in [`FAILS`].
@@ -151,8 +151,8 @@ pub(super) fn fail_point(
 
     match fail(path) {
         None | Some(Fail::Sync) => put(),
-        Some(Fail::Competing(item)) => {
-            std::os::unix::fs::symlink(format!("../mnt/{}", item.ids_path()), path)?;
+        Some(Fail::Competing(link)) => {
+            std::os::unix::fs::symlink(link, path)?;
             put()
         }
         Some(Fail::Landed) => {
@@ -213,6 +213,7 @@ impl Fixture {
             })
             .collect();
         settings.imports.strm_dir = root.join("strm").display().to_string();
+        settings.network.public_url = "http://x".to_owned();
         // Generated at startup; `/view` refuses every STRM without one.
         settings.imports.strm_key.0 = "key".to_owned();
         config.save(settings.clone()).await.unwrap();
@@ -816,20 +817,25 @@ async fn a_competing_link_is_reused_only_for_the_same_item() {
     let item = super::parse_strm(&text).unwrap().0;
     let target = source.with_extension("");
     let cancel = tokio_util::sync::CancellationToken::new();
-    for winner in [ItemId::new(), item] {
+    let mounted = f.mount.join(item.ids_path());
+    std::fs::create_dir_all(mounted.parent().unwrap()).unwrap();
+    std::fs::write(mounted, "").unwrap();
+    let valid = PathBuf::from("../mnt").join(item.ids_path());
+    for winner in [
+        PathBuf::from("../mnt").join(ItemId::new().ids_path()),
+        PathBuf::from("missing/..").join(&valid),
+        valid.clone(),
+    ] {
         FAILS
             .lock()
             .unwrap()
-            .push((target.clone(), Fail::Competing(winner)));
+            .push((target.clone(), Fail::Competing(winner.clone())));
         f.library.start(Run::default()).await;
         f.library.convert(&cancel).await;
         FAILS.lock().unwrap().retain(|(p, _)| *p != target);
-        assert_eq!(
-            std::fs::read_link(&target).unwrap(),
-            PathBuf::from(format!("../mnt/{}", winner.ids_path()))
-        );
+        assert_eq!(std::fs::read_link(&target).unwrap(), winner);
         assert_eq!(f.db.conversions().await.unwrap().len(), 0);
-        if winner == item {
+        if winner == valid {
             assert!(!source.exists());
             assert_eq!(f.library.lock().progress.converted, 1);
         } else {
@@ -892,6 +898,51 @@ async fn replay_waits_for_the_keys_that_recognize_an_equivalent_target() {
     f.library.tick().await;
     let saved: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
     assert_eq!(saved[0].rewritten_ms, None);
+}
+
+#[tokio::test]
+async fn the_first_tick_checks_a_restored_strm_before_retiring_its_key() {
+    let f = Fixture::with_stall(LIMIT * 3).await;
+    let (target, text) = seed_old_strm(&f).await;
+    let item = super::parse_strm(&text).unwrap().0;
+    let row = Conversion {
+        source: target.with_extension("").display().to_string(),
+        target: target.display().to_string(),
+        item,
+        state: super::CONVERTED,
+        from_link: true,
+        to_link: false,
+        original: format!("{}/{}", f.mount.display(), item.ids_path()),
+        written: super::rekey(&text, "key"),
+        owners: "[]".into(),
+        reason: Some("the Arr path changed".into()),
+    };
+    f.db.put_conversion(&row).await.unwrap();
+    let parked = f.root.join("restored");
+    std::fs::rename(&target, &parked).unwrap();
+    std::os::unix::fs::symlink(&parked, &target).unwrap();
+    let mut keys: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    keys[0].rewritten_ms = Some(1);
+    f.library.store(KEYS_KEY, &keys).await;
+    f.library.publish_keys(&keys);
+
+    // No check is queued, and recovery skips rows with a saved conflict.
+    let _mount = Hung::new(&f.mount);
+    let _completed = Hung::new(&f.root.join("strm"));
+    tokio::time::timeout(LIMIT, f.library.tick())
+        .await
+        .expect("checking a journaled STRM waited on an unrelated folder");
+    let saved: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].rewritten_ms, None);
+
+    // The same unresolved Arr conflict must not pin a key after a rewrite.
+    std::fs::remove_file(&target).unwrap();
+    std::fs::write(&target, &row.written).unwrap();
+    f.library.store(KEYS_KEY, &keys).await;
+    f.library.tick().await;
+    let saved: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    assert!(saved.is_empty());
 }
 
 /// `/view` no longer accepts a key the database still lists (revoked during the
@@ -1079,13 +1130,7 @@ async fn a_conflict_skips_the_walk_and_late_import_and_keeps_the_old_key() {
         reason: None,
     };
     f.db.put_conversion(&c).await.unwrap();
-    f.library
-        .parts
-        .discovery
-        .imported
-        .lock()
-        .unwrap()
-        .push(c.source);
+    f.library.imports().push(c.source.clone());
     let cancel = tokio_util::sync::CancellationToken::new();
     f.library.start(Run::default()).await;
     assert_eq!(f.library.convert(&cancel).await, Next::Again);
@@ -1093,9 +1138,53 @@ async fn a_conflict_skips_the_walk_and_late_import_and_keeps_the_old_key() {
     assert_eq!(std::fs::read_to_string(&source).unwrap(), text);
     assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
     assert_eq!(f.db.conversions().await.unwrap().len(), 0);
+    let mut keys: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    assert_eq!(keys[0].rewritten_ms, None);
+    // An import after a clean run encounters the same conflict, with no walk.
+    keys[0].rewritten_ms = Some(1);
+    f.library.store(KEYS_KEY, &keys).await;
+    f.library.imports().push(c.source.clone());
+    // Neither a failed metadata lookup nor a failed read consumes the import.
+    let parked = f.root.join("parked");
+    std::fs::rename(&f.tv, &parked).unwrap();
+    std::fs::write(&f.tv, "").unwrap();
+    f.library.tick().await;
+    assert_eq!(f.library.convert(&cancel).await, Next::Later);
+    assert_eq!(*f.library.imports(), std::slice::from_ref(&c.source));
+    std::fs::remove_file(&f.tv).unwrap();
+    std::fs::rename(parked, &f.tv).unwrap();
+    if Fixture::unreadable(&source, &text) {
+        f.library.tick().await;
+        assert_eq!(f.library.convert(&cancel).await, Next::Later);
+        assert_eq!(*f.library.imports(), std::slice::from_ref(&c.source));
+    }
+    Fixture::readable(&source);
+    f.library.tick().await;
+    assert_eq!(f.library.convert(&cancel).await, Next::Again);
+    f.library.tick().await;
     let keys: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
     assert_eq!(keys[0].rewritten_ms, None);
     assert_eq!(f.library.convert(&cancel).await, Next::Idle);
+
+    // Switching back to STRM with the mount offline can undo the link move
+    // and rewrite the intact STRM with the current key in the same pass.
+    std::fs::remove_file(&target).unwrap();
+    std::fs::remove_dir(f.mount.join(".ids")).unwrap();
+    f.db.put_conversion(&c).await.unwrap();
+    let mut settings = f.library.settings().await;
+    settings.imports.strategy = super::ImportStrategy::Strm;
+    f.library
+        .parts
+        .config
+        .write()
+        .await
+        .save(settings)
+        .await
+        .unwrap();
+    f.library.start(Run::default()).await;
+    assert_eq!(f.library.convert(&cancel).await, Next::Again);
+    assert_eq!(f.db.conversions().await.unwrap().len(), 0);
+    assert_eq!(std::fs::read_to_string(source).unwrap(), f.strm(item).await);
 }
 
 #[tokio::test]

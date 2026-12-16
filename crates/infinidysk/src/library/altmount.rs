@@ -1715,9 +1715,8 @@ pub async fn rollback_imported(
 
     let known = super::Known {
         mount_dirs: known_mounts,
-        keys: Vec::new(),
-        legacy: false,
         skip: skip.into_iter().collect(),
+        ..super::Known::default()
     };
 
     // Pass 1: discover every native pointer under the library roots (confined, no dir symlinks).

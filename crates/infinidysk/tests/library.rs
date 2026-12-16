@@ -114,6 +114,9 @@ async fn fake_sonarr(State(lib): State<PathBuf>, req: Request) -> axum::response
     Json(match (method.as_str(), path.as_str()) {
         ("GET", "/api/v3/system/status") => json!({ "appName": "Sonarr", "version": "4.0.0" }),
         ("GET", "/api/v3/series") => json!([{ "id": 5 }]),
+        ("GET", "/api/v3/episodefile") if file_id == 19 && lib.join(".skip-strm").exists() => {
+            json!([])
+        }
         ("GET", "/api/v3/episodefile") => json!([file]),
         ("GET", "/api/v3/episode") => {
             json!([{ "id": 101, "episodeFileId": file_id, "monitored": true }])
@@ -464,7 +467,12 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
     .unwrap();
 
     // Symlinks to STRM files.
-    let preview = convert(addr, json!({ "strategy": "strm" })).await;
+    let preview = convert(
+        addr,
+        json!({ "strategy": "strm", "public_url": "http://media.example/" }),
+    )
+    .await;
+    assert_eq!(preview["public_url"], "http://media.example");
     assert_eq!(preview["folders"][0]["ok"], true, "{preview}");
     assert_eq!(preview["folders"][0]["arr_roots"], json!(["series: /tv"]));
     assert_eq!(preview["arrs"], json!([{ "name": "series", "files": 1 }]));
@@ -581,6 +589,33 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
     assert_eq!(target.display().to_string(), pointer(&e));
     assert!(fs::symlink_metadata(season.join("e.strm")).is_err());
     assert_eq!(db.item_owners(e.id).await.unwrap()[0].1.file_id, Some(19));
+    // A replacement at the same path before its webhook must not get the
+    // saved details, monitoring or ownership on the retry.
+    *REJECT.lock().unwrap() = None;
+    CALLS.lock().unwrap().clear();
+    fs::remove_file(season.join("e.mkv")).unwrap();
+    link(&season.join("e.mkv"), &pointer(&f));
+    admin(addr, "POST", "/api/v1/library/check", "").await;
+    let view = until(addr, "replaced", |v| {
+        v["state"] == "idle" && !CALLS.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(view["pending_remaps"], 1);
+    assert_eq!(CALLS.lock().unwrap().len(), 1, "only the rescan");
+    assert_eq!(db.item_owners(e.id).await.unwrap()[0].1.file_id, Some(19));
+    fs::remove_file(season.join("e.mkv")).unwrap();
+    link(&season.join("e.mkv"), &pointer(&e));
+    // Sonarr can still see the file through a symlinked folder. Our confined
+    // read fails, so the row must remain eligible for an automatic retry.
+    let parked = root.join("parked");
+    fs::rename(&season, &parked).unwrap();
+    std::os::unix::fs::symlink(&parked, &season).unwrap();
+    admin(addr, "POST", "/api/v1/library/check", "").await;
+    until(addr, "waiting for folder", |v| v["state"] == "waiting").await;
+    let rows = db.conversions().await.unwrap();
+    assert!(rows.iter().any(|c| c.item == e.id && c.reason.is_none()));
+    fs::remove_file(&season).unwrap();
+    fs::rename(&parked, &season).unwrap();
     *REJECT.lock().unwrap() = Some("/api/v3/episode/monitor");
     CALLS.lock().unwrap().clear();
     REJECTED.lock().unwrap().clear();
@@ -618,6 +653,139 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
     let owners = db.item_owners(e.id).await.unwrap();
     assert_eq!(owners[0].1.path, "/tv/Show/Season 1/e.mkv");
     assert_eq!(owners[0].1.file_id, Some(9));
+
+    let save = async |settings: &Value| {
+        let (code, _) = admin(addr, "PUT", "/api/v1/settings", &settings.to_string()).await;
+        assert_eq!(code, "HTTP/1.1 200 OK");
+    };
+    // Reverse while Sonarr still has default quality, then with no inventory
+    // entry at all. Both moves must use the original journaled details.
+    for missing in [false, true] {
+        if missing {
+            fs::write(lib.join(".skip-strm"), "").unwrap();
+        } else {
+            *REJECT.lock().unwrap() = Some("/api/v3/episodefile/bulk");
+        }
+        convert_leaving(addr, json!({ "strategy": "strm" }), 1).await;
+        if !missing {
+            // Removing the folder is a settings conflict. Check library must finish.
+            let (_, current) = admin(addr, "GET", "/api/v1/settings", "").await;
+            let mut detached = current["settings"].clone();
+            detached["imports"]["library_dirs"] = json!([]);
+            save(&detached).await;
+            REJECTED.lock().unwrap().clear();
+            *REJECT.lock().unwrap() = Some("/api/v3/command");
+            admin(addr, "POST", "/api/v1/library/check", "").await;
+            let view = until(addr, "unmapped folder", |v| v["state"] != "running").await;
+            assert_eq!(view["state"], "idle");
+            assert_eq!(view["progress"]["rescans_total"], 0);
+            assert_eq!(view["pending_remaps"], 1);
+            assert!(
+                view["progress"]["problems"]
+                    .to_string()
+                    .contains("no longer maps")
+            );
+            // A detached STRM cannot be rewritten. Its key must stay accepted.
+            let before = strm_of("e.strm");
+            convert_leaving(addr, json!({ "new_key": true }), 1).await;
+            assert!(
+                REJECTED.lock().unwrap().is_empty(),
+                "no rescan while detached"
+            );
+            *REJECT.lock().unwrap() = None;
+            let (_, view) = admin(addr, "GET", "/api/v1/library", "").await;
+            assert_eq!(view["previous_keys"].as_array().unwrap().len(), 1);
+            assert!(view["previous_keys"][0]["retires_ms"].is_null());
+            assert_eq!(strm_of("e.strm"), before);
+
+            // The local walk can rewrite the STRM even with a stale Sonarr path.
+            let mut moved = current["settings"].clone();
+            moved["imports"]["library_dirs"][0]["arr_path"] = json!("/other");
+            save(&moved).await;
+            admin(addr, "POST", "/api/v1/library/check", "").await;
+            let view = until(addr, "local rewrite", |v| v["state"] == "idle").await;
+            assert_eq!(view["pending_remaps"], 1);
+            assert_ne!(strm_of("e.strm"), before);
+            assert!(view["previous_keys"][0]["retires_ms"].is_i64());
+            save(&current["settings"]).await;
+
+            // Restoring the old signature behind a symlink during the grace
+            // period must cancel the deadline already saved for that key.
+            let path = season.join("e.strm");
+            fs::write(&parked, &before).unwrap();
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(&parked, &path).unwrap();
+            admin(addr, "POST", "/api/v1/library/check", "").await;
+            let view = until(addr, "restored STRM", |v| v["state"] == "idle").await;
+            assert_eq!(view["pending_remaps"], 1);
+            assert!(view["previous_keys"][0]["retires_ms"].is_null());
+            fs::remove_file(&path).unwrap();
+            fs::rename(&parked, path).unwrap();
+        }
+        CALLS.lock().unwrap().clear();
+        convert(addr, json!({ "strategy": "symlinks" })).await;
+        let restored = std::mem::take(&mut *CALLS.lock().unwrap());
+        assert_eq!(restored[1].1[0]["id"], 9);
+        assert_eq!(restored[1].1[0]["releaseGroup"], "GRP");
+        assert_eq!(restored[2], calls[2]);
+    }
+
+    // With the file still absent from inventory, disable Sonarr and detach the
+    // folder. Settling the owner must not lose the STRM before the next rotation.
+    convert_leaving(addr, json!({ "strategy": "strm" }), 1).await;
+    let before = strm_of("e.strm");
+    let (_, current) = admin(addr, "GET", "/api/v1/settings", "").await;
+    let mut detached = current["settings"].clone();
+    detached["imports"]["library_dirs"] = json!([]);
+    detached["arr_instances"][0]["enabled"] = json!(false);
+    save(&detached).await;
+    admin(addr, "POST", "/api/v1/library/check", "").await;
+    let view = until(addr, "disabled Sonarr", |v| v["state"] == "idle").await;
+    assert_eq!(view["pending_remaps"], 0);
+    assert!(
+        db.conversions()
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.item == e.id)
+    );
+    convert(addr, json!({ "new_key": true })).await;
+    let (_, view) = admin(addr, "GET", "/api/v1/library", "").await;
+    assert_eq!(strm_of("e.strm"), before);
+    assert_eq!(view["previous_keys"].as_array().unwrap().len(), 2);
+    assert!(view["previous_keys"][1]["retires_ms"].is_null());
+
+    // A symlink at the folder or file can lead to the same playable STRM.
+    // A walk cannot follow either one to verify that it was rewritten.
+    save(&current["settings"]).await;
+    for path in [&season, &season.join("e.strm")] {
+        fs::rename(path, &parked).unwrap();
+        std::os::unix::fs::symlink(&parked, path).unwrap();
+        admin(addr, "POST", "/api/v1/library/check", "").await;
+        let view = until(addr, "skipped STRM", |v| v["state"] == "idle").await;
+        assert_eq!(strm_of("e.strm"), before);
+        assert!(view["previous_keys"][1]["retires_ms"].is_null());
+        assert!(
+            db.conversions()
+                .await
+                .unwrap()
+                .iter()
+                .any(|c| c.item == e.id)
+        );
+        fs::remove_file(path).unwrap();
+        fs::rename(&parked, path).unwrap();
+    }
+    admin(addr, "POST", "/api/v1/library/check", "").await;
+    let view = until(addr, "folder restored", |v| v["state"] == "idle").await;
+    assert_ne!(strm_of("e.strm"), before);
+    assert!(view["previous_keys"][1]["retires_ms"].is_i64());
+    assert!(
+        !db.conversions()
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.item == e.id)
+    );
 
     db.close().await;
     cancel.cancel();
@@ -713,7 +881,7 @@ async fn restart_keeps_a_replacement_until_check_can_retry_the_move() {
             Some(7),
             "/tv/z.mkv",
             "/tv/z.strm",
-            true,
+            false,
         )
         .await
         .unwrap();
@@ -728,6 +896,12 @@ async fn restart_keeps_a_replacement_until_check_can_retry_the_move() {
         for (item, state) in [(published, 1), (written, 2), (removed, 3), (original, 3)] {
             let source = lib.join(&item.name);
             let target = source.with_extension("strm");
+            let mut saved = fs::read_to_string(&target).unwrap();
+            if item == published && !cancelled {
+                // The address changed before publication. Replan from the link.
+                fs::remove_file(&target).unwrap();
+                saved = saved.replace("media.example", "old.example");
+            }
             if item != removed {
                 link(
                     &source,
@@ -742,7 +916,7 @@ async fn restart_keeps_a_replacement_until_check_can_retry_the_move() {
                 from_link: true,
                 to_link: false,
                 original: pointer(item),
-                written: fs::read_to_string(&target).unwrap(),
+                written: saved,
                 owners: if item == original {
                     json!([owner(instance, "z", 7)]).to_string()
                 } else if item == written && !cancelled {
@@ -805,7 +979,7 @@ async fn restart_keeps_a_replacement_until_check_can_retry_the_move() {
         assert_eq!(owners, expected, "the late import keeps its own file");
         assert_eq!(
             db.item_owners(original.id).await.unwrap()[0].1.path,
-            "/tv/z.mkv"
+            "/tv/z.strm"
         );
         assert_eq!(
             fs::read_link(lib.join("z.mkv")).unwrap(),
@@ -813,6 +987,11 @@ async fn restart_keeps_a_replacement_until_check_can_retry_the_move() {
         );
         assert_eq!(fs::read(lib.join("z.strm")).unwrap(), old);
         assert_eq!(lib.join("other.strm").exists(), !cancelled);
+        assert!(
+            fs::read_to_string(lib.join("a.strm"))
+                .unwrap()
+                .starts_with("http://media.example/view/")
+        );
         assert_eq!(
             db.item_owners(written.id).await.unwrap()[0].1.path,
             "/tv/b.mkv"
@@ -822,8 +1001,9 @@ async fn restart_keeps_a_replacement_until_check_can_retry_the_move() {
             assert!(lib.join(&item.name).with_extension("strm").exists());
         }
         let held = db.conversions().await.unwrap();
-        assert_eq!(held.len(), 1);
-        assert_eq!(held[0].item, lost.id);
+        assert_eq!(held.len(), 2);
+        assert!(held.iter().any(|c| c.item == lost.id));
+        assert!(held.iter().any(|c| c.item == original.id));
         let lost_owner = |owners: Vec<(_, infinidysk_db::ArrOwner)>| {
             owners
                 .into_iter()
@@ -836,7 +1016,7 @@ async fn restart_keeps_a_replacement_until_check_can_retry_the_move() {
         );
 
         fs::rename(root.join("lost.strm"), &lost_target).unwrap();
-        fs::rename(lib.join("z.strm"), root.join("saved.strm")).unwrap();
+        fs::rename(lib.join("z.mkv"), lib.join(&replacement.name)).unwrap();
         admin(addr, "POST", "/api/v1/library/check", "").await;
         let view = until(addr, "retried", |v| v["state"] == "idle").await;
         assert_eq!(view["progress"]["problems_total"], 0);
@@ -846,11 +1026,15 @@ async fn restart_keeps_a_replacement_until_check_can_retry_the_move() {
             "/tv/b.strm"
         );
         assert!(
-            fs::read_to_string(lib.join("z.strm"))
+            fs::read_to_string(lib.join("replacement.strm"))
                 .unwrap()
                 .contains(&replacement.id.ids_path())
         );
-        assert!(fs::symlink_metadata(lib.join("z.mkv")).is_err());
+        assert_eq!(fs::read(lib.join("z.strm")).unwrap(), old);
+        assert_eq!(
+            db.item_owners(original.id).await.unwrap()[0].1.path,
+            "/tv/z.strm"
+        );
         assert!(lib.join("other.strm").exists());
         assert_eq!(db.conversions().await.unwrap().len(), 0);
         assert_eq!(

@@ -181,6 +181,9 @@ impl Pointer {
 /// What counts as one of our pointers.
 #[derive(Clone, Debug, Default)]
 struct Known {
+    /// Discovery accepts old addresses. A destination must use these current ones.
+    mount_dir: String,
+    public_url: String,
     mount_dirs: Vec<String>,
     keys: Vec<String>,
     /// C#'s earlier key form is still accepted.
@@ -708,27 +711,28 @@ impl Library {
         }
     }
 
-    /// A reused STRM may depend on a key that was already due to retire.
-    /// Save the change before unlinking, without reviving a revoked key.
-    /// The save is durable: a power loss must not keep the unlink but lose it.
-    async fn keep_key(&self, key: &str) -> Result<(), Fault> {
+    /// Cancel retirement durably before unlinking or closing a move. When the
+    /// signature is unreadable, any still accepted key could be in use.
+    async fn keep_keys(&self, key: Option<&str>) -> Result<(), String> {
         let db = &self.parts.db;
         let _writing = db.write_permit().await;
         let _saving = self.keys.lock().await;
-        let mut keys: Vec<PreviousKey> = try_stored(db, KEYS_KEY)
-            .await
-            .map_err(Fault::Wait)?
-            .unwrap_or_default();
-        let Some(saved) = keys.iter_mut().find(|k| k.key == key) else {
-            return Err(Fault::Wait(
-                "the target's STRM key changed during conversion".into(),
-            ));
-        };
-        if saved.rewritten_ms.take().is_some() {
-            let value = serde_json::to_string(&keys).map_err(|e| Fault::Wait(e.to_string()))?;
+        let mut keys: Vec<PreviousKey> = try_stored(db, KEYS_KEY).await?.unwrap_or_default();
+        if key.is_some_and(|key| !keys.iter().any(|k| k.key == key)) {
+            return Err("a STRM key changed during conversion".into());
+        }
+        let mut changed = false;
+        for saved in keys
+            .iter_mut()
+            .filter(|k| key.is_none_or(|key| k.key == key))
+        {
+            changed |= saved.rewritten_ms.take().is_some();
+        }
+        if changed {
+            let value = serde_json::to_string(&keys).map_err(|e| e.to_string())?;
             db.write_config_durable(&[(KEYS_KEY, &value)], &[])
                 .await
-                .map_err(|e| Fault::Wait(e.to_string()))?;
+                .map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -768,6 +772,18 @@ impl Library {
         Ok((keys, confirmed))
     }
 
+    /// Checking a journaled STRM needs only its signature. Probing the mount
+    /// or completed folder here could delay recovery on an unrelated stall.
+    fn strm_signatures(&self, settings: &Settings, keys: Vec<PreviousKey>) -> Known {
+        Known {
+            keys: std::iter::once(settings.imports.strm_key.0.clone())
+                .chain(keys.into_iter().map(|k| k.key))
+                .collect(),
+            legacy: self.legacy_accepted(),
+            ..Known::default()
+        }
+    }
+
     async fn known_from(
         &self,
         settings: &Settings,
@@ -790,12 +806,11 @@ impl Library {
             }
         }
         Known {
+            mount_dir: settings.mount.dir.trim_end_matches('/').to_owned(),
+            public_url: settings.network.public_url.clone(),
             mount_dirs,
-            keys: std::iter::once(settings.imports.strm_key.0.clone())
-                .chain(keys.into_iter().map(|k| k.key))
-                .collect(),
-            legacy: self.legacy_accepted(),
             skip,
+            ..self.strm_signatures(settings, keys)
         }
     }
 
@@ -836,9 +851,7 @@ impl Library {
     /// Runs previews, conversions, rescans and the C# key sweep, one at a time.
     pub async fn run(self: Arc<Self>) {
         loop {
-            let writing = self.parts.db.write_permit().await;
             self.tick().await;
-            drop(writing);
             let cancel = {
                 let mut job = self.lock();
                 job.cancel = CancellationToken::new();
@@ -905,9 +918,52 @@ impl Library {
             .then_some("a library conversion left moves unfinished"))
     }
 
+    fn imports(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.parts
+            .discovery
+            .imported
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The first tick after downtime can precede recovery. Even rows waiting
+    /// for a manual retry can hold a restored STRM with an expired deadline.
+    async fn check_journal_keys(&self, keys: Vec<PreviousKey>) -> Result<(), String> {
+        let rows = self
+            .parts
+            .db
+            .conversions()
+            .await
+            .map_err(|e| e.to_string())?;
+        if rows.iter().all(|c| c.to_link) {
+            return Ok(());
+        }
+        let settings = self.settings().await;
+        let pass = Pass::new(&settings, self.strm_signatures(&settings, keys));
+        for c in rows.iter().filter(|c| !c.to_link) {
+            match pass.previous_key(&self.gates, Path::new(&c.target)).await {
+                Err(_) => return self.keep_keys(None).await,
+                Ok(Some(index)) => self.keep_keys(Some(&pass.known.keys[index])).await?,
+                Ok(None) => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Saves replaced-key use and retires keys and C#'s earlier form when due.
     async fn tick(&self) {
         let now = now_ms();
+        // Keep filesystem waits outside the write permit and key lock. Reread
+        // the keys under both locks so a concurrent revocation stays final.
+        let seen: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
+        let mut due = seen
+            .iter()
+            .any(|k| k.retires_ms().is_some_and(|at| at <= now));
+        if due && let Err(reason) = self.check_journal_keys(seen).await {
+            warn!(%reason, "could not check library moves before retiring STRM keys");
+            due = false;
+        }
+        let _writing = self.parts.db.write_permit().await;
         let saving = self.keys.lock().await;
         let mut keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
         let mut changed = false;
@@ -930,7 +986,17 @@ impl Library {
             }
         }
         let before = keys.len();
-        keys.retain(|k| k.retires_ms().is_none_or(|at| at > now));
+        // The worker ticks before a queued check or late import can find old signatures.
+        let inspected = self.imports().is_empty();
+        if due
+            && inspected
+            && !matches!(
+                self.lock().state,
+                ConversionState::Running | ConversionState::Waiting
+            )
+        {
+            keys.retain(|k| k.retires_ms().is_none_or(|at| at > now));
+        }
         if keys.len() != before {
             info!(
                 keys = before - keys.len(),
@@ -943,7 +1009,8 @@ impl Library {
             self.publish_keys(&keys);
         }
         drop(saving);
-        if let Some(view) = self.legacy_view().await
+        if inspected
+            && let Some(view) = self.legacy_view().await
             && view.retires_ms.is_some_and(|at| at <= now)
         {
             info!(
@@ -1115,14 +1182,6 @@ impl Library {
     async fn convert(&self, cancel: &CancellationToken) -> Next {
         let run: Option<Run> = self.stored(RUN_KEY).await;
         let run = run.filter(|r| !r.cancelled);
-        let mut imported: Vec<String> = std::mem::take(
-            &mut *self
-                .parts
-                .discovery
-                .imported
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
         let journal = match self.parts.db.conversions().await {
             Ok(rows) => rows,
             Err(error) => {
@@ -1130,6 +1189,7 @@ impl Library {
                 return Next::Later;
             }
         };
+        let mut imported = std::mem::take(&mut *self.imports());
         let unfinished = journal.iter().any(|c| c.state < CONVERTED);
         let remaps = journal
             .iter()
@@ -1152,6 +1212,10 @@ impl Library {
         let result = self
             .convert_once(&settings, run.as_ref(), &mut imported, cancel)
             .await;
+        // A cancelled or stalled pass may not have inspected every import.
+        if !imported.is_empty() {
+            self.imports().extend(imported);
+        }
         let mut job = self.lock();
         match result {
             Ok(left) => {
@@ -1174,15 +1238,6 @@ impl Library {
                     job.state = ConversionState::Waiting;
                     job.reason = Some(reason);
                 }
-                drop(job);
-                // What a folder that waits did not finish is left for the next look; the
-                // walk would find it anyway.
-                self.parts
-                    .discovery
-                    .imported
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .extend(imported);
                 Next::Later
             }
         }
@@ -1324,8 +1379,8 @@ impl Library {
         }
         // What did convert is rescanned while another folder waits; rows that an earlier
         // rescan did not pick up are retried only once the run can finish.
-        self.remap(settings, run.is_some() && waiting.is_none(), cancel)
-            .await?;
+        let retry = run.is_some() && waiting.is_none();
+        self.remap(settings, &mut pass, retry, cancel).await?;
         if let Some(reason) = waiting {
             return Err(Stop::Wait(reason));
         }
@@ -1395,8 +1450,8 @@ impl Library {
     }
 
     /// Library pointers at the local paths of `imported` (Arr-side) not in the form, one
-    /// list per folder, with the Arr-side paths of that folder. A folder that does not
-    /// answer is noted in `waiting`, and only its paths are left in `imported`.
+    /// list per folder, with the matching Arr-side paths. Keep unread imports
+    /// queued so their signing keys stay available until we can check them.
     async fn stragglers(
         &self,
         settings: &Settings,
@@ -1422,22 +1477,39 @@ impl Library {
                 .run(&folder, move |progress| {
                     Ok(paths
                         .iter()
-                        .filter_map(|p| {
+                        .map(|p| {
                             progress.fetch_add(1, Ordering::Relaxed);
-                            let meta = fs::symlink_metadata(p).ok()?;
-                            classify(p, &meta, &known).ok()?
+                            fs::symlink_metadata(p).and_then(|meta| classify(p, &meta, &known))
                         })
                         .collect::<Vec<_>>())
                 })
                 .await;
-            match classified {
-                Ok(classified) if classified.is_empty() => {}
-                Ok(classified) => found.push((arr_paths, classified)),
-                Err(Gated::Stalled(reason)) => {
-                    waiting.get_or_insert(reason);
+            let classified = match classified {
+                Ok(entries) => entries,
+                Err(error) => {
+                    waiting.get_or_insert_with(|| error.to_string());
                     imported.extend(arr_paths);
+                    continue;
                 }
-                Err(Gated::Failed(_)) => {}
+            };
+            let mut ready = Vec::new();
+            let mut pointers = Vec::new();
+            for (path, entry) in arr_paths.into_iter().zip(classified) {
+                match entry {
+                    Ok(Some(f)) => {
+                        ready.push(path);
+                        pointers.push(f);
+                    }
+                    Ok(None) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        waiting.get_or_insert_with(|| format!("{path}: {e}"));
+                        imported.push(path);
+                    }
+                }
+            }
+            if !ready.is_empty() {
+                found.push((ready, pointers));
             }
         }
         found
@@ -1460,7 +1532,7 @@ impl Library {
                 return Err(Stop::Cancelled);
             }
             if pass.blocked.contains(&f.path) {
-                pass.kept.skip(&f);
+                self.keep_strm(pass, &f, "skipped during recovery").await?;
                 self.progress(|p| p.done += 1);
                 continue;
             }
@@ -1500,7 +1572,7 @@ impl Library {
                 (Action::Copy, Some(item)) => self.copy(settings, &f, &item).await,
                 (Action::Move(path, to), _) => {
                     if pass.blocked.contains(&path) {
-                        pass.kept.skip(&f);
+                        self.keep_strm(pass, &f, "skipped during recovery").await?;
                         Ok(())
                     } else {
                         self.move_pointer(settings, &f, path, to, pass).await
@@ -1514,16 +1586,27 @@ impl Library {
                 Err(Fault::Stalled(reason)) => return Err(Stop::Stalled(reason)),
                 Err(Fault::File(reason) | Fault::Conflict(reason)) => {
                     warn!(path = %f.path.display(), %reason, "could not convert a library file");
-                    if matches!(f.pointer, Pointer::Strm(_)) {
-                        pass.kept.files += 1;
-                        pass.kept
-                            .reason
-                            .get_or_insert_with(|| format!("{}: {reason}", f.path.display()));
-                    }
+                    self.keep_strm(pass, &f, &reason).await?;
                     self.progress(|p| p.problem(&f.path, reason));
                 }
             }
             self.progress(|p| p.done += 1);
+        }
+        Ok(())
+    }
+
+    /// Late imports can arrive after the last full walk started a grace period.
+    async fn keep_strm(&self, pass: &mut Pass, f: &Found, reason: &str) -> Result<(), Stop> {
+        if let Pointer::Strm(text) = &f.pointer {
+            pass.kept
+                .record(|| format!("{}: {reason}", f.path.display()));
+            if let Some((_, _, index)) = strm_item(text, &pass.known)
+                && index != 0
+            {
+                self.keep_keys(Some(&pass.known.keys[index]))
+                    .await
+                    .map_err(Stop::Wait)?;
+            }
         }
         Ok(())
     }
@@ -1672,7 +1755,16 @@ impl Library {
                 monitor: Vec::new(),
                 settled: false,
             };
-            if let Some(arr) = arrs
+            // On a reverse move the last rescan may have dropped the old ID
+            // without picking up the new path. Its journal still has the details.
+            if let Some(saved) = pass.arr_files.pending.get(&(f.item, instance))
+                && saved.to == owner.path
+                && saved.file_id == owner.file_id
+            {
+                o.media = saved.media;
+                o.details.clone_from(&saved.details);
+                o.monitor.clone_from(&saved.monitor);
+            } else if let Some(arr) = arrs
                 .iter()
                 .find(|a| a.id == instance && arr_library::converts(a))
             {
@@ -1729,9 +1821,15 @@ impl Library {
             .await
             .map_err(|e| Stop::Wait(e.to_string()))?;
         let mut left = false;
-        for c in rows.into_iter().filter(|c| c.state < CONVERTED) {
+        for c in rows {
             if cancel.is_cancelled() {
                 return Err(Stop::Cancelled);
+            }
+            if c.state == CONVERTED {
+                if let Ok(owned) = serde_json::from_str(&c.owners) {
+                    pass.arr_files.remember(c.item, owned);
+                }
+                continue;
             }
             let source = PathBuf::from(&c.source);
             if !matches!(c.state, INTENT | WRITTEN | MOVED) {
@@ -1778,6 +1876,9 @@ impl Library {
     ) -> Result<bool, Fault> {
         let db = &self.parts.db;
         let may_have_removed = resumed && c.state != INTENT;
+        let offline = resumed
+            && c.to_link
+            && !matches!(mount_up(&self.gates, &pass.known.mount_dir).await, Ok(true));
         let mut retained = None;
         loop {
             // A late import may have changed a file ID or added an owner
@@ -1799,7 +1900,7 @@ impl Library {
                                 .any(|o| o.instance == *id && o.from == file.path)
                     });
             let result = self
-                .file_step(&c, pass, may_have_removed, retained, source_owned)
+                .file_step(&c, pass, may_have_removed, retained, source_owned, offline)
                 .await;
             if !matches!(
                 result,
@@ -1810,12 +1911,12 @@ impl Library {
             match result {
                 Ok(Step::Ready) => {}
                 Ok(Step::PreviousKey(index)) => {
-                    self.keep_key(&pass.known.keys[index]).await?;
+                    self.keep_keys(Some(&pass.known.keys[index]))
+                        .await
+                        .map_err(Fault::Wait)?;
                     retained = Some(index);
-                    pass.kept.files += 1;
                     pass.kept
-                        .reason
-                        .get_or_insert_with(|| format!("{} still uses a replaced key", c.target));
+                        .record(|| format!("{} still uses a replaced key", c.target));
                     // Check both names again after the database write.
                     continue;
                 }
@@ -1826,10 +1927,7 @@ impl Library {
                         None => Ok(false),
                     };
                 }
-                // The name landed, but it may not be durable. Keep the intent.
-                Ok(Step::Published(reason) | Step::Held(reason)) => {
-                    return Err(Fault::File(reason));
-                }
+                Ok(Step::Held(reason)) => return Err(Fault::File(reason)),
                 Err(error) => {
                     // A stalled worker may still publish. A failed first write
                     // that never landed has nothing to resume.
@@ -1871,6 +1969,9 @@ impl Library {
             self.writing(db.put_conversion(&c))
                 .await
                 .map_err(|e| Fault::Wait(e.to_string()))?;
+            if resumed {
+                pass.arr_files.remember(c.item, owned);
+            }
         } else {
             self.writing(db.forget_conversion(&c.source))
                 .await
@@ -1886,6 +1987,7 @@ impl Library {
         may_have_removed: bool,
         retained: Option<usize>,
         source_owned: bool,
+        offline: bool,
     ) -> Result<Step, Fault> {
         let source = PathBuf::from(&c.source);
         let target = PathBuf::from(&c.target);
@@ -1896,11 +1998,22 @@ impl Library {
         let folders = Arc::clone(&pass.folders);
         let known = Arc::clone(&pass.known);
         let dav = Arc::clone(&self.parts.dav);
-        let mount = self.parts.mount_dir.trim_end_matches('/').to_owned();
         let folder = folder_of(&folders, &source);
         self.gates
             .run(&folder, move |_| {
                 let root = Root::below(&folders, &source)?;
+                // After a switch to STRM the mount may be offline. An intact
+                // original lets us undo the link move and replan in this walk.
+                if offline {
+                    return Ok(if holds(&root, &source, &from)? == Some(true) {
+                        Step::Stopped(None)
+                    } else {
+                        Step::Held(Step::conflict_reason(
+                            &target,
+                            "the symlink needs the mount",
+                        ))
+                    });
+                }
                 if state == INTENT {
                     let original = holds(&root, &source, &from)?;
                     return match original {
@@ -1921,14 +2034,13 @@ impl Library {
                 // A durable target can still be moved or replaced by another writer.
                 // Never rely on the journal alone, even when the source is gone.
                 match destination(&root, &target, &to, item, &known)? {
-                    // The owners point at the target and the source may be gone. Rolling
-                    // back would point them at a missing path and drop the retry record.
+                    // Never restore owners to a missing or replaced source.
                     Check::Missing | Check::Different
-                        if holds(&root, &source, &from)?.is_none() =>
+                        if holds(&root, &source, &from)? != Some(true) =>
                     {
                         return Ok(Step::Held(Step::conflict_reason(
                             &target,
-                            "the source is gone and the target is missing or different",
+                            "the original source is gone and the target is missing or different",
                         )));
                     }
                     Check::Missing => return Ok(Step::conflict(&target, "the target is missing")),
@@ -1949,7 +2061,7 @@ impl Library {
                 // former mount names the same item but no longer opens.
                 let plays = || {
                     if to.is_link() {
-                        links_into(&root, &target, item, &mount)
+                        Ok(destination(&root, &target, &to, item, &known)?.matches())
                     } else {
                         plays_now(&root, &target, &to, item, &dav, &known)
                     }
@@ -1979,8 +2091,10 @@ impl Library {
                         &format!("the source is gone and {unplayable}"),
                     ))),
                     None if may_have_removed => Ok(Step::Ready),
-                    None => Ok(Step::conflict(&target, "the source disappeared")),
-                    Some(false) => Ok(Step::conflict(&target, "the source changed")),
+                    None | Some(false) => Ok(Step::Held(Step::conflict_reason(
+                        &target,
+                        "the original source disappeared or changed",
+                    ))),
                 }
             })
             .await
@@ -2014,10 +2128,11 @@ impl Library {
 
     /// Asks each Arr to rescan what was converted, then gives its re-imported files the
     /// recorded details and monitoring back. One rescan in flight per Arr. Files an
-    /// earlier rescan did not pick up are retried only with `retry`.
+    /// earlier rescan did not pick up are retried only after a full pass.
     async fn remap(
         &self,
         settings: &Settings,
+        pass: &mut Pass,
         retry: bool,
         cancel: &CancellationToken,
     ) -> Result<(), Stop> {
@@ -2035,6 +2150,7 @@ impl Library {
                 Some((c, owned))
             })
             .collect();
+        let arrs = crate::app::arr_instances(&settings.arr_instances);
         let mut groups: BTreeMap<Uuid, BTreeMap<Media, Vec<usize>>> = BTreeMap::new();
         for (i, (c, owned)) in rows.iter_mut().enumerate() {
             // A new import can supersede the journal before or after the move.
@@ -2048,6 +2164,17 @@ impl Library {
                     continue;
                 }
                 if let Some(media) = o.media {
+                    // Exclude unmapped files before requesting a rescan. Removed
+                    // Arr instances still need their pending flags cleared below.
+                    let path = Path::new(&c.target);
+                    if local(&pass.library_dirs, &o.to).as_deref() != Some(path)
+                        && arrs.iter().any(|a| a.id == o.instance)
+                    {
+                        let reason = format!("{} no longer maps to {}", o.to, c.target);
+                        self.progress(|p| p.problem(path, &reason));
+                        c.reason = Some(reason);
+                        continue;
+                    }
                     let list = groups
                         .entry(o.instance)
                         .or_default()
@@ -2069,7 +2196,6 @@ impl Library {
             p.rescans_total = total as u64;
             p.rescans_done = 0;
         });
-        let arrs = crate::app::arr_instances(&settings.arr_instances);
         let mut wait = None;
         for (instance, medias) in groups {
             let Some(arr) = arrs.iter().find(|a| a.id == instance) else {
@@ -2092,8 +2218,14 @@ impl Library {
                     wait = Some(Stop::Cancelled);
                     break;
                 }
-                match self.remap_media(arr, media, &list, &mut rows, cancel).await {
+                match self
+                    .remap_media(arr, media, &list, &mut rows, pass, cancel)
+                    .await
+                {
                     Ok(()) => self.progress(|p| p.rescans_done += 1),
+                    Err(stop @ Stop::Stalled(_)) => {
+                        wait.get_or_insert(stop);
+                    }
                     Err(stop) => {
                         wait = Some(stop);
                         break;
@@ -2101,12 +2233,41 @@ impl Library {
                 }
             }
         }
-        for (c, owned) in &rows {
-            let result = if owned.iter().all(|o| o.settled || o.media.is_none()) {
+        let mut kept_all = false;
+        for (mut c, owned) in rows {
+            let settled = owned.iter().all(|o| o.settled || o.media.is_none());
+            // A walk skips symlinked subfolders. Check the journaled STRM itself
+            // before forgetting it or starting retirement, even if its Arr is gone.
+            let retained = if c.to_link {
+                None
+            } else {
+                match pass.previous_key(&self.gates, Path::new(&c.target)).await {
+                    Err(error) => {
+                        if !kept_all {
+                            self.keep_keys(None).await.map_err(Stop::Wait)?;
+                            kept_all = true;
+                        }
+                        Some(format!("could not check {}: {error}", c.target))
+                    }
+                    Ok(Some(index)) => {
+                        self.keep_keys(Some(&pass.known.keys[index]))
+                            .await
+                            .map_err(Stop::Wait)?;
+                        Some(format!("{} still uses a replaced key", c.target))
+                    }
+                    Ok(None) => None,
+                }
+            };
+            let result = if settled && retained.is_none() {
                 self.writing(db.forget_conversion(&c.source)).await
             } else {
-                let mut c = c.clone();
-                c.owners = serde_json::to_string(owned).unwrap_or_default();
+                if let Some(reason) = retained {
+                    pass.kept.record(|| reason.clone());
+                    if settled {
+                        c.reason = Some(reason);
+                    }
+                }
+                c.owners = serde_json::to_string(&owned).unwrap_or_default();
                 self.writing(db.put_conversion(&c)).await
             };
             result.map_err(|e| Stop::Wait(e.to_string()))?;
@@ -2120,6 +2281,7 @@ impl Library {
         media: Media,
         list: &[usize],
         rows: &mut [(Conversion, Vec<Owned>)],
+        pass: &Pass,
         cancel: &CancellationToken,
     ) -> Result<(), Stop> {
         let http = self.parts.discovery.http();
@@ -2148,6 +2310,7 @@ impl Library {
             .map_err(unreachable)?;
         let mut monitor = Vec::new();
         let mut settle = Vec::new();
+        let mut stalled = None;
         for &i in list {
             let (c, owned) = &mut rows[i];
             let current = self
@@ -2172,6 +2335,24 @@ impl Library {
                     ));
                     continue;
                 };
+                // The Arr can replace the file before its webhook reaches us.
+                // A rescan matching the path alone cannot identify the item.
+                let path = Path::new(&c.target);
+                let check = match pass.destination(&self.gates, c).await {
+                    Ok(check) => check,
+                    Err(error) => {
+                        // A failed read can retry automatically, even after restart.
+                        c.reason = None;
+                        stalled.get_or_insert_with(|| Stop::Stalled(error.to_string()));
+                        continue;
+                    }
+                };
+                if !check.matches() {
+                    let reason = format!("{} no longer points to the converted item", o.to);
+                    self.progress(|p| p.problem(path, &reason));
+                    c.reason = Some(reason);
+                    continue;
+                }
                 // A failed Arr write keeps the owner pending, so Check library can
                 // retry it from the saved details and monitoring.
                 if o.details.as_object().is_some_and(|d| !d.is_empty())
@@ -2216,7 +2397,7 @@ impl Library {
             .map_err(|e| Stop::Wait(e.to_string()))?;
             o.settled = true;
         }
-        Ok(())
+        stalled.map_or(Ok(()), Err)
     }
 
     /// Walks every library folder of the would-be settings and counts what a conversion
@@ -2269,7 +2450,9 @@ impl Library {
         cancel: &CancellationToken,
     ) -> (Preview, bool) {
         let target = Target::of(next);
-        let known = self.known(settings).await;
+        let mut known = self.known(settings).await;
+        known.mount_dir.clone_from(&target.mount_dir);
+        known.public_url.clone_from(&target.public_url);
         let arrs = crate::app::arr_instances(&settings.arr_instances);
         let http = self.parts.discovery.http();
         let mut roots: Vec<(String, Vec<String>)> = Vec::new();
@@ -2402,7 +2585,7 @@ impl Library {
                                         }
                                     }
                                 }
-                                let conflict = match taken(
+                                let conflict = match check_destination(
                                     &self.gates,
                                     &stems.folders,
                                     &path,
@@ -2412,10 +2595,10 @@ impl Library {
                                 )
                                 .await
                                 {
-                                    Ok(false) => None,
-                                    Ok(true) => {
+                                    Ok(Check::Different) => {
                                         Some(format!("name conflict: {} exists", path.display()))
                                     }
+                                    Ok(_) => None,
                                     Err(reason) => Some(format!(
                                         "could not check whether {} exists: {reason}",
                                         path.display()
@@ -2703,9 +2886,19 @@ async fn mount_up(gates: &Gates, mount_dir: &str) -> Result<bool, Gated> {
 struct ArrFiles {
     files: HashMap<Uuid, Vec<arr_library::MediaFile>>,
     monitored: HashMap<(Uuid, Media), Vec<(i64, i64)>>,
+    pending: HashMap<(ItemId, Uuid), Owned>,
 }
 
 impl ArrFiles {
+    fn remember(&mut self, item: ItemId, owned: Vec<Owned>) {
+        for o in owned
+            .into_iter()
+            .filter(|o| !o.settled && o.media.is_some())
+        {
+            self.pending.insert((item, o.instance), o);
+        }
+    }
+
     async fn file(
         &mut self,
         http: &reqwest::Client,
@@ -2909,21 +3102,21 @@ async fn kept_link(
     }
 }
 
-/// Preview uses the same confined target check as the move.
-async fn taken(
+/// Preview and Arr rescans use the same confined target check as the move.
+async fn check_destination(
     gates: &Gates,
     folders: &[PathBuf],
     path: &Path,
     to: Pointer,
     item: ItemId,
     known: &Known,
-) -> Result<bool, Gated> {
+) -> Result<Check, Gated> {
     let folder = folder_of(folders, path);
     let (folders, at, known) = (folders.to_vec(), path.to_owned(), known.clone());
     gates
         .run(&folder, move |_| {
             let root = Root::below(&folders, &at)?;
-            Ok(destination(&root, &at, &to, item, &known)? == Check::Different)
+            destination(&root, &at, &to, item, &known)
         })
         .await
 }
@@ -2944,6 +3137,53 @@ impl Known {
     /// Any pointer to an item, whatever its key or mount directory.
     fn any() -> Self {
         Self::default()
+    }
+
+    fn at_public_url(&self, text: &str) -> bool {
+        !self.public_url.is_empty()
+            && text
+                .trim()
+                .split_once('?')
+                .and_then(|(path, _)| path.rsplit_once("/view/"))
+                .is_some_and(|(url, _)| url == self.public_url)
+    }
+
+    /// Check both saved and on-disk destinations against the same playback settings.
+    fn target(&self, path: &Path, pointer: &Pointer, item: ItemId) -> io::Result<Check> {
+        Ok(match pointer {
+            Pointer::Link(text) => {
+                let expected = Path::new(&self.mount_dir).join(item.ids_path());
+                if expected.as_os_str() == text.as_str() {
+                    Check::Same
+                } else if resolve_link(path, text, std::slice::from_ref(&self.mount_dir))?
+                    != expected
+                {
+                    Check::Different
+                } else {
+                    // Discovery can simplify `missing/..` in a link. Before reusing
+                    // a different spelling, let the filesystem resolve every component.
+                    match fs::canonicalize(path) {
+                        Ok(actual) if actual == fs::canonicalize(expected)? => Check::Same,
+                        Ok(_) => Check::Different,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                            ) =>
+                        {
+                            Check::Different
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Pointer::Strm(text) if self.at_public_url(text) => match strm_item(text, self) {
+                Some((id, _, 0)) if id == item => Check::Same,
+                Some((id, _, index)) if id == item => Check::PreviousKey(index),
+                _ => Check::Different,
+            },
+            Pointer::Strm(_) => Check::Different,
+        })
     }
 }
 
@@ -3189,34 +3429,15 @@ fn plays_now(
             return Ok(false);
         };
         Known {
-            mount_dirs: known.mount_dirs.clone(),
+            public_url: known.public_url.clone(),
             keys: std::iter::once(current)
                 .chain(access.previous_strm.iter().map(|(k, _)| k.clone()))
                 .collect(),
             legacy: access.legacy_strm.is_some(),
-            skip: Vec::new(),
+            ..Known::default()
         }
     };
     Ok(destination(root, path, pointer, item, &live)?.matches())
-}
-
-/// Whether the link at `path` leads to `item` in the `.ids` folder of `mount`, the
-/// mount that runs now. Relative links count by where they resolve.
-fn links_into(root: &Root, path: &Path, item: ItemId, mount: &str) -> io::Result<bool> {
-    if root.entry(path)? != Some(Entry::Link) {
-        return Ok(false);
-    }
-    let read = root.read_link(path)?;
-    let Some(text) = read.to_str() else {
-        return Ok(false);
-    };
-    let mounts = [mount.to_owned()];
-    let resolved = resolve_link(path, text, &mounts)?;
-    let known = Known {
-        mount_dirs: mounts.into(),
-        ..Known::default()
-    };
-    Ok(link_item(&resolved, &known) == Some(item))
 }
 
 /// Whether `path` still holds the exact pointer. A missing path returns `None`.
@@ -3225,8 +3446,8 @@ fn holds(root: &Root, path: &Path, pointer: &Pointer) -> io::Result<Option<bool>
     Ok((check != Check::Missing).then(|| check.matches()))
 }
 
-/// A target may also be a pointer of the requested kind to the same item,
-/// recognized with the library's accepted keys and mount directories.
+/// A destination must point to the item through the current mount or public
+/// URL, even when the journal predates a change of address.
 fn destination(
     root: &Root,
     path: &Path,
@@ -3247,42 +3468,37 @@ fn check_pointer(
     let Some(entry) = root.entry(path)? else {
         return Ok(Check::Missing);
     };
-    let same = match (pointer, entry) {
-        (Pointer::Link(text), Entry::Link) => {
-            let read = root.read_link(path)?;
-            if read.as_os_str() == text.as_str() {
-                true
-            } else if let (Some((item, known)), Some(value)) = (equivalent, read.to_str()) {
-                let resolved = resolve_link(path, value, &known.mount_dirs)?;
-                link_item(&resolved, known) == Some(item)
-            } else {
-                false
-            }
+    let actual = match (pointer, entry) {
+        (Pointer::Link(_), Entry::Link) => {
+            let Ok(text) = root.read_link(path)?.into_string() else {
+                return Ok(Check::Different);
+            };
+            Pointer::Link(text)
         }
-        (Pointer::Strm(text), Entry::File(len)) if len <= MAX_STRM_BYTES => {
-            match root.read_to_string(path, MAX_STRM_BYTES) {
-                // A target must still play, so it needs an accepted key even when
-                // it holds the journal's bytes: a revoked key no longer opens `/view`.
-                Ok(read) => match equivalent {
-                    Some((item, known)) => match strm_item(&read, known) {
-                        Some((id, _, index)) if id == item => {
-                            return Ok(if index != 0 {
-                                Check::PreviousKey(index)
-                            } else {
-                                Check::Same
-                            });
-                        }
-                        _ => false,
-                    },
-                    None => read == *text,
-                },
-                Err(e) if e.kind() == io::ErrorKind::InvalidData => false,
-                Err(e) => return Err(e),
-            }
+        (Pointer::Strm(_), Entry::File(len)) => {
+            let Some(text) = read_strm(root, path, len)? else {
+                return Ok(Check::Different);
+            };
+            Pointer::Strm(text)
         }
-        _ => false,
+        _ => return Ok(Check::Different),
     };
-    Ok(if same { Check::Same } else { Check::Different })
+    match equivalent {
+        Some((item, known)) => known.target(path, &actual, item),
+        None if actual == *pointer => Ok(Check::Same),
+        None => Ok(Check::Different),
+    }
+}
+
+fn read_strm(root: &Root, path: &Path, len: u64) -> io::Result<Option<String>> {
+    if len > MAX_STRM_BYTES {
+        return Ok(None);
+    }
+    match root.read_to_string(path, MAX_STRM_BYTES) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Removes `f` if it still holds the pointer it was found with; whether it did. `f` lies
@@ -3321,6 +3537,11 @@ fn publish(
 ) -> io::Result<Step> {
     let mut existing = destination(root, path, to, item, known)?;
     if existing == Check::Missing {
+        // A restart can change the mount, public URL or signing key. Leave
+        // the intact source for the walk instead of publishing a stale target.
+        if !known.target(path, to, item)?.matches() {
+            return Ok(Step::Stopped(None));
+        }
         let create = || put(root, path, to, owner, Publish::Create);
         #[cfg(test)]
         let result = stall::fail_point(path, create);
@@ -3328,7 +3549,7 @@ fn publish(
         let result = create();
         match result {
             Ok(()) => return Ok(Step::Ready),
-            Err(e) if crate::confined::landed(&e) => return Ok(Step::Published(e.to_string())),
+            Err(e) if crate::confined::landed(&e) => return Ok(Step::Held(e.to_string())),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 existing = destination(root, path, to, item, known)?;
             }
@@ -3349,7 +3570,7 @@ fn publish(
             let synced = root.sync(path);
             Ok(match synced {
                 Ok(()) => Step::Ready,
-                Err(error) => Step::Published(error.to_string()),
+                Err(error) => Step::Held(error.to_string()),
             })
         }
     }
@@ -3376,12 +3597,9 @@ struct Kept {
 }
 
 impl Kept {
-    fn skip(&mut self, f: &Found) {
-        if matches!(f.pointer, Pointer::Strm(_)) {
-            self.files += 1;
-            self.reason
-                .get_or_insert_with(|| format!("{} was skipped during recovery", f.path.display()));
-        }
+    fn record(&mut self, reason: impl FnOnce() -> String) {
+        self.files += 1;
+        self.reason.get_or_insert_with(reason);
     }
 }
 
@@ -3413,6 +3631,41 @@ impl Pass {
         self.blocked.insert(PathBuf::from(&c.source));
         self.blocked.insert(PathBuf::from(&c.target));
     }
+
+    async fn destination(&self, gates: &Gates, c: &Conversion) -> Result<Check, Gated> {
+        check_destination(
+            gates,
+            &self.folders,
+            Path::new(&c.target),
+            Pointer::new(c.to_link, c.written.clone()),
+            c.item,
+            &self.known,
+        )
+        .await
+    }
+
+    /// A replacement can still use an old key, even for another item or URL.
+    /// A symlink hides the signature, so keep the row without following it.
+    async fn previous_key(&self, gates: &Gates, path: &Path) -> Result<Option<usize>, Gated> {
+        let folder = folder_of(&self.folders, path);
+        let folders = Arc::clone(&self.folders);
+        let known = Arc::clone(&self.known);
+        let path = path.to_owned();
+        gates
+            .run(&folder, move |_| {
+                let root = Root::below(&folders, &path)?;
+                let len = match root.entry(&path)? {
+                    Some(Entry::Link) => return Err(io::Error::other("the STRM is a symlink")),
+                    Some(Entry::File(len)) => len,
+                    None | Some(Entry::Other) => return Ok(None),
+                };
+                Ok(read_strm(&root, &path, len)?
+                    .and_then(|text| strm_item(&text, &known))
+                    .map(|(_, _, index)| index)
+                    .filter(|&index| index != 0))
+            })
+            .await
+    }
 }
 
 enum Step {
@@ -3420,9 +3673,7 @@ enum Step {
     PreviousKey(usize),
     /// Close the row. A move superseded before publication needs no warning.
     Stopped(Option<String>),
-    /// The target is in place but its directory may be unsynced.
-    Published(String),
-    /// Keep the row and its owner moves for a later retry.
+    /// Keep the row for retry, including when a published name may be unsynced.
     Held(String),
 }
 
@@ -3644,11 +3895,14 @@ pub async fn get_library(State(admin): State<Arc<Admin>>) -> Result<Json<Library
     responses((status = 200, body = LibraryView), (status = 400, body = ApiError)))]
 pub async fn post_library_preview(
     State(admin): State<Arc<Admin>>,
-    Json(req): Json<PreviewRequest>,
+    Json(mut req): Json<PreviewRequest>,
 ) -> Result<Json<LibraryView>, Fail> {
     let mut next = admin.config.read().await.settings().clone();
     req.apply(&mut next, req.new_key.then_some("x"));
     next.validate_in(admin.live.default_cache_dir())?;
+    if req.public_url.is_some() {
+        req.public_url = Some(next.network.public_url);
+    }
     admin.library.request_preview(req);
     Ok(Json(admin.library.view().await?))
 }
@@ -3894,14 +4148,21 @@ mod tests {
         );
         let item = ItemId::new();
         let ids = item.ids_path();
+        let mounted = mount.join(&ids);
+        fs::create_dir_all(mounted.parent().unwrap()).unwrap();
+        fs::write(mounted, "").unwrap();
         std::os::unix::fs::symlink(format!("../../old/{ids}"), &link).unwrap();
         let root = Root::open(&alias.join("library")).unwrap();
-        let known = Known {
+        let mut known = Known {
+            mount_dir: mount.display().to_string(),
             mount_dirs: mounts.into(),
             ..Known::default()
         };
         let expected = Pointer::Link(format!("{}/{ids}", mount.display()));
         assert!(destination(&root, &link, &expected, item, &known).unwrap() == Check::Same);
+        known.mount_dir = alias.join("new").display().to_string();
+        let journal = Pointer::Link(format!("../../old/{ids}"));
+        assert!(destination(&root, &link, &journal, item, &known).unwrap() == Check::Different);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3930,7 +4191,7 @@ mod tests {
             mount_dirs: vec!["/mnt/old".to_owned(), "/mnt/new".to_owned()],
             keys: vec!["key".to_owned()],
             legacy: true,
-            skip: Vec::new(),
+            ..Known::default()
         };
         let ids = item.ids_path();
         let link = |name: &str, text: &str| {
@@ -3978,38 +4239,20 @@ mod tests {
     #[test]
     fn a_link_into_a_former_mount_does_not_play() {
         let dir = temp();
-        let library = dir.join("library");
-        fs::create_dir_all(&library).unwrap();
-        let (old, new) = (dir.join("old"), dir.join("new"));
         let item = ItemId::new();
-        let ids = item.ids_path();
-        let link = |name: &str, text: String| {
-            let path = library.join(name);
-            std::os::unix::fs::symlink(text, &path).unwrap();
-            path
-        };
-        let root = Root::open(&library).unwrap();
-        let mount = new.display().to_string();
-        let plays = |path: &Path| links_into(&root, path, item, &mount).unwrap();
         let known = Known {
-            mount_dirs: vec![old.display().to_string(), mount.clone()],
+            mount_dir: "/mnt/new".to_owned(),
+            mount_dirs: vec!["/mnt/old".to_owned(), "/mnt/new".to_owned()],
             ..Known::default()
         };
-        let stale = link("a.mkv", format!("{}/{ids}", old.display()));
-        let expected = Pointer::Link(format!("{mount}/{ids}"));
-        assert!(
-            destination(&root, &stale, &expected, item, &known).unwrap() == Check::Same,
-            "recovery still recognizes the former mount's link as the same item"
-        );
-        assert!(!plays(&stale), "the former mount no longer serves it");
-        assert!(plays(&link("b.mkv", format!("{mount}/{ids}"))));
-        assert!(plays(&link("c.mkv", format!("../new/{ids}"))));
-        assert!(!plays(&link("d.mkv", format!("../old/{ids}"))));
-        assert!(!plays(&link(
-            "e.mkv",
-            format!("{mount}/{}", ItemId::new().ids_path())
-        )));
-        assert!(!plays(&library.join("missing.mkv")));
+        let path = dir.join("a.mkv");
+        let ids = item.ids_path();
+        std::os::unix::fs::symlink(format!("/mnt/old/{ids}"), &path).unwrap();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(classify(&path, &meta, &known).unwrap().unwrap().item, item);
+        let root = Root::open(&dir).unwrap();
+        let expected = Pointer::Link(format!("/mnt/new/{ids}"));
+        assert!(destination(&root, &path, &expected, item, &known).unwrap() == Check::Different);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -4022,10 +4265,10 @@ mod tests {
         let current = Uuid::new_v4().simple().to_string();
         let signature = infinidysk_webdav::strm_key(&previous, &ids);
         let known = |keys: &[&str]| Known {
+            public_url: "http://h".to_owned(),
             mount_dirs: vec!["/mnt".to_owned()],
             keys: keys.iter().map(|&k| k.to_owned()).collect(),
-            legacy: false,
-            skip: Vec::new(),
+            ..Known::default()
         };
         let path = dir.join("a.strm");
         let written = format!("http://h/view/{ids}?downloadKey={signature}&extension=mkv");
@@ -4036,6 +4279,9 @@ mod tests {
             |keys: &[&str]| destination(&root, &path, &pointer, item, &known(keys)).unwrap();
         assert!(check(&[&previous]) == Check::Same);
         assert!(check(&[&current, &previous]) == Check::PreviousKey(1));
+        let mut moved = known(&[&previous]);
+        moved.public_url = "http://h/new".into();
+        assert!(destination(&root, &path, &pointer, item, &moved).unwrap() == Check::Different);
         assert!(
             check(&[&current]) == Check::Different,
             "the journal's bytes alone do not make a revoked target usable"
@@ -4170,7 +4416,7 @@ mod tests {
             mount_dirs: vec!["/mnt".to_owned()],
             keys: vec!["key".to_owned()],
             legacy: true,
-            skip: Vec::new(),
+            ..Known::default()
         };
         let gates = Gates::new(gate::STALL);
         let root = library.display().to_string();
