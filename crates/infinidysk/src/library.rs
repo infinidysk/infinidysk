@@ -2005,6 +2005,7 @@ impl Library {
         let folders = Arc::clone(&pass.folders);
         let known = Arc::clone(&pass.known);
         let dav = Arc::clone(&self.parts.dav);
+        let handoff = Arc::clone(&self.parts.handoff);
         let folder = folder_of(&folders, &source);
         self.gates
             .run(&folder, move |_| {
@@ -2070,7 +2071,7 @@ impl Library {
                     if to.is_link() {
                         Ok(destination(&root, &target, &to, item, &known)?.matches())
                     } else {
-                        plays_now(&root, &target, &to, item, &dav, &known)
+                        plays_now(&root, &target, &to, item, &dav, handoff.public_url())
                     }
                 };
                 let unplayable = if to.is_link() {
@@ -3423,13 +3424,14 @@ impl Check {
 }
 
 /// Whether `/view` accepts the STRM at `path` now, without counting a use.
+/// `public_url` is the one the settings hold now, not the one the pass started with.
 fn plays_now(
     root: &Root,
     path: &Path,
     pointer: &Pointer,
     item: ItemId,
     dav: &WebDav,
-    known: &Known,
+    public_url: String,
 ) -> io::Result<bool> {
     let live = {
         let access = dav.access.read().unwrap_or_else(PoisonError::into_inner);
@@ -3438,7 +3440,7 @@ fn plays_now(
             return Ok(false);
         };
         Known {
-            public_url: known.public_url.clone(),
+            public_url,
             keys: std::iter::once(current)
                 .chain(access.previous_strm.iter().map(|(k, _)| k.clone()))
                 .collect(),
