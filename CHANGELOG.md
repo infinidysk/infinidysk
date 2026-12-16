@@ -1,5 +1,48 @@
 # Changelog
 
+## [2.3.0](https://github.com/infinidysk/infinidysk/compare/v2.2.0...v2.3.0) (2026-12-16)
+
+
+### Features
+
+* **db:** let admins delete the saved SQLite copy after switching to PostgreSQL ([#2233](https://github.com/infinidysk/infinidysk/issues/2233)) ([e95433a](https://github.com/infinidysk/infinidysk/commit/e95433adf08b154702c78e8bcea4aa5f3b5dc556))
+* **import:** keep signed Decypharr STRM links playing during migration ([#2222](https://github.com/infinidysk/infinidysk/issues/2222)) ([311e614](https://github.com/infinidysk/infinidysk/commit/311e614db0b408f7a6bb296d5395cabc7d82db09))
+* **import:** migrate Decypharr Usenet libraries and symlinks ([#2213](https://github.com/infinidysk/infinidysk/issues/2213)) ([b08a197](https://github.com/infinidysk/infinidysk/commit/b08a1979d498fdd770d72ec223e673a9e2e6d6b5))
+* **import:** report what a Decypharr library can migrate to infinidysk ([#2203](https://github.com/infinidysk/infinidysk/issues/2203)) ([d2dcbc0](https://github.com/infinidysk/infinidysk/commit/d2dcbc0ad1dc1622ccd79e19618625663e733306))
+* **import:** verify playback and seeking for Decypharr files ([#2209](https://github.com/infinidysk/infinidysk/issues/2209)) ([94c3d66](https://github.com/infinidysk/infinidysk/commit/94c3d66f27d20ef89fe2c85675a1a2d7fd4cae82))
+* **sab:** restore server_stats and warnings modes in the SABnzbd API ([#2199](https://github.com/infinidysk/infinidysk/issues/2199)) ([ec1d454](https://github.com/infinidysk/infinidysk/commit/ec1d454ab1b41e8a090a6791a41b35bc4f313ff8))
+* **stream:** pin files to the disk cache for local playback ([#2212](https://github.com/infinidysk/infinidysk/issues/2212)) ([ec4eea6](https://github.com/infinidysk/infinidysk/commit/ec4eea6571d95763dc86981244a7695bb7ce3a0e))
+
+
+### Bug Fixes
+
+* **db:** prevent intermittent file deletion failures on SQLite ([#2226](https://github.com/infinidysk/infinidysk/issues/2226)) ([a6bb523](https://github.com/infinidysk/infinidysk/commit/a6bb523275a2bee4c1de69df9212544336e9217b))
+* **health:** keep accepted Arr replacements in history after playback reports damage ([#2225](https://github.com/infinidysk/infinidysk/issues/2225)) ([b12b8ad](https://github.com/infinidysk/infinidysk/commit/b12b8ad2860468669d7d9a022a6723681eea1cfa))
+* **health:** keep broken Sportarr downloads for manual action ([#2206](https://github.com/infinidysk/infinidysk/issues/2206)) ([77b5d0b](https://github.com/infinidysk/infinidysk/commit/77b5d0b49adb8012dbba11bfaa46a9f4ef1b580b))
+* **health:** keep files available between playback requests ([#2230](https://github.com/infinidysk/infinidysk/issues/2230)) ([be73ce7](https://github.com/infinidysk/infinidysk/commit/be73ce7a2257098abe962e3641244076825ee638))
+* **health:** keep playback damage visible when a health check finishes late ([#2217](https://github.com/infinidysk/infinidysk/issues/2217)) ([b57765a](https://github.com/infinidysk/infinidysk/commit/b57765aa3535d325b0d86d88c1a52740ee201959))
+* **health:** report PAR2 size refusals before discovery ([#2231](https://github.com/infinidysk/infinidysk/issues/2231)) ([c97d99e](https://github.com/infinidysk/infinidysk/commit/c97d99e09e7ae2e7d45654c0e918a6852746dc6c))
+* **import:** correct Decypharr migration readiness counts ([#2205](https://github.com/infinidysk/infinidysk/issues/2205)) ([9a024fa](https://github.com/infinidysk/infinidysk/commit/9a024fa112874b06489132921a562132d1bc4fa3))
+* **import:** correct playback and seeking for Decypharr files with varying article sizes ([#2211](https://github.com/infinidysk/infinidysk/issues/2211)) ([898251d](https://github.com/infinidysk/infinidysk/commit/898251d4bfe5986e7b813ceca12b742f2150c193))
+* **import:** protect symlinks and STRM files when library conversion is interrupted ([#2219](https://github.com/infinidysk/infinidysk/issues/2219)) ([c6a77cd](https://github.com/infinidysk/infinidysk/commit/c6a77cdf9448baaf358c8ccd9e535bf7bb69cfc6))
+* **import:** restrict the handoff job backfill to completed C# imports ([#2229](https://github.com/infinidysk/infinidysk/issues/2229)) ([de884a3](https://github.com/infinidysk/infinidysk/commit/de884a3a6d19fb6b72db4aca08c164d45b87db52))
+* **metrics:** keep remove-unread observation window across updates during WebDAV playback ([#2210](https://github.com/infinidysk/infinidysk/issues/2210)) ([f5c56e3](https://github.com/infinidysk/infinidysk/commit/f5c56e3b5b7abe87155c8c8cfdaccd3819716603))
+* **mount:** prevent FUSE startup hangs and recover after busy shutdowns ([#2221](https://github.com/infinidysk/infinidysk/issues/2221)) ([b918199](https://github.com/infinidysk/infinidysk/commit/b918199517f1076701f6b0921a8f9db51b0c1adb))
+* **nntp:** stop stalled providers from repeatedly interrupting playback while keeping fallback available ([#2228](https://github.com/infinidysk/infinidysk/issues/2228)) ([4eafe42](https://github.com/infinidysk/infinidysk/commit/4eafe42f39271eb947263685f125ed4239fd1b2b))
+* **par2:** free repair space while keeping database rollback available ([#2232](https://github.com/infinidysk/infinidysk/issues/2232)) ([318829c](https://github.com/infinidysk/infinidysk/commit/318829c022cd91851387ee503bac45a3491a55f5))
+* **par2:** keep repairs working when FUSE is unavailable ([#2208](https://github.com/infinidysk/infinidysk/issues/2208)) ([aac3f59](https://github.com/infinidysk/infinidysk/commit/aac3f59c5c2978e664d7df9d2e023cd57f84260e))
+* **par2:** read rollback patch IDs from SQLite table rows ([#2234](https://github.com/infinidysk/infinidysk/issues/2234)) ([e21dee9](https://github.com/infinidysk/infinidysk/commit/e21dee9c7c02b6399f7b47264ee0302f8fea4610))
+* **par2:** stop PAR2 discovery from running out of memory on releases with many recovery volumes ([#2201](https://github.com/infinidysk/infinidysk/issues/2201)) ([1353687](https://github.com/infinidysk/infinidysk/commit/13536870256d69699964503d832c608ca4911251))
+* **par2:** stop PAR2 repair from running out of memory during reconstruction ([#2202](https://github.com/infinidysk/infinidysk/issues/2202)) ([50fc0a1](https://github.com/infinidysk/infinidysk/commit/50fc0a1da4dfd9619126c6615d76ffc0d278fb5e))
+* **queue:** keep misnamed or obfuscated PAR2 files out of the library ([#2227](https://github.com/infinidysk/infinidysk/issues/2227)) ([ae98092](https://github.com/infinidysk/infinidysk/commit/ae980921fec773b8e058c7fab0fecb2d8dd7b4ac))
+* **stream:** prefer ready peers on other backbones for playback hedges ([#2214](https://github.com/infinidysk/infinidysk/issues/2214)) ([53c424d](https://github.com/infinidysk/infinidysk/commit/53c424d0dbb5d0939378bd18211707aa32787332))
+
+
+### Performance Improvements
+
+* **import:** speed up article checks on large provider pools ([#2215](https://github.com/infinidysk/infinidysk/issues/2215)) ([c4034cd](https://github.com/infinidysk/infinidysk/commit/c4034cd6f8d336a4d739c9e542302fd6c113cff9))
+* **stream:** reduce playback stalls when a read-ahead download goes silent ([#2218](https://github.com/infinidysk/infinidysk/issues/2218)) ([12391f3](https://github.com/infinidysk/infinidysk/commit/12391f3e5ea870dbed4d2ea56cfaf0470b4fee91))
+
 ## [2.2.0](https://github.com/infinidysk/infinidysk/compare/v2.1.0...v2.2.0) (2026-12-14)
 
 
