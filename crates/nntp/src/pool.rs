@@ -15,6 +15,7 @@ use crate::breaker::{Attempt, Breaker, Outcome as BreakerOutcome};
 use crate::client::{BodySink, HedgeHint};
 use crate::connection::{ConnectionStats, Link, Phase, Timing, validate_message_id};
 use crate::downloads::{self, Demand, Downloads, Lane, Permit};
+use crate::stall::{PROMPT_REPLY, SLOW_STALL, StallAttempt, StallGuard, StallOutcome};
 use crate::stats::{PauseKind, Paused, Stats, Workload, outcome};
 use crate::{Connection, Endpoint, Error, Progress, Usage};
 
@@ -42,6 +43,9 @@ const LIMIT_PAUSE: Duration = Duration::from_secs(5);
 const MAX_LIMIT_PAUSE: Duration = Duration::from_secs(60);
 /// Playback gives up waiting for a download slot and connection after this long.
 const STREAM_WAIT: Duration = Duration::from_secs(30);
+/// How long a blocking playback read waits for a download slot on a saturated pool before
+/// deferring to an untried, non-demoted same-priority peer.
+const PEER_PERMIT_WAIT: Duration = Duration::from_millis(400);
 /// Playback waits at most this long (or half the endpoint timeout) for a new connection
 /// while another is live, then pipelines on that one.
 const STREAM_CONNECT_WAIT: Duration = Duration::from_secs(3);
@@ -336,6 +340,8 @@ pub(crate) struct Tag {
     pub(crate) stats: Option<Arc<Stats>>,
     /// Breaker attempt for this request, settled from the drain outcome if the caller leaves.
     pub(crate) attempt: Option<Attempt>,
+    /// Playback stall attempt for this request, settled on terminal BODY outcomes.
+    pub(crate) stall: Option<StallAttempt>,
     pub(crate) probe: Option<Probe>,
     pub(crate) progress: Option<Progress>,
     /// Where the article must be posted; see [`Connection::read_body_with`].
@@ -357,6 +363,7 @@ impl Tag {
         provider: 0,
         stats: None,
         attempt: None,
+        stall: None,
         probe: None,
         progress: None,
         expect: None,
@@ -390,8 +397,15 @@ struct Request {
 }
 
 impl Request {
-    fn answer(mut self, result: Reply, decode: Duration, replied: bool, drain_cut: bool) {
+    fn answer(
+        mut self,
+        result: Reply,
+        decode: Duration,
+        reply_wait: Option<Duration>,
+        drain_cut: bool,
+    ) {
         let reply = self.reply.take();
+        let replied = reply_wait.is_some();
         let bytes = match &result {
             Ok(Some(body)) => u32::try_from(body.data.len()).unwrap_or(u32::MAX),
             _ => 0,
@@ -418,6 +432,52 @@ impl Request {
             Err(Error::Timeout) => Some(BreakerOutcome::Failure),
             _ => None,
         };
+        let stall_outcome =
+            if self.command == Command::Body && self.tag.workload == Workload::Stream {
+                let stalled = reply_wait.is_some_and(|w| w >= SLOW_STALL);
+                let slow = reply_wait.is_some_and(|w| w >= PROMPT_REPLY);
+                match &result {
+                    Ok(Some(_)) => Some(if stalled {
+                        StallOutcome::Timeout
+                    } else if slow {
+                        StallOutcome::Slow
+                    } else {
+                        StallOutcome::PromptSuccess
+                    }),
+                    Ok(None) | Err(Error::NotFound) => Some(if stalled {
+                        StallOutcome::Timeout
+                    } else if slow {
+                        StallOutcome::Slow
+                    } else {
+                        StallOutcome::PromptMiss
+                    }),
+                    Err(error) if error.is_bad_copy() => Some(if stalled {
+                        StallOutcome::Timeout
+                    } else if slow {
+                        StallOutcome::Slow
+                    } else {
+                        StallOutcome::PromptMiss
+                    }),
+                    Err(Error::Timeout) => Some(StallOutcome::Timeout),
+                    // A status line slower than the stall threshold counts even when the
+                    // reply then fails (e.g. a late 400 that the transport retries).
+                    _ if stalled => Some(StallOutcome::Timeout),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+        // Settle the stall attempt before the caller sees the reply, so a failover read
+        // that starts right after a demoting timeout already ranks this provider behind.
+        if let Some(outcome) = stall_outcome
+            && let Some(stall) = &self.tag.stall
+            && stall.finish(outcome)
+        {
+            tracing::debug!(
+                provider = self.tag.provider,
+                "demoting stalled playback provider"
+            );
+        }
         let delivered = if let Some(reply) = reply.filter(|r| !r.is_closed()) {
             reply.send(result).is_ok()
         } else {
@@ -562,11 +622,29 @@ impl Drop for Load {
     }
 }
 
-/// Outcome of [`Pool::fetch_guarded`] when coordinated with a circuit [`Breaker`].
+/// Coordination passed into [`Pool::fetch_guarded`].
+#[derive(Clone, Copy)]
+pub(crate) struct FetchGuard<'a> {
+    pub(crate) breaker: &'a Arc<Breaker>,
+    pub(crate) force: bool,
+    /// Playback stall guard paired with `defer_if_demoted` (only set when an eligible
+    /// non-demoted same-priority peer can be tried before falling back here).
+    pub(crate) stall: Option<(&'a Arc<StallGuard>, bool)>,
+    /// Live readiness probe for deferring a blocking permit wait onto an untried,
+    /// non-demoted same-priority peer that can admit the read right now.
+    pub(crate) peer_ready: Option<&'a (dyn Fn() -> bool + Sync)>,
+}
+
+/// Outcome of [`Pool::fetch_guarded`] when coordinated with a circuit [`Breaker`] and
+/// playback [`StallGuard`].
 pub(crate) enum Guarded {
     /// The breaker rejected the request after a download permit arrived (another probe
     /// started or the circuit tripped while waiting); the permit was released at once.
     Skipped,
+    /// The provider was playback-demoted while a non-demoted same-priority peer remained
+    /// untried; the caller tries those peers first and falls back here within the same
+    /// priority level if they miss or fail.
+    Deferred,
     /// The provider's download quota ran out while waiting for a permit or worker.
     Exhausted,
     /// Failed before acquiring a permit (admission timeout or retired pool).
@@ -580,9 +658,17 @@ pub(crate) enum Guarded {
 
 enum FetchOutcome {
     Skipped,
+    Deferred,
     Exhausted,
     Unattempted(Failure),
     Finished(Result<Option<Body>, Failure>, Option<Attempt>),
+}
+
+enum Acquire {
+    Retired,
+    Skipped,
+    Deferred,
+    Permits(Permit, Option<Permit>),
 }
 
 /// Tracks a stream request's remaining admission wait budget across permit and worker
@@ -653,6 +739,11 @@ impl<'a> AdmissionBudget<'a> {
         };
         self.started = Some((started, epoch));
         Some(started + self.remaining)
+    }
+
+    /// Earlier deadline for deferring a blocking wait onto an eligible same-priority peer.
+    fn peer_deadline(&self, wait: Duration) -> Option<tokio::time::Instant> {
+        self.started.map(|(started, _)| started + wait)
     }
 
     /// The demand to watch for promotion when no deadline is active yet.
@@ -1254,27 +1345,30 @@ impl Pool {
     ) -> Result<Option<Body>, Failure> {
         match self.fetch_inner(command, message_id, tag, None).await {
             FetchOutcome::Unattempted(failure) => Err(failure),
-            FetchOutcome::Skipped => Err(Failure::Request(Error::Unavailable)),
+            FetchOutcome::Skipped | FetchOutcome::Deferred => {
+                Err(Failure::Request(Error::Unavailable))
+            }
             FetchOutcome::Exhausted => Err(Failure::Request(Error::QuotaExhausted)),
             FetchOutcome::Finished(result, _) => result,
         }
     }
 
-    /// Like [`fetch`](Self::fetch), reserving the circuit-breaker [`Attempt`] only after
-    /// a download permit is acquired so queued read-ahead never holds a recovery probe.
+    /// Like [`fetch`](Self::fetch), reserving the circuit-breaker [`Attempt`] and any
+    /// playback [`StallAttempt`] only after a download permit is acquired so queued
+    /// read-ahead never holds a recovery probe.
     pub(crate) async fn fetch_guarded(
         &self,
         command: Command,
         message_id: &str,
         tag: &Tag,
-        breaker: &Arc<Breaker>,
-        force: bool,
+        guard: FetchGuard<'_>,
     ) -> Guarded {
         match self
-            .fetch_inner(command, message_id, tag, Some((breaker, force)))
+            .fetch_inner(command, message_id, tag, Some(guard))
             .await
         {
             FetchOutcome::Skipped => Guarded::Skipped,
+            FetchOutcome::Deferred => Guarded::Deferred,
             FetchOutcome::Exhausted => Guarded::Exhausted,
             FetchOutcome::Unattempted(failure) => Guarded::Unattempted(failure),
             FetchOutcome::Finished(result, attempt) => Guarded::Finished {
@@ -1290,7 +1384,7 @@ impl Pool {
         command: Command,
         message_id: &str,
         tag: &Tag,
-        breaker: Option<(&Arc<Breaker>, bool)>,
+        guard: Option<FetchGuard<'_>>,
     ) -> FetchOutcome {
         let (mut failed, mut unanswered) = (0, 0);
         let provider = tag.provider;
@@ -1299,12 +1393,14 @@ impl Pool {
         let mut budget = AdmissionBudget::new(stream, tag.demand.as_ref(), self.stream_wait);
         // Reserved once after the first permit and kept across transport retries.
         let mut attempt = None;
+        let mut stall_attempt: Option<StallAttempt> = None;
         loop {
             budget.start_attempt();
             let weight = self.weight(tag.probe.as_ref().map(|probe| probe.size));
             // A transport retry holding an active recovery probe runs in the blocking
             // lane so it finishes promptly instead of holding the probe in read-ahead.
-            let probing_retry = attempt.as_ref().is_some_and(Attempt::is_probe);
+            let probing_retry = attempt.as_ref().is_some_and(Attempt::is_probe)
+                || stall_attempt.as_ref().is_some_and(StallAttempt::is_probe);
             // Its playback deadline covers the permit and worker waits as one interval;
             // a background probe keeps waiting in its own lane.
             budget.probing = probing_retry;
@@ -1344,13 +1440,35 @@ impl Pool {
                 };
             }
             self.sync_admission();
-            // A route change retires this pool while the request waits for a slot in its
-            // old queue; it leaves at once so the client moves it to the new pools.
+            let watch_breaker = guard
+                .filter(|g| !g.force && !attempt.as_ref().is_some_and(Attempt::is_probe))
+                .map(|g| g.breaker);
+            let not_probing = !attempt.as_ref().is_some_and(Attempt::is_probe)
+                && !stall_attempt.as_ref().is_some_and(StallAttempt::is_probe);
+            let watch_stall = guard
+                .and_then(|g| g.stall)
+                .filter(|&(_, defer)| defer && not_probing)
+                .map(|(s, _)| s);
+            let peer_ready = guard.and_then(|g| g.peer_ready).filter(|_| not_probing);
+            // A route change, circuit trip, or playback demotion wakes waiters parked in
+            // admission so they move immediately onto healthy peers without holding permits.
             let waiting = Waiting::enter(tag.probe.as_ref(), provider);
             let acquire = async {
                 tokio::select! {
                     biased;
-                    () = self.retired.cancelled() => None,
+                    () = self.retired.cancelled() => Acquire::Retired,
+                    () = async {
+                        match watch_breaker {
+                            Some(breaker) => wait_until_skipped(breaker).await,
+                            None => std::future::pending().await,
+                        }
+                    } => Acquire::Skipped,
+                    () = async {
+                        match watch_stall {
+                            Some(stall) => wait_until_deferred(stall).await,
+                            None => std::future::pending().await,
+                        }
+                    } => Acquire::Deferred,
                     permits = async {
                         let pool_permit = self.admission.acquire(permit_request, weight).await?;
                         let shared_permit = if Arc::ptr_eq(&self.admission, &self.downloads) {
@@ -1359,28 +1477,33 @@ impl Pool {
                             Some(self.downloads.acquire(permit_request, weight).await?)
                         };
                         Some((pool_permit, shared_permit))
-                    } => permits,
+                    } => match permits {
+                        Some((pool_permit, shared_permit)) => {
+                            Acquire::Permits(pool_permit, shared_permit)
+                        }
+                        None => Acquire::Retired,
+                    },
                 }
             };
             tokio::pin!(acquire);
+            let mut peer_check: Option<tokio::time::Instant> = None;
             let (download, shared_download) = loop {
-                if let Some(deadline) = budget.sync() {
-                    match tokio::time::timeout_at(deadline, &mut acquire).await {
-                        Ok(Some(permits)) => break permits,
-                        Ok(None) => {
-                            return match attempt {
-                                Some(attempt) => FetchOutcome::Finished(
-                                    Err(Failure::Request(Error::Closed)),
-                                    Some(attempt),
-                                ),
-                                None => FetchOutcome::Unattempted(Failure::Request(Error::Closed)),
-                            };
-                        }
-                        Err(_)
-                            if budget
-                                .sync()
-                                .is_some_and(|current| tokio::time::Instant::now() >= current) =>
-                        {
+                let got = if let Some(deadline) = budget.sync() {
+                    let peer_deadline = peer_ready
+                        .and_then(|_| budget.peer_deadline(PEER_PERMIT_WAIT))
+                        .map(|base| peer_check.map_or(base, |next| next.max(base)))
+                        .filter(|&peer| peer < deadline);
+                    let until = peer_deadline.unwrap_or(deadline);
+                    if let Ok(outcome) = tokio::time::timeout_at(until, &mut acquire).await {
+                        outcome
+                    } else {
+                        let Some(current) = budget.sync() else {
+                            // Demoted to read-ahead while waiting.
+                            peer_check = None;
+                            continue;
+                        };
+                        let now = tokio::time::Instant::now();
+                        if now >= current {
                             return match attempt {
                                 Some(attempt) => FetchOutcome::Finished(
                                     Err(Failure::Request(Error::Unavailable)),
@@ -1391,35 +1514,60 @@ impl Pool {
                                 }
                             };
                         }
-                        // Demoted, or re-promoted into a newer blocking interval with time left.
-                        Err(_) => {}
+                        if let Some(check_ready) = peer_ready
+                            && let Some(base) = budget.peer_deadline(PEER_PERMIT_WAIT)
+                            && now >= peer_check.map_or(base, |next| next.max(base))
+                        {
+                            if check_ready() {
+                                return FetchOutcome::Deferred;
+                            }
+                            peer_check = Some(now + PEER_PERMIT_WAIT);
+                        }
+                        // Re-promoted into a newer blocking interval, or every peer is also full.
+                        continue;
                     }
                 } else if let Some(demand) = budget.watch() {
+                    peer_check = None;
                     tokio::select! {
                         biased;
-                        permits = &mut acquire => match permits {
-                            Some(permits) => break permits,
-                            None => {
-                                return FetchOutcome::Unattempted(Failure::Request(Error::Closed));
-                            }
-                        },
-                        () = demand.wait_blocking() => {}
+                        outcome = &mut acquire => outcome,
+                        () = demand.wait_blocking() => continue,
                     }
                 } else {
-                    match acquire.await {
-                        Some(permits) => break permits,
-                        None => return FetchOutcome::Unattempted(Failure::Request(Error::Closed)),
+                    acquire.await
+                };
+                match got {
+                    Acquire::Permits(download, shared_download) => {
+                        break (download, shared_download);
+                    }
+                    Acquire::Skipped => return FetchOutcome::Skipped,
+                    Acquire::Deferred => return FetchOutcome::Deferred,
+                    Acquire::Retired => {
+                        return match attempt {
+                            Some(attempt) => FetchOutcome::Finished(
+                                Err(Failure::Request(Error::Closed)),
+                                Some(attempt),
+                            ),
+                            None => FetchOutcome::Unattempted(Failure::Request(Error::Closed)),
+                        };
                     }
                 }
             };
             if self.exhausted() {
                 return FetchOutcome::Exhausted;
             }
-            if let (None, Some((breaker, force))) = (&attempt, breaker) {
-                let Some(reserved) = breaker.attempt(force) else {
+            if let (None, Some(guard)) = (&attempt, guard) {
+                let Some(reserved) = guard.breaker.attempt(guard.force) else {
                     return FetchOutcome::Skipped;
                 };
                 attempt = Some(reserved);
+            }
+            if let (None, Some((stall, defer))) = (&stall_attempt, guard.and_then(|g| g.stall)) {
+                let allow_demoted = !defer || attempt.as_ref().is_some_and(Attempt::is_probe);
+                let Some(reserved) = stall.attempt(allow_demoted) else {
+                    return FetchOutcome::Deferred;
+                };
+                stall_attempt = Some(reserved);
             }
             let held = Held::count(
                 tag.probe.as_ref(),
@@ -1466,6 +1614,7 @@ impl Pool {
                 reply: None,
                 tag: Tag {
                     attempt: attempt.clone().or_else(|| tag.attempt.clone()),
+                    stall: stall_attempt.clone().or_else(|| tag.stall.clone()),
                     ..tag.clone()
                 },
                 started: Instant::now(),
@@ -2524,7 +2673,7 @@ async fn run(
             let head = in_flight.pop_front();
             dropped(&host, &error, in_flight.len() + rx.len());
             if let Some(request) = head {
-                request.answer(Err(error), Duration::ZERO, false, false);
+                request.answer(Err(error), Duration::ZERO, None, false);
             }
             return;
         }
@@ -2545,14 +2694,14 @@ async fn run(
         });
         let wait = request.tag.probe.as_ref().and_then(|p| p.wait.clone());
         conn.serve(wait, abandoned);
-        let mut replied = false;
+        let mut reply_wait = None;
         let result = {
             let (command, tag) = (&request.command, &request.tag);
             let read = async {
                 match command {
                     Command::Body => conn
-                        .read_body_for(tag.workload, tag.progress.as_ref(), tag.expect, || {
-                            replied = true;
+                        .read_body_for(tag.workload, tag.progress.as_ref(), tag.expect, |wait| {
+                            reply_wait = Some(wait);
                             tag.step(Step::Receiving { provider });
                         })
                         .await
@@ -2588,7 +2737,7 @@ async fn run(
             dropped(&host, error, in_flight.len() + rx.len());
         }
         // A dropped receiver means the caller was cancelled; the reply is drained anyway.
-        request.answer(result, timing.decode, replied, drain_cut);
+        request.answer(result, timing.decode, reply_wait, drain_cut);
         if !reusable {
             return;
         }
@@ -2616,7 +2765,29 @@ fn enqueue(conn: &mut Connection, in_flight: &mut VecDeque<Request>, request: Re
     };
     match sent {
         Ok(()) => in_flight.push_back(request),
-        Err(error) => request.answer(Err(error), Duration::ZERO, false, false),
+        Err(error) => request.answer(Err(error), Duration::ZERO, None, false),
+    }
+}
+
+async fn wait_until_skipped(breaker: &Breaker) {
+    loop {
+        let mut notified = pin!(breaker.notified());
+        notified.as_mut().enable();
+        if breaker.in_cooldown() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+async fn wait_until_deferred(stall: &StallGuard) {
+    loop {
+        let mut notified = pin!(stall.notified());
+        notified.as_mut().enable();
+        if !stall.may_attempt(false) {
+            return;
+        }
+        notified.await;
     }
 }
 

@@ -423,3 +423,92 @@ async fn a_tls_body_arriving_in_slow_ciphertext_chunks_survives_drain() {
     assert_eq!(client.stats()[0].trips, 0);
     proxy.abort();
 }
+
+#[tokio::test]
+async fn repeated_pre_reply_drain_cutoffs_demote_for_playback_without_tripping_breaker() {
+    let corpus = Corpus::generate(1025, 3, 64 * 1024);
+    let stalled = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    // Hold articles 0..3 before `222` so cancelled requests hit the 2 s pre-reply drain cutoff.
+    let mut holds = Vec::new();
+    let mut arrived_rxs = Vec::new();
+    for article in &corpus.articles[..3] {
+        let (arrived, release) = stalled.hold_article(&article.message_id);
+        arrived_rxs.push(arrived);
+        holds.push(release);
+    }
+    let peer = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+
+    let pool_cfg = PoolConfig {
+        max_connections: 1,
+        pipeline_depth: 1,
+        idle_timeout: Duration::from_secs(30),
+        min_connections: 0,
+    };
+    let make_pool = |srv: &LoopbackServer, dl: Arc<Downloads>| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            srv.addr().port(),
+            TlsMode::Plain,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        Pool::new(endpoint, pool_cfg, dl).unwrap()
+    };
+    let stalled_dl = Downloads::new(1);
+    let peer_dl = Downloads::new(1);
+    let client = Arc::new(Client::new([
+        Provider {
+            pool: make_pool(&stalled, Arc::clone(&stalled_dl)),
+            key: "p0".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        },
+        Provider {
+            pool: make_pool(&peer, Arc::clone(&peer_dl)),
+            key: "p1".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        },
+    ]));
+
+    // Both priority-0 providers start idle, so stable sort routes to p0 first until it demotes.
+    for (round, (article, arrived)) in corpus.articles[..3].iter().zip(arrived_rxs).enumerate() {
+        if round > 0 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        let id = article.message_id.clone();
+        let fetch = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.body(&id, Workload::Stream, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), arrived)
+            .await
+            .expect("request arrived at stalled provider")
+            .unwrap();
+        fetch.abort();
+        time_to_idle(&client, Duration::from_secs(4)).await;
+        assert_eq!(client.stats()[0].trips, 0, "round {round} tripped breaker");
+        assert!(client.stats()[0].open_for.is_none());
+    }
+
+    // After three pre-reply drain cutoffs, p0 is playback-demoted without tripping its
+    // breaker: subsequent playback routes to same-priority p1 without touching p0.
+    let p0_before = stalled.body_commands();
+    let got0 = client
+        .body(&corpus.articles[0].message_id, Workload::Stream, None)
+        .await
+        .unwrap();
+    assert_eq!(got0.data.len(), 64 * 1024);
+    assert_eq!(stalled.body_commands(), p0_before);
+    assert_eq!(peer.body_commands(), 1);
+    assert_eq!(client.stats()[0].trips, 0);
+    assert!(client.stats()[0].open_for.is_none());
+    drop(holds);
+}

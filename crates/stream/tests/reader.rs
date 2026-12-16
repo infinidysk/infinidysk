@@ -3900,3 +3900,120 @@ async fn strict_reads_use_a_verified_prefix_of_a_local_repair() {
     assert_eq!(got, b"abc");
     assert_eq!(server.body_commands(), 0);
 }
+
+#[tokio::test]
+async fn stalled_same_priority_provider_demotes_for_playback_while_keeping_retention_fallback() {
+    let corpus = Corpus::generate(1025, 10, ARTICLE_SIZE);
+    let stalled = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    // Hold segments 0..9 on p0 so pre-reply hedges cancel and drain-cut p0; keep segment 9
+    // fast and exclusive to p0 while same-priority p1 returns 430 for segment 9.
+    let mut holds = Vec::new();
+    for article in &corpus.articles[..9] {
+        let (_arrived, release) = stalled.hold_article(&article.message_id);
+        holds.push(release);
+    }
+    let peer = LoopbackServer::start(corpus.articles[..9].to_vec())
+        .await
+        .unwrap();
+
+    let make_provider = |srv: &LoopbackServer, key: &str| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            srv.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_secs(30),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::new(endpoint, config, Downloads::new(4)).unwrap(),
+            key: key.into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }
+    };
+    let client = Arc::new(Client::new([
+        make_provider(&stalled, "p0"),
+        make_provider(&peer, "p1"),
+    ]));
+    let layout = Arc::new(Layout::new(
+        corpus
+            .articles
+            .iter()
+            .map(|a| Segment {
+                message_id: a.message_id.clone(),
+                size: ARTICLE_SIZE as u64,
+                expect: None,
+                trusted: false,
+            })
+            .collect(),
+    ));
+
+    let mut reader = SegmentReader::new(Arc::clone(&client), layout, 1).with_prewarm(false);
+    let mut buf = vec![0_u8; ARTICLE_SIZE];
+    let mut got = Vec::with_capacity(corpus.data.len());
+    let wait_p0_idle = || async {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while client.stats()[0].busy != 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("p0 finished draining its cancelled pre-reply request");
+    };
+    let mut demoted = false;
+    let mut p0_after_demote = 0;
+    let mut prev_p0_bodies = 0;
+    for seg in 0..corpus.articles.len() {
+        tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut buf))
+            .await
+            .unwrap_or_else(|_| panic!("segment {seg} timed out"))
+            .unwrap();
+        got.extend_from_slice(&buf);
+        if !demoted {
+            let bodies = stalled.body_commands();
+            if bodies > prev_p0_bodies {
+                // Wait for each pre-reply drain cutoff (2 s) to settle before the next
+                // segment so three distinct coalesced stalls demote p0 deterministically.
+                wait_p0_idle().await;
+                prev_p0_bodies = stalled.body_commands();
+                if prev_p0_bodies >= 3 {
+                    demoted = true;
+                    p0_after_demote = prev_p0_bodies;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+            }
+        } else if seg < 9 {
+            assert_eq!(
+                stalled.body_commands(),
+                p0_after_demote,
+                "demoted p0 must not receive new primary playback segment {seg}"
+            );
+        }
+    }
+
+    assert!(demoted, "p0 should have reached 3 pre-reply drain cutoffs");
+    assert_eq!(got, corpus.data);
+    assert_eq!(
+        client.stats()[0].trips,
+        0,
+        "pre-reply drain cutoffs must not trip the shared circuit breaker"
+    );
+    assert!(client.stats()[0].open_for.is_none());
+    assert_eq!(
+        stalled.body_commands(),
+        p0_after_demote + 1,
+        "demoted p0 must serve exactly the retention-gap fallback segment after p1 returns 430"
+    );
+    drop(holds);
+}

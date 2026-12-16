@@ -13,6 +13,7 @@ pub mod patch;
 mod pool;
 mod resolve;
 mod socks;
+mod stall;
 mod stats;
 mod tls;
 mod usage;
