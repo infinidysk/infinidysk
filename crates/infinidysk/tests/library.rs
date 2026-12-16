@@ -1051,6 +1051,7 @@ async fn restart_keeps_a_replacement_until_check_can_retry_the_move() {
         })
         .await
         .unwrap();
+        let lost_bytes = fs::read(&lost_target).unwrap();
         fs::rename(&lost_target, root.join("lost.strm")).unwrap();
         let old = fs::read(lib.join("z.strm")).unwrap();
         link(&lib.join(&other.name), &pointer(other));
@@ -1077,9 +1078,20 @@ async fn restart_keeps_a_replacement_until_check_can_retry_the_move() {
         ];
         expected.sort();
         assert_eq!(owners, expected, "the late import keeps its own file");
+        let owners_of = async |item: &Item| {
+            db.item_owners(item.id)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(id, file)| (id, file.path, file.file_id))
+                .collect::<Vec<_>>()
+        };
+        let gone = |name: &str| {
+            fs::symlink_metadata(lib.join(name)).unwrap_err().kind() == std::io::ErrorKind::NotFound
+        };
         assert_eq!(
-            db.item_owners(original.id).await.unwrap()[0].1.path,
-            "/tv/z.strm"
+            owners_of(original).await,
+            [(instance, "/tv/z.strm".to_owned(), Some(7))]
         );
         assert_eq!(
             fs::read_link(lib.join("z.mkv")).unwrap(),
@@ -1087,19 +1099,23 @@ async fn restart_keeps_a_replacement_until_check_can_retry_the_move() {
         );
         assert_eq!(fs::read(lib.join("z.strm")).unwrap(), old);
         assert_eq!(lib.join("other.strm").exists(), !cancelled);
-        assert!(
-            fs::read_to_string(lib.join("a.strm"))
-                .unwrap()
-                .starts_with("http://media.example/view/")
-        );
+        // The live import keeps its own file ID, not the journaled one.
         assert_eq!(
-            db.item_owners(written.id).await.unwrap()[0].1.path,
-            "/tv/b.mkv"
+            owners_of(written).await,
+            [(instance, "/tv/b.mkv".to_owned(), Some(12))]
         );
-        for item in &items[..3] {
-            assert_eq!(lib.join(&item.name).is_symlink(), item == written);
-            assert!(lib.join(&item.name).with_extension("strm").exists());
+        for item in [published, removed] {
+            assert!(gone(&item.name), "{} is removed", item.name);
+            assert_eq!(
+                fs::read_to_string(lib.join(&item.name).with_extension("strm")).unwrap(),
+                signed(addr, item).await
+            );
         }
+        assert_eq!(
+            fs::read_link(lib.join("b.mkv")).unwrap(),
+            PathBuf::from(pointer(written))
+        );
+        assert!(lib.join("b.strm").exists());
         let held = db.conversions().await.unwrap();
         assert_eq!(held.len(), 2);
         assert!(held.iter().any(|c| c.item == lost.id));
@@ -1120,22 +1136,23 @@ async fn restart_keeps_a_replacement_until_check_can_retry_the_move() {
         check(addr).await;
         let view = until(addr, "retried", |v| v["state"] == "idle").await;
         assert_eq!(view["progress"]["problems_total"], 0);
-        assert!(!lib.join("b.mkv").is_symlink());
         assert_eq!(
-            db.item_owners(written.id).await.unwrap()[0].1.path,
-            "/tv/b.strm"
+            owners_of(written).await,
+            [(instance, "/tv/b.strm".to_owned(), Some(12))]
         );
-        assert!(
-            fs::read_to_string(lib.join("replacement.strm"))
-                .unwrap()
-                .contains(&replacement.id.ids_path())
-        );
+        for item in [written, replacement, other] {
+            assert!(gone(&item.name), "{} is removed", item.name);
+            assert_eq!(
+                fs::read_to_string(lib.join(&item.name).with_extension("strm")).unwrap(),
+                signed(addr, item).await
+            );
+        }
         assert_eq!(fs::read(lib.join("z.strm")).unwrap(), old);
         assert_eq!(
-            db.item_owners(original.id).await.unwrap()[0].1.path,
-            "/tv/z.strm"
+            owners_of(original).await,
+            [(instance, "/tv/z.strm".to_owned(), Some(7))]
         );
-        assert!(lib.join("other.strm").exists());
+        assert_eq!(fs::read(&lost_target).unwrap(), lost_bytes);
         assert_eq!(db.conversions().await.unwrap().len(), 0);
         assert_eq!(
             lost_owner(db.item_owners(lost.id).await.unwrap()),
