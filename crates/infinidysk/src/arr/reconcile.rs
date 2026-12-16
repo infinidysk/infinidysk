@@ -61,6 +61,7 @@ impl From<&HeldFile> for ArrOwner {
             item: ItemId(f.item),
             file_id: f.file_id,
             path: f.path.clone(),
+            remap_pending: false,
         }
     }
 }
@@ -99,6 +100,26 @@ pub(super) fn reassigned(owners: &[ArrOwner], files: &[LibraryFile]) -> Vec<(usi
     claim(owners, files, |o| o.file_id.is_none())
 }
 
+/// Until restoration finishes, a conversion reserves both the owner's old id
+/// and the id the Arr now lists at its destination.
+fn reserved_ids(owners: &[ArrOwner], files: &[LibraryFile]) -> HashSet<i64> {
+    let mut ids: HashSet<_> = owners.iter().filter_map(|o| o.file_id).collect();
+    let pending: HashSet<_> = owners
+        .iter()
+        .filter(|o| o.remap_pending)
+        .map(|o| o.path.as_str())
+        .collect();
+    if !pending.is_empty() {
+        ids.extend(
+            files
+                .iter()
+                .filter(|f| pending.contains(f.path.as_str()))
+                .map(|f| f.id),
+        );
+    }
+    ids
+}
+
 /// The `wanted` owners with the id of the library file at their path, never an id
 /// another owner holds. Several owners may name the same id here; [`follow`] gives it
 /// to at most one, after the import history ruled out the others.
@@ -107,12 +128,12 @@ fn claim(
     files: &[LibraryFile],
     wanted: impl Fn(&ArrOwner) -> bool,
 ) -> Vec<(usize, i64)> {
-    let held: HashSet<i64> = owners.iter().filter_map(|o| o.file_id).collect();
+    let held = reserved_ids(owners, files);
     let paths: HashMap<&str, i64> = files.iter().map(|f| (f.path.as_str(), f.id)).collect();
     owners
         .iter()
         .enumerate()
-        .filter(|(_, o)| wanted(o))
+        .filter(|(_, o)| !o.remap_pending && wanted(o))
         .filter_map(|(i, o)| {
             let id = *paths.get(o.path.as_str())?;
             (!held.contains(&id)).then_some((i, id))
@@ -289,14 +310,6 @@ impl Discovery {
             return Err(format!("its discovery failed: {error}"));
         }
         let db = self.queue.db();
-        if db
-            .remap_pending(Some(arr.id))
-            .await
-            .map_err(|e| e.to_string())?
-            > 0
-        {
-            return Err("a library conversion waits for its rescans".to_owned());
-        }
         if arr.profile.link_only() {
             // ponytail: a league walk can miss events without a league. Only enable
             // removal once the API can enumerate the entire library.
@@ -351,14 +364,21 @@ impl Discovery {
             .await
             .map_err(|e| e.to_string())?;
         let (moves, kept) = follow(moves, &owners, &jobs, &importers);
+        let mut followed = 0;
         for &(i, id) in &moves {
-            db.refile_owner(arr.id, &owners[i], id)
+            // A skipped write leaves the owner as stored: changed since it was read,
+            // or waiting for a library conversion to restore it.
+            if db
+                .refile_owner(arr.id, &owners[i], id)
                 .await
-                .map_err(|e| e.to_string())?;
-            owners[i].file_id = Some(id);
+                .map_err(|e| e.to_string())?
+            {
+                owners[i].file_id = Some(id);
+                followed += 1;
+            }
         }
-        if !moves.is_empty() {
-            tracing::info!(arr = %arr.name, files = moves.len(), "followed re-imported files to their new ids");
+        if followed > 0 {
+            tracing::info!(arr = %arr.name, files = followed, "followed re-imported files to their new ids");
         }
         if kept > 0 {
             tracing::info!(
@@ -379,6 +399,9 @@ impl Discovery {
             // The unreadable pointer might lead to an item whose file moved.
             return Ok(false);
         }
+        // A pending owner still reserves its file and item during adoption.
+        // Only the conversion can settle it, even if the rescan lists no file.
+        owners.retain(|o| !o.remap_pending);
         if owners.is_empty() {
             return Ok(true);
         }
@@ -433,7 +456,7 @@ impl Discovery {
     ) -> Result<usize, String> {
         let db = self.queue.db();
         let mut owned_items: HashSet<ItemId> = owners.iter().map(|o| o.item).collect();
-        let mut owned_files: HashSet<i64> = owners.iter().filter_map(|o| o.file_id).collect();
+        let mut owned_files = reserved_ids(owners, files);
         let mut adopted = 0;
         for (import, file_id, job) in adoptable(imports, files, importers) {
             if owned_files.contains(&file_id) {
@@ -448,12 +471,15 @@ impl Discovery {
                 {
                     break;
                 }
-                db.record_owner(arr.id, item.id, Some(file_id), &import.imported, job)
+                if db
+                    .adopt_owner(arr.id, item.id, file_id, &import.imported, job)
                     .await
-                    .map_err(|e| e.to_string())?;
-                owned_items.insert(item.id);
-                owned_files.insert(file_id);
-                adopted += 1;
+                    .map_err(|e| e.to_string())?
+                {
+                    owned_items.insert(item.id);
+                    owned_files.insert(file_id);
+                    adopted += 1;
+                }
                 break;
             }
         }
@@ -612,7 +638,7 @@ impl Discovery {
         }
         let db = self.queue.db();
         let owners = db.owners(arr.id).await.map_err(|e| e.to_string())?;
-        let owned_files: HashSet<i64> = owners.iter().filter_map(|o| o.file_id).collect();
+        let owned_files = reserved_ids(&owners, files);
         let owned_paths: HashSet<&str> = owners.iter().map(|o| o.path.as_str()).collect();
         let mut owned_items: HashSet<ItemId> = owners.iter().map(|o| o.item).collect();
         let candidates: Vec<(usize, PathBuf)> = files
@@ -655,11 +681,14 @@ impl Discovery {
                 continue;
             }
             let file = &files[i];
-            db.record_owner(arr.id, id, Some(file.id), &file.path, None)
+            if db
+                .adopt_owner(arr.id, id, file.id, &file.path, None)
                 .await
-                .map_err(|e| e.to_string())?;
-            owned_items.insert(id);
-            adopted += 1;
+                .map_err(|e| e.to_string())?
+            {
+                owned_items.insert(id);
+                adopted += 1;
+            }
         }
         Ok(Adoption {
             recorded: adopted,
@@ -814,6 +843,7 @@ mod tests {
             item: ItemId::new(),
             file_id: Some(n),
             path: format!("/lib/{n}.mkv"),
+            remap_pending: false,
         }
     }
 
@@ -945,11 +975,17 @@ mod tests {
             file_id: None,
             ..owner(3)
         };
-        let owners = [owner(1), owner(2), cleared];
+        let pending = ArrOwner {
+            remap_pending: true,
+            ..owner(4)
+        };
+        // A stale owner at the same path must not claim the pending rescan ID.
+        let owners = [owner(1), owner(2), cleared, pending, owner(4)];
         let library = [
             file(1),
             LibraryFile { id: 9, ..file(2) },
             LibraryFile { id: 10, ..file(3) },
+            LibraryFile { id: 11, ..file(4) },
         ];
         assert_eq!(missing(&owners, &library), []);
         assert_eq!(moved(&owners, &library), [(1, 9), (2, 10)]);

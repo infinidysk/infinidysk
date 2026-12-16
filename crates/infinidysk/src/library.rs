@@ -3,9 +3,11 @@
 //! STRM key, the public URL, the mount directory), tells the Arrs, and retires C#'s
 //! earlier STRM key form and replaced keys once nothing uses them.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
+use std::ops::Range;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -17,7 +19,7 @@ use axum::extract::State;
 use infinidysk_arr::Arr;
 use infinidysk_arr::library::{self as arr_library, Media};
 use infinidysk_core::{ItemId, media};
-use infinidysk_db::{Conversion, Db, Item, now_ms};
+use infinidysk_db::{Conversion, ConversionOwner, Db, Item, now_ms};
 use infinidysk_vfs::Vfs;
 use infinidysk_webdav::WebDav;
 use serde::{Deserialize, Serialize};
@@ -32,7 +34,7 @@ use uuid::Uuid;
 use crate::admin::{Admin, ApiError, Fail};
 use crate::arr::Discovery;
 use crate::config::{self, ConfigStore, ImportStrategy, Settings};
-use crate::confined::{Entry, Root};
+use crate::confined::{Entry, Publish, Root};
 use crate::handoff::{self, MAX_STRM_BYTES, MAX_SUBTITLE_BYTES};
 use crate::upgrade::{LEGACY_STRM_KEY, LegacyStrm, PathSource};
 use gate::{Gated, Gates, folder_of};
@@ -181,6 +183,9 @@ impl Pointer {
 /// What counts as one of our pointers.
 #[derive(Clone, Debug, Default)]
 struct Known {
+    /// Discovery accepts old addresses. A destination must use these current ones.
+    mount_dir: String,
+    public_url: String,
     mount_dirs: Vec<String>,
     keys: Vec<String>,
     /// C#'s earlier key form is still accepted.
@@ -257,6 +262,18 @@ struct Owned {
     /// Episodes or the movie to monitor again.
     monitor: Vec<i64>,
     settled: bool,
+    /// Whether it still waited for an earlier restore before this move; a
+    /// rollback keeps it waiting. Rows journaled before this field read `false`.
+    #[serde(default)]
+    was_pending: bool,
+}
+
+impl Owned {
+    fn at_target(&self, current: &[(Uuid, infinidysk_db::ArrOwner)]) -> bool {
+        current.iter().any(|(id, file)| {
+            *id == self.instance && file.path == self.to && file.file_id == self.file_id
+        })
+    }
 }
 
 /// Why a job stopped early.
@@ -539,12 +556,6 @@ pub struct Library {
     wake: Notify,
     /// Every filesystem call goes through these.
     gates: Gates,
-    /// Targets this process wrote for a conversion whose journal row is still open. Only
-    /// these are taken back: a target that was already there, or one an earlier process
-    /// may have written, could be the only pointer left.
-    // ponytail: kept in memory, so after a restart no target is taken back and a stray
-    // pointer can stay beside a replaced source; a journal column would carry it across.
-    wrote: Arc<Mutex<HashSet<PathBuf>>>,
     /// Held while the saved run is written. `start` and `cancel` save under it and then
     /// cancel the pass in flight, so a finishing pass that finds its pass not cancelled
     /// under it clears only the run it ran.
@@ -553,6 +564,10 @@ pub struct Library {
     /// save over another: keys revoked meanwhile stay revoked. Taken after a write
     /// permit, never before one, so revoking does not wait behind a write pause.
     keys: tokio::sync::Mutex<()>,
+    /// Held while C#'s earlier STRM key form or its sweep state is retired or cleared,
+    /// so stopping it never races with a sweep or key check. Taken after a write permit,
+    /// never before one, so manual stop does not wait behind a write pause.
+    legacy: tokio::sync::Mutex<()>,
     /// Held while import compatibility flags or sweep states are retired or saved, so a
     /// sweep in flight never resurrects a retired flag and concurrent stops serialize
     /// `legacy_paths` cleanup. Taken after a write permit, never before one.
@@ -583,9 +598,9 @@ impl Library {
             job: Mutex::default(),
             wake: Notify::new(),
             gates: Gates::new(gate::STALL),
-            wrote: Arc::default(),
             saving: tokio::sync::Mutex::new(()),
             keys: tokio::sync::Mutex::new(()),
+            legacy: tokio::sync::Mutex::new(()),
             altmount: tokio::sync::Mutex::new(()),
             altmount_cleanup: std::sync::atomic::AtomicBool::new(false),
             altmount_wake_gen: AtomicU64::new(0),
@@ -709,6 +724,50 @@ impl Library {
         }
     }
 
+    /// Cancel retirement durably before unlinking or closing a move. When the
+    /// signature is unreadable, any still accepted key could be in use.
+    async fn keep_keys(&self, key: Option<&str>) -> Result<(), String> {
+        let db = &self.parts.db;
+        let _writing = db.write_permit().await;
+        let _saving = self.keys.lock().await;
+        let mut keys: Vec<PreviousKey> = try_stored(db, KEYS_KEY).await?.unwrap_or_default();
+        if key.is_some_and(|key| !keys.iter().any(|k| k.key == key)) {
+            return Err("a STRM key changed during conversion".into());
+        }
+        let mut changed = false;
+        for saved in keys
+            .iter_mut()
+            .filter(|k| key.is_none_or(|key| k.key == key))
+        {
+            changed |= saved.rewritten_ms.take().is_some();
+        }
+        if changed {
+            let value = serde_json::to_string(&keys).map_err(|e| e.to_string())?;
+            db.write_config_durable(&[(KEYS_KEY, &value)], &[])
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Cancel C#'s earlier STRM form retirement durably before unlinking or closing a move.
+    async fn keep_legacy(&self) -> Result<(), String> {
+        let db = &self.parts.db;
+        let _writing = db.write_permit().await;
+        let _legacy = self.legacy.lock().await;
+        let Some(mut sweep) = try_stored::<Sweep>(db, SWEEP_KEY).await? else {
+            return Ok(());
+        };
+        if sweep.clean_ms.take().is_some() {
+            sweep.next_ms = 0;
+            let value = serde_json::to_string(&sweep).map_err(|e| e.to_string())?;
+            db.write_config_durable(&[(SWEEP_KEY, &value)], &[])
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     /// Stops accepting every replaced key, now and after a restart.
     async fn revoke_keys(&self) {
         let _saving = self.keys.lock().await;
@@ -732,17 +791,28 @@ impl Library {
         self.known_from(settings, keys, confirmed).await
     }
 
-    /// Like [`Self::known`], but a saved key or former mount folder that cannot be read
-    /// fails instead of reading as none: without it, some of our pointers would not
-    /// count as ours.
-    async fn known_strictly(&self, settings: &Settings) -> Result<Known, String> {
+    /// Missing a saved key or former mount could make a valid pointer look
+    /// foreign. Recovery and strict library reads must wait on a read error.
+    async fn saved_forms(&self) -> Result<(Vec<PreviousKey>, Confirmed), String> {
         let keys: Vec<PreviousKey> = try_stored(&self.parts.db, KEYS_KEY)
             .await?
             .unwrap_or_default();
         let confirmed: Confirmed = try_stored(&self.parts.db, FORM_KEY)
             .await?
             .unwrap_or_default();
-        Ok(self.known_from(settings, keys, confirmed).await)
+        Ok((keys, confirmed))
+    }
+
+    /// Checking a journaled STRM needs only its signature. Probing the mount
+    /// or completed folder here could delay recovery on an unrelated stall.
+    fn strm_signatures(&self, settings: &Settings, keys: Vec<PreviousKey>) -> Known {
+        Known {
+            keys: std::iter::once(settings.imports.strm_key.0.clone())
+                .chain(keys.into_iter().map(|k| k.key))
+                .collect(),
+            legacy: self.legacy_accepted(),
+            ..Known::default()
+        }
     }
 
     async fn known_from(
@@ -767,13 +837,11 @@ impl Library {
             }
         }
         Known {
+            mount_dir: settings.mount.dir.trim_end_matches('/').to_owned(),
+            public_url: settings.network.public_url.clone(),
             mount_dirs,
-            keys: std::iter::once(settings.imports.strm_key.0.clone())
-                .chain(keys.into_iter().map(|k| k.key))
-                .filter(|k| !k.is_empty())
-                .collect(),
-            legacy: self.legacy_accepted(),
             skip,
+            ..self.strm_signatures(settings, keys)
         }
     }
 
@@ -787,7 +855,8 @@ impl Library {
         strict: bool,
     ) -> Result<Vec<Found>, String> {
         let known = if strict {
-            self.known_strictly(settings).await?
+            let (keys, confirmed) = self.saved_forms().await?;
+            self.known_from(settings, keys, confirmed).await
         } else {
             self.known(settings).await
         };
@@ -813,9 +882,7 @@ impl Library {
     /// Runs previews, conversions, rescans and the C# key sweep, one at a time.
     pub async fn run(self: Arc<Self>) {
         loop {
-            let writing = self.parts.db.write_permit().await;
             self.tick().await;
-            drop(writing);
             let cancel = {
                 let mut job = self.lock();
                 job.cancel = CancellationToken::new();
@@ -882,56 +949,195 @@ impl Library {
             .then_some("a library conversion left moves unfinished"))
     }
 
+    fn imports(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.parts
+            .discovery
+            .imported
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The first tick after downtime can precede recovery. Even rows waiting
+    /// for a manual retry can hold a restored STRM with an expired deadline.
+    async fn check_journal_signatures(
+        &self,
+        keys: Vec<PreviousKey>,
+        check_keys: bool,
+        check_legacy: bool,
+    ) -> Result<(), String> {
+        let rows = self
+            .parts
+            .db
+            .conversions()
+            .await
+            .map_err(|e| e.to_string())?;
+        let paths: Vec<&str> = rows.iter().flat_map(journal_strm_paths).flatten().collect();
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let settings = self.settings().await;
+        let pass = Pass::new(&settings, self.strm_signatures(&settings, keys));
+        let mut kept_all_keys = !check_keys;
+        let mut kept_legacy = !check_legacy;
+        for path in paths {
+            if kept_all_keys && kept_legacy {
+                break;
+            }
+            match pass.retiring_signature(&self.gates, Path::new(path)).await {
+                Err(_) => {
+                    if !kept_all_keys {
+                        self.keep_keys(None).await?;
+                        kept_all_keys = true;
+                    }
+                    if !kept_legacy {
+                        self.keep_legacy().await?;
+                        kept_legacy = true;
+                    }
+                }
+                Ok(Some(retiring)) => {
+                    if check_keys
+                        && !kept_all_keys
+                        && let Some(index) = retiring.key
+                    {
+                        self.keep_keys(Some(&pass.known.keys[index])).await?;
+                    }
+                    if check_legacy && !kept_legacy && retiring.legacy {
+                        self.keep_legacy().await?;
+                        kept_legacy = true;
+                    }
+                }
+                Ok(None) => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Saves replaced-key use and retires keys and C#'s earlier form when due.
     async fn tick(&self) {
         let now = now_ms();
-        let saving = self.keys.lock().await;
-        let mut keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
-        let mut changed = false;
+        // Keep filesystem waits outside the write permit and key locks. Reread
+        // the keys and sweep under both locks so a concurrent stop stays final.
+        let (seen, mut keys_due, mut legacy_due) = match try_stored::<Vec<PreviousKey>>(
+            &self.parts.db,
+            KEYS_KEY,
+        )
+        .await
         {
-            let access = self
-                .parts
-                .dav
-                .access
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
-            for (key, uses) in &access.previous_strm {
-                let n = uses.swap(0, Ordering::Relaxed);
-                if let Some(k) = keys.iter_mut().find(|k| k.key == *key)
-                    && n > 0
+            Ok(saved) => {
+                let seen = saved.unwrap_or_default();
+                let keys_due = seen
+                    .iter()
+                    .any(|k| k.retires_ms().is_some_and(|at| at <= now));
+                let legacy_due = match self.try_legacy_retires_ms().await {
+                    Ok(Some(at)) => at <= now,
+                    Ok(None) => false,
+                    Err(reason) => {
+                        warn!(%reason, "could not read C#'s legacy STRM state before retirement");
+                        false
+                    }
+                };
+                (seen, keys_due, legacy_due)
+            }
+            Err(reason) => {
+                warn!(%reason, "could not read replaced STRM keys before retirement");
+                (Vec::new(), false, false)
+            }
+        };
+        if (keys_due || legacy_due)
+            && let Err(reason) = self
+                .check_journal_signatures(seen, keys_due, legacy_due)
+                .await
+        {
+            warn!(%reason, "could not check library moves before retiring STRM keys");
+            keys_due = false;
+            legacy_due = false;
+        }
+        let _writing = self.parts.db.write_permit().await;
+        // The worker ticks before a queued check or late import can find old signatures.
+        let inspected = self.imports().is_empty();
+        let idle = !matches!(
+            self.lock().state,
+            ConversionState::Running | ConversionState::Waiting
+        );
+        let saving = self.keys.lock().await;
+        match try_stored::<Vec<PreviousKey>>(&self.parts.db, KEYS_KEY).await {
+            Ok(saved) => {
+                let mut keys = saved.unwrap_or_default();
+                let mut changed = false;
                 {
-                    k.uses += n;
-                    k.last_used_ms = Some(now);
+                    let access = self
+                        .parts
+                        .dav
+                        .access
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    for (key, uses) in &access.previous_strm {
+                        let n = uses.swap(0, Ordering::Relaxed);
+                        if let Some(k) = keys.iter_mut().find(|k| k.key == *key)
+                            && n > 0
+                        {
+                            k.uses += n;
+                            k.last_used_ms = Some(now);
+                            changed = true;
+                        }
+                    }
+                }
+                let before = keys.len();
+                if keys_due && inspected && idle {
+                    keys.retain(|k| k.retires_ms().is_none_or(|at| at > now));
+                }
+                if keys.len() != before {
+                    info!(
+                        keys = before - keys.len(),
+                        "retired replaced STRM keys nothing used for 7 days"
+                    );
                     changed = true;
                 }
+                // A failed save keeps the keys `/view` accepts: a later check may still
+                // find a journaled STRM that uses one and keep it from retiring.
+                if changed && self.try_store(KEYS_KEY, &keys).await {
+                    self.publish_keys(&keys);
+                }
+            }
+            Err(reason) => {
+                warn!(%reason, "could not read replaced STRM keys before retirement");
             }
         }
-        let before = keys.len();
-        keys.retain(|k| k.retires_ms().is_none_or(|at| at > now));
-        if keys.len() != before {
-            info!(
-                keys = before - keys.len(),
-                "retired replaced STRM keys nothing used for 7 days"
-            );
-            changed = true;
-        }
-        if changed {
-            self.store(KEYS_KEY, &keys).await;
-            self.publish_keys(&keys);
-        }
         drop(saving);
-        if let Some(view) = self.legacy_view().await
-            && view.retires_ms.is_some_and(|at| at <= now)
-        {
-            info!(
-                "retired C#'s earlier STRM key form: no library STRM and no player used it for 7 days"
-            );
-            self.retire_legacy().await;
+        if legacy_due && inspected && idle {
+            let _legacy = self.legacy.lock().await;
+            match self.try_legacy_retires_ms().await {
+                Ok(Some(at)) if at <= now => {
+                    if let Err(error) = self
+                        .parts
+                        .db
+                        .write_config(&[], &[LEGACY_STRM_KEY, SWEEP_KEY])
+                        .await
+                    {
+                        warn!(reason = %error, "could not save the retired C# STRM key form");
+                    } else {
+                        info!(
+                            "retired C#'s earlier STRM key form: no library STRM and no player used it for 7 days"
+                        );
+                        self.parts
+                            .dav
+                            .access
+                            .write()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .legacy_strm = None;
+                    }
+                }
+                Ok(_) => {}
+                Err(reason) => {
+                    warn!(%reason, "could not read C#'s legacy STRM state before retirement");
+                }
+            }
         }
         self.tick_altmount(now).await;
     }
 
     async fn retire_legacy(&self) {
+        let _legacy = self.legacy.lock().await;
         self.parts
             .dav
             .access
@@ -946,6 +1152,33 @@ impl Library {
         {
             warn!(reason = %error, "could not save the retired C# STRM key form");
         }
+    }
+
+    /// When C#'s earlier STRM key form may retire, or `None` if it is not accepted,
+    /// not yet clean, or was used since the last counter flush. Read errors fail
+    /// instead of retiring on missing state.
+    async fn try_legacy_retires_ms(&self) -> Result<Option<i64>, String> {
+        let unflushed = self
+            .parts
+            .dav
+            .access
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .legacy_strm
+            .as_ref()
+            .map(|uses| uses.load(Ordering::Relaxed));
+        if !matches!(unflushed, Some(0)) {
+            return Ok(None);
+        }
+        let state: LegacyStrm = try_stored(&self.parts.db, LEGACY_STRM_KEY)
+            .await?
+            .unwrap_or_default();
+        let sweep: Sweep = try_stored(&self.parts.db, SWEEP_KEY)
+            .await?
+            .unwrap_or_default();
+        Ok(sweep
+            .clean_ms
+            .map(|clean| clean.max(state.last_used_ms.unwrap_or(0)) + GRACE_MS))
     }
 
     async fn legacy_view(&self) -> Option<LegacyView> {
@@ -970,7 +1203,7 @@ impl Library {
         let settings = self.settings().await;
         let confirmed: Confirmed = self.stored(FORM_KEY).await.unwrap_or_default();
         let keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
-        let pending_remaps = self.parts.db.remap_pending(None).await?;
+        let pending_remaps = self.parts.db.remap_pending().await?;
         let legacy = self.legacy_view().await;
         let (altmount_paths, decypharr_paths) = match self.parts.path_source {
             PathSource::Altmount => (self.altmount_paths_view().await, None),
@@ -1096,14 +1329,6 @@ impl Library {
     async fn convert(&self, cancel: &CancellationToken) -> Next {
         let run: Option<Run> = self.stored(RUN_KEY).await;
         let run = run.filter(|r| !r.cancelled);
-        let mut imported: Vec<String> = std::mem::take(
-            &mut *self
-                .parts
-                .discovery
-                .imported
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
         let journal = match self.parts.db.conversions().await {
             Ok(rows) => rows,
             Err(error) => {
@@ -1111,6 +1336,7 @@ impl Library {
                 return Next::Later;
             }
         };
+        let mut imported = std::mem::take(&mut *self.imports());
         let unfinished = journal.iter().any(|c| c.state < CONVERTED);
         let remaps = journal
             .iter()
@@ -1133,6 +1359,10 @@ impl Library {
         let result = self
             .convert_once(&settings, run.as_ref(), &mut imported, cancel)
             .await;
+        // A cancelled or stalled pass may not have inspected every import.
+        if !imported.is_empty() {
+            self.imports().extend(imported);
+        }
         let mut job = self.lock();
         match result {
             Ok(left) => {
@@ -1155,15 +1385,6 @@ impl Library {
                     job.state = ConversionState::Waiting;
                     job.reason = Some(reason);
                 }
-                drop(job);
-                // What a folder that waits did not finish is left for the next look; the
-                // walk would find it anyway.
-                self.parts
-                    .discovery
-                    .imported
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .extend(imported);
                 Next::Later
             }
         }
@@ -1194,14 +1415,13 @@ impl Library {
         }
         // The replaced keys this pass reads STRMs with, and so the only ones it can rewrite
         // the library away from. A key replaced after this read signs what the pass writes.
-        let keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
-        let confirmed: Confirmed = self.stored(FORM_KEY).await.unwrap_or_default();
+        let (keys, confirmed) = self.saved_forms().await.map_err(Stop::Wait)?;
         let known = self.known_from(settings, keys.clone(), confirmed).await;
         let keys: Vec<PreviousKey> = keys
             .into_iter()
             .filter(|k| k.key != settings.imports.strm_key.0 && k.rewritten_ms.is_none())
             .collect();
-        let mut arr_files = ArrFiles::default();
+        let mut pass = Pass::new(settings, known);
         if run.is_some() {
             self.progress(|p| *p = Progress::default());
         }
@@ -1209,9 +1429,8 @@ impl Library {
         let mut waiting = None;
         // Library files the run could not read, and why the first could not be.
         let (mut unread, mut unread_reason) = (0, None);
-        let mut kept = Kept::default();
         let left = self
-            .finish_unfinished(settings, &mut waiting, cancel)
+            .finish_unfinished(&mut pass, &mut waiting, cancel)
             .await?;
         if let Some(run) = run {
             let roots: Vec<_> = settings
@@ -1225,7 +1444,7 @@ impl Library {
                     "walking".clone_into(&mut p.phase);
                     p.folder = Some(dir.path.clone());
                 });
-                let found = match walked(&self.gates, &dir.path, &known).await {
+                let found = match walked(&self.gates, &dir.path, &pass.known).await {
                     Ok(walked) => {
                         unread += walked.unread;
                         unread_reason = unread_reason.or(walked.reason);
@@ -1246,9 +1465,8 @@ impl Library {
                     p.total += found.len() as u64;
                 });
                 let converted = self
-                    .convert_found(settings, &target, found, false, &mut arr_files, cancel)
-                    .await
-                    .map(|k| kept.add(k));
+                    .convert_found(settings, &target, found, false, &mut pass, cancel)
+                    .await;
                 defer(converted, &mut waiting)?;
             }
             let strm_dir = &settings.imports.strm_dir;
@@ -1256,7 +1474,7 @@ impl Library {
                 Ok(false) => Ok(Walked::default()),
                 Ok(true) => {
                     self.progress(|p| p.folder = Some(strm_dir.clone()));
-                    walked(&self.gates, strm_dir, &known).await
+                    walked(&self.gates, strm_dir, &pass.known).await
                 }
                 Err(gated) => Err(gated),
             };
@@ -1267,9 +1485,8 @@ impl Library {
                     let found = walked.found;
                     self.progress(|p| p.total += found.len() as u64);
                     let converted = self
-                        .convert_found(settings, &target, found, true, &mut arr_files, cancel)
-                        .await
-                        .map(|k| kept.add(k));
+                        .convert_found(settings, &target, found, true, &mut pass, cancel)
+                        .await;
                     defer(converted, &mut waiting)?;
                 }
                 Err(Gated::Stalled(reason)) => {
@@ -1282,7 +1499,7 @@ impl Library {
             }
         }
         let stragglers = self
-            .stragglers(settings, imported, &known, &mut waiting)
+            .stragglers(settings, imported, &pass.known, &mut waiting)
             .await;
         let files: usize = stragglers.iter().map(|(_, found)| found.len()).sum();
         if files > 0 {
@@ -1295,9 +1512,8 @@ impl Library {
         let mut stragglers = stragglers.into_iter();
         while let Some((paths, found)) = stragglers.next() {
             let converted = self
-                .convert_found(settings, &target, found, false, &mut arr_files, cancel)
-                .await
-                .map(|k| kept.add(k));
+                .convert_found(settings, &target, found, false, &mut pass, cancel)
+                .await;
             if converted.is_err() {
                 // The folder stopped partway, so its paths stay for the next look.
                 imported.extend(paths);
@@ -1310,8 +1526,8 @@ impl Library {
         }
         // What did convert is rescanned while another folder waits; rows that an earlier
         // rescan did not pick up are retried only once the run can finish.
-        self.remap(settings, run.is_some() && waiting.is_none(), cancel)
-            .await?;
+        let retry = run.is_some() && waiting.is_none();
+        self.remap(settings, &mut pass, retry, cancel).await?;
         if let Some(reason) = waiting {
             return Err(Stop::Wait(reason));
         }
@@ -1338,11 +1554,11 @@ impl Library {
                         "could not read some library files, so replaced keys stay accepted"
                     );
                 }
-            } else if let Some(reason) = kept.reason {
+            } else if let Some(reason) = pass.kept.reason {
                 // So may a STRM that could not be converted: it still holds what it held.
                 if !keys.is_empty() {
                     warn!(
-                        files = kept.files,
+                        files = pass.kept.files,
                         %reason,
                         "could not convert some library STRMs, so replaced keys stay accepted"
                     );
@@ -1381,8 +1597,8 @@ impl Library {
     }
 
     /// Library pointers at the local paths of `imported` (Arr-side) not in the form, one
-    /// list per folder, with the Arr-side paths of that folder. A folder that does not
-    /// answer is noted in `waiting`, and only its paths are left in `imported`.
+    /// list per folder, with the matching Arr-side paths. Keep unread imports
+    /// queued so their signing keys stay available until we can check them.
     async fn stragglers(
         &self,
         settings: &Settings,
@@ -1408,43 +1624,64 @@ impl Library {
                 .run(&folder, move |progress| {
                     Ok(paths
                         .iter()
-                        .filter_map(|p| {
+                        .map(|p| {
                             progress.fetch_add(1, Ordering::Relaxed);
-                            let meta = fs::symlink_metadata(p).ok()?;
-                            classify(p, &meta, &known).ok()?
+                            fs::symlink_metadata(p).and_then(|meta| classify(p, &meta, &known))
                         })
                         .collect::<Vec<_>>())
                 })
                 .await;
-            match classified {
-                Ok(classified) if classified.is_empty() => {}
-                Ok(classified) => found.push((arr_paths, classified)),
-                Err(Gated::Stalled(reason)) => {
-                    waiting.get_or_insert(reason);
+            let classified = match classified {
+                Ok(entries) => entries,
+                Err(error) => {
+                    waiting.get_or_insert_with(|| error.to_string());
                     imported.extend(arr_paths);
+                    continue;
                 }
-                Err(Gated::Failed(_)) => {}
+            };
+            let mut ready = Vec::new();
+            let mut pointers = Vec::new();
+            for (path, entry) in arr_paths.into_iter().zip(classified) {
+                match entry {
+                    Ok(Some(f)) => {
+                        ready.push(path);
+                        pointers.push(f);
+                    }
+                    Ok(None) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        waiting.get_or_insert_with(|| format!("{path}: {e}"));
+                        imported.push(path);
+                    }
+                }
+            }
+            if !ready.is_empty() {
+                found.push((ready, pointers));
             }
         }
         found
     }
 
     /// Applies the plan of each of `found`; `in_place` only rewrites (the completed STRM
-    /// directory, whose STRMs Arrs import later). Returns the STRMs it could not convert.
+    /// directory, whose STRMs Arrs import later). Records the STRMs it could not convert.
     async fn convert_found(
         &self,
         settings: &Settings,
         target: &Target,
         found: Vec<Found>,
         in_place: bool,
-        arr_files: &mut ArrFiles,
+        pass: &mut Pass,
         cancel: &CancellationToken,
-    ) -> Result<Kept, Stop> {
-        let mut kept = Kept::default();
+    ) -> Result<(), Stop> {
         let mut stems = Stems::new(folders(settings));
         for f in found {
             if cancel.is_cancelled() {
                 return Err(Stop::Cancelled);
+            }
+            if pass.blocked.contains(&f.path) {
+                self.keep_strm(pass, &f, "skipped during recovery").await?;
+                self.progress(|p| p.done += 1);
+                continue;
             }
             let item = self
                 .parts
@@ -1481,7 +1718,12 @@ impl Library {
                 (Action::Rewrite(to), _) => self.rewrite(settings, &f, to).await,
                 (Action::Copy, Some(item)) => self.copy(settings, &f, &item).await,
                 (Action::Move(path, to), _) => {
-                    self.move_pointer(settings, &f, path, to, arr_files).await
+                    if pass.blocked.contains(&path) {
+                        self.keep_strm(pass, &f, "skipped during recovery").await?;
+                        Ok(())
+                    } else {
+                        self.move_pointer(settings, &f, path, to, pass).await
+                    }
                 }
                 (Action::Keep | Action::Skip(_) | Action::Copy, _) => Ok(()),
             };
@@ -1489,19 +1731,34 @@ impl Library {
                 Ok(()) => {}
                 Err(Fault::Wait(reason)) => return Err(Stop::Wait(reason)),
                 Err(Fault::Stalled(reason)) => return Err(Stop::Stalled(reason)),
-                Err(Fault::File(reason)) => {
+                Err(Fault::File(reason) | Fault::Conflict(reason)) => {
                     warn!(path = %f.path.display(), %reason, "could not convert a library file");
-                    if matches!(f.pointer, Pointer::Strm(_)) {
-                        kept.files += 1;
-                        kept.reason
-                            .get_or_insert_with(|| format!("{}: {reason}", f.path.display()));
-                    }
+                    self.keep_strm(pass, &f, &reason).await?;
                     self.progress(|p| p.problem(&f.path, reason));
                 }
             }
             self.progress(|p| p.done += 1);
         }
-        Ok(kept)
+        Ok(())
+    }
+
+    /// Late imports can arrive after the last full walk started a grace period.
+    async fn keep_strm(&self, pass: &mut Pass, f: &Found, reason: &str) -> Result<(), Stop> {
+        if let Pointer::Strm(text) = &f.pointer {
+            pass.kept
+                .record(|| format!("{}: {reason}", f.path.display()));
+            if let Some((_, legacy, index)) = strm_item(text, &pass.known) {
+                if index != 0 {
+                    self.keep_keys(Some(&pass.known.keys[index]))
+                        .await
+                        .map_err(Stop::Wait)?;
+                }
+                if legacy {
+                    self.keep_legacy().await.map_err(Stop::Wait)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Keeps a symlink Lidarr or Chaptarr owns, enabled or not: they import symlinks only.
@@ -1554,7 +1811,7 @@ impl Library {
                 if holds(&root, &path, &from)? != Some(true) {
                     return Ok(false);
                 }
-                put(&root, &path, &to, owner)?;
+                put(&root, &path, &to, owner, Publish::Replace)?;
                 Ok(true)
             })
             .await?;
@@ -1614,7 +1871,7 @@ impl Library {
         f: &Found,
         path: PathBuf,
         to: Pointer,
-        arr_files: &mut ArrFiles,
+        pass: &mut Pass,
     ) -> Result<(), Fault> {
         let source = f.path.to_string_lossy().into_owned();
         let target = path.to_string_lossy().into_owned();
@@ -1647,16 +1904,27 @@ impl Library {
                 details: Value::Null,
                 monitor: Vec::new(),
                 settled: false,
+                was_pending: owner.remap_pending,
             };
-            if let Some(arr) = arrs
+            // On a reverse move the last rescan may have dropped the old ID
+            // without picking up the new path. Its journal still has the details.
+            if let Some(saved) = pass.arr_files.pending.get(&(f.item, instance))
+                && saved.to == owner.path
+                && saved.file_id == owner.file_id
+            {
+                o.media = saved.media;
+                o.details.clone_from(&saved.details);
+                o.monitor.clone_from(&saved.monitor);
+            } else if let Some(arr) = arrs
                 .iter()
                 .find(|a| a.id == instance && arr_library::converts(a))
             {
                 let http = self.parts.discovery.http();
-                if let Some(file) = arr_files.file(http, arr, &owner).await?.cloned() {
+                if let Some(file) = pass.arr_files.file(http, arr, &owner).await?.cloned() {
                     o.media = Some(file.media);
                     o.details = file.details.clone();
-                    o.monitor = arr_files
+                    o.monitor = pass
+                        .arr_files
                         .monitored(http, arr, file.media)
                         .await?
                         .iter()
@@ -1676,28 +1944,34 @@ impl Library {
             to_link: to.is_link(),
             original: f.pointer.text().to_owned(),
             written: to.text().to_owned(),
-            owners: serde_json::to_string(&owned).unwrap_or_default(),
+            owners: serde_json::to_string(&owned)
+                .map_err(|e| Fault::File(format!("could not save the Arr owners: {e}")))?,
             reason: None,
         };
-        self.writing(db.put_conversion(&c))
+        let inserted = self
+            .writing(db.insert_conversion(&c))
             .await
             .map_err(|e| Fault::Wait(e.to_string()))?;
-        if self.steps(c, owned, false, &folders(settings)).await? {
+        if !inserted {
+            return Err(Fault::File(format!(
+                "an earlier conversion from {} is still open",
+                c.source
+            )));
+        }
+        if self.steps(c, owned, false, pass).await? {
             self.progress(|p| p.converted += 1);
         }
         Ok(())
     }
 
-    /// Finishes journal rows a restart or failure interrupted. Returns whether some are
-    /// left for a later look; rows in a folder that does not answer stay, noted in
-    /// `waiting`.
+    /// Replays open rows before the walk. Only rows that still need work ask
+    /// the worker for another pass.
     async fn finish_unfinished(
         &self,
-        settings: &Settings,
+        pass: &mut Pass,
         waiting: &mut Option<String>,
         cancel: &CancellationToken,
     ) -> Result<bool, Stop> {
-        let folders = folders(settings);
         let rows = self
             .parts
             .db
@@ -1705,13 +1979,30 @@ impl Library {
             .await
             .map_err(|e| Stop::Wait(e.to_string()))?;
         let mut left = false;
-        for c in rows.into_iter().filter(|c| c.state < CONVERTED) {
+        for c in rows {
             if cancel.is_cancelled() {
                 return Err(Stop::Cancelled);
             }
-            let owned: Vec<Owned> = serde_json::from_str(&c.owners).unwrap_or_default();
+            if c.state == CONVERTED {
+                if let Ok(owned) = serde_json::from_str(&c.owners) {
+                    pass.arr_files.remember(c.item, owned);
+                }
+                continue;
+            }
             let source = PathBuf::from(&c.source);
-            match self.steps(c, owned, true, &folders).await {
+            if !matches!(c.state, INTENT | WRITTEN | MOVED) {
+                pass.block(&c);
+                self.progress(|p| p.problem(&source, "unrecognized library conversion step"));
+                left = true;
+                continue;
+            }
+            let Ok(owned) = serde_json::from_str(&c.owners) else {
+                pass.block(&c);
+                self.progress(|p| p.problem(&source, "could not read the saved Arr owners"));
+                left = true;
+                continue;
+            };
+            match self.steps(c, owned, true, pass).await {
                 Ok(_) => {}
                 Err(Fault::Wait(reason)) => return Err(Stop::Wait(reason)),
                 Err(Fault::Stalled(reason)) => {
@@ -1722,268 +2013,406 @@ impl Library {
                     left = true;
                     self.progress(|p| p.problem(&source, reason));
                 }
+                Err(Fault::Conflict(reason)) => {
+                    warn!(path = %source.display(), %reason, "could not finish a library move");
+                    self.progress(|p| p.problem(&source, reason));
+                }
             }
         }
         Ok(left)
     }
 
-    /// Runs the journal steps of `c` from its state. Returns whether it converted; when
-    /// the source changed meanwhile, what was done is undone. `resumed`: after a restart,
-    /// a source missing after the move was removed by us, and a target in the new form
-    /// may be the late write of an earlier attempt. Source and target share a folder, which
-    /// lies in one of `folders`.
+    /// Finish one move. The first filesystem step publishes the target (INTENT)
+    /// or checks an interrupted owner move (WRITTEN). The last step (MOVED)
+    /// always checks both pointers before removing the original.
     async fn steps(
         &self,
         mut c: Conversion,
         owned: Vec<Owned>,
         resumed: bool,
-        folders: &[PathBuf],
+        pass: &mut Pass,
     ) -> Result<bool, Fault> {
         let db = &self.parts.db;
-        let (source, target) = (PathBuf::from(&c.source), PathBuf::from(&c.target));
-        let from = Pointer::new(c.from_link, c.original.clone());
-        let to = Pointer::new(c.to_link, c.written.clone());
-        let owner = self.parts.handoff.owner();
-        if c.state == INTENT {
-            // The pointers and folders the write takes; `to` and `folders` stay for undoing.
-            let written = {
-                let (s, t, from, to) = (source.clone(), target.clone(), from.clone(), to.clone());
-                let (item, folders, wrote) = (c.item, folders.to_vec(), Arc::clone(&self.wrote));
-                let folder = folder_of(&folders, &s);
-                self.gates
-                    .run(&folder, move |_| {
-                        let root = Root::below(&folders, &s)?;
-                        match holds(&root, &s, &from)? {
-                            Some(true) => {}
-                            Some(false) => return Ok(Write::SourceChanged),
-                            None => return Ok(Write::SourceGone),
-                        }
-                        match fs::symlink_metadata(&t) {
-                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                            Err(e) => return Err(e),
-                            Ok(meta) => {
-                                let same = holds(&root, &t, &to)? == Some(true)
-                                    || classify(&t, &meta, &Known::any())
-                                        .is_ok_and(|f| f.is_some_and(|f| f.item == item));
-                                if !same {
-                                    return Ok(Write::Taken(format!(
-                                        "{} already exists and is not ours",
-                                        t.display()
-                                    )));
-                                }
-                                // An earlier write may have landed without its folder's
-                                // sync. The source goes only once the target is durable; a
-                                // failed sync keeps the row at its intent, and the source.
-                                #[cfg(test)]
-                                let synced = stall::sync_point(&t, || root.sync(&t));
-                                #[cfg(not(test))]
-                                let synced = root.sync(&t);
-                                synced?;
-                                return Ok(Write::Done);
-                            }
-                        }
-                        #[cfg(test)]
-                        let put = stall::fail_point(&t, || put(&root, &t, &to, owner));
-                        #[cfg(not(test))]
-                        let put = put(&root, &t, &to, owner);
-                        match put {
-                            Ok(()) => {}
-                            // The target is in place; only its folder's sync failed.
-                            Err(error) if crate::confined::landed(&error) => {
-                                wrote
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .insert(t);
-                                return Ok(Write::Published(error.to_string()));
-                            }
-                            // Nothing was put in place, so the target is not ours.
-                            Err(error) => return Err(error),
-                        }
-                        wrote
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .insert(t);
-                        Ok(Write::Done)
-                    })
+        let may_have_removed = resumed && c.state != INTENT;
+        let offline = resumed
+            && c.to_link
+            && !matches!(mount_up(&self.gates, &pass.known.mount_dir).await, Ok(true));
+        let mut retained = Retiring::default();
+        loop {
+            // A late import may have changed a file ID or added an owner
+            // since we took the snapshot. Check both current and saved paths.
+            // ponytail: read before the folder gate, and Arr owner writes do not
+            // take that gate, so an owner recorded during the wait is missed.
+            // Ordering webhook and reconcile owner writes with the gate closes it.
+            let source_owned = c.state == MOVED
+                && db
+                    .item_owners(c.item)
                     .await
-            };
-            match written.map_err(Fault::from) {
-                Ok(Write::Done) => {}
-                // The target may be in place: the row stays at its intent, so the next run
-                // looks at what the target holds before it goes on.
-                Ok(Write::Published(reason)) => return Err(Fault::File(reason)),
-                Ok(conflict) => {
-                    // The source was replaced after an earlier attempt, whose write may
-                    // have landed after it gave up: that target is taken back too, when
-                    // this process wrote it. A source that is gone may have been moved to
-                    // the target by an Arr or a user while we were down, so its target
-                    // stays.
-                    if matches!(conflict, Write::SourceChanged) {
-                        self.take_back(&c, &to, folders).await?;
+                    .map_err(|e| Fault::Wait(e.to_string()))?
+                    .iter()
+                    .any(|(id, file)| {
+                        local(&pass.library_dirs, &file.path).as_deref()
+                            == Some(Path::new(&c.source))
+                            || owned
+                                .iter()
+                                .any(|o| o.instance == *id && o.from == file.path)
+                    });
+            let result = self
+                .file_step(&c, pass, may_have_removed, retained, source_owned, offline)
+                .await;
+            if !matches!(
+                result,
+                Ok(Step::Ready | Step::Retain(_) | Step::Stopped(None))
+            ) {
+                pass.block(&c);
+            }
+            match result {
+                Ok(Step::Ready) => {}
+                Ok(Step::Retain(need)) => {
+                    if let Some(index) = need.key {
+                        self.keep_keys(Some(&pass.known.keys[index]))
+                            .await
+                            .map_err(Fault::Wait)?;
+                        pass.kept
+                            .record(|| format!("{} still uses a replaced key", c.target));
                     }
-                    self.writing(db.forget_conversion(&c.source))
-                        .await
-                        .map_err(|e| Fault::Wait(e.to_string()))?;
-                    self.forget_wrote(&target);
-                    return match conflict {
-                        Write::Taken(reason) => Err(Fault::File(reason)),
-                        _ => Ok(false),
+                    if need.legacy {
+                        self.keep_legacy().await.map_err(Fault::Wait)?;
+                    }
+                    retained.merge(need);
+                    // Check both names again after the database write.
+                    continue;
+                }
+                Ok(Step::Stopped(reason)) => {
+                    self.undo(&c, &owned, pass).await?;
+                    return match reason {
+                        Some(reason) => Err(Fault::Conflict(reason)),
+                        None => Ok(false),
                     };
                 }
-                // The write may still land: the row stays at its intent, and the next run
-                // looks at what the target holds before it goes on.
-                Err(Fault::Stalled(reason)) => return Err(Fault::Stalled(reason)),
-                // So may an earlier attempt's: the row stays until the source can be read,
-                // and its folder is reported as a problem on each run until then.
-                Err(error) if resumed => return Err(error),
+                Ok(Step::Held(reason)) => return Err(Fault::File(reason)),
                 Err(error) => {
-                    self.writing(db.forget_conversion(&c.source))
-                        .await
-                        .map_err(|e| Fault::Wait(e.to_string()))?;
+                    // A stalled worker may still publish. A failed first write
+                    // that never landed has nothing to resume.
+                    if !resumed && c.state == INTENT && matches!(error, Fault::File(_)) {
+                        self.undo(&c, &owned, pass).await?;
+                    }
                     return Err(error);
                 }
             }
-            c.state = WRITTEN;
-            self.writing(db.put_conversion(&c))
-                .await
-                .map_err(|e| Fault::Wait(e.to_string()))?;
-        }
-        if c.state == WRITTEN {
-            for o in &owned {
-                self.writing(db.move_owner(o.instance, c.item, &o.from, &o.to, o.media.is_some()))
+            if c.state == MOVED {
+                break;
+            }
+            if c.state == INTENT {
+                c.state = WRITTEN;
+                self.writing(db.put_conversion(&c))
                     .await
                     .map_err(|e| Fault::Wait(e.to_string()))?;
+            }
+            for o in &owned {
+                self.writing(db.move_owner(
+                    o.instance,
+                    c.item,
+                    o.file_id,
+                    &o.from,
+                    &o.to,
+                    o.media.is_some(),
+                ))
+                .await
+                .map_err(|e| Fault::Wait(e.to_string()))?;
             }
             c.state = MOVED;
             self.writing(db.put_conversion(&c))
                 .await
                 .map_err(|e| Fault::Wait(e.to_string()))?;
         }
-        if c.state == MOVED {
-            let (s, owned_folders) = (source.clone(), folders.to_vec());
-            let removed = self
-                .gates
-                .run(&folder_of(folders, &source), move |_| {
-                    let root = Root::below(&owned_folders, &s)?;
-                    match holds(&root, &s, &from)? {
-                        Some(true) => root.remove(&s, usize::MAX).map(|()| true),
-                        None if resumed => Ok(true),
-                        _ => Ok(false),
-                    }
-                })
+
+        if owned.iter().any(|o| o.media.is_some()) {
+            c.state = CONVERTED;
+            self.writing(db.put_conversion(&c))
                 .await
-                .map_err(Fault::from);
-            match removed {
-                Ok(true) => {}
-                Ok(false) => {
-                    self.undo(&c, &owned, &to, folders).await?;
-                    return Ok(false);
-                }
-                // Whether the source changed is unknown, so the journal stays for a later run.
-                Err(error) => return Err(error),
+                .map_err(|e| Fault::Wait(e.to_string()))?;
+            if resumed {
+                pass.arr_files.remember(c.item, owned);
             }
-            if owned.iter().any(|o| o.media.is_some()) {
-                c.state = CONVERTED;
-                self.writing(db.put_conversion(&c))
-                    .await
-                    .map_err(|e| Fault::Wait(e.to_string()))?;
-            } else {
-                self.writing(db.forget_conversion(&c.source))
-                    .await
-                    .map_err(|e| Fault::Wait(e.to_string()))?;
-            }
-            self.forget_wrote(&target);
+        } else {
+            self.writing(db.forget_conversion(&c.source))
+                .await
+                .map_err(|e| Fault::Wait(e.to_string()))?;
         }
         Ok(true)
     }
 
-    /// Removes the target if this process wrote it and it still holds what we wrote, and
-    /// gives the owners their source path back. When the target cannot be reached, the journal and owners stay
-    /// for a later run.
-    async fn undo(
-        &self,
-        c: &Conversion,
-        owned: &[Owned],
-        to: &Pointer,
-        folders: &[PathBuf],
-    ) -> Result<(), Fault> {
-        self.take_back(c, to, folders).await?;
-        let db = &self.parts.db;
-        for o in owned {
-            self.writing(db.move_owner(o.instance, c.item, &o.to, &o.from, false))
-                .await
-                .map_err(|e| Fault::Wait(e.to_string()))?;
-        }
-        self.writing(db.forget_conversion(&c.source))
-            .await
-            .map_err(|e| Fault::Wait(e.to_string()))?;
-        self.forget_wrote(Path::new(&c.target));
-        Ok(())
-    }
-
-    /// Removes the target of `c` if this process wrote it and it still holds `to`, the
-    /// pointer the conversion writes. Any other target stays: who wrote it is unknown, and
-    /// it may be the only pointer left.
-    async fn take_back(
-        &self,
-        c: &Conversion,
-        to: &Pointer,
-        folders: &[PathBuf],
-    ) -> Result<(), Fault> {
-        let t = PathBuf::from(&c.target);
-        if !self.wrote().contains(&t) {
-            return Ok(());
-        }
-        let (at, to, folders) = (t.clone(), to.clone(), folders.to_vec());
-        let folder = folder_of(&folders, &at);
-        self.gates
-            .run(&folder, move |_| {
-                let root = Root::below(&folders, &at)?;
-                if holds(&root, &at, &to)? == Some(true) {
-                    root.remove(&at, usize::MAX)?;
+    /// Either end of the move can be the only surviving STRM.
+    async fn keep_surviving_strm(&self, path: &str, pass: &mut Pass) -> Result<(), Fault> {
+        match pass.retiring_signature(&self.gates, Path::new(path)).await {
+            Ok(Some(retiring)) => {
+                if let Some(index) = retiring.key {
+                    self.keep_keys(Some(&pass.known.keys[index]))
+                        .await
+                        .map_err(Fault::Wait)?;
+                    if pass.blocked.contains(Path::new(path)) {
+                        pass.kept
+                            .record(|| format!("{path} still uses a replaced key"));
+                    }
+                }
+                if retiring.legacy {
+                    self.keep_legacy().await.map_err(Fault::Wait)?;
                 }
                 Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(Gated::Stalled(reason)) => Err(Fault::Stalled(reason)),
+            Err(Gated::Failed(reason)) => {
+                self.keep_keys(None).await.map_err(Fault::Wait)?;
+                self.keep_legacy().await.map_err(Fault::Wait)?;
+                pass.kept
+                    .record(|| format!("could not check {path}: {reason}"));
+                Ok(())
+            }
+        }
+    }
+
+    async fn file_step(
+        &self,
+        c: &Conversion,
+        pass: &Pass,
+        may_have_removed: bool,
+        retained: Retiring,
+        source_owned: bool,
+        offline: bool,
+    ) -> Result<Step, Fault> {
+        let source = PathBuf::from(&c.source);
+        let target = PathBuf::from(&c.target);
+        let from = Pointer::new(c.from_link, c.original.clone());
+        let to = Pointer::new(c.to_link, c.written.clone());
+        let (item, state) = (c.item, c.state);
+        let owner = self.parts.handoff.owner();
+        let folders = Arc::clone(&pass.folders);
+        let known = Arc::clone(&pass.known);
+        let dav = Arc::clone(&self.parts.dav);
+        let handoff = Arc::clone(&self.parts.handoff);
+        let folder = folder_of(&folders, &source);
+        self.gates
+            .run(&folder, move |_| {
+                let root = Root::below(&folders, &source)?;
+                // After a switch to STRM the mount may be offline. An intact
+                // original lets us undo the link move and replan in this walk.
+                if offline {
+                    return Ok(if holds(&root, &source, &from)? == Some(true) {
+                        Step::Stopped(None)
+                    } else {
+                        Step::Held(Step::conflict_reason(
+                            &target,
+                            "the symlink needs the mount",
+                        ))
+                    });
+                }
+                if state == INTENT {
+                    let original = holds(&root, &source, &from)?;
+                    return match original {
+                        Some(true) => publish(&root, &target, &to, item, &known, owner),
+                        Some(false) if root.entry(&target)?.is_some() => {
+                            Ok(Step::conflict(&target, "the source changed"))
+                        }
+                        None if !destination(&root, &target, &to, item, &known)?.matches() => {
+                            Ok(Step::conflict(
+                                &target,
+                                "the source is gone and the target is missing or different",
+                            ))
+                        }
+                        _ => Ok(Step::Stopped(None)),
+                    };
+                }
+
+                // A durable target can still be moved or replaced by another writer.
+                // Never rely on the journal alone, even when the source is gone.
+                match destination(&root, &target, &to, item, &known)? {
+                    // Never restore owners to a missing or replaced source.
+                    Check::Missing | Check::Different
+                        if holds(&root, &source, &from)? != Some(true) =>
+                    {
+                        return Ok(Step::Held(Step::conflict_reason(
+                            &target,
+                            "the original source is gone and the target is missing or different",
+                        )));
+                    }
+                    Check::Missing => return Ok(Step::conflict(&target, "the target is missing")),
+                    Check::Different => return Ok(Step::conflict(&target, "the target changed")),
+                    Check::Retiring(need) if state == MOVED && !retained.covers(need) => {
+                        return Ok(Step::Retain(need));
+                    }
+                    Check::Same | Check::Retiring(_) => {}
+                }
+                let original = holds(&root, &source, &from)?;
+                let changed = || {
+                    Step::Held(Step::conflict_reason(
+                        &target,
+                        "the original source disappeared or changed",
+                    ))
+                };
+                let remove = match original {
+                    Some(true) if source_owned => {
+                        return Ok(Step::conflict(&target, "an Arr still owns the source"));
+                    }
+                    Some(true) if state != MOVED => return Ok(Step::Ready),
+                    Some(true) => true,
+                    None if may_have_removed => false,
+                    None | Some(false) => return Ok(changed()),
+                };
+
+                // Even after unlink, another writer can replace the only pointer.
+                // Syncing the shared directory also persists any earlier unlink.
+                let synced = sync_target(&root, &target, &to)?;
+                // Sync can stall. Check playback and both names again after it.
+                // ponytail: serializing settings changes with the unlink would
+                // close the remaining race, but a hung folder could block revocation.
+                let check = if to.is_link() {
+                    destination(&root, &target, &to, item, &known)?
+                } else {
+                    plays_now(
+                        &root,
+                        &target,
+                        &to,
+                        item,
+                        &dav,
+                        || handoff.public_url(),
+                        &known,
+                    )?
+                };
+                if let Some(file) = synced
+                    && !root
+                        .still_synced(&target, &file)
+                        .map_err(|e| target_error(&target, &e))?
+                {
+                    return Ok(Step::Held(format!(
+                        "{} changed during sync",
+                        target.display()
+                    )));
+                }
+                if holds(&root, &source, &from)? != original {
+                    return Ok(changed());
+                }
+                if let Check::Retiring(need) = check
+                    && state == MOVED
+                    && !retained.covers(need)
+                {
+                    return Ok(Step::Retain(need));
+                }
+                if !check.matches() {
+                    let unplayable = if to.is_link() {
+                        "the target link does not lead into the current mount"
+                    } else {
+                        "the target's STRM URL or signing key is no longer accepted"
+                    };
+                    return Ok(if remove {
+                        Step::conflict(&target, unplayable)
+                    } else {
+                        Step::Held(Step::conflict_reason(
+                            &target,
+                            &format!("the source is gone and {unplayable}"),
+                        ))
+                    });
+                }
+                if remove {
+                    root.remove(&source, usize::MAX)?;
+                    sync_folder(&root, &source)?;
+                }
+                Ok(Step::Ready)
             })
-            .await?;
-        self.forget_wrote(&t);
+            .await
+            .map_err(Fault::from)
+    }
+
+    /// A published name may now be the only pointer to the old item, even if
+    /// this worker created it. Roll back only the journal and its owner moves.
+    async fn undo(&self, c: &Conversion, owned: &[Owned], pass: &mut Pass) -> Result<(), Fault> {
+        for path in journal_strm_paths(c).into_iter().flatten() {
+            self.keep_surviving_strm(path, pass).await?;
+        }
+        let moved = if c.state == INTENT { &[] } else { owned };
+        let owners: Vec<_> = moved
+            .iter()
+            .map(|o| ConversionOwner {
+                instance: o.instance,
+                file_id: o.file_id,
+                from: &o.from,
+                to: &o.to,
+                pending: o.was_pending,
+            })
+            .collect();
+        let closed = self
+            .writing(self.parts.db.rollback_conversion(c, &owners))
+            .await
+            .map_err(|e| Fault::Wait(e.to_string()))?;
+        if !closed {
+            return Err(Fault::Wait(
+                "the library move changed during recovery".to_owned(),
+            ));
+        }
         Ok(())
-    }
-
-    fn wrote(&self) -> std::sync::MutexGuard<'_, HashSet<PathBuf>> {
-        self.wrote.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// The journal row of a target is done with; it is no longer one to take back.
-    fn forget_wrote(&self, target: &Path) {
-        self.wrote().remove(target);
     }
 
     /// Asks each Arr to rescan what was converted, then gives its re-imported files the
     /// recorded details and monitoring back. One rescan in flight per Arr. Files an
-    /// earlier rescan did not pick up are retried only with `retry`.
+    /// earlier rescan did not pick up are retried only after a full pass.
     async fn remap(
         &self,
         settings: &Settings,
+        pass: &mut Pass,
         retry: bool,
         cancel: &CancellationToken,
     ) -> Result<(), Stop> {
         self.lock().remapped_ms = now_ms();
         let db = &self.parts.db;
-        let mut rows: Vec<(Conversion, Vec<Owned>)> = db
+        let all = db
             .conversions()
             .await
-            .map_err(|e| Stop::Wait(e.to_string()))?
+            .map_err(|e| Stop::Wait(e.to_string()))?;
+        let unfinished: Vec<(ItemId, Option<Vec<Owned>>)> = all
+            .iter()
+            .filter(|c| c.state != CONVERTED)
+            .map(|c| (c.item, serde_json::from_str(&c.owners).ok()))
+            .collect();
+        let mut rows: Vec<(Conversion, Vec<Owned>)> = all
             .into_iter()
             .filter(|c| c.state == CONVERTED && (retry || c.reason.is_none()))
-            .map(|c| {
-                let owned = serde_json::from_str(&c.owners).unwrap_or_default();
-                (c, owned)
+            .filter_map(|c| {
+                // Never close an unreadable row as if all its owners had settled.
+                let owned = serde_json::from_str(&c.owners).ok()?;
+                Some((c, owned))
             })
             .collect();
+        let original_reasons: Vec<Option<String>> =
+            rows.iter().map(|(c, _)| c.reason.clone()).collect();
+        let arrs = crate::app::arr_instances(&settings.arr_instances);
         let mut groups: BTreeMap<Uuid, BTreeMap<Media, Vec<usize>>> = BTreeMap::new();
-        for (i, (_, owned)) in rows.iter().enumerate() {
-            for o in owned.iter().filter(|o| !o.settled) {
+        for (i, (c, owned)) in rows.iter_mut().enumerate() {
+            // A new import can supersede the journal before or after the move.
+            let current = db
+                .item_owners(c.item)
+                .await
+                .map_err(|e| Stop::Wait(e.to_string()))?;
+            for o in owned.iter_mut().filter(|o| !o.settled) {
+                if owner_in_flight(&unfinished, c.item, o) {
+                    continue;
+                }
+                if !o.at_target(&current) {
+                    o.settled = true;
+                    continue;
+                }
                 if let Some(media) = o.media {
+                    // Exclude unmapped files before requesting a rescan. Removed
+                    // Arr instances still need their pending flags cleared below.
+                    let path = Path::new(&c.target);
+                    if local(&pass.library_dirs, &o.to).as_deref() != Some(path)
+                        && arrs.iter().any(|a| a.id == o.instance)
+                    {
+                        let reason = format!("{} no longer maps to {}", o.to, c.target);
+                        self.progress(|p| p.problem(path, &reason));
+                        c.reason = Some(reason);
+                        continue;
+                    }
                     let list = groups
                         .entry(o.instance)
                         .or_default()
@@ -1996,7 +2425,7 @@ impl Library {
             }
         }
         let total: usize = groups.values().map(BTreeMap::len).sum();
-        if total == 0 {
+        if rows.is_empty() {
             return Ok(());
         }
         self.progress(|p| {
@@ -2005,7 +2434,6 @@ impl Library {
             p.rescans_total = total as u64;
             p.rescans_done = 0;
         });
-        let arrs = crate::app::arr_instances(&settings.arr_instances);
         let mut wait = None;
         for (instance, medias) in groups {
             let Some(arr) = arrs.iter().find(|a| a.id == instance) else {
@@ -2013,9 +2441,11 @@ impl Library {
                 for i in medias.into_values().flatten() {
                     let (c, owned) = &mut rows[i];
                     for o in owned.iter_mut().filter(|o| o.instance == instance) {
-                        self.writing(db.move_owner(instance, c.item, &o.to, &o.to, false))
-                            .await
-                            .map_err(|e| Stop::Wait(e.to_string()))?;
+                        self.writing(
+                            db.move_owner(instance, c.item, o.file_id, &o.to, &o.to, false),
+                        )
+                        .await
+                        .map_err(|e| Stop::Wait(e.to_string()))?;
                         o.settled = true;
                     }
                 }
@@ -2026,8 +2456,14 @@ impl Library {
                     wait = Some(Stop::Cancelled);
                     break;
                 }
-                match self.remap_media(arr, media, &list, &mut rows, cancel).await {
+                match self
+                    .remap_media(arr, media, &list, &mut rows, pass, cancel)
+                    .await
+                {
                     Ok(()) => self.progress(|p| p.rescans_done += 1),
+                    Err(stop @ Stop::Stalled(_)) => {
+                        wait.get_or_insert(stop);
+                    }
                     Err(stop) => {
                         wait = Some(stop);
                         break;
@@ -2035,13 +2471,68 @@ impl Library {
                 }
             }
         }
-        for (c, owned) in &rows {
-            let result = if owned.iter().all(|o| o.settled || o.media.is_none()) {
+        let mut kept_all = false;
+        let mut kept_legacy = false;
+        for ((mut c, owned), original_reason) in rows.into_iter().zip(original_reasons) {
+            let settled = owned.iter().all(|o| o.settled || o.media.is_none());
+            // A walk skips symlinked subfolders. Check the journaled STRM itself
+            // before forgetting it or starting retirement, even if its Arr is gone.
+            let (retained, blocks_keys) = if c.to_link {
+                (None, false)
+            } else {
+                match pass
+                    .retiring_signature(&self.gates, Path::new(&c.target))
+                    .await
+                {
+                    Err(error) => {
+                        if !kept_all {
+                            self.keep_keys(None).await.map_err(Stop::Wait)?;
+                            kept_all = true;
+                        }
+                        if !kept_legacy {
+                            self.keep_legacy().await.map_err(Stop::Wait)?;
+                            kept_legacy = true;
+                        }
+                        (Some(format!("could not check {}: {error}", c.target)), true)
+                    }
+                    Ok(Some(retiring)) => {
+                        if let Some(index) = retiring.key {
+                            self.keep_keys(Some(&pass.known.keys[index]))
+                                .await
+                                .map_err(Stop::Wait)?;
+                        }
+                        if retiring.legacy && !kept_legacy {
+                            self.keep_legacy().await.map_err(Stop::Wait)?;
+                            kept_legacy = true;
+                        }
+                        let reason = if retiring.key.is_some() {
+                            format!("{} still uses a replaced key", c.target)
+                        } else {
+                            format!("{} still uses C#'s earlier STRM key form", c.target)
+                        };
+                        (Some(reason), retiring.key.is_some())
+                    }
+                    Ok(None) => (None, false),
+                }
+            };
+            let result = if settled && retained.is_none() {
                 self.writing(db.forget_conversion(&c.source)).await
             } else {
-                let mut c = c.clone();
-                c.owners = serde_json::to_string(owned).unwrap_or_default();
-                self.writing(db.put_conversion(&c)).await
+                if let Some(reason) = retained {
+                    if blocks_keys {
+                        pass.kept.record(|| reason.clone());
+                    }
+                    if settled {
+                        c.reason = Some(reason);
+                    }
+                }
+                let updated = serde_json::to_string(&owned).unwrap_or_default();
+                if updated == c.owners && c.reason == original_reason {
+                    Ok(())
+                } else {
+                    c.owners = updated;
+                    self.writing(db.put_conversion(&c)).await
+                }
             };
             result.map_err(|e| Stop::Wait(e.to_string()))?;
         }
@@ -2054,6 +2545,7 @@ impl Library {
         media: Media,
         list: &[usize],
         rows: &mut [(Conversion, Vec<Owned>)],
+        pass: &Pass,
         cancel: &CancellationToken,
     ) -> Result<(), Stop> {
         let http = self.parts.discovery.http();
@@ -2081,12 +2573,25 @@ impl Library {
             .await
             .map_err(unreachable)?;
         let mut monitor = Vec::new();
+        let mut settle = Vec::new();
+        let mut stalled = None;
         for &i in list {
             let (c, owned) = &mut rows[i];
-            for o in owned
+            let current = self
+                .parts
+                .db
+                .item_owners(c.item)
+                .await
+                .map_err(|e| Stop::Wait(e.to_string()))?;
+            for (j, o) in owned
                 .iter_mut()
-                .filter(|o| o.instance == arr.id && o.media == Some(media) && !o.settled)
+                .enumerate()
+                .filter(|(_, o)| o.instance == arr.id && o.media == Some(media) && !o.settled)
             {
+                if !o.at_target(&current) {
+                    o.settled = true;
+                    continue;
+                }
                 let Some(file) = files.iter().find(|f| f.path == o.to) else {
                     c.reason = Some(format!(
                         "{} did not pick up {} in its rescan",
@@ -2094,25 +2599,91 @@ impl Library {
                     ));
                     continue;
                 };
-                self.writing(self.parts.db.settle_owner(arr.id, c.item, file.id))
-                    .await
-                    .map_err(|e| Stop::Wait(e.to_string()))?;
+                // The Arr can replace the file before its webhook reaches us.
+                // A rescan matching the path alone cannot identify the item.
+                let path = Path::new(&c.target);
+                // A key revoked during the rescan must stop the owner settling.
+                let (dav, handoff) = (&self.parts.dav, &self.parts.handoff);
+                let check = match pass.plays_now(&self.gates, c, dav, handoff).await {
+                    Ok(check) => check,
+                    Err(error) => {
+                        // A failed read can retry automatically, even after restart.
+                        c.reason = None;
+                        stalled.get_or_insert_with(|| Stop::Stalled(error.to_string()));
+                        continue;
+                    }
+                };
+                if !check.matches() {
+                    let reason = format!("{} no longer plays the converted item", o.to);
+                    self.progress(|p| p.problem(path, &reason));
+                    c.reason = Some(reason);
+                    continue;
+                }
+                // A failed Arr write keeps the owner pending, so Check library can
+                // retry it from the saved details and monitoring.
                 if o.details.as_object().is_some_and(|d| !d.is_empty())
                     && let Err(error) =
                         arr_library::restore(http, arr, media, file.id, &o.details).await
                 {
                     warn!(arr = %arr.name, reason = %error, "could not restore a converted file's quality details");
+                    c.reason = Some(format!(
+                        "{} did not take the quality details of {} back",
+                        arr.name, o.to
+                    ));
+                    continue;
                 }
                 monitor.extend_from_slice(&o.monitor);
-                o.settled = true;
+                settle.push((i, j, file.id));
             }
         }
         monitor.sort_unstable();
         monitor.dedup();
-        if let Err(error) = arr_library::monitor(http, arr, media, &monitor).await {
-            warn!(arr = %arr.name, reason = %error, "could not monitor converted files again");
+        let monitored = match arr_library::monitor(http, arr, media, &monitor).await {
+            Ok(()) => true,
+            Err(error) => {
+                warn!(arr = %arr.name, reason = %error, "could not monitor converted files again");
+                false
+            }
+        };
+        // Keep the old ID until both Arr operations finish. A restart can
+        // replay them while that ID still matches the journal.
+        for (i, j, id) in settle {
+            let (c, owners) = &mut rows[i];
+            let o = &mut owners[j];
+            if !monitored && !o.monitor.is_empty() {
+                c.reason = Some(format!("{} did not monitor {} again", arr.name, o.to));
+                continue;
+            }
+            let took = self
+                .writing(
+                    self.parts
+                        .db
+                        .settle_owner(arr.id, c.item, o.file_id, &o.to, id),
+                )
+                .await
+                .map_err(|e| Stop::Wait(e.to_string()))?;
+            if took {
+                o.settled = true;
+                continue;
+            }
+            // Either the owner left the destination, or another owner holds the
+            // new id and this one keeps waiting for a later rescan.
+            let current = self
+                .parts
+                .db
+                .item_owners(c.item)
+                .await
+                .map_err(|e| Stop::Wait(e.to_string()))?;
+            if o.at_target(&current) {
+                c.reason = Some(format!(
+                    "{} gave {} a file ID another file already has",
+                    arr.name, o.to
+                ));
+            } else {
+                o.settled = true;
+            }
         }
-        Ok(())
+        stalled.map_or(Ok(()), Err)
     }
 
     /// Walks every library folder of the would-be settings and counts what a conversion
@@ -2165,7 +2736,9 @@ impl Library {
         cancel: &CancellationToken,
     ) -> (Preview, bool) {
         let target = Target::of(next);
-        let known = self.known(settings).await;
+        let mut known = self.known(settings).await;
+        known.mount_dir.clone_from(&target.mount_dir);
+        known.public_url.clone_from(&target.public_url);
         let arrs = crate::app::arr_instances(&settings.arr_instances);
         let http = self.parts.discovery.http();
         let mut roots: Vec<(String, Vec<String>)> = Vec::new();
@@ -2287,7 +2860,7 @@ impl Library {
                                     });
                                 }
                             }
-                            Action::Move(path, _) => {
+                            Action::Move(path, to) => {
                                 check.convert += 1;
                                 if let Ok(owners) = self.parts.db.item_owners(f.item).await {
                                     for (instance, o) in owners {
@@ -2298,18 +2871,25 @@ impl Library {
                                         }
                                     }
                                 }
-                                let conflict =
-                                    match taken(&self.gates, &stems.folders, &path, f.item).await {
-                                        Ok(false) => None,
-                                        Ok(true) => Some(format!(
-                                            "name conflict: {} exists",
-                                            path.display()
-                                        )),
-                                        Err(reason) => Some(format!(
-                                            "could not check whether {} exists: {reason}",
-                                            path.display()
-                                        )),
-                                    };
+                                let conflict = match check_destination(
+                                    &self.gates,
+                                    &stems.folders,
+                                    &path,
+                                    to,
+                                    f.item,
+                                    &known,
+                                )
+                                .await
+                                {
+                                    Ok(Check::Different) => {
+                                        Some(format!("name conflict: {} exists", path.display()))
+                                    }
+                                    Ok(_) => None,
+                                    Err(reason) => Some(format!(
+                                        "could not check whether {} exists: {reason}",
+                                        path.display()
+                                    )),
+                                };
                                 if let Some(reason) = conflict {
                                     p.skipped_total += 1;
                                     if p.skipped.len() < LISTED {
@@ -2386,6 +2966,16 @@ impl Library {
         self.sweep_altmount(cancel).await;
     }
 
+    async fn save_sweep(&self, state: &Sweep) {
+        self.writing(async {
+            let _legacy = self.legacy.lock().await;
+            if self.legacy_accepted() {
+                self.store(SWEEP_KEY, state).await;
+            }
+        })
+        .await;
+    }
+
     async fn sweep_legacy_strm(&self, cancel: &CancellationToken) {
         if !self.legacy_accepted() || (self.parts.busy)() {
             return;
@@ -2420,7 +3010,7 @@ impl Library {
                     // A folder that does not answer is not a clean one either.
                     state.clean_ms = None;
                     state.next_ms = now + HOUR_MS;
-                    self.writing(self.store(SWEEP_KEY, &state)).await;
+                    self.save_sweep(&state).await;
                     return;
                 }
             }
@@ -2431,7 +3021,7 @@ impl Library {
                 // An unreadable folder is not a clean one; the next pass tries again.
                 state.clean_ms = None;
                 state.next_ms = now + HOUR_MS;
-                self.writing(self.store(SWEEP_KEY, &state)).await;
+                self.save_sweep(&state).await;
                 return;
             };
             // A folder with a file it could not read keeps no position, so a later pass
@@ -2451,7 +3041,7 @@ impl Library {
                 if cancel.is_cancelled() || (self.parts.busy)() {
                     // An earlier-form STRM is left, so the pass is not a clean one.
                     state.clean_ms = None;
-                    self.writing(self.store(SWEEP_KEY, &state)).await;
+                    self.save_sweep(&state).await;
                     return;
                 }
                 state.found += 1;
@@ -2469,7 +3059,13 @@ impl Library {
                         if holds(&root, &path, &from)? != Some(true) {
                             return Ok(false);
                         }
-                        put(&root, &path, &Pointer::Strm(rewritten), owner)?;
+                        put(
+                            &root,
+                            &path,
+                            &Pointer::Strm(rewritten),
+                            owner,
+                            Publish::Replace,
+                        )?;
                         Ok(true)
                     })
                     .await;
@@ -2480,7 +3076,7 @@ impl Library {
                         // The gate warned once; the folder waits for a later pass.
                         state.clean_ms = None;
                         state.next_ms = now + HOUR_MS;
-                        self.writing(self.store(SWEEP_KEY, &state)).await;
+                        self.save_sweep(&state).await;
                         return;
                     }
                     Err(Gated::Failed(reason)) => {
@@ -2529,13 +3125,15 @@ impl Library {
         state.found = 0;
         state.positions.clear();
         state.next_ms = now + 24 * HOUR_MS;
-        self.writing(self.store(SWEEP_KEY, &state)).await;
+        self.save_sweep(&state).await;
     }
 }
 
 /// Why a file was not converted: `Wait` stops the job until later, `Stalled` its folder,
 /// `File` skips the file.
 enum Fault {
+    /// The failed move is closed. A later library check may try it anew.
+    Conflict(String),
     Wait(String),
     Stalled(String),
     File(String),
@@ -2584,9 +3182,19 @@ async fn mount_up(gates: &Gates, mount_dir: &str) -> Result<bool, Gated> {
 struct ArrFiles {
     files: HashMap<Uuid, Vec<arr_library::MediaFile>>,
     monitored: HashMap<(Uuid, Media), Vec<(i64, i64)>>,
+    pending: HashMap<(ItemId, Uuid), Owned>,
 }
 
 impl ArrFiles {
+    fn remember(&mut self, item: ItemId, owned: Vec<Owned>) {
+        for o in owned
+            .into_iter()
+            .filter(|o| !o.settled && o.media.is_some())
+        {
+            self.pending.insert((item, o.instance), o);
+        }
+    }
+
     async fn file(
         &mut self,
         http: &reqwest::Client,
@@ -2790,24 +3398,22 @@ async fn kept_link(
     }
 }
 
-/// Whether something other than a pointer to `item` is at `path`, in one of `folders`;
-/// an error when that could not be checked.
-async fn taken(
+/// Preview and Arr rescans use the same confined target check as the move.
+async fn check_destination(
     gates: &Gates,
     folders: &[PathBuf],
     path: &Path,
+    to: Pointer,
     item: ItemId,
-) -> Result<bool, Gated> {
-    let at = path.to_owned();
+    known: &Known,
+) -> Result<Check, Gated> {
+    let folder = folder_of(folders, path);
+    let (folders, at, known) = (folders.to_vec(), path.to_owned(), known.clone());
     gates
-        .run(
-            &folder_of(folders, path),
-            move |_| match fs::symlink_metadata(&at) {
-                Ok(meta) => Ok(classify(&at, &meta, &Known::any())?.is_none_or(|f| f.item != item)),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(e),
-            },
-        )
+        .run(&folder, move |_| {
+            let root = Root::below(&folders, &at)?;
+            destination(&root, &at, &to, item, &known)
+        })
         .await
 }
 
@@ -2827,6 +3433,60 @@ impl Known {
     /// Any pointer to an item, whatever its key or mount directory.
     fn any() -> Self {
         Self::default()
+    }
+
+    fn at_public_url(&self, text: &str) -> bool {
+        !self.public_url.is_empty()
+            && text
+                .trim()
+                .split_once('?')
+                .and_then(|(path, _)| path.rsplit_once("/view/"))
+                .is_some_and(|(url, _)| url == self.public_url)
+    }
+
+    /// Check both saved and on-disk destinations against the same playback settings.
+    fn target(&self, path: &Path, pointer: &Pointer, item: ItemId) -> io::Result<Check> {
+        Ok(match pointer {
+            Pointer::Link(text) => {
+                let expected = Path::new(&self.mount_dir).join(item.ids_path());
+                let resolves = if expected.as_os_str() == text.as_str() {
+                    // An exact absolute link can dangle if FUSE went down during sync.
+                    fs::metadata(&expected).map(|m| m.is_file())
+                } else if resolve_link(path, text, std::slice::from_ref(&self.mount_dir))?
+                    != expected
+                {
+                    return Ok(Check::Different);
+                } else {
+                    // Discovery can simplify `missing/..` in a link. Before reusing
+                    // a different spelling, let the filesystem resolve every component.
+                    fs::canonicalize(path).and_then(|actual| {
+                        fs::canonicalize(expected).map(|wanted| actual == wanted)
+                    })
+                };
+                match resolves {
+                    Ok(true) => Check::Same,
+                    Ok(false) => Check::Different,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        Check::Different
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Pointer::Strm(text) if self.at_public_url(text) => match strm_item(text, self) {
+                Some((id, false, 0)) if id == item => Check::Same,
+                Some((id, legacy, index)) if id == item => Check::Retiring(Retiring {
+                    key: (index != 0).then_some(index),
+                    legacy,
+                }),
+                _ => Check::Different,
+            },
+            Pointer::Strm(_) => Check::Different,
+        })
     }
 }
 
@@ -2923,7 +3583,7 @@ fn classify(path: &Path, meta: &fs::Metadata, known: &Known) -> io::Result<Optio
         Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(None),
         Err(e) => return Err(e),
     };
-    Ok(strm_item(&text, known).map(|(item, legacy)| Found {
+    Ok(strm_item(&text, known).map(|(item, legacy, _)| Found {
         path: path.to_path_buf(),
         item,
         pointer: Pointer::Strm(text),
@@ -2944,7 +3604,7 @@ fn resolve_link(path: &Path, text: &str, mounts: &[String]) -> io::Result<PathBu
         .unwrap_or_else(|| Path::new("."));
     let real = fs::canonicalize(parent)?;
     let resolved = normalize(&real.join(target));
-    if real == parent || mounts.iter().any(|m| resolved.starts_with(m)) {
+    if mounts.iter().any(|m| resolved.starts_with(m)) {
         return Ok(resolved);
     }
 
@@ -2984,52 +3644,97 @@ fn link_item(resolved: &Path, known: &Known) -> Option<ItemId> {
     }
 }
 
-/// The item a STRM reading `text` names and whether its key is in C#'s earlier form,
-/// when its key is one we accept.
-fn strm_item(text: &str, known: &Known) -> Option<(ItemId, bool)> {
-    let (item, ids, got) = parse_strm(text)?;
-    let any = known.keys.is_empty() && known.mount_dirs.is_empty();
-    let current = || {
-        known
-            .keys
-            .iter()
-            .any(|k| infinidysk_webdav::strm_key(k, ids) == got)
-    };
-    let legacy = !any && !current();
-    if legacy
-        && !(known.legacy
-            && known
-                .keys
-                .iter()
-                .any(|k| infinidysk_webdav::legacy_strm_key(k, ids) == got))
-    {
-        return None;
+/// The item, whether the signature uses the C# form, and its key index.
+/// The current key precedes all replaced keys in `known`.
+fn strm_item(text: &str, known: &Known) -> Option<(ItemId, bool, usize)> {
+    let StrmUrl { item, ids, key, .. } = parse_strm(text)?;
+    let got = key.as_ref();
+    if known.keys.is_empty() && known.mount_dirs.is_empty() {
+        return Some((item, false, 0));
     }
-    Some((item, legacy))
+    // Keep index zero reserved for the current key even when it is unset.
+    for (i, key) in known.keys.iter().enumerate().filter(|(_, k)| !k.is_empty()) {
+        if infinidysk_webdav::strm_key(key, ids) == got {
+            return Some((item, false, i));
+        }
+        if known.legacy && infinidysk_webdav::legacy_strm_key(key, ids) == got {
+            return Some((item, true, i));
+        }
+    }
+    None
 }
 
-/// The item, `.ids/…` path and `downloadKey` of a STRM's URL.
-fn parse_strm(text: &str) -> Option<(ItemId, &str, &str)> {
-    let text = text.trim();
-    let (path, query) = text.split_once('?').unwrap_or((text, ""));
+/// The parts of a STRM's URL that `/view` reads.
+#[derive(Debug, PartialEq, Eq)]
+struct StrmUrl<'a> {
+    item: ItemId,
+    /// The `.ids/…` path.
+    ids: &'a str,
+    /// The `downloadKey` as `/view` decodes it.
+    key: Cow<'a, str>,
+    /// Where the `downloadKey` field is spelled in the text, for `rekey`.
+    field: Range<usize>,
+}
+
+/// A query name or value decoded as `/view`'s form decoding does.
+fn form_decode(text: &str) -> Cow<'_, str> {
+    if text.contains(['%', '+']) {
+        percent_encoding::percent_decode_str(&text.replace('+', " "))
+            .decode_utf8_lossy()
+            .into_owned()
+            .into()
+    } else {
+        text.into()
+    }
+}
+
+/// The parts of a STRM's URL. A player never sends the fragment, so a key
+/// there does not count. `None` when `/view` would refuse the query before it
+/// checks the key.
+fn parse_strm(text: &str) -> Option<StrmUrl<'_>> {
+    // The fields of `/view`'s query. It decodes each name and value and
+    // refuses a query that repeats a name, even when one spelling is encoded.
+    const FIELDS: [&str; 3] = ["downloadKey", "token", "player"];
+    let url = text.trim();
+    let url = url.split_once('#').map_or(url, |(url, _)| url);
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
     let (_, ids) = path.rsplit_once("/view/")?;
     let item = ItemId::from_ids_path(ids)?;
-    let key = query
-        .split(['&', '#'])
-        .find_map(|p| p.strip_prefix("downloadKey="))?;
-    Some((item, ids, key))
+    let (mut seen, mut key) = ([false; FIELDS.len()], None);
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let Some(field) = FIELDS.iter().position(|f| *f == form_decode(name)) else {
+            continue;
+        };
+        if std::mem::replace(&mut seen[field], true) {
+            return None;
+        }
+        if field == 0 {
+            // `pair` is a slice of `text`.
+            let at = pair.as_ptr().addr() - text.as_ptr().addr();
+            key = Some((form_decode(value), at..at + pair.len()));
+        }
+    }
+    let (key, field) = key?;
+    Some(StrmUrl {
+        item,
+        ids,
+        key,
+        field,
+    })
 }
 
 /// `text` with its `downloadKey` signed by `key` in the current form.
 fn rekey(text: &str, key: &str) -> String {
-    let Some((_, ids, old)) = parse_strm(text) else {
+    let Some(url) = parse_strm(text) else {
         return text.to_owned();
     };
-    text.replacen(
-        &format!("downloadKey={old}"),
-        &format!("downloadKey={}", infinidysk_webdav::strm_key(key, ids)),
-        1,
-    )
+    let mut out = text.to_owned();
+    out.replace_range(
+        url.field,
+        &format!("downloadKey={}", infinidysk_webdav::strm_key(key, url.ids)),
+    );
+    out
 }
 
 /// `path` with `.` and `..` resolved without touching the filesystem.
@@ -3047,23 +3752,187 @@ pub(crate) fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// Whether `path` still holds `pointer`; `None` when it is gone.
-fn holds(root: &Root, path: &Path, pointer: &Pointer) -> io::Result<Option<bool>> {
-    let Some(entry) = root.entry(path)? else {
-        return Ok(None);
-    };
-    Ok(Some(match (pointer, entry) {
-        (Pointer::Link(text), Entry::Link) => root.read_link(path)?.as_os_str() == text.as_str(),
-        (Pointer::Strm(text), Entry::File(len)) => {
-            len <= MAX_STRM_BYTES
-                && match root.read_to_string(path, MAX_STRM_BYTES) {
-                    Ok(read) => read == *text,
-                    Err(e) if e.kind() == io::ErrorKind::InvalidData => false,
-                    Err(e) => return Err(e),
-                }
+/// Journal paths that may still hold a STRM on disk: any STRM target, plus
+/// the STRM source of an unfinished move.
+fn journal_strm_paths(c: &Conversion) -> [Option<&str>; 2] {
+    [
+        (!c.to_link).then_some(c.target.as_str()),
+        (!c.from_link && c.state != CONVERTED).then_some(c.source.as_str()),
+    ]
+}
+
+/// Whether an unfinished move can still roll an Arr owner back to `o`'s target.
+fn owner_in_flight(unfinished: &[(ItemId, Option<Vec<Owned>>)], item: ItemId, o: &Owned) -> bool {
+    unfinished.iter().any(|(u_item, owners)| {
+        *u_item == item
+            && owners.as_ref().is_none_or(|list| {
+                list.iter()
+                    .any(|u| u.instance == o.instance && u.from == o.to && u.file_id == o.file_id)
+            })
+    })
+}
+
+/// Retiring STRM signature features a file on disk still depends on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Retiring {
+    /// Index into `Known::keys` when signed with a replaced key.
+    key: Option<usize>,
+    /// Signed with C#'s earlier key form.
+    legacy: bool,
+}
+
+impl Retiring {
+    fn covers(self, need: Self) -> bool {
+        need.key.is_none_or(|k| self.key == Some(k)) && (!need.legacy || self.legacy)
+    }
+
+    fn merge(&mut self, other: Self) {
+        if other.key.is_some() {
+            self.key = other.key;
         }
-        _ => false,
-    }))
+        self.legacy |= other.legacy;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Check {
+    Missing,
+    Different,
+    Same,
+    /// Plays under a retiring replaced key, C#'s earlier key form, or both.
+    Retiring(Retiring),
+}
+
+impl Check {
+    fn matches(self) -> bool {
+        matches!(self, Self::Same | Self::Retiring(_))
+    }
+}
+
+/// Whether `/view` accepts the STRM at `path` now, without counting a use.
+/// `public_url` reads the one the settings hold now, not the one the pass started with.
+/// A replaced key that signs it is returned as its index in `pass`, the keys the
+/// pass started with; a key `pass` does not hold counts as not accepted.
+fn plays_now(
+    root: &Root,
+    path: &Path,
+    pointer: &Pointer,
+    item: ItemId,
+    dav: &WebDav,
+    public_url: impl FnOnce() -> String,
+    pass: &Known,
+) -> io::Result<Check> {
+    // Read the target first. A settings save can finish while a slow folder
+    // reads, so take the playback settings only once the bytes are in hand.
+    let actual = match read_pointer(root, path, pointer).map_err(|e| target_error(path, &e))? {
+        Ok(actual) => actual,
+        Err(check) => return Ok(check),
+    };
+    let live = {
+        let access = dav.access.read().unwrap_or_else(PoisonError::into_inner);
+        // `/view` refuses every STRM without a current key.
+        let Some(current) = access.strm_key.clone() else {
+            return Ok(Check::Different);
+        };
+        Known {
+            public_url: public_url(),
+            keys: std::iter::once(current)
+                .chain(access.previous_strm.iter().map(|(k, _)| k.clone()))
+                .collect(),
+            legacy: access.legacy_strm.is_some(),
+            ..Known::default()
+        }
+    };
+    Ok(
+        match live
+            .target(path, &actual, item)
+            .map_err(|e| target_error(path, &e))?
+        {
+            Check::Retiring(Retiring {
+                key: Some(index),
+                legacy,
+            }) => pass
+                .keys
+                .iter()
+                .position(|k| *k == live.keys[index])
+                .map_or(Check::Different, |key| {
+                    Check::Retiring(Retiring {
+                        key: Some(key),
+                        legacy,
+                    })
+                }),
+            check => check,
+        },
+    )
+}
+
+/// Whether `path` still holds the exact pointer. A missing path returns `None`.
+fn holds(root: &Root, path: &Path, pointer: &Pointer) -> io::Result<Option<bool>> {
+    let check = check_pointer(root, path, pointer, None)?;
+    Ok((check != Check::Missing).then(|| check.matches()))
+}
+
+/// A destination must point to the item through the current mount or public
+/// URL, even when the journal predates a change of address.
+fn destination(
+    root: &Root,
+    path: &Path,
+    pointer: &Pointer,
+    item: ItemId,
+    known: &Known,
+) -> io::Result<Check> {
+    check_pointer(root, path, pointer, Some((item, known))).map_err(|e| target_error(path, &e))
+}
+
+fn target_error(path: &Path, e: &io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("checking target {}: {e}", path.display()))
+}
+
+/// What `path` holds, read as the kind of `pointer`, or the check a missing
+/// path or another kind of entry settles.
+fn read_pointer(root: &Root, path: &Path, pointer: &Pointer) -> io::Result<Result<Pointer, Check>> {
+    let Some(entry) = root.entry(path)? else {
+        return Ok(Err(Check::Missing));
+    };
+    Ok(match (pointer, entry) {
+        (Pointer::Link(_), Entry::Link) => match root.read_link(path)?.into_string() {
+            Ok(text) => Ok(Pointer::Link(text)),
+            Err(_) => Err(Check::Different),
+        },
+        (Pointer::Strm(_), Entry::File(len)) => match read_strm(root, path, len)? {
+            Some(text) => Ok(Pointer::Strm(text)),
+            None => Err(Check::Different),
+        },
+        _ => Err(Check::Different),
+    })
+}
+
+fn check_pointer(
+    root: &Root,
+    path: &Path,
+    pointer: &Pointer,
+    equivalent: Option<(ItemId, &Known)>,
+) -> io::Result<Check> {
+    let actual = match read_pointer(root, path, pointer)? {
+        Ok(actual) => actual,
+        Err(check) => return Ok(check),
+    };
+    match equivalent {
+        Some((item, known)) => known.target(path, &actual, item),
+        None if actual == *pointer => Ok(Check::Same),
+        None => Ok(Check::Different),
+    }
+}
+
+fn read_strm(root: &Root, path: &Path, len: u64) -> io::Result<Option<String>> {
+    if len > MAX_STRM_BYTES {
+        return Ok(None);
+    }
+    match root.read_to_string(path, MAX_STRM_BYTES) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Removes `f` if it still holds the pointer it was found with; whether it did. `f` lies
@@ -3077,12 +3946,80 @@ pub(crate) fn unlink(f: &Found, folders: &[PathBuf]) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Writes `pointer` at `path`, replacing what is there.
-fn put(root: &Root, path: &Path, pointer: &Pointer, owner: (u32, u32)) -> io::Result<()> {
+fn put(
+    root: &Root,
+    path: &Path,
+    pointer: &Pointer,
+    owner: (u32, u32),
+    publish: Publish,
+) -> io::Result<()> {
     match pointer {
-        Pointer::Link(text) => root.link(path, text, owner),
-        Pointer::Strm(text) => root.write(path, text.as_bytes(), owner),
+        Pointer::Link(text) => root.link(path, text, owner, publish),
+        Pointer::Strm(text) => root.write_with(path, text.as_bytes(), owner, None, publish),
     }
+}
+
+/// Only the final publication can decide who got a missing name. Recheck the
+/// winner on a collision, just as for an entry found after a restart.
+fn publish(
+    root: &Root,
+    path: &Path,
+    to: &Pointer,
+    item: ItemId,
+    known: &Known,
+    owner: (u32, u32),
+) -> io::Result<Step> {
+    let mut existing = destination(root, path, to, item, known)?;
+    if existing == Check::Missing {
+        // A restart can change the mount, public URL or signing key. Leave
+        // the intact source for the walk instead of publishing a stale target.
+        if !known.target(path, to, item)?.matches() {
+            return Ok(Step::Stopped(None));
+        }
+        let create = || put(root, path, to, owner, Publish::Create);
+        #[cfg(test)]
+        let result = stall::fail_point(path, create);
+        #[cfg(not(test))]
+        let result = create();
+        match result {
+            Ok(()) => return Ok(Step::Ready),
+            Err(e) if crate::confined::landed(&e) => return Ok(Step::Held(e.to_string())),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                existing = destination(root, path, to, item, known)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    match existing {
+        Check::Different => Ok(Step::Stopped(Some(format!(
+            "{} already exists with different contents. Check both paths and run Check library.",
+            path.display()
+        )))),
+        Check::Missing => Ok(Step::conflict(path, "the target disappeared")),
+        Check::Same | Check::Retiring(_) => Ok(match sync_target(root, path, to) {
+            Ok(_) => Step::Ready,
+            Err(error) => Step::Held(error.to_string()),
+        }),
+    }
+}
+
+/// An earlier publication, or a competing writer, may not have synced the
+/// STRM or its directory. Sync both before the source goes.
+fn sync_target(
+    root: &Root,
+    path: &Path,
+    to: &Pointer,
+) -> io::Result<Option<crate::confined::SyncedFile>> {
+    let synced = (!to.is_link()).then(|| root.sync_file(path)).transpose()?;
+    sync_folder(root, path)?;
+    Ok(synced)
+}
+
+fn sync_folder(root: &Root, path: &Path) -> io::Result<()> {
+    let sync = || root.sync(path);
+    #[cfg(test)]
+    let sync = || stall::sync_point(path, sync);
+    sync()
 }
 
 /// The folders our pointers live in: the library folders and the completed STRM directory.
@@ -3106,24 +4043,119 @@ struct Kept {
 }
 
 impl Kept {
-    fn add(&mut self, other: Self) {
-        self.files += other.files;
-        self.reason = self.reason.take().or(other.reason);
+    fn record(&mut self, reason: impl FnOnce() -> String) {
+        self.files += 1;
+        self.reason.get_or_insert_with(reason);
     }
 }
 
-/// What the write step of a conversion found.
-enum Write {
-    /// The target holds the new pointer.
-    Done,
-    /// The source holds something other than the pointer the conversion started from.
-    SourceChanged,
-    /// The source is not there.
-    SourceGone,
-    /// The target is in place, but writing it failed after that (its folder's sync).
-    Published(String),
-    /// The target holds something that is not ours.
-    Taken(String),
+/// State shared by journal recovery, folder walks and late imports in one pass.
+struct Pass {
+    folders: Arc<[PathBuf]>,
+    library_dirs: Vec<config::LibraryDir>,
+    known: Arc<Known>,
+    arr_files: ArrFiles,
+    kept: Kept,
+    /// Neither end of an unresolved or conflicting move may be converted
+    /// again by a later walk in this pass.
+    blocked: HashSet<PathBuf>,
+}
+
+impl Pass {
+    fn new(settings: &Settings, known: Known) -> Self {
+        Self {
+            folders: folders(settings).into(),
+            library_dirs: settings.imports.library_dirs.clone(),
+            known: Arc::new(known),
+            arr_files: ArrFiles::default(),
+            kept: Kept::default(),
+            blocked: HashSet::new(),
+        }
+    }
+
+    fn block(&mut self, c: &Conversion) {
+        self.blocked.insert(PathBuf::from(&c.source));
+        self.blocked.insert(PathBuf::from(&c.target));
+    }
+
+    /// Whether the journaled target plays now: a STRM under the public URL and
+    /// keys `/view` accepts now, not those the pass started with.
+    async fn plays_now(
+        &self,
+        gates: &Gates,
+        c: &Conversion,
+        dav: &Arc<WebDav>,
+        handoff: &Arc<handoff::Writer>,
+    ) -> Result<Check, Gated> {
+        let target = PathBuf::from(&c.target);
+        let folder = folder_of(&self.folders, &target);
+        let folders = Arc::clone(&self.folders);
+        let known = Arc::clone(&self.known);
+        let (dav, handoff) = (Arc::clone(dav), Arc::clone(handoff));
+        let (to, item) = (Pointer::new(c.to_link, c.written.clone()), c.item);
+        gates
+            .run(&folder, move |_| {
+                let root = Root::below(&folders, &target)?;
+                if to.is_link() {
+                    destination(&root, &target, &to, item, &known)
+                } else {
+                    let url = || handoff.public_url();
+                    plays_now(&root, &target, &to, item, &dav, url, &known)
+                }
+            })
+            .await
+    }
+
+    /// A replacement can still use an old key or C#'s earlier form, even for another
+    /// item or URL. A symlink hides the signature, so keep the row without following it.
+    async fn retiring_signature(
+        &self,
+        gates: &Gates,
+        path: &Path,
+    ) -> Result<Option<Retiring>, Gated> {
+        let folder = folder_of(&self.folders, path);
+        let folders = Arc::clone(&self.folders);
+        let known = Arc::clone(&self.known);
+        let path = path.to_owned();
+        gates
+            .run(&folder, move |_| {
+                let root = Root::below(&folders, &path)?;
+                let len = match root.entry(&path)? {
+                    Some(Entry::Link) => return Err(io::Error::other("the STRM is a symlink")),
+                    Some(Entry::File(len)) => len,
+                    None | Some(Entry::Other) => return Ok(None),
+                };
+                Ok(read_strm(&root, &path, len)?
+                    .and_then(|text| strm_item(&text, &known))
+                    .and_then(|(_, legacy, index)| {
+                        let key = (index != 0).then_some(index);
+                        (key.is_some() || legacy).then_some(Retiring { key, legacy })
+                    }))
+            })
+            .await
+    }
+}
+
+enum Step {
+    Ready,
+    Retain(Retiring),
+    /// Close the row. A move superseded before publication needs no warning.
+    Stopped(Option<String>),
+    /// Keep the row for retry, including when a published name may be unsynced.
+    Held(String),
+}
+
+impl Step {
+    fn conflict(target: &Path, reason: &str) -> Self {
+        Self::Stopped(Some(Self::conflict_reason(target, reason)))
+    }
+
+    fn conflict_reason(target: &Path, reason: &str) -> String {
+        format!(
+            "Could not finish the move to {} because {reason}. Check both paths and run Check library.",
+            target.display()
+        )
+    }
 }
 
 /// What a walk found, and the links and STRMs it could not read.
@@ -3331,11 +4363,14 @@ pub async fn get_library(State(admin): State<Arc<Admin>>) -> Result<Json<Library
     responses((status = 200, body = LibraryView), (status = 400, body = ApiError)))]
 pub async fn post_library_preview(
     State(admin): State<Arc<Admin>>,
-    Json(req): Json<PreviewRequest>,
+    Json(mut req): Json<PreviewRequest>,
 ) -> Result<Json<LibraryView>, Fail> {
     let mut next = admin.config.read().await.settings().clone();
     req.apply(&mut next, req.new_key.then_some("x"));
     next.validate_in(admin.live.default_cache_dir())?;
+    if req.public_url.is_some() {
+        req.public_url = Some(next.network.public_url);
+    }
     admin.library.request_preview(req);
     Ok(Json(admin.library.view().await?))
 }
@@ -3598,6 +4633,68 @@ mod tests {
             resolve_link(&link, "../old/1", &mounts).unwrap(),
             fs::canonicalize(real).unwrap().join("nested/old/1")
         );
+        let item = ItemId::new();
+        let ids = item.ids_path();
+        let mounted = mount.join(&ids);
+        fs::create_dir_all(mounted.parent().unwrap()).unwrap();
+        fs::write(mounted, "").unwrap();
+        std::os::unix::fs::symlink(format!("../../old/{ids}"), &link).unwrap();
+        let root = Root::open(&alias.join("library")).unwrap();
+        let mut known = Known {
+            mount_dir: mount.display().to_string(),
+            mount_dirs: mounts.into(),
+            ..Known::default()
+        };
+        let expected = Pointer::Link(format!("{}/{ids}", mount.display()));
+        assert_eq!(
+            destination(&root, &link, &expected, item, &known).unwrap(),
+            Check::Same
+        );
+        known.mount_dir = alias.join("new").display().to_string();
+        let journal = Pointer::Link(format!("../../old/{ids}"));
+        assert_eq!(
+            destination(&root, &link, &journal, item, &known).unwrap(),
+            Check::Different
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn relative_links_from_a_real_library_match_an_aliased_mount() {
+        let dir = fs::canonicalize(temp()).unwrap();
+        fs::create_dir_all(dir.join("lib")).unwrap();
+        fs::create_dir_all(dir.join("physical")).unwrap();
+        std::os::unix::fs::symlink(dir.join("physical"), dir.join("mnt")).unwrap();
+        let mount = dir.join("mnt");
+        let mounts = [mount.display().to_string()];
+        let link = dir.join("lib/a.mkv");
+        assert_eq!(
+            resolve_link(&link, "../physical/.ids/1", &mounts).unwrap(),
+            mount.join(".ids/1")
+        );
+        // A link outside every mount keeps its physical path.
+        assert_eq!(
+            resolve_link(&link, "../old/.ids/1", &mounts).unwrap(),
+            dir.join("old/.ids/1")
+        );
+
+        let item = ItemId::new();
+        let ids = item.ids_path();
+        let mounted = dir.join("physical").join(&ids);
+        fs::create_dir_all(mounted.parent().unwrap()).unwrap();
+        fs::write(mounted, "").unwrap();
+        std::os::unix::fs::symlink(format!("../physical/{ids}"), &link).unwrap();
+        let root = Root::open(&dir.join("lib")).unwrap();
+        let known = Known {
+            mount_dir: mount.display().to_string(),
+            mount_dirs: mounts.into(),
+            ..Known::default()
+        };
+        let expected = Pointer::Link(format!("{}/{ids}", mount.display()));
+        assert_eq!(
+            destination(&root, &link, &expected, item, &known).unwrap(),
+            Check::Same
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3624,9 +4721,9 @@ mod tests {
         let item = ItemId::new();
         let known = Known {
             mount_dirs: vec!["/mnt/old".to_owned(), "/mnt/new".to_owned()],
-            keys: vec!["key".to_owned()],
+            keys: vec![Uuid::new_v4().simple().to_string()],
             legacy: true,
-            skip: Vec::new(),
+            ..Known::default()
         };
         let ids = item.ids_path();
         let link = |name: &str, text: &str| {
@@ -3656,19 +4753,149 @@ mod tests {
         );
         assert_eq!(check(&link("c.mkv", &format!("/elsewhere/{ids}"))), None);
         let url = |key: &str| format!("http://h/view/{ids}?downloadKey={key}&extension=mkv");
-        let hmac = infinidysk_webdav::strm_key("key", &ids);
-        let legacy = infinidysk_webdav::legacy_strm_key("key", &ids);
+        let signing_key = &known.keys[0];
+        let hmac = infinidysk_webdav::strm_key(signing_key, &ids);
+        let legacy = infinidysk_webdav::legacy_strm_key(signing_key, &ids);
         assert_eq!(check(&file("d.strm", &url(&hmac))), Some((item, false)));
         assert_eq!(check(&file("e.strm", &url(&legacy))), Some((item, true)));
         assert_eq!(check(&file("f.strm", &url("forged"))), None);
         assert_eq!(check(&file("g.strm", &"x".repeat(9000))), None);
         assert_eq!(
-            rekey(&url(&legacy), "key").len(),
+            rekey(&url(&legacy), signing_key).len(),
             url(&legacy).len(),
             "a rewritten earlier-form STRM keeps its size"
         );
-        assert_eq!(rekey(&url(&legacy), "key"), url(&hmac));
+        assert_eq!(rekey(&url(&legacy), signing_key), url(&hmac));
+        // A field spelled with encoding is rewritten in the plain spelling.
+        let encoded = format!("%{:02X}{}", legacy.as_bytes()[0], &legacy[1..]);
+        let spelled = format!("http://h/view/{ids}?download%4Bey={encoded}&extension=mkv");
+        assert_eq!(check(&file("h.strm", &spelled)), Some((item, true)));
+        assert_eq!(rekey(&spelled, signing_key), url(&hmac));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_link_into_a_former_mount_does_not_play() {
+        let dir = temp();
+        let item = ItemId::new();
+        let known = Known {
+            mount_dir: "/mnt/new".to_owned(),
+            mount_dirs: vec!["/mnt/old".to_owned(), "/mnt/new".to_owned()],
+            ..Known::default()
+        };
+        let path = dir.join("a.mkv");
+        let ids = item.ids_path();
+        std::os::unix::fs::symlink(format!("/mnt/old/{ids}"), &path).unwrap();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        assert_eq!(classify(&path, &meta, &known).unwrap().unwrap().item, item);
+        let root = Root::open(&dir).unwrap();
+        let expected = Pointer::Link(format!("/mnt/new/{ids}"));
+        assert_eq!(
+            destination(&root, &path, &expected, item, &known).unwrap(),
+            Check::Different
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_target_signed_with_a_revoked_key_does_not_match() {
+        let dir = temp();
+        let item = ItemId::new();
+        let ids = item.ids_path();
+        let previous = Uuid::new_v4().simple().to_string();
+        let current = Uuid::new_v4().simple().to_string();
+        let signature = infinidysk_webdav::strm_key(&previous, &ids);
+        let known = |keys: &[&str]| Known {
+            public_url: "http://h".to_owned(),
+            mount_dirs: vec!["/mnt".to_owned()],
+            keys: keys.iter().map(|&k| k.to_owned()).collect(),
+            ..Known::default()
+        };
+        let path = dir.join("a.strm");
+        let written = format!("http://h/view/{ids}?downloadKey={signature}&extension=mkv");
+        fs::write(&path, &written).unwrap();
+        let root = Root::below(std::slice::from_ref(&dir), &path).unwrap();
+        let pointer = Pointer::Strm(written);
+        let check =
+            |keys: &[&str]| destination(&root, &path, &pointer, item, &known(keys)).unwrap();
+        assert_eq!(check(&[&previous]), Check::Same);
+        assert_eq!(
+            check(&[&current, &previous]),
+            Check::Retiring(Retiring {
+                key: Some(1),
+                legacy: false,
+            })
+        );
+        let mut moved = known(&[&previous]);
+        moved.public_url = "http://h/new".into();
+        assert_eq!(
+            destination(&root, &path, &pointer, item, &moved).unwrap(),
+            Check::Different
+        );
+        assert_eq!(
+            check(&[&current]),
+            Check::Different,
+            "the journal's bytes alone do not make a revoked target usable"
+        );
+        assert_eq!(
+            holds(&root, &path, &pointer).unwrap(),
+            Some(true),
+            "a source is still matched by its exact text"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_key_in_the_url_fragment_does_not_sign_a_strm() {
+        let item = ItemId::new();
+        let ids = item.ids_path();
+        let key = Uuid::new_v4().simple().to_string();
+        let signature = infinidysk_webdav::strm_key(&key, &ids);
+        let known = Known {
+            public_url: "http://h".to_owned(),
+            keys: vec![key],
+            ..Known::default()
+        };
+        let query = format!("http://h/view/{ids}?downloadKey={signature}&extension=mkv");
+        assert_eq!(strm_item(&query, &known), Some((item, false, 0)));
+        // A player never sends the fragment, so `/view` would get no key.
+        let fragment = format!("http://h/view/{ids}?extension=mkv#downloadKey={signature}");
+        assert_eq!(strm_item(&fragment, &known), None);
+    }
+
+    #[test]
+    fn a_strm_query_view_refuses_does_not_parse() {
+        let item = ItemId::new();
+        let ids = item.ids_path();
+        let url = |query: &str| format!("http://h/view/{ids}?{query}");
+        let parsed = |query: &str| {
+            parse_strm(&url(query)).map(|u| (u.item, u.ids.to_owned(), u.key.into_owned()))
+        };
+        assert_eq!(
+            parsed("downloadKey=a&player=p&extension=mkv"),
+            Some((item, ids.clone(), "a".to_owned()))
+        );
+        // `/view` decodes each name and value, so these play under key `ab`.
+        for query in [
+            "download%4Bey=ab",
+            "downloadKey=%61b",
+            "x=1&download%4bey=a%62",
+        ] {
+            assert_eq!(
+                parsed(query),
+                Some((item, ids.clone(), "ab".to_owned())),
+                "{query}"
+            );
+        }
+        // `/view` refuses a repeated field before it checks the key.
+        for query in [
+            "downloadKey=a&downloadKey=b",
+            "downloadKey=a&download%4Bey=a",
+            "downloadKey=a&player=p&player=q",
+            "downloadKey=a&token=t&token=t",
+        ] {
+            assert_eq!(parse_strm(&url(query)), None, "{query}");
+        }
     }
 
     #[test]
@@ -3793,7 +5020,7 @@ mod tests {
             mount_dirs: vec!["/mnt".to_owned()],
             keys: vec!["key".to_owned()],
             legacy: true,
-            skip: Vec::new(),
+            ..Known::default()
         };
         let gates = Gates::new(gate::STALL);
         let root = library.display().to_string();
