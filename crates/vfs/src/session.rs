@@ -946,12 +946,14 @@ mod tests {
         };
         let mut first = open(Delivery::WebDav);
         assert_eq!(first.read_chunk(1).await.unwrap().unwrap()[0], 1);
-        assert!(first.session.as_ref().unwrap().last_served.is_some());
-        first.session.as_mut().unwrap().last_served = Some(start - Duration::from_secs(1));
+        let earlier = first.session.as_ref().unwrap().last_served.unwrap();
         let mut second = open(Delivery::Fuse);
         second.seek(SeekFrom::Start(1)).await.unwrap();
         assert_eq!(second.read_u8().await.unwrap(), 2);
-        let latest = second.session.as_ref().unwrap().last_served.unwrap();
+        // Model distinct read times even on a coarse monotonic clock.
+        let served = second.session.as_ref().unwrap().last_served.unwrap();
+        let latest = served.max(earlier + Duration::from_secs(1));
+        second.session.as_mut().unwrap().last_served = Some(latest);
         assert_eq!(second.read(&mut [0]).await.unwrap(), 0);
         assert_eq!(second.session.as_ref().unwrap().last_served, Some(latest));
         drop(second);
@@ -972,11 +974,12 @@ mod tests {
         }
         assert!(sessions.take_ended().iter().all(|entry| entry.item != item));
         let tick = Duration::from_nanos(1);
+        let before_expiry = latest + READ_HOLD.checked_sub(tick).unwrap();
         assert_eq!(
-            sessions.repair_delay_at(item, true, latest + READ_HOLD - tick),
+            sessions.repair_delay_at(item, true, before_expiry),
             Some(tick)
         );
-        assert_eq!(delay(latest + READ_HOLD - tick), Some(tick));
+        assert_eq!(delay(before_expiry), Some(tick));
         assert_eq!(delay(latest + READ_HOLD), None);
         assert_eq!(delay(latest + READ_HOLD * 2), None);
         assert!(sessions.lock().playback.recent.is_empty());
