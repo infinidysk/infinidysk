@@ -533,8 +533,8 @@ fn backing_paths<'a>(
     for line in table.lines() {
         let mut fields = line.split(' ');
         let device = fields.nth(2).ok_or_else(invalid)?;
-        let root = fields.next().ok_or_else(invalid)?;
-        let point = unescape(fields.next().ok_or_else(invalid)?);
+        let root = fields.next().ok_or_else(invalid)?.as_bytes();
+        let point = unescape(fields.next().ok_or_else(invalid)?.as_bytes());
         // An image directory (even on a read-only root) cannot identify the
         // original export. Check the exact mount's flags, not the superblock.
         if require_read_only_mount && point == dir {
