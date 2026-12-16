@@ -1896,6 +1896,7 @@ impl Library {
         let folders = Arc::clone(&pass.folders);
         let known = Arc::clone(&pass.known);
         let dav = Arc::clone(&self.parts.dav);
+        let mount = self.parts.mount_dir.trim_end_matches('/').to_owned();
         let folder = folder_of(&folders, &source);
         self.gates
             .run(&folder, move |_| {
@@ -1944,19 +1945,27 @@ impl Library {
                 // ponytail: no lock is held across the unlink, because a hung
                 // folder would then block `/view` or revocation; a revocation
                 // between this check and the unlink still wins the race.
+                // A link plays only through the mount that runs now: a link into a
+                // former mount names the same item but no longer opens.
                 let plays = || {
-                    io::Result::Ok(
-                        to.is_link() || plays_now(&root, &target, &to, item, &dav, &known)?,
-                    )
+                    if to.is_link() {
+                        links_into(&root, &target, item, &mount)
+                    } else {
+                        plays_now(&root, &target, &to, item, &dav, &known)
+                    }
+                };
+                let unplayable = if to.is_link() {
+                    "the target link does not lead into the current mount"
+                } else {
+                    "the target's STRM key is no longer accepted"
                 };
                 match original {
                     Some(true) if source_owned => {
                         Ok(Step::conflict(&target, "an Arr still owns the source"))
                     }
-                    Some(true) if state == MOVED && !plays()? => Ok(Step::conflict(
-                        &target,
-                        "the target's STRM key is no longer accepted",
-                    )),
+                    Some(true) if state == MOVED && !plays()? => {
+                        Ok(Step::conflict(&target, unplayable))
+                    }
                     Some(true) => {
                         if state == MOVED {
                             root.remove(&source, usize::MAX)?;
@@ -1964,10 +1973,10 @@ impl Library {
                         Ok(Step::Ready)
                     }
                     // Closing the row drops its retry record, so the target must
-                    // still play under the keys `/view` accepts now.
+                    // still play under the keys and mount `/view` and FUSE serve now.
                     None if may_have_removed && !plays()? => Ok(Step::Held(Step::conflict_reason(
                         &target,
-                        "the source is gone and the target's STRM key is no longer accepted",
+                        &format!("the source is gone and {unplayable}"),
                     ))),
                     None if may_have_removed => Ok(Step::Ready),
                     None => Ok(Step::conflict(&target, "the source disappeared")),
@@ -3191,6 +3200,25 @@ fn plays_now(
     Ok(destination(root, path, pointer, item, &live)?.matches())
 }
 
+/// Whether the link at `path` leads to `item` in the `.ids` folder of `mount`, the
+/// mount that runs now. Relative links count by where they resolve.
+fn links_into(root: &Root, path: &Path, item: ItemId, mount: &str) -> io::Result<bool> {
+    if root.entry(path)? != Some(Entry::Link) {
+        return Ok(false);
+    }
+    let read = root.read_link(path)?;
+    let Some(text) = read.to_str() else {
+        return Ok(false);
+    };
+    let mounts = [mount.to_owned()];
+    let resolved = resolve_link(path, text, &mounts)?;
+    let known = Known {
+        mount_dirs: mounts.into(),
+        ..Known::default()
+    };
+    Ok(link_item(&resolved, &known) == Some(item))
+}
+
 /// Whether `path` still holds the exact pointer. A missing path returns `None`.
 fn holds(root: &Root, path: &Path, pointer: &Pointer) -> io::Result<Option<bool>> {
     let check = check_pointer(root, path, pointer, None)?;
@@ -3944,6 +3972,44 @@ mod tests {
             "a rewritten earlier-form STRM keeps its size"
         );
         assert_eq!(rekey(&url(&legacy), "key"), url(&hmac));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_link_into_a_former_mount_does_not_play() {
+        let dir = temp();
+        let library = dir.join("library");
+        fs::create_dir_all(&library).unwrap();
+        let (old, new) = (dir.join("old"), dir.join("new"));
+        let item = ItemId::new();
+        let ids = item.ids_path();
+        let link = |name: &str, text: String| {
+            let path = library.join(name);
+            std::os::unix::fs::symlink(text, &path).unwrap();
+            path
+        };
+        let root = Root::open(&library).unwrap();
+        let mount = new.display().to_string();
+        let plays = |path: &Path| links_into(&root, path, item, &mount).unwrap();
+        let known = Known {
+            mount_dirs: vec![old.display().to_string(), mount.clone()],
+            ..Known::default()
+        };
+        let stale = link("a.mkv", format!("{}/{ids}", old.display()));
+        let expected = Pointer::Link(format!("{mount}/{ids}"));
+        assert!(
+            destination(&root, &stale, &expected, item, &known).unwrap() == Check::Same,
+            "recovery still recognizes the former mount's link as the same item"
+        );
+        assert!(!plays(&stale), "the former mount no longer serves it");
+        assert!(plays(&link("b.mkv", format!("{mount}/{ids}"))));
+        assert!(plays(&link("c.mkv", format!("../new/{ids}"))));
+        assert!(!plays(&link("d.mkv", format!("../old/{ids}"))));
+        assert!(!plays(&link(
+            "e.mkv",
+            format!("{mount}/{}", ItemId::new().ids_path())
+        )));
+        assert!(!plays(&library.join("missing.mkv")));
         fs::remove_dir_all(dir).unwrap();
     }
 
