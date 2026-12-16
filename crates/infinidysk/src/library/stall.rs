@@ -773,13 +773,10 @@ async fn replay_keeps_the_source_when_the_target_disappeared_or_changed() {
             let item = f.link(&source);
             let original = std::fs::read_link(&source).unwrap();
             let written = super::Target::of(&settings).strm(item, "a.mkv");
+            // It even names the same item, but the key is foreign.
+            let foreign = format!("http://x/view/{}?downloadKey=other", item.ids_path());
             if replaced {
-                // It even names the same item, but the key is foreign.
-                std::fs::write(
-                    &target,
-                    format!("http://x/view/{}?downloadKey=other", item.ids_path()),
-                )
-                .unwrap();
+                std::fs::write(&target, &foreign).unwrap();
             }
             f.db.put_conversion(&Conversion {
                 source: source.display().to_string(),
@@ -802,7 +799,12 @@ async fn replay_keeps_the_source_when_the_target_disappeared_or_changed() {
                     .await;
                 assert!(matches!(result, Ok(false)));
                 assert_eq!(std::fs::read_link(&source).unwrap(), original);
-                assert_eq!(target.exists(), replaced);
+                if replaced {
+                    // Replay must not overwrite the foreign STRM.
+                    assert_eq!(std::fs::read_to_string(&target).unwrap(), foreign);
+                } else {
+                    assert!(!target.exists());
+                }
                 assert_eq!(f.db.conversions().await.unwrap().len(), 0);
             }
         }
