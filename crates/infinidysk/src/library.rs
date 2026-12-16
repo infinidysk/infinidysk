@@ -2084,7 +2084,7 @@ impl Library {
                             &to,
                             item,
                             &dav,
-                            handoff.public_url(),
+                            || handoff.public_url(),
                             &known,
                         )
                     }
@@ -3498,7 +3498,7 @@ impl Check {
 }
 
 /// Whether `/view` accepts the STRM at `path` now, without counting a use.
-/// `public_url` is the one the settings hold now, not the one the pass started with.
+/// `public_url` reads the one the settings hold now, not the one the pass started with.
 /// A replaced key that signs it is returned as its index in `pass`, the keys the
 /// pass started with; a key `pass` does not hold counts as not accepted.
 fn plays_now(
@@ -3507,9 +3507,15 @@ fn plays_now(
     pointer: &Pointer,
     item: ItemId,
     dav: &WebDav,
-    public_url: String,
+    public_url: impl FnOnce() -> String,
     pass: &Known,
 ) -> io::Result<Check> {
+    // Read the target first. A settings save can finish while a slow folder
+    // reads, so take the playback settings only once the bytes are in hand.
+    let actual = match read_pointer(root, path, pointer).map_err(|e| target_error(path, &e))? {
+        Ok(actual) => actual,
+        Err(check) => return Ok(check),
+    };
     let live = {
         let access = dav.access.read().unwrap_or_else(PoisonError::into_inner);
         // `/view` refuses every STRM without a current key.
@@ -3517,7 +3523,7 @@ fn plays_now(
             return Ok(Check::Different);
         };
         Known {
-            public_url,
+            public_url: public_url(),
             keys: std::iter::once(current)
                 .chain(access.previous_strm.iter().map(|(k, _)| k.clone()))
                 .collect(),
@@ -3525,14 +3531,19 @@ fn plays_now(
             ..Known::default()
         }
     };
-    Ok(match destination(root, path, pointer, item, &live)? {
-        Check::PreviousKey(index) => pass
-            .keys
-            .iter()
-            .position(|k| *k == live.keys[index])
-            .map_or(Check::Different, Check::PreviousKey),
-        check => check,
-    })
+    Ok(
+        match live
+            .target(path, &actual, item)
+            .map_err(|e| target_error(path, &e))?
+        {
+            Check::PreviousKey(index) => pass
+                .keys
+                .iter()
+                .position(|k| *k == live.keys[index])
+                .map_or(Check::Different, Check::PreviousKey),
+            check => check,
+        },
+    )
 }
 
 /// Whether `path` still holds the exact pointer. A missing path returns `None`.
@@ -3550,8 +3561,30 @@ fn destination(
     item: ItemId,
     known: &Known,
 ) -> io::Result<Check> {
-    check_pointer(root, path, pointer, Some((item, known)))
-        .map_err(|e| io::Error::new(e.kind(), format!("checking target {}: {e}", path.display())))
+    check_pointer(root, path, pointer, Some((item, known))).map_err(|e| target_error(path, &e))
+}
+
+fn target_error(path: &Path, e: &io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("checking target {}: {e}", path.display()))
+}
+
+/// What `path` holds, read as the kind of `pointer`, or the check a missing
+/// path or another kind of entry settles.
+fn read_pointer(root: &Root, path: &Path, pointer: &Pointer) -> io::Result<Result<Pointer, Check>> {
+    let Some(entry) = root.entry(path)? else {
+        return Ok(Err(Check::Missing));
+    };
+    Ok(match (pointer, entry) {
+        (Pointer::Link(_), Entry::Link) => match root.read_link(path)?.into_string() {
+            Ok(text) => Ok(Pointer::Link(text)),
+            Err(_) => Err(Check::Different),
+        },
+        (Pointer::Strm(_), Entry::File(len)) => match read_strm(root, path, len)? {
+            Some(text) => Ok(Pointer::Strm(text)),
+            None => Err(Check::Different),
+        },
+        _ => Err(Check::Different),
+    })
 }
 
 fn check_pointer(
@@ -3560,23 +3593,9 @@ fn check_pointer(
     pointer: &Pointer,
     equivalent: Option<(ItemId, &Known)>,
 ) -> io::Result<Check> {
-    let Some(entry) = root.entry(path)? else {
-        return Ok(Check::Missing);
-    };
-    let actual = match (pointer, entry) {
-        (Pointer::Link(_), Entry::Link) => {
-            let Ok(text) = root.read_link(path)?.into_string() else {
-                return Ok(Check::Different);
-            };
-            Pointer::Link(text)
-        }
-        (Pointer::Strm(_), Entry::File(len)) => {
-            let Some(text) = read_strm(root, path, len)? else {
-                return Ok(Check::Different);
-            };
-            Pointer::Strm(text)
-        }
-        _ => return Ok(Check::Different),
+    let actual = match read_pointer(root, path, pointer)? {
+        Ok(actual) => actual,
+        Err(check) => return Ok(check),
     };
     match equivalent {
         Some((item, known)) => known.target(path, &actual, item),

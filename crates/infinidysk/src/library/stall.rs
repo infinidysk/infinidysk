@@ -2145,7 +2145,7 @@ async fn the_live_check_names_the_key_that_signs_the_target() {
             &pointer,
             item,
             &f.library.parts.dav,
-            url,
+            || url,
             &pass,
         )
         .unwrap()
@@ -2177,7 +2177,7 @@ async fn the_live_check_names_the_key_that_signs_the_target() {
             &current,
             item,
             &f.library.parts.dav,
-            url,
+            || url,
             &pass
         )
         .unwrap()
