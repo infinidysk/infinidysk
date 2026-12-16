@@ -341,12 +341,17 @@ impl Discovery {
             );
         }
         let _writing = db.write_permit().await;
+        let mut followed = 0;
         for &(i, id) in &moves {
-            db.refile_owner(arr.id, &owners[i], id)
+            if db
+                .refile_owner(arr.id, &owners[i], id)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())?
+            {
+                followed += 1;
+            }
         }
-        Ok(moves.len())
+        Ok(followed)
     }
 
     fn delivered(&self, instance: Uuid, error: Option<String>) {

@@ -24,6 +24,7 @@ mod fold;
 mod health;
 mod history;
 mod items;
+mod library;
 mod maintenance;
 mod media_probe;
 mod replacements;
@@ -751,9 +752,13 @@ async fn exercise(db: &Db) {
     db.record_owner(b, ep.id, None, "/tv2/S/e.mkv", None)
         .await
         .expect("record");
+    db.move_owner(a, ep.id, Some(7), "/tv/S/e.mkv", "/tv/S/e.mkv", true)
+        .await
+        .expect("pending");
     db.rename_owner(a, Some(7), "/tv/S/e.mkv", "/tv/S/f.mkv")
         .await
         .expect("rename");
+    assert!(!db.item_remap_pending(ep.id).await.expect("renamed"));
     let forget = |arr, which| async move { db.forget_owners(arr, &which).await.expect("forget") };
     assert_eq!(forget(a, OwnedFile::Path("/tv/S/e.mkv".into())).await, []);
     let mut owners = db.owner_instances(ep.id).await.expect("query");
@@ -773,7 +778,11 @@ async fn exercise(db: &Db) {
     );
     // An in-place override clears the file id while keeping ownership; a rename or delete
     // under the new id still matches by path.
+    db.move_owner(a, ep.id, Some(7), "/tv/S/f.mkv", "/tv/S/f.mkv", true)
+        .await
+        .expect("pending");
     assert!(db.clear_owner_file(a, 7).await.expect("clear"));
+    assert!(!db.item_remap_pending(ep.id).await.expect("cleared"));
     assert!(
         !db.clear_owner_file(a, 7).await.expect("clear"),
         "nothing left to clear"
@@ -788,12 +797,13 @@ async fn exercise(db: &Db) {
         item: ep.id,
         file_id: None,
         path: "/tv/S/g.mkv".into(),
+        remap_pending: false,
     };
     assert_eq!(
         db.owners(a).await.expect("query"),
         std::slice::from_ref(&cleared)
     );
-    db.refile_owner(a, &cleared, 12).await.expect("refile");
+    assert!(db.refile_owner(a, &cleared, 12).await.expect("refile"));
     // A rename for an unknown id never hijacks an owner that still holds its own id.
     db.rename_owner(a, Some(13), "/tv/S/g.mkv", "/tv/S/h.mkv")
         .await
@@ -822,6 +832,7 @@ async fn exercise(db: &Db) {
         item: ep.id,
         file_id: Some(9),
         path: "/tv/x.mkv".into(),
+        remap_pending: false,
     };
     assert_eq!(
         db.owners(a).await.expect("query"),
@@ -836,7 +847,25 @@ async fn exercise(db: &Db) {
         None,
         "changed since read"
     );
-    db.refile_owner(a, &owner, 10).await.expect("refile");
+    // A conversion's pending owner settles only after its restore, never by a refile.
+    db.move_owner(a, ep.id, Some(9), "/tv/x.mkv", "/tv/x.mkv", true)
+        .await
+        .expect("pending");
+    assert!(db.owners(a).await.expect("owners")[0].remap_pending);
+    assert_eq!(
+        db.forget_owner(a, &owner).await.expect("forget"),
+        None,
+        "a deletion reviewed before the move cannot remove its pending owner"
+    );
+    assert!(
+        !db.refile_owner(a, &owner, 10).await.expect("refile"),
+        "a pending owner waits for its conversion"
+    );
+    assert!(db.item_remap_pending(ep.id).await.expect("still pending"));
+    db.move_owner(a, ep.id, Some(9), "/tv/x.mkv", "/tv/x.mkv", false)
+        .await
+        .expect("settled");
+    assert!(db.refile_owner(a, &owner, 10).await.expect("refile"));
     let owner = ArrOwner {
         file_id: Some(10),
         ..owner
@@ -859,6 +888,7 @@ async fn exercise(db: &Db) {
         item: re.id,
         file_id: Some(11),
         path: "/tv/f.mkv".into(),
+        remap_pending: false,
     };
     db.record_owner(a, re.id, owner.file_id, &owner.path, None)
         .await
@@ -871,6 +901,7 @@ async fn exercise(db: &Db) {
         item: re.id,
         file_id: None,
         path: "/tv2/f.mkv".into(),
+        remap_pending: false,
     };
     db.record_owner(b, re.id, owner.file_id, &owner.path, None)
         .await
@@ -931,6 +962,7 @@ async fn exercise(db: &Db) {
         item: owned.id,
         file_id: Some(12),
         path: "/tv/owned.mkv".into(),
+        remap_pending: false,
     };
     db.record_owner(a, owned.id, owner.file_id, &owner.path, None)
         .await
@@ -1106,6 +1138,7 @@ async fn sqlite_storage_round_trips() {
     let url = format!("sqlite:{}", path.display());
     let db = Db::connect(&url).await.expect("connect");
     exercise(&db).await;
+    library::conversion_rollback(&db, &url).await;
     adoption_during_cleanup_keeps_the_item(&db, &url).await;
     let names = unicode_names(&db).await;
     unicode_names_match(&db, &names).await;
@@ -1168,6 +1201,7 @@ async fn postgres_storage_round_trips() {
     let url = format!("{base}/{name}");
     let db = Db::connect(&url).await.expect("connect");
     exercise(&db).await;
+    library::conversion_rollback(&db, &url).await;
     adoption_during_cleanup_keeps_the_item(&db, &url).await;
     let names = unicode_names(&db).await;
     unicode_names_match(&db, &names).await;
