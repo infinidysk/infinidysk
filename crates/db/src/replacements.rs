@@ -23,6 +23,10 @@ use crate::{
 pub const REPLACEMENT_LIMIT: usize = 3;
 pub const REPLACEMENT_WINDOW_MS: i64 = 14 * DAY_MS;
 
+/// One admission's slots across all media in a search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchReservation(Uuid);
+
 /// Whether a repair may ask an Arr to replace a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Admission {
@@ -32,6 +36,7 @@ pub enum Admission {
         attempt: Uuid,
         new: bool,
         granted: bool,
+        reservation: Option<SearchReservation>,
     },
     /// Some piece of media the file covers had [`REPLACEMENT_LIMIT`] attempts in the
     /// window; the earliest the next one is allowed (Unix ms).
@@ -59,7 +64,10 @@ pub enum RepairStep {
 
 const START_FALLBACK: &str = "UPDATE replacement_attempts \
                    SET awaited = NULL, eligible_from = $2, fallback_pending = $2, \
-                   grab_wait = NULL WHERE id = $1";
+                   grab_wait = NULL, deferred_request = NULL WHERE id = $1";
+
+const END_WAIT: &str = "UPDATE replacement_attempts SET grab_wait = NULL, eligible_from = $2 \
+                        WHERE id = $1 AND grab_wait IS NOT NULL";
 
 /// The form a download id is stored and compared in. The Arr may report the id of one of
 /// our jobs in any form a UUID has, and the import webhook names it hyphenated, so a UUID
@@ -385,6 +393,18 @@ impl Db {
         .await
     }
 
+    /// Playback stopped the repair before either a blocklist or a search
+    /// could reach the Arr. Keep the attempt for the next step.
+    pub async fn release_unsent_search(&self, reservation: SearchReservation) -> Result<(), Error> {
+        let _serial = self.searches.lock().await;
+        on!(self, pool => sqlx::query("DELETE FROM search_reservations WHERE reservation_id = $1")
+            .bind(reservation.0)
+            .execute(pool)
+            .await?
+            .rows_affected());
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)] // See `charge_replacement`.
     async fn admit(
         &self,
@@ -402,6 +422,7 @@ impl Db {
         let since = now.saturating_sub(REPLACEMENT_WINDOW_MS);
         let _serial = self.replacements.lock().await;
         // Always taken after `replacements`, never before it.
+        let reservation = search.then(Uuid::now_v7);
         let _searches = if search {
             Some(self.searches.lock().await)
         } else {
@@ -417,7 +438,7 @@ impl Db {
                 RepairStep::Wait => None,
                 RepairStep::Replace(prior) | RepairStep::Fallback(prior) => prior,
                 RepairStep::Search(attempt) => {
-                    if !crate::reserve_in!(tx, instance, kind, &ids, now) {
+                    if !crate::reserve_in!(tx, instance, kind, &ids, now, reservation) {
                         tx.rollback().await?;
                         return Ok(Admission::SearchLimited);
                     }
@@ -426,7 +447,7 @@ impl Db {
                         return Ok(Admission::Deferred { until });
                     }
                     tx.commit().await?;
-                    return Ok(Admission::Allowed { attempt, new: false, granted: false });
+                    return Ok(Admission::Allowed { attempt, new: false, granted: false, reservation: reservation.map(SearchReservation) });
                 }
             };
             // The continued attempt is the Arr's own, never a grant. One pruned meanwhile
@@ -509,7 +530,7 @@ impl Db {
             if let Some(until) = until {
                 tx.commit().await?;
                 Admission::Capped { until }
-            } else if search && !crate::reserve_in!(tx, instance, kind, &ids, now) {
+            } else if search && !crate::reserve_in!(tx, instance, kind, &ids, now, reservation) {
                 // The grant taken above stays unused.
                 tx.rollback().await?;
                 Admission::SearchLimited
@@ -557,6 +578,8 @@ impl Db {
                 }
                 let marker = match step {
                     RepairStep::Wait => Some("UPDATE replacement_attempts SET grab_wait = $2 WHERE id = $1"),
+                    // The grab can leave history while playback holds the repair.
+                    RepairStep::Replace(_) if search => Some(END_WAIT),
                     RepairStep::Fallback(_) => Some(START_FALLBACK),
                     _ => None,
                 };
@@ -572,7 +595,7 @@ impl Db {
                     Admission::Deferred { until }
                 } else {
                     tx.commit().await?;
-                    Admission::Allowed { attempt, new, granted }
+                    Admission::Allowed { attempt, new, granted, reservation: reservation.map(SearchReservation) }
                 }
             }
         });
@@ -673,30 +696,43 @@ impl Db {
         Ok(())
     }
 
-    /// The accepted request whose wait playback interrupted. Only a known,
-    /// matching download can continue that attempt and its media charges.
+    /// Resume the accepted wait. A search that playback kept visible may
+    /// learn its download on this look. After a reset and recheck only a
+    /// previously known, matching download can use the attempt's charges.
     pub async fn queued_replacement(
         &self,
         item: ItemId,
         instance: Uuid,
         kind: &str,
         requested: i64,
-        download: &str,
+        download: Option<&str>,
     ) -> Result<Option<Uuid>, Error> {
-        if download.trim().is_empty() {
-            return Ok(None);
-        }
-        let sql = "SELECT id FROM replacement_attempts \
-                   WHERE item_id = $1 AND instance_id = $2 AND kind = $3 \
-                   AND requested_at = $4 AND awaited = $5";
-        Ok(on!(self, pool => sqlx::query_scalar(sql)
-            .bind(item.0)
-            .bind(instance)
-            .bind(kind)
-            .bind(requested)
-            .bind(download_key(download))
-            .fetch_optional(pool)
-            .await?))
+        let download = download
+            .filter(|id| !id.trim().is_empty())
+            .map(download_key);
+        let sql = "UPDATE replacement_attempts \
+                   SET awaited = CASE WHEN successor IS NULL THEN $5 ELSE awaited END \
+                   WHERE item_id = $1 AND instance_id = $2 AND kind = $3 AND requested_at = $4 \
+                   AND (awaited = $5 OR (awaited IS NULL AND deferred_request = \
+                       (SELECT repair_request FROM items WHERE id = $1))) RETURNING id";
+        let _serial = self.replacements.lock().await;
+        let attempt = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let attempt: Option<Uuid> = sqlx::query_scalar(sql)
+                .bind(item.0)
+                .bind(instance)
+                .bind(kind)
+                .bind(requested)
+                .bind(download.as_deref())
+                .fetch_optional(&mut *tx)
+                .await?;
+            if let Some(id) = attempt {
+                link_imports!(tx, IMPORTED_FOR, id);
+            }
+            tx.commit().await?;
+            attempt
+        });
+        Ok(attempt)
     }
 
     /// The attempt through Arr `instance` that asked for or tracked `item`'s replacement at
@@ -806,10 +842,7 @@ impl Db {
         let _serial = self.replacements.lock().await;
         on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            sqlx::query(
-                "UPDATE replacement_attempts SET grab_wait = NULL, eligible_from = $2 \
-                 WHERE id = $1 AND grab_wait IS NOT NULL",
-            )
+            sqlx::query(END_WAIT)
             .bind(attempt)
             .bind(now)
             .execute(&mut *tx)

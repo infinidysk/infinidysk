@@ -340,7 +340,7 @@ pub enum ListingChange {
 /// id in `$ids` (a set) at `$now`, as [`Db::reserve_searches`] describes; evaluates to
 /// whether it did. The caller holds the `searches` lock.
 macro_rules! reserve_in {
-    ($tx:expr, $instance:expr, $kind:expr, $ids:expr, $now:expr) => {{
+    ($tx:expr, $instance:expr, $kind:expr, $ids:expr, $now:expr, $reservation:expr) => {{
         sqlx::query("DELETE FROM search_reservations WHERE at_ms <= $1")
             .bind($now.saturating_sub($crate::SEARCH_WINDOW_MS))
             .execute(&mut *$tx)
@@ -361,13 +361,14 @@ macro_rules! reserve_in {
         if room {
             for &id in $ids {
                 sqlx::query(
-                    "INSERT INTO search_reservations (instance_id, kind, media_id, at_ms) \
-                     VALUES ($1, $2, $3, $4)",
+                    "INSERT INTO search_reservations (instance_id, kind, media_id, at_ms, reservation_id) \
+                     VALUES ($1, $2, $3, $4, $5)",
                 )
                 .bind($instance)
                 .bind($kind)
                 .bind(id)
                 .bind($now)
+                .bind($reservation)
                 .execute(&mut *$tx)
                 .await?;
             }
@@ -1160,7 +1161,7 @@ impl Db {
         let _serial = self.searches.lock().await;
         let reserved = on!(self, pool => {
             let mut tx = pool.begin().await?;
-            let reserved = reserve_in!(tx, instance, kind, &ids, now);
+            let reserved = reserve_in!(tx, instance, kind, &ids, now, None::<Uuid>);
             tx.commit().await?;
             reserved
         });

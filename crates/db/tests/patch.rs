@@ -1301,6 +1301,7 @@ async fn additive_migration_keeps_existing_files_and_starts_their_generation_at_
             DROP TABLE replacement_results;
             DROP TABLE replacement_media;
             DROP TABLE replacement_attempts;
+            ALTER TABLE search_reservations DROP COLUMN reservation_id;
             DROP TABLE unlinked_files;
             DROP INDEX items_parent_folded;
             DROP INDEX items_unfolded;
@@ -1730,7 +1731,7 @@ async fn playback_after_a_patch_reset_keeps_the_arr_acknowledgment_once() {
             expected.repair_attempts += 1;
             expected.repair_request += 1;
             assert_eq!(db.health(id).await.unwrap().unwrap().1, expected);
-            let queued = |arr, at, key| db.queued_replacement(id, arr, "episode", at, key);
+            let queued = |arr, at, key| db.queued_replacement(id, arr, "episode", at, Some(key));
             assert_eq!(
                 queued(arr, 3, "QUEUED").await.unwrap(),
                 (!suspect).then_some(attempt)

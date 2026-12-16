@@ -25,6 +25,7 @@ pub(super) async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
             attempt: first,
             new: false,
             granted: false,
+            reservation: None,
         },
         "an unfinished attempt is used again, not counted twice"
     );
@@ -82,6 +83,7 @@ pub(super) async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
             attempt: unfinished,
             new: false,
             granted: false,
+            reservation: None,
         },
         "another Arr's newer attempt does not hide this one's"
     );
@@ -115,6 +117,7 @@ pub(super) async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
         attempt: grant,
         new: false,
         granted: true,
+        reservation: None,
     } = begin(granted, &[1], 23 + W).await.expect("begin")
     else {
         panic!("the grant is used");
@@ -954,6 +957,7 @@ pub(super) async fn replacement_charges(db: &Db) {
             attempt,
             new: false,
             granted: false,
+            reservation: None,
         }
     );
     db.requested_replacement(attempt, 13 * DAY)
@@ -1351,12 +1355,76 @@ async fn deferred_admission(db: &Db) {
             None
         );
     }
-    for _ in 0..infinidysk_db::SEARCH_LIMIT {
+    // A paused blocklist gives back every slot in its pack. A search by
+    // another caller and the resumed search must each keep their own slots.
+    let ids = &[31, 32];
+    let admit = |step| db.admit_repair(&file, arr, "episode", ids, step, || None);
+    let Admission::Allowed {
+        attempt,
+        reservation: Some(held),
+        ..
+    } = admit(RepairStep::Wait).await.expect("wait")
+    else {
+        panic!("the wait has room");
+    };
+    assert_eq!(
+        db.waiting_replacement(file.id, arr)
+            .await
+            .expect("waiting attempt"),
+        Some(attempt)
+    );
+    assert!(
+        db.reserve_searches(arr, "episode", ids, now)
+            .await
+            .expect("other search")
+    );
+    db.release_unsent_search(held).await.expect("release wait");
+    // The grab has disappeared from history. A direct search must end the
+    // abandoned wait so the file it brings can report its health.
+    let Admission::Allowed {
+        attempt: continued, ..
+    } = admit(RepairStep::Replace(None)).await.expect("resume")
+    else {
+        panic!("the same attempt has room");
+    };
+    assert_eq!(continued, attempt);
+    assert_eq!(
+        db.waiting_replacement(file.id, arr)
+            .await
+            .expect("ended wait"),
+        None
+    );
+    db.release_unsent_search(held)
+        .await
+        .expect("already released");
+    for &id in ids {
         assert!(
-            db.reserve_searches(arr, "episode", &[31], now)
+            db.reserve_searches(arr, "episode", &[id], now)
                 .await
-                .expect("room")
+                .expect("last slot")
+        );
+        assert!(
+            !db.reserve_searches(arr, "episode", &[id], now)
+                .await
+                .expect("limit")
         );
     }
+    let imported = ItemId::new();
+    db.link_replacement(
+        arr,
+        "episode",
+        ids,
+        imported,
+        infinidysk_db::now_ms() + 1,
+        "new",
+    )
+    .await
+    .expect("import");
+    assert_eq!(
+        db.replacement_successor(attempt)
+            .await
+            .expect("linked file"),
+        Some(imported)
+    );
     db.delete_item(file.id).await.expect("delete");
 }

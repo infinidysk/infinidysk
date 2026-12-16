@@ -741,7 +741,7 @@ impl Db {
             if let Some((attempt, now)) = replaced {
                 // Its search reached the Arr, so a fallback it started is no longer pending.
                 sqlx::query(
-                    "UPDATE replacement_attempts SET requested_at = $2, fallback_pending = NULL \
+                    "UPDATE replacement_attempts SET requested_at = $2, fallback_pending = NULL, deferred_request = NULL \
                      WHERE id = $1",
                 )
                     .bind(attempt)
@@ -794,6 +794,15 @@ impl Db {
             // returned during the writes. Keep the accepted deadline to resume it.
             let mut hidden = status.state == HealthState::Hidden;
             if from_repair && hidden && let Some(until) = defer_hide() {
+                if let Some((attempt, _)) = replaced {
+                    // Only this uninterrupted repair can learn the download
+                    // of an accepted search that had none when it was sent.
+                    sqlx::query("UPDATE replacement_attempts SET deferred_request = \
+                                 (SELECT repair_request FROM items WHERE id = $2) WHERE id = $1 AND awaited IS NULL")
+                        .bind(attempt)
+                        .bind(id.0)
+                        .execute(&mut *tx).await?;
+                }
                 sqlx::query("UPDATE items SET health_state = $2, next_health_check = $3 WHERE id = $1")
                     .bind(id.0)
                     .bind(HealthState::Repairing as i16)

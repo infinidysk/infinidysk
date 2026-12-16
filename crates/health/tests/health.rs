@@ -2029,12 +2029,15 @@ async fn failed_replacement(scenario: Scenario) {
         // The fallback's download is imported before the delete's reply returns.
         if let Some(db) = in_flight.filter(|_| call == "DELETE /api/v3/episodefile/7") {
             let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
-            let successor = Item::child(
+            let mut successor = Item::child(
                 &content,
                 "fallback.mkv",
                 infinidysk_core::ItemKind::Directory,
             )
             .unwrap();
+            // The loopback call can fit in one clock tick. An import without
+            // a known download must be strictly newer than the fallback.
+            successor.created_at += 1;
             db.insert(std::slice::from_ref(&successor), &[])
                 .await
                 .unwrap();
@@ -2191,16 +2194,21 @@ async fn failed_replacement(scenario: Scenario) {
     let history = Arc::clone(&log);
     let hold = Arc::new(AtomicBool::new(false));
     let playing = Arc::clone(&hold);
+    let pause_after_delete = search_fails == Some(false) && !exhausted;
     let health = Health::new(db.clone(), client(&server), arr, settings)
         .unwrap()
         .with_repair_delay(move |_, _| {
             (playing.load(Ordering::Relaxed)
-                && history
-                    .0
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|call| call.contains("eventType=4")))
+                && if pause_after_delete {
+                    deleted.load(Ordering::Relaxed)
+                } else {
+                    history
+                        .0
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|call| call.contains("eventType=4"))
+                })
             .then_some(Duration::from_mins(1))
         })
         .with_arr_wait(Duration::from_secs(1));
@@ -2407,14 +2415,31 @@ async fn failed_replacement(scenario: Scenario) {
     }
     phase.store(2, Ordering::Relaxed);
     fail_search.store(true, Ordering::Relaxed);
+    if pause_after_delete {
+        // This pause must leave room for both a failed search and its retry.
+        hold.store(true, Ordering::Relaxed);
+        let status = reconcile().await;
+        assert_eq!(status.state, HealthState::Hidden);
+        assert_eq!((count(&delete), count(&search)), (1, 0));
+        assert!(fail_search.load(Ordering::Relaxed));
+        assert!(
+            db.pending_fallback(item.id, uuid::Uuid::nil())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        hold.store(false, Ordering::Relaxed);
+    }
     if matches!(scenario, Scenario::Plain) {
         log.0
             .lock()
             .unwrap()
             .retain(|call| !call.contains("eventType=4"));
         hold.store(true, Ordering::Relaxed);
+        db.request_recheck(item.id, Recheck::User).await.unwrap();
         let status = reconcile().await;
         assert_eq!(status.state, HealthState::Hidden);
+        assert_eq!(status.recheck, Recheck::User);
         assert_eq!(status.hidden_until, hidden.hidden_until);
         assert_eq!((count(&delete), count(&search)), (0, 0));
         assert!(
@@ -2497,7 +2522,12 @@ async fn failed_replacement(scenario: Scenario) {
         } else {
             assert!(status.hidden_until > hidden.hidden_until);
         }
-        // The search reached the Arr; the fallback is done.
+        // The blocklist, failed search and retry all reached the Arr.
+        assert!(
+            !db.reserve_searches(uuid::Uuid::nil(), "episode", &[5], infinidysk_db::now_ms())
+                .await
+                .unwrap()
+        );
         let status = reconcile().await;
         assert_eq!((count(&delete), count(&search)), (1, 1), "{calls:?}");
         assert_eq!(status.state, HealthState::Hidden);
@@ -3588,6 +3618,8 @@ async fn a_refused_manual_repair_retires_its_grant() {
 #[derive(Default)]
 struct QueueGate {
     at: &'static str,
+    no_grab: AtomicBool,
+    queued: Mutex<Vec<&'static str>>,
     playing: AtomicBool,
     arrived: Notify,
     release: Notify,
@@ -3612,12 +3644,26 @@ async fn queue_held(at: &'static str) -> (Log, Arc<QueueGate>, watch::Receiver<V
         if call == "GET /api/v3/command" {
             return Ok(Json(json!([])));
         }
-        // A successful delete left the episode waiting for its search.
-        if gate.at.starts_with("DELETE")
-            && call == "GET /api/v3/episode/5"
-            && log.1.load(Ordering::Relaxed)
+        if gate.no_grab.load(Ordering::Relaxed)
+            && req.uri().query().is_some_and(|q| q.contains("eventType=1"))
         {
-            return Ok(Json(json!({ "episodeFileId": 0 })));
+            return Ok(Json(json!({ "records": [] })));
+        }
+        if log.1.load(Ordering::Relaxed) {
+            let queued = gate.queued.lock().unwrap();
+            if call == "GET /api/v3/episode/5"
+                && (gate.at.starts_with("DELETE") || !queued.is_empty())
+            {
+                return Ok(Json(json!({ "episodeFileId": 0 })));
+            }
+            if call == "GET /api/v3/queue/details" {
+                return Ok(Json(Value::Array(
+                    queued
+                        .iter()
+                        .map(|id| json!({ "downloadId": id }))
+                        .collect(),
+                )));
+            }
         }
         Ok(sonarr(State(log), req).await)
     }
@@ -3684,8 +3730,39 @@ async fn playback_during_an_arr_call_defers_the_next_action_without_replaying_it
         "DELETE /api/v3/episodefile/7",
         "POST /api/v3/command",
     ];
-    for (sent, at) in CALLS.into_iter().enumerate() {
+    // Pause after each call, including a delete without a preceding blocklist
+    // and a search that queues downloads while playback keeps the file visible.
+    for (sent, no_grab, spent, queued) in [
+        (0, false, 0, vec![]),
+        (1, false, 0, vec![]),
+        (2, false, 0, vec![]),
+        (2, true, 0, vec![]),
+        (3, false, 0, vec![]),
+        (3, false, 0, vec!["new"]),
+        (3, false, 2, vec!["new"]),
+        (3, false, 2, vec!["one", "two"]),
+    ] {
+        let at = CALLS[sent];
         let (db, item, health, gate, log, _server) = held_repair_at("range", at).await;
+        let arr = uuid::Uuid::nil();
+        let first = if no_grab { 2 } else { 1 };
+        if no_grab {
+            gate.no_grab.store(true, Ordering::Relaxed);
+            for _ in 1..infinidysk_db::SEARCH_LIMIT {
+                assert!(
+                    db.reserve_searches(arr, "episode", &[5], infinidysk_db::now_ms())
+                        .await
+                        .unwrap()
+                );
+            }
+        }
+        if spent > 0 {
+            let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+            status.repair_attempts = spent;
+            db.set_health(item.id, &status, Recheck::None)
+                .await
+                .unwrap();
+        }
         let mutations = || {
             log.0
                 .lock()
@@ -3716,8 +3793,12 @@ async fn playback_during_an_arr_call_defers_the_next_action_without_replaying_it
                 .contains(&status.next_check.unwrap()),
             "{at}: {status:?}"
         );
-        assert_eq!(status.repair_attempts, i16::from(sent == 3), "{at}");
-        assert_eq!(mutations(), CALLS[1..=sent], "{at}");
+        assert_eq!(status.repair_attempts, spent + i16::from(sent == 3), "{at}");
+        assert_eq!(mutations(), CALLS[first..=sent], "{at}");
+        let deadline = status.hidden_until;
+        let accepted = db.hiding_replacement(item.id, arr, 0).await.unwrap();
+        let known = queued.len() == 1;
+        *gate.queued.lock().unwrap() = queued;
 
         gate.playing.store(false, Ordering::Relaxed);
         status.next_check = Some(0);
@@ -3726,9 +3807,31 @@ async fn playback_during_an_arr_call_defers_the_next_action_without_replaying_it
             .unwrap();
         assert!(health.step().await.unwrap());
         let (_, status) = db.health(item.id).await.unwrap().unwrap();
-        assert_eq!(mutations(), CALLS[1..], "{at}");
+        assert_eq!(mutations(), CALLS[first..], "{at}");
         assert_eq!(status.state, HealthState::Hidden, "{at}: {status:?}");
-        assert_eq!(status.repair_attempts, 1, "{at}");
+        assert_eq!(status.repair_attempts, spent + 1, "{at}");
+        if let Some(deadline) = deadline {
+            assert_eq!(status.hidden_until, Some(deadline));
+            assert_eq!(
+                db.hiding_replacement(item.id, arr, 0).await.unwrap(),
+                accepted
+            );
+            if known {
+                let requested = deadline - 24 * 60 * 60 * 1_000;
+                let queued =
+                    |key| db.queued_replacement(item.id, arr, "episode", requested, Some(key));
+                assert_eq!(queued("other").await.unwrap(), None);
+                assert_eq!(queued("NEW").await.unwrap(), accepted);
+            }
+        }
+        let history = db.item_checks(item.id, 10).await.unwrap();
+        assert_eq!(
+            history
+                .iter()
+                .filter(|c| c.repair == Repair::ReplacementRequested)
+                .count(),
+            1
+        );
     }
 }
 

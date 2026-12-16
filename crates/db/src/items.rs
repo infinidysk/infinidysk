@@ -203,12 +203,16 @@ impl Db {
                     Guarded::LeftState
                 }
                 Some((_, revision)) => {
-                    if let Some((_, check)) = request {
-                        bind_health_check!(sqlx::query(INSERT_HEALTH_CHECK), check)
-                            .execute(&mut *tx).await?;
+                    let mut hold = defer();
+                    if hold.is_none() {
+                        if let Some((_, check)) = request {
+                            bind_health_check!(sqlx::query(INSERT_HEALTH_CHECK), check)
+                                .execute(&mut *tx).await?;
+                        }
+                        delete_subtree!(self, tx, id.0);
+                        hold = defer();
                     }
-                    delete_subtree!(self, tx, id.0);
-                    if let Some(until) = defer() {
+                    if let Some(until) = hold {
                         tx.rollback().await?;
                         self.postpone_health(id, until, revision).await?;
                         return Ok(Guarded::LeftState);
