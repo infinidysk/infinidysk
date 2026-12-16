@@ -1006,8 +1006,9 @@ impl Library {
             );
             changed = true;
         }
-        if changed {
-            self.store(KEYS_KEY, &keys).await;
+        // A failed save keeps the keys `/view` accepts: a later check may still
+        // find a journaled STRM that uses one and keep it from retiring.
+        if changed && self.try_store(KEYS_KEY, &keys).await {
             self.publish_keys(&keys);
         }
         drop(saving);
