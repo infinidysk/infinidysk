@@ -2,6 +2,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use tokio::sync::Notify;
+
 /// Failures counted towards a trip must fall within this window. Exceeds
 /// `(TRIP_FAILURES - 1) * (PROVIDER_TIMEOUT + margin)` so consecutive 30 s
 /// playback or reply-timeout waves accumulate and trip on the third wave.
@@ -30,6 +32,7 @@ pub(crate) enum Outcome {
 pub(crate) struct Breaker {
     state: Mutex<State>,
     next_probe: AtomicU64,
+    changed: Notify,
 }
 
 impl Breaker {
@@ -37,6 +40,7 @@ impl Breaker {
         Self {
             state: Mutex::new(State::closed(INITIAL_COOLDOWN)),
             next_probe: AtomicU64::new(1),
+            changed: Notify::new(),
         }
     }
 
@@ -70,6 +74,16 @@ impl Breaker {
             Some(until) if now >= until && !state.probing => true,
             _ => force,
         }
+    }
+
+    /// Open with cooldown still running (not due for or running a recovery probe).
+    pub(crate) fn in_cooldown(&self) -> bool {
+        let state = self.lock();
+        !state.probing && state.open_until.is_some_and(|until| Instant::now() < until)
+    }
+
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.changed.notified()
     }
 
     /// `None` while open and not probing. `force` admits regardless.
@@ -140,12 +154,18 @@ impl Attempt {
         if self.0.done.swap(true, Ordering::AcqRel) {
             return false;
         }
-        let mut state = self.0.breaker.lock();
-        let is_probe = self
-            .0
-            .probe
-            .is_some_and(|token| state.probing && state.probe_token == token);
-        state.record(outcome, is_probe, Instant::now())
+        let tripped = {
+            let mut state = self.0.breaker.lock();
+            let is_probe = self
+                .0
+                .probe
+                .is_some_and(|token| state.probing && state.probe_token == token);
+            state.record(outcome, is_probe, Instant::now())
+        };
+        if tripped {
+            self.0.breaker.changed.notify_waiters();
+        }
+        tripped
     }
 }
 

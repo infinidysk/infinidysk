@@ -1170,18 +1170,19 @@ impl Connection {
         expect: Option<Expect>,
         replied: impl FnOnce(),
     ) -> Result<Body, Error> {
-        self.read_body_for(Workload::Stream, progress, expect, replied)
+        self.read_body_for(Workload::Stream, progress, expect, |_| replied())
             .await
     }
 
     /// [`read_body_with`](Self::read_body_with), counting the decode buffer under
     /// `workload` so routine health checks stay apart from foreground decodes.
+    /// Passes the unpaced status-line wait duration into `replied`.
     pub(crate) async fn read_body_for(
         &mut self,
         workload: Workload,
         progress: Option<&Progress>,
         expect: Option<Expect>,
-        replied: impl FnOnce(),
+        replied: impl FnOnce(Duration),
     ) -> Result<Body, Error> {
         let requested = self.take_pending()?;
         self.timing = Timing::default();
@@ -1230,7 +1231,7 @@ impl Connection {
             }
             if outcome.replied {
                 if let Some(cb) = replied.take() {
-                    cb();
+                    cb(reply_limit.saturating_sub(line_remaining));
                 }
                 let link = self.link();
                 if link.phase() == Phase::Reply {
