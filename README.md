@@ -136,6 +136,10 @@ The scan accepts old `nzbs/` links only under the Decypharr mount. The new mount
 
 See [Reporting a bug](https://www.infinidysk.com/v2/help/reporting/): the image tag, a support pack from the System page, and for playback problems a read trace. Never post provider passwords or API keys. Release names are not needed; describe the file instead (for example "stored RAR5 episode").
 
+## Contributing
+
+infinidysk does not accept direct pull requests. We gladly welcome bug reports and feature requests — see [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Development
 
 1.x bug fixes go to the `v1` branch; everything else targets `main`. Read [AGENTS.md](AGENTS.md) for the project rules and [DESIGN.md](DESIGN.md) before changing the UI.
