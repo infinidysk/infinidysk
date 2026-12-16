@@ -1593,14 +1593,15 @@ dependencies = [
 
 [[package]]
 name = "infinidysk-fuse"
-version = "0.13.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2a6e51707ea10446c2eccbdf166e2030de0f141436af80c9058b9ff60af3eb1"
+checksum = "e174e4c3c3e97ab6845804ec076ba5b69c653365c0727c9a483941bed174cb89"
 dependencies = [
  "async-notify",
  "bytes",
  "futures-util",
  "libc",
+ "linux-raw-sys",
  "nix",
  "slab",
  "tokio",
@@ -2071,6 +2072,12 @@ dependencies = [
  "pkg-config",
  "vcpkg",
 ]
+
+[[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "litemap"

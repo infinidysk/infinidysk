@@ -309,8 +309,8 @@ async fn mount(
     fs.epoch_times = config.epoch_times;
     fs.max_background = config.max_background;
     let session = Session::new(options);
-    // The helper's connection reads requests without a blocking-pool hop each, so root
-    // uses it too and mounts directly only without fusermount3.
+    // Both Linux mount paths use Tokio's I/O driver. Prefer fusermount3 when
+    // available and keep the direct path for root on systems without it.
     let handle = if nix::unistd::geteuid().is_root() && !has_fusermount3() {
         session.mount(fs, &config.mount_dir).await?
     } else {
