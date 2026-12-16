@@ -4047,3 +4047,308 @@ async fn the_watchdog_counts_a_hung_stat_but_not_waiting_for_a_check_slot() {
         assert_eq!(queue.db().queue().await.unwrap()[0].stuck_count, 1);
     }).await.unwrap();
 }
+
+/// Deterministic 100 KB payload matching `a.bin` in `par2/tests/fixtures/set.par2`.
+fn set_fixture_a_bin() -> Vec<u8> {
+    (0..100_000usize)
+        .map(|i| ((i * 31 + i / 251) % 256).to_le_bytes()[0])
+        .collect()
+}
+
+/// One checksum-valid PAR2 2.0 packet.
+fn par2_packet(set: [u8; 16], kind: &[u8; 16], body: &[u8]) -> Vec<u8> {
+    use md5::Digest as _;
+    let len = (64 + body.len()) as u64;
+    let mut packet = Vec::with_capacity(64 + body.len());
+    packet.extend_from_slice(b"PAR2\0PKT");
+    packet.extend_from_slice(&len.to_le_bytes());
+    packet.extend_from_slice(&[0; 16]);
+    packet.extend_from_slice(&set);
+    packet.extend_from_slice(kind);
+    packet.extend_from_slice(body);
+    let hash = md5::Md5::digest(&packet[32..]);
+    packet[16..32].copy_from_slice(&hash);
+    packet
+}
+
+/// A synthetic 64-byte PAR2 packet header claiming `claimed_len` bytes, padded to `total_len`.
+fn par2_header_blob(set: [u8; 16], kind: &[u8; 16], claimed_len: u64, total_len: usize) -> Vec<u8> {
+    let mut blob = vec![0u8; total_len];
+    blob[..8].copy_from_slice(b"PAR2\0PKT");
+    blob[8..16].copy_from_slice(&claimed_len.to_le_bytes());
+    blob[32..48].copy_from_slice(&set);
+    blob[48..64].copy_from_slice(kind);
+    blob
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disguised_par2_files_supply_metadata_and_are_excluded_from_outputs() {
+    let indexed = set_fixture_a_bin();
+    let index_bytes = fixture("par2/tests/fixtures/set.par2");
+    let volume_bytes = fixture("par2/tests/fixtures/set.vol0+3.par2");
+    let expected_set = infinidysk_par2::read(&index_bytes).set_id;
+    assert!(expected_set.is_some());
+
+    // Each variant stands alone as the sole PAR2 source so `read_par2` cannot skip `.vol` files.
+    for (par_name, par_bytes) in [
+        ("file.vol-01.par", &volume_bytes),
+        ("file.vol00+01.par", &volume_bytes),
+        ("file.par", &index_bytes),
+        ("deadbeef1234", &index_bytes),
+        ("deadbeef1234.rar", &index_bytes),
+    ] {
+        let (report, history, db) = inspect_then_import(&[
+            ("0123abcdef", indexed.clone()),
+            (par_name, par_bytes.clone()),
+        ])
+        .await;
+        assert_eq!(
+            history.status,
+            JobStatus::Completed,
+            "{par_name}: {:?}",
+            history.fail_message
+        );
+        assert!(report.manifest_complete, "{par_name}: {:?}", report.failure);
+        assert!(report.failure.is_none(), "{par_name}: {:?}", report.failure);
+        assert_eq!(report.files.len(), 1, "{par_name}: {:?}", report.files);
+        assert_eq!(report.files[0].planned_name, "a.bin", "{par_name}");
+        assert_eq!(
+            report.files[0].source,
+            import::NameSource::Par2,
+            "{par_name}"
+        );
+        assert_eq!(
+            published(&db).await,
+            vec![("a.bin".to_owned(), 100_000)],
+            "{par_name}"
+        );
+        let Some(FileMeta::Nzb(file)) = meta(&db, "/content/tv/job/a.bin").await else {
+            panic!("{par_name}: deobfuscated file not published");
+        };
+        let proof = file.proof.expect("PAR2 proof");
+        assert_eq!(proof.set_id, expected_set, "{par_name}");
+        assert_eq!(proof.file_length, 100_000, "{par_name}");
+        assert_eq!(proof.slice_size, 4096, "{par_name}");
+        assert!(!proof.slice_md5.is_empty(), "{par_name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn skipped_and_large_slice_disguised_par2_volumes_need_no_extra_fetches() {
+    let indexed = set_fixture_a_bin();
+    let index_bytes = fixture("par2/tests/fixtures/set.par2");
+    let volume_bytes = fixture("par2/tests/fixtures/set.vol0+3.par2");
+    let expected_set = infinidysk_par2::read(&index_bytes).set_id.unwrap();
+    // 2 × 16 KiB articles; first RecvSlic packet extends past article 0 (24 KiB > 16 KiB).
+    let large_vol = par2_header_blob(expected_set, b"PAR 2.0\0RecvSlic", 24 << 10, 32 << 10);
+
+    // Case 1: Coexisting index + skipped small-slice and large-slice `.par` recovery volumes.
+    let (xml, articles) = release_of(&[
+        ("0123abcdef", indexed),
+        ("x.par2", index_bytes),
+        ("file.vol-01.par", volume_bytes),
+        ("file.vol-02.par", large_vol.clone()),
+    ]);
+    let (server, queue) = setup(articles).await;
+    let db = queue.db().clone();
+    let report = inspect(&queue, &xml, None).await;
+    assert!(report.manifest_complete && report.failure.is_none());
+    assert_eq!(report.files.len(), 1);
+    assert_eq!(report.files[0].planned_name, "a.bin");
+    // 4 first articles + 1 last article for `0123abcdef`; segment 1 of `file.vol-02.par` stays unread.
+    assert_eq!(server.body_commands(), 5);
+    let history = run(&queue, &db, &xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert_eq!(published(&db).await, vec![("a.bin".to_owned(), 100_000)]);
+    let Some(FileMeta::Nzb(file)) = meta(&db, "/content/tv/job/a.bin").await else {
+        panic!("a.bin not published");
+    };
+    assert_eq!(
+        file.proof.as_ref().and_then(|p| p.set_id),
+        Some(expected_set)
+    );
+
+    // Case 2: Standalone multi-segment large-slice `.par` volume read in the main `read_par2` loop.
+    let (xml, articles) = release_of(&[
+        ("Video.Clip.mkv", mkv(4000, 1)),
+        ("file.vol-02.par", large_vol),
+    ]);
+    let (server, queue) = setup(articles).await;
+    let db = queue.db().clone();
+    let report = inspect(&queue, &xml, None).await;
+    assert!(report.manifest_complete && report.failure.is_none());
+    assert_eq!(report.files.len(), 1);
+    assert_eq!(report.files[0].planned_name, "Video.Clip.mkv");
+    // 2 first articles only; `reached_recovery` stops `read_par2` before segment 1.
+    assert_eq!(server.body_commands(), 2);
+    let history = run(&queue, &db, &xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert_eq!(
+        published(&db).await,
+        vec![("Video.Clip.mkv".to_owned(), 4000)]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unrelated_par_files_and_invalid_par2_headers_are_preserved() {
+    let indexed = set_fixture_a_bin();
+    let index_bytes = fixture("par2/tests/fixtures/set.par2");
+    let expected_set = infinidysk_par2::read(&index_bytes).set_id;
+
+    let mut bad_md5 = par2_packet([1; 16], b"PAR 2.0\0Main\0\0\0\0", &[0; 44]);
+    bad_md5[16] ^= 0xFF;
+    // Single-segment file with a `.vol` name and bogus truncated header + foreign set ID.
+    let fake_vol = par2_header_blob([0xAA; 16], b"PAR 2.0\0RecvSlic", 100_000, 128);
+
+    let keep: Vec<(&str, Vec<u8>)> = vec![
+        ("foo.par", b"parameter data".to_vec()),
+        ("my.volume.par", b"volume config".to_vec()),
+        ("foo.volcano.par", b"volcano".to_vec()),
+        ("foo.vol-bar.par", b"dash".to_vec()),
+        ("data.vol-01.par", b"non-par2 volume name".to_vec()),
+        ("data.vol00+01.par", b"non-par2 plus name".to_vec()),
+        ("short-magic.par", b"PAR2\0PKTnot-par2".to_vec()),
+        ("bad-md5.par", bad_md5),
+        ("fake.vol-01.par", fake_vol),
+    ];
+    let mut files = vec![("0123abcdef", indexed), ("x.par2", index_bytes)];
+    files.extend(keep.iter().map(|(name, data)| (*name, data.clone())));
+
+    let (report, history, db) = inspect_then_import(&files).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert!(report.manifest_complete && report.failure.is_none());
+
+    let mut expected: Vec<(String, u64)> = keep
+        .iter()
+        .map(|(name, data)| ((*name).to_owned(), data.len() as u64))
+        .collect();
+    expected.push(("a.bin".to_owned(), 100_000));
+    expected.sort();
+
+    let mut planned: Vec<(String, u64)> = report
+        .files
+        .iter()
+        .map(|f| (f.planned_name.clone(), f.size.unwrap()))
+        .collect();
+    planned.sort();
+    assert_eq!(planned, expected);
+    assert_eq!(published(&db).await, expected);
+
+    // Invalid `fake.vol-01.par` must not trigger `unread` and strip `set_id` from `a.bin`.
+    let Some(FileMeta::Nzb(file)) = meta(&db, "/content/tv/job/a.bin").await else {
+        panic!("a.bin not published");
+    };
+    assert_eq!(file.proof.and_then(|p| p.set_id), expected_set);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn protected_source_file_starting_with_par2_magic_is_preserved() {
+    use md5::Digest as _;
+
+    // The protected file's own payload is valid PAR2 data, described under a non-`.par2` name.
+    let payload = fixture("par2/tests/fixtures/set.par2");
+    let hash_full: [u8; 16] = md5::Md5::digest(&payload).into();
+    let hash_16k = infinidysk_par2::hash_16k(&payload);
+    let len = payload.len() as u64;
+    let file_name = b"fixture.bin";
+    let mut id_input = Vec::new();
+    id_input.extend_from_slice(&hash_16k);
+    id_input.extend_from_slice(&len.to_le_bytes());
+    id_input.extend_from_slice(file_name);
+    let file_id: [u8; 16] = md5::Md5::digest(&id_input).into();
+
+    let mut main_body = Vec::new();
+    main_body.extend_from_slice(&4096u64.to_le_bytes());
+    main_body.extend_from_slice(&1u32.to_le_bytes());
+    main_body.extend_from_slice(&file_id);
+    let set_id: [u8; 16] = md5::Md5::digest(&main_body).into();
+
+    let mut desc_body = Vec::new();
+    desc_body.extend_from_slice(&file_id);
+    desc_body.extend_from_slice(&hash_full);
+    desc_body.extend_from_slice(&hash_16k);
+    desc_body.extend_from_slice(&len.to_le_bytes());
+    desc_body.extend_from_slice(file_name);
+    desc_body.resize(desc_body.len().next_multiple_of(4), 0);
+
+    let mut outer_par2 = par2_packet(set_id, b"PAR 2.0\0Main\0\0\0\0", &main_body);
+    outer_par2.extend_from_slice(&par2_packet(set_id, b"PAR 2.0\0FileDesc", &desc_body));
+
+    let (report, history, db) =
+        inspect_then_import(&[("0123abcdef", payload), ("outer.par2", outer_par2)]).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert!(report.manifest_complete && report.failure.is_none());
+    assert_eq!(published(&db).await, vec![("fixture.bin".to_owned(), len)]);
+    assert_eq!(report.files.len(), 1);
+    assert_eq!(report.files[0].planned_name, "fixture.bin");
+    assert_eq!(report.files[0].source, import::NameSource::Par2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parity_only_job_with_disguised_par2_fails_as_no_importable_files() {
+    let (report, history, db) = inspect_then_import(&[(
+        "file.vol-01.par",
+        fixture("par2/tests/fixtures/set.vol0+3.par2"),
+    )])
+    .await;
+    assert!(report.files.is_empty());
+    assert_eq!(
+        report.failure.as_ref().map(|f| f.message.as_str()),
+        Some("No importable files found.")
+    );
+    assert_eq!(history.status, JobStatus::Failed);
+    assert_eq!(
+        history.fail_message.as_deref(),
+        Some("No importable files found.")
+    );
+    assert!(db.children(ItemId::CONTENT).await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inner_nzb_wrapper_ignores_disguised_par2() {
+    let video = mkv(4000, 1);
+    let inner_articles = post("inner", "Video.Clip.mkv", &video, 4000);
+    let inner_xml = nzb(&[("Video.Clip.mkv", &inner_articles, video.len(), 4000)]);
+    let wrapped_nzb = post("wrap", "inner.nzb", &inner_xml, 16 << 10);
+    let par_bytes = fixture("par2/tests/fixtures/set.vol0+3.par2");
+    let wrapped_par = post("par", "file.vol-01.par", &par_bytes, 16 << 10);
+    let outer_xml = nzb(&[
+        ("inner.nzb", &wrapped_nzb, inner_xml.len(), 16 << 10),
+        ("file.vol-01.par", &wrapped_par, par_bytes.len(), 16 << 10),
+    ]);
+    let articles = [inner_articles, wrapped_nzb, wrapped_par].concat();
+
+    let (report, history, db) = inspect_then_import_nzb(&outer_xml, articles, None).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert!(report.manifest_complete, "{:?}", report.failure);
+    assert_eq!((report.inner_nzbs, report.failure), (1, None));
+    assert_eq!(
+        published(&db).await,
+        vec![("Video.Clip.mkv".to_owned(), 4000)]
+    );
+}

@@ -728,7 +728,8 @@ async fn plan(
         .files
         .iter()
         .zip(firsts)
-        .map(|(file, first)| {
+        .enumerate()
+        .map(|(i, (file, first))| {
             let matched = first.as_ref().and_then(|b| {
                 let bytes = file.bytes();
                 let whole_16k = b.len >= 16 << 10 || b.len == b.file_size;
@@ -736,7 +737,7 @@ async fn plan(
                     return None;
                 }
                 let hash = infinidysk_par2::hash_16k(&job.head(&file.segments[0].id));
-                let mut matches = par2.iter().filter(|(_, _, f)| {
+                let mut matches = par2.files.iter().filter(|(_, _, f)| {
                     f.hash_16k == hash && f.length <= bytes && f.length * 100 >= bytes * 95
                 });
                 let first = matches.next()?;
@@ -757,18 +758,24 @@ async fn plan(
             let kind = match (names::classify(&name), first.as_ref()) {
                 (Kind::Par2, _) => Kind::Par2,
                 (kind, None) => kind,
-                (kind, Some(_)) => match (
-                    kind,
-                    infinidysk_archive::detect(&job.head(&file.segments[0].id)),
-                ) {
-                    (kind @ Kind::Rar { .. }, Some(Format::Rar4 | Format::Rar5)) => kind,
-                    (Kind::Rar { .. }, _) => Kind::Plain,
-                    (Kind::Plain, Some(Format::Rar4 | Format::Rar5)) => Kind::Rar {
-                        set: String::new(),
-                        volume: u32::MAX,
-                    },
-                    (kind, _) => kind,
-                },
+                (kind, Some(_)) => {
+                    let is_rar = matches!(
+                        infinidysk_archive::detect(&job.head(&file.segments[0].id)),
+                        Some(Format::Rar4 | Format::Rar5)
+                    );
+                    let is_par2 = matched.is_none() && par2.parity[i];
+                    match kind {
+                        Kind::Par2 => Kind::Par2,
+                        Kind::Rar { .. } if is_rar => kind,
+                        Kind::Rar { .. } | Kind::Plain if is_par2 => Kind::Par2,
+                        Kind::Rar { .. } => Kind::Plain,
+                        Kind::Plain if is_rar => Kind::Rar {
+                            set: String::new(),
+                            volume: u32::MAX,
+                        },
+                        Kind::Plain | Kind::SevenZip { .. } | Kind::Split { .. } => kind,
+                    }
+                }
             };
             Input {
                 name,
