@@ -66,7 +66,7 @@ pub(super) async fn conversion_rollback(db: &Db, url: &str) {
             .await
             .expect("stale")
     );
-    assert_eq!(db.remap_pending(None).await.expect("pending"), 3);
+    assert_eq!(db.remap_pending().await.expect("pending"), 3);
 
     // Fail the second restore after the first has already succeeded.
     if url.starts_with("sqlite:") {
@@ -86,7 +86,7 @@ pub(super) async fn conversion_rollback(db: &Db, url: &str) {
         db.conversions().await.expect("journal"),
         std::slice::from_ref(&row)
     );
-    assert_eq!(db.remap_pending(None).await.expect("pending"), 3);
+    assert_eq!(db.remap_pending().await.expect("pending"), 3);
 
     // A new import at the target must not inherit a pending rescan.
     db.record_owner(owners[2].instance, file.id, Some(77), &row.target, None)
@@ -104,10 +104,43 @@ pub(super) async fn conversion_rollback(db: &Db, url: &str) {
     );
     assert!(!db.rollback_conversion(&row, &owners).await.expect("repeat"));
     assert_eq!(db.conversions().await.expect("journal").len(), 0);
-    assert_eq!(db.remap_pending(None).await.expect("pending"), 0);
+    assert_eq!(db.remap_pending().await.expect("pending"), 0);
     for (i, owner) in owners.iter().enumerate() {
         let files = db.owners(owner.instance).await.expect("owners");
         assert_eq!(files[0].path, if i == 2 { owner.to } else { owner.from });
         assert_eq!(files[0].file_id, [None, Some(7), Some(77), Some(99)][i]);
+    }
+
+    // Reconciliation reads the stale owner before a move, then sees the new
+    // id in inventory. Neither it nor backfill may take the conversion's id.
+    let arr = owners[0].instance;
+    let stale = Item::child(&content, "stale.mkv", ItemKind::NzbFile).expect("file");
+    let earlier = Item::child(&content, "earlier.mkv", ItemKind::NzbFile).expect("file");
+    let (old, candidate) = (stale.id, earlier.id);
+    db.insert(&[stale, earlier], &[]).await.expect("insert");
+    assert!(
+        db.adopt_owner(arr, old, 10, &row.target, None)
+            .await
+            .expect("adopt")
+    );
+    let snapshot = db.owners(arr).await.expect("owners");
+    let stale = snapshot.iter().find(|o| o.item == old).expect("owner");
+    db.move_owner(arr, file.id, None, &row.source, &row.target, true)
+        .await
+        .expect("move");
+    for settled in [false, true] {
+        if settled {
+            assert!(
+                db.settle_owner(arr, file.id, None, &row.target, 11)
+                    .await
+                    .expect("settle")
+            );
+        }
+        assert!(!db.refile_owner(arr, stale, 11).await.expect("refile"));
+        assert!(
+            !db.adopt_owner(arr, candidate, 11, &row.target, None)
+                .await
+                .expect("backfill")
+        );
     }
 }

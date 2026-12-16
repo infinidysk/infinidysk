@@ -993,7 +993,7 @@ impl Library {
         let settings = self.settings().await;
         let confirmed: Confirmed = self.stored(FORM_KEY).await.unwrap_or_default();
         let keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
-        let pending_remaps = self.parts.db.remap_pending(None).await?;
+        let pending_remaps = self.parts.db.remap_pending().await?;
         let legacy = self.legacy_view().await;
         let (altmount_paths, decypharr_paths) = match self.parts.path_source {
             PathSource::Altmount => (self.altmount_paths_view().await, None),
