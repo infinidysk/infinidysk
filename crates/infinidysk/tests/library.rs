@@ -168,7 +168,18 @@ async fn join(server: Server) {
 }
 
 /// Serves the app on `root/infinidysk.sqlite`, its mount at `mount`, admin key `adminkey`.
+/// The built-in FUSE mount stays off: the test owns `mount` as a plain folder, and
+/// cleanup never walks a live mount that only the test's runtime thread can serve.
 async fn boot(root: &Path, mount: &Path) -> (SocketAddr, CancellationToken, Server) {
+    boot_with(root, mount, false).await
+}
+
+/// `boot`, with the built-in FUSE mount served at `mount` when `fuse` is set.
+async fn boot_with(
+    root: &Path,
+    mount: &Path,
+    fuse: bool,
+) -> (SocketAddr, CancellationToken, Server) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let boot = Boot {
@@ -194,6 +205,7 @@ async fn boot(root: &Path, mount: &Path) -> (SocketAddr, CancellationToken, Serv
             "INFINIDYSK__MOUNT__DIR".to_owned(),
             mount.display().to_string(),
         ),
+        ("INFINIDYSK__MOUNT__FUSE".to_owned(), fuse.to_string()),
     ];
     let cancel = CancellationToken::new();
     let server = tokio::spawn({
@@ -206,6 +218,7 @@ async fn boot(root: &Path, mount: &Path) -> (SocketAddr, CancellationToken, Serv
 #[tokio::test]
 async fn a_strm_folder_that_fails_its_check_keeps_the_preview() {
     let root = std::env::temp_dir().join(format!("infinidysk-library-{}", ItemId::new()));
+    let _workspace = Workspace(root.clone());
     let mount = root.join("mnt");
     fs::create_dir_all(mount.join(".ids")).unwrap();
     fs::write(root.join("file"), "").unwrap();
@@ -232,7 +245,6 @@ async fn a_strm_folder_that_fails_its_check_keeps_the_preview() {
 
     cancel.cancel();
     join(server).await;
-    let _ = fs::remove_dir_all(root);
 }
 
 #[cfg(target_os = "linux")]
@@ -299,7 +311,7 @@ fn freeze_child(root: &Path) {
     runtime.block_on(async {
         let mount = root.join("mnt");
         fs::create_dir_all(&mount).unwrap();
-        let (addr, cancel, server) = boot(root, &mount).await;
+        let (addr, cancel, server) = boot_with(root, &mount, true).await;
         // Read the mount table: a look at the mount itself would cache its entries.
         let target = mount.display().to_string();
         tokio::task::spawn_blocking(move || {
@@ -330,6 +342,7 @@ fn freeze_child(root: &Path) {
 #[allow(clippy::many_single_char_names)] // Items are named after their files.
 async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
     let root = std::env::temp_dir().join(format!("infinidysk-library-{}", ItemId::new()));
+    let _workspace = Workspace(root.clone());
     let (lib, strm, mount) = (root.join("lib"), root.join("strm"), root.join("mnt"));
     let season = lib.join("Show/Season 1");
     fs::create_dir_all(&season).unwrap();
@@ -400,15 +413,14 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
     ];
     db.add_history(&history, &items, &[]).await.unwrap();
     let pointer = |item: &Item| format!("{}/{}", mount.display(), item.id.ids_path());
-    // Without FUSE, provide the mounted files the converter checks before unlinking.
+    // `boot` keeps FUSE off, so provide the mounted files the converter checks before
+    // unlinking.
     for item in [&e, &f, &g, &h] {
         let path = mount.join(item.id.ids_path());
-        if !tokio::fs::try_exists(&path).await.unwrap() {
-            tokio::fs::create_dir_all(path.parent().unwrap())
-                .await
-                .unwrap();
-            tokio::fs::write(path, b"").await.unwrap();
-        }
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(path, b"").await.unwrap();
     }
     for item in [&e, &f, &g, &h] {
         link(&season.join(&item.name), &pointer(item));
@@ -855,7 +867,6 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
     db.close().await;
     cancel.cancel();
     join(server).await;
-    let _ = fs::remove_dir_all(root);
 }
 
 /// Both a saved run and a cancelled one replay interrupted moves on startup.
