@@ -347,6 +347,14 @@
       "target": "To <target>{{target}}</target>"
     },
     "not_now": "Not now",
+    "rollback": {
+      "delete": "Delete SQLite copy",
+      "deleted": "SQLite copy deleted",
+      "hint": "infinidysk kept <code>{{file}}</code> when you switched to PostgreSQL. Keep this copy and its repair files if you may need to go back to SQLite.",
+      "label": "Saved SQLite copy ({{size}})",
+      "message": "You won’t be able to go back to SQLite using this copy. Cleanup can delete repair files that only this copy needs. Back up PostgreSQL and the repair folder together before you continue.",
+      "title": "Delete SQLite copy?"
+    },
     "sqlite": "Kept in <code>{{path}}</code>. Copy it to PostgreSQL to run on a database server instead.",
     "stage": {
       "copying": "Copying",

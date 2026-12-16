@@ -32,7 +32,15 @@ async fn read_rollback(
     }
     let meta = match tokio::fs::symlink_metadata(path).await {
         Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A concurrent delete may have unlinked the copy without syncing its
+            // directory yet. Make the absence durable before releasing any repairs.
+            tokio::fs::File::open(path.with_file_name("."))
+                .await?
+                .sync_all()
+                .await?;
+            return Ok(());
+        }
         Err(error) => return Err(error.into()),
     };
     anyhow::ensure!(

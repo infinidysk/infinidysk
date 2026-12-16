@@ -4,7 +4,7 @@ import { CircleAlert, DatabaseZap, Loader2, PlugZap, TriangleAlert } from "lucid
 import { Trans, useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "./api/client";
-import { ago, num, pct, stamp } from "./format";
+import { ago, bytes, num, pct, stamp } from "./format";
 import type { MessageKey } from "./i18n";
 import {
   AlertDialog,
@@ -18,12 +18,13 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { ConfirmButton, Failure, Field, SettingsPanel, SettingsSection, Status } from "./ui";
+import { ConfirmButton, Failure, Field, SettingsPanel, SettingsSection, Status, TextConfirmDialog } from "./ui";
 import { notAPassword } from "./settings";
 
 type Migration = Schemas["MigrationView"];
 
 const KEY = "infinidysk.switch";
+const SQLITE_COPY = "infinidysk.sqlite.pre-postgres";
 const listeners = new Set<() => void>();
 
 function read(): number | null {
@@ -103,10 +104,63 @@ export function DatabasePanel({ title, description }: { title: string; descripti
               </p>
             ) : null}
           </div>
+          {view.isError && <Failure error={view.error} />}
+          {!data.env_managed && data.backend === "postgres" && <Rollback copy={data.rollback} />}
           {!data.env_managed && data.backend === "sqlite" && (data.migration ? <Move migration={data.migration} target={data.target} /> : <Start folder={data.sqlite_path?.replace(/\/[^/]*$/, "") || "/"} />)}
         </SettingsPanel>
       )}
     </SettingsSection>
+  );
+}
+
+function Rollback({ copy }: { copy: Schemas["DatabaseView"]["rollback"] }) {
+  const { t } = useTranslation();
+  const client = useQueryClient();
+  const [selected, setSelected] = useState<string>();
+  const remove = useMutation({
+    mutationFn: (revision: string) => body(api.DELETE("/api/v1/database/rollback/{revision}", { params: { path: { revision } } })),
+    onSuccess: (_, revision) => {
+      client.setQueryData<Schemas["DatabaseView"]>(["database"], (data) =>
+        data?.rollback?.status === "ready" && data.rollback.revision === revision ? { ...data, rollback: null } : data,
+      );
+      toast.success(t("database.rollback.deleted"));
+    },
+    onSettled: () => client.invalidateQueries({ queryKey: ["database"] }),
+  });
+  if (!copy && !remove.isError) return null;
+  return (
+    <div className="space-y-2">
+      {copy?.status === "blocked" && (
+        <p className="text-warning-text flex items-start gap-2 break-words" lang="en">
+          <TriangleAlert className="mt-0.5 size-4 shrink-0" />
+          {copy.reason}
+        </p>
+      )}
+      {copy?.status === "ready" && (
+        <>
+          <p className="font-medium">{t("database.rollback.label", { size: bytes(copy.size_bytes) })}</p>
+          <p className="text-muted-foreground text-xs">
+            <Trans i18nKey="database.rollback.hint" values={{ file: SQLITE_COPY }} components={{ code: <code className="break-all" /> }} />
+          </p>
+          <Button type="button" variant="outline" size="sm" disabled={remove.isPending} onClick={() => setSelected(copy.revision)}>
+            {remove.isPending && <Loader2 className="animate-spin" />}
+            {t("database.rollback.delete")}
+          </Button>
+          <TextConfirmDialog
+            key={copy.revision}
+            open={selected === copy.revision}
+            onOpenChange={() => setSelected(undefined)}
+            title={t("database.rollback.title")}
+            message={t("database.rollback.message")}
+            // Product name, the same in every language. i18next-instrument-ignore-next-line
+            expected="SQLite"
+            confirm={t("database.rollback.delete")}
+            onConfirm={() => remove.mutate(copy.revision)}
+          />
+        </>
+      )}
+      {remove.isError && <Failure error={remove.error} />}
+    </div>
   );
 }
 
@@ -298,7 +352,7 @@ function Move({ migration, target }: { migration: Migration; target?: string | n
         confirm={t("database.switch.confirm")}
         onConfirm={() => cutover.mutate()}
       >
-        <Trans i18nKey="database.switch.message" values={{ file: "infinidysk.sqlite.pre-postgres" }} components={{ code: <code /> }} />
+        <Trans i18nKey="database.switch.message" values={{ file: SQLITE_COPY }} components={{ code: <code /> }} />
       </Confirm>
     </div>
   );
