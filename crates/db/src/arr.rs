@@ -229,9 +229,11 @@ impl Db {
         job: Option<JobId>,
     ) -> Result<bool, Error> {
         let sql = "INSERT INTO arr_owners (instance_id, item_id, file_id, path, job_id) \
-                   SELECT $1, $2, $3, $4, $5 WHERE NOT EXISTS (\
-                     SELECT 1 FROM arr_owners WHERE instance_id = $1 \
-                     AND (file_id = $3 OR (remap_pending AND path = $4))) \
+                   SELECT $1, $2, $3, $4, $5 \
+                   WHERE NOT EXISTS (SELECT 1 FROM arr_owners \
+                     WHERE instance_id = $1 AND file_id = $3) \
+                   AND NOT EXISTS (SELECT 1 FROM arr_owners \
+                     WHERE instance_id = $1 AND remap_pending AND path = $4) \
                    ON CONFLICT (instance_id, item_id) DO NOTHING";
         let inserted = on!(self, pool => {
             sqlx::query(sql)
@@ -472,8 +474,10 @@ impl Db {
         let sql = "UPDATE arr_owners SET file_id = $5 \
                    WHERE instance_id = $1 AND item_id = $2 AND file_id IS DISTINCT FROM $5 \
                    AND file_id IS NOT DISTINCT FROM $3 AND path = $4 AND remap_pending = FALSE \
-                   AND NOT EXISTS (SELECT 1 FROM arr_owners WHERE instance_id = $1 \
-                     AND (file_id = $5 OR (remap_pending AND path = $4)))";
+                   AND NOT EXISTS (SELECT 1 FROM arr_owners \
+                     WHERE instance_id = $1 AND file_id = $5) \
+                   AND NOT EXISTS (SELECT 1 FROM arr_owners \
+                     WHERE instance_id = $1 AND remap_pending AND path = $4)";
         let updated = on!(self, pool => {
             sqlx::query(sql)
                 .bind(instance)
