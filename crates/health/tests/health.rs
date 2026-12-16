@@ -1862,13 +1862,15 @@ async fn a_different_download_after_playback_cannot_use_the_previous_charge() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failed_download_after_playback_at_the_budget_searches_again() {
-    failed_replacement(Scenario::Playback {
-        spent: 2,
-        same: true,
-        failed: true,
-    })
-    .await;
+async fn a_failed_download_after_playback_searches_again_on_its_attempt() {
+    for spent in [1, 2] {
+        failed_replacement(Scenario::Playback {
+            spent,
+            same: true,
+            failed: true,
+        })
+        .await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2278,7 +2280,7 @@ async fn failed_replacement(scenario: Scenario) {
             (1, 0, 0)
         );
         if failed {
-            // The spent budget resumes the wait, so the hidden look finds the failure.
+            // The accepted wait resumes, so the hidden look finds the failure.
             assert_eq!(resumed.state, HealthState::Hidden);
             assert_eq!(resumed.repair_attempts, spent + 1);
             assert_eq!(resumed.hidden_until, hidden.hidden_until);
