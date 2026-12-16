@@ -3396,16 +3396,42 @@ fn strm_item(text: &str, known: &Known) -> Option<(ItemId, bool, usize)> {
 
 /// The item, `.ids/…` path and `downloadKey` of a STRM's URL.
 /// A player never sends the fragment, so a key there does not count.
+/// `None` when `/view` would refuse the query before it checks the key.
 fn parse_strm(text: &str) -> Option<(ItemId, &str, &str)> {
+    // The fields of `/view`'s query. It decodes each name and refuses a
+    // query that repeats one, even when one spelling is encoded.
+    const FIELDS: [&str; 3] = ["downloadKey", "token", "player"];
     let text = text.trim();
     let text = text.split_once('#').map_or(text, |(url, _)| url);
     let (path, query) = text.split_once('?').unwrap_or((text, ""));
     let (_, ids) = path.rsplit_once("/view/")?;
     let item = ItemId::from_ids_path(ids)?;
-    let key = query
-        .split('&')
-        .find_map(|p| p.strip_prefix("downloadKey="))?;
-    Some((item, ids, key))
+    let (mut seen, mut key) = ([false; FIELDS.len()], None);
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let decoded: std::borrow::Cow<'_, str> = if name.contains(['%', '+']) {
+            percent_encoding::percent_decode_str(&name.replace('+', " "))
+                .decode_utf8_lossy()
+                .into_owned()
+                .into()
+        } else {
+            name.into()
+        };
+        let Some(field) = FIELDS.iter().position(|f| *f == decoded) else {
+            continue;
+        };
+        if std::mem::replace(&mut seen[field], true) {
+            return None;
+        }
+        if field == 0 {
+            // `rekey` rewrites the key by its plain spelling.
+            if name != decoded {
+                return None;
+            }
+            key = Some(value);
+        }
+    }
+    Some((item, ids, key?))
 }
 
 /// `text` with its `downloadKey` signed by `key` in the current form.
@@ -4373,6 +4399,27 @@ mod tests {
         // A player never sends the fragment, so `/view` would get no key.
         let fragment = format!("http://h/view/{ids}?extension=mkv#downloadKey={signature}");
         assert_eq!(strm_item(&fragment, &known), None);
+    }
+
+    #[test]
+    fn a_strm_query_view_refuses_does_not_parse() {
+        let item = ItemId::new();
+        let ids = item.ids_path();
+        let url = |query: &str| format!("http://h/view/{ids}?{query}");
+        assert_eq!(
+            parse_strm(&url("downloadKey=a&player=p&extension=mkv")),
+            Some((item, ids.as_str(), "a"))
+        );
+        // `/view` refuses a repeated field before it checks the key.
+        for query in [
+            "downloadKey=a&downloadKey=b",
+            "downloadKey=a&download%4Bey=a",
+            "downloadKey=a&player=p&player=q",
+            "downloadKey=a&token=t&token=t",
+        ] {
+            assert_eq!(parse_strm(&url(query)), None, "{query}");
+        }
+        assert_eq!(parse_strm(&url("download%4Bey=a")), None);
     }
 
     #[test]
