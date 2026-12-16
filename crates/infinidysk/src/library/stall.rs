@@ -918,9 +918,6 @@ async fn the_first_tick_checks_a_restored_strm_before_retiring_its_key() {
         reason: Some("the Arr path changed".into()),
     };
     f.db.put_conversion(&row).await.unwrap();
-    let parked = f.root.join("restored");
-    std::fs::rename(&target, &parked).unwrap();
-    std::os::unix::fs::symlink(&parked, &target).unwrap();
     let mut keys: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
     keys[0].rewritten_ms = Some(1);
     f.library.store(KEYS_KEY, &keys).await;
@@ -929,6 +926,19 @@ async fn the_first_tick_checks_a_restored_strm_before_retiring_its_key() {
     // No check is queued, and recovery skips rows with a saved conflict.
     let _mount = Hung::new(&f.mount);
     let _completed = Hung::new(&f.root.join("strm"));
+    // A readable journaled STRM that still uses the old key keeps it.
+    tokio::time::timeout(LIMIT, f.library.tick())
+        .await
+        .expect("checking a journaled STRM waited on an unrelated folder");
+    let saved: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].rewritten_ms, None);
+
+    // An unreadable one keeps every replaced key.
+    let parked = f.root.join("restored");
+    std::fs::rename(&target, &parked).unwrap();
+    std::os::unix::fs::symlink(&parked, &target).unwrap();
+    f.library.store(KEYS_KEY, &keys).await;
     tokio::time::timeout(LIMIT, f.library.tick())
         .await
         .expect("checking a journaled STRM waited on an unrelated folder");
@@ -937,10 +947,15 @@ async fn the_first_tick_checks_a_restored_strm_before_retiring_its_key() {
     assert_eq!(saved[0].rewritten_ms, None);
 
     // The same unresolved Arr conflict must not pin a key after a rewrite.
+    // Only journaled targets count: an old-key STRM elsewhere in the
+    // library folder is left to the walk.
     std::fs::remove_file(&target).unwrap();
     std::fs::write(&target, &row.written).unwrap();
+    std::fs::write(target.with_file_name("unjournaled.strm"), &text).unwrap();
     f.library.store(KEYS_KEY, &keys).await;
-    f.library.tick().await;
+    tokio::time::timeout(LIMIT, f.library.tick())
+        .await
+        .expect("checking a journaled STRM waited on an unrelated folder");
     let saved: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
     assert!(saved.is_empty());
 }
@@ -1040,7 +1055,16 @@ async fn replay_keeps_the_source_when_view_stopped_accepting_the_target() {
         assert!(matches!(replay, Ok(false)), "legacy: {legacy}");
         assert!(source.is_symlink(), "legacy: {legacy}");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
-        assert_eq!(f.library.lock().progress.problems_total, 1);
+        let progress = f.library.lock().progress.clone();
+        assert_eq!(progress.problems_total, 1);
+        // Not a target the pass never recognized: `/view` revoked its key.
+        assert!(
+            progress.problems[0]
+                .reason
+                .contains("the target's STRM key is no longer accepted"),
+            "legacy: {legacy}: {}",
+            progress.problems[0].reason
+        );
     }
 }
 
@@ -1104,7 +1128,16 @@ async fn replay_holds_a_gone_source_when_view_stopped_accepting_the_target() {
             "legacy: {legacy}"
         );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
-        assert_eq!(f.library.lock().progress.problems_total, 1);
+        let progress = f.library.lock().progress.clone();
+        assert_eq!(progress.problems_total, 1);
+        // Not a target the pass never recognized: `/view` revoked its key.
+        assert!(
+            progress.problems[0]
+                .reason
+                .contains("the target's STRM key is no longer accepted"),
+            "legacy: {legacy}: {}",
+            progress.problems[0].reason
+        );
     }
 }
 

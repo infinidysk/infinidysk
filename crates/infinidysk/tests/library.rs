@@ -61,6 +61,22 @@ async fn until(addr: SocketAddr, what: &str, done: impl Fn(&Value) -> bool) -> V
     }
 }
 
+/// Polls until `done` holds, then reads the library again. The view reads the keys
+/// and pending remaps before the job state, so the polled view can predate them.
+async fn settled(addr: SocketAddr, what: &str, done: impl Fn(&Value) -> bool) -> Value {
+    until(addr, what, done).await;
+    admin(addr, "GET", "/api/v1/library", "").await.1
+}
+
+/// Removes a test's workspace when it ends, also when an assertion panics.
+struct Workspace(PathBuf);
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 async fn convert(addr: SocketAddr, preview: Value) -> Value {
     convert_leaving(addr, preview, 0).await
 }
@@ -78,10 +94,9 @@ async fn convert_leaving(addr: SocketAddr, preview: Value, pending: u64) -> Valu
     let view = until(addr, "preview", |v| v["preview_state"] == "ready").await;
     let (code, _) = admin(addr, "POST", "/api/v1/library/confirm", "").await;
     assert_eq!(code, "HTTP/1.1 200 OK");
-    until(addr, "conversion", |v| {
-        v["state"] == "idle" && v["pending_remaps"] == pending && v["form_current"] == true
-    })
-    .await;
+    let done = settled(addr, "conversion", |v| v["state"] == "idle").await;
+    assert_eq!(done["pending_remaps"], pending, "{done}");
+    assert_eq!(done["form_current"], true, "{done}");
     view["preview"].clone()
 }
 
@@ -584,7 +599,15 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
     // And back to symlinks. An Arr that rejects the quality details or the
     // monitoring keeps the owner pending until Check library retries both.
     *REJECT.lock().unwrap() = Some("/api/v3/episodefile/bulk");
+    REJECTED.lock().unwrap().clear();
     convert_leaving(addr, json!({ "strategy": "symlinks" }), 1).await;
+    assert!(
+        REJECTED
+            .lock()
+            .unwrap()
+            .contains(&"/api/v3/episodefile/bulk".to_owned()),
+        "Sonarr rejected the quality details"
+    );
     let target = fs::read_link(season.join("e.mkv")).unwrap();
     assert_eq!(target.display().to_string(), pointer(&e));
     assert!(fs::symlink_metadata(season.join("e.strm")).is_err());
@@ -596,7 +619,7 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
     fs::remove_file(season.join("e.mkv")).unwrap();
     link(&season.join("e.mkv"), &pointer(&f));
     admin(addr, "POST", "/api/v1/library/check", "").await;
-    let view = until(addr, "replaced", |v| {
+    let view = settled(addr, "replaced", |v| {
         v["state"] == "idle" && !CALLS.lock().unwrap().is_empty()
     })
     .await;
@@ -620,7 +643,7 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
     CALLS.lock().unwrap().clear();
     REJECTED.lock().unwrap().clear();
     admin(addr, "POST", "/api/v1/library/check", "").await;
-    let view = until(addr, "monitor rejected", |v| {
+    let view = settled(addr, "monitor rejected", |v| {
         v["state"] == "idle"
             && CALLS
                 .lock()
@@ -650,6 +673,17 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
         )),
         "the final pass sent the monitoring Sonarr accepted"
     );
+    // The fake Sonarr keeps no update, so the details saved when this move
+    // started are those of its STRM file: SDTV and no release group.
+    let bulk = (
+        "/api/v3/episodefile/bulk".to_owned(),
+        json!([{ "id": 9, "quality": { "quality": { "name": "SDTV" } } }]),
+    );
+    assert!(
+        CALLS.lock().unwrap().contains(&bulk),
+        "and the saved quality details again: {:?}",
+        CALLS.lock().unwrap()
+    );
     let owners = db.item_owners(e.id).await.unwrap();
     assert_eq!(owners[0].1.path, "/tv/Show/Season 1/e.mkv");
     assert_eq!(owners[0].1.file_id, Some(9));
@@ -666,7 +700,21 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
         } else {
             *REJECT.lock().unwrap() = Some("/api/v3/episodefile/bulk");
         }
+        CALLS.lock().unwrap().clear();
+        REJECTED.lock().unwrap().clear();
         convert_leaving(addr, json!({ "strategy": "strm" }), 1).await;
+        let bulk = "/api/v3/episodefile/bulk".to_owned();
+        if missing {
+            assert!(
+                !CALLS.lock().unwrap().iter().any(|(path, _)| *path == bulk),
+                "no quality details for a file Sonarr does not list"
+            );
+        } else {
+            assert!(
+                REJECTED.lock().unwrap().contains(&bulk),
+                "Sonarr rejected the quality details"
+            );
+        }
         if !missing {
             // Removing the folder is a settings conflict. Check library must finish.
             let (_, current) = admin(addr, "GET", "/api/v1/settings", "").await;
@@ -676,7 +724,7 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
             REJECTED.lock().unwrap().clear();
             *REJECT.lock().unwrap() = Some("/api/v3/command");
             admin(addr, "POST", "/api/v1/library/check", "").await;
-            let view = until(addr, "unmapped folder", |v| v["state"] != "running").await;
+            let view = settled(addr, "unmapped folder", |v| v["state"] != "running").await;
             assert_eq!(view["state"], "idle");
             assert_eq!(view["progress"]["rescans_total"], 0);
             assert_eq!(view["pending_remaps"], 1);
@@ -703,7 +751,7 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
             moved["imports"]["library_dirs"][0]["arr_path"] = json!("/other");
             save(&moved).await;
             admin(addr, "POST", "/api/v1/library/check", "").await;
-            let view = until(addr, "local rewrite", |v| v["state"] == "idle").await;
+            let view = settled(addr, "local rewrite", |v| v["state"] == "idle").await;
             assert_eq!(view["pending_remaps"], 1);
             assert_ne!(strm_of("e.strm"), before);
             assert!(view["previous_keys"][0]["retires_ms"].is_i64());
@@ -716,7 +764,7 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
             fs::remove_file(&path).unwrap();
             std::os::unix::fs::symlink(&parked, &path).unwrap();
             admin(addr, "POST", "/api/v1/library/check", "").await;
-            let view = until(addr, "restored STRM", |v| v["state"] == "idle").await;
+            let view = settled(addr, "restored STRM", |v| v["state"] == "idle").await;
             assert_eq!(view["pending_remaps"], 1);
             assert!(view["previous_keys"][0]["retires_ms"].is_null());
             fs::remove_file(&path).unwrap();
@@ -725,8 +773,15 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
         CALLS.lock().unwrap().clear();
         convert(addr, json!({ "strategy": "symlinks" })).await;
         let restored = std::mem::take(&mut *CALLS.lock().unwrap());
-        assert_eq!(restored[1].1[0]["id"], 9);
-        assert_eq!(restored[1].1[0]["releaseGroup"], "GRP");
+        assert_eq!(
+            restored[1],
+            (
+                "/api/v3/episodefile/bulk".to_owned(),
+                json!([{ "id": 9, "quality": { "quality": { "name": "WEBDL-1080p" } },
+                         "releaseGroup": "GRP" }])
+            ),
+            "missing: {missing}"
+        );
         assert_eq!(restored[2], calls[2]);
     }
 
@@ -740,7 +795,7 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
     detached["arr_instances"][0]["enabled"] = json!(false);
     save(&detached).await;
     admin(addr, "POST", "/api/v1/library/check", "").await;
-    let view = until(addr, "disabled Sonarr", |v| v["state"] == "idle").await;
+    let view = settled(addr, "disabled Sonarr", |v| v["state"] == "idle").await;
     assert_eq!(view["pending_remaps"], 0);
     assert!(
         db.conversions()
@@ -762,7 +817,7 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
         fs::rename(path, &parked).unwrap();
         std::os::unix::fs::symlink(&parked, path).unwrap();
         admin(addr, "POST", "/api/v1/library/check", "").await;
-        let view = until(addr, "skipped STRM", |v| v["state"] == "idle").await;
+        let view = settled(addr, "skipped STRM", |v| v["state"] == "idle").await;
         assert_eq!(strm_of("e.strm"), before);
         assert!(view["previous_keys"][1]["retires_ms"].is_null());
         assert!(
@@ -776,7 +831,7 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
         fs::rename(&parked, path).unwrap();
     }
     admin(addr, "POST", "/api/v1/library/check", "").await;
-    let view = until(addr, "folder restored", |v| v["state"] == "idle").await;
+    let view = settled(addr, "folder restored", |v| v["state"] == "idle").await;
     assert_ne!(strm_of("e.strm"), before);
     assert!(view["previous_keys"][1]["retires_ms"].is_i64());
     assert!(
@@ -799,6 +854,7 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
 async fn restart_keeps_a_replacement_until_check_can_retry_the_move() {
     for cancelled in [false, true] {
         let root = std::env::temp_dir().join(format!("infinidysk-replay-{}", ItemId::new()));
+        let _workspace = Workspace(root.clone());
         let (lib, mount) = (root.join("lib"), root.join("mnt"));
         fs::create_dir_all(&lib).unwrap();
         fs::create_dir_all(mount.join(".ids")).unwrap();
@@ -1044,6 +1100,5 @@ async fn restart_keeps_a_replacement_until_check_can_retry_the_move() {
         shutdown.cancel();
         join(server).await;
         db.close().await;
-        fs::remove_dir_all(root).unwrap();
     }
 }
