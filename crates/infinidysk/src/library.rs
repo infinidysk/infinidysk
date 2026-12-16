@@ -2072,11 +2072,21 @@ impl Library {
                 // between this check and the unlink still wins the race.
                 // A link plays only through the mount that runs now: a link into a
                 // former mount names the same item but no longer opens.
-                let plays = || {
+                // The target can change between the two reads. A replaced key that
+                // signs the target read last must be kept before the unlink too.
+                let live = || {
                     if to.is_link() {
-                        Ok(destination(&root, &target, &to, item, &known)?.matches())
+                        destination(&root, &target, &to, item, &known)
                     } else {
-                        plays_now(&root, &target, &to, item, &dav, handoff.public_url())
+                        plays_now(
+                            &root,
+                            &target,
+                            &to,
+                            item,
+                            &dav,
+                            handoff.public_url(),
+                            &known,
+                        )
                     }
                 };
                 let unplayable = if to.is_link() {
@@ -2088,22 +2098,29 @@ impl Library {
                     Some(true) if source_owned => {
                         Ok(Step::conflict(&target, "an Arr still owns the source"))
                     }
-                    Some(true) if state == MOVED && !plays()? => {
-                        Ok(Step::conflict(&target, unplayable))
-                    }
-                    Some(true) => {
-                        if state == MOVED {
-                            root.remove(&source, usize::MAX)?;
+                    Some(true) if state == MOVED => match live()? {
+                        Check::PreviousKey(index) if retained != Some(index) => {
+                            Ok(Step::PreviousKey(index))
                         }
-                        Ok(Step::Ready)
-                    }
+                        check if check.matches() => {
+                            root.remove(&source, usize::MAX)?;
+                            Ok(Step::Ready)
+                        }
+                        _ => Ok(Step::conflict(&target, unplayable)),
+                    },
+                    Some(true) => Ok(Step::Ready),
                     // Closing the row drops its retry record, so the target must
                     // still play under the keys and mount `/view` and FUSE serve now.
-                    None if may_have_removed && !plays()? => Ok(Step::Held(Step::conflict_reason(
-                        &target,
-                        &format!("the source is gone and {unplayable}"),
-                    ))),
-                    None if may_have_removed => Ok(Step::Ready),
+                    None if may_have_removed => match live()? {
+                        Check::PreviousKey(index) if state == MOVED && retained != Some(index) => {
+                            Ok(Step::PreviousKey(index))
+                        }
+                        check if check.matches() => Ok(Step::Ready),
+                        _ => Ok(Step::Held(Step::conflict_reason(
+                            &target,
+                            &format!("the source is gone and {unplayable}"),
+                        ))),
+                    },
                     None | Some(false) => Ok(Step::Held(Step::conflict_reason(
                         &target,
                         "the original source disappeared or changed",
@@ -3477,6 +3494,8 @@ impl Check {
 
 /// Whether `/view` accepts the STRM at `path` now, without counting a use.
 /// `public_url` is the one the settings hold now, not the one the pass started with.
+/// A replaced key that signs it is returned as its index in `pass`, the keys the
+/// pass started with; a key `pass` does not hold counts as not accepted.
 fn plays_now(
     root: &Root,
     path: &Path,
@@ -3484,12 +3503,13 @@ fn plays_now(
     item: ItemId,
     dav: &WebDav,
     public_url: String,
-) -> io::Result<bool> {
+    pass: &Known,
+) -> io::Result<Check> {
     let live = {
         let access = dav.access.read().unwrap_or_else(PoisonError::into_inner);
         // `/view` refuses every STRM without a current key.
         let Some(current) = access.strm_key.clone() else {
-            return Ok(false);
+            return Ok(Check::Different);
         };
         Known {
             public_url,
@@ -3500,7 +3520,14 @@ fn plays_now(
             ..Known::default()
         }
     };
-    Ok(destination(root, path, pointer, item, &live)?.matches())
+    Ok(match destination(root, path, pointer, item, &live)? {
+        Check::PreviousKey(index) => pass
+            .keys
+            .iter()
+            .position(|k| *k == live.keys[index])
+            .map_or(Check::Different, Check::PreviousKey),
+        check => check,
+    })
 }
 
 /// Whether `path` still holds the exact pointer. A missing path returns `None`.

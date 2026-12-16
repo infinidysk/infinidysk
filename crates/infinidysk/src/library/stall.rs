@@ -2056,3 +2056,71 @@ async fn a_resumed_sweep_is_not_clean() {
     let swept: Sweep = f.library.stored(SWEEP_KEY).await.unwrap();
     assert!(swept.clean_ms.is_some(), "a pass from the start found none");
 }
+
+/// The last check before an unlink names the key that signs the target it read, in
+/// the keys the pass started with, so a replaced key is kept before the source goes.
+#[tokio::test]
+async fn the_live_check_names_the_key_that_signs_the_target() {
+    use super::{Check, Known, Pointer, Root, plays_now};
+    let f = Fixture::new().await;
+    let (path, text) = seed_old_strm(&f).await;
+    let item = super::parse_strm(&text).unwrap().0;
+    {
+        let mut access = f.library.parts.dav.access.write().unwrap();
+        access.strm_key = Some("key".to_owned());
+        access.previous_strm = vec![("old".to_owned(), Arc::default())];
+    }
+    let root = Root::below(std::slice::from_ref(&f.tv), &path).unwrap();
+    let pointer = Pointer::Strm(text);
+    let check = |keys: &[&str]| {
+        let pass = Known {
+            public_url: "http://x".to_owned(),
+            keys: keys.iter().map(|&k| k.to_owned()).collect(),
+            ..Known::default()
+        };
+        let url = "http://x".to_owned();
+        plays_now(
+            &root,
+            &path,
+            &pointer,
+            item,
+            &f.library.parts.dav,
+            url,
+            &pass,
+        )
+        .unwrap()
+    };
+    assert!(check(&["key", "old"]) == Check::PreviousKey(1));
+    // The pass started while the replaced key was still the current one.
+    assert!(check(&["old"]) == Check::PreviousKey(0));
+    assert!(check(&["key"]) == Check::Different);
+    std::fs::write(
+        &path,
+        format!(
+            "http://x/view/{}?downloadKey={}",
+            item.ids_path(),
+            infinidysk_webdav::strm_key("key", &item.ids_path())
+        ),
+    )
+    .unwrap();
+    let current = Pointer::Strm(std::fs::read_to_string(&path).unwrap());
+    let pass = Known {
+        public_url: "http://x".to_owned(),
+        keys: vec!["key".to_owned()],
+        ..Known::default()
+    };
+    let url = "http://x".to_owned();
+    assert!(
+        plays_now(
+            &root,
+            &path,
+            &current,
+            item,
+            &f.library.parts.dav,
+            url,
+            &pass
+        )
+        .unwrap()
+            == Check::Same
+    );
+}
