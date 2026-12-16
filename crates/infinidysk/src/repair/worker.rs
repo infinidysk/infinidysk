@@ -945,31 +945,41 @@ impl Repairs {
             // Staging and cleanup share the lifecycle lock. Only inspect
             // rollback catalogs when this write actually needs eviction.
             let retained = if needed <= capacity && store.used_bytes()? > capacity - needed {
-                runtime.block_on(repairs.rollback_patches(&stopped)).map_err(|error| {
+                let saved = runtime.block_on(repairs.rollback_patches(&stopped)).map_err(|error| {
                     unavailable(format!("repair store full. Eviction paused to protect retained repairs: {error}"))
-                })?
+                })?;
+                // Resolve any uncertain publication before treating an absent row as unused.
+                runtime
+                    .block_on(stopped.run_until_cancelled(repairs.db.drain_repair_writes()))
+                    .ok_or(patch::Error::Cancelled)??;
+                saved
             } else {
-                Vec::new()
+                None
+            };
+            // A failed write or refused publication cannot undo an earlier live eviction.
+            // With a saved database, reclaim only files outside every catalog.
+            let eligible = |owner: Option<BlobId>| {
+                owner.is_none() || (retained.is_none() && owner != Some(nzb))
             };
             let full = || -> anyhow::Error {
-                unavailable(if retained.is_empty() {
+                unavailable(if retained.is_none() {
                     "repaired articles exceed the repair store"
                 } else {
-                    "the repair store is full. Repairs needed for rollback cannot be evicted"
+                    "the repair store is full. A rollback copy is present, so only unused repairs can be removed"
                 }).into()
             };
             match store.evict(
                 needed,
                 |id| {
-                    if retained.binary_search(&id).is_ok() {
+                    if retained.as_ref().is_some_and(|ids| ids.binary_search(&id).is_ok()) {
                         return Ok(false);
                     }
                     runtime
                         .block_on(repairs.db.patch_nzb(id))
-                        .map(|owner| owner != Some(nzb))
+                        .map(eligible)
                         .map_err(|_| patch::Error::Integrity("repair references cannot be read"))
                 },
-                |id| repairs.evict(&runtime, id, nzb, &stopped),
+                |id| repairs.evict(&runtime, id, eligible, &stopped),
                 || stopped.is_cancelled(),
             ) {
                 Err(patch::Error::Capacity) => return Err(full()),
@@ -994,13 +1004,12 @@ impl Repairs {
     }
 
     /// Blocking: drop one stored repair's reference. Admitted readers finish before the
-    /// reference goes, so none loses it mid-read; later readers miss. Repairs of `keep`
-    /// stay: the file being repaired may still need them.
+    /// reference goes. Recheck the owner against the same rule used to plan the batch.
     fn evict(
         &self,
         runtime: &tokio::runtime::Handle,
         id: PatchId,
-        keep: BlobId,
+        eligible: impl Fn(Option<BlobId>) -> bool,
         cancel: &CancellationToken,
     ) -> Result<Option<OwnedSemaphorePermit>, patch::Error> {
         runtime.block_on(async {
@@ -1009,7 +1018,7 @@ impl Repairs {
                 .patch_nzb(id)
                 .await
                 .map_err(|_| patch::Error::Integrity("repair references cannot be read"))?;
-            if owner == Some(keep) {
+            if !eligible(owner) {
                 return Ok(None);
             }
             let readers = tokio::select! {
@@ -1022,6 +1031,9 @@ impl Repairs {
             // A cancelled attempt writes nothing, so it must not drop a repair for room.
             if cancel.is_cancelled() {
                 return Err(patch::Error::Cancelled);
+            }
+            if owner.is_none() {
+                return Ok(Some(readers));
             }
             let items = self
                 .db

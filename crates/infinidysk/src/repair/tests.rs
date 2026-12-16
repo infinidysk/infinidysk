@@ -2356,6 +2356,47 @@ async fn staging_keeps_every_repair_when_the_rollback_database_is_unreadable() {
 }
 
 #[tokio::test]
+async fn failed_staging_with_an_empty_undo_copy_keeps_live_repairs() {
+    let f = Fixture::new().await;
+    let client = Client::new([]);
+    let repairs = install(&client, f.db.clone(), f.root.join("repairs"));
+    // Both live repairs arrived after the snapshot. Neither is in its catalog.
+    f.db.backup_into(&f.root.join("data.sqlite.before-restore"), || false)
+        .await
+        .unwrap();
+    let (old, used) = two_read_repairs(&f, &repairs).await;
+    let store = repairs.store(u64::MAX).unwrap();
+    let mut next = f.patch.clone();
+    next.id = PatchId::new();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let stage = |capacity| {
+        repairs.stage(
+            vec![(next.clone(), vec![0; DATA.len()])],
+            BlobId::new(),
+            capacity,
+            &cancel,
+        )
+    };
+
+    // A newer unreferenced file can make room. Fail the write after eviction.
+    let mut spare = f.patch.clone();
+    spare.id = PatchId::new();
+    drop(store.write(&spare, DATA, || false).unwrap());
+    let error = stage(store.used_bytes().unwrap()).await.unwrap_err();
+    assert!(error.to_string().contains("payload checksum"), "{error:#}");
+    assert_eq!(store.read(&old).unwrap().data.as_ref(), DATA);
+    assert_eq!(f.db.article_repairs("stale@loopback").await.unwrap(), [old]);
+    assert!(store.read(&spare).is_err());
+    // Only live files remain. Refuse the whole batch before attempting the write.
+    let error = stage(used).await.unwrap_err();
+    assert!(error.to_string().contains("rollback"), "{error:#}");
+    assert_eq!(store.used_bytes().unwrap(), used);
+    assert_eq!(store.read(&f.patch).unwrap().data.as_ref(), DATA);
+    drop((store, repairs));
+    f.close().await;
+}
+
+#[tokio::test]
 async fn staging_and_cleanup_keep_the_union_of_cutover_and_undo_repairs() {
     let f = Fixture::new().await;
     let (repairs, vfs, reader) = delivery(&f).await;
@@ -2489,7 +2530,10 @@ async fn rollback_scan_never_migrates_an_old_catalog_or_ignores_a_journal() {
         assert_eq!(std::fs::read(&sidecar).unwrap(), b"pending");
         std::fs::remove_file(sidecar).unwrap();
     }
-    assert_eq!(repairs.rollback_patches(&cancel).await.unwrap(), vec![]);
+    assert_eq!(
+        repairs.rollback_patches(&cancel).await.unwrap(),
+        Some(vec![])
+    );
     assert_eq!(std::fs::read(&path).unwrap(), before);
     // The same missing table on a newer schema, or a malformed ID among
     // valid ones, makes the entire snapshot unreliable.

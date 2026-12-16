@@ -15,7 +15,7 @@ use super::{READERS, Repairs};
 /// `Db::connect`, which would migrate the catalog and change its journal.
 async fn read_rollback(
     path: &Path,
-    ids: &mut Vec<PatchId>,
+    ids: &mut Option<Vec<PatchId>>,
     cancel: &CancellationToken,
 ) -> Result<()> {
     // Bound the combined list of 16-byte IDs. On overflow keep everything.
@@ -39,6 +39,7 @@ async fn read_rollback(
         meta.is_file() && meta.len() > 0,
         "invalid rollback database"
     );
+    let ids = ids.get_or_insert_default();
     infinidysk_db::repair::rollback_patch_ids(path, |id| {
         if ids.len() == MAX_IDS || cancel.is_cancelled() {
             return false;
@@ -140,11 +141,12 @@ impl Repairs {
     /// Keep the union across cutover and restore. An undo copy can still
     /// exist after switching to PostgreSQL. A failed rename can also leave
     /// the original SQLite file beside the cutover copy.
+    /// `None` means no saved database. Even an empty catalog changes staging.
     pub(super) async fn rollback_patches(
         &self,
         cancel: &CancellationToken,
-    ) -> Result<Vec<PatchId>> {
-        let mut ids = Vec::new();
+    ) -> Result<Option<Vec<PatchId>>> {
+        let mut ids = None;
         let live = if let Some(stats) = self.db.sqlite_stats().await? {
             stats.path
         } else {
@@ -162,7 +164,9 @@ impl Repairs {
         read_rollback(&undo, &mut ids, cancel)
             .await
             .context("cannot read the database kept for undo")?;
-        ids.sort_unstable();
+        if let Some(ids) = &mut ids {
+            ids.sort_unstable();
+        }
         Ok(ids)
     }
 
@@ -222,7 +226,7 @@ impl Repairs {
             return Ok(0);
         }
         let retained = match self.rollback_patches(cancel).await {
-            Ok(ids) => ids,
+            Ok(ids) => ids.unwrap_or_default(),
             Err(error) => {
                 tracing::warn!(reason = %error, "repair cleanup paused to protect rollback files");
                 return Ok(0);
