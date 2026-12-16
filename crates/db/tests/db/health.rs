@@ -258,6 +258,46 @@ pub(super) async fn first_checks(db: &Db) {
             ..woken
         }
     );
+    // Playback can start while waiting for the row lock or while the
+    // deletion is in progress. Neither case may leave a deletion record.
+    let repairing = HealthStatus {
+        state: HealthState::Repairing,
+        ..restored
+    };
+    db.set_health(id, &repairing, Recheck::None)
+        .await
+        .expect("repair");
+    let check = HealthCheck {
+        created_at: now_ms(),
+        item_id: id,
+        path: broken.path,
+        result: HealthResult::Missing,
+        repair: Repair::Deleted,
+        message: None,
+    };
+    let history = db.item_checks(id, 5).await.expect("history");
+    for pause_at in [1, 2] {
+        let calls = std::cell::Cell::new(0);
+        assert!(
+            !db.delete_after_check(&check, repairing.repair_request, || {
+                calls.set(calls.get() + 1);
+                (calls.get() == pause_at).then_some(100 + pause_at)
+            })
+            .await
+            .expect("hold deletion")
+        );
+        assert_eq!(calls.get(), pause_at);
+        assert_eq!(
+            db.health(id)
+                .await
+                .expect("read")
+                .expect("file")
+                .1
+                .next_check,
+            Some(100 + pause_at)
+        );
+        assert_eq!(db.item_checks(id, 5).await.expect("history"), history);
+    }
 }
 
 #[tokio::test]

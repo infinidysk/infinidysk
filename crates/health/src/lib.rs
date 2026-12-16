@@ -130,7 +130,7 @@ pub struct Health {
     settings: watch::Receiver<Settings>,
     importing: Gate,
     streaming: Arc<dyn Fn() -> bool + Send + Sync>,
-    in_use: Box<dyn Fn(ItemId) -> bool + Send + Sync>,
+    repair_delay: Box<dyn Fn(ItemId, bool) -> Option<Duration> + Send + Sync>,
     analyzer: Option<Analyzer>,
     http: reqwest::Client,
     arr_wait: Duration,
@@ -177,7 +177,7 @@ impl Health {
             category_owner: Box::new(|_, _| CategoryMatch::Other),
             importing: Box::new(|| false),
             streaming: Arc::new(|| false),
-            in_use: Box::new(|_| false),
+            repair_delay: Box::new(|_, _| None),
             analyzer: None,
             http,
             arr_wait: ARR_WAIT,
@@ -215,10 +215,14 @@ impl Health {
         (self.streaming)()
     }
 
-    /// Holds back the repair of a file while `in_use` says it is open.
+    /// Recheck open handles and recent reads before each destructive action.
+    /// The second argument lets an explicit request skip startup grace.
     #[must_use]
-    pub fn with_in_use(mut self, in_use: impl Fn(ItemId) -> bool + Send + Sync + 'static) -> Self {
-        self.in_use = Box::new(in_use);
+    pub fn with_repair_delay(
+        mut self,
+        delay: impl Fn(ItemId, bool) -> Option<Duration> + Send + Sync + 'static,
+    ) -> Self {
+        self.repair_delay = Box::new(delay);
         self
     }
 

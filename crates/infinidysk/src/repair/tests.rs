@@ -2019,6 +2019,39 @@ async fn check_delivery(omitted: bool) {
             .await
             .unwrap()
             .unwrap();
+    // The WebDAV range has closed. A manual repair bypasses startup grace,
+    // so only the served bytes protect the file between these two opens.
+    assert!(!vfs.sessions().has_open());
+    let playback = Arc::clone(vfs.sessions());
+    let (_arr_tx, arr) = tokio::sync::watch::channel(vec![]);
+    let (_health_tx, settings) =
+        tokio::sync::watch::channel(infinidysk_health::Settings::default());
+    let health = infinidysk_health::Health::new(f.db.clone(), client.clone(), arr, settings)
+        .unwrap()
+        .with_repair_delay(move |id, manual| playback.repair_delay(id, manual));
+    assert!(health.request_repair(file.id).await.unwrap());
+    assert!(health.step().await.unwrap());
+    let (_, status) = f.db.health(file.id).await.unwrap().unwrap();
+    assert!(status.manual_repair);
+    assert_eq!(status.state, infinidysk_db::HealthState::Repairing);
+    assert_eq!(status.repair_attempts, 0);
+    assert!(status.next_check.unwrap() > infinidysk_db::now_ms());
+
+    let node = vfs.lookup("/content/source.bin").await.unwrap().unwrap();
+    let origin = infinidysk_vfs::Origin {
+        delivery: infinidysk_vfs::Delivery::Fuse,
+        client: "test".into(),
+        player: None,
+    };
+    let mut reader = vfs.open(&node, origin).await.unwrap().unwrap();
+    tokio::io::AsyncSeekExt::seek(&mut reader, std::io::SeekFrom::Start(9))
+        .await
+        .unwrap();
+    let mut suffix = Vec::new();
+    reader.read_to_end(&mut suffix).await.unwrap();
+    assert_eq!(suffix, &DATA[9..]);
+    drop(reader);
+    drop(health);
     let mut analysis = vfs.open_analysis(&file).await.unwrap();
     let mut data = Vec::new();
     analysis.read_to_end(&mut data).await.unwrap();

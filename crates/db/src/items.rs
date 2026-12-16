@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 use infinidysk_core::{BlobId, ItemId, ItemKind, JobId, name::fold};
 use uuid::Uuid;
 
+use crate::health::{HealthCheck, INSERT_HEALTH_CHECK, bind_health_check};
 use crate::{
     Change, DELETE_UNUSED_BLOB, Db, EMPTY_DIR, Error, Guarded, HealthState, Item, ItemRow,
     JobStatus, LOCK_SUBTREE, ListingChange, Pool, RELEASE_NZB, SUBTREE_BLOBS, delete_subtree,
@@ -146,10 +147,39 @@ impl Db {
         id: ItemId,
         state: HealthState,
     ) -> Result<Guarded, Error> {
+        self.delete_in_state(id, state, None, || None).await
+    }
+
+    /// Automatic deletion after an unowned verdict. A new repair request,
+    /// patch reset or reader during the owner lookup keeps the file.
+    pub async fn delete_after_check(
+        &self,
+        check: &HealthCheck,
+        request: i64,
+        defer: impl Fn() -> Option<i64>,
+    ) -> Result<bool, Error> {
+        Ok(self
+            .delete_in_state(
+                check.item_id,
+                HealthState::Repairing,
+                Some((request, check)),
+                defer,
+            )
+            .await?
+            == Guarded::Applied)
+    }
+
+    async fn delete_in_state(
+        &self,
+        id: ItemId,
+        state: HealthState,
+        request: Option<(i64, &HealthCheck)>,
+        defer: impl Fn() -> Option<i64>,
+    ) -> Result<Guarded, Error> {
         // The files `files_in_state!` lists; a folder has no metadata blob.
-        const LOCK: &str = "SELECT health_state FROM items \
+        const LOCK: &str = "SELECT health_state, repair_request FROM items \
                             WHERE id = $1 AND kind <> $2 AND meta_blob IS NOT NULL FOR UPDATE";
-        const STATE: &str = "SELECT health_state FROM items \
+        const STATE: &str = "SELECT health_state, repair_request FROM items \
                              WHERE id = $1 AND kind <> $2 AND meta_blob IS NOT NULL";
         let read = if matches!(self.pool, Pool::Postgres(_)) {
             LOCK
@@ -158,7 +188,7 @@ impl Db {
         };
         let done = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            let stored: Option<i16> = sqlx::query_scalar(read)
+            let stored: Option<(i16, i64)> = sqlx::query_as(read)
                 .bind(id.0)
                 .bind(ItemKind::Directory as i16)
                 .fetch_optional(&mut *tx)
@@ -168,12 +198,25 @@ impl Db {
                     tx.rollback().await?;
                     Guarded::NotFound
                 }
-                Some(stored) if stored != state as i16 => {
+                Some((stored, revision)) if stored != state as i16 || request.is_some_and(|(r,_)| r != revision) => {
                     tx.rollback().await?;
                     Guarded::LeftState
                 }
-                Some(_) => {
-                    delete_subtree!(self, tx, id.0);
+                Some((_, revision)) => {
+                    let mut hold = defer();
+                    if hold.is_none() {
+                        if let Some((_, check)) = request {
+                            bind_health_check!(sqlx::query(INSERT_HEALTH_CHECK), check)
+                                .execute(&mut *tx).await?;
+                        }
+                        delete_subtree!(self, tx, id.0);
+                        hold = defer();
+                    }
+                    if let Some(until) = hold {
+                        tx.rollback().await?;
+                        self.postpone_health(id, until, revision).await?;
+                        return Ok(Guarded::LeftState);
+                    }
                     tx.commit().await?;
                     Guarded::Applied
                 }

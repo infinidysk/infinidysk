@@ -178,6 +178,9 @@ pub struct HealthStatus {
     /// Unix milliseconds; also when a repair or reconciliation step is next due.
     pub next_check: Option<i64>,
     pub repair_attempts: i16,
+    /// A pending repair grant from the Health page or Explorer.
+    /// Only skips startup grace. Active readers are always protected.
+    pub manual_repair: bool,
     /// Deadline of an accepted Arr replacement, in Unix milliseconds. Playback
     /// can keep the file visible until a check confirms it still needs repair.
     pub hidden_until: Option<i64>,
@@ -266,6 +269,7 @@ struct HealthWorkRow {
     last_health_check: Option<i64>,
     next_health_check: Option<i64>,
     repair_attempts: i16,
+    grant_at: Option<i64>,
     hidden_until: Option<i64>,
     recheck_requested: i16,
     suspect_since: Option<i64>,
@@ -284,6 +288,9 @@ impl TryFrom<HealthWorkRow> for (Item, HealthStatus) {
             last_check: r.last_health_check,
             next_check: r.next_health_check,
             repair_attempts: r.repair_attempts,
+            manual_repair: r.grant_at.is_some_and(|at| {
+                at > now_ms().saturating_sub(replacements::REPLACEMENT_WINDOW_MS)
+            }),
             hidden_until: r.hidden_until,
             recheck: match r.recheck_requested {
                 -1 => Recheck::Deferred,
@@ -317,6 +324,9 @@ macro_rules! select_health {
             "SELECT ",
             item_columns!(),
             ", last_health_check, next_health_check, repair_attempts, hidden_until, \
+             CASE WHEN health_state = 4 THEN (\
+                 SELECT MAX(a.created_at) FROM replacement_attempts a WHERE a.item_id = items.id \
+                 AND a.instance_id IS NULL AND a.requested_at IS NULL) END AS grant_at, \
              recheck_requested, suspect_since, blocklist_arr, blocklist_since, repair_request \
              FROM items ",
             $filter
@@ -325,7 +335,7 @@ macro_rules! select_health {
 }
 
 /// Adds a [`HealthCheck`] to the history; [`bind_health_check!`] binds it.
-const INSERT_HEALTH_CHECK: &str = "INSERT INTO health_checks \
+pub(crate) const INSERT_HEALTH_CHECK: &str = "INSERT INTO health_checks \
     (id, created_at, item_id, path, result, repair, message, path_folded) \
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)";
 
@@ -371,6 +381,8 @@ macro_rules! bind_health_check {
             .bind(fold(&check.path))
     }};
 }
+
+pub(crate) use bind_health_check;
 
 /// The caller has locked the item. Lock its blob second, as in repair publication.
 /// A stale observation rolls back the whole step, including any pending recheck change.
@@ -590,6 +602,21 @@ impl Db {
         pending: Recheck,
         finish: Finish<'_>,
     ) -> Result<bool, Error> {
+        self.finish_health_unless_playing(id, status, handled, pending, finish, || None)
+            .await
+    }
+
+    /// Check playback after taking the item lock. An accepted Arr request
+    /// still commits once, but the file stays visible until the hold ends.
+    pub async fn finish_health_unless_playing(
+        &self,
+        id: ItemId,
+        status: &HealthStatus,
+        handled: Recheck,
+        pending: Recheck,
+        finish: Finish<'_>,
+        defer_hide: impl Fn() -> Option<i64>,
+    ) -> Result<bool, Error> {
         const STORED: &str = "SELECT path, health_state, repair_request, reset_repair_request \
                               FROM items WHERE id = $1";
         const STORED_LOCKED: &str = "SELECT path, health_state, repair_request, reset_repair_request \
@@ -650,7 +677,7 @@ impl Db {
             None
         };
         let now = now_ms();
-        let before: Option<(String, i16)> = on!(self, pool => {
+        let changed_path: Option<String> = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             let before: Option<(String, i16, i64, Option<i64>)> = sqlx::query_as(stored)
                 .bind(id.0)
@@ -714,7 +741,7 @@ impl Db {
             if let Some((attempt, now)) = replaced {
                 // Its search reached the Arr, so a fallback it started is no longer pending.
                 sqlx::query(
-                    "UPDATE replacement_attempts SET requested_at = $2, fallback_pending = NULL \
+                    "UPDATE replacement_attempts SET requested_at = $2, fallback_pending = NULL, deferred_request = NULL \
                      WHERE id = $1",
                 )
                     .bind(attempt)
@@ -763,16 +790,37 @@ impl Db {
                 let message = |result| (verdict.message)(path, result);
                 replacements::report_in!(tx, id.0, verdict.result, message, now);
             }
+            // The Arr acknowledgement and its charge stand even when a reader
+            // returned during the writes. Keep the accepted deadline to resume it.
+            let mut hidden = status.state == HealthState::Hidden;
+            if from_repair && hidden && let Some(until) = defer_hide() {
+                if let Some((attempt, _)) = replaced {
+                    // Only this uninterrupted repair can learn the download
+                    // of an accepted search that had none when it was sent.
+                    sqlx::query("UPDATE replacement_attempts SET deferred_request = \
+                                 (SELECT repair_request FROM items WHERE id = $2) WHERE id = $1 AND awaited IS NULL")
+                        .bind(attempt)
+                        .bind(id.0)
+                        .execute(&mut *tx).await?;
+                }
+                sqlx::query("UPDATE items SET health_state = $2, next_health_check = $3 WHERE id = $1")
+                    .bind(id.0)
+                    .bind(HealthState::Repairing as i16)
+                    .bind(until)
+                    .execute(&mut *tx).await?;
+                hidden = false;
+            }
             tx.commit().await?;
-            before.map(|(path, state, ..)| (path, state))
+            before.and_then(|(path, state, ..)| {
+                ((state == HealthState::Hidden as i16) != hidden)
+                    .then_some(path)
+            })
         });
         if metadata.is_some_and(|m| m.changed.is_some()) {
             self.blob_epoch.fetch_add(1, Ordering::Release);
         }
         // Listings filter hidden files, so a change of visibility changes them.
-        if let Some((path, state)) = before
-            && (state == HealthState::Hidden as i16) != (status.state == HealthState::Hidden)
-        {
+        if let Some(path) = changed_path {
             self.listing_changed(|| ListingChange::Items(vec![(path, Some(id))].into()));
         }
         self.notify(Change::Health);
