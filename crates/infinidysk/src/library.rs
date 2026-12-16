@@ -2066,16 +2066,10 @@ impl Library {
                     Check::Same | Check::PreviousKey(_) => {}
                 }
                 let original = holds(&root, &source, &from)?;
-                // The pass read its keys when it started. The current key, a replaced
-                // key or C#'s form may have changed since, so check the target against
-                // what `/view` accepts now, just before the unlink.
-                // ponytail: no lock is held across the unlink, because a hung
-                // folder would then block `/view` or revocation; a revocation
-                // between this check and the unlink still wins the race.
-                // A link plays only through the mount that runs now: a link into a
-                // former mount names the same item but no longer opens.
-                // The target can change between the two reads. A replaced key that
+                // The URL, keys or target can change during a pass. A key that
                 // signs the target read last must be kept before the unlink too.
+                // ponytail: serializing settings changes with the unlink would
+                // close the remaining race, but a hung folder could block revocation.
                 let live = || {
                     if to.is_link() {
                         destination(&root, &target, &to, item, &known)
@@ -2094,27 +2088,29 @@ impl Library {
                 let unplayable = if to.is_link() {
                     "the target link does not lead into the current mount"
                 } else {
-                    "the target's STRM key is no longer accepted"
+                    "the target's STRM URL or signing key is no longer accepted"
                 };
                 match original {
                     Some(true) if source_owned => {
                         Ok(Step::conflict(&target, "an Arr still owns the source"))
                     }
-                    Some(true) if state == MOVED => match live()? {
-                        Check::PreviousKey(index) if retained != Some(index) => {
-                            Ok(Step::PreviousKey(index))
+                    Some(true) if state == MOVED => {
+                        // Sync can stall. Check playback after it returns, just
+                        // before removing the source.
+                        if let Err(error) = sync_target(&root, &target, &to) {
+                            return Ok(Step::Held(error.to_string()));
                         }
-                        // Another writer may have replaced the target since it
-                        // was synced. Keep the source and the row until it is.
-                        check if check.matches() => match sync_target(&root, &target, &to) {
-                            Ok(()) => {
+                        match live()? {
+                            Check::PreviousKey(index) if retained != Some(index) => {
+                                Ok(Step::PreviousKey(index))
+                            }
+                            check if check.matches() => {
                                 root.remove(&source, usize::MAX)?;
                                 Ok(Step::Ready)
                             }
-                            Err(error) => Ok(Step::Held(error.to_string())),
-                        },
-                        _ => Ok(Step::conflict(&target, unplayable)),
-                    },
+                            _ => Ok(Step::conflict(&target, unplayable)),
+                        }
+                    }
                     Some(true) => Ok(Step::Ready),
                     // Closing the row drops its retry record, so the target must
                     // still play under the keys and mount `/view` and FUSE serve now.

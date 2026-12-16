@@ -134,6 +134,7 @@ pub(super) fn sync_point(
     path: &Path,
     sync: impl FnOnce() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
+    stall_point(path);
     match fail(path) {
         Some(Fail::Sync) => Err(crate::confined::unsynced(std::io::Error::other(
             "the folder could not be synced",
@@ -1068,7 +1069,7 @@ async fn replay_keeps_the_source_when_view_stopped_accepting_the_target() {
         assert!(
             progress.problems[0]
                 .reason
-                .contains("the target's STRM key is no longer accepted"),
+                .contains("the target's STRM URL or signing key is no longer accepted"),
             "legacy: {legacy}: {}",
             progress.problems[0].reason
         );
@@ -1141,7 +1142,7 @@ async fn replay_holds_a_gone_source_when_view_stopped_accepting_the_target() {
         assert!(
             progress.problems[0]
                 .reason
-                .contains("the target's STRM key is no longer accepted"),
+                .contains("the target's STRM URL or signing key is no longer accepted"),
             "legacy: {legacy}: {}",
             progress.problems[0].reason
         );
@@ -1476,11 +1477,7 @@ async fn a_landed_target_whose_folder_cannot_be_synced_keeps_its_source() {
     assert_eq!(f.db.conversions().await.unwrap().len(), 0);
 }
 
-/// A moved row reuses whatever STRM now plays at the target, which another writer may
-/// have put there unsynced. While its sync fails, the source and the row stay.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_moved_row_syncs_the_target_before_it_removes_the_source() {
-    let f = Fixture::new().await;
+async fn seed_moved_strm(f: &Fixture) -> (PathBuf, PathBuf) {
     let source = f.movies.join("a.mkv");
     let target = f.movies.join("a.strm");
     let item = f.link(&source);
@@ -1504,6 +1501,15 @@ async fn a_moved_row_syncs_the_target_before_it_removes_the_source() {
     })
     .await
     .unwrap();
+    (source, target)
+}
+
+/// A moved row reuses whatever STRM now plays at the target, which another writer may
+/// have put there unsynced. While its sync fails, the source and the row stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_row_syncs_the_target_before_it_removes_the_source() {
+    let f = Fixture::new().await;
+    let (source, target) = seed_moved_strm(&f).await;
     FAILS.lock().unwrap().push((target.clone(), Fail::Sync));
     let mut waiting = None;
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -1528,6 +1534,37 @@ async fn a_moved_row_syncs_the_target_before_it_removes_the_source() {
         std::fs::symlink_metadata(&source).is_err(),
         "the source is removed"
     );
+    assert_eq!(f.db.conversions().await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn a_url_change_during_target_sync_keeps_the_source() {
+    let f = Fixture::with_stall(LIMIT * 3).await;
+    let (source, target) = seed_moved_strm(&f).await;
+    let written = std::fs::read_to_string(&target).unwrap();
+    let mut pass = f.pass().await;
+    let mut settings = f.library.settings().await;
+    let hung = Hung::new(&target);
+    let change_url = async {
+        hung.entered().await;
+        settings.network.public_url = "http://new".into();
+        f.library.parts.handoff.configure(&settings);
+        drop(hung);
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut waiting = None;
+    let replay = f
+        .library
+        .finish_unfinished(&mut pass, &mut waiting, &cancel);
+    let (result, ()) = tokio::time::timeout(LIMIT, async { tokio::join!(replay, change_url) })
+        .await
+        .expect("replay did not reach and finish the target sync");
+    assert!(matches!(result, Ok(false)));
+    assert!(source.is_symlink());
+    assert_eq!(std::fs::read_to_string(target).unwrap(), written);
+    let progress = f.library.lock().progress.clone();
+    assert_eq!(progress.problems_total, 1);
+    assert!(progress.problems[0].reason.contains("STRM URL"));
     assert_eq!(f.db.conversions().await.unwrap().len(), 0);
 }
 
