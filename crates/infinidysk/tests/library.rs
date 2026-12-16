@@ -400,6 +400,16 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
     ];
     db.add_history(&history, &items, &[]).await.unwrap();
     let pointer = |item: &Item| format!("{}/{}", mount.display(), item.id.ids_path());
+    // Without FUSE, provide the mounted files the converter checks before unlinking.
+    for item in [&e, &f, &g, &h] {
+        let path = mount.join(item.id.ids_path());
+        if !tokio::fs::try_exists(&path).await.unwrap() {
+            tokio::fs::create_dir_all(path.parent().unwrap())
+                .await
+                .unwrap();
+            tokio::fs::write(path, b"").await.unwrap();
+        }
+    }
     for item in [&e, &f, &g, &h] {
         link(&season.join(&item.name), &pointer(item));
     }

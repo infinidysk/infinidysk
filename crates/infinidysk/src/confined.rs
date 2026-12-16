@@ -98,6 +98,12 @@ pub struct Root {
     fd: OwnedFd,
 }
 
+/// Keep the file open so its inode cannot be reused before the final check.
+pub struct SyncedFile {
+    _fd: OwnedFd,
+    before: FileStat,
+}
+
 impl Root {
     pub fn open(path: &Path) -> io::Result<Self> {
         Ok(Self {
@@ -221,7 +227,7 @@ impl Root {
     }
 
     /// Syncs the regular file at `path`, refusing a symlink or anything else there.
-    pub fn sync_file(&self, path: &Path) -> io::Result<()> {
+    pub fn sync_file(&self, path: &Path) -> io::Result<SyncedFile> {
         let (dirs, name) = self.split(path)?;
         let chain = self.dirs(&dirs, None)?;
         // Non-blocking, so a FIFO put in its place cannot hang the open.
@@ -231,13 +237,30 @@ impl Root {
             OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
             Mode::empty(),
         )?;
-        if kind(&fstat(&fd)?) != SFlag::S_IFREG {
+        let before = fstat(&fd)?;
+        if kind(&before) != SFlag::S_IFREG {
             return Err(io::Error::other(format!(
                 "{} is not a regular file",
                 path.display()
             )));
         }
-        fsync(&fd).map_err(unsynced)
+        fsync(&fd).map_err(unsynced)?;
+        Ok(SyncedFile { _fd: fd, before })
+    }
+
+    /// A replacement or an in-place edit during sync needs its own sync.
+    pub fn still_synced(&self, path: &Path, file: &SyncedFile) -> io::Result<bool> {
+        let (dirs, name) = self.split(path)?;
+        let chain = self.dirs(&dirs, None)?;
+        let now = fstatat(last(&chain), name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+        let before = &file.before;
+        Ok(now.st_dev == before.st_dev
+            && now.st_ino == before.st_ino
+            && now.st_size == before.st_size
+            && now.st_mtime == before.st_mtime
+            && now.st_mtime_nsec == before.st_mtime_nsec
+            && now.st_ctime == before.st_ctime
+            && now.st_ctime_nsec == before.st_ctime_nsec)
     }
 
     /// Removes the file at `path` if there, then the folders this empties, keeping the

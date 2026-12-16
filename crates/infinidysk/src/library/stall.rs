@@ -820,9 +820,6 @@ async fn a_competing_link_is_reused_only_for_the_same_item() {
     let item = super::parse_strm(&text).unwrap().item;
     let target = source.with_extension("");
     let cancel = tokio_util::sync::CancellationToken::new();
-    let mounted = f.mount.join(item.ids_path());
-    std::fs::create_dir_all(mounted.parent().unwrap()).unwrap();
-    std::fs::write(mounted, "").unwrap();
     let valid = PathBuf::from("../mnt").join(item.ids_path());
     for winner in [
         PathBuf::from("../mnt").join(ItemId::new().ids_path()),
@@ -1210,7 +1207,7 @@ async fn a_conflict_skips_the_walk_and_late_import_and_keeps_the_old_key() {
     // Switching back to STRM with the mount offline can undo the link move
     // and rewrite the intact STRM with the current key in the same pass.
     std::fs::remove_file(&target).unwrap();
-    std::fs::remove_dir(f.mount.join(".ids")).unwrap();
+    std::fs::rename(f.mount.join(".ids"), f.root.join("offline")).unwrap();
     f.db.put_conversion(&c).await.unwrap();
     let mut settings = f.library.settings().await;
     settings.imports.strategy = super::ImportStrategy::Strm;
@@ -1270,15 +1267,13 @@ async fn an_unreadable_target_keeps_the_move_for_retry() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_resumed_row_keeps_a_target_it_did_not_write_beside_a_replaced_source() {
     let f = Fixture::new().await;
-    let source = f.movies.join("a.mkv");
-    let target = f.movies.join("a.strm");
-    let item = f.link(&source);
-    let original = std::fs::read_link(&source)
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    let written = f.strm(item).await;
-    std::fs::write(&target, &written).unwrap();
+    let (target, written) = seed_old_strm(&f).await;
+    let item = super::parse_strm(&written).unwrap().item;
+    let source = target.with_extension("");
+    let original = format!("{}/{}", f.mount.display(), item.ids_path());
+    let mut keys: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    keys[0].rewritten_ms = Some(super::now_ms());
+    f.library.store(KEYS_KEY, &keys).await;
     let c = Conversion {
         source: source.display().to_string(),
         target: target.display().to_string(),
@@ -1287,13 +1282,12 @@ async fn a_resumed_row_keeps_a_target_it_did_not_write_beside_a_replaced_source(
         from_link: true,
         to_link: false,
         original,
-        written: written.clone(),
+        written: f.strm(item).await,
         owners: "[]".to_owned(),
         reason: None,
     };
     f.db.put_conversion(&c).await.unwrap();
     // An Arr replaces the source while we are down.
-    std::fs::remove_file(&source).unwrap();
     let replaced = f.link(&source);
 
     let mut waiting = None;
@@ -1316,6 +1310,11 @@ async fn a_resumed_row_keeps_a_target_it_did_not_write_beside_a_replaced_source(
         "the new source stays"
     );
     assert_eq!(f.db.conversions().await.unwrap().len(), 0);
+    let saved: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    assert_eq!(
+        saved[0].rewritten_ms, None,
+        "the surviving target still needs its key"
+    );
 }
 
 #[tokio::test]
@@ -1525,6 +1524,20 @@ async fn a_moved_row_syncs_the_target_before_it_removes_the_source() {
     );
     assert_eq!(f.db.conversions().await.unwrap().len(), 1, "the row stays");
 
+    // After an unsynced unlink the source is gone, but a replacement STRM
+    // still needs a successful sync before the retry record can go.
+    for path in [&source, &target] {
+        FAILS.lock().unwrap().push((path.clone(), Fail::Sync));
+        let left = f
+            .library
+            .finish_unfinished(&mut f.pass().await, &mut waiting, &cancel)
+            .await;
+        FAILS.lock().unwrap().retain(|(p, _)| p != path);
+        assert!(!source.is_symlink());
+        assert!(matches!(left, Ok(true)));
+        assert_eq!(f.db.conversions().await.unwrap().len(), 1);
+    }
+
     let left = f
         .library
         .finish_unfinished(&mut f.pass().await, &mut waiting, &cancel)
@@ -1534,6 +1547,53 @@ async fn a_moved_row_syncs_the_target_before_it_removes_the_source() {
         std::fs::symlink_metadata(&source).is_err(),
         "the source is removed"
     );
+    assert_eq!(f.db.conversions().await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn losing_the_mounted_item_during_link_sync_keeps_the_strm() {
+    let f = Fixture::with_stall(LIMIT * 3).await;
+    let (source, text) = seed_old_strm(&f).await;
+    let target = source.with_extension("");
+    let hung = Hung::new(&target);
+    let unmount = async {
+        hung.entered().await;
+        std::fs::rename(f.mount.join(".ids"), f.root.join("offline")).unwrap();
+        drop(hung);
+    };
+    f.library.start(Run::default()).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    tokio::time::timeout(LIMIT, async {
+        tokio::join!(f.library.convert(&cancel), unmount)
+    })
+    .await
+    .unwrap();
+    assert!(target.is_symlink());
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), text);
+}
+
+#[tokio::test]
+async fn a_strm_replaced_after_file_sync_needs_another_sync() {
+    let f = Fixture::with_stall(LIMIT * 3).await;
+    let (source, target) = seed_moved_strm(&f).await;
+    let hung = Hung::new(&target);
+    let replace = async {
+        hung.entered().await;
+        let other = f.movies.join("other");
+        std::fs::copy(&target, &other).unwrap();
+        std::fs::rename(other, &target).unwrap();
+        drop(hung);
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    tokio::time::timeout(LIMIT, async {
+        tokio::join!(f.library.convert(&cancel), replace)
+    })
+    .await
+    .unwrap();
+    assert!(source.is_symlink());
+    assert_eq!(f.db.conversions().await.unwrap().len(), 1);
+    f.library.convert(&cancel).await;
+    assert!(!source.is_symlink());
     assert_eq!(f.db.conversions().await.unwrap().len(), 0);
 }
 
@@ -1691,6 +1751,9 @@ async fn seed_old_strm(f: &Fixture) -> (PathBuf, String) {
     };
     f.db.insert(&[item], &[]).await.unwrap();
     let ids = id.ids_path();
+    let mounted = f.mount.join(&ids);
+    std::fs::create_dir_all(mounted.parent().unwrap()).unwrap();
+    std::fs::write(mounted, "").unwrap();
     let strm = f.tv.join("a.mkv.strm");
     let old = format!(
         "http://x/view/{ids}?downloadKey={}",
@@ -2417,7 +2480,10 @@ async fn startup_tick_and_rollback_keep_the_key_of_a_journaled_strm_source() {
     assert!(!target.is_symlink());
     assert_eq!(f.db.conversions().await.unwrap().len(), 0);
 
-    // Rolling back before tick must also clear the key's deadline before deleting the row.
+    // The mount is up, but the link dangles. Rollback must still clear
+    // the key's deadline before deleting the row.
+    std::os::unix::fs::symlink(&row.written, &target).unwrap();
+    std::fs::remove_file(&row.written).unwrap();
     f.db.put_conversion(&row).await.unwrap();
     f.library.store(KEYS_KEY, &keys).await;
     f.library.publish_keys(&keys);
@@ -2523,8 +2589,6 @@ async fn a_reused_legacy_strm_cancels_legacy_retirement() {
     let target = f.tv.join("a.strm");
     let ids = item.ids_path();
     let path = f.mount.join(&ids);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, b"data").unwrap();
     std::os::unix::fs::symlink(&path, &source).unwrap();
     f.library.parts.dav.access.write().unwrap().legacy_strm = Some(Arc::default());
     let mut cfg = f.library.settings().await;

@@ -2084,10 +2084,7 @@ impl Library {
                     continue;
                 }
                 Ok(Step::Stopped(reason)) => {
-                    if !c.from_link {
-                        self.keep_source_strm(&c, pass, reason.is_some()).await?;
-                    }
-                    self.undo(&c, &owned).await?;
+                    self.undo(&c, &owned, pass).await?;
                     return match reason {
                         Some(reason) => Err(Fault::Conflict(reason)),
                         None => Ok(false),
@@ -2098,7 +2095,7 @@ impl Library {
                     // A stalled worker may still publish. A failed first write
                     // that never landed has nothing to resume.
                     if !resumed && c.state == INTENT && matches!(error, Fault::File(_)) {
-                        self.undo(&c, &owned).await?;
+                        self.undo(&c, &owned, pass).await?;
                     }
                     return Err(error);
                 }
@@ -2146,26 +2143,17 @@ impl Library {
         Ok(true)
     }
 
-    /// Keep any replaced key or C# legacy form signing a surviving STRM source
-    /// before `undo` removes the journal row that startup checks inspect.
-    async fn keep_source_strm(
-        &self,
-        c: &Conversion,
-        pass: &mut Pass,
-        blocked: bool,
-    ) -> Result<(), Fault> {
-        match pass
-            .retiring_signature(&self.gates, Path::new(&c.source))
-            .await
-        {
+    /// Either end of the move can be the only surviving STRM.
+    async fn keep_surviving_strm(&self, path: &str, pass: &mut Pass) -> Result<(), Fault> {
+        match pass.retiring_signature(&self.gates, Path::new(path)).await {
             Ok(Some(retiring)) => {
                 if let Some(index) = retiring.key {
                     self.keep_keys(Some(&pass.known.keys[index]))
                         .await
                         .map_err(Fault::Wait)?;
-                    if blocked {
+                    if pass.blocked.contains(Path::new(path)) {
                         pass.kept
-                            .record(|| format!("{} still uses a replaced key", c.source));
+                            .record(|| format!("{path} still uses a replaced key"));
                     }
                 }
                 if retiring.legacy {
@@ -2179,7 +2167,7 @@ impl Library {
                 self.keep_keys(None).await.map_err(Fault::Wait)?;
                 self.keep_legacy().await.map_err(Fault::Wait)?;
                 pass.kept
-                    .record(|| format!("could not check {}: {reason}", c.source));
+                    .record(|| format!("could not check {path}: {reason}"));
                 Ok(())
             }
         }
@@ -2257,76 +2245,80 @@ impl Library {
                     Check::Same | Check::Retiring(_) => {}
                 }
                 let original = holds(&root, &source, &from)?;
-                // The URL, keys or target can change during a pass. A key that
-                // signs the target read last must be kept before the unlink too.
-                // ponytail: serializing settings changes with the unlink would
-                // close the remaining race, but a hung folder could block revocation.
-                let live = || {
-                    if to.is_link() {
-                        destination(&root, &target, &to, item, &known)
-                    } else {
-                        plays_now(
-                            &root,
-                            &target,
-                            &to,
-                            item,
-                            &dav,
-                            || handoff.public_url(),
-                            &known,
-                        )
-                    }
-                };
-                let unplayable = if to.is_link() {
-                    "the target link does not lead into the current mount"
-                } else {
-                    "the target's STRM URL or signing key is no longer accepted"
-                };
-                match original {
-                    Some(true) if source_owned => {
-                        Ok(Step::conflict(&target, "an Arr still owns the source"))
-                    }
-                    Some(true) if state == MOVED => {
-                        // Sync can stall. Recheck playback and the source after it
-                        // returns, immediately before removing the source.
-                        if let Err(error) = sync_target(&root, &target, &to) {
-                            return Ok(Step::Held(error.to_string()));
-                        }
-                        let check = live()?;
-                        match holds(&root, &source, &from)? {
-                            Some(true) => match check {
-                                Check::Retiring(need) if !retained.covers(need) => {
-                                    Ok(Step::Retain(need))
-                                }
-                                check if check.matches() => {
-                                    root.remove(&source, usize::MAX)?;
-                                    Ok(Step::Ready)
-                                }
-                                _ => Ok(Step::conflict(&target, unplayable)),
-                            },
-                            None | Some(false) => Ok(Step::Held(Step::conflict_reason(
-                                &target,
-                                "the original source disappeared or changed",
-                            ))),
-                        }
-                    }
-                    Some(true) => Ok(Step::Ready),
-                    // Closing the row drops its retry record, so the target must
-                    // still play under the keys and mount `/view` and FUSE serve now.
-                    None if may_have_removed => match live()? {
-                        Check::Retiring(need) if state == MOVED && !retained.covers(need) => {
-                            Ok(Step::Retain(need))
-                        }
-                        check if check.matches() => Ok(Step::Ready),
-                        _ => Ok(Step::Held(Step::conflict_reason(
-                            &target,
-                            &format!("the source is gone and {unplayable}"),
-                        ))),
-                    },
-                    None | Some(false) => Ok(Step::Held(Step::conflict_reason(
+                let changed = || {
+                    Step::Held(Step::conflict_reason(
                         &target,
                         "the original source disappeared or changed",
-                    ))),
+                    ))
+                };
+                let remove = match original {
+                    Some(true) if source_owned => {
+                        return Ok(Step::conflict(&target, "an Arr still owns the source"));
+                    }
+                    Some(true) if state != MOVED => return Ok(Step::Ready),
+                    Some(true) => true,
+                    None if may_have_removed => false,
+                    None | Some(false) => return Ok(changed()),
+                };
+
+                // Even after unlink, another writer can replace the only pointer.
+                // Syncing the shared directory also persists any earlier unlink.
+                let synced = sync_target(&root, &target, &to)?;
+                // Sync can stall. Check playback and both names again after it.
+                // ponytail: serializing settings changes with the unlink would
+                // close the remaining race, but a hung folder could block revocation.
+                let check = if to.is_link() {
+                    destination(&root, &target, &to, item, &known)?
+                } else {
+                    plays_now(
+                        &root,
+                        &target,
+                        &to,
+                        item,
+                        &dav,
+                        || handoff.public_url(),
+                        &known,
+                    )?
+                };
+                if let Some(file) = synced
+                    && !root
+                        .still_synced(&target, &file)
+                        .map_err(|e| target_error(&target, &e))?
+                {
+                    return Ok(Step::Held(format!(
+                        "{} changed during sync",
+                        target.display()
+                    )));
                 }
+                if holds(&root, &source, &from)? != original {
+                    return Ok(changed());
+                }
+                if let Check::Retiring(need) = check
+                    && state == MOVED
+                    && !retained.covers(need)
+                {
+                    return Ok(Step::Retain(need));
+                }
+                if !check.matches() {
+                    let unplayable = if to.is_link() {
+                        "the target link does not lead into the current mount"
+                    } else {
+                        "the target's STRM URL or signing key is no longer accepted"
+                    };
+                    return Ok(if remove {
+                        Step::conflict(&target, unplayable)
+                    } else {
+                        Step::Held(Step::conflict_reason(
+                            &target,
+                            &format!("the source is gone and {unplayable}"),
+                        ))
+                    });
+                }
+                if remove {
+                    root.remove(&source, usize::MAX)?;
+                    sync_folder(&root, &source)?;
+                }
+                Ok(Step::Ready)
             })
             .await
             .map_err(Fault::from)
@@ -2334,7 +2326,10 @@ impl Library {
 
     /// A published name may now be the only pointer to the old item, even if
     /// this worker created it. Roll back only the journal and its owner moves.
-    async fn undo(&self, c: &Conversion, owned: &[Owned]) -> Result<(), Fault> {
+    async fn undo(&self, c: &Conversion, owned: &[Owned], pass: &mut Pass) -> Result<(), Fault> {
+        for path in journal_strm_paths(c).into_iter().flatten() {
+            self.keep_surviving_strm(path, pass).await?;
+        }
         let moved = if c.state == INTENT { &[] } else { owned };
         let owners: Vec<_> = moved
             .iter()
@@ -3454,28 +3449,32 @@ impl Known {
         Ok(match pointer {
             Pointer::Link(text) => {
                 let expected = Path::new(&self.mount_dir).join(item.ids_path());
-                if expected.as_os_str() == text.as_str() {
-                    Check::Same
+                let resolves = if expected.as_os_str() == text.as_str() {
+                    // An exact absolute link can dangle if FUSE went down during sync.
+                    fs::metadata(&expected).map(|m| m.is_file())
                 } else if resolve_link(path, text, std::slice::from_ref(&self.mount_dir))?
                     != expected
                 {
-                    Check::Different
+                    return Ok(Check::Different);
                 } else {
                     // Discovery can simplify `missing/..` in a link. Before reusing
                     // a different spelling, let the filesystem resolve every component.
-                    match fs::canonicalize(path) {
-                        Ok(actual) if actual == fs::canonicalize(expected)? => Check::Same,
-                        Ok(_) => Check::Different,
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                            ) =>
-                        {
-                            Check::Different
-                        }
-                        Err(e) => return Err(e),
+                    fs::canonicalize(path).and_then(|actual| {
+                        fs::canonicalize(expected).map(|wanted| actual == wanted)
+                    })
+                };
+                match resolves {
+                    Ok(true) => Check::Same,
+                    Ok(false) => Check::Different,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        Check::Different
                     }
+                    Err(e) => return Err(e),
                 }
             }
             Pointer::Strm(text) if self.at_public_url(text) => match strm_item(text, self) {
@@ -3998,7 +3997,7 @@ fn publish(
         )))),
         Check::Missing => Ok(Step::conflict(path, "the target disappeared")),
         Check::Same | Check::Retiring(_) => Ok(match sync_target(root, path, to) {
-            Ok(()) => Step::Ready,
+            Ok(_) => Step::Ready,
             Err(error) => Step::Held(error.to_string()),
         }),
     }
@@ -4006,13 +4005,18 @@ fn publish(
 
 /// An earlier publication, or a competing writer, may not have synced the
 /// STRM or its directory. Sync both before the source goes.
-fn sync_target(root: &Root, path: &Path, to: &Pointer) -> io::Result<()> {
-    let sync = || {
-        if !to.is_link() {
-            root.sync_file(path)?;
-        }
-        root.sync(path)
-    };
+fn sync_target(
+    root: &Root,
+    path: &Path,
+    to: &Pointer,
+) -> io::Result<Option<crate::confined::SyncedFile>> {
+    let synced = (!to.is_link()).then(|| root.sync_file(path)).transpose()?;
+    sync_folder(root, path)?;
+    Ok(synced)
+}
+
+fn sync_folder(root: &Root, path: &Path) -> io::Result<()> {
+    let sync = || root.sync(path);
     #[cfg(test)]
     let sync = || stall::sync_point(path, sync);
     sync()
