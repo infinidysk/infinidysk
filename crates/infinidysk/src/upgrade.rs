@@ -2339,12 +2339,9 @@ pub async fn fill_handoff_jobs_migrated(db: &Db, config: &Path) {
             return;
         }
     };
-    let done = stored.iter().any(|(k, v)| {
-        matches!(
-            k.as_str(),
-            STATE_KEY | ALTMOUNT_STATE_KEY | DECYPHARR_STATE_KEY
-        ) && v == "\"done\""
-    });
+    let done = stored
+        .iter()
+        .any(|(key, value)| key == STATE_KEY && value == r#""done""#);
     if !done || stored.iter().any(|(k, _)| k == HANDOFF_JOBS_KEY) {
         return;
     }
@@ -3169,6 +3166,26 @@ mod tests {
         .await
         .expect("the task stops when the saver is dropped");
         db.close().await;
+    }
+
+    #[tokio::test]
+    async fn only_completed_csharp_imports_backfill_handoff_jobs() {
+        let dir = v1_dir();
+        for source in [DECYPHARR_STATE_KEY, ALTMOUNT_STATE_KEY, STATE_KEY] {
+            let db = Db::connect("sqlite::memory:").await.unwrap();
+            db.write_config(&[(source, r#""done""#)], &[])
+                .await
+                .unwrap();
+            fill_handoff_jobs_migrated(&db, &dir).await;
+            let config = db.config().await.unwrap();
+            assert_eq!(
+                config.iter().any(|(key, _)| key == HANDOFF_JOBS_KEY),
+                source == STATE_KEY,
+                "{source}"
+            );
+            db.close().await;
+        }
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[tokio::test]
