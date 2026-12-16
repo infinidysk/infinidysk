@@ -1649,9 +1649,15 @@ async fn playback_after_a_patch_reset_keeps_the_arr_acknowledgment_once() {
             else {
                 panic!("earlier waiting attempt must be admitted");
             };
-            assert!(db.request_repair(id, 1).await.unwrap());
+            if !suspect {
+                assert!(db.request_repair(id, 1).await.unwrap());
+            }
             let (_, mut response) = db.health(id).await.unwrap().unwrap();
             let admission = if suspect {
+                // An automatic repair can start at revision zero.
+                assert_eq!(response.repair_request, 0);
+                response.state = HealthState::Repairing;
+                assert!(db.set_health(id, &response, Recheck::None).await.unwrap());
                 db.begin_waiting_replacement(id, &fixture.file.path, arr, "episode", &[1], 2)
                     .await
                     .unwrap()
@@ -1674,6 +1680,8 @@ async fn playback_after_a_patch_reset_keeps_the_arr_acknowledgment_once() {
             } else {
                 None
             };
+            assert!(db.report_playback(id, observed).await.unwrap());
+            // Repeating the report must keep the same interrupted request.
             assert!(db.report_playback(id, observed).await.unwrap());
             let (_, reported) = db.health(id).await.unwrap().unwrap();
             assert_eq!(
@@ -1707,7 +1715,16 @@ async fn playback_after_a_patch_reset_keeps_the_arr_acknowledgment_once() {
                 || db.finish_health(id, &response, response.recheck, Recheck::None, finish);
             assert!(accept().await.unwrap());
             assert!(!accept().await.unwrap());
-            assert_eq!(db.health(id).await.unwrap().unwrap().1, reported);
+            // A check started before the reply cannot write the old budget back.
+            assert!(
+                !db.set_health(id, &reported, reported.recheck)
+                    .await
+                    .unwrap()
+            );
+            let mut expected = reported;
+            expected.repair_attempts += 1;
+            expected.repair_request += 1;
+            assert_eq!(db.health(id).await.unwrap().unwrap().1, expected);
             assert_eq!(db.waiting_replacement(id, arr).await.unwrap(), None);
             assert_eq!(
                 db.hiding_replacement(id, arr, 3).await.unwrap(),
@@ -1747,7 +1764,7 @@ async fn playback_after_a_patch_reset_keeps_the_arr_acknowledgment_once() {
         else {
             panic!("first replacement must be admitted");
         };
-        db.evict_patch(patch.id).await.unwrap();
+        db.recheck_missing_repair(patch.id).await.unwrap();
         assert!(db.report_playback(id, None).await.unwrap());
         assert!(db.request_repair(id, 3).await.unwrap());
         let (_, manual) = db.health(id).await.unwrap().unwrap();
@@ -1771,12 +1788,15 @@ async fn playback_after_a_patch_reset_keeps_the_arr_acknowledgment_once() {
             replaced: Some((attempt, 4)),
             ..Finish::default()
         };
-        assert!(
-            !db.finish_health(id, &response, response.recheck, Recheck::None, finish)
-                .await
-                .unwrap()
-        );
+        let accept = || db.finish_health(id, &response, response.recheck, Recheck::None, finish);
+        assert!(!accept().await.unwrap());
         assert_eq!(db.health(id).await.unwrap().unwrap().1, manual);
+        // Another reset makes the file checkable with the same playback flag.
+        // The newer manual repair still owns the attempt.
+        assert_eq!(db.evict_patch(patch.id).await.unwrap().len(), 1);
+        assert!(!accept().await.unwrap());
+        assert!(db.report_playback(id, None).await.unwrap());
+        assert!(!accept().await.unwrap());
         assert_eq!(db.hiding_replacement(id, arr, 1).await.unwrap(), None);
         assert_eq!(db.item_checks(id, 10).await.unwrap(), []);
         fixture.close().await;
