@@ -314,14 +314,14 @@ impl Repairs {
                 Ok(None) => {}
                 Err(error) => tracing::warn!(reason = %error, "repair requests could not be read"),
             }
-            if !verify {
+            if verify {
+                tokio::select! { () = cancel.cancelled() => return, () = tokio::time::sleep(Duration::from_secs(5)) => {} }
+            } else {
                 tokio::select! {
                     () = cancel.cancelled() => return,
                     () = self.cleanup_wake.notified() => {}
                     () = tokio::time::sleep(Duration::from_secs(5)) => {}
                 }
-            } else {
-                tokio::select! { () = cancel.cancelled() => return, () = tokio::time::sleep(Duration::from_secs(5)) => {} }
             }
         }
     }
