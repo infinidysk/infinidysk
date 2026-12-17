@@ -2,7 +2,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher as _, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 use std::time::Duration;
 
 use infinidysk_db::now_ms;
@@ -27,7 +27,7 @@ const MAX_WAIT: Duration = Duration::from_mins(5);
 const QUOTA_FALLBACK_PAUSE: Duration = Duration::from_hours(1);
 /// Longest pause or pacing wait a service can ask for.
 const MAX_QUOTA_PAUSE: Duration = Duration::from_hours(24 * 32);
-/// Gates beyond the configured destinations, from tests of drafts.
+/// Gates kept for identities no saved destination uses, from tests of drafts.
 const GATES: usize = 64;
 const BUSY: &str = "A notification to this destination is being sent. Try again in a moment.";
 const LIMITED: &str = "The service asked to wait before the next notification. Try again later.";
@@ -78,52 +78,55 @@ fn pause_duration(resume: Resume, now: jiff::Timestamp) -> Option<Duration> {
 struct Gate {
     /// Held for one attempt, or while the worker waits out pacing.
     turn: tokio::sync::Mutex<()>,
-    limit: Mutex<Limit>,
+    ready_at: Mutex<Option<Instant>>,
+    /// The pause and the service's reason for it. Written only to set a pause, so
+    /// producers can check it without waiting.
+    paused: RwLock<Option<(Pause, &'static str)>>,
 }
 
-#[derive(Default)]
-struct Limit {
-    ready_at: Option<Instant>,
-    /// The pause and the service's reason for it.
-    paused: Option<(Pause, &'static str)>,
-}
-
-impl Limit {
-    /// The pause in force at `now`. Forgets an expired one.
-    fn pause(&mut self, now: Instant) -> Option<(Pause, &'static str)> {
-        match self.paused {
-            Some((Pause::Until(until), _)) if now >= until => {
-                self.paused = None;
-                None
-            }
-            paused => paused,
-        }
-    }
+/// The pause still in force at `now`.
+fn in_force(paused: Option<(Pause, &'static str)>, now: Instant) -> Option<(Pause, &'static str)> {
+    paused.filter(|&(pause, _)| !matches!(pause, Pause::Until(until) if now >= until))
 }
 
 impl Gate {
-    fn limit(&self) -> MutexGuard<'_, Limit> {
-        self.limit.lock().unwrap_or_else(PoisonError::into_inner)
+    fn ready_at(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.ready_at.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn pause_at(&self, now: Instant) -> Option<(Pause, &'static str)> {
+        in_force(
+            *self.paused.read().unwrap_or_else(PoisonError::into_inner),
+            now,
+        )
     }
 
     /// The service's reason while a pause is in force.
     fn paused(&self) -> Option<&'static str> {
-        self.limit().pause(Instant::now()).map(|(_, reason)| reason)
+        self.pause_at(Instant::now()).map(|(_, reason)| reason)
+    }
+
+    /// Never waits. A pause being written counts as in force.
+    fn admits(&self, now: Instant) -> bool {
+        match self.paused.try_read() {
+            Ok(paused) => in_force(*paused, now).is_none(),
+            Err(TryLockError::Poisoned(paused)) => in_force(*paused.into_inner(), now).is_none(),
+            Err(TryLockError::WouldBlock) => false,
+        }
     }
 
     /// Why a test may not send now.
     fn refusal(&self) -> Option<&'static str> {
         let now = Instant::now();
-        let mut limit = self.limit();
-        match limit.pause(now) {
+        match self.pause_at(now) {
             Some((Pause::UntilReconfigured, _)) => Some(REJECTED),
             Some(_) => Some(LIMITED),
-            None => limit.ready_at.filter(|&at| at > now).map(|_| LIMITED),
+            None => self.ready_at().filter(|&at| at > now).map(|_| LIMITED),
         }
     }
 
     fn pause(&self, pause: Pause, reason: &'static str) {
-        self.limit().paused = Some((pause, reason));
+        *self.paused.write().unwrap_or_else(PoisonError::into_inner) = Some((pause, reason));
     }
 }
 
@@ -148,15 +151,27 @@ impl Gates {
             .or_else(|| self.service.refusal())
     }
 
+    /// For producers: never waits on a lock.
+    fn admits(&self) -> bool {
+        let now = Instant::now();
+        self.credentials.admits(now) && self.service.admits(now)
+    }
+
     /// Waits for the turn and any pacing. `None` when paused, or when the attempt
     /// could only start after `deadline`.
     async fn turn(&self, deadline: Option<Instant>) -> Option<tokio::sync::MutexGuard<'_, ()>> {
-        let turn = self.service.turn.lock().await;
+        // Another sender may hold the turn through a long cooldown.
+        let turn = match deadline {
+            Some(by) => tokio::time::timeout_at(by, self.service.turn.lock())
+                .await
+                .ok()?,
+            None => self.service.turn.lock().await,
+        };
         if self.paused().is_some() {
             return None;
         }
         // Only the turn holder records limits, so this cannot change while we wait.
-        let ready_at = self.service.limit().ready_at;
+        let ready_at = *self.service.ready_at();
         if let Some(at) = ready_at {
             if deadline.is_some_and(|d| at > d) {
                 return None;
@@ -188,8 +203,8 @@ impl Gates {
         }
         match now.checked_add(wait.min(MAX_QUOTA_PAUSE)) {
             Some(at) => {
-                let mut limit = self.service.limit();
-                limit.ready_at = Some(limit.ready_at.map_or(at, |ready| ready.max(at)));
+                let mut ready_at = self.service.ready_at();
+                *ready_at = Some(ready_at.map_or(at, |ready| ready.max(at)));
             }
             None => self.service.pause(Pause::UntilReconfigured, LIMITED),
         }
@@ -225,6 +240,8 @@ struct Progress {
     last: Mutex<DestinationStatus>,
     // Producers must not contend with the worker or a status request, even on overflow.
     dropped: AtomicU64,
+    /// The part of `dropped` lost to a full queue.
+    overflow: AtomicU64,
     /// Every destination's losses, shared with [`Notifications`].
     total: Arc<AtomicU64>,
     /// A pause shows whichever worker or test met it.
@@ -239,6 +256,7 @@ impl Progress {
                 ..DestinationStatus::default()
             }),
             dropped: AtomicU64::new(0),
+            overflow: AtomicU64::new(0),
             total,
             gates,
         }
@@ -255,12 +273,11 @@ impl Progress {
         status
     }
 
-    /// Counts events that will never be attempted, and returns how many.
-    fn discard(&self, events: usize) -> u64 {
+    /// Counts events that will never be attempted.
+    fn discard(&self, events: usize) {
         let events = u64::try_from(events).unwrap_or(u64::MAX);
         self.dropped.fetch_add(events, Ordering::Relaxed);
         self.total.fetch_add(events, Ordering::Relaxed);
-        events
     }
 }
 
@@ -271,10 +288,49 @@ impl Drop for Route {
     }
 }
 
+#[derive(Default)]
+struct GateCache {
+    gates: HashMap<u64, Arc<Gate>>,
+    /// Identities of every saved destination, disabled ones included. Their limits
+    /// must outlast any number of draft tests.
+    configured: HashSet<u64>,
+}
+
+impl GateCache {
+    /// Both draft tests and edits to saved destinations can leave unused gates.
+    /// Keep configured identities and any gate that a sender still holds.
+    fn trim_drafts(&mut self) {
+        let Self { gates, configured } = self;
+        let mut excess = gates
+            .keys()
+            .filter(|key| !configured.contains(*key))
+            .count()
+            .saturating_sub(GATES);
+        // Prefer idle drafts without a limit. Only evict a live draft limit when
+        // every spare gate has one, and only as many as needed to stay bounded.
+        for limited in [false, true] {
+            if excess == 0 {
+                break;
+            }
+            gates.retain(|key, gate| {
+                if excess == 0
+                    || configured.contains(key)
+                    || Arc::strong_count(gate) > 1
+                    || (!limited && gate.refusal().is_some())
+                {
+                    return true;
+                }
+                excess -= 1;
+                false
+            });
+        }
+    }
+}
+
 pub(crate) struct Notifications {
     routes: RwLock<Vec<Route>>,
     delivery: Arc<Delivery>,
-    gates: Mutex<HashMap<u64, Arc<Gate>>>,
+    gates: Mutex<GateCache>,
     keys: RandomState,
     dropped: Arc<AtomicU64>,
     cancel: CancellationToken,
@@ -296,29 +352,15 @@ impl Notifications {
     /// endpoint or secret starts fresh. Only keyed hashes of the settings are kept.
     fn gates(&self, service: &Destination) -> Gates {
         let (shared, own) = self.keys(service);
-        let mut gates = self.gates.lock().unwrap_or_else(PoisonError::into_inner);
-        let service = Self::gate(&mut gates, shared);
-        let credentials = if own == shared {
-            Arc::clone(&service)
-        } else {
-            Self::gate(&mut gates, own)
-        };
-        drop(gates);
+        let mut cache = self.gates.lock().unwrap_or_else(PoisonError::into_inner);
+        let service = Arc::clone(cache.gates.entry(shared).or_default());
+        let credentials = Arc::clone(cache.gates.entry(own).or_default());
+        cache.trim_drafts();
+        drop(cache);
         Gates {
             service,
             credentials,
         }
-    }
-
-    fn gate(gates: &mut HashMap<u64, Arc<Gate>>, key: u64) -> Arc<Gate> {
-        if !gates.contains_key(&key) && gates.len() >= GATES {
-            // Keep gates a worker or test holds, then limits still in force.
-            gates.retain(|_, gate| Arc::strong_count(gate) > 1 || gate.refusal().is_some());
-            if gates.len() >= GATES {
-                gates.retain(|_, gate| Arc::strong_count(gate) > 1);
-            }
-        }
-        Arc::clone(gates.entry(key).or_default())
     }
 
     /// Hashes of what the service limits and of the credentials it can reject.
@@ -359,6 +401,15 @@ impl Notifications {
     }
 
     pub(crate) fn configure(&self, destinations: &[NotificationDestination]) {
+        let configured = destinations
+            .iter()
+            .flat_map(|d| <[u64; 2]>::from(self.keys(&d.service)))
+            .collect();
+        {
+            let mut cache = self.gates.lock().unwrap_or_else(PoisonError::into_inner);
+            cache.configured = configured;
+            cache.trim_drafts();
+        }
         let active = || {
             destinations
                 .iter()
@@ -425,7 +476,12 @@ impl Notifications {
             return;
         };
         for route in routes.iter().filter(|r| r.settings.events.contains(&event)) {
-            if route.tx.try_send((event, subject)).is_err() {
+            // A pause may end before the worker reaches this event. It was emitted
+            // during the pause, so it is lost now, not sent later.
+            if !route.status.gates.admits() {
+                route.status.discard(1);
+            } else if route.tx.try_send((event, subject)).is_err() {
+                route.status.overflow.fetch_add(1, Ordering::Relaxed);
                 route.status.discard(1);
             }
         }
@@ -489,8 +545,6 @@ impl Worker {
         let mut failures = HashSet::new();
         let mut recent = VecDeque::new();
         let mut flush = Instant::now();
-        // Losses this worker counted itself, so the warning names only queue overflow.
-        let mut discarded = 0;
         let mut reported = 0;
         let mut warn_after = Instant::now();
         loop {
@@ -505,7 +559,7 @@ impl Worker {
                     let Some((event, id)) = msg else { return };
                     // Another worker or a test may have paused these settings.
                     if gates.paused().is_some() {
-                        discarded += self.status.discard(1);
+                        self.status.discard(1);
                         continue;
                     }
                     // A committed job only ever has one outcome. Health and provider
@@ -524,21 +578,17 @@ impl Worker {
                     (event, 1)
                 }
             };
-            let overflow = self
-                .status
-                .dropped
-                .load(Ordering::Relaxed)
-                .saturating_sub(discarded);
+            let overflow = self.status.overflow.load(Ordering::Relaxed);
             if overflow > reported && Instant::now() >= warn_after {
                 tracing::warn!(destination = %self.settings.id, dropped = overflow - reported, reason = "the destination queue filled up", "some notifications were dropped");
                 reported = overflow;
                 warn_after = Instant::now() + Duration::from_mins(1);
             }
             if !self.deliver_with(event, count, &attempt).await {
-                discarded += self.status.discard(count);
+                self.status.discard(count);
             }
             if gates.paused().is_some() && !failures.is_empty() {
-                discarded += self.status.discard(failures.len());
+                self.status.discard(failures.len());
                 failures.clear();
             }
         }
@@ -1114,6 +1164,40 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn retries_stop_at_their_deadline_while_another_sender_holds_the_turn() {
+        let (worker, status) = worker(hook("http://127.0.0.1:9/hook".into()));
+        let calls = AtomicU64::new(0);
+        let attempt = |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            std::future::ready(Outcome::Retry {
+                after: None,
+                reason: "temporary failure",
+            })
+        };
+        let origin = Instant::now();
+        let result = worker.deliver_with(Event::ActionNeeded, 1, &attempt);
+        tokio::pin!(result);
+        assert!(timeout(Duration::from_secs(1), &mut result).await.is_err());
+        // During the backoff another worker takes the turn to wait out a cooldown.
+        let gates = status.gates.clone();
+        *gates.service.ready_at() = Some(Instant::now() + Duration::from_mins(10));
+        let other = tokio::spawn(async move { gates.turn(None).await.is_some() });
+        tokio::task::yield_now().await;
+        assert!(status.gates.service.turn.try_lock().is_err());
+        assert!(timeout(MAX_WAIT, result).await.expect("the retry gave up"));
+        assert_eq!(origin.elapsed(), MAX_WAIT);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(status.snapshot().retry_at_ms, None);
+        assert!(
+            timeout(Duration::from_mins(6), other)
+                .await
+                .unwrap()
+                .unwrap(),
+            "a first turn has no retry deadline"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn retries_stop_after_five_minutes_but_cooldowns_last_their_full_length() {
         let settings = NotificationDestination {
             id: Uuid::from_bytes([0; 16]),
@@ -1550,5 +1634,132 @@ mod tests {
 
         drop(tx);
         join(task).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn events_emitted_during_a_pause_are_lost_even_when_it_ends_first() {
+        let app = Notifications::new(CancellationToken::new());
+        let settings = hook("http://127.0.0.1:9/hook".into());
+        let (worker, status) = worker(settings.clone());
+        let (tx, rx) = mpsc::channel(CAPACITY);
+        let calls = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&calls);
+        let task = tokio::spawn(async move {
+            worker
+                .run_with(rx, move |_notice| {
+                    std::future::ready(match count.fetch_add(1, Ordering::SeqCst) {
+                        0 => Outcome::Retry {
+                            after: None,
+                            reason: "temporary failure",
+                        },
+                        _ => Outcome::Accepted,
+                    })
+                })
+                .await;
+        });
+        app.routes.write().unwrap().push(Route {
+            settings: Arc::new(settings),
+            tx,
+            status: Arc::clone(&status),
+            task,
+        });
+        app.emit(Event::ActionNeeded, Uuid::new_v4());
+        assert!(wait_for(Duration::from_secs(1), || calls.load(Ordering::SeqCst) == 1).await);
+        // During the two-second backoff a test meets a one-second pause.
+        status.gates.record(
+            Outcome::Paused {
+                resume: Resume::After(Duration::from_secs(1)),
+                reason: "the service is rate limiting notifications",
+            },
+            Duration::ZERO,
+        );
+        app.emit(Event::ActionNeeded, Uuid::new_v4());
+        {
+            // A pause being written counts as in force. The producer does not wait.
+            let _writer = status.gates.service.paused.write().unwrap();
+            app.emit(Event::ActionNeeded, Uuid::new_v4());
+        }
+        assert_eq!(status.snapshot().dropped, 2);
+        // Only the retry goes out once the pause ends.
+        assert!(wait_for(Duration::from_secs(5), || calls.load(Ordering::SeqCst) >= 2).await);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(status.snapshot().dropped, 2);
+        assert_eq!(status.total.load(Ordering::Relaxed), 2);
+        assert_eq!(status.overflow.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn draft_tests_never_evict_the_limits_of_saved_destinations() {
+        let app = Notifications::new(CancellationToken::new());
+        let pushover = |n: usize| NotificationDestination {
+            id: Uuid::new_v4(),
+            service: Destination::Pushover {
+                token: format!("{n:030}"),
+                user_key: "u".repeat(30),
+            },
+            ..pushover_destination()
+        };
+        let rejected = Outcome::Paused {
+            resume: Resume::OnChange,
+            reason: "the destination does not exist",
+        };
+        // Leave room for two disabled destinations in the list of 32.
+        let mut saved: Vec<_> = (0..30).map(pushover).collect();
+        let discord = NotificationDestination {
+            service: Destination::Discord {
+                url: "https://discord.com/api/webhooks/1/tok".into(),
+            },
+            ..pushover(31)
+        };
+        saved.push(discord.clone());
+        app.configure(&saved);
+        app.gates(&discord.service).record(rejected, Duration::ZERO);
+        saved.last_mut().unwrap().enabled = false;
+        app.configure(&saved);
+        // A rejected draft saved disabled changes no worker, and still counts.
+        let draft = NotificationDestination {
+            enabled: false,
+            ..pushover(32)
+        };
+        app.gates(&draft.service).record(rejected, Duration::ZERO);
+        saved.push(draft.clone());
+        app.configure(&saved);
+        // Tests of many other applications, each left with a cooldown.
+        for n in 100..100 + 2 * GATES {
+            let wait = Outcome::AcceptedWait {
+                after: Duration::from_hours(1),
+            };
+            app.gates(&pushover(n).service).record(wait, Duration::ZERO);
+        }
+        assert_eq!(app.gates(&discord.service).refusal(), Some(REJECTED));
+        assert_eq!(app.gates(&draft.service).refusal(), Some(REJECTED));
+        let cache = app.gates.lock().unwrap();
+        let drafts: Vec<_> = cache
+            .gates
+            .iter()
+            .filter(|(key, _)| !cache.configured.contains(key))
+            .map(|(_, gate)| gate.refusal().is_some())
+            .collect();
+        drop(cache);
+        assert_eq!(drafts.len(), GATES);
+        // Only the newest draft's user gate has no limit. Earlier user gates
+        // are free to be evicted before any application's cooldown.
+        assert_eq!(drafts.iter().filter(|&&limited| limited).count(), GATES - 1);
+    }
+
+    #[tokio::test]
+    async fn editing_a_saved_endpoint_also_bounds_the_draft_cache() {
+        let app = Notifications::new(CancellationToken::new());
+        let mut settings = hook(String::new());
+        for n in 0..GATES + 5 {
+            settings.service = Destination::Webhook {
+                url: format!("http://127.0.0.1:9/{n}"),
+                secret: String::new(),
+            };
+            app.configure(std::slice::from_ref(&settings));
+            tokio::task::yield_now().await;
+        }
+        let cache = app.gates.lock().unwrap();
+        assert_eq!(cache.gates.len(), GATES + 1);
     }
 }
