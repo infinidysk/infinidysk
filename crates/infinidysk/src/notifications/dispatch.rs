@@ -9,7 +9,6 @@ use infinidysk_db::now_ms;
 use reqwest::Url;
 use serde::Serialize;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
@@ -233,13 +232,15 @@ struct Route {
     settings: Arc<NotificationDestination>,
     tx: mpsc::Sender<(Event, Uuid)>,
     status: Arc<Progress>,
-    task: JoinHandle<()>,
+    retire: CancellationToken,
 }
 
 struct Progress {
     last: Mutex<DestinationStatus>,
     // Producers must not contend with the worker or a status request, even on overflow.
-    dropped: AtomicU64,
+    // Shared with earlier workers for the same destination, which may still count the
+    // work they retire after a replacement started.
+    dropped: Arc<AtomicU64>,
     /// The part of `dropped` lost to a full queue.
     overflow: AtomicU64,
     /// Every destination's losses, shared with [`Notifications`].
@@ -255,9 +256,27 @@ impl Progress {
                 id,
                 ..DestinationStatus::default()
             }),
-            dropped: AtomicU64::new(0),
+            dropped: Arc::default(),
             overflow: AtomicU64::new(0),
             total,
+            gates,
+        }
+    }
+
+    /// Status for a replacement worker: the same loss count and delivery history.
+    /// Errors and retries belonged to the old settings.
+    fn succeed(&self, gates: Gates) -> Self {
+        let last = self.last();
+        Self {
+            last: Mutex::new(DestinationStatus {
+                id: last.id,
+                last_attempt_ms: last.last_attempt_ms,
+                last_success_ms: last.last_success_ms,
+                ..DestinationStatus::default()
+            }),
+            dropped: Arc::clone(&self.dropped),
+            overflow: AtomicU64::new(0),
+            total: Arc::clone(&self.total),
             gates,
         }
     }
@@ -284,7 +303,9 @@ impl Progress {
 impl Drop for Route {
     fn drop(&mut self) {
         // An edit must not redirect queued messages or continue retries with old secrets.
-        self.task.abort();
+        // The worker still finishes an attempt in flight, so the service's answer (a rate
+        // limit or pause) reaches the shared gates, and counts what it will not send.
+        self.retire.cancel();
     }
 }
 
@@ -422,25 +443,43 @@ impl Notifications {
             }
         }
         let mut routes = self.routes.write().unwrap_or_else(PoisonError::into_inner);
-        routes.retain(|r| destinations.iter().any(|d| d == r.settings.as_ref()));
+        // A rename keeps the worker, its queue and its history; any other change
+        // retires it. The name never reaches a service.
+        let mut retired = Vec::new();
+        for route in std::mem::take(&mut *routes) {
+            match active().find(|d| same_delivery(d, &route.settings)) {
+                Some(d) => {
+                    let mut route = route;
+                    if d != route.settings.as_ref() {
+                        route.settings = Arc::new(d.clone());
+                    }
+                    routes.push(route);
+                }
+                None => retired.push(route),
+            }
+        }
         for destination in active() {
             if routes.iter().any(|r| r.settings.id == destination.id) {
                 continue;
             }
             let (tx, rx) = mpsc::channel(CAPACITY);
-            let status = Arc::new(Progress::new(
-                destination.id,
-                self.gates(&destination.service),
-                Arc::clone(&self.dropped),
-            ));
+            let gates = self.gates(&destination.service);
+            let status = Arc::new(
+                match retired.iter().find(|r| r.settings.id == destination.id) {
+                    Some(old) => old.status.succeed(gates),
+                    None => Progress::new(destination.id, gates, Arc::clone(&self.dropped)),
+                },
+            );
             let settings = Arc::new(destination.clone());
+            let retire = CancellationToken::new();
             let worker = Worker {
                 delivery: Arc::clone(&self.delivery),
                 settings: Arc::clone(&settings),
                 status: Arc::clone(&status),
+                retire: retire.clone(),
             };
             let cancel = self.cancel.clone();
-            let task = tokio::spawn(async move {
+            tokio::spawn(async move {
                 tokio::select! {
                     () = cancel.cancelled() => {}
                     () = worker.run(rx) => {}
@@ -450,9 +489,11 @@ impl Notifications {
                 settings,
                 tx,
                 status,
-                task,
+                retire,
             });
         }
+        drop(routes);
+        drop(retired);
     }
 
     pub(super) fn tracks_providers(&self) -> bool {
@@ -521,10 +562,29 @@ impl Notifications {
     }
 }
 
+/// Settings that deliver the same way: everything but the display name.
+fn same_delivery(a: &NotificationDestination, b: &NotificationDestination) -> bool {
+    let NotificationDestination {
+        id,
+        name: _,
+        enabled,
+        allow_private,
+        events,
+        service,
+    } = a;
+    *id == b.id
+        && *enabled == b.enabled
+        && *allow_private == b.allow_private
+        && *events == b.events
+        && *service == b.service
+}
+
 struct Worker {
     delivery: Arc<Delivery>,
     settings: Arc<NotificationDestination>,
     status: Arc<Progress>,
+    /// Cancelled when an edit replaces these settings.
+    retire: CancellationToken,
 }
 
 impl Worker {
@@ -551,6 +611,15 @@ impl Worker {
         loop {
             let (event, count) = tokio::select! {
                 biased;
+                () = self.retire.cancelled() => {
+                    rx.close();
+                    let mut queued = failures.len();
+                    while rx.try_recv().is_ok() {
+                        queued += 1;
+                    }
+                    self.status.discard(queued);
+                    return;
+                }
                 () = sleep_until(flush), if !failures.is_empty() => {
                     let n = failures.len();
                     failures.clear();
@@ -610,17 +679,34 @@ impl Worker {
         loop {
             // The first attempt waits out any pacing. Retries keep within the budget.
             let retry_by = first.as_ref().map(|f| f.0);
-            let Some(turn) = gates.turn(retry_by).await else {
-                // Paused, or a later limit would outlast the retry budget.
+            let Some(turn) = (tokio::select! {
+                biased;
+                () = self.retire.cancelled() => None,
+                turn = gates.turn(retry_by) => turn,
+            }) else {
+                // Retired settings, a pause, or a later limit that would outlast the
+                // retry budget. A first attempt that never started is counted as
+                // dropped by the caller.
                 self.status.last().retry_at_ms = None;
                 return first.is_some();
             };
             // Only mark a send once a slot is available. A retry can expire in
             // the Pushover queue even after passing the service cooldown.
             let slot = self.delivery.acquire_slot(&self.settings.service);
+            let slot = async {
+                tokio::select! {
+                    biased;
+                    () = self.retire.cancelled() => None,
+                    permit = slot => Some(permit),
+                }
+            };
             let permit = if let Some(by) = retry_by {
                 match tokio::time::timeout_at(by, slot).await {
-                    Ok(permit) if Instant::now() <= by => permit,
+                    Ok(Some(permit)) if Instant::now() <= by => permit,
+                    Ok(None) => {
+                        self.status.last().retry_at_ms = None;
+                        return true;
+                    }
                     _ => {
                         self.status.last().retry_at_ms = None;
                         tracing::warn!(destination = %self.settings.id, reason = "the retry window ended while waiting for a free connection", "notification delivery failed");
@@ -628,7 +714,10 @@ impl Worker {
                     }
                 }
             } else {
-                slot.await
+                let Some(permit) = slot.await else {
+                    return false;
+                };
+                permit
             };
             // Build the notice once the first turn and pacing are over, so its signed
             // timestamp and the retry budget start together. Retries reuse both.
@@ -689,7 +778,14 @@ impl Worker {
                 tracing::warn!(destination = %self.settings.id, reason, "notification delivery failed");
                 return true;
             };
-            sleep(delay).await;
+            tokio::select! {
+                biased;
+                () = self.retire.cancelled() => {
+                    self.status.last().retry_at_ms = None;
+                    return true;
+                }
+                () = sleep(delay) => {}
+            }
         }
     }
 }
@@ -701,6 +797,7 @@ mod tests {
     use axum::Router;
     use axum::http::StatusCode;
     use axum::routing::post;
+    use tokio::task::JoinHandle;
     use tokio::time::timeout;
 
     async fn serve(router: Router) -> String {
@@ -730,6 +827,7 @@ mod tests {
             delivery: Arc::default(),
             settings: Arc::new(settings),
             status: Arc::clone(&status),
+            retire: CancellationToken::new(),
         };
         (worker, status)
     }
@@ -825,6 +923,96 @@ mod tests {
         d.enabled = false;
         app.configure(&[d]);
         assert!(app.status().destinations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rename_keeps_the_worker_and_its_collected_failures() {
+        let (tx, mut received) = mpsc::channel(4);
+        let url = serve(Router::new().route(
+            "/",
+            post(move |body: String| async move {
+                tx.send(body).await.unwrap();
+                StatusCode::OK
+            }),
+        ))
+        .await;
+        let app = Notifications::new(CancellationToken::new());
+        let mut d = hook(url);
+        app.configure(std::slice::from_ref(&d));
+        tokio::time::pause();
+        app.emit(Event::ImportFailed, Uuid::new_v4());
+        tokio::task::yield_now().await;
+        d.name = "renamed".into();
+        app.configure(std::slice::from_ref(&d));
+        tokio::time::advance(COLLECT).await;
+        tokio::time::resume();
+        let raw = timeout(Duration::from_secs(2), received.recv())
+            .await
+            .expect("the collected failure is still sent")
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(body["data"]["count"], 1);
+        assert_eq!(app.status().dropped, 0);
+        app.configure(&[]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_edit_counts_retired_work_on_the_same_destination() {
+        let app = Notifications::new(CancellationToken::new());
+        let mut d = hook("http://127.0.0.1:1".into());
+        app.configure(std::slice::from_ref(&d));
+        app.emit(Event::ImportFailed, Uuid::new_v4());
+        app.emit(Event::ImportFailed, Uuid::new_v4());
+        tokio::task::yield_now().await;
+        // Each failure waits in the queue or the collection window. Neither is attempted.
+        d.events.push(Event::ImportCompleted);
+        app.configure(std::slice::from_ref(&d));
+        assert!(
+            wait_for(Duration::from_secs(1), || app.status().dropped == 2).await,
+            "both retired failures are counted"
+        );
+        let status = app.status();
+        assert_eq!(status.destinations.len(), 1);
+        assert_eq!(status.destinations[0].id, d.id);
+        assert_eq!(status.destinations[0].dropped, 2);
+        app.configure(&[]);
+    }
+
+    #[tokio::test]
+    async fn an_edit_during_a_send_keeps_the_answer_of_that_send() {
+        let (arrived, mut sending) = mpsc::channel(1);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let answer = Arc::clone(&release);
+        let url = serve(Router::new().route(
+            "/",
+            post(move || {
+                let (arrived, answer) = (arrived.clone(), Arc::clone(&answer));
+                async move {
+                    arrived.send(()).await.unwrap();
+                    answer.notified().await;
+                    (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "600")])
+                }
+            }),
+        ))
+        .await;
+        let app = Notifications::new(CancellationToken::new());
+        let mut d = hook(url);
+        app.configure(std::slice::from_ref(&d));
+        app.emit(Event::ActionNeeded, Uuid::new_v4());
+        timeout(Duration::from_secs(2), sending.recv())
+            .await
+            .expect("the request reached the server");
+        // The same service, other subscriptions: the worker is replaced mid-send.
+        d.events.push(Event::ImportCompleted);
+        app.configure(std::slice::from_ref(&d));
+        release.notify_one();
+        assert!(
+            wait_for(Duration::from_secs(5), || app.gates(&d.service).refusal()
+                == Some(LIMITED))
+            .await,
+            "the retired worker recorded the service's cooldown"
+        );
+        app.configure(&[]);
     }
 
     #[tokio::test]
@@ -1681,10 +1869,11 @@ mod tests {
         let app = Notifications::new(CancellationToken::new());
         let settings = hook("http://127.0.0.1:9/hook".into());
         let (worker, status) = worker(settings.clone());
+        let retire = worker.retire.clone();
         let (tx, rx) = mpsc::channel(CAPACITY);
         let calls = Arc::new(AtomicU64::new(0));
         let count = Arc::clone(&calls);
-        let task = tokio::spawn(async move {
+        tokio::spawn(async move {
             worker
                 .run_with(rx, move |_notice| {
                     std::future::ready(match count.fetch_add(1, Ordering::SeqCst) {
@@ -1701,7 +1890,7 @@ mod tests {
             settings: Arc::new(settings),
             tx,
             status: Arc::clone(&status),
-            task,
+            retire,
         });
         app.emit(Event::ActionNeeded, Uuid::new_v4());
         assert!(wait_for(Duration::from_secs(1), || calls.load(Ordering::SeqCst) == 1).await);
