@@ -210,15 +210,13 @@ fn gotify_posts_to_the_message_path_with_a_sensitive_key() {
 
     // Gotify requires message text, so a notice without details sends its title.
     let mut no_details = message(Severity::Info);
-    no_details.body = " ";
+    no_details.body = " \n";
+    let request = gotify()
+        .prepare(&no_details)
+        .expect("fixture destination is valid");
     assert_eq!(
-        body_json(
-            &gotify()
-                .prepare(&no_details)
-                .expect("fixture destination is valid")
-        ),
+        body_json(&request),
         json!({
-            "title": "",
             "message": "Repair <done> & \"ok\"",
             "priority": 4,
             "extras": { "client::display": { "contentType": "text/plain" } },
@@ -266,7 +264,12 @@ fn ntfy_publishes_json_to_the_base_url_with_the_topic_in_the_body() {
         token: String::new(),
     };
     let long_title = "t".repeat(250);
-    for dense in ["\"".repeat(4000), "\x01".repeat(4000)] {
+    // Each `"` escapes to 2 bytes and each U+0001 to 6, so the longest prefix
+    // that fits the JSON limit keeps 3,898 and 1,299 of them.
+    for (dense, kept) in [
+        ("\"".repeat(4000), "\"".repeat(3898)),
+        ("\x01".repeat(4000), "\x01".repeat(1299)),
+    ] {
         let mut msg = message(Severity::Info);
         msg.title = &long_title;
         msg.body = &dense;
@@ -276,14 +279,9 @@ fn ntfy_publishes_json_to_the_base_url_with_the_topic_in_the_body() {
         assert!(body_bytes(&request).len() <= NTFY_MAX_JSON_BYTES);
         let parsed = body_json(&request);
         let text = parsed["message"].as_str().expect("message is a string");
-        // The longest prefix whose escaped JSON still fits: a quote escapes to 2
-        // bytes (3,898 fit), U+0001 to 6 bytes (1,299 fit).
-        let kept = if dense.starts_with('"') { 3898 } else { 1299 };
-        assert_eq!(text, format!("{}{ELLIPSIS}", &dense[..kept]));
-        // One more character would not fit.
-        let mut longer = parsed.clone();
-        longer["message"] = format!("{}{ELLIPSIS}", &dense[..=kept]).into();
-        assert!(longer.to_string().len() > NTFY_MAX_JSON_BYTES);
+        assert!(text.len() <= NTFY_MAX_MESSAGE_BYTES);
+        assert!(text.ends_with(ELLIPSIS));
+        assert_eq!(text, format!("{kept}{ELLIPSIS}"));
     }
 
     // ntfy shows "triggered" for an empty message, so a notice without details

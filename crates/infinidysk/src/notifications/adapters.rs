@@ -344,19 +344,23 @@ impl Destination {
             }
             Self::Gotify { token, .. } => {
                 headers.insert("x-gotify-key", secret_header(token, "gotify.token")?);
+                let extras = json!({ "client::display": { "contentType": "text/plain" } });
                 // Gotify requires message text; a notice without details sends its
                 // title as the message instead.
-                let (title, text) = if message.body.trim().is_empty() {
-                    (Cow::Borrowed(""), title)
+                if message.body.trim().is_empty() {
+                    json!({
+                        "message": title,
+                        "priority": severity.gotify_priority(),
+                        "extras": extras,
+                    })
                 } else {
-                    (title, clip(message.body, 4000))
-                };
-                json!({
-                    "title": title,
-                    "message": text,
-                    "priority": severity.gotify_priority(),
-                    "extras": { "client::display": { "contentType": "text/plain" } },
-                })
+                    json!({
+                        "title": title,
+                        "message": clip(message.body, 4000),
+                        "priority": severity.gotify_priority(),
+                        "extras": extras,
+                    })
+                }
                 .to_string()
                 .into()
             }
