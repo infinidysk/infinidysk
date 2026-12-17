@@ -109,10 +109,10 @@ async fn read_rollback(
         }
     };
     if !meta.is_file() || meta.len() == 0 {
-        let reason = if !meta.is_file() {
-            "saved database path is not a regular file"
-        } else {
+        let reason = if meta.is_file() {
             "saved database file is empty"
+        } else {
+            "saved database path is not a regular file"
         };
         return Err((
             anyhow::anyhow!("invalid rollback database: {reason}"),

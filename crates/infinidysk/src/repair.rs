@@ -108,14 +108,15 @@ impl Repairs {
         if *slot == next {
             return;
         }
-        match &next {
-            Some(pause) => tracing::warn!(
+        if let Some(pause) = &next {
+            tracing::warn!(
                 database = pause.database.label(),
                 path = %pause.path.display(),
                 reason = %pause.reason,
                 "repair cleanup paused to protect rollback files"
-            ),
-            None => tracing::info!("repair cleanup resumed"),
+            );
+        } else {
+            tracing::info!("repair cleanup resumed");
         }
         *slot = next;
         drop(slot);
