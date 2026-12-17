@@ -28,7 +28,7 @@ pub struct NotificationDestination {
     pub id: Uuid,
     pub name: String,
     pub enabled: bool,
-    /// Allow a self-hosted destination on the LAN or loopback, including plain HTTP.
+    /// Allow a self-hosted destination on the LAN or loopback, including plain HTTP. Plain HTTP sends tokens unencrypted; use HTTPS on any network you do not fully trust.
     pub allow_private: bool,
     /// An empty list subscribes to nothing.
     pub events: Vec<NotificationEvent>,

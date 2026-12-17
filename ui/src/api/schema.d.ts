@@ -3954,7 +3954,7 @@ export interface components {
             username?: string | null;
         };
         NotificationDestination: {
-            /** @description Allow a self-hosted destination on the LAN or loopback, including plain HTTP. */
+            /** @description Allow a self-hosted destination on the LAN or loopback, including plain HTTP. Plain HTTP sends tokens unencrypted; use HTTPS on any network you do not fully trust. */
             allow_private: boolean;
             enabled: boolean;
             /** @description An empty list subscribes to nothing. */
