@@ -1,7 +1,7 @@
 //! Support packs: a ZIP of recent logs, settings and status to attach to a bug report,
 //! with secrets removed.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, LazyLock};
@@ -683,6 +683,9 @@ struct Redactor {
     secrets: Vec<String>,
     /// The proxy host name, replaced only where it stands alone as a name.
     host: Option<String>,
+    /// Field names in `settings.json`. A JSON key that is one of them stays, so a secret
+    /// that happens to equal a field name (an ntfy topic `network`) cannot rename it.
+    keys: HashSet<String>,
     ips: HashMap<IpAddr, usize>,
     secrets_found: usize,
     credentials_found: usize,
@@ -736,9 +739,14 @@ impl Redactor {
         // and a single-label name (`proxy`, `localhost`) is local and too common to replace.
         let host = Some(settings.network.provider_proxy.host.to_ascii_lowercase())
             .filter(|host| host.contains('.') && host.parse::<IpAddr>().is_err());
+        let mut keys = HashSet::new();
+        if let Ok(value) = serde_json::to_value(settings) {
+            object_keys(&value, &mut keys);
+        }
         Self {
             secrets,
             host,
+            keys,
             ips: HashMap::new(),
             secrets_found: 0,
             credentials_found: 0,
@@ -816,6 +824,11 @@ impl Redactor {
                 out.push_str(&self.redact(literal.as_str()));
                 continue;
             };
+            let is_key = body[last..].trim_start().starts_with(':');
+            if is_key && self.keys.contains(&text) {
+                out.push_str(literal.as_str());
+                continue;
+            }
             let redacted = self.redact(&text);
             if redacted == text {
                 out.push_str(literal.as_str());
@@ -880,6 +893,24 @@ const fn public_v4(ip: Ipv4Addr) -> bool {
         || ip.is_documentation())
 }
 
+/// Every object key in `value`, at any depth.
+fn object_keys(value: &Value, keys: &mut HashSet<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                keys.insert(key.clone());
+                object_keys(value, keys);
+            }
+        }
+        Value::Array(items) => {
+            for value in items {
+                object_keys(value, keys);
+            }
+        }
+        _ => {}
+    }
+}
+
 const fn public_v6(ip: Ipv6Addr) -> bool {
     let first = ip.segments()[0];
     !(ip.is_loopback()
@@ -916,6 +947,36 @@ mod tests {
         assert_eq!(
             redactor.redact("https://example.org/private-hook/signing-secret signing-secret"),
             "[REDACTED] [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn a_secret_equal_to_a_settings_field_name_keeps_the_key() {
+        let mut settings = Settings::default();
+        settings
+            .notification_destinations
+            .push(crate::config::NotificationDestination {
+                id: uuid::Uuid::new_v4(),
+                name: "phone".into(),
+                enabled: true,
+                allow_private: false,
+                events: Vec::new(),
+                service: crate::notifications::adapters::Destination::Ntfy {
+                    url: "https://ntfy.example.invalid".into(),
+                    topic: "network".into(),
+                    token: String::new(),
+                },
+            });
+        let body =
+            serde_json::to_string_pretty(&json!({ "settings": masked_copy(&settings) })).unwrap();
+        let mut r = Redactor::new(&settings);
+        let out = r.redact_json(&body);
+        assert!(out.contains("\"network\": {"), "{out}");
+        assert_eq!(r.secrets_found, 0);
+        // The same word as a value, or as a key the settings do not have, is still masked.
+        assert_eq!(
+            r.redact_json(r#"{"message":"topic network","network-x":1,"x":{"network":2}}"#),
+            r#"{"message":"topic [REDACTED]","[REDACTED]-x":1,"x":{"network":2}}"#
         );
     }
 
