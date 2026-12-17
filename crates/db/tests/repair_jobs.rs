@@ -1244,8 +1244,8 @@ async fn parks_keep_a_wake(db: &Db) {
     assert_eq!(retry_time(db, id).await, None);
 }
 
-/// Waits until a second PostgreSQL connection blocks on a row lock in database `name`.
-async fn blocked(raw: &sqlx::PgPool, name: &str) {
+/// Waits until `waiters` connections block on a row lock in PostgreSQL database `name`.
+async fn blocked(raw: &sqlx::PgPool, name: &str, waiters: i64) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let waiting: i64 = sqlx::query_scalar(
@@ -1255,7 +1255,7 @@ async fn blocked(raw: &sqlx::PgPool, name: &str) {
             .fetch_one(raw)
             .await
             .unwrap();
-            if waiting > 0 {
+            if waiting >= waiters {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1282,6 +1282,11 @@ async fn wake_races(db: &Db, raw: &sqlx::PgPool, name: &str) {
             .unwrap();
         let running = claim(db, repair, T1).await;
         let mut park = raw.begin().await.unwrap();
+        sqlx::query("SELECT id FROM repair_jobs WHERE id = $1 FOR SHARE")
+            .bind(repair)
+            .execute(&mut *park)
+            .await
+            .unwrap();
         sqlx::query("SELECT id FROM queue WHERE id = $1 FOR UPDATE")
             .bind(job.id.0)
             .execute(&mut *park)
@@ -1306,7 +1311,7 @@ async fn wake_races(db: &Db, raw: &sqlx::PgPool, name: &str) {
                 }
             }
         });
-        blocked(raw, name).await;
+        blocked(raw, name, 1).await;
         park.commit().await.unwrap();
         tokio::time::timeout(Duration::from_secs(10), settle)
             .await
@@ -1343,7 +1348,7 @@ async fn wake_races(db: &Db, raw: &sqlx::PgPool, name: &str) {
                 .await
         }
     });
-    blocked(raw, name).await;
+    blocked(raw, name, 1).await;
     settle.commit().await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), park)
         .await
@@ -1358,4 +1363,110 @@ async fn wake_races(db: &Db, raw: &sqlx::PgPool, name: &str) {
             .await
             .unwrap();
     assert_eq!(waiting, None);
+
+    // An import joins the NZB after the settlement locked its queue rows. Until the
+    // settlement commits, the import still reads the repair as running.
+    let first = importing(BlobId::new());
+    db.enqueue(&first, b"nzb").await.unwrap();
+    let repair = db
+        .request_par2(Owner::Queue(first.id), false, T0)
+        .await
+        .unwrap()
+        .unwrap();
+    claim(db, repair, T1).await;
+    let mut settle = raw.begin().await.unwrap();
+    sqlx::query("UPDATE repair_jobs SET state = 5, started_at = NULL WHERE id = $1")
+        .bind(repair)
+        .execute(&mut *settle)
+        .await
+        .unwrap();
+    sqlx::query("SELECT id FROM queue WHERE nzb_blob = $1 ORDER BY id FOR UPDATE")
+        .bind(first.nzb_blob.0)
+        .execute(&mut *settle)
+        .await
+        .unwrap();
+    let late = importing(first.nzb_blob);
+    db.enqueue(&late, b"nzb").await.unwrap();
+    let park = tokio::spawn({
+        let db = db.clone();
+        async move {
+            db.retry_job_after_par2(late.id, repair, PARKED, WAITING)
+                .await
+        }
+    });
+    blocked(raw, name, 1).await;
+    settle.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), park)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        retry_time(db, late.id).await,
+        None,
+        "the late import is due"
+    );
+
+    // A settlement that wakes two imports and a bulk pause of both lock the rows in
+    // one order. The higher ID is stored first, so table order is not ID order.
+    let nzb = BlobId::new();
+    let mut jobs = [importing(nzb), importing(nzb)];
+    jobs.sort_unstable_by_key(|job| std::cmp::Reverse(job.id.0));
+    for job in &jobs {
+        db.enqueue(job, b"nzb").await.unwrap();
+    }
+    let [high, low] = jobs.map(|job| job.id);
+    let repair = db
+        .request_par2(Owner::Queue(low), false, T0)
+        .await
+        .unwrap()
+        .unwrap();
+    for id in [high, low] {
+        db.retry_job_after_par2(id, repair, PARKED, WAITING)
+            .await
+            .unwrap();
+    }
+    let running = claim(db, repair, T1).await;
+    let mut hold = raw.begin().await.unwrap();
+    sqlx::query("SELECT id FROM queue WHERE id = $1 FOR UPDATE")
+        .bind(low.0)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let settle = tokio::spawn({
+        let db = db.clone();
+        async move {
+            db.finish_par2(running.claim(), 5, "repair unavailable", 0, 0, T1, None, 0)
+                .await
+        }
+    });
+    blocked(raw, name, 1).await;
+    let pause = tokio::spawn({
+        let db = db.clone();
+        async move { db.pause_jobs(&[high, low], true).await }
+    });
+    blocked(raw, name, 2).await;
+    // Both wait for the lower row and hold the higher one free.
+    sqlx::query("SELECT id FROM queue WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(high.0)
+        .execute(raw)
+        .await
+        .expect("no writer holds the higher row while it waits");
+    hold.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), settle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let paused = tokio::time::timeout(Duration::from_secs(10), pause)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(paused, 2);
+    for id in [low, high] {
+        let job = entry(db, id).await.unwrap();
+        assert!(job.paused);
+        assert_eq!(job.retry_at, None, "woken while paused");
+    }
 }

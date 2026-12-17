@@ -82,9 +82,10 @@ macro_rules! stale_coverage {
 /// Ends the wait of every import parked on repair `$job` of NZB `$nzb` in `$tx`, which
 /// just settled or cancelled the job. Imports wait only on repairs, so an availability
 /// check wakes none. Evaluates to the number of imports woken.
-/// PostgreSQL callers run READ COMMITTED: a park that has not committed yet keeps the
-/// committed `waiting_par2_job`, so locking every queue row of the NZB first, without
-/// that filter, waits for it, and the update then reads what it wrote.
+/// PostgreSQL callers run READ COMMITTED and have already updated the repair row, which
+/// waited for any park still holding its share lock, so the update reads what the park
+/// wrote. The queue rows are locked in ID order first, as bulk queue writes lock them,
+/// so a wake that touches several imports cannot deadlock with them.
 macro_rules! wake_imports {
     ($postgres:expr, $tx:ident, $nzb:expr, $job:expr) => {{
         if $postgres {
