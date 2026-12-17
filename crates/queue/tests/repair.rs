@@ -3338,12 +3338,17 @@ async fn a_later_intact_posting_still_rescues_a_damaged_source() {
         let server = LoopbackServer::start(release.serve(&missing).into_iter().chain(copy.clone()))
             .await
             .unwrap();
+        // Exactly the requests a read without the early stop needs: probes must not
+        // spend the allowance the rescue needs.
         let run = run_case(
             &client(&server),
             &server,
             document(&files),
             release.reader(),
-            early_limits(),
+            Limits {
+                requests: 512,
+                ..early_limits()
+            },
             false,
             infinidysk_queue::repair::Context::default(),
         )
@@ -3352,7 +3357,65 @@ async fn a_later_intact_posting_still_rescues_a_damaged_source() {
         // Listed last, the copy is one of seven later postings that could rescue the
         // damaged file. One probe each finds their lengths match, so reading goes on.
         assert_eq!(run.bodies, if copy_first { 512 } else { 512 + 7 });
+        assert_eq!(run.requests.0, run.bodies as u64);
     }
+}
+
+#[tokio::test]
+async fn a_posting_that_starts_with_par2_packets_can_still_supply_a_source() {
+    // An alternate posting of the first file whose first slice holds this set's PAR2
+    // packets. Discovery classes it as this set's parity, but its other slices are the
+    // source, so it still rescues the original with two adjacent unavailable articles.
+    let release = Release::new();
+    let mut bytes = release.set.files[0].clone();
+    assert!(release.set.index.len() < EARLY_SLICE);
+    bytes[..release.set.index.len()].copy_from_slice(&release.set.index);
+    let copy = post("packet-copy", "copy.bin", &bytes, EARLY_ARTICLE);
+    let volume: Vec<u8> = release.set.recovery.concat();
+    let volume = post("packet-volume", "set.vol00+09.par2", &volume, 700_000);
+    let mut files: Vec<(&str, &[Article])> = release
+        .posted
+        .iter()
+        .map(|articles| ("part.bin", articles.as_slice()))
+        .collect();
+    files.push(("copy.bin", &copy));
+    files.push(("set.vol00+09.par2", &volume));
+    let nzb = document(&files);
+    let served = release
+        .serve(&[(0, 20), (0, 21)])
+        .into_iter()
+        .chain(copy.clone())
+        .chain(volume.clone());
+    let server = LoopbackServer::start(served).await.unwrap();
+    let client = client(&server);
+    let (reader, parity, _, _) = infinidysk_queue::repair::discover_with_parity(
+        &client,
+        &nzb,
+        early_limits(),
+        infinidysk_queue::repair::Context::default(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let context = infinidysk_queue::repair::Context {
+        parity: Some(Arc::new(parity)),
+        ..infinidysk_queue::repair::Context::default()
+    };
+    let run = run_case(
+        &client,
+        &server,
+        nzb,
+        reader,
+        early_limits(),
+        false,
+        context,
+    )
+    .await;
+    let execution = run.result.unwrap_or_else(|error| panic!("{error:?}"));
+    assert_eq!(
+        execution.verified_bytes,
+        EARLY_FILE_BYTES * EARLY_FILES as u64
+    );
 }
 
 #[tokio::test]
@@ -3422,10 +3485,12 @@ async fn surplus_files_are_ruled_out_before_stopping() {
             "{:?}",
             run.result.err()
         );
-        // Probes read the first article of later files until too few could help: the six
-        // other parts match, the notes do not. Discovery already proved both PAR2 files
-        // hold this set's packets; without it, they need a probe each.
-        assert_eq!(run.bodies, if discovered { 55 + 7 } else { 55 + 9 });
+        // Probes read the first article of later files until too few could help. Files
+        // whose declared size is furthest from a needed length go first: the fixture
+        // declares one byte per article, so the three single-article files lead, and none
+        // of their lengths match. Discovery's classification is not proof and changes
+        // nothing.
+        assert_eq!(run.bodies, 55 + 3, "discovered: {discovered}");
     }
 }
 

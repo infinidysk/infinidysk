@@ -729,7 +729,6 @@ async fn resolve_budget(
     budget.progress = context.progress;
     budget.source = context.source;
     let metadata = context.metadata;
-    let parity = context.parity;
     let checksums = set.inputs().is_some();
     let client = Arc::clone(client);
     let size = set.slice_size();
@@ -741,17 +740,7 @@ async fn resolve_budget(
         let early = if let Some(limit) = limit {
             early_bytes = Early::bytes(nzb.files.len(), sources.len())?;
             budget.metadata(early_bytes)?;
-            Some(Early {
-                limit,
-                checksums,
-                files: &nzb.files,
-                sources: &sources,
-                set: set_id,
-                parity: parity.as_deref(),
-                layouts: vec![None; sources.len()],
-                probed: vec![Probed::Not; nzb.files.len()],
-                file: 0,
-            })
+            Some(Early::new(limit, checksums, &nzb.files, &sources))
         } else {
             None
         };
@@ -1102,15 +1091,19 @@ struct Early<'a> {
     checksums: bool,
     files: &'a [nzb::File],
     sources: &'a [File],
-    set: Id,
-    /// Discovery's PAR2 classification. A file of this set's own packets holds no source.
-    parity: Option<&'a ParityFiles>,
     /// Proven missing slices of each source's selected layout; `None` without one.
     layouts: Vec<Option<usize>>,
+    /// The sum of `layouts`.
+    damage: usize,
+    /// Each posting's NZB-declared article bytes. Only orders probes; never proof.
+    declared: Vec<u64>,
     /// What a probe learned about each later posting.
     probed: Vec<Probed>,
     /// The posting being read.
     file: usize,
+    /// Trigger kinds already judged unable to stop while `file` is read. Within one
+    /// posting the selected layouts do not change, so the same kind gets the same answer.
+    settled: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -1130,13 +1123,63 @@ enum Trigger {
     Damage(Option<(usize, usize)>),
 }
 
-impl Early<'_> {
+impl Trigger {
+    /// One bit per kind with its own targets, for `Early::settled`.
+    const fn kind(&self) -> u8 {
+        match self {
+            Self::Lost => 1,
+            Self::Damage(None) => 2,
+            Self::Damage(Some((_, 0))) => 4,
+            Self::Damage(Some(_)) => 8,
+        }
+    }
+}
+
+impl<'a> Early<'a> {
+    /// Per posting: `probed`, `declared` and a probe candidate. Per source: `layouts`
+    /// and a needed length.
     fn bytes(files: usize, sources: usize) -> Result<usize, Error> {
         files
-            .checked_mul(size_of::<Probed>())
-            .zip(sources.checked_mul(size_of::<Option<usize>>()))
+            .checked_mul(size_of::<Probed>() + size_of::<u64>() + size_of::<(u64, usize)>())
+            .zip(sources.checked_mul(size_of::<Option<usize>>() + size_of::<u64>()))
             .and_then(|(files, sources)| files.checked_add(sources))
             .ok_or(Error::Limit("metadata"))
+    }
+
+    /// Callers charge `Early::bytes` first.
+    fn new(limit: usize, checksums: bool, files: &'a [nzb::File], sources: &'a [File]) -> Self {
+        Self {
+            limit,
+            checksums,
+            files,
+            sources,
+            layouts: vec![None; sources.len()],
+            damage: 0,
+            declared: files
+                .iter()
+                .map(|file| {
+                    file.segments
+                        .iter()
+                        .map(|segment| u64::from(segment.bytes))
+                        .sum()
+                })
+                .collect(),
+            probed: vec![Probed::Not; files.len()],
+            file: 0,
+            settled: 0,
+        }
+    }
+
+    /// Moves to the next posting.
+    const fn reading(&mut self, file: usize) {
+        self.file = file;
+        self.settled = 0;
+    }
+
+    /// Records the proven missing slices of a source's selected layout.
+    fn select(&mut self, source: usize, slices: usize) {
+        let previous = self.layouts[source].replace(slices).unwrap_or(0);
+        self.damage = self.damage.saturating_sub(previous).saturating_add(slices);
     }
 
     /// Whether resolution can stop. Each posting gives at most one source a layout, so the
@@ -1144,9 +1187,10 @@ impl Early<'_> {
     /// there are sources that need one. A lost source needs a posting. Proven missing
     /// slices over the limit need one more posting, to replace a damaged one.
     ///
-    /// A later posting is ruled out only by proof: discovery found this set's own packets
-    /// in it, or its yEnc file length matches no needed source. Probes read one article of
-    /// a later posting, only once the counts are known to decide, and stop when they do.
+    /// A later posting is ruled out only by proof: the yEnc file length of its first
+    /// part matches no needed source, so `observe` would stop at that part as well.
+    /// Probes read that part, only once the counts are known to decide, and stop when
+    /// they do or when the postings left to probe cannot decide.
     /// `reserved`: the caller holds an idle article allowance a probe can use.
     async fn stop(
         &mut self,
@@ -1155,21 +1199,23 @@ impl Early<'_> {
         trigger: Trigger,
         reserved: bool,
     ) -> Result<bool, Error> {
+        let kind = trigger.kind();
         let (current, mut required) = match trigger {
             Trigger::Lost => (None, 0),
             Trigger::Damage(current) => {
                 let damage = self
-                    .layouts
-                    .iter()
-                    .flatten()
-                    .chain(current.as_ref().map(|(_, slices)| slices))
-                    .fold(0_usize, |total, slices| total.saturating_add(*slices));
+                    .damage
+                    .saturating_add(current.map_or(0, |(_, slices)| slices));
                 if !self.checksums || damage <= self.limit {
                     return Ok(false);
                 }
                 (current, 1)
             }
         };
+        if self.settled & kind != 0 {
+            return Ok(false);
+        }
+        budget.check()?;
         let replace = required > 0;
         let mut targets = Vec::new();
         for (index, source) in self.sources.iter().enumerate() {
@@ -1186,20 +1232,38 @@ impl Early<'_> {
                 targets.push(source.length);
             }
         }
-        let later = self.file + 1..self.files.len();
-        let mut useful = later
-            .clone()
-            .filter(|&file| !self.excluded(file, &targets))
-            .count();
-        for file in later {
-            if useful < required {
-                break;
-            }
-            if !matches!(self.probed[file], Probed::Not) || self.excluded(file, &targets) {
+        targets.sort_unstable();
+        targets.dedup();
+        let mut useful = 0_usize;
+        // Unprobed candidates, furthest declared size from any target first: those are
+        // the likeliest to be ruled out.
+        let mut unprobed = Vec::new();
+        for file in self.file + 1..self.files.len() {
+            if self.excluded(file, &targets) {
                 continue;
             }
-            self.probed[file] = self.probe(client, budget, file, reserved).await?;
-            useful -= usize::from(self.excluded(file, &targets));
+            useful += 1;
+            if matches!(self.probed[file], Probed::Not) {
+                unprobed.push((distance(&targets, self.declared[file]), file));
+            }
+        }
+        // Each probe can rule out at most one posting.
+        let mut needed = (useful + 1).saturating_sub(required);
+        if needed > 0 && unprobed.len() >= needed {
+            unprobed.sort_unstable_by_key(|&(distance, file)| (std::cmp::Reverse(distance), file));
+            for (index, &(_, file)) in unprobed.iter().enumerate() {
+                if needed == 0 || unprobed.len() - index < needed {
+                    break;
+                }
+                let Some(probed) = self.probe(client, budget, file, reserved).await? else {
+                    break;
+                };
+                self.probed[file] = probed;
+                if self.excluded(file, &targets) {
+                    useful -= 1;
+                    needed -= 1;
+                }
+            }
         }
         let stop = useful < required;
         if stop {
@@ -1209,45 +1273,73 @@ impl Early<'_> {
                 useful,
                 "no later posting can complete the PAR2 recovery set"
             );
+        } else {
+            self.settled |= kind;
         }
         Ok(stop)
     }
 
+    /// `targets` is sorted.
     fn excluded(&self, file: usize, targets: &[u64]) -> bool {
-        self.parity
-            .is_some_and(|parity| parity.sets.get(&file) == Some(&self.set))
-            || matches!(self.probed[file], Probed::Length(length) if !targets.contains(&length))
+        matches!(self.probed[file], Probed::Length(length) if targets.binary_search(&length).is_err())
     }
 
-    /// The yEnc file length a later posting claims. Unknown is not "no": a read that
-    /// fails leaves the posting a candidate.
+    /// The yEnc file length a later posting claims, from the part `observe` reads first.
+    /// Unknown is not "no": a read that fails leaves the posting a candidate. `None`:
+    /// the budget cannot afford another read, so probing ends.
+    ///
+    /// A probe is not charged to the request or decoded byte limits. If resolution goes
+    /// on, it reads this part again and that read is charged, so the job keeps the
+    /// allowance it has without the early stop. Probes are bounded by one per later
+    /// posting per attempt.
+    /// ponytail: on a path where a later posting can still rescue the set, the provider
+    /// serves each probed part twice; holding the probed body for that read would save
+    /// one read per posting, at the cost of evicting it under memory pressure.
     async fn probe(
         &self,
         client: &Client,
         budget: &mut Budget,
         file: usize,
         reserved: bool,
-    ) -> Result<Probed, Error> {
-        let Some(segment) = self.files[file]
-            .segments
-            .iter()
-            .find(|segment| !segment.id.is_empty())
-        else {
-            return Ok(Probed::Unknown);
+    ) -> Result<Option<Probed>, Error> {
+        let segments = &self.files[file].segments;
+        // `Slots::new` refuses such a posting before reading it.
+        if segments.iter().any(|segment| segment.number < 1) {
+            return Ok(Some(Probed::Unknown));
+        }
+        let Some(segment) = segments.iter().min_by_key(|segment| segment.number) else {
+            return Ok(Some(Probed::Unknown));
         };
+        let (requests, decoded) = (budget.limits.requests, budget.limits.decoded_bytes);
+        if requests == 0 || decoded < MAX_DECODED_LEN as u64 {
+            return Ok(None);
+        }
         if !reserved && budget.metadata(MAX_DECODED_LEN).is_err() {
-            return Ok(Probed::Unknown);
+            return Ok(Some(Probed::Unknown));
         }
         let result = budget.body(client, &segment.id).await;
         if !reserved {
             budget.refund(MAX_DECODED_LEN);
         }
+        budget.limits.requests = requests;
+        budget.limits.decoded_bytes = decoded;
         match result {
-            Ok(body) => Ok(Probed::Length(body.file_size)),
+            Ok(body) => Ok(Some(Probed::Length(body.file_size))),
             Err(Error::Cancelled) => Err(Error::Cancelled),
-            Err(_) => Ok(Probed::Unknown),
+            Err(_) => Ok(Some(Probed::Unknown)),
         }
     }
+}
+
+/// Distance from `bytes` to the nearest of the sorted `targets`.
+fn distance(targets: &[u64], bytes: u64) -> u64 {
+    let at = targets.partition_point(|&target| target < bytes);
+    let above = targets.get(at).map(|&target| target - bytes);
+    let below = at
+        .checked_sub(1)
+        .and_then(|below| targets.get(below))
+        .map(|&target| bytes - target);
+    above.into_iter().chain(below).min().unwrap_or(u64::MAX)
 }
 
 /// What one posting is to the recovery set.
@@ -1287,7 +1379,7 @@ async fn run(
         let memory = budget.limits.memory_bytes;
         let legacy = budget.legacy_bytes;
         if let Some(early) = &mut early {
-            early.file = file;
+            early.reading(file);
         }
         let result = observe(
             client,
@@ -1336,7 +1428,7 @@ async fn run(
                     checked,
                 });
                 if let Some(early) = &mut early {
-                    early.layouts[source] = Some(missing);
+                    early.select(source, missing);
                     if early
                         .stop(client, budget, Trigger::Damage(None), false)
                         .await?
@@ -1559,6 +1651,15 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{Budget, Limits};
+
+    #[test]
+    fn probe_order_measures_the_nearest_needed_length() {
+        assert_eq!(super::distance(&[10, 100], 40), 30);
+        assert_eq!(super::distance(&[10, 100], 5), 5);
+        assert_eq!(super::distance(&[10, 100], 150), 50);
+        assert_eq!(super::distance(&[10, 100], 100), 0);
+        assert_eq!(super::distance(&[], 7), u64::MAX);
+    }
 
     #[test]
     fn a_cancelled_par2_computation_is_a_cancellation() {

@@ -3374,10 +3374,12 @@ async fn a_queued_repair_stops_reading_at_adjacent_unavailable_articles() {
         ("proof.vol0+3.par2", &volume),
     ] {
         write!(xml, "<file subject=\"{name}\"><segments>").unwrap();
+        // Declared sizes order the early stop's probes, as a real NZB's would.
         for (i, article) in articles.iter().enumerate() {
             write!(
                 xml,
-                "<segment bytes=\"1\" number=\"{}\">{}</segment>",
+                "<segment bytes=\"{}\" number=\"{}\">{}</segment>",
+                article.wire.len(),
                 i + 1,
                 article.message_id
             )
@@ -3492,8 +3494,9 @@ async fn a_queued_repair_stops_reading_at_adjacent_unavailable_articles() {
         "{saved:?}"
     );
     assert_eq!(saved.missing_requests, 2);
-    // Discovery proved both PAR2 files hold the set's own packets, so `b.bin` is the
-    // only later posting and its own source needs it: nothing after the gap is read.
+    // One probe of each PAR2 file finds a length no source has, so `b.bin` is the only
+    // later posting and its own source needs it: nothing after the gap is read. The
+    // PAR2 files declare sizes furthest from a source, so `b.bin` needs no probe.
     // Discovery reads the first article of every other file once to classify it.
     let after = server.body_counts();
     for id in &unread {
