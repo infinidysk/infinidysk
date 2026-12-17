@@ -1,7 +1,7 @@
 use fold::{unicode_names, unicode_names_match};
 use health::{
     files_that_need_action, first_checks, guarded_writes_for_files_that_need_action,
-    user_requests_for_files_that_need_action,
+    health_steps_name_the_state_they_replace, user_requests_for_files_that_need_action,
 };
 use history::history_ids;
 use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
@@ -1129,6 +1129,7 @@ async fn exercise(db: &Db) {
     files_that_need_action(db).await;
     guarded_writes_for_files_that_need_action(db).await;
     user_requests_for_files_that_need_action(db).await;
+    health_steps_name_the_state_they_replace(db).await;
     listing_changes_follow_committed_writes(db).await;
 }
 

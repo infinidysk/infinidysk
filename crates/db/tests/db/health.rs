@@ -771,3 +771,78 @@ pub(super) async fn user_requests_for_files_that_need_action(db: &Db) {
     set(recheck.id, HealthState::ActionNeeded).await;
     assert_eq!(requested(recheck.id).await, None);
 }
+
+/// A health step's write names the state it replaced, read in its own transaction, so a
+/// caller can tell a transition from a repeat; a superseded step and a missing file name
+/// none.
+pub(super) async fn health_steps_name_the_state_they_replace(db: &Db) {
+    use infinidysk_db::{Guarded, StepWrite};
+    let content = db
+        .item(ItemId::CONTENT)
+        .await
+        .expect("query")
+        .expect("seeded");
+    let dir = Item::child(&content, "step-write", ItemKind::Directory).expect("valid");
+    let file = Item::child(&dir, "a.mkv", ItemKind::NzbFile).expect("valid");
+    db.insert(&[dir, file.clone()], &[]).await.expect("insert");
+    let step = |status: HealthStatus| async move {
+        db.finish_health_unless_playing(
+            file.id,
+            &status,
+            Recheck::None,
+            Recheck::None,
+            Finish::default(),
+            || None,
+        )
+        .await
+    };
+    let (_, read) = db.health(file.id).await.expect("query").expect("exists");
+    let needs = HealthStatus {
+        state: HealthState::ActionNeeded,
+        ..read
+    };
+    assert_eq!(
+        step(needs).await.expect("write"),
+        StepWrite::Stored {
+            before: HealthState::Unchecked,
+            after: HealthState::ActionNeeded
+        }
+    );
+    assert_eq!(
+        step(needs).await.expect("write"),
+        StepWrite::Stored {
+            before: HealthState::ActionNeeded,
+            after: HealthState::ActionNeeded
+        },
+        "a repeat names the state it kept"
+    );
+
+    // The user's recheck supersedes a step that read the file before it.
+    assert_eq!(
+        db.restart_action_needed(file.id, None)
+            .await
+            .expect("restart"),
+        Guarded::Applied
+    );
+    let stale = HealthStatus {
+        state: HealthState::Healthy,
+        ..needs
+    };
+    assert_eq!(step(stale).await.expect("write"), StepWrite::Superseded);
+    let (_, kept) = db.health(file.id).await.expect("query").expect("exists");
+    assert_eq!(kept.state, HealthState::Unchecked);
+
+    let missing = db
+        .finish_health_unless_playing(
+            ItemId::new(),
+            &kept,
+            Recheck::None,
+            Recheck::None,
+            Finish::default(),
+            || None,
+        )
+        .await
+        .expect("write");
+    assert_eq!(missing, StepWrite::Gone);
+    assert!(!StepWrite::Superseded.committed() && StepWrite::Gone.committed());
+}

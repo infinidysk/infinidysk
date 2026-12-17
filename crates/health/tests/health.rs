@@ -4639,3 +4639,120 @@ async fn sportarr_category_protects_a_download_before_link_adoption() {
         );
     }
 }
+
+type Signals = Arc<Mutex<Vec<(ItemId, bool)>>>;
+
+/// `health` with an action observer that records every call, in order, into `signals`.
+fn observed(health: Health, signals: &Signals) -> Health {
+    let signals = Arc::clone(signals);
+    health.with_action_observer(move |item, needed| signals.lock().unwrap().push((item, needed)))
+}
+
+/// Makes `item` due now in the state it has.
+async fn due(db: &Db, item: &Item) {
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+}
+
+/// A file is reported once when health gives up on it and once when a check finds it
+/// usable again; rechecks that keep either state report nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_action_observer_hears_a_file_enter_and_leave_action_needed() {
+    let (articles, len) = mkv("observed");
+    let full = LoopbackServer::start(articles.clone()).await.unwrap();
+    let empty = LoopbackServer::start(Vec::new()).await.unwrap();
+    let (db, item, _) = import(&full, &articles, len).await;
+    let signals = Signals::default();
+    let (_arr_tx, arr) = watch::channel(Vec::new());
+    let (_settings_tx, settings) = watch::channel(Settings {
+        auto_repair: false,
+        ..Settings::default()
+    });
+    let broken = observed(
+        Health::new(db.clone(), client(&empty), arr.clone(), settings.clone()).unwrap(),
+        &signals,
+    );
+    let good = observed(
+        Health::new(db.clone(), client(&full), arr, settings).unwrap(),
+        &signals,
+    );
+
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.state = HealthState::Repairing;
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    assert!(broken.step().await.unwrap());
+    assert_eq!(
+        db.health(item.id).await.unwrap().unwrap().1.state,
+        HealthState::ActionNeeded
+    );
+    assert_eq!(*signals.lock().unwrap(), [(item.id, true)]);
+
+    // A daily check that still misses keeps the file where it is.
+    due(&db, &item).await;
+    assert!(broken.step().await.unwrap());
+    let (_, still) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(still.state, HealthState::ActionNeeded);
+    assert!(still.last_check.is_some(), "the check ran");
+    assert_eq!(*signals.lock().unwrap(), [(item.id, true)]);
+
+    due(&db, &item).await;
+    assert!(good.step().await.unwrap());
+    assert_eq!(
+        db.health(item.id).await.unwrap().unwrap().1.state,
+        HealthState::Healthy
+    );
+    assert_eq!(
+        *signals.lock().unwrap(),
+        [(item.id, true), (item.id, false)]
+    );
+
+    // A routine check of a healthy file is no recovery.
+    due(&db, &item).await;
+    assert!(good.step().await.unwrap());
+    assert_eq!(signals.lock().unwrap().len(), 2);
+}
+
+/// A user's recheck or repair request moves a file out of `action_needed` without a
+/// check confirming it, so neither it nor the check after it is reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_action_observer_ignores_requests_that_restart_a_file() {
+    use infinidysk_db::Guarded;
+    let (articles, len) = mkv("observed-requests");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import(&server, &articles, len).await;
+    needs_action(&db, &item, 3).await;
+    let signals = Signals::default();
+    let (_arr_tx, arr) = watch::channel(Vec::new());
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = observed(
+        Health::new(db.clone(), client(&server), arr, settings).unwrap(),
+        &signals,
+    );
+
+    assert_eq!(
+        health.recheck_action_needed(item.id).await.unwrap(),
+        Guarded::Applied
+    );
+    assert!(health.step().await.unwrap());
+    assert_eq!(
+        db.health(item.id).await.unwrap().unwrap().1.state,
+        HealthState::Healthy
+    );
+
+    needs_action(&db, &item, 0).await;
+    assert_eq!(
+        health.repair_action_needed(item.id).await.unwrap(),
+        Guarded::Applied
+    );
+    assert_eq!(
+        db.health(item.id).await.unwrap().unwrap().1.state,
+        HealthState::Repairing
+    );
+    assert!(signals.lock().unwrap().is_empty());
+}

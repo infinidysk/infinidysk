@@ -4377,3 +4377,97 @@ async fn inner_nzb_wrapper_ignores_disguised_par2() {
         vec![("Video.Clip.mkv".to_owned(), 4000)]
     );
 }
+
+type Results = Arc<Mutex<Vec<(infinidysk_core::JobId, JobStatus)>>>;
+
+/// A queue whose import observer records every call, in order.
+fn observed(queue: Queue) -> (Queue, Results) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let queue = queue.with_import_observer({
+        let seen = Arc::clone(&seen);
+        move |job, status| seen.lock().unwrap().push((job, status))
+    });
+    (queue, seen)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_import_observer_hears_each_committed_result_once() {
+    let media = mkv(40_000, 3);
+    let good = post("observed", "a.mkv", &media, 16 << 10);
+    let good_xml = nzb(&[("a.mkv", &good, media.len(), 16 << 10)]);
+    let packed = fixture("archive/tests/fixtures/7Zip.LZMA.7z");
+    let compressed = post("observed-compressed", "source.7z", &packed, 7000);
+    let compressed_xml = nzb(&[("source.7z", &compressed, packed.len(), 7000)]);
+    let server = LoopbackServer::start(good.into_iter().chain(compressed))
+        .await
+        .unwrap();
+    let (queue, seen) = observed(queue_on(&[&server]).await);
+    let submit = |file_name| Submission {
+        file_name,
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+
+    let Err(infinidysk_queue::service::Error::Invalid { job: refused, .. }) =
+        queue.enqueue(&submit("broken.nzb"), b"not an nzb").await
+    else {
+        panic!("an invalid NZB is refused");
+    };
+    let id = queue.enqueue(&submit("good.nzb"), &good_xml).await.unwrap();
+    let again = queue.enqueue(&submit("good.nzb"), &good_xml).await.unwrap();
+    assert_eq!(again, id, "the duplicate returns the queued job");
+    assert_eq!(*seen.lock().unwrap(), [(refused, JobStatus::Failed)]);
+
+    assert!(queue.process_next().await);
+    let failing = queue
+        .enqueue(&submit("compressed.nzb"), &compressed_xml)
+        .await
+        .unwrap();
+    assert!(queue.process_next().await);
+    assert!(!queue.process_next().await);
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            (refused, JobStatus::Failed),
+            (id, JobStatus::Completed),
+            (failing, JobStatus::Failed),
+        ]
+    );
+    let db = queue.db();
+    assert_eq!(
+        db.history_entry(id).await.unwrap().unwrap().status,
+        JobStatus::Completed
+    );
+    assert_eq!(
+        db.history_entry(failing).await.unwrap().unwrap().status,
+        JobStatus::Failed
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_import_observer_is_not_told_of_a_retry() {
+    let media = mkv(40_000, 5);
+    let articles = post("observed-retry", "a.mkv", &media, 16 << 10);
+    let xml = nzb(&[("a.mkv", &articles, media.len(), 16 << 10)]);
+    let server = LoopbackServer::start(articles).await.unwrap();
+    let (queue, seen) = observed(queue_on(&[&server]).await);
+    server.refuse().await;
+    let job = Submission {
+        file_name: "job.nzb",
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    let id = queue.enqueue(&job, &xml).await.unwrap();
+
+    assert!(queue.process_next().await);
+
+    let queued = queue.db().queue().await.unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].id, id);
+    assert!(queued[0].retry_at.is_some(), "the job waits to retry");
+    assert!(queue.db().history_entry(id).await.unwrap().is_none());
+    assert!(seen.lock().unwrap().is_empty());
+}

@@ -6,7 +6,7 @@ use std::sync::PoisonError;
 use infinidysk_core::{BlobId, FileMeta, ItemId, blob, media};
 use infinidysk_db::{
     CheckVerdict, Defect, Finish, FirstCheck, HealthCheck, HealthMetadata, HealthResult,
-    HealthState, HealthStatus, Item, Recheck, Repair, Structural, now_ms,
+    HealthState, HealthStatus, Item, Recheck, Repair, StepWrite, Structural, now_ms,
 };
 use infinidysk_nntp::Articles;
 
@@ -376,10 +376,20 @@ impl Health {
                 self.playback_retry(item, *next)
             })
             .await?;
-        if !written {
-            tracing::debug!(target: TARGET, path = %item.path, "newer work superseded this health step");
+        match written {
+            StepWrite::Superseded => {
+                tracing::debug!(target: TARGET, path = %item.path, "newer work superseded this health step");
+            }
+            StepWrite::Stored { before, after } => {
+                if let (Some(observer), Some(needed)) =
+                    (&self.action_observer, action_change(before, after))
+                {
+                    observer(item.id, needed);
+                }
+            }
+            StepWrite::Acknowledged | StepWrite::Gone => {}
         }
-        Ok(written)
+        Ok(written.committed())
     }
 
     /// Applies container evidence to a file whose articles are fine; `Some` when the
@@ -494,6 +504,18 @@ pub(super) fn history_row(
         result,
         repair,
         message: (!message.is_empty()).then(|| message.to_owned()),
+    }
+}
+
+/// What a stored step from `before` to `after` tells the action observer: `true` for a
+/// file that now needs action, `false` for one a check found usable again, `None` when
+/// neither changed. Only [`Health::check`] writes a usable state.
+const fn action_change(before: HealthState, after: HealthState) -> Option<bool> {
+    match (before, after) {
+        (HealthState::ActionNeeded, HealthState::ActionNeeded) => None,
+        (_, HealthState::ActionNeeded) => Some(true),
+        (HealthState::ActionNeeded, HealthState::Healthy | HealthState::Degraded) => Some(false),
+        _ => None,
     }
 }
 
