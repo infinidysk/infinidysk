@@ -196,7 +196,7 @@ impl Gates {
                 let pause = Pause::from_resume(resume, jiff::Timestamp::now(), now);
                 return self.service.pause(pause, reason);
             }
-            Outcome::Accepted | Outcome::Rejected { .. } => return,
+            Outcome::Accepted | Outcome::Rejected { .. } | Outcome::Unconfirmed { .. } => return,
         };
         if wait.is_zero() {
             return;
@@ -515,6 +515,7 @@ impl Notifications {
             Outcome::Accepted | Outcome::AcceptedWait { .. } => Ok(()),
             Outcome::Retry { reason, .. }
             | Outcome::Rejected { reason }
+            | Outcome::Unconfirmed { reason }
             | Outcome::Paused { reason, .. } => Err(reason),
         }
     }
@@ -655,7 +656,11 @@ impl Worker {
                         status.last_success_ms = Some(now_ms());
                         return true;
                     }
-                    Outcome::Rejected { reason } => (reason, None, false),
+                    // An unread receipt is never retried: the service may already
+                    // have the notification.
+                    Outcome::Rejected { reason } | Outcome::Unconfirmed { reason } => {
+                        (reason, None, false)
+                    }
                     Outcome::Paused { reason, .. } => (reason, None, true),
                     Outcome::Retry { reason, after } => {
                         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -930,6 +935,41 @@ mod tests {
             Duration::ZERO,
         );
         assert_eq!(gates.refusal(), Some(LIMITED));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_delivery_is_reported_and_never_retried() {
+        const REASON: &str = "the service accepted the request, but its reply could not be read; \
+                              the notification may have been delivered";
+        let (worker, status) = worker(pushover_destination());
+        let (tx, rx) = mpsc::channel(8);
+        let calls = Arc::new(AtomicU64::new(0));
+        let attempt_calls = Arc::clone(&calls);
+        let task = tokio::spawn(async move {
+            worker
+                .run_with(rx, move |_notice| {
+                    attempt_calls.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Outcome::Unconfirmed { reason: REASON })
+                })
+                .await;
+        });
+        tx.send((Event::ActionNeeded, Uuid::new_v4()))
+            .await
+            .unwrap();
+        // The worker finishes its queue, retries included, before it stops. The
+        // paused clock skips every retry wait and the five-minute deadline.
+        drop(tx);
+        join(task).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a retry could deliver twice"
+        );
+        let snapshot = status.snapshot();
+        assert_eq!(snapshot.error, Some(REASON));
+        assert_eq!(snapshot.retry_at_ms, None);
+        assert_eq!(snapshot.last_success_ms, None);
+        assert_eq!(snapshot.paused_reason, None);
     }
 
     #[tokio::test(start_paused = true)]
