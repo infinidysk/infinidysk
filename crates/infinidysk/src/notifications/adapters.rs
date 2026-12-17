@@ -363,13 +363,24 @@ impl Destination {
                     CONTENT_TYPE,
                     HeaderValue::from_static("application/x-www-form-urlencoded"),
                 );
-                form(&[
-                    ("token", token),
-                    ("user", user_key),
-                    ("title", &title),
-                    ("message", &clip(message.body, 1024)),
-                    ("priority", severity.pushover_priority()),
-                ])
+                // Pushover requires message text; a notice without details sends its
+                // title as the message instead.
+                if message.body.trim().is_empty() {
+                    form(&[
+                        ("token", token),
+                        ("user", user_key),
+                        ("message", &title),
+                        ("priority", severity.pushover_priority()),
+                    ])
+                } else {
+                    form(&[
+                        ("token", token),
+                        ("user", user_key),
+                        ("title", &title),
+                        ("message", &clip(message.body, 1024)),
+                        ("priority", severity.pushover_priority()),
+                    ])
+                }
                 .into()
             }
             Self::Webhook { secret, .. } => {
@@ -409,6 +420,17 @@ impl Destination {
     pub fn interpret(&self, status: StatusCode, headers: &HeaderMap, body: &[u8]) -> Outcome {
         if status.is_success() {
             return match self {
+                // `wait=true` makes Discord answer 200 with the created message. An empty
+                // 200 body means the transport discarded a cut-off or oversized receipt
+                // after Discord took the message.
+                Self::Discord { .. }
+                    if status == StatusCode::NO_CONTENT
+                        || !(body.is_empty() || discord_acknowledged(body)) =>
+                {
+                    Outcome::Rejected {
+                        reason: "discord did not confirm the message",
+                    }
+                }
                 Self::Discord { .. } => match discord_pace(headers) {
                     Some(after) => Outcome::AcceptedWait { after },
                     None => Outcome::Accepted,
@@ -470,6 +492,12 @@ impl Destination {
                     resume: unix_timestamp(headers, PUSHOVER_LIMIT_RESET_HEADER)
                         .map_or(Resume::After(PUSHOVER_QUOTA_FALLBACK_PAUSE), Resume::At),
                     reason: "pushover monthly message limit reached",
+                },
+                // Pushover names each invalid parameter. Only a bad token or user key
+                // applies to later notifications. A 400 without a readable body is
+                // treated as one, so a broken credential is not repeated per notice.
+                400 if pushover_names_only_message_fields(body) => Outcome::Rejected {
+                    reason: "pushover rejected the notification",
                 },
                 400 => Outcome::Paused {
                     resume: Resume::OnChange,
@@ -689,7 +717,7 @@ fn check_message(message: &Message<'_>) -> Result<jiff::Timestamp, ValidationErr
             "must be 1 to 128 visible ASCII characters",
         ));
     }
-    if !message.timestamp.ends_with('Z') {
+    if !is_rfc3339_utc(message.timestamp) {
         return Err(invalid(
             "message.timestamp",
             "must be an RFC 3339 UTC timestamp",
@@ -699,6 +727,30 @@ fn check_message(message: &Message<'_>) -> Result<jiff::Timestamp, ValidationErr
         .timestamp
         .parse::<jiff::Timestamp>()
         .map_err(|_| invalid("message.timestamp", "must be an RFC 3339 UTC timestamp"))
+}
+
+/// `YYYY-MM-DDTHH:MM:SS[.fraction]Z`, the RFC 3339 form with seconds that
+/// receivers expect. The parser checks the ranges; this checks the shape, since
+/// the parser also accepts ISO 8601 forms RFC 3339 does not (no seconds, `,`).
+fn is_rfc3339_utc(value: &str) -> bool {
+    let Some((head, tail)) = value.as_bytes().split_first_chunk::<19>() else {
+        return false;
+    };
+    let head_ok = head.iter().zip(b"0000-00-00T00:00:00").all(|(&c, &shape)| {
+        if shape == b'0' {
+            c.is_ascii_digit()
+        } else {
+            c == shape
+        }
+    });
+    head_ok
+        && match tail {
+            [b'Z'] => true,
+            [b'.', fraction @ .., b'Z'] => {
+                !fraction.is_empty() && fraction.iter().all(u8::is_ascii_digit)
+            }
+            _ => false,
+        }
 }
 
 /// Parses a URL with no credentials, no fragment and a bounded length.
@@ -946,6 +998,35 @@ fn json_field(body: &[u8], path: &[&str]) -> Option<Value> {
         value = value.get_mut(*key)?.take();
     }
     Some(value)
+}
+
+/// Discord answers an execute-webhook call made with `wait=true` with the
+/// created message object, whose `id` is a snowflake string.
+fn discord_acknowledged(body: &[u8]) -> bool {
+    json_field(body, &["id"])
+        .as_ref()
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty())
+}
+
+/// Pushover's 4xx body is `{"status":0,"errors":[…]}` plus a key per invalid
+/// parameter, such as `"user":"invalid"`. True when the body is readable and
+/// neither a key nor an error mentions the application token or user key.
+fn pushover_names_only_message_fields(body: &[u8]) -> bool {
+    let Ok(Value::Object(fields)) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let Some(Value::Array(errors)) = fields.get("errors") else {
+        return false;
+    };
+    let credential = |text: &str| {
+        let text = text.to_ascii_lowercase();
+        text.contains("token") || text.contains("user")
+    };
+    !fields.contains_key("token")
+        && !fields.contains_key("user")
+        && !errors.is_empty()
+        && !errors.iter().any(|e| e.as_str().is_none_or(credential))
 }
 
 /// Gotify answers `POST /message` with the stored message. Its API spec

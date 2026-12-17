@@ -325,10 +325,23 @@ fn pushover_posts_a_form_with_error_priority() {
             )
         })
         .collect();
-    assert!(pairs["title"].len() <= 250);
-    assert!(pairs["title"].ends_with(ELLIPSIS));
-    assert!(pairs["message"].len() <= 1024);
-    assert!(pairs["message"].ends_with(ELLIPSIS));
+    // 123 two-byte characters plus the three-byte ellipsis fill 249 of 250 bytes.
+    assert_eq!(pairs["title"], format!("{}{ELLIPSIS}", "é".repeat(123)));
+    assert_eq!(pairs["message"], format!("{}{ELLIPSIS}", "é".repeat(510)));
+
+    // Pushover requires message text, so a notice without details sends its title.
+    let mut no_details = message(Severity::Info);
+    no_details.body = " \n";
+    let request = pushover()
+        .prepare(&no_details)
+        .expect("fixture destination is valid");
+    assert_eq!(
+        std::str::from_utf8(body_bytes(&request)).expect("form is ASCII"),
+        format!(
+            "token={PUSHOVER_TOKEN}&user={PUSHOVER_USER}\
+             &message=Repair%20%3Cdone%3E%20%26%20%22ok%22&priority=0"
+        )
+    );
 
     assert_eq!(pushover().min_retry(), Duration::from_secs(5));
     assert_eq!(discord().min_retry(), Duration::ZERO);
@@ -366,9 +379,8 @@ fn webhook_sends_exact_bytes_with_a_known_signature() {
 #[test]
 fn long_text_is_clipped_on_a_character_boundary() {
     let long = "é".repeat(5000);
-    let clipped = clip(&long, 4000);
-    assert!(clipped.len() <= 4000);
-    assert!(clipped.ends_with(ELLIPSIS));
+    let expected = format!("{}{ELLIPSIS}", "é".repeat(1998));
+    assert_eq!(clip(&long, 4000), expected);
     assert_eq!(clip("short", 10), "short");
 
     let mut msg = message(Severity::Info);
@@ -381,7 +393,7 @@ fn long_text_is_clipped_on_a_character_boundary() {
     let description = body["embeds"][0]["description"]
         .as_str()
         .expect("description is a string");
-    assert!(description.len() <= 4000);
+    assert_eq!(description, expected);
 }
 
 #[test]
@@ -702,9 +714,18 @@ fn validation_rejects_unsafe_or_malformed_destinations() {
 #[test]
 fn prepare_rejects_messages_that_cannot_be_sent_safely() {
     let mut bad_id = message(Severity::Info);
+    // Header-safe but not visible ASCII: only the message ID rule rejects it.
+    bad_id.id = "two words";
+    assert_eq!(
+        webhook("").prepare(&bad_id).expect_err("bad id"),
+        invalid("message.id", "must be 1 to 128 visible ASCII characters")
+    );
     bad_id.id = "id\r\nX-Injected: 1";
     assert_eq!(
-        webhook("").prepare(&bad_id).expect_err("bad id").field,
+        webhook("")
+            .prepare(&bad_id)
+            .expect_err("header injection")
+            .field,
         "message.id"
     );
 
@@ -726,6 +747,29 @@ fn prepare_rejects_messages_that_cannot_be_sent_safely() {
         discord().prepare(&bad_time).expect_err("garbage").field,
         "message.timestamp"
     );
+    // ISO 8601 forms the parser accepts but RFC 3339 does not.
+    for not_rfc3339 in [
+        "2026-01-02T03:04Z",
+        "2026-01-02T03:04:05,5Z",
+        "2026-01-02T03:04:05.Z",
+        "+002026-01-02T03:04:05Z",
+        "2026-01-02t03:04:05Z",
+    ] {
+        bad_time.timestamp = not_rfc3339;
+        assert_eq!(
+            webhook("").prepare(&bad_time).expect_err(not_rfc3339).field,
+            "message.timestamp",
+            "{not_rfc3339}"
+        );
+    }
+    // Shape is right but the parser still checks ranges.
+    bad_time.timestamp = "2026-13-02T03:04:05Z";
+    assert_eq!(
+        webhook("").prepare(&bad_time).expect_err("month 13").field,
+        "message.timestamp"
+    );
+    bad_time.timestamp = "2026-01-02T03:04:05.123456789Z";
+    assert!(webhook("").prepare(&bad_time).is_ok());
 }
 
 #[test]
@@ -733,8 +777,26 @@ fn interpret_classifies_service_answers() {
     let none = HeaderMap::new();
     let accepted = discord().interpret(StatusCode::OK, &none, br#"{"id":"1"}"#);
     assert_eq!(accepted, Outcome::Accepted);
+    // `wait=true` asks for the created message; a 204 or a page that is not one
+    // is no receipt. An empty 200 is a receipt the transport discarded.
+    for (status, body) in [
+        (StatusCode::NO_CONTENT, b"".as_slice()),
+        (StatusCode::OK, b"<html><body>Sign in</body></html>"),
+        (StatusCode::OK, br#"{"id":""}"#),
+        (StatusCode::OK, br#"{"id":1}"#),
+        (StatusCode::OK, b"{}"),
+    ] {
+        assert_eq!(
+            discord().interpret(status, &none, body),
+            Outcome::Rejected {
+                reason: "discord did not confirm the message",
+            },
+            "{status} {}",
+            String::from_utf8_lossy(body)
+        );
+    }
     assert_eq!(
-        discord().interpret(StatusCode::NO_CONTENT, &none, b""),
+        discord().interpret(StatusCode::OK, &none, b""),
         Outcome::Accepted
     );
 
@@ -1125,6 +1187,36 @@ fn pushover_slack_and_redirect_answers_are_classified() {
             reason: "pushover rejected the application token or user key",
         }
     );
+    // The example error body from Pushover's API documentation.
+    let credential = br#"{"user":"invalid","errors":["user identifier is invalid"],"status":0,"request":"5042853c-402d-4a18-abcb-168734a801de"}"#;
+    let unreadable: &[u8] = b"";
+    for body in [
+        credential.as_slice(),
+        br#"{"token":"invalid","errors":["application token is invalid"],"status":0}"#,
+        unreadable,
+        br#"{"status":0}"#,
+    ] {
+        assert_eq!(
+            pushover().interpret(StatusCode::BAD_REQUEST, &none, body),
+            Outcome::Paused {
+                resume: Resume::OnChange,
+                reason: "pushover rejected the application token or user key",
+            },
+            "{}",
+            String::from_utf8_lossy(body)
+        );
+    }
+    // A problem with this notice alone does not pause later notifications.
+    assert_eq!(
+        pushover().interpret(
+            StatusCode::BAD_REQUEST,
+            &none,
+            br#"{"message":"cannot be blank","errors":["message cannot be blank"],"status":0}"#
+        ),
+        Outcome::Rejected {
+            reason: "pushover rejected the notification",
+        }
+    );
     assert_eq!(
         pushover().interpret(StatusCode::UNAUTHORIZED, &none, br#"{"status":0}"#),
         Outcome::Paused {
@@ -1199,10 +1291,12 @@ fn pushover_slack_and_redirect_answers_are_classified() {
 
     // Redirects are never followed; other client errors are permanent.
     let location = headers(&[("location", "https://elsewhere.example/")]);
-    assert!(matches!(
+    assert_eq!(
         webhook("").interpret(StatusCode::TEMPORARY_REDIRECT, &location, b""),
-        Outcome::Rejected { .. }
-    ));
+        Outcome::Rejected {
+            reason: "the service answered with a redirect, which is not followed",
+        }
+    );
     let slack = Destination::Slack {
         url: SLACK_URL.into(),
     };
