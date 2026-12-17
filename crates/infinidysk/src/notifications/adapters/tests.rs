@@ -792,10 +792,12 @@ fn interpret_classifies_service_answers() {
     let none = HeaderMap::new();
     let accepted = discord().interpret(StatusCode::OK, &none, br#"{"id":"1"}"#);
     assert_eq!(accepted, Outcome::Accepted);
-    // `wait=true` asks for the created message; a 204 or a page that is not one
-    // is no receipt. An empty 200 is a receipt the transport discarded.
+    // `wait=true` asks for the created message; a 204, an empty 202 or a page
+    // that is not one is no receipt. An empty 200 is a receipt the transport
+    // discarded.
     for (status, body) in [
         (StatusCode::NO_CONTENT, b"".as_slice()),
+        (StatusCode::ACCEPTED, b"".as_slice()),
         (StatusCode::OK, b"<html><body>Sign in</body></html>"),
         (StatusCode::OK, br#"{"id":""}"#),
         (StatusCode::OK, br#"{"id":1}"#),

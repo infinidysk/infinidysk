@@ -431,11 +431,11 @@ impl Destination {
     pub fn interpret(&self, status: StatusCode, headers: &HeaderMap, body: &[u8]) -> Outcome {
         if status.is_success() {
             return match self {
-                // `wait=true` makes Discord answer 200 with the created message. An empty
-                // 200 body means the transport discarded a cut-off or oversized receipt
-                // after Discord took the message.
+                // `wait=true` makes Discord answer 200 with the created message, so any
+                // other 2xx is not a receipt. An empty 200 body means the transport
+                // discarded a cut-off or oversized receipt after Discord took the message.
                 Self::Discord { .. }
-                    if status == StatusCode::NO_CONTENT
+                    if status != StatusCode::OK
                         || !(body.is_empty() || discord_acknowledged(body)) =>
                 {
                     Outcome::Rejected {
