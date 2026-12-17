@@ -238,7 +238,7 @@ impl Db {
             }
             sqlx::query("INSERT INTO blobs (id, data) VALUES ($1, $2)")
                 .bind(replacement.0).bind(encoded).execute(&mut *tx).await?;
-            sqlx::query("UPDATE queue SET nzb_blob = $2, total_bytes = $3, file_name = $4, nzb_size = $5 WHERE id = $1")
+            sqlx::query("UPDATE queue SET nzb_blob = $2, total_bytes = $3, file_name = $4, nzb_size = $5, waiting_par2_job = NULL WHERE id = $1")
                 .bind(job.0).bind(replacement.0).bind(total).bind(file_name).bind(size).execute(&mut *tx).await?;
             crate::release_nzb!(self, tx, source.nzb.0);
             tx.commit().await?;

@@ -145,6 +145,7 @@ async fn names_written_before_the_folded_columns_are_folded_on_upgrade() {
          ALTER TABLE items DROP COLUMN user_action_at; \
          ALTER TABLE items DROP COLUMN unread_consent; \
          ALTER TABLE queue DROP COLUMN unread_consent; \
+         ALTER TABLE queue DROP COLUMN waiting_par2_job; \
          ALTER TABLE search_reservations DROP COLUMN reservation_id; \
          DELETE FROM _sqlx_migrations WHERE version >= 13;",
     )

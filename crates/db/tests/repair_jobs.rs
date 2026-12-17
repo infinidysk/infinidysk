@@ -1,7 +1,13 @@
 #![allow(clippy::unwrap_used)] // Assertions in shared database test helpers.
 
-use infinidysk_core::{BlobId, ItemId, ItemKind};
-use infinidysk_db::{Db, Error, Item, repair::Owner, repair_jobs::QUEUE_CAPACITY};
+use std::time::Duration;
+
+use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
+use infinidysk_db::{
+    Db, Error, Item, QueueEntry,
+    repair::Owner,
+    repair_jobs::{DAMAGED, EXHAUSTED, Job, QUEUE_CAPACITY},
+};
 use sha2::{Digest as _, Sha256};
 
 #[tokio::test]
@@ -821,6 +827,13 @@ async fn postgres_requests_obey_the_same_claim_resume_and_cancellation_contract(
     stale_claims(&db).await;
     stale_retries(&db).await;
     escalation_fencing(&db).await;
+    import_wakes(&db).await;
+    parks_keep_a_wake(&db).await;
+    let raw = sqlx::PgPool::connect(&format!("{base}/{name}"))
+        .await
+        .unwrap();
+    wake_races(&db, &raw, &name).await;
+    raw.close().await;
     db.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP DATABASE {name} WITH (FORCE)"
@@ -909,4 +922,440 @@ async fn legacy_candidates_are_durable_and_not_visible_as_committed_repairs() {
     assert_eq!(db.repair_files(None).await.unwrap(), []);
     db.close().await;
     std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn a_repair_that_ends_wakes_only_the_imports_waiting_for_it() {
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    import_wakes(&db).await;
+}
+
+#[tokio::test]
+async fn a_park_after_the_repair_ended_does_not_wait() {
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    parks_keep_a_wake(&db).await;
+}
+
+/// When the imports below last ran.
+const T0: i64 = 1_000_000;
+/// One minute later.
+const T1: i64 = T0 + 60_000;
+/// The retry time of an import parked at the 15-minute step at `T0`.
+const PARKED: i64 = T0 + 900_000;
+/// Repairs requested at this time never become due in these tests.
+const NEVER: i64 = i64::MAX / 2;
+const WAITING: &str = "Waiting for PAR2 repair.";
+
+/// An import of `nzb` that failed four times, so its next wait is 15 minutes.
+fn importing(nzb: BlobId) -> QueueEntry {
+    QueueEntry {
+        id: JobId::new(),
+        created_at: 1,
+        file_name: "input.nzb".into(),
+        job_name: "input".into(),
+        category: String::new(),
+        priority: 0,
+        post_processing: 3,
+        nzb_blob: nzb,
+        nzb_size: 3,
+        total_bytes: 100,
+        paused: false,
+        retry_at: None,
+        attempts: 4,
+        stuck_count: 0,
+        last_error: None,
+        content_hash: None,
+    }
+}
+
+/// Queues an import of `nzb`, requests its repair at `requested` and parks the import.
+async fn parked(db: &Db, nzb: BlobId, requested: i64) -> (JobId, uuid::Uuid) {
+    let job = importing(nzb);
+    db.enqueue(&job, b"nzb").await.unwrap();
+    let repair = db
+        .request_par2(Owner::Queue(job.id), false, requested)
+        .await
+        .unwrap()
+        .unwrap();
+    db.retry_job_after_par2(job.id, repair, PARKED, WAITING)
+        .await
+        .unwrap();
+    assert_eq!(entry(db, job.id).await.unwrap().retry_at, Some(PARKED));
+    (job.id, repair)
+}
+
+async fn entry(db: &Db, id: JobId) -> Option<QueueEntry> {
+    db.queue()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|job| job.id == id)
+}
+
+async fn retry_time(db: &Db, id: JobId) -> Option<i64> {
+    entry(db, id).await.unwrap().retry_at
+}
+
+async fn due(db: &Db, id: JobId, now: i64) -> bool {
+    db.next_jobs(now, 1000)
+        .await
+        .unwrap()
+        .iter()
+        .any(|job| job.id == id)
+}
+
+/// Claims repair `id`, which must be the next due job.
+async fn claim(db: &Db, id: uuid::Uuid, now: i64) -> Job {
+    let job = db.claim_par2(now).await.unwrap().unwrap();
+    assert_eq!(job.id, id, "the claimed job");
+    job
+}
+
+/// A failed attempt that retries after `until`.
+async fn deferred(db: &Db, job: &Job, now: i64, until: i64) {
+    db.finish_par2(job.claim(), 4, "provider error", 0, 0, now, Some(until), 0)
+        .await
+        .unwrap();
+}
+
+async fn unavailable(db: &Db, job: &Job, now: i64) {
+    db.finish_par2(job.claim(), 5, "repair unavailable", 0, 0, now, None, 0)
+        .await
+        .unwrap();
+}
+
+async fn import_wakes(db: &Db) {
+    for job in db.par2_jobs().await.unwrap() {
+        db.cancel_par2(job.id, 0).await.unwrap();
+    }
+    // Another NZB's import, waiting for a repair that never ends here.
+    let (control, control_repair) = parked(db, BlobId::new(), NEVER).await;
+
+    // Every final result wakes the import at once; its count and reason stay.
+    for (state, outcome) in [(5, 0), (5, EXHAUSTED), (3, 0), (2, 0)] {
+        let (id, repair) = parked(db, BlobId::new(), T0).await;
+        assert!(!due(db, id, T1).await, "parked for 14 more minutes");
+        let job = claim(db, repair, T1).await;
+        db.finish_par2(job.claim(), state, "result", 0, 0, T1, None, outcome)
+            .await
+            .unwrap();
+        let woken = entry(db, id).await.unwrap();
+        assert_eq!(
+            (woken.retry_at, woken.attempts, woken.last_error.as_deref()),
+            (None, 5, Some(WAITING)),
+            "state {state}, outcome {outcome}"
+        );
+        assert!(due(db, id, T1).await);
+    }
+
+    // A deferred repair keeps its import waiting until the job ends.
+    let (id, repair) = parked(db, BlobId::new(), T0).await;
+    let job = claim(db, repair, T1).await;
+    let cooldown = T1 + 6 * 3_600_000;
+    deferred(db, &job, T1, cooldown).await;
+    assert_eq!(retry_time(db, id).await, Some(PARKED));
+    let job = claim(db, repair, cooldown).await;
+    db.yield_par2(
+        job.claim(),
+        job.attempts,
+        "playback",
+        0,
+        0,
+        cooldown,
+        cooldown,
+    )
+    .await
+    .unwrap();
+    assert_eq!(retry_time(db, id).await, Some(PARKED));
+    let job = claim(db, repair, cooldown).await;
+    unavailable(db, &job, cooldown).await;
+    assert_eq!(retry_time(db, id).await, None);
+
+    // A cancel wakes queued and deferred repairs' imports, as no worker reports them.
+    let (id, repair) = parked(db, BlobId::new(), T0).await;
+    db.cancel_par2(repair, T1).await.unwrap();
+    assert_eq!(retry_time(db, id).await, None);
+    let (id, repair) = parked(db, BlobId::new(), T0).await;
+    let job = claim(db, repair, T1).await;
+    deferred(db, &job, T1, cooldown).await;
+    db.cancel_par2(repair, T1).await.unwrap();
+    assert_eq!(retry_time(db, id).await, None);
+
+    // A running repair: a cancel refused after publication was admitted keeps the wait,
+    // an accepted one ends it before the worker stops.
+    let (id, repair) = parked(db, BlobId::new(), T0).await;
+    let running = claim(db, repair, T1).await;
+    db.cancel_unpublished_par2(repair, T1, Some(running.claim()))
+        .await
+        .unwrap();
+    assert_eq!(retry_time(db, id).await, Some(PARKED));
+    db.cancel_unpublished_par2(repair, T1, None).await.unwrap();
+    assert_eq!(retry_time(db, id).await, None);
+    // The worker's late report moves no retry the import saved since.
+    db.retry_job(id, PARKED, "Provider timeout.").await.unwrap();
+    unavailable(db, &running, T1).await;
+    assert_eq!(retry_time(db, id).await, Some(PARKED));
+
+    // A stale claim cannot end the wait for the restarted repair.
+    let (id, repair) = parked(db, BlobId::new(), T0).await;
+    let old = claim(db, repair, T1).await;
+    db.cancel_par2(repair, T1).await.unwrap();
+    db.restart_par2(repair, NEVER).await.unwrap();
+    db.retry_job_after_par2(id, repair, PARKED, WAITING)
+        .await
+        .unwrap();
+    assert_eq!(retry_time(db, id).await, Some(PARKED));
+    unavailable(db, &old, T1).await;
+    assert_eq!(retry_time(db, id).await, Some(PARKED));
+    db.cancel_par2(repair, T1).await.unwrap();
+
+    // A later ordinary retry replaces the wait, so the repair's end moves nothing.
+    let (id, repair) = parked(db, BlobId::new(), T0).await;
+    db.retry_job(id, PARKED, "Provider timeout.").await.unwrap();
+    unavailable(db, &claim(db, repair, T1).await, T1).await;
+    assert_eq!(retry_time(db, id).await, Some(PARKED));
+
+    // A replaced NZB is not woken by the old NZB's repair.
+    let (id, repair) = parked(db, BlobId::new(), T0).await;
+    let source = db.repair_source(Owner::Queue(id)).await.unwrap().unwrap();
+    db.replace_queued_repair_nzb(&source, b"inner", 5, 100, "inner.nzb")
+        .await
+        .unwrap()
+        .unwrap();
+    unavailable(db, &claim(db, repair, T1).await, T1).await;
+    assert_eq!(retry_time(db, id).await, Some(PARKED));
+
+    // A removed import stays removed.
+    let (id, repair) = parked(db, BlobId::new(), T0).await;
+    assert!(db.remove_job(id).await.unwrap());
+    unavailable(db, &claim(db, repair, T1).await, T1).await;
+    assert!(entry(db, id).await.is_none());
+
+    // One repair shared by two imports and a file of the same NZB.
+    let nzb = BlobId::new();
+    let (first, repair) = parked(db, nzb, T0).await;
+    let (paused, same) = parked(db, nzb, T0).await;
+    assert_eq!(repair, same);
+    assert_eq!(db.pause_jobs(&[paused], true).await.unwrap(), 1);
+    // A third import of the NZB backs off for its own reason.
+    let other = importing(nzb);
+    db.enqueue(&other, b"nzb").await.unwrap();
+    db.retry_job(other.id, PARKED, "Provider timeout.")
+        .await
+        .unwrap();
+    let root = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let mut file = Item::child(&root, "shared.bin", ItemKind::NzbFile).unwrap();
+    let meta = BlobId::new();
+    file.nzb_blob = Some(nzb);
+    file.meta_blob = Some(meta);
+    db.insert(&[file.clone()], &[(meta, b"meta")])
+        .await
+        .unwrap();
+    // The file's availability check reports damage; it is not the repair.
+    let check = db
+        .request_par2(Owner::Item(file.id), true, T0)
+        .await
+        .unwrap()
+        .unwrap();
+    let job = db.claim_par2_lane(T1, true, false).await.unwrap().unwrap();
+    assert_eq!(job.id, check);
+    db.finish_par2(job.claim(), 5, "damaged", 0, 0, T1, None, DAMAGED)
+        .await
+        .unwrap();
+    assert_eq!(retry_time(db, first).await, Some(PARKED));
+    let health = db.health(file.id).await.unwrap().unwrap().1;
+    unavailable(db, &claim(db, repair, T1).await, T1).await;
+    assert!(due(db, first, T1).await);
+    assert_eq!(retry_time(db, paused).await, None);
+    assert!(!due(db, paused, T1).await, "a paused import stays paused");
+    assert_eq!(retry_time(db, other.id).await, Some(PARKED));
+    // Waking imports leaves the file's health and repair requests alone.
+    assert_eq!(db.health(file.id).await.unwrap().unwrap().1, health);
+    assert_eq!(db.pause_jobs(&[paused], false).await.unwrap(), 1);
+    assert!(due(db, paused, T1).await, "it runs as soon as it resumes");
+
+    // A result that file metadata made stale is deferred again; the import keeps waiting.
+    let nzb = BlobId::new();
+    let (id, repair) = parked(db, nzb, T0).await;
+    let mut file = Item::child(&root, "stale.bin", ItemKind::NzbFile).unwrap();
+    let meta = BlobId::new();
+    file.nzb_blob = Some(nzb);
+    file.meta_blob = Some(meta);
+    db.insert(&[file], &[(meta, b"meta")]).await.unwrap();
+    let job = claim(db, repair, T1).await;
+    db.update_blob(meta, b"changed").await.unwrap();
+    db.finish_par2(job.claim(), 3, "repaired", 0, 0, T1, None, 0)
+        .await
+        .unwrap();
+    let deferred = db.par2_jobs().await.unwrap();
+    assert_eq!(deferred.iter().find(|j| j.id == repair).unwrap().state, 4);
+    assert_eq!(retry_time(db, id).await, Some(PARKED));
+    db.cancel_par2(repair, T1).await.unwrap();
+
+    assert_eq!(retry_time(db, control).await, Some(PARKED));
+    db.cancel_par2(control_repair, T1).await.unwrap();
+}
+
+async fn parks_keep_a_wake(db: &Db) {
+    for job in db.par2_jobs().await.unwrap() {
+        db.cancel_par2(job.id, 0).await.unwrap();
+    }
+    // The repair ended before the import saved its retry: it is due at once.
+    let job = importing(BlobId::new());
+    db.enqueue(&job, b"nzb").await.unwrap();
+    let repair = db
+        .request_par2(Owner::Queue(job.id), false, T0)
+        .await
+        .unwrap()
+        .unwrap();
+    unavailable(db, &claim(db, repair, T1).await, T1).await;
+    db.retry_job_after_par2(job.id, repair, PARKED, WAITING)
+        .await
+        .unwrap();
+    let saved = entry(db, job.id).await.unwrap();
+    assert_eq!(
+        (saved.retry_at, saved.attempts, saved.last_error.as_deref()),
+        (None, 5, Some(WAITING))
+    );
+
+    // Another NZB's pending repair never holds an import.
+    let (_, elsewhere) = parked(db, BlobId::new(), NEVER).await;
+    let job = importing(BlobId::new());
+    db.enqueue(&job, b"nzb").await.unwrap();
+    db.retry_job_after_par2(job.id, elsewhere, PARKED, WAITING)
+        .await
+        .unwrap();
+    assert_eq!(retry_time(db, job.id).await, None);
+    db.cancel_par2(elsewhere, T1).await.unwrap();
+
+    // Queued (checked in `parked`), running and deferred repairs hold it.
+    let (id, repair) = parked(db, BlobId::new(), T0).await;
+    let running = claim(db, repair, T1).await;
+    db.retry_job_after_par2(id, repair, PARKED, WAITING)
+        .await
+        .unwrap();
+    assert_eq!(retry_time(db, id).await, Some(PARKED));
+    deferred(db, &running, T1, NEVER).await;
+    db.retry_job_after_par2(id, repair, PARKED, WAITING)
+        .await
+        .unwrap();
+    assert_eq!(retry_time(db, id).await, Some(PARKED));
+    db.cancel_par2(repair, T1).await.unwrap();
+    assert_eq!(retry_time(db, id).await, None);
+}
+
+/// Waits until a second PostgreSQL connection blocks on a row lock in database `name`.
+async fn blocked(raw: &sqlx::PgPool, name: &str) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_stat_activity WHERE datname = $1 AND wait_event_type = 'Lock'",
+            )
+            .bind(name)
+            .fetch_one(raw)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the second writer waits for the first");
+}
+
+/// The park and the settlement race on PostgreSQL. The first holds its locks
+/// uncommitted on `raw` while the second runs; either order ends with the import due.
+async fn wake_races(db: &Db, raw: &sqlx::PgPool, name: &str) {
+    for job in db.par2_jobs().await.unwrap() {
+        db.cancel_par2(job.id, 0).await.unwrap();
+    }
+    // An import still running parks while the repair settles or is cancelled.
+    for cancel in [false, true] {
+        let job = importing(BlobId::new());
+        db.enqueue(&job, b"nzb").await.unwrap();
+        let repair = db
+            .request_par2(Owner::Queue(job.id), false, T0)
+            .await
+            .unwrap()
+            .unwrap();
+        let running = claim(db, repair, T1).await;
+        let mut park = raw.begin().await.unwrap();
+        sqlx::query("SELECT id FROM queue WHERE id = $1 FOR UPDATE")
+            .bind(job.id.0)
+            .execute(&mut *park)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE queue SET retry_at = $2, waiting_par2_job = $3 WHERE id = $1")
+            .bind(job.id.0)
+            .bind(PARKED)
+            .bind(repair)
+            .execute(&mut *park)
+            .await
+            .unwrap();
+        let settle = tokio::spawn({
+            let db = db.clone();
+            let claim = running.claim();
+            async move {
+                if cancel {
+                    db.cancel_par2(repair, T1).await
+                } else {
+                    db.finish_par2(claim, 5, "repair unavailable", 0, 0, T1, None, 0)
+                        .await
+                }
+            }
+        });
+        blocked(raw, name).await;
+        park.commit().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), settle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry_time(db, job.id).await, None, "cancel: {cancel}");
+    }
+
+    // The repair settles while the import parks.
+    let job = importing(BlobId::new());
+    db.enqueue(&job, b"nzb").await.unwrap();
+    let repair = db
+        .request_par2(Owner::Queue(job.id), false, T0)
+        .await
+        .unwrap()
+        .unwrap();
+    claim(db, repair, T1).await;
+    let mut settle = raw.begin().await.unwrap();
+    sqlx::query("UPDATE repair_jobs SET state = 5, started_at = NULL WHERE id = $1")
+        .bind(repair)
+        .execute(&mut *settle)
+        .await
+        .unwrap();
+    sqlx::query("SELECT id FROM queue WHERE nzb_blob = $1 ORDER BY id FOR UPDATE")
+        .bind(job.nzb_blob.0)
+        .execute(&mut *settle)
+        .await
+        .unwrap();
+    let park = tokio::spawn({
+        let db = db.clone();
+        async move {
+            db.retry_job_after_par2(job.id, repair, PARKED, WAITING)
+                .await
+        }
+    });
+    blocked(raw, name).await;
+    settle.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), park)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry_time(db, job.id).await, None);
+    let waiting: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT waiting_par2_job FROM queue WHERE id = $1")
+            .bind(job.id.0)
+            .fetch_one(raw)
+            .await
+            .unwrap();
+    assert_eq!(waiting, None);
 }
