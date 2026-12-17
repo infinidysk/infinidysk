@@ -264,7 +264,12 @@ fn ntfy_publishes_json_to_the_base_url_with_the_topic_in_the_body() {
         token: String::new(),
     };
     let long_title = "t".repeat(250);
-    for dense in ["\"".repeat(4000), "\x01".repeat(4000)] {
+    // Each `"` escapes to 2 bytes and each U+0001 to 6, so the longest prefix
+    // that fits the JSON limit keeps 3,898 and 1,299 of them.
+    for (dense, kept) in [
+        ("\"".repeat(4000), "\"".repeat(3898)),
+        ("\x01".repeat(4000), "\x01".repeat(1299)),
+    ] {
         let mut msg = message(Severity::Info);
         msg.title = &long_title;
         msg.body = &dense;
@@ -276,6 +281,7 @@ fn ntfy_publishes_json_to_the_base_url_with_the_topic_in_the_body() {
         let text = parsed["message"].as_str().expect("message is a string");
         assert!(text.len() <= NTFY_MAX_MESSAGE_BYTES);
         assert!(text.ends_with(ELLIPSIS));
+        assert_eq!(text, format!("{kept}{ELLIPSIS}"));
     }
 }
 
