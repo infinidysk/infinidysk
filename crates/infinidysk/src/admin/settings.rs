@@ -49,21 +49,37 @@ pub(super) async fn get_settings(State(admin): State<Arc<Admin>>) -> Json<Settin
     Json(view(&admin, &store))
 }
 
-/// Replaces every setting; provider, `WebDAV` and Arr changes apply at once.
+/// Replaces every setting; provider, `WebDAV` and Arr changes apply at once. A document
+/// without `notification_destinations`, such as one saved before notifications existed,
+/// keeps the saved destinations; send `[]` to remove them.
 #[utoipa::path(put, path = "/api/v1/settings", tag = "settings", request_body = Settings,
     responses(
         (status = 200, body = SettingsView),
         (status = 400, body = ApiError, description = "Invalid or locked by the environment"),
+        (status = 409, body = ApiError, description = "The kept notification destinations changed during the write"),
     ))]
 pub(super) async fn put_settings(
     State(admin): State<Arc<Admin>>,
-    body: Result<Json<Settings>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<SettingsView>, Fail> {
-    let Ok(Json(settings)) = body else {
+    let Ok(Json(serde_json::Value::Object(mut tree))) = body else {
         return Err(Fail::Bad("Expected a valid settings object".into()));
     };
-    write_settings(&admin, settings, None).await
+    let mut expected = None;
+    if !tree.contains_key(NOTIFICATIONS) {
+        // Masked secrets are restored on save, as for any masked entry that keeps its id.
+        let store = admin.config.read().await;
+        let kept = serde_json::to_value(&store.settings().masked().notification_destinations)
+            .map_err(|_| Fail::Internal)?;
+        tree.insert(NOTIFICATIONS.to_owned(), kept);
+        // Fail rather than write back a list another writer has since changed.
+        expected = Some(store.revision());
+    }
+    let settings = config::decode_settings(serde_json::Value::Object(tree))?;
+    write_settings(&admin, settings, expected).await
 }
+
+const NOTIFICATIONS: &str = "notification_destinations";
 
 const STALE: &str = "the settings changed after this revision was read; read them again";
 

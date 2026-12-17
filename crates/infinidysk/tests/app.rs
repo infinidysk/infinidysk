@@ -1135,8 +1135,17 @@ async fn notification_test_restores_a_saved_signature_only_for_the_original_rece
         }),
     );
     let receiver = tokio::spawn(async move { axum::serve(listener, hook).await });
-    let (addr, cancel, server, _) =
+    let (addr, cancel, server, database_url) =
         start_with(None, [("INFINIDYSK__UPDATE__CHECK", "false".into())]).await;
+    let stored = async || -> Value {
+        let db = infinidysk_db::Db::connect(&database_url).await.unwrap();
+        let config = db.config().await.unwrap();
+        db.close().await;
+        config
+            .into_iter()
+            .find(|(k, _)| k == "notification_destinations")
+            .map_or(Value::Null, |(_, v)| serde_json::from_str(&v).unwrap())
+    };
     let call = async |method: &str, path: &str, data: &Value, expected: &str| -> Value {
         let request = admin_request(method, path, &data.to_string());
         let (status, raw) = tokio::time::timeout(Duration::from_secs(15), send(addr, &request))
@@ -1172,6 +1181,25 @@ async fn notification_test_restores_a_saved_signature_only_for_the_original_rece
     let report = call("GET", "/api/v1/notifications", &Value::Null, ok).await;
     assert_eq!(report["destinations"][0]["id"], d["id"]);
     assert!(report["destinations"][0]["last_attempt_ms"].is_null());
+
+    // A full PUT of a document saved before notifications existed keeps them, with
+    // their stored secrets.
+    let before = stored().await;
+    assert_eq!(before[0]["service"]["secret"], "test-signing-key");
+    let mut old = call("GET", settings, &Value::Null, ok).await["settings"].clone();
+    old.as_object_mut()
+        .unwrap()
+        .remove("notification_destinations");
+    let kept = call("PUT", settings, &old, ok).await;
+    assert_eq!(
+        kept["settings"]["notification_destinations"][0]["id"],
+        d["id"]
+    );
+    assert_eq!(stored().await, before);
+    // An explicit empty list still removes them.
+    old["notification_destinations"] = json!([]);
+    let cleared = call("PUT", settings, &old, ok).await;
+    assert_eq!(cleared["settings"]["notification_destinations"], json!([]));
     cancel.cancel();
     tokio::time::timeout(Duration::from_secs(10), server)
         .await

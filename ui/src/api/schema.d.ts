@@ -1684,7 +1684,11 @@ export interface paths {
          *     changes wait for a restart.
          */
         get: operations["get_settings"];
-        /** Replaces every setting; provider, `WebDAV` and Arr changes apply at once. */
+        /**
+         * Replaces every setting; provider, `WebDAV` and Arr changes apply at once. A document
+         *     without `notification_destinations`, such as one saved before notifications existed,
+         *     keeps the saved destinations; send `[]` to remove them.
+         */
         put: operations["put_settings"];
         post?: never;
         delete?: never;
@@ -8950,6 +8954,15 @@ export interface operations {
             };
             /** @description Invalid or locked by the environment */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description The kept notification destinations changed during the write */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
