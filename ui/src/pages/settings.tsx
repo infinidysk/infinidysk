@@ -63,6 +63,7 @@ import {
   useDiscardGuard,
 } from "../ui";
 import { ArrInstances } from "./arr";
+import { Notifications } from "./notifications";
 import { PerformanceSettings } from "./performance";
 import { Providers } from "./providers";
 
@@ -132,6 +133,7 @@ const categories = [
   { group: "automation", slug: "imports" },
   { group: "automation", slug: "health" },
   { group: "automation", slug: "download-client" },
+  { group: "automation", slug: "notifications" },
   { group: "system", slug: "access" },
   { group: "system", slug: "network" },
   { group: "system", slug: "database" },
@@ -153,6 +155,7 @@ const categoryTitles: Record<Slug, MessageKey> = {
   imports: "settings.category.imports.title",
   health: "settings.category.health.title",
   "download-client": "settings.category.download_client.title",
+  notifications: "settings.category.notifications.title",
   access: "settings.category.access.title",
   network: "settings.category.network.title",
   database: "settings.category.database.title",
@@ -172,6 +175,7 @@ const categoryDescriptions: Record<Slug, MessageKey> = {
   imports: "settings.category.imports.description",
   health: "settings.category.health.description",
   "download-client": "settings.category.download_client.description",
+  notifications: "settings.category.notifications.description",
   access: "settings.category.access.description",
   network: "settings.category.network.description",
   database: "settings.category.database.description",
@@ -191,6 +195,7 @@ const categoryDiscards: Record<Slug, MessageKey> = {
   imports: "settings.category.imports.discard",
   health: "settings.category.health.discard",
   "download-client": "settings.category.download_client.discard",
+  notifications: "settings.category.notifications.discard",
   access: "settings.category.access.discard",
   network: "settings.category.network.discard",
   database: "settings.category.database.discard",
@@ -691,13 +696,16 @@ export function Settings() {
     base.current = next;
   }, [settings.data]);
   const dirty = !!draft && !!settings.data && !same(draft, settings.data.settings);
-  const blocker = useBlocker(({ currentLocation, nextLocation }) => dirty && currentLocation.pathname !== nextLocation.pathname);
+  // An open notification sheet with unsaved edits. It saves on its own, so only leaving the page checks it.
+  const [sheetDirty, setSheetDirty] = useState(false);
+  const leaving = dirty || sheetDirty;
+  const blocker = useBlocker(({ currentLocation, nextLocation }) => leaving && currentLocation.pathname !== nextLocation.pathname);
   useEffect(() => {
-    if (!dirty) return;
+    if (!leaving) return;
     const warn = (e: BeforeUnloadEvent) => e.preventDefault();
     addEventListener("beforeunload", warn);
     return () => removeEventListener("beforeunload", warn);
-  }, [dirty]);
+  }, [leaving]);
 
   if (slug === "admin-api" || slug === "authentication") return <Navigate to="/settings/access" replace />;
   if (slug === "support") return <Navigate to="/system" replace />;
@@ -795,6 +803,13 @@ export function Settings() {
         <div className="min-w-0">
           {category.slug === "providers" && <Providers title={t(categoryTitles[category.slug])} description={t(categoryDescriptions[category.slug])} />}
           {category.slug === "arr" && <ArrInstances title={t(categoryTitles[category.slug])} description={t(categoryDescriptions[category.slug])} />}
+          {category.slug === "notifications" && (
+            <Notifications
+              title={t(categoryTitles[category.slug])}
+              description={t(categoryDescriptions[category.slug])}
+              onDirtyChange={setSheetDirty}
+            />
+          )}
           {category.slug === "database" && <DatabasePanel title={t(categoryTitles[category.slug])} description={t(categoryDescriptions[category.slug])} />}
           <form id="settings" onSubmit={submit}>
             {category.slug === "download-client" && (
