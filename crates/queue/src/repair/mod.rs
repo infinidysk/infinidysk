@@ -490,8 +490,9 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::nzb;
+use execute::SLICE_LIMIT;
 use identity::Identity;
-use layout::Slots;
+use layout::{ADJACENT, Slots, missing_slices};
 
 static RESOLUTION: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
 const PREFIX: usize = 16_384;
@@ -695,6 +696,7 @@ pub async fn resolve(
         }),
         set,
         limits,
+        None,
         Context::default(),
         cancel,
     )
@@ -702,11 +704,14 @@ pub async fn resolve(
     .map(|(layouts, _)| layouts)
 }
 
+/// With `limit`, resolution stops once no later posting can complete the set or keep
+/// its proven missing slices within the limit (#2238).
 async fn resolve_budget(
     client: &Arc<Client>,
     nzb: Arc<nzb::Nzb>,
     set: &RepairSet<'_>,
     limits: Limits,
+    limit: Option<usize>,
     context: Context,
     cancel: &CancellationToken,
 ) -> Result<(Vec<Layout>, Budget), Error> {
@@ -724,12 +729,32 @@ async fn resolve_budget(
     budget.progress = context.progress;
     budget.source = context.source;
     let metadata = context.metadata;
+    let parity = context.parity;
+    let checksums = set.inputs().is_some();
     let client = Arc::clone(client);
     let size = set.slice_size();
     let set_id = set.id();
     let runtime = tokio::runtime::Handle::current();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let mut early_bytes = 0;
+        let early = if let Some(limit) = limit {
+            early_bytes = Early::bytes(nzb.files.len(), sources.len())?;
+            budget.metadata(early_bytes)?;
+            Some(Early {
+                limit,
+                checksums,
+                files: &nzb.files,
+                sources: &sources,
+                set: set_id,
+                parity: parity.as_deref(),
+                layouts: vec![None; sources.len()],
+                probed: vec![Probed::Not; nzb.files.len()],
+                file: 0,
+            })
+        } else {
+            None
+        };
         let layouts = runtime.block_on(run(
             &client,
             &nzb.files,
@@ -737,8 +762,10 @@ async fn resolve_budget(
             size,
             set_id,
             metadata.as_deref(),
+            early,
             &mut budget,
         ))?;
+        budget.refund(early_bytes);
         drop(sources);
         budget.refund(sources_bytes);
         Ok((layouts, budget))
@@ -1068,6 +1095,180 @@ fn snapshot(
     Ok((sources, sources_bytes, budget))
 }
 
+/// Stops source resolution once no later posting can complete the recovery set.
+struct Early<'a> {
+    limit: usize,
+    /// Every source has slice checksums, so the slice pass applies the limit.
+    checksums: bool,
+    files: &'a [nzb::File],
+    sources: &'a [File],
+    set: Id,
+    /// Discovery's PAR2 classification. A file of this set's own packets holds no source.
+    parity: Option<&'a ParityFiles>,
+    /// Proven missing slices of each source's selected layout; `None` without one.
+    layouts: Vec<Option<usize>>,
+    /// What a probe learned about each later posting.
+    probed: Vec<Probed>,
+    /// The posting being read.
+    file: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Probed {
+    Not,
+    /// The read failed; the posting stays a candidate.
+    Unknown,
+    /// The yEnc file length the posting claims.
+    Length(u64),
+}
+
+enum Trigger {
+    /// The current posting cannot give its source a layout. Callers check that no
+    /// earlier posting gave one, so the source counts as needed.
+    Lost,
+    /// Proven missing slices changed. Carries the current posting's source and slices.
+    Damage(Option<(usize, usize)>),
+}
+
+impl Early<'_> {
+    fn bytes(files: usize, sources: usize) -> Result<usize, Error> {
+        files
+            .checked_mul(size_of::<Probed>())
+            .zip(sources.checked_mul(size_of::<Option<usize>>()))
+            .and_then(|(files, sources)| files.checked_add(sources))
+            .ok_or(Error::Limit("metadata"))
+    }
+
+    /// Whether resolution can stop. Each posting gives at most one source a layout, so the
+    /// set cannot succeed when fewer later postings could still post a needed source than
+    /// there are sources that need one. A lost source needs a posting. Proven missing
+    /// slices over the limit need one more posting, to replace a damaged one.
+    ///
+    /// A later posting is ruled out only by proof: discovery found this set's own packets
+    /// in it, or its yEnc file length matches no needed source. Probes read one article of
+    /// a later posting, only once the counts are known to decide, and stop when they do.
+    /// `reserved`: the caller holds an idle article allowance a probe can use.
+    async fn stop(
+        &mut self,
+        client: &Client,
+        budget: &mut Budget,
+        trigger: Trigger,
+        reserved: bool,
+    ) -> Result<bool, Error> {
+        let (current, mut required) = match trigger {
+            Trigger::Lost => (None, 0),
+            Trigger::Damage(current) => {
+                let damage = self
+                    .layouts
+                    .iter()
+                    .flatten()
+                    .chain(current.as_ref().map(|(_, slices)| slices))
+                    .fold(0_usize, |total, slices| total.saturating_add(*slices));
+                if !self.checksums || damage <= self.limit {
+                    return Ok(false);
+                }
+                (current, 1)
+            }
+        };
+        let replace = required > 0;
+        let mut targets = Vec::new();
+        for (index, source) in self.sources.iter().enumerate() {
+            let (selected, damaged) = match current {
+                Some((at, slices)) if at == index => (true, slices > 0),
+                _ => (
+                    self.layouts[index].is_some(),
+                    self.layouts[index].is_some_and(|slices| slices > 0),
+                ),
+            };
+            let unresolved = source.length > 0 && !selected;
+            required += usize::from(unresolved);
+            if unresolved || (replace && damaged) {
+                targets.push(source.length);
+            }
+        }
+        let later = self.file + 1..self.files.len();
+        let mut useful = later
+            .clone()
+            .filter(|&file| !self.excluded(file, &targets))
+            .count();
+        for file in later {
+            if useful < required {
+                break;
+            }
+            if !matches!(self.probed[file], Probed::Not) || self.excluded(file, &targets) {
+                continue;
+            }
+            self.probed[file] = self.probe(client, budget, file, reserved).await?;
+            useful -= usize::from(self.excluded(file, &targets));
+        }
+        let stop = useful < required;
+        if stop {
+            tracing::debug!(
+                file = self.file,
+                required,
+                useful,
+                "no later posting can complete the PAR2 recovery set"
+            );
+        }
+        Ok(stop)
+    }
+
+    fn excluded(&self, file: usize, targets: &[u64]) -> bool {
+        self.parity
+            .is_some_and(|parity| parity.sets.get(&file) == Some(&self.set))
+            || matches!(self.probed[file], Probed::Length(length) if !targets.contains(&length))
+    }
+
+    /// The yEnc file length a later posting claims. Unknown is not "no": a read that
+    /// fails leaves the posting a candidate.
+    async fn probe(
+        &self,
+        client: &Client,
+        budget: &mut Budget,
+        file: usize,
+        reserved: bool,
+    ) -> Result<Probed, Error> {
+        let Some(segment) = self.files[file]
+            .segments
+            .iter()
+            .find(|segment| !segment.id.is_empty())
+        else {
+            return Ok(Probed::Unknown);
+        };
+        if !reserved && budget.metadata(MAX_DECODED_LEN).is_err() {
+            return Ok(Probed::Unknown);
+        }
+        let result = budget.body(client, &segment.id).await;
+        if !reserved {
+            budget.refund(MAX_DECODED_LEN);
+        }
+        match result {
+            Ok(body) => Ok(Probed::Length(body.file_size)),
+            Err(Error::Cancelled) => Err(Error::Cancelled),
+            Err(_) => Ok(Probed::Unknown),
+        }
+    }
+}
+
+/// What one posting is to the recovery set.
+enum Observed {
+    /// A layout of this protected source, whether the whole-file hash verified it, and
+    /// which of its slices matched their checksums.
+    Source(usize, Vec<Article>, bool, Vec<bool>),
+    /// Not a protected source of this set.
+    Other,
+    /// No later posting can complete the set; resolution ends with this error.
+    Stop(Error),
+}
+
+/// The source the 16 KiB prefix proved, unless a stored proof names another.
+fn proven(identity: &Identity<'_>, stored: Option<usize>) -> Option<usize> {
+    identity
+        .proven()
+        .filter(|&source| stored.is_none_or(|stored| stored == source))
+}
+
+#[allow(clippy::too_many_arguments)] // Independent resolution inputs plus the optional early stop.
 async fn run(
     client: &Client,
     files: &[nzb::File],
@@ -1075,6 +1276,7 @@ async fn run(
     size: usize,
     set_id: Id,
     metadata: Option<&infinidysk_core::FileMeta>,
+    mut early: Option<Early<'_>>,
     budget: &mut Budget,
 ) -> Result<Vec<Layout>, Error> {
     let mut resolved: Vec<Option<Layout>> = (0..sources.len()).map(|_| None).collect();
@@ -1084,14 +1286,27 @@ async fn run(
         budget.scratch(0)?;
         let memory = budget.limits.memory_bytes;
         let legacy = budget.legacy_bytes;
-        let result = observe(client, candidate, sources, size, set_id, metadata, budget).await;
+        if let Some(early) = &mut early {
+            early.file = file;
+        }
+        let result = observe(
+            client,
+            candidate,
+            sources,
+            size,
+            set_id,
+            metadata,
+            early.as_mut(),
+            budget,
+        )
+        .await;
         // Candidate buffers are gone; only successful output metadata and retained
         // candidate IDs remain live.
         budget.scratch(0)?;
         budget.limits.memory_bytes = memory;
         budget.metadata(budget.legacy_bytes - legacy)?;
         match result {
-            Ok(Some((source, articles, verified, checked))) => {
+            Ok(Observed::Source(source, articles, verified, checked)) => {
                 // A posting that passed the whole-file hash wins over one that matched
                 // only by prefix; two of the same standing stay ambiguous.
                 match &resolved[source] {
@@ -1110,6 +1325,7 @@ async fn run(
                     None => {}
                 }
                 budget.metadata(layout_bytes(&articles, &checked)?)?;
+                let missing = missing_slices(&articles, size as u64);
                 resolved[source] = Some(Layout {
                     source,
                     file,
@@ -1119,10 +1335,19 @@ async fn run(
                     verified,
                     checked,
                 });
+                if let Some(early) = &mut early {
+                    early.layouts[source] = Some(missing);
+                    if early
+                        .stop(client, budget, Trigger::Damage(None), false)
+                        .await?
+                    {
+                        return Err(Error::Limit(SLICE_LIMIT));
+                    }
+                }
             }
-            Ok(None) => {}
+            Ok(Observed::Other) => {}
             Err(Error::Unavailable(message)) => reason = message,
-            Err(error) => return Err(error),
+            Ok(Observed::Stop(error)) | Err(error) => return Err(error),
         }
     }
     if sources
@@ -1135,6 +1360,7 @@ async fn run(
     Ok(resolved.into_iter().flatten().collect())
 }
 
+#[allow(clippy::too_many_arguments)] // Independent resolution inputs plus the optional early stop.
 async fn observe(
     client: &Client,
     file: &nzb::File,
@@ -1142,8 +1368,9 @@ async fn observe(
     size: usize,
     set_id: Id,
     metadata: Option<&infinidysk_core::FileMeta>,
+    mut early: Option<&mut Early<'_>>,
     budget: &mut Budget,
-) -> Result<Option<(usize, Vec<Article>, bool, Vec<bool>)>, Error> {
+) -> Result<Observed, Error> {
     let mut slots = Slots::new(file, budget)?;
     let stored_source = metadata::restore(metadata, &mut slots, sources, set_id, size, budget)?;
     let mut identity = Identity::new(sources, size, budget)?;
@@ -1163,6 +1390,8 @@ async fn observe(
     let mut length_checked = false;
     let mut offset = 0;
     let mut at = 0;
+    // Proven missing slices and lost layout already judged, so each change is judged once.
+    let mut judged = (0, false);
     while at < slots.len() {
         let end = (at + width).min(slots.len());
         let ids = (at..end).filter_map(|i| slots.id(i)).collect::<Vec<_>>();
@@ -1177,11 +1406,23 @@ async fn observe(
             }
             match results.next().expect("one result per requested article") {
                 Ok(body) => {
-                    slots.observe(i, &body, budget)?;
+                    if let Err(error) = slots.observe(i, &body, budget) {
+                        // This posting cannot give its proven source a layout. The rest
+                        // of the batch is still held, so a probe needs its own allowance.
+                        if matches!(error, Error::Unavailable(_))
+                            && let Some(early) = early.as_deref_mut()
+                            && let Some(source) = proven(&identity, stored_source)
+                            && early.layouts[source].is_none()
+                            && early.stop(client, budget, Trigger::Lost, false).await?
+                        {
+                            return Ok(Observed::Stop(error));
+                        }
+                        return Err(error);
+                    }
                     // Slots holds every later body to this length.
                     if !length_checked {
                         if !sources.iter().any(|source| source.length == body.file_size) {
-                            return Ok(None);
+                            return Ok(Observed::Other);
                         }
                         length_checked = true;
                     }
@@ -1245,6 +1486,31 @@ async fn observe(
             }
         }
         at = end;
+        slots.advance(end, size as u64);
+        // The fetch allowance is idle between batches, so a probe can use it.
+        if let Some(early) = early.as_deref_mut()
+            && let Some(source) = proven(&identity, stored_source)
+            && early.layouts[source].is_none()
+            && slots
+                .length()
+                .is_none_or(|length| length == sources[source].length)
+        {
+            let judging = (slots.missing_slices(), slots.ambiguous());
+            if judging != judged {
+                judged = judging;
+                let (trigger, error) = if judging.1 {
+                    (Trigger::Lost, Error::Unavailable(ADJACENT))
+                } else {
+                    (
+                        Trigger::Damage(Some((source, judging.0))),
+                        Error::Limit(SLICE_LIMIT),
+                    )
+                };
+                if early.stop(client, budget, trigger, true).await? {
+                    return Ok(Observed::Stop(error));
+                }
+            }
+        }
     }
     let observed = identity.finish(stored_source, budget)?;
     if let (Some(stored), Some((observed, _))) = (stored_source, &observed)
@@ -1257,17 +1523,32 @@ async fn observe(
     let Some((source, checked)) =
         observed.or_else(|| stored_source.map(|i| (i, vec![false; sources[i].slices.len()])))
     else {
-        return Ok(None);
+        return Ok(Observed::Other);
     };
     let verified = verifier
         .is_some_and(|verifier| intact && verifier.finish(|| budget.cancel.is_cancelled()).is_ok());
     budget.check()?;
-    Ok(Some((
+    let articles = match slots.finish(sources[source].length) {
+        Ok(articles) => articles,
+        Err(error) => {
+            // Identity is settled even when the first article was unavailable. No body
+            // is held, so a probe can use the idle fetch allowance.
+            if matches!(error, Error::Unavailable(_))
+                && let Some(early) = early
+                && early.layouts[source].is_none()
+                && early.stop(client, budget, Trigger::Lost, true).await?
+            {
+                return Ok(Observed::Stop(error));
+            }
+            return Err(error);
+        }
+    };
+    Ok(Observed::Source(
         source,
-        slots.finish(sources[source].length)?,
+        articles,
         verified && checked.iter().all(|checked| *checked),
         checked,
-    )))
+    ))
 }
 
 #[cfg(test)]

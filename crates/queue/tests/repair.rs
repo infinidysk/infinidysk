@@ -2160,6 +2160,25 @@ fn build_par2_fixture(
     repeat: usize,
     exponents: &[u32],
 ) -> (Vec<u8>, infinidysk_par2::Id, Vec<u8>, Vec<Vec<u8>>) {
+    assert_eq!(blocks[0].len() * repeat, slice_size);
+    let mut set = build_set(&[(name, blocks.to_vec())], repeat, exponents);
+    (set.files.remove(0), set.id, set.index, set.recovery)
+}
+
+/// One PAR2 recovery set over several files, encoded as the specification orders it:
+/// Main lists the file IDs in ascending order and input slices follow that order.
+struct Set {
+    /// File bytes, in the order given.
+    files: Vec<Vec<u8>>,
+    id: infinidysk_par2::Id,
+    /// Main, then each file's description and slice checksums.
+    index: Vec<u8>,
+    /// One recovery packet per exponent.
+    recovery: Vec<Vec<u8>>,
+}
+
+/// Each slice repeats one block `repeat` times, so recovery rows stay cheap to compute.
+fn build_set(files: &[(&str, Vec<Vec<u8>>)], repeat: usize, exponents: &[u32]) -> Set {
     use md5::Digest as _;
 
     // GF(2^16) with PAR2 polynomial 0x1100B.
@@ -2185,38 +2204,62 @@ fn build_par2_fixture(
         exp[(usize::from(log[usize::from(base)]) * usize::try_from(e).expect("fits usize"))
             % 65_535]
     };
+    let block_len = files[0].1[0].len();
+    let slice_size = block_len * repeat;
+    let inputs = files.iter().map(|(_, blocks)| blocks.len()).sum();
     let constants: Vec<u16> = (1usize..65_535)
         .filter(|&k| k % 3 != 0 && k % 5 != 0 && k % 17 != 0 && k % 257 != 0)
-        .take(blocks.len())
+        .take(inputs)
         .map(|k| exp[k])
         .collect();
 
-    let mut file_bytes = Vec::with_capacity(blocks.len() * slice_size);
-    let mut ifsc_body = Vec::new();
-    for block in blocks {
-        assert_eq!(block.len() * repeat, slice_size);
-        let start = file_bytes.len();
-        for _ in 0..repeat {
-            file_bytes.extend_from_slice(block);
+    let mut bytes = Vec::new();
+    let mut ids = Vec::new();
+    let mut packets = Vec::new();
+    for (name, blocks) in files {
+        let mut file_bytes = Vec::with_capacity(blocks.len() * slice_size);
+        let mut ifsc_body = Vec::new();
+        for block in blocks {
+            assert_eq!(block.len(), block_len);
+            let start = file_bytes.len();
+            for _ in 0..repeat {
+                file_bytes.extend_from_slice(block);
+            }
+            let slice = infinidysk_par2::Slice::checksum(slice_size as u64, &file_bytes[start..])
+                .expect("slice matches slice_size");
+            ifsc_body.extend_from_slice(&slice.md5);
+            ifsc_body.extend_from_slice(&slice.crc32.to_le_bytes());
         }
-        let slice = infinidysk_par2::Slice::checksum(slice_size as u64, &file_bytes[start..])
-            .expect("slice matches slice_size");
-        ifsc_body.extend_from_slice(&slice.md5);
-        ifsc_body.extend_from_slice(&slice.crc32.to_le_bytes());
+        let hash_16k = infinidysk_par2::hash_16k(&file_bytes);
+        let file_md5: [u8; 16] = md5::Md5::digest(&file_bytes).into();
+        let length = file_bytes.len() as u64;
+        let file_id: infinidysk_par2::Id = md5::Md5::digest(
+            [hash_16k.as_slice(), &length.to_le_bytes(), name.as_bytes()].concat(),
+        )
+        .into();
+        let desc_body = [
+            file_id.as_slice(),
+            &file_md5,
+            &hash_16k,
+            &length.to_le_bytes(),
+            name.as_bytes(),
+        ]
+        .concat();
+        packets.push((desc_body, [file_id.as_slice(), &ifsc_body].concat()));
+        ids.push(file_id);
+        bytes.push(file_bytes);
     }
-    let hash_16k = infinidysk_par2::hash_16k(&file_bytes);
-    let file_md5: [u8; 16] = md5::Md5::digest(&file_bytes).into();
-    let length = file_bytes.len() as u64;
-    let file_id: infinidysk_par2::Id =
-        md5::Md5::digest([hash_16k.as_slice(), &length.to_le_bytes(), name.as_bytes()].concat())
-            .into();
+    let mut order: Vec<usize> = (0..files.len()).collect();
+    order.sort_by_key(|&i| ids[i]);
 
-    let main_body = [
+    let mut main_body = [
         (slice_size as u64).to_le_bytes().as_slice(),
-        &1u32.to_le_bytes(),
-        &file_id,
+        &u32::try_from(files.len()).expect("few files").to_le_bytes(),
     ]
     .concat();
+    for &i in &order {
+        main_body.extend_from_slice(&ids[i]);
+    }
     let set_id: infinidysk_par2::Id = md5::Md5::digest(&main_body).into();
 
     let wrap = |kind: &[u8; 16], body: &[u8]| -> Vec<u8> {
@@ -2231,29 +2274,19 @@ fn build_par2_fixture(
         .concat()
     };
 
-    let desc_body = [
-        file_id.as_slice(),
-        &file_md5,
-        &hash_16k,
-        &length.to_le_bytes(),
-        name.as_bytes(),
-    ]
-    .concat();
-    let ifsc_full = [file_id.as_slice(), &ifsc_body].concat();
-    let index = [
-        wrap(b"PAR 2.0\0Main\0\0\0\0", &main_body),
-        wrap(b"PAR 2.0\0FileDesc", &desc_body),
-        wrap(b"PAR 2.0\0IFSC\0\0\0\0", &ifsc_full),
-    ]
-    .concat();
+    let mut index = wrap(b"PAR 2.0\0Main\0\0\0\0", &main_body);
+    for &i in &order {
+        index.extend(wrap(b"PAR 2.0\0FileDesc", &packets[i].0));
+        index.extend(wrap(b"PAR 2.0\0IFSC\0\0\0\0", &packets[i].1));
+    }
 
-    let block_len = blocks[0].len();
     let recovery = exponents
         .iter()
         .map(|&exponent| {
             let mut row_block = vec![0u8; block_len];
-            for (i, block) in blocks.iter().enumerate() {
-                let coeff = pow(constants[i], exponent);
+            let blocks = order.iter().flat_map(|&i| &files[i].1);
+            for (block, &constant) in blocks.zip(&constants) {
+                let coeff = pow(constant, exponent);
                 for (out, inp) in row_block
                     .as_chunks_mut::<2>()
                     .0
@@ -2274,7 +2307,12 @@ fn build_par2_fixture(
             wrap(b"PAR 2.0\0RecvSlic", &body)
         })
         .collect();
-    (file_bytes, set_id, index, recovery)
+    Set {
+        files: bytes,
+        id: set_id,
+        index,
+        recovery,
+    }
 }
 
 /// PR 2 acceptance: realistic multi-volume reconstruction of 8 missing 8 MiB slices
@@ -2959,4 +2997,549 @@ async fn supplemental_recovery_stops_when_end_volume_completes_rank() {
         0,
         "supplemental recovery must not fetch later articles of vol2"
     );
+}
+
+// Source reads stop once proven damage settles the repair (#2238). Seven files of 16 slices
+// of 64 KiB form one set with nine recovery rows. Articles are 16 KiB, four per slice, so
+// article `k` lies in slice `k / 4` and the first article proves the 16 KiB prefix.
+const EARLY_SLICE: usize = 65_536;
+const EARLY_ARTICLE: usize = 16_384;
+const EARLY_SLICES: usize = 16;
+const EARLY_FILES: usize = 7;
+const EARLY_FILE_BYTES: u64 = (EARLY_SLICE * EARLY_SLICES) as u64;
+
+struct Release {
+    set: Set,
+    posted: Vec<Vec<Article>>,
+}
+
+impl Release {
+    fn new() -> Self {
+        let block = 512;
+        let files: Vec<(String, Vec<Vec<u8>>)> = (0..EARLY_FILES)
+            .map(|f| {
+                let blocks = (0..EARLY_SLICES)
+                    .map(|s| {
+                        (0..block)
+                            .map(|i| {
+                                (i * (f * 7 + s * 2 + 17) + f * 13 + s * 31 + 5).to_le_bytes()[0]
+                            })
+                            .collect()
+                    })
+                    .collect();
+                (format!("part{}.bin", f + 1), blocks)
+            })
+            .collect();
+        let named: Vec<(&str, Vec<Vec<u8>>)> = files
+            .iter()
+            .map(|(name, blocks)| (name.as_str(), blocks.clone()))
+            .collect();
+        let set = build_set(&named, EARLY_SLICE / block, &(0..9).collect::<Vec<_>>());
+        let posted = set
+            .files
+            .iter()
+            .zip(&files)
+            .enumerate()
+            .map(|(f, (bytes, (name, _)))| post(&format!("early{f}"), name, bytes, EARLY_ARTICLE))
+            .collect();
+        Self { set, posted }
+    }
+
+    fn reader(&self) -> Reader {
+        let mut reader = Reader::default();
+        reader.push(&self.set.index);
+        for row in &self.set.recovery {
+            reader.push(row);
+        }
+        reader
+    }
+
+    fn nzb(&self) -> nzb::Nzb {
+        let files: Vec<(String, &[Article])> = self
+            .posted
+            .iter()
+            .enumerate()
+            .map(|(f, articles)| (format!("part{}.bin", f + 1), articles.as_slice()))
+            .collect();
+        let files: Vec<(&str, &[Article])> = files
+            .iter()
+            .map(|(name, articles)| (name.as_str(), *articles))
+            .collect();
+        document(&files)
+    }
+
+    /// Every posted article except `missing` (file, article) pairs.
+    fn serve(&self, missing: &[(usize, usize)]) -> Vec<Article> {
+        self.posted
+            .iter()
+            .enumerate()
+            .flat_map(|(f, articles)| {
+                articles
+                    .iter()
+                    .enumerate()
+                    .filter(move |(k, _)| !missing.contains(&(f, *k)))
+                    .map(|(_, article)| article.clone())
+            })
+            .collect()
+    }
+
+    fn id(&self, file: usize, article: usize) -> &str {
+        &self.posted[file][article].message_id
+    }
+}
+
+/// Articles `4j + 1` of file 0, one per slice `j`.
+fn one_per_slice(slices: std::ops::RangeInclusive<usize>) -> Vec<(usize, usize)> {
+    slices.map(|j| (0, 4 * j + 1)).collect()
+}
+
+fn early_limits() -> Limits {
+    Limits {
+        requests: 100_000,
+        retained_bytes: 4_000_000,
+        ..limits()
+    }
+}
+
+struct Run {
+    result: Result<infinidysk_queue::repair::Execution, Error>,
+    bodies: usize,
+    requests: (u64, u64),
+}
+
+/// Executes the reader's only set.
+async fn run_case(
+    client: &Arc<Client>,
+    server: &LoopbackServer,
+    nzb: nzb::Nzb,
+    reader: Reader,
+    limits: Limits,
+    verify_only: bool,
+    mut context: infinidysk_queue::repair::Context,
+) -> Run {
+    let set = reader.sets()[0];
+    let before = server.body_commands();
+    let progress = Arc::new(infinidysk_queue::repair::Progress::default());
+    context.progress = Some(Arc::clone(&progress));
+    let result = infinidysk_queue::repair::execute(
+        client,
+        Arc::new(nzb),
+        Arc::new(reader),
+        set,
+        limits,
+        verify_only,
+        context,
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(server.stat_commands(), 0, "no STAT pass");
+    Run {
+        result,
+        bodies: server.body_commands() - before,
+        requests: progress.requests(),
+    }
+}
+
+async fn early_case(release: &Release, missing: &[(usize, usize)], verify_only: bool) -> Run {
+    let server = LoopbackServer::start(release.serve(missing))
+        .await
+        .expect("loopback server");
+    run_case(
+        &client(&server),
+        &server,
+        release.nzb(),
+        release.reader(),
+        early_limits(),
+        verify_only,
+        infinidysk_queue::repair::Context::default(),
+    )
+    .await
+}
+
+fn assert_repaired(release: &Release, run: &Run, patches: usize) {
+    let execution = run
+        .result
+        .as_ref()
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    assert_eq!(execution.patches.len(), patches);
+    assert_eq!(
+        execution.verified_bytes,
+        EARLY_FILE_BYTES * EARLY_FILES as u64
+    );
+    for (patch, bytes) in &execution.patches {
+        let id = patch.source.message_id.as_deref().expect("listed article");
+        let (f, k) = (0..EARLY_FILES)
+            .flat_map(|f| (0..release.posted[f].len()).map(move |k| (f, k)))
+            .find(|&(f, k)| release.id(f, k) == id)
+            .expect("a posted article");
+        let start = k * EARLY_ARTICLE;
+        assert_eq!(
+            bytes.as_slice(),
+            &release.set.files[f][start..start + EARLY_ARTICLE]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_ninth_missing_slice_stops_the_source_read() {
+    let release = Release::new();
+    // Slices 5..=13 each lose one article; the ninth range closes at article 54.
+    let missing = one_per_slice(5..=13);
+    let run = early_case(&release, &missing, false).await;
+    assert!(
+        matches!(run.result, Err(Error::Limit("8 missing slice"))),
+        "{:?}",
+        run.result.err()
+    );
+    assert_eq!(run.bodies, 55, "articles 0..=54 of the first file only");
+    assert_eq!(run.requests, (55, 9));
+
+    // Verification reports every damaged slice, so it still reads every article and asks
+    // again for each missing one in its slice pass.
+    let run = early_case(&release, &missing, true).await;
+    assert!(
+        matches!(
+            run.result,
+            Err(Error::Unavailable(
+                "complete source verification found damaged slices"
+            ))
+        ),
+        "{:?}",
+        run.result.err()
+    );
+    assert_eq!(run.bodies, 448 + 9);
+}
+
+#[tokio::test]
+async fn adjacent_unavailable_articles_stop_the_source_read() {
+    let release = Release::new();
+    let run = early_case(&release, &[(0, 20), (0, 21)], false).await;
+    assert!(
+        matches!(
+            run.result,
+            Err(Error::Unavailable(reason)) if reason.starts_with("adjacent unavailable articles")
+        ),
+        "{:?}",
+        run.result.err()
+    );
+    assert_eq!(run.bodies, 22, "articles 0..=21 of the first file only");
+    assert_eq!(run.requests, (22, 2));
+}
+
+#[tokio::test]
+async fn missing_slices_add_up_across_files() {
+    let release = Release::new();
+    // Five slices in the first file and four in the second.
+    let mut missing = one_per_slice(5..=9);
+    missing.extend((5..=8).map(|j| (1, 4 * j + 1)));
+    let run = early_case(&release, &missing, false).await;
+    assert!(
+        matches!(run.result, Err(Error::Limit("8 missing slice"))),
+        "{:?}",
+        run.result.err()
+    );
+    // All 64 articles of the first file, then articles 0..=34 of the second.
+    assert_eq!(run.bodies, 99);
+}
+
+#[tokio::test]
+async fn damage_within_the_limit_still_repairs() {
+    let release = Release::new();
+    // Exactly eight slices.
+    let run = early_case(&release, &one_per_slice(5..=12), false).await;
+    assert_repaired(&release, &run, 32);
+    assert_eq!(run.bodies, 1288);
+    // Ten articles in five slices.
+    let missing: Vec<_> = (5..=9)
+        .flat_map(|j| [(0, 4 * j + 1), (0, 4 * j + 3)])
+        .collect();
+    let run = early_case(&release, &missing, false).await;
+    assert_repaired(&release, &run, 20);
+    assert_eq!(run.bodies, 1309);
+}
+
+#[tokio::test]
+async fn stored_ranges_count_a_missing_article_without_its_neighbour() {
+    use infinidysk_core::{FileMeta, NzbFile, Segment, Segments};
+
+    let release = Release::new();
+    let meta = FileMeta::Nzb(NzbFile {
+        segments: Segments {
+            items: release.posted[0]
+                .iter()
+                .map(|article| Segment {
+                    id: article.message_id.clone(),
+                    size: u32::try_from(EARLY_ARTICLE).unwrap(),
+                    fallbacks: Vec::new(),
+                })
+                .collect(),
+            sizes_trusted: true,
+            missing: Vec::new(),
+            corrupt: Vec::new(),
+        },
+        proof: None,
+    });
+    let release = &release;
+    let stored = |missing: &[(usize, usize)]| {
+        let server = release.serve(missing);
+        let meta = meta.clone();
+        async move {
+            let server = LoopbackServer::start(server).await.unwrap();
+            run_case(
+                &client(&server),
+                &server,
+                release.nzb(),
+                release.reader(),
+                early_limits(),
+                false,
+                infinidysk_queue::repair::Context {
+                    metadata: Some(Arc::new(meta)),
+                    ..infinidysk_queue::repair::Context::default()
+                },
+            )
+            .await
+        }
+    };
+    // Stored ranges place adjacent unavailable articles, so the pair repairs.
+    let run = stored(&[(0, 20), (0, 21)]).await;
+    assert_repaired(release, &run, 4);
+    assert_eq!(run.bodies, 1336);
+
+    let run = stored(&one_per_slice(5..=13)).await;
+    assert!(
+        matches!(run.result, Err(Error::Limit("8 missing slice"))),
+        "{:?}",
+        run.result.err()
+    );
+    assert_eq!(
+        run.bodies, 54,
+        "the ninth missing article is the last one read"
+    );
+}
+
+#[tokio::test]
+async fn a_later_intact_posting_still_rescues_a_damaged_source() {
+    let release = Release::new();
+    let copy = post("copy", "part1.bin", &release.set.files[0], EARLY_ARTICLE);
+    let missing = one_per_slice(5..=13);
+    for copy_first in [true, false] {
+        let mut files: Vec<(String, &[Article])> = release
+            .posted
+            .iter()
+            .enumerate()
+            .map(|(f, articles)| (format!("part{}.bin", f + 1), articles.as_slice()))
+            .collect();
+        let at = if copy_first { 0 } else { files.len() };
+        files.insert(at, ("copy.bin".to_owned(), copy.as_slice()));
+        let files: Vec<(&str, &[Article])> = files
+            .iter()
+            .map(|(name, articles)| (name.as_str(), *articles))
+            .collect();
+        let server = LoopbackServer::start(release.serve(&missing).into_iter().chain(copy.clone()))
+            .await
+            .unwrap();
+        let run = run_case(
+            &client(&server),
+            &server,
+            document(&files),
+            release.reader(),
+            early_limits(),
+            false,
+            infinidysk_queue::repair::Context::default(),
+        )
+        .await;
+        assert_repaired(&release, &run, 0);
+        // Listed last, the copy is one of seven later postings that could rescue the
+        // damaged file. One probe each finds their lengths match, so reading goes on.
+        assert_eq!(run.bodies, if copy_first { 512 } else { 512 + 7 });
+    }
+}
+
+#[tokio::test]
+async fn surplus_files_are_ruled_out_before_stopping() {
+    let release = Release::new();
+    let index = post("early-index", "set.par2", &release.set.index, EARLY_ARTICLE);
+    let volume: Vec<u8> = release.set.recovery.concat();
+    let volume = post("early-volume", "set.vol00+09.par2", &volume, 700_000);
+    let info = post("early-info", "release.nfo", b"release notes", 13);
+    let missing = one_per_slice(5..=13);
+    for discovered in [true, false] {
+        let mut files: Vec<(String, &[Article])> = release
+            .posted
+            .iter()
+            .enumerate()
+            .map(|(f, articles)| (format!("part{}.bin", f + 1), articles.as_slice()))
+            .collect();
+        files.push(("release.nfo".to_owned(), &info));
+        files.push(("set.par2".to_owned(), &index));
+        files.push(("set.vol00+09.par2".to_owned(), &volume));
+        let files: Vec<(&str, &[Article])> = files
+            .iter()
+            .map(|(name, articles)| (name.as_str(), *articles))
+            .collect();
+        let nzb = document(&files);
+        let served = release
+            .serve(&missing)
+            .into_iter()
+            .chain(info.clone())
+            .chain(index.clone())
+            .chain(volume.clone());
+        let server = LoopbackServer::start(served).await.unwrap();
+        let client = client(&server);
+        let (reader, context) = if discovered {
+            let (reader, parity, _, _) = infinidysk_queue::repair::discover_with_parity(
+                &client,
+                &nzb,
+                early_limits(),
+                infinidysk_queue::repair::Context::default(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            let context = infinidysk_queue::repair::Context {
+                parity: Some(Arc::new(parity)),
+                ..infinidysk_queue::repair::Context::default()
+            };
+            (reader, context)
+        } else {
+            (
+                release.reader(),
+                infinidysk_queue::repair::Context::default(),
+            )
+        };
+        let run = run_case(
+            &client,
+            &server,
+            nzb,
+            reader,
+            early_limits(),
+            false,
+            context,
+        )
+        .await;
+        assert!(
+            matches!(run.result, Err(Error::Limit("8 missing slice"))),
+            "{:?}",
+            run.result.err()
+        );
+        // Probes read the first article of later files until too few could help: the six
+        // other parts match, the notes do not. Discovery already proved both PAR2 files
+        // hold this set's packets; without it, they need a probe each.
+        assert_eq!(run.bodies, if discovered { 55 + 7 } else { 55 + 9 });
+    }
+}
+
+#[tokio::test]
+async fn a_second_provider_and_omitted_parts_do_not_stop_the_read() {
+    let release = Release::new();
+    let missing = one_per_slice(5..=13);
+
+    // The articles one provider lacks come from the next priority level.
+    let first = LoopbackServer::start(release.serve(&missing))
+        .await
+        .unwrap();
+    let second = LoopbackServer::start(release.serve(&[])).await.unwrap();
+    let pool = |server: &LoopbackServer| {
+        Pool::new(
+            Endpoint::new(
+                "127.0.0.1",
+                server.addr().port(),
+                TlsMode::Plain,
+                None,
+                Duration::from_secs(3),
+            )
+            .unwrap(),
+            PoolConfig {
+                max_connections: 4,
+                pipeline_depth: 4,
+                idle_timeout: Duration::from_secs(3),
+                min_connections: 0,
+            },
+            Downloads::new(32),
+        )
+        .unwrap()
+    };
+    let both = Arc::new(Client::new([0, 1].map(|priority| Provider {
+        pool: pool(if priority == 0 { &first } else { &second }),
+        key: format!("p{priority}"),
+        name: String::new(),
+        priority,
+        backbone: None,
+    })));
+    let run = run_case(
+        &both,
+        &first,
+        release.nzb(),
+        release.reader(),
+        early_limits(),
+        false,
+        infinidysk_queue::repair::Context::default(),
+    )
+    .await;
+    assert_repaired(&release, &run, 0);
+    assert_eq!(run.requests, (448, 0));
+    assert_eq!(first.body_commands() + second.body_commands(), 457);
+
+    // A part left out of the NZB is not counted: a saved repair may still supply it.
+    let mut nzb = release.nzb();
+    nzb.files[0].segments.retain(|segment| segment.number != 22);
+    nzb.files[0].gap = true;
+    let server = LoopbackServer::start(release.serve(&one_per_slice(6..=13)))
+        .await
+        .unwrap();
+    let run = run_case(
+        &client(&server),
+        &server,
+        nzb,
+        release.reader(),
+        early_limits(),
+        false,
+        infinidysk_queue::repair::Context::default(),
+    )
+    .await;
+    assert!(
+        matches!(run.result, Err(Error::Limit("8 missing slice"))),
+        "{:?}",
+        run.result.err()
+    );
+    assert_eq!(run.bodies, 456);
+}
+
+#[tokio::test]
+async fn concurrent_reads_stop_after_the_proving_batch() {
+    let release = Release::new();
+    let server = LoopbackServer::start(release.serve(&one_per_slice(5..=13)))
+        .await
+        .unwrap();
+    let client = client(&server);
+    let run = run_case(
+        &client,
+        &server,
+        release.nzb(),
+        release.reader(),
+        Limits {
+            memory_bytes: 1_000_000_000,
+            decoded_bytes: 10_000_000_000,
+            ..early_limits()
+        },
+        false,
+        infinidysk_queue::repair::Context::default(),
+    )
+    .await;
+    assert!(
+        matches!(run.result, Err(Error::Limit("8 missing slice"))),
+        "{:?}",
+        run.result.err()
+    );
+    // Batches of 16: the ninth range closes in the batch of articles 48..=63.
+    assert_eq!(run.bodies, 64);
+    let counts = server.body_counts();
+    assert!((1..EARLY_FILES).all(|f| !counts.contains_key(release.id(f, 0))));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client.free_permits() != Some(16) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("every download permit returns");
 }
