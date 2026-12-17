@@ -1106,6 +1106,81 @@ async fn healthz_answers_without_sign_in_and_the_probe_reads_it() {
     assert!(infinidysk::healthcheck::probe(addr).await.is_err());
 }
 
+/// Exercise the same settings, test and status requests as the notification editor.
+#[tokio::test]
+async fn notification_test_restores_a_saved_signature_only_for_the_original_receiver() {
+    use axum::http::{HeaderMap, StatusCode};
+    use infinidysk::notifications::adapters::sign;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    let received = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&received);
+    let hook = axum::Router::new().route(
+        "/hook",
+        axum::routing::post(move |headers: HeaderMap, body: String| async move {
+            count.fetch_add(1, Ordering::Relaxed);
+            let event: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(event["event"], "notification.test");
+            assert_eq!(event["version"], 1);
+            assert_eq!(event["id"], headers["x-notification-id"].to_str().unwrap());
+            let stamp = headers["x-notification-timestamp"].to_str().unwrap();
+            assert_eq!(event["timestamp"], stamp);
+            let signature = sign("test-signing-key", stamp, body.as_bytes());
+            assert_eq!(
+                headers["x-notification-signature"],
+                format!("sha256={signature}")
+            );
+            StatusCode::NO_CONTENT
+        }),
+    );
+    let receiver = tokio::spawn(async move { axum::serve(listener, hook).await });
+    let (addr, cancel, server, _) =
+        start_with(None, [("INFINIDYSK__UPDATE__CHECK", "false".into())]).await;
+    let call = async |method: &str, path: &str, data: &Value, expected: &str| -> Value {
+        let request = admin_request(method, path, &data.to_string());
+        let (status, raw) = tokio::time::timeout(Duration::from_secs(15), send(addr, &request))
+            .await
+            .unwrap();
+        assert_eq!(status, expected, "{raw}");
+        assert!(!raw.contains("test-signing-key"));
+        assert!(!raw.contains(&url));
+        serde_json::from_str(&raw).unwrap()
+    };
+    let ok = "HTTP/1.1 200 OK";
+    let settings = "/api/v1/settings";
+    let test = "/api/v1/notifications/test";
+    let view = call("GET", settings, &Value::Null, ok).await;
+    let patch = json!({"revision": view["revision"], "changes": {"notification_destinations": [{
+        "id": uuid::Uuid::new_v4(), "name": "loopback", "enabled": true,
+        "events": ["queue.import.failed"], "allow_private": true,
+        "service": {"kind": "webhook", "url": url, "secret": "test-signing-key"}
+    }]}});
+    let saved = call("PATCH", settings, &patch, ok).await;
+    let d = &saved["settings"]["notification_destinations"][0];
+    assert_eq!(d["service"]["secret"], "********");
+    assert_eq!(d["service"]["url"], "********");
+    let mut draft = json!({"revision": view["revision"], "destination": d});
+    call("POST", test, &draft, "HTTP/1.1 409 Conflict").await;
+    draft["revision"] = saved["revision"].clone();
+    draft["destination"]["service"]["url"] = json!(format!("{url}/other"));
+    call("POST", test, &draft, "HTTP/1.1 400 Bad Request").await;
+    draft["destination"] = d.clone();
+    draft["destination"]["enabled"] = json!(false);
+    assert_eq!(call("POST", test, &draft, ok).await["ok"], true);
+    assert_eq!(received.load(Ordering::Relaxed), 1);
+    let report = call("GET", "/api/v1/notifications", &Value::Null, ok).await;
+    assert_eq!(report["destinations"][0]["id"], d["id"]);
+    assert!(report["destinations"][0]["last_attempt_ms"].is_null());
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    receiver.abort();
+}
+
 /// A conditional partial write changes only what it names, keeps the secrets of list
 /// entries that stay, and refuses to land on settings it did not read.
 #[tokio::test]

@@ -706,6 +706,12 @@ impl Redactor {
         .chain(settings.providers.iter().map(|p| &p.password))
         .chain(settings.arr_instances.iter().map(|a| &a.api_key))
         .map(|s| s.0.clone())
+        .chain(
+            settings
+                .notification_destinations
+                .iter()
+                .flat_map(crate::config::NotificationDestination::secrets),
+        )
         .chain(settings.providers.iter().map(|p| p.username.clone()))
         .chain([
             settings.rclone_rc.user.clone(),
@@ -886,6 +892,32 @@ const fn public_v6(ip: Ipv6Addr) -> bool {
 mod tests {
     use super::*;
     use crate::config::{MASK, Provider, RcloneRc, Secret};
+
+    #[test]
+    fn notification_urls_and_tokens_are_removed_from_support_packs() {
+        let mut settings = Settings::default();
+        settings
+            .notification_destinations
+            .push(crate::config::NotificationDestination {
+                id: uuid::Uuid::new_v4(),
+                name: "phone".into(),
+                enabled: true,
+                allow_private: false,
+                events: Vec::new(),
+                service: crate::notifications::adapters::Destination::Webhook {
+                    url: "https://example.org/private-hook/signing-secret".into(),
+                    secret: "signing-secret".into(),
+                },
+            });
+        let safe = serde_json::to_string(&masked_copy(&settings)).unwrap();
+        assert!(!safe.contains("private-hook"));
+        assert!(!safe.contains("signing-secret"));
+        let mut redactor = Redactor::new(&settings);
+        assert_eq!(
+            redactor.redact("https://example.org/private-hook/signing-secret signing-secret"),
+            "[REDACTED] [REDACTED]"
+        );
+    }
 
     #[test]
     fn redacts_secrets_credentials_and_public_addresses() {

@@ -77,6 +77,7 @@ const MEMORY_PRESSURE_WARN_EVERY: Duration = Duration::from_mins(15);
 
 /// What the sampler reads.
 pub struct Sources {
+    pub(crate) notifications: Arc<crate::notifications::Notifications>,
     pub client: Arc<Client>,
     pub vfs: Arc<Vfs>,
     pub queue: Arc<Queue>,
@@ -119,6 +120,7 @@ struct Sampled {
     maintenance_generation: u64,
     /// Providers whose breaker is open, by key.
     open: HashMap<String, Outage>,
+    alerts: crate::notifications::ProviderAlerts,
     /// Bytes served per open read at the last sample.
     served: HashMap<u64, u64>,
     /// Bytes each provider delivered per open read at the last sample.
@@ -1360,6 +1362,9 @@ impl Metrics {
 
         let mut guard = self.state();
         let state = &mut *guard;
+        state
+            .alerts
+            .sample(&providers, now, &self.sources.notifications);
         let slow = state.slow;
         let elapsed_ms = state.last_at.map_or(0, |then| {
             u64::try_from((now - then).as_millis()).unwrap_or(u64::MAX)

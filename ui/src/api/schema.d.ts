@@ -1246,6 +1246,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/notifications": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Delivery results and overflow since startup. No credentials or response bodies. */
+        get: operations["get_notifications"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notifications/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Send one synthetic notification without changing the saved settings or event status. */
+        post: operations["test_notification"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/nzb/inspect": {
         parameters: {
             query?: never;
@@ -2593,6 +2627,63 @@ export interface components {
         };
         /** @enum {string} */
         DeliveryView: "fuse" | "webdav";
+        /**
+         * @description Where one notification channel sends its messages.
+         *
+         *     Every field is a secret. `Debug` prints only the kind.
+         */
+        Destination: {
+            /** @enum {string} */
+            kind: "discord";
+            url: string;
+        } | {
+            /** @enum {string} */
+            kind: "slack";
+            url: string;
+        } | {
+            chat_id: string;
+            /** @enum {string} */
+            kind: "telegram";
+            token: string;
+            /** Format: int64 */
+            topic_id?: number | null;
+        } | {
+            /** @enum {string} */
+            kind: "gotify";
+            token: string;
+            url: string;
+        } | {
+            /** @enum {string} */
+            kind: "ntfy";
+            token?: string;
+            topic: string;
+            url: string;
+        } | {
+            /** @enum {string} */
+            kind: "pushover";
+            token: string;
+            user_key: string;
+        } | {
+            /** @enum {string} */
+            kind: "webhook";
+            secret?: string;
+            url: string;
+        };
+        DestinationStatus: {
+            /** Format: int64 */
+            dropped: number;
+            error?: string | null;
+            /** Format: uuid */
+            id: string;
+            /** Format: int64 */
+            last_attempt_ms?: number | null;
+            /** Format: int64 */
+            last_success_ms?: number | null;
+            paused_reason?: string | null;
+            /** Format: int64 */
+            retry_at_ms?: number | null;
+            sending: boolean;
+        };
         /** @description Sizes are bytes; counters are since the disk cache started. */
         DiskCacheStatus: {
             /** Format: int64 */
@@ -3861,6 +3952,33 @@ export interface components {
             password: string;
             /** @description Keeps the current username when absent. */
             username?: string | null;
+        };
+        NotificationDestination: {
+            /** @description Allow a self-hosted destination on the LAN or loopback, including plain HTTP. */
+            allow_private: boolean;
+            enabled: boolean;
+            /** @description An empty list subscribes to nothing. */
+            events: components["schemas"]["NotificationEvent"][];
+            /** Format: uuid */
+            id: string;
+            name: string;
+            service: components["schemas"]["Destination"];
+        };
+        /** @enum {string} */
+        NotificationEvent: "queue.import.failed" | "queue.import.completed" | "health.action_needed" | "health.recovered" | "provider.unavailable" | "provider.recovered";
+        NotificationStatus: {
+            destinations: components["schemas"]["DestinationStatus"][];
+            /** Format: int64 */
+            dropped: number;
+        };
+        NotificationTest: {
+            destination: components["schemas"]["NotificationDestination"];
+            /** Format: uuid */
+            revision: string;
+        };
+        NotificationTestResult: {
+            error?: string | null;
+            ok: boolean;
         };
         NzbInspection: {
             archives: components["schemas"]["InspectedArchive"][];
@@ -5144,6 +5262,11 @@ export interface components {
              *     }
              */
             network: components["schemas"]["Network"];
+            /**
+             * @description At most 32 destinations. Each enabled subscription has its own delivery queue.
+             * @default []
+             */
+            notification_destinations: components["schemas"]["NotificationDestination"][];
             /**
              * @default {
              *       "disk_cache_dir": null,
@@ -8091,6 +8214,64 @@ export interface operations {
                 };
             };
             /** @description a job is running */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_notifications: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationStatus"];
+                };
+            };
+        };
+    };
+    test_notification: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NotificationTest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationTestResult"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
             409: {
                 headers: {
                     [name: string]: unknown;

@@ -57,8 +57,11 @@ pub(super) async fn get_settings(State(admin): State<Arc<Admin>>) -> Json<Settin
     ))]
 pub(super) async fn put_settings(
     State(admin): State<Arc<Admin>>,
-    Json(settings): Json<Settings>,
+    body: Result<Json<Settings>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<SettingsView>, Fail> {
+    let Ok(Json(settings)) = body else {
+        return Err(Fail::Bad("Expected a valid settings object".into()));
+    };
     write_settings(&admin, settings, None).await
 }
 
@@ -115,6 +118,43 @@ fn keep_list_secrets(
 ) -> Result<(), Fail> {
     use serde_json::Value;
     let bad = |path: String, reason: &str| Fail::Setting(path, reason.to_owned());
+    // A notification has several secrets. Supply only the masked fields from the
+    // same service and id. ConfigStore checks the destination before restoring them.
+    if let Some(Value::Array(entries)) = changes.get_mut("notification_destinations") {
+        for entry in entries {
+            let Some(id) = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+            else {
+                continue;
+            };
+            let Some(old) = current
+                .notification_destinations
+                .iter()
+                .find(|d| d.id == id)
+            else {
+                continue;
+            };
+            let mut old = old.clone();
+            old.mask();
+            let Value::Object(fields) =
+                serde_json::to_value(old.service).map_err(|_| Fail::Internal)?
+            else {
+                continue;
+            };
+            let Some(Value::Object(service)) = entry.get_mut("service") else {
+                continue;
+            };
+            if service.get("kind") == fields.get("kind") {
+                for (field, value) in fields {
+                    if value == config::MASK {
+                        service.entry(field).or_insert(value);
+                    }
+                }
+            }
+        }
+    }
     for (list, secret) in [("providers", "password"), ("arr_instances", "api_key")] {
         let Some(Value::Array(entries)) = changes.get_mut(list) else {
             continue;
@@ -420,4 +460,37 @@ pub(super) async fn get_performance(
         missing_hits: admin.client.missing_hits(),
         free_bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn notification_patch_keeps_omitted_credentials_only_for_the_same_endpoint() {
+        let id = Uuid::new_v4();
+        let saved: Settings = serde_json::from_value(json!({"notification_destinations": [{
+            "id": id, "name": "office", "enabled": true, "allow_private": false,
+            "events": [], "service": {"kind":"webhook", "url":"https://example.org/notify", "secret":"test-only"}
+        }]})).unwrap();
+        let mut patch = json!({"notification_destinations": [{
+            "id": id, "name": "alerts", "enabled": true, "allow_private": false,
+            "events": [], "service": {"kind":"webhook"}
+        }]});
+        assert!(keep_list_secrets(patch.as_object_mut().unwrap(), &saved).is_ok());
+        let service = &mut patch["notification_destinations"][0]["service"];
+        assert_eq!(service["secret"], config::MASK);
+        assert_eq!(service["url"], config::MASK);
+        let mut same: Settings = serde_json::from_value(patch.clone()).unwrap();
+        same.notification_destinations[0].restore(&saved).unwrap();
+        assert_eq!(
+            same.notification_destinations[0].service,
+            saved.notification_destinations[0].service
+        );
+        patch["notification_destinations"][0]["service"]["url"] =
+            json!("https://elsewhere.example.org");
+        let mut moved: Settings = serde_json::from_value(patch).unwrap();
+        assert!(moved.notification_destinations[0].restore(&saved).is_err());
+    }
 }

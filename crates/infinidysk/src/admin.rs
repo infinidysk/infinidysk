@@ -42,6 +42,7 @@ mod events;
 mod health;
 mod history;
 mod inspect;
+mod notifications;
 mod queue;
 mod settings;
 mod status;
@@ -106,6 +107,7 @@ pub struct Admin {
         (name = "library", description = "Converting library folders between symlinks and STRM files"),
         (name = "maintenance", description = "Maintenance jobs, their window and their reports"),
         (name = "metrics", description = "Throughput, provider scores, reads and Prometheus metrics"),
+        (name = "notifications", description = "Outbound notification tests and delivery status"),
         (name = "queue", description = "Adding, inspecting, pausing and removing NZB import jobs"),
         (name = "settings", description = "Settings, providers, provider tests and quotas"),
         (name = "status", description = "Version, mount and cache state, logs, restart and support packs"),
@@ -113,6 +115,8 @@ pub struct Admin {
         (name = "upgrade", description = "The one-time import from 1.x and the 1.x data it left behind"),
     ),
     paths(
+        notifications::get_notifications,
+        notifications::test_notification,
         settings::get_settings,
         settings::put_settings,
         settings::patch_settings,
@@ -285,6 +289,14 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
                 .patch(settings::patch_settings),
         )
         .route("/api/v1/settings/keys/{name}", get(settings::get_key))
+        .route(
+            "/api/v1/notifications",
+            get(notifications::get_notifications),
+        )
+        .route(
+            "/api/v1/notifications/test",
+            post(notifications::test_notification),
+        )
         .route("/api/v1/catalog", get(settings::get_catalog))
         .route(
             "/api/v1/providers/check",

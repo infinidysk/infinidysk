@@ -39,6 +39,7 @@ use crate::arr::{Discovery, Probe};
 use crate::auth::{self, Auth};
 use crate::config::{self, ConfigStore, Settings, Tuning};
 use crate::metrics::{Metrics, Sources};
+use crate::notifications::Notifications;
 use crate::quota::Quotas;
 use crate::sab::{self, Sab};
 use crate::ui;
@@ -480,7 +481,18 @@ pub async fn serve_with(
     }
     let pin_rows = db.cache_pins(now).await?;
     let cache = build_cache(&tuning, &client, !pin_rows.is_empty()).await;
-    let queue = Arc::new(Queue::new(db.clone(), Arc::clone(&client)));
+    let notifications = Arc::new(Notifications::new(cancel.clone()));
+    notifications.configure(&settings.notification_destinations);
+    let queue_events = Arc::clone(&notifications);
+    let queue = Arc::new(
+        Queue::new(db.clone(), Arc::clone(&client)).with_import_observer(move |job, status| {
+            let event = match status {
+                infinidysk_db::JobStatus::Failed => config::NotificationEvent::ImportFailed,
+                infinidysk_db::JobStatus::Completed => config::NotificationEvent::ImportCompleted,
+            };
+            queue_events.emit(event, job.0);
+        }),
+    );
     queue.restore().await.context("loading the queue pause")?;
     queue.set_concurrency(settings.queue.concurrency.into());
     db.set_nzb_retention_days(settings.queue.nzb_retention_days);
@@ -527,8 +539,17 @@ pub async fn serve_with(
         .context("building the Arr client")?,
     );
     let categories = Arc::clone(&discovery);
+    let health_events = Arc::clone(&notifications);
     let health = Health::new(db.clone(), Arc::clone(&client), arr_rx, health_rx)
         .context("setting up health checks")?
+        .with_action_observer(move |item, actionable| {
+            let event = if actionable {
+                config::NotificationEvent::ActionNeeded
+            } else {
+                config::NotificationEvent::HealthRecovered
+            };
+            health_events.emit(event, item.0);
+        })
         .with_category_owner(move |arr, folder| categories.owns_folder(arr, folder));
     let (health, busy) = gate_health(health, &queue, &vfs, analyzes, boot);
     let health_task = {
@@ -606,6 +627,7 @@ pub async fn serve_with(
     let metrics = Arc::new(Metrics::new(
         &boot.metrics_path,
         Sources {
+            notifications: Arc::clone(&notifications),
             client: Arc::clone(&client),
             vfs: Arc::clone(&vfs),
             queue: Arc::clone(&queue),
@@ -636,6 +658,7 @@ pub async fn serve_with(
     });
     let updates = Arc::new(crate::update::Updates::new(settings.update.check));
     let live = Live {
+        notifications,
         updates: Arc::clone(&updates),
         client: Arc::clone(&client),
         dav: Arc::clone(&dav),
@@ -1003,7 +1026,7 @@ async fn load_settings(
     db: &Db,
     overrides: &[config::Override],
     default_cache_dir: &str,
-) -> anyhow::Result<(ConfigStore, Settings, Tuning)> {
+) -> anyhow::Result<(ConfigStore, Box<Settings>, Tuning)> {
     let mut store =
         ConfigStore::load_overrides(db.clone(), overrides, default_cache_dir.to_owned())
             .await
@@ -1013,7 +1036,8 @@ async fn load_settings(
         .await
         .context("storing generated secrets")?;
     crate::maintenance::schedule_dead_links(db, &mut store).await;
-    let settings = store.settings().clone();
+    // Keep the startup snapshot out of the server future as settings grow.
+    let settings = Box::new(store.settings().clone());
     infinidysk_core::enable_experiments(&settings.experiments);
     let tuning = effective_tuning(&settings.performance, default_cache_dir);
     Ok((store, settings, tuning))
@@ -1450,6 +1474,7 @@ impl Verifier for FirstCheck {
 
 /// Settings a save applies without a restart.
 pub struct Live {
+    pub(crate) notifications: Arc<Notifications>,
     /// The check for a newer release follows `update.check`.
     updates: Arc<crate::update::Updates>,
     client: Arc<Client>,
@@ -1493,6 +1518,8 @@ struct Applied {
 
 impl Live {
     pub async fn apply(&self, settings: &Settings) -> anyhow::Result<()> {
+        self.notifications
+            .configure(&settings.notification_destinations);
         self.updates.set_check(settings.update.check);
         self.quotas.configure(&settings.providers);
         self.bandwidth.set_limit(download_limit(settings));

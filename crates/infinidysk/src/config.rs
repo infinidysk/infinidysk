@@ -23,6 +23,7 @@ mod maintenance;
 mod metrics;
 mod mount;
 mod network;
+mod notifications;
 mod performance;
 mod providers;
 mod queue;
@@ -44,6 +45,7 @@ pub use self::metrics::Metrics;
 pub use self::mount::Mount;
 use self::network::PROXY_DEFAULT_PORT;
 pub use self::network::{Network, ProviderProxy};
+pub use self::notifications::{NotificationDestination, NotificationEvent};
 pub use self::performance::{Performance, Preset, Tuning};
 use self::providers::first_day;
 pub use self::providers::{Provider, Quota, QuotaPeriod};
@@ -208,6 +210,8 @@ pub struct Settings {
     pub performance: Performance,
     pub providers: Vec<Provider>,
     pub arr_instances: Vec<ArrInstance>,
+    /// At most 32 destinations. Each enabled subscription has its own delivery queue.
+    pub notification_destinations: Vec<NotificationDestination>,
     pub arr: ArrOptions,
     pub health: Health,
     pub queue: Queue,
@@ -239,6 +243,9 @@ impl Settings {
         for p in &mut out.providers {
             p.password = p.password.masked();
         }
+        for d in &mut out.notification_destinations {
+            d.mask();
+        }
         for a in &mut out.arr_instances {
             a.api_key = a.api_key.masked();
         }
@@ -246,7 +253,10 @@ impl Settings {
     }
 
     /// Replaces [`MASK`] placeholders with the secrets in `current`.
-    fn restore_secrets(&mut self, current: &Self) {
+    fn restore_secrets(&mut self, current: &Self) -> Result<(), Error> {
+        for d in &mut self.notification_destinations {
+            d.restore(current)?;
+        }
         self.sab.unread_api_key.restore(&current.sab.unread_api_key);
         self.sab.api_key.restore(&current.sab.api_key);
         self.auth.api_key.restore(&current.auth.api_key);
@@ -275,6 +285,7 @@ impl Settings {
                 a.api_key.restore(&c.api_key);
             }
         }
+        Ok(())
     }
 
     /// On load: resets out-of-range numbers and a blank manual category to their defaults,
@@ -639,6 +650,23 @@ impl Settings {
             p.resolve(&Provider::label(i))?;
         }
         ids.clear();
+        // Bound the number of workers and the work each observer does inline.
+        if self.notification_destinations.len() > 32 {
+            return Err(invalid(
+                "notification_destinations",
+                "Configure at most 32 notification destinations".into(),
+            ));
+        }
+        for d in &self.notification_destinations {
+            if !ids.insert(d.id) {
+                return Err(invalid(
+                    "notification_destinations",
+                    "Duplicate destination id".into(),
+                ));
+            }
+            d.validate()?;
+        }
+        ids.clear();
         for (i, a) in self.arr_instances.iter().enumerate() {
             if !ids.insert(a.id) {
                 return Err(invalid(
@@ -791,7 +819,10 @@ pub(crate) fn parse_overrides(
         let default = lookup(&defaults, &path).unwrap_or(&Value::Null);
         let mut value = decode_text(&name, &path, default, raw)?;
         if let [list] = &path[..]
-            && matches!(list.as_str(), "providers" | "arr_instances")
+            && matches!(
+                list.as_str(),
+                "providers" | "arr_instances" | "notification_destinations"
+            )
             && let Some(entries) = value.as_array_mut()
         {
             resolve_env_ids(list, entries)?;
@@ -1272,7 +1303,7 @@ impl ConfigStore {
                 )
             });
         }
-        new.restore_secrets(&self.settings);
+        new.restore_secrets(&self.settings)?;
         new.validate_in(&self.default_cache_dir)?;
         if new.mount.dir != self.settings.mount.dir
             && let Some(old) = self.stored.get(DECYPHARR_MIXED_MOUNT)
