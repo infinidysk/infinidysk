@@ -1,7 +1,7 @@
 //! Support packs: a ZIP of recent logs, settings and status to attach to a bug report,
 //! with secrets removed.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, LazyLock};
@@ -427,6 +427,24 @@ async fn build(
 
 /// Settings with secrets, usernames, the rclone RC destination and the provider proxy
 /// address masked.
+/// Every object key in `value`, at any depth.
+fn collect_keys(value: &serde_json::Value, keys: &mut HashSet<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, value) in map {
+                keys.insert(key.clone());
+                collect_keys(value, keys);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_keys(item, keys);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn masked_copy(settings: &Settings) -> Settings {
     let mut settings = settings.masked();
     for p in &mut settings.providers {
@@ -683,6 +701,9 @@ struct Redactor {
     secrets: Vec<String>,
     /// The proxy host name, replaced only where it stands alone as a name.
     host: Option<String>,
+    /// Field names of the settings schema. A secret that happens to equal one, such as
+    /// an ntfy topic named `network`, is still replaced as a value but not as a key.
+    schema_keys: HashSet<String>,
     ips: HashMap<IpAddr, usize>,
     secrets_found: usize,
     credentials_found: usize,
@@ -736,9 +757,14 @@ impl Redactor {
         // and a single-label name (`proxy`, `localhost`) is local and too common to replace.
         let host = Some(settings.network.provider_proxy.host.to_ascii_lowercase())
             .filter(|host| host.contains('.') && host.parse::<IpAddr>().is_err());
+        let mut schema_keys = HashSet::new();
+        if let Ok(value) = serde_json::to_value(masked_copy(settings)) {
+            collect_keys(&value, &mut schema_keys);
+        }
         Self {
             secrets,
             host,
+            schema_keys,
             ips: HashMap::new(),
             secrets_found: 0,
             credentials_found: 0,
@@ -816,6 +842,11 @@ impl Redactor {
                 out.push_str(&self.redact(literal.as_str()));
                 continue;
             };
+            let is_key = body[last..].trim_start().starts_with(':');
+            if is_key && self.schema_keys.contains(&text) {
+                out.push_str(literal.as_str());
+                continue;
+            }
             let redacted = self.redact(&text);
             if redacted == text {
                 out.push_str(literal.as_str());
@@ -892,6 +923,35 @@ const fn public_v6(ip: Ipv6Addr) -> bool {
 mod tests {
     use super::*;
     use crate::config::{MASK, Provider, RcloneRc, Secret};
+
+    #[test]
+    fn a_secret_equal_to_a_settings_key_leaves_the_key_intact() {
+        let mut settings = Settings::default();
+        settings
+            .notification_destinations
+            .push(crate::config::NotificationDestination {
+                id: uuid::Uuid::new_v4(),
+                name: "phone".into(),
+                enabled: true,
+                allow_private: false,
+                events: Vec::new(),
+                service: crate::notifications::adapters::Destination::Ntfy {
+                    url: "https://ntfy.sh".into(),
+                    topic: "network".into(),
+                    token: String::new(),
+                },
+            });
+        let mut redactor = Redactor::new(&settings);
+        // The key stays; the same word as a value, or as a key outside the schema, does not.
+        assert_eq!(
+            redactor.redact_json(r#"{"network": {"topic": "network"}, "network2": 1}"#),
+            r#"{"network": {"topic": "[REDACTED]"}, "[REDACTED]2": 1}"#
+        );
+        assert_eq!(
+            redactor.redact_json(r#"{"unknown_field_network": "x", "network" :"network"}"#),
+            r#"{"unknown_field_[REDACTED]": "x", "network" :"[REDACTED]"}"#
+        );
+    }
 
     #[test]
     fn notification_urls_and_tokens_are_removed_from_support_packs() {
