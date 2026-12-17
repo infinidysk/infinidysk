@@ -207,6 +207,23 @@ fn gotify_posts_to_the_message_path_with_a_sensitive_key() {
             "extras": { "client::display": { "contentType": "text/plain" } },
         })
     );
+
+    // Gotify requires message text, so a notice without details sends its title.
+    let mut no_details = message(Severity::Info);
+    no_details.body = " ";
+    assert_eq!(
+        body_json(
+            &gotify()
+                .prepare(&no_details)
+                .expect("fixture destination is valid")
+        ),
+        json!({
+            "title": "",
+            "message": "Repair <done> & \"ok\"",
+            "priority": 4,
+            "extras": { "client::display": { "contentType": "text/plain" } },
+        })
+    );
 }
 
 #[test]
@@ -259,9 +276,27 @@ fn ntfy_publishes_json_to_the_base_url_with_the_topic_in_the_body() {
         assert!(body_bytes(&request).len() <= NTFY_MAX_JSON_BYTES);
         let parsed = body_json(&request);
         let text = parsed["message"].as_str().expect("message is a string");
-        assert!(text.len() <= NTFY_MAX_MESSAGE_BYTES);
-        assert!(text.ends_with(ELLIPSIS));
+        // The longest prefix whose escaped JSON still fits: a quote escapes to 2
+        // bytes (3,898 fit), U+0001 to 6 bytes (1,299 fit).
+        let kept = if dense.starts_with('"') { 3898 } else { 1299 };
+        assert_eq!(text, format!("{}{ELLIPSIS}", &dense[..kept]));
+        // One more character would not fit.
+        let mut longer = parsed.clone();
+        longer["message"] = format!("{}{ELLIPSIS}", &dense[..=kept]).into();
+        assert!(longer.to_string().len() > NTFY_MAX_JSON_BYTES);
     }
+
+    // ntfy shows "triggered" for an empty message, so a notice without details
+    // sends its title as the message.
+    let mut no_details = message(Severity::Info);
+    no_details.body = "";
+    let parsed = body_json(
+        &anonymous
+            .prepare(&no_details)
+            .expect("fixture destination is valid"),
+    );
+    assert_eq!(parsed["title"], "");
+    assert_eq!(parsed["message"], "Repair <done> & \"ok\"");
 }
 
 #[test]
@@ -777,10 +812,13 @@ fn interpret_classifies_service_answers() {
     let none = HeaderMap::new();
     let accepted = discord().interpret(StatusCode::OK, &none, br#"{"id":"1"}"#);
     assert_eq!(accepted, Outcome::Accepted);
-    // `wait=true` asks for the created message; a 204 or a page that is not one
-    // is no receipt. An empty 200 is a receipt the transport discarded.
+    // `wait=true` asks for the created message: only a 200 with a message object
+    // is a receipt.
     for (status, body) in [
         (StatusCode::NO_CONTENT, b"".as_slice()),
+        (StatusCode::ACCEPTED, b""),
+        (StatusCode::ACCEPTED, br#"{"id":"1"}"#),
+        (StatusCode::OK, b""),
         (StatusCode::OK, b"<html><body>Sign in</body></html>"),
         (StatusCode::OK, br#"{"id":""}"#),
         (StatusCode::OK, br#"{"id":1}"#),
@@ -796,8 +834,10 @@ fn interpret_classifies_service_answers() {
         );
     }
     assert_eq!(
-        discord().interpret(StatusCode::OK, &none, b""),
-        Outcome::Accepted
+        discord().interpret_unread(StatusCode::ACCEPTED, &none),
+        Outcome::Rejected {
+            reason: "discord did not confirm the message",
+        }
     );
 
     // Discord bucket pacing on 2xx when remaining reaches 0.
@@ -1359,4 +1399,91 @@ fn pushover_slack_and_redirect_answers_are_classified() {
         webhook("").interpret(StatusCode::REQUEST_TIMEOUT, &none, b""),
         Outcome::Retry { after: None, .. }
     ));
+}
+
+#[test]
+fn an_unread_reply_is_classified_without_guessing() {
+    let none = HeaderMap::new();
+    let unconfirmed = Outcome::Unconfirmed {
+        reason: "the service accepted the request, but its reply could not be read; \
+                 the notification may have been delivered",
+    };
+    // A success whose receipt is in the body may or may not have been delivered.
+    let slack = Destination::Slack {
+        url: SLACK_URL.into(),
+    };
+    let ntfy = Destination::Ntfy {
+        url: "https://ntfy.sh".into(),
+        topic: "t".into(),
+        token: String::new(),
+    };
+    for destination in [discord(), slack, telegram(None), gotify(), ntfy, pushover()] {
+        assert_eq!(
+            destination.interpret_unread(StatusCode::OK, &none),
+            unconfirmed,
+            "{destination:?}"
+        );
+    }
+    // A webhook's status is its receipt.
+    assert_eq!(
+        webhook("").interpret_unread(StatusCode::OK, &none),
+        Outcome::Accepted
+    );
+    // Failures keep what their status and headers say.
+    assert_eq!(
+        discord().interpret_unread(
+            StatusCode::TOO_MANY_REQUESTS,
+            &headers(&[("retry-after", "7")])
+        ),
+        Outcome::Retry {
+            after: Some(Duration::from_secs(7)),
+            reason: "the service is rate limiting notifications",
+        }
+    );
+    assert_eq!(
+        pushover().interpret_unread(StatusCode::BAD_REQUEST, &none),
+        Outcome::Paused {
+            resume: Resume::OnChange,
+            reason: "pushover rejected the application token or user key",
+        }
+    );
+}
+
+#[test]
+fn retry_after_accepts_an_http_date() {
+    let printer = jiff::fmt::rfc2822::DateTimePrinter::new();
+    let date = |offset: jiff::SignedDuration| {
+        let date = printer
+            .timestamp_to_rfc9110_string(&(jiff::Timestamp::now() + offset))
+            .expect("a near timestamp prints");
+        let mut map = HeaderMap::new();
+        map.insert(
+            RETRY_AFTER,
+            HeaderValue::from_str(&date).expect("an HTTP-date is a valid header"),
+        );
+        map
+    };
+    let in_an_hour = date(jiff::SignedDuration::from_hours(1));
+    let Outcome::Retry {
+        after: Some(after),
+        reason,
+    } = webhook("").interpret(StatusCode::SERVICE_UNAVAILABLE, &in_an_hour, b"")
+    else {
+        panic!("a 503 with an HTTP-date is a timed retry");
+    };
+    assert_eq!(reason, "the service is unavailable");
+    // HTTP-dates have whole seconds, and the clock moved on since printing.
+    assert!(
+        (Duration::from_secs(3598)..=Duration::from_secs(3600)).contains(&after),
+        "{after:?}"
+    );
+    // A date already past means retry now, not "no delay named".
+    let an_hour_ago = date(jiff::SignedDuration::from_hours(-1));
+    assert_eq!(
+        discord().interpret(StatusCode::TOO_MANY_REQUESTS, &an_hour_ago, b""),
+        Outcome::Retry {
+            after: Some(Duration::ZERO),
+            reason: "the service is rate limiting notifications",
+        }
+    );
 }

@@ -224,6 +224,10 @@ pub enum Outcome {
     },
     /// A permanent failure for this notification. Retrying the same request will not help.
     Rejected { reason: &'static str },
+    /// The service answered with success, but its receipt could not be read, so the
+    /// notification may or may not have been delivered. Do not retry: a retry could
+    /// deliver it twice.
+    Unconfirmed { reason: &'static str },
     /// A permanent failure that also applies to further notifications for this destination.
     Paused {
         resume: Resume,
@@ -340,9 +344,16 @@ impl Destination {
             }
             Self::Gotify { token, .. } => {
                 headers.insert("x-gotify-key", secret_header(token, "gotify.token")?);
+                // Gotify requires message text; a notice without details sends its
+                // title as the message instead.
+                let (title, text) = if message.body.trim().is_empty() {
+                    (Cow::Borrowed(""), title)
+                } else {
+                    (title, clip(message.body, 4000))
+                };
                 json!({
                     "title": title,
-                    "message": clip(message.body, 4000),
+                    "message": text,
                     "priority": severity.gotify_priority(),
                     "extras": { "client::display": { "contentType": "text/plain" } },
                 })
@@ -356,7 +367,12 @@ impl Destination {
                         secret_header(&format!("Bearer {token}"), "ntfy.token")?,
                     );
                 }
-                ntfy_body(topic, &title, message.body, severity)
+                // ntfy shows "triggered" for an empty message; send the title instead.
+                if message.body.trim().is_empty() {
+                    ntfy_body(topic, "", &title, severity)
+                } else {
+                    ntfy_body(topic, &title, message.body, severity)
+                }
             }
             Self::Pushover { token, user_key } => {
                 headers.insert(
@@ -411,26 +427,44 @@ impl Destination {
         Ok(request)
     }
 
-    /// Classifies the service's answer to a prepared request.
+    /// Classifies the service's answer to a prepared request from its complete body.
     ///
-    /// `body` is the complete response body when it fits within the caller's size
-    /// limit, or empty when an oversized body was discarded. Bodies are read only
-    /// for status flags and retry delays. No part of the answer is copied into the
-    /// outcome.
+    /// Bodies are read only for status flags and retry delays. No part of the answer
+    /// is copied into the outcome. When the caller could not read the whole body
+    /// (over its size limit, or cut off), use [`Self::interpret_unread`] instead.
     pub fn interpret(&self, status: StatusCode, headers: &HeaderMap, body: &[u8]) -> Outcome {
+        self.classify(status, headers, Some(body))
+    }
+
+    /// Classifies an answer whose body the caller discarded. A success that needs a
+    /// receipt in the body becomes [`Outcome::Unconfirmed`]; a failure is classified
+    /// from its status and headers alone.
+    pub fn interpret_unread(&self, status: StatusCode, headers: &HeaderMap) -> Outcome {
+        self.classify(status, headers, None)
+    }
+
+    fn classify(&self, status: StatusCode, headers: &HeaderMap, body: Option<&[u8]>) -> Outcome {
         if status.is_success() {
+            // `wait=true` makes Discord answer 200 with the created message. No
+            // other success status carries that receipt.
+            if matches!(self, Self::Discord { .. }) && status != StatusCode::OK {
+                return Outcome::Rejected {
+                    reason: "discord did not confirm the message",
+                };
+            }
+            // A generic webhook's status is its receipt. Every other service confirms
+            // delivery in the body.
+            let Some(body) = body.or_else(|| matches!(self, Self::Webhook { .. }).then_some(&[]))
+            else {
+                return Outcome::Unconfirmed {
+                    reason: "the service accepted the request, but its reply could not be read; \
+                             the notification may have been delivered",
+                };
+            };
             return match self {
-                // `wait=true` makes Discord answer 200 with the created message. An empty
-                // 200 body means the transport discarded a cut-off or oversized receipt
-                // after Discord took the message.
-                Self::Discord { .. }
-                    if status == StatusCode::NO_CONTENT
-                        || !(body.is_empty() || discord_acknowledged(body)) =>
-                {
-                    Outcome::Rejected {
-                        reason: "discord did not confirm the message",
-                    }
-                }
+                Self::Discord { .. } if !discord_acknowledged(body) => Outcome::Rejected {
+                    reason: "discord did not confirm the message",
+                },
                 Self::Discord { .. } => match discord_pace(headers) {
                     Some(after) => Outcome::AcceptedWait { after },
                     None => Outcome::Accepted,
@@ -483,6 +517,7 @@ impl Destination {
                 reason: "the service answered with a redirect, which is not followed",
             };
         }
+        let body = body.unwrap_or_default();
         let code = status.as_u16();
         // Pushover forbids retrying any 4xx response and may temporarily block IPs that
         // repeat failing requests. HTTP 429 means the monthly message quota is exhausted.
@@ -1058,11 +1093,16 @@ fn seconds(value: &Value) -> Option<Duration> {
     Duration::try_from_secs_f64(value.as_f64()?).ok()
 }
 
-/// `Retry-After` in delta-seconds, the form rate limiters send.
-// ponytail: HTTP-date values are ignored (the caller's backoff applies); parse
-// them here with a caller-supplied clock if a service starts sending them.
+/// `Retry-After` in either form RFC 9110 allows: delta-seconds, or an HTTP-date
+/// measured from the current time. A date in the past means retry now.
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
-    header_seconds(headers, RETRY_AFTER)
+    header_seconds(headers, RETRY_AFTER).or_else(|| {
+        let date = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+        let at = jiff::fmt::rfc2822::DateTimeParser::new()
+            .parse_timestamp(date)
+            .ok()?;
+        Some(Duration::try_from(at.duration_since(jiff::Timestamp::now())).unwrap_or_default())
+    })
 }
 
 /// Pacing delay between messages to one Telegram chat: 1 s for a private chat,
