@@ -760,7 +760,7 @@ mod tests {
             secret: String::new(),
         };
         assert_eq!(
-            outcome(&webhook, status, &headers, body.clone()),
+            outcome(&webhook, status, &headers, body),
             Outcome::Retry {
                 after: Some(Duration::from_secs(600)),
                 reason: "the service is rate limiting notifications",
@@ -839,7 +839,7 @@ mod tests {
             Outcome::Accepted
         );
         assert_eq!(
-            outcome(&pushover, status, &headers, body.clone()),
+            outcome(&pushover, status, &headers, body),
             Outcome::Unconfirmed {
                 reason: "the service accepted the request, but its reply could not be read; \
                          the notification may have been delivered",
