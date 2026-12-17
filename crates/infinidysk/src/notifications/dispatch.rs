@@ -228,6 +228,24 @@ pub(crate) struct NotificationStatus {
     destinations: Vec<DestinationStatus>,
 }
 
+/// Whether `a` and `b` deliver the same way. The name is only a label, so a rename keeps
+/// the route, its queued work and its delivery history; routes never read the name.
+fn delivers_like(a: &NotificationDestination, b: &NotificationDestination) -> bool {
+    let NotificationDestination {
+        id,
+        name: _,
+        enabled,
+        allow_private,
+        events,
+        service,
+    } = a;
+    *id == b.id
+        && *enabled == b.enabled
+        && *allow_private == b.allow_private
+        && *events == b.events
+        && *service == b.service
+}
+
 struct Route {
     settings: Arc<NotificationDestination>,
     tx: mpsc::Sender<(Event, Uuid)>,
@@ -438,7 +456,11 @@ impl Notifications {
         };
         {
             let routes = self.routes.read().unwrap_or_else(PoisonError::into_inner);
-            if active().eq(routes.iter().map(|r| r.settings.as_ref())) {
+            if active().count() == routes.len()
+                && active()
+                    .zip(routes.iter())
+                    .all(|(d, r)| delivers_like(d, &r.settings))
+            {
                 return;
             }
         }
@@ -447,7 +469,7 @@ impl Notifications {
         // retires it. The name never reaches a service.
         let mut retired = Vec::new();
         for route in std::mem::take(&mut *routes) {
-            match active().find(|d| same_delivery(d, &route.settings)) {
+            match active().find(|d| delivers_like(d, &route.settings)) {
                 Some(d) => {
                     let mut route = route;
                     if d != route.settings.as_ref() {
@@ -560,23 +582,6 @@ impl Notifications {
             | Outcome::Paused { reason, .. } => Err(reason),
         }
     }
-}
-
-/// Settings that deliver the same way: everything but the display name.
-fn same_delivery(a: &NotificationDestination, b: &NotificationDestination) -> bool {
-    let NotificationDestination {
-        id,
-        name: _,
-        enabled,
-        allow_private,
-        events,
-        service,
-    } = a;
-    *id == b.id
-        && *enabled == b.enabled
-        && *allow_private == b.allow_private
-        && *events == b.events
-        && *service == b.service
 }
 
 struct Worker {
@@ -920,6 +925,10 @@ mod tests {
         let status = app.status();
         assert_eq!(status.dropped, 1);
         assert_eq!(status.destinations[0].dropped, 1);
+        // A rename keeps the route, its queued work and its history.
+        d.name = "renamed".into();
+        app.configure(std::slice::from_ref(&d));
+        assert_eq!(app.status().destinations[0].dropped, 1);
         d.enabled = false;
         app.configure(&[d]);
         assert!(app.status().destinations.is_empty());
