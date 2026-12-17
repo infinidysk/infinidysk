@@ -207,6 +207,21 @@ fn gotify_posts_to_the_message_path_with_a_sensitive_key() {
             "extras": { "client::display": { "contentType": "text/plain" } },
         })
     );
+
+    // Gotify requires message text, so a notice without details sends its title.
+    let mut no_details = message(Severity::Info);
+    no_details.body = " \n";
+    let request = gotify()
+        .prepare(&no_details)
+        .expect("fixture destination is valid");
+    assert_eq!(
+        body_json(&request),
+        json!({
+            "message": "Repair <done> & \"ok\"",
+            "priority": 4,
+            "extras": { "client::display": { "contentType": "text/plain" } },
+        })
+    );
 }
 
 #[test]
