@@ -314,14 +314,14 @@ impl Repairs {
                 Ok(None) => {}
                 Err(error) => tracing::warn!(reason = %error, "repair requests could not be read"),
             }
-            if !verify {
+            if verify {
+                tokio::select! { () = cancel.cancelled() => return, () = tokio::time::sleep(Duration::from_secs(5)) => {} }
+            } else {
                 tokio::select! {
                     () = cancel.cancelled() => return,
                     () = self.cleanup_wake.notified() => {}
                     () = tokio::time::sleep(Duration::from_secs(5)) => {}
                 }
-            } else {
-                tokio::select! { () = cancel.cancelled() => return, () = tokio::time::sleep(Duration::from_secs(5)) => {} }
             }
         }
     }
@@ -871,9 +871,10 @@ impl Repairs {
             anyhow::ensure!(published, unavailable("source changed before publication"));
             progress.stored.fetch_add(stored_bytes, Ordering::Relaxed);
         }
-        // The repair stands either way; waiting work then runs at its scheduled time.
+        // The repair stands either way; Health then runs its next check at its scheduled
+        // time. Waiting imports wake when the result is saved.
         if let Err(error) = self.db.wake_par2(source.nzb(), now_ms()).await {
-            tracing::warn!(reason = %error, "could not wake work waiting for this repair");
+            tracing::warn!(reason = %error, "could not request a health check after this repair");
         }
         Ok(if repaired {
             Outcome::Repaired { hash_only }

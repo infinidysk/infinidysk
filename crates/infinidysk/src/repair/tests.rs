@@ -3144,12 +3144,18 @@ async fn repair_restores_a_sliced_file_and_its_plaintext() {
 #[tokio::test]
 async fn worker_checks_the_16_gb_limit_before_discovery_only_for_repair() {
     // The data accounts for 15,999,999,999 bytes. Parity determines admission.
-    worker_size_case(2, false).await;
-    worker_size_case(1, false).await;
-    worker_size_case(2, true).await;
+    worker_size_case(2, false, false).await;
+    worker_size_case(1, false, false).await;
+    worker_size_case(2, true, false).await;
 }
 
-async fn worker_size_case(parity_bytes: u32, verify_only: bool) {
+#[tokio::test]
+async fn a_repair_that_stops_early_wakes_the_import_waiting_for_it() {
+    worker_size_case(2, false, true).await;
+}
+
+/// With `queued`, the NZB belongs to an import parked at its 15-minute retry step.
+async fn worker_size_case(parity_bytes: u32, verify_only: bool, queued: bool) {
     use std::time::Duration;
 
     use infinidysk_core::{FileMeta, ItemKind, NzbFile, Segment, Segments, blob};
@@ -3194,21 +3200,47 @@ async fn worker_size_case(parity_bytes: u32, verify_only: bool) {
         },
         proof: None,
     });
-    let parent = f.db.item(ItemId::CONTENT).await.unwrap().unwrap();
-    let mut item = Item::child(&parent, "big.bin", ItemKind::NzbFile).unwrap();
     let (nzb, meta_id) = (BlobId::new(), BlobId::new());
-    item.nzb_blob = Some(nzb);
-    item.meta_blob = Some(meta_id);
-    item.size = Some(15_999_999_999);
-    f.db.insert(
-        &[item.clone()],
-        &[
-            (nzb, &blob::encode_nzb(xml.as_bytes()).unwrap()),
-            (meta_id, &blob::encode_meta(&meta).unwrap()),
-        ],
-    )
-    .await
-    .unwrap();
+    let importing = infinidysk_db::QueueEntry {
+        id: infinidysk_core::JobId::new(),
+        created_at: 1,
+        file_name: "input.nzb".into(),
+        job_name: "input".into(),
+        category: String::new(),
+        priority: 0,
+        post_processing: 0,
+        nzb_blob: nzb,
+        nzb_size: xml.len() as u64,
+        total_bytes: 16_000_000_000,
+        paused: false,
+        retry_at: None,
+        attempts: 4,
+        stuck_count: 0,
+        last_error: None,
+        content_hash: None,
+    };
+    let owner = if queued {
+        f.db.enqueue(&importing, &blob::encode_nzb(xml.as_bytes()).unwrap())
+            .await
+            .unwrap();
+        Owner::Queue(importing.id)
+    } else {
+        let parent = f.db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let mut item = Item::child(&parent, "big.bin", ItemKind::NzbFile).unwrap();
+        item.nzb_blob = Some(nzb);
+        item.meta_blob = Some(meta_id);
+        item.size = Some(15_999_999_999);
+        f.db.insert(
+            &[item.clone()],
+            &[
+                (nzb, &blob::encode_nzb(xml.as_bytes()).unwrap()),
+                (meta_id, &blob::encode_meta(&meta).unwrap()),
+            ],
+        )
+        .await
+        .unwrap();
+        Owner::Item(item.id)
+    };
 
     let server = LoopbackServer::start(index).await.unwrap();
     let endpoint = Endpoint::new(
@@ -3254,11 +3286,18 @@ async fn worker_size_case(parity_bytes: u32, verify_only: bool) {
     let health = Arc::new(
         infinidysk_health::Health::new(f.db.clone(), Arc::clone(&client), arr, settings).unwrap(),
     );
-    let owner = Owner::Item(item.id);
-    f.db.request_par2(owner, verify_only, 0)
-        .await
-        .unwrap()
-        .unwrap();
+    let repair =
+        f.db.request_par2(owner, verify_only, 0)
+            .await
+            .unwrap()
+            .unwrap();
+    if queued {
+        let parked = infinidysk_db::now_ms() + 900_000;
+        f.db.retry_job_after_par2(importing.id, repair, parked, "Waiting for PAR2 repair.")
+            .await
+            .unwrap();
+        assert_eq!(f.db.queue().await.unwrap()[0].retry_at, Some(parked));
+    }
     let job = f.db.claim_par2(1).await.unwrap().unwrap();
     let cancel = tokio_util::sync::CancellationToken::new();
     tokio::time::timeout(
@@ -3285,6 +3324,11 @@ async fn worker_size_case(parity_bytes: u32, verify_only: bool) {
         assert_eq!(f.db.repair_files(None).await.unwrap(), []);
         assert!(saved.reason.contains("16 GB release size"), "{saved:?}");
         assert!(saved.reason.contains("Checking original NZB"), "{saved:?}");
+    }
+    if queued {
+        // The import fails at its next poll instead of waiting out its 15 minutes.
+        let woken = f.db.queue().await.unwrap();
+        assert_eq!(woken[0].retry_at, None, "{woken:?}");
     }
     drop(publisher);
     drop(repairs);
