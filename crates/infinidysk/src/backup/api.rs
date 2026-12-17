@@ -370,6 +370,7 @@ pub async fn delete_undo(State(admin): State<Arc<Admin>>) -> Result<StatusCode, 
     .await
     .map_err(|e| io_fail(&e))?;
     drop(slot);
+    admin.repairs.wake_cleanup();
     Ok(StatusCode::NO_CONTENT)
 }
 

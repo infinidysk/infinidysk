@@ -124,7 +124,13 @@ export function BackupsPanel({
   const restore = (name: string) =>
     void restart("restore", () => body(api.POST("/api/v1/backups/{name}/restore", { params: { path: { name } } })));
   const undo = () => void restart("undo", () => body(api.POST("/api/v1/backups/undo")));
-  const dropUndo = useMutation({ mutationFn: () => body(api.DELETE("/api/v1/backups/undo")), onSettled: done });
+  const dropUndo = useMutation({
+    mutationFn: () => body(api.DELETE("/api/v1/backups/undo")),
+    onSettled: () => {
+      done();
+      void client.invalidateQueries({ queryKey: ["par2-jobs"] });
+    },
+  });
   const dismiss = useMutation({ mutationFn: () => body(api.DELETE("/api/v1/backups/last-restore")), onSettled: done });
   const dropLegacy = useMutation({ mutationFn: () => body(api.DELETE("/api/v1/backups/legacy")), onSettled: done });
   const [legacyOpen, setLegacyOpen] = useState(false);

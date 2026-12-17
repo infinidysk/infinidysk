@@ -410,6 +410,12 @@ impl Backups {
         (newest > 0).then_some(newest)
     }
 
+    /// Whether Settings → Backups lists the undo copy, so it can be deleted there.
+    pub(crate) fn undo_listed(&self) -> bool {
+        self.paths()
+            .is_some_and(|paths| undo_size(&paths).is_some())
+    }
+
     /// Whether a restore or an undo waits for the next start.
     pub(crate) fn restore_waiting(&self) -> bool {
         self.paths().is_some_and(|paths| paths.intent().exists())

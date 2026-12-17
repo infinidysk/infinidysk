@@ -8,12 +8,13 @@ pub use publish::Publisher;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use infinidysk_core::repair::Patch;
 use infinidysk_db::Db;
 use infinidysk_nntp::{Body, Client, Error, RepairKey, patch::Store};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
 const READERS: usize = 32;
 
@@ -30,6 +31,11 @@ pub struct Repairs {
     lifecycle: Arc<tokio::sync::Mutex<Option<infinidysk_db::repair_jobs::Claim>>>,
     known: Mutex<Known>,
     refresh: Arc<tokio::sync::Mutex<()>>,
+    /// Set when repair cleanup or eviction paused to protect an unreadable rollback database.
+    cleanup_pause: Mutex<Option<storage::CleanupPause>>,
+    /// Set when an operator retires a rollback database so cleanup runs promptly.
+    cleanup_due: AtomicBool,
+    cleanup_wake: Arc<Notify>,
     /// Held by tests to stop the worker before its next cancellation poll.
     #[cfg(test)]
     poll_gate: tokio::sync::Mutex<()>,
@@ -45,6 +51,9 @@ pub fn install(client: &Client, db: Db, path: PathBuf) -> Arc<Repairs> {
         lifecycle: Arc::new(tokio::sync::Mutex::new(None)),
         known: Mutex::new(None),
         refresh: Arc::new(tokio::sync::Mutex::new(())),
+        cleanup_pause: Mutex::new(None),
+        cleanup_due: AtomicBool::new(false),
+        cleanup_wake: Arc::new(Notify::new()),
         #[cfg(test)]
         poll_gate: tokio::sync::Mutex::new(()),
     });
@@ -82,6 +91,46 @@ impl Repairs {
             Ok(repairs.store(u64::MAX)?.used_bytes()?)
         })
         .await?
+    }
+
+    pub(crate) fn cleanup_pause(&self) -> Option<storage::CleanupPause> {
+        self.cleanup_pause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn set_cleanup_pause(&self, next: Option<storage::CleanupPause>) {
+        let mut slot = self
+            .cleanup_pause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *slot == next {
+            return;
+        }
+        match &next {
+            Some(pause) => tracing::warn!(
+                database = pause.database.label(),
+                path = %pause.path.display(),
+                reason = %pause.reason,
+                "repair cleanup paused to protect rollback files"
+            ),
+            None => tracing::info!("repair cleanup resumed"),
+        }
+        *slot = next;
+        drop(slot);
+        // Health does not poll while idle; tell it the pause changed.
+        self.db.notify(infinidysk_db::Change::Health);
+    }
+
+    /// Asks the repair worker to recheck rollback copies and clean up unused repairs soon.
+    pub fn wake_cleanup(&self) {
+        self.cleanup_due.store(true, Ordering::Release);
+        self.cleanup_wake.notify_one();
+    }
+
+    pub(super) fn take_cleanup_wake(&self) -> bool {
+        self.cleanup_due.swap(false, Ordering::AcqRel)
     }
 
     /// Blocking: obtain a writer without opening a second directory lease.

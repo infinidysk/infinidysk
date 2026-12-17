@@ -297,8 +297,13 @@ impl Repairs {
                     {
                         tracing::warn!(reason = %error, "legacy repair retirement will retry later");
                     }
-                    if cleaned
-                        .is_none_or(|last: Instant| last.elapsed() >= Duration::from_secs(3600))
+                    let interval = if self.cleanup_pause().is_some() {
+                        Duration::from_secs(60)
+                    } else {
+                        Duration::from_secs(3600)
+                    };
+                    if self.take_cleanup_wake()
+                        || cleaned.is_none_or(|last: Instant| last.elapsed() >= interval)
                     {
                         if let Err(error) = publisher.cleanup(cancel).await {
                             tracing::warn!(reason = %error, "unused repair files could not be cleaned up");
@@ -309,7 +314,15 @@ impl Repairs {
                 Ok(None) => {}
                 Err(error) => tracing::warn!(reason = %error, "repair requests could not be read"),
             }
-            tokio::select! { () = cancel.cancelled() => return, () = tokio::time::sleep(Duration::from_secs(5)) => {} }
+            if !verify {
+                tokio::select! {
+                    () = cancel.cancelled() => return,
+                    () = self.cleanup_wake.notified() => {}
+                    () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+            } else {
+                tokio::select! { () = cancel.cancelled() => return, () = tokio::time::sleep(Duration::from_secs(5)) => {} }
+            }
         }
     }
 
