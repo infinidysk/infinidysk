@@ -17,7 +17,7 @@
 
 use std::borrow::Cow;
 use std::fmt::{self, Write as _};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -977,11 +977,14 @@ fn seconds(value: &Value) -> Option<Duration> {
     Duration::try_from_secs_f64(value.as_f64()?).ok()
 }
 
-/// `Retry-After` in delta-seconds, the form rate limiters send.
-// ponytail: HTTP-date values are ignored (the caller's backoff applies); parse
-// them here with a caller-supplied clock if a service starts sending them.
+/// `Retry-After` in delta-seconds or as an HTTP date. A date that has already passed
+/// gives `None`, so the caller's backoff applies.
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
-    header_seconds(headers, RETRY_AFTER)
+    header_seconds(headers, RETRY_AFTER).or_else(|| {
+        let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+        let at = httpdate::parse_http_date(value).ok()?;
+        at.duration_since(SystemTime::now()).ok()
+    })
 }
 
 /// Pacing delay between messages to one Telegram chat: 1 s for a private chat,

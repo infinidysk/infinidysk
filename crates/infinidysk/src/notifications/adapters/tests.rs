@@ -818,6 +818,25 @@ fn interpret_classifies_service_answers() {
         ),
         Outcome::Retry { after: None, .. }
     ));
+    // An HTTP date delays the retry like delta-seconds; a past date leaves the backoff.
+    let later = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(60));
+    assert!(matches!(
+        webhook("").interpret(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &HeaderMap::from_iter([(RETRY_AFTER, HeaderValue::try_from(later).unwrap())]),
+            b""
+        ),
+        Outcome::Retry { after: Some(after), .. }
+            if after > Duration::from_secs(50) && after <= Duration::from_secs(60)
+    ));
+    assert!(matches!(
+        webhook("").interpret(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &headers(&[("retry-after", "Sun, 06 Nov 1994 08:49:37 GMT")]),
+            b""
+        ),
+        Outcome::Retry { after: None, .. }
+    ));
 
     // Telegram reports success and delays in the body, paces bursts, and flags migrated groups.
     assert_eq!(
