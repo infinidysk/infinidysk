@@ -120,13 +120,13 @@ Compressed archives cannot be streamed. infinidysk detects them and fails the im
 
 ## Notifications
 
-Open **Settings → Automation → Notifications** to add Discord, Slack, Telegram, Gotify, ntfy, Pushover or a JSON webhook. Each destination has its own event list. **Send test message** sends one test using the current form, even if the destination is disabled. A successful result means the service accepted the message.
+Open **Settings → Automation → Notifications** to add Discord, Slack, Telegram, Gotify, ntfy, Pushover or a JSON webhook. Each destination has its own event list. **Send test message** sends one test using the current form, even if the destination is disabled. A successful result means the service accepted the message. If the service answers but its reply cannot be read, the result says the message may have been delivered, and it is not sent again.
 
 New destinations report failed imports, files that need action and provider outages and recoveries. Failed imports are grouped for 30 seconds. An outage must last five minutes. Import completion and file recovery are opt-in. A recovery requires a scheduled check to move the file directly from *Needs action* to healthy or degraded. Messages omit media names, paths and raw errors.
 
-Use HTTPS. For a self-hosted Gotify, ntfy or webhook endpoint, **Allow private addresses** also permits LAN and loopback addresses. Plain HTTP works only on those addresses and sends the request in clear text. Redirects are refused.
+Use HTTPS. For a self-hosted Gotify, ntfy or webhook endpoint, **Allow private addresses** also permits LAN and loopback addresses. Plain HTTP works only on those addresses and sends the request in clear text, including a Gotify or ntfy token. Anyone on that network path can read and reuse the token, so use HTTPS on any network you do not fully trust. Redirects are refused.
 
-Delivery is best effort. You can configure up to 32 destinations. Each active destination can queue 256 events. Settings shows the last result and counts dropped notifications. Editing or disabling a destination discards its pending work and resets its status. Restarting clears all queues and results.
+Delivery is best effort. You can configure up to 32 destinations. Each active destination can queue 256 events. Settings shows the last result and counts dropped notifications. Editing or disabling a destination finishes a message already being sent, then discards its other pending work and counts it as dropped. An edited destination keeps its dropped count and last delivery times. Renaming a destination keeps its pending work. Restarting clears all queues and results.
 
 Tests and queued messages share service limits. Telegram topics in one chat share a limit for the same bot. Discord threads on one webhook also share a limit. A Pushover quota pause applies to all destinations with the same application token. Separate tokens can belong to the same account, so each token may have to reach the limit before it pauses.
 
