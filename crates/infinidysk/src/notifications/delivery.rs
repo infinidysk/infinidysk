@@ -81,13 +81,26 @@ impl Delivery {
             };
         };
         match transport.send(request, destination.allow_private).await {
-            Ok((status, headers, body)) => service.interpret(status, &headers, &body),
+            Ok((status, headers, body)) => outcome(service, status, &headers, body),
             Err(e) if e.retry => Outcome::Retry {
                 after: None,
                 reason: e.reason,
             },
             Err(e) => Outcome::Rejected { reason: e.reason },
         }
+    }
+}
+
+/// Classifies a response; `body` is `None` when the transport discarded it.
+pub(super) fn outcome(
+    service: &Destination,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: Option<Vec<u8>>,
+) -> Outcome {
+    match body {
+        Some(body) => service.interpret(status, headers, &body),
+        None => service.interpret_unread(status, headers),
     }
 }
 

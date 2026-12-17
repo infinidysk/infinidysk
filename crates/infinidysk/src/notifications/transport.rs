@@ -263,14 +263,14 @@ impl Transport {
     }
 
     /// Sends `request` once and reads the response within 10 seconds. Bodies larger than
-    /// 64 KB and incomplete bodies are discarded. Once received, the status and
-    /// headers always reach the adapter, even when the body stalls or breaks off.
-    /// Redirects come back as their 3xx status.
+    /// 64 KB and incomplete bodies are discarded and come back as `None`. Once received,
+    /// the status and headers always reach the adapter, even when the body stalls or
+    /// breaks off. Redirects come back as their 3xx status.
     pub(crate) async fn send(
         &self,
         request: Request,
         allow_private: bool,
-    ) -> Result<(StatusCode, HeaderMap, Vec<u8>), Failure> {
+    ) -> Result<(StatusCode, HeaderMap, Option<Vec<u8>>), Failure> {
         let client = match policy(request.url(), allow_private).map_err(Failure::permanent)? {
             Policy::Public => &self.public,
             Policy::PublicOrPrivate => &self.public_or_private,
@@ -298,7 +298,7 @@ async fn attempt(
     client: &Client,
     request: Request,
     deadline: Instant,
-) -> Result<(StatusCode, HeaderMap, Vec<u8>), Failure> {
+) -> Result<(StatusCode, HeaderMap, Option<Vec<u8>>), Failure> {
     let mut response = timeout_at(deadline, client.execute(request))
         .await
         .map_err(|_| Failure::transient(TIMED_OUT))?
@@ -309,32 +309,34 @@ async fn attempt(
         .content_length()
         .is_some_and(|n| n > MAX_BODY as u64)
     {
-        return Ok((status, headers, Vec::new()));
+        return Ok((status, headers, None));
     }
     // A broken body must not erase an acceptance, rejection or rate limit. Keep a
-    // complete JSON receipt if only the framing was cut short. As with an oversized
-    // body, the adapter decides whether the status and headers alone confirm delivery.
+    // complete JSON receipt if only the framing was cut short. Otherwise the adapter
+    // learns the body was not read and decides from the status and headers alone.
     let mut body = Vec::new();
-    if !matches!(
-        timeout_at(deadline, read_capped(&mut response, &mut body)).await,
-        Ok(Ok(()))
-    ) && serde_json::from_slice::<serde::de::IgnoredAny>(&body).is_err()
-    {
-        body.clear();
-    }
+    let read = timeout_at(deadline, read_capped(&mut response, &mut body)).await;
+    let body = match read {
+        Ok(Ok(true)) => Some(body),
+        Ok(Ok(false)) => None,
+        Err(_) | Ok(Err(_)) => serde_json::from_slice::<serde::de::IgnoredAny>(&body)
+            .is_ok()
+            .then_some(body),
+    };
     Ok((status, headers, body))
 }
 
-/// Reads the body into `body`. A body over 64 KB is discarded and leaves `body` empty.
-async fn read_capped(response: &mut Response, body: &mut Vec<u8>) -> Result<(), reqwest::Error> {
+/// Reads the body into `body`. Returns `false` for a body over 64 KB, which is
+/// discarded.
+async fn read_capped(response: &mut Response, body: &mut Vec<u8>) -> Result<bool, reqwest::Error> {
     while let Some(chunk) = response.chunk().await? {
         if body.len() + chunk.len() > MAX_BODY {
             body.clear();
-            return Ok(());
+            return Ok(false);
         }
         body.extend_from_slice(&chunk);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// A fixed reason for a reqwest error; nothing from the error itself is kept.
@@ -378,6 +380,7 @@ fn failure(error: &reqwest::Error) -> Failure {
 mod tests {
     use super::*;
     use crate::notifications::adapters::{Destination, Outcome, Resume};
+    use crate::notifications::delivery::outcome;
     use reqwest::Method;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -581,7 +584,11 @@ mod tests {
                 .map(reqwest::header::HeaderValue::as_bytes),
             Some(&b"b"[..])
         );
-        assert_eq!(body, b"");
+        assert_eq!(
+            body.as_deref(),
+            Some(&b""[..]),
+            "an empty body is a complete body"
+        );
         let request = String::from_utf8(server.await.expect("server task")).expect("utf-8");
         assert!(request.starts_with("POST /hook HTTP/1.1\r\n"), "{request}");
         assert!(request.ends_with(r#"{"text":"hi"}"#), "{request}");
@@ -637,7 +644,7 @@ mod tests {
             .send(post(&format!("http://{addr}/")), true)
             .await
             .expect("a body at the limit is read");
-        assert_eq!(body.len(), MAX_BODY);
+        assert_eq!(body.map(|body| body.len()), Some(MAX_BODY));
 
         let (addr, _server) = serve(ok_with_body(MAX_BODY + 1)).await;
         let (status, _, declared) = transport
@@ -645,7 +652,7 @@ mod tests {
             .await
             .expect("declared length over the limit still returns status");
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(declared, [] as [u8; 0]);
+        assert_eq!(declared, None);
 
         // No length: the cap applies while reading, discarding the body.
         let mut unsized_body = b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n".to_vec();
@@ -656,7 +663,7 @@ mod tests {
             .await
             .expect("streamed body over the limit still returns status");
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(streamed, [] as [u8; 0]);
+        assert_eq!(streamed, None);
     }
 
     #[tokio::test]
@@ -714,7 +721,7 @@ mod tests {
         .expect("stalled body respects the attempt deadline")
         .expect("the received status survives the stall");
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, b"");
+        assert_eq!(body, None);
 
         // A complete JSON document is kept even when the connection then stalls.
         let addr = serve_and_stall(
@@ -726,7 +733,7 @@ mod tests {
             .await
             .expect("complete JSON before the stall comes back");
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, br#"{"ok":true}"#);
+        assert_eq!(body.as_deref(), Some(&br#"{"ok":true}"#[..]));
     }
 
     #[tokio::test]
@@ -747,13 +754,13 @@ mod tests {
             "the deadline held"
         );
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(body, b"", "a partial body is not passed on");
+        assert_eq!(body, None, "a partial body is not passed on");
         let webhook = Destination::Webhook {
             url: format!("http://{addr}/"),
             secret: String::new(),
         };
         assert_eq!(
-            webhook.interpret(status, &headers, &body),
+            outcome(&webhook, status, &headers, body),
             Outcome::Retry {
                 after: Some(Duration::from_secs(600)),
                 reason: "the service is rate limiting notifications",
@@ -775,13 +782,13 @@ mod tests {
         )
         .await
         .expect("a cut-short 429 still comes back");
-        assert_eq!(body, b"");
+        assert_eq!(body, None);
         let webhook = Destination::Webhook {
             url: "http://127.0.0.1/".into(),
             secret: String::new(),
         };
         assert_eq!(
-            webhook.interpret(status, &headers, &body),
+            outcome(&webhook, status, &headers, body.clone()),
             Outcome::Retry {
                 after: Some(Duration::from_secs(600)),
                 reason: "the service is rate limiting notifications",
@@ -799,7 +806,7 @@ mod tests {
             user_key: "u".repeat(30),
         };
         assert_eq!(
-            pushover.interpret(status, &headers, &body),
+            outcome(&pushover, status, &headers, body.clone()),
             Outcome::Paused {
                 resume: Resume::OnChange,
                 reason: "pushover rejected the application token or user key",
@@ -813,27 +820,31 @@ mod tests {
         .await
         .expect("a 429 with complete JSON comes back");
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(body, br#"{"retry_after":12.5}"#);
+        assert_eq!(body.as_deref(), Some(&br#"{"retry_after":12.5}"#[..]));
         let (status, _, body) = send("HTTP/1.1 200 OK\r\ncontent-length: 64\r\n\r\n{\"ok\":true}")
             .await
             .expect("a 200 with complete JSON comes back");
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, br#"{"ok":true}"#);
+        assert_eq!(body.as_deref(), Some(&br#"{"ok":true}"#[..]));
 
-        // A webhook has already accepted this POST. Pushover needs a receipt.
+        // A webhook has already accepted this POST. Pushover's receipt is unread, so
+        // the notice may have been delivered.
         let (status, headers, body) =
             send("HTTP/1.1 200 OK\r\ncontent-length: 64\r\n\r\n{\"ok\":tr")
                 .await
                 .expect("a cut-short 200 still carries its status");
-        assert_eq!(body, b"");
+        assert_eq!(body, None);
         assert_eq!(
-            webhook.interpret(status, &headers, &body),
+            outcome(&webhook, status, &headers, body.clone()),
             Outcome::Accepted
         );
-        assert!(matches!(
-            pushover.interpret(status, &headers, &body),
-            Outcome::Rejected { .. }
-        ));
+        assert_eq!(
+            outcome(&pushover, status, &headers, body),
+            Outcome::Unconfirmed {
+                reason: "the service accepted the request, but its reply could not be read; \
+                         the notification may have been delivered",
+            }
+        );
     }
 
     #[tokio::test]

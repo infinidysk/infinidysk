@@ -263,10 +263,13 @@ pub(super) async fn write_settings(
         )
         .await?;
     store.save(settings).await?;
-    store.generate_missing_secrets().await?;
+    // The save is committed: apply it even if a missing key cannot be generated, so
+    // running services (notification workers among them) match what is stored.
+    let generated = store.generate_missing_secrets().await;
     if let Err(error) = admin.live.apply(store.settings()).await {
         return Err(Fail::Bad(format!("saved, but could not apply: {error:#}")));
     }
+    generated?;
     drop(pins);
     let view = view(admin, &store);
     drop(store);
