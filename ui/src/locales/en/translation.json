@@ -1086,6 +1086,15 @@
         "tip": "Runs in every window once at least 25% and 100 MB of a database file can be reclaimed; Run now reclaims any amount. It covers the library database and the metrics store, and skips a file when its disk lacks room for twice its size or the temp folder lacks room for its size. It waits while imports run, and writes wait while it runs. A PostgreSQL database is skipped; PostgreSQL reclaims space itself.",
         "title": "Compact database"
       },
+      "fetch_recovery_data": {
+        "about": "About Fetch recovery data",
+        "blurb": "Downloads extra PAR2 recovery data from Usenet and keeps it in your repair bucket for later repairs. It repairs nothing itself.",
+        "confirm": "Downloads PAR2 recovery data from your Usenet providers into your repair bucket until the budget runs out. Imports, playback and repairs go first. Cancel stops it, and what it already saved stays.",
+        "run_now": "Fetch recovery data now?",
+        "schedule": "Run daily: Fetch recovery data",
+        "tip": "An experiment. It needs PAR2 repair, a tested repair bucket, Save recovery data and a download budget. For each PAR2 set it keeps a verified set index and up to 16 recovery packets, so a later repair still has recovery data after the posted PAR2 files expire. It visits new imports first, then continues through older ones where the last run stopped. It skips sets that are ambiguous, incomplete or too large, and sets without slice checksums; a skipped source is not a failed import. A run stops at its download budget, on Cancel or at the window end, and keeps what it saved. NZB discovery and retries count toward the budget, so provider downloads can exceed the estimate. Saved packets can help with scattered damage later, but they cannot bring back a whole expired post or guarantee that a file stays repairable. A dry run reads only the local catalog and downloads nothing.",
+        "title": "Fetch recovery data"
+      },
       "remove_dead_links": {
         "about": "About Remove dead links",
         "blurb": "Removes library symlinks and STRM files whose file is gone, and has the Arr search again.",
@@ -1120,6 +1129,54 @@
       "held": "Waiting for review",
       "interrupted": "Window ended",
       "stopped": "Stopped"
+    },
+    "recovery": {
+      "budget": "Download budget per run (MB)",
+      "budget_hint": "Set at least 36 MB to allow one large article. Set 0 to turn off downloads. Discovery and retries count toward the budget.",
+      "dry_run_first": "Run a dry run first to see the estimate",
+      "estimate": {
+        "no_sized_packets": "No recovery packets of known size are wanted.",
+        "no_sources": "No NZB sources to look at.",
+        "packets_one": "About {{count, number}} recovery packet ({{size}}) is still wanted.",
+        "packets_other": "About {{count, number}} recovery packets ({{size}}) are still wanted.",
+        "sets_one": "{{count, number}} known PAR2 set: {{complete, number}} complete, {{unindexed, number}} without a saved index.",
+        "sets_other": "{{count, number}} known PAR2 sets: {{complete, number}} complete, {{unindexed, number}} without a saved index.",
+        "sources_one": "Of {{count, number}} NZB source, {{covered, number}} have an index and 16 recovery packets for every set.",
+        "sources_other": "Of {{count, number}} NZB sources, {{covered, number}} have an index and 16 recovery packets for every set.",
+        "uncertain": "Provider downloads can be higher: NZB discovery, retries and article framing count too. Packet counts cannot tell whether a file will stay repairable.",
+        "unknown_sources_one": "{{count, number}} source has no known PAR2 sets yet: a run reads its NZB first, so it is not in this estimate.",
+        "unknown_sources_other": "{{count, number}} sources have no known PAR2 sets yet: a run reads their NZBs first, so they are not in this estimate.",
+        "unsized_one": "{{count, number}} more packet {{in_sets}} has an unknown size.",
+        "unsized_other": "{{count, number}} more packets {{in_sets}} have an unknown size.",
+        "unsized_in_sets_one": "in {{count, number}} set without an index",
+        "unsized_in_sets_other": "in {{count, number}} sets without an index"
+      },
+      "note": {
+        "budget": "Each run has a {{size}} budget for estimated Usenet traffic. An interrupted transfer can use the full allowance for one article. Your provider may measure traffic differently.",
+        "costs": "Downloads count toward your provider quotas, and saved packets add to what your bucket provider bills. Saved recovery data can help a later repair but does not guarantee one.",
+        "estimated": "Estimated {{time}}:",
+        "no_budget": "With a download budget of 0, the job does not run."
+      },
+      "preview_first": "Run a dry run first. It reads only the local catalog, downloads nothing and shows the estimate that Run now and Run daily need.",
+      "run": {
+        "budget_exhausted": "The remaining budget cannot cover another article. The next run resumes here.",
+        "downloaded": "Used {{used}} of the {{budget}} budget.",
+        "partial": "The next run keeps the data already saved.",
+        "saved_indexes_one": "Saved {{count, number}} PAR2 set index.",
+        "saved_indexes_other": "Saved {{count, number}} PAR2 set indexes.",
+        "saved_no_packets": "Saved no recovery packets.",
+        "saved_packets_one": "Saved {{count, number}} recovery packet.",
+        "saved_packets_other": "Saved {{count, number}} recovery packets.",
+        "skipped_one": "Skipped {{count, number}} source: ambiguous, incomplete or too large sets, or sets without slice checksums. Skipping does not fail an import.",
+        "skipped_other": "Skipped {{count, number}} sources: ambiguous, incomplete or too large sets, or sets without slice checksums. Skipping does not fail an import.",
+        "visited_one": "Visited {{count, number}} NZB source out of {{total, number}}.",
+        "visited_other": "Visited {{count, number}} NZB sources out of {{total, number}}."
+      },
+      "schedule": {
+        "confirm": "Run daily",
+        "message": "It runs in each daily window until the budget, the window end or the work runs out. It starts once you save your settings.",
+        "title": "Fetch recovery data daily?"
+      }
     },
     "report": {
       "added": "Added {{time}}",
@@ -1167,6 +1224,10 @@
       "files_other": "{{count, number}} files · {{size}}",
       "links_one": "{{count, number}} link",
       "links_other": "{{count, number}} links",
+      "recovery_estimate_one": "about {{count, number}} packet · {{size}}",
+      "recovery_estimate_other": "about {{count, number}} packets · {{size}}",
+      "recovery_saved_one": "{{count, number}} packet saved · {{size}} of budget used",
+      "recovery_saved_other": "{{count, number}} packets saved · {{size}} of budget used",
       "title": "Recent runs",
       "waiting_one": "{{count, number}} waiting",
       "waiting_other": "{{count, number}} waiting",
@@ -1207,6 +1268,9 @@
         "would_remove_other": "Would remove {{count, number}} dead links."
       },
       "nothing_to_remove": "Nothing to remove.",
+      "recovery": {
+        "none": "No estimate was recorded."
+      },
       "removed_nothing": "Removed nothing.",
       "safety_check_failed": "A safety check failed.",
       "stopped_early": "The run stopped early:",

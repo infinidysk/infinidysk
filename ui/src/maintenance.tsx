@@ -5,6 +5,7 @@ import type { TFunction } from "i18next";
 import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { api, body, type Schemas } from "./api/client";
+import { recoveryEstimate, recoverySummary } from "./recovery";
 import { ago, bytes, duration, num, pct, seconds, stamp, wallClock } from "./format";
 import type { MessageKey } from "./i18n";
 import type { Settings as Doc } from "./settings";
@@ -16,6 +17,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import {
   ConfirmButton,
+  ConfirmDialog,
   Failure,
   Field,
   InfoTip,
@@ -42,6 +44,7 @@ export const jobTitles: Record<Job, MessageKey> = {
   "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.title",
   "remove-dead-links": "maintenance.jobs.remove_dead_links.title",
   "compact-database": "maintenance.jobs.compact_database.title",
+  "fetch-recovery-data": "maintenance.jobs.fetch_recovery_data.title",
 };
 
 export const jobTips: Record<Job, MessageKey> = {
@@ -50,6 +53,7 @@ export const jobTips: Record<Job, MessageKey> = {
   "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.tip",
   "remove-dead-links": "maintenance.jobs.remove_dead_links.tip",
   "compact-database": "maintenance.jobs.compact_database.tip",
+  "fetch-recovery-data": "maintenance.jobs.fetch_recovery_data.tip",
 };
 
 const jobBlurbs: Record<Job, MessageKey> = {
@@ -58,6 +62,7 @@ const jobBlurbs: Record<Job, MessageKey> = {
   "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.blurb",
   "remove-dead-links": "maintenance.jobs.remove_dead_links.blurb",
   "compact-database": "maintenance.jobs.compact_database.blurb",
+  "fetch-recovery-data": "maintenance.jobs.fetch_recovery_data.blurb",
 };
 
 const jobConfirms: Record<Job, MessageKey> = {
@@ -66,6 +71,7 @@ const jobConfirms: Record<Job, MessageKey> = {
   "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.confirm",
   "remove-dead-links": "maintenance.jobs.remove_dead_links.confirm",
   "compact-database": "maintenance.jobs.compact_database.confirm",
+  "fetch-recovery-data": "maintenance.jobs.fetch_recovery_data.confirm",
 };
 
 const jobAbout: Record<Job, MessageKey> = {
@@ -74,6 +80,7 @@ const jobAbout: Record<Job, MessageKey> = {
   "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.about",
   "remove-dead-links": "maintenance.jobs.remove_dead_links.about",
   "compact-database": "maintenance.jobs.compact_database.about",
+  "fetch-recovery-data": "maintenance.jobs.fetch_recovery_data.about",
 };
 
 /** The name of the Run daily switch: one whole message per job that starts with the visible "Run daily" label. */
@@ -83,6 +90,7 @@ const jobSchedule: Record<Job, MessageKey> = {
   "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.schedule",
   "remove-dead-links": "maintenance.jobs.remove_dead_links.schedule",
   "compact-database": "maintenance.jobs.compact_database.schedule",
+  "fetch-recovery-data": "maintenance.jobs.fetch_recovery_data.schedule",
 };
 
 /** The title of the dialog that asks before Run now; remove unlinked files asks with a typed word instead. */
@@ -91,6 +99,7 @@ const jobRunNow: Record<Exclude<Job, "remove-unlinked">, MessageKey> = {
   "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.run_now",
   "remove-dead-links": "maintenance.jobs.remove_dead_links.run_now",
   "compact-database": "maintenance.jobs.compact_database.run_now",
+  "fetch-recovery-data": "maintenance.jobs.fetch_recovery_data.run_now",
 };
 
 const outcomeLabels: Record<Outcome, MessageKey> = {
@@ -184,6 +193,7 @@ function summary(t: TFunction, r: Report): ReactNode {
       </Fragment>
     ));
   }
+  if (r.job === "fetch-recovery-data") return r.recovery ? recoverySummary(t, r, r.recovery) : t("maintenance.summary.recovery.none");
   const sentences: string[] = [];
   if (r.job === "remove-unread-downloads") {
     if (r.dry_run) {
@@ -250,6 +260,7 @@ export function MaintenancePanel({
   locked,
   invalid,
   unreadScopeDirty,
+  recoveryBudgetDirty,
   onChange,
 }: {
   value: Doc["maintenance"];
@@ -258,6 +269,8 @@ export function MaintenancePanel({
   invalid: (path: string) => string | undefined;
   /** The draft changes which downloads remove unread downloads may delete. */
   unreadScopeDirty: boolean;
+  /** The draft changes how much fetch recovery data may download per run. */
+  recoveryBudgetDirty: boolean;
   onChange: (value: Doc["maintenance"]) => void;
 }) {
   const { t } = useTranslation();
@@ -312,6 +325,18 @@ export function MaintenancePanel({
               step={i + 1}
               running={view.data?.running ?? null}
               scheduled={j.always_scheduled || value.scheduled.includes(j.job)}
+            />
+          ) : j.job === "fetch-recovery-data" ? (
+            <RecoveryJob
+              key={j.job}
+              job={j}
+              step={i + 1}
+              running={view.data?.running ?? null}
+              value={value}
+              locked={locked}
+              invalid={invalid}
+              unsaved={recoveryBudgetDirty}
+              onChange={onChange}
             />
           ) : (
             <JobCard
@@ -476,6 +501,118 @@ function UnreadScope({
   );
 }
 
+/** What a recovery run would cost and what it cannot promise, for the Run now and Run daily confirmations. */
+function RecoveryNote({ report, budgetMb }: { report: Report | null; budgetMb: number }) {
+  const { t } = useTranslation();
+  const e = report?.recovery;
+  // Inside a dialog description paragraph, so each part is a block span rather than a paragraph.
+  return (
+    <>
+      {report && e && (
+        <span className="text-foreground mt-2 block">
+          {[t("maintenance.recovery.note.estimated", { time: ago(report.at_ms) }), ...recoveryEstimate(t, e)].join(" ")}
+        </span>
+      )}
+      <span className="mt-2 block">
+        {budgetMb > 0
+          ? t("maintenance.recovery.note.budget", { size: bytes(budgetMb * 1_000_000) })
+          : t("maintenance.recovery.note.no_budget")}
+      </span>
+      <span className="mt-2 block">{t("maintenance.recovery.note.costs")}</span>
+    </>
+  );
+}
+
+/**
+ * Fetch recovery data: its per-run download budget, and confirmations that show the latest estimate before a real
+ * run or a daily schedule. Run now and Run daily wait for an estimate; only an explicit dry run makes one.
+ */
+function RecoveryJob({
+  job,
+  step,
+  running,
+  value,
+  locked,
+  invalid,
+  unsaved,
+  onChange,
+}: {
+  job: Schemas["MaintenanceJobView"];
+  step: number;
+  running: Schemas["LiveMaintenance"] | null;
+  value: Doc["maintenance"];
+  locked: (path: string) => boolean;
+  invalid: (path: string) => string | undefined;
+  /** The draft changes the download budget, which runs read from saved settings. */
+  unsaved: boolean;
+  onChange: (value: Doc["maintenance"]) => void;
+}) {
+  const { t } = useTranslation();
+  const [asking, setAsking] = useState(false);
+  const estimated = !!job.report?.recovery;
+  const budgetLocked = locked("maintenance.recovery_download_mb");
+  const schedule = (on: boolean) =>
+    onChange({ ...value, scheduled: on ? [...value.scheduled, job.job] : value.scheduled.filter((s) => s !== job.job) });
+  const note = <RecoveryNote report={job.report ?? null} budgetMb={value.recovery_download_mb} />;
+  return (
+    <>
+      <JobCard
+        job={job}
+        step={step}
+        running={running}
+        scheduled={job.always_scheduled || value.scheduled.includes(job.job)}
+        locked={locked("maintenance.scheduled")}
+        unsaved={unsaved}
+        runWaits={estimated ? undefined : t("maintenance.recovery.dry_run_first")}
+        confirmNote={note}
+        onScheduled={(on) => (on ? setAsking(true) : schedule(false))}
+      >
+        <div className="space-y-4 border-t px-4 py-3">
+          <Field
+            id="recovery-budget"
+            layout="row"
+            label={
+              <>
+                {t("maintenance.recovery.budget")}
+                <Locked locked={budgetLocked} />
+              </>
+            }
+            hint={t("maintenance.recovery.budget_hint")}
+            error={invalid("maintenance.recovery_download_mb")}
+          >
+            <Input
+              id="recovery-budget"
+              type="number"
+              min={0}
+              max={4294967295}
+              step={1}
+              required
+              disabled={budgetLocked}
+              value={value.recovery_download_mb}
+              onChange={(e) => onChange({ ...value, recovery_download_mb: Number(e.target.value) })}
+            />
+          </Field>
+          {!estimated && !job.unavailable_reason && <p className="text-muted-foreground text-xs">{t("maintenance.recovery.preview_first")}</p>}
+        </div>
+      </JobCard>
+      <ConfirmDialog
+        open={asking}
+        onOpenChange={setAsking}
+        variant="default"
+        title={t("maintenance.recovery.schedule.title")}
+        message={
+          <>
+            {t("maintenance.recovery.schedule.message")}
+            {note}
+          </>
+        }
+        confirm={t("maintenance.recovery.schedule.confirm")}
+        onConfirm={() => schedule(true)}
+      />
+    </>
+  );
+}
+
 function StepNumber({ step }: { step: number }) {
   return (
     <span className="bg-muted text-muted-foreground mr-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded text-xs tabular-nums">
@@ -491,6 +628,7 @@ export function JobCard({
   scheduled,
   locked,
   unsaved,
+  runWaits,
   confirmNote,
   onScheduled,
   children,
@@ -503,6 +641,8 @@ export function JobCard({
   locked: boolean;
   /** Its commands wait though it could run: they run with saved settings, and the draft changes them. */
   unsaved?: boolean;
+  /** Why Run now and turning on Run daily wait, though a dry run can go ahead, such as an estimate it needs first. */
+  runWaits?: string;
   /** Added to the Run now confirmation, such as what a backup would download first. */
   confirmNote?: ReactNode;
   onScheduled: (on: boolean) => void;
@@ -527,6 +667,7 @@ export function JobCard({
   const busy = !!running || start.isPending;
   const id = `job-${job.job}`;
   const waits = job.unavailable_reason ?? (unsaved ? t("maintenance.job.save_first") : undefined);
+  const runWait = waits ?? runWaits;
 
   return (
     <div className="bg-card rounded-lg border">
@@ -545,7 +686,7 @@ export function JobCard({
           <label htmlFor={id} className="text-muted-foreground flex shrink-0 items-center gap-2 text-xs">
             {t("maintenance.schedule.toggle")}
             {/* Every job has this switch, so its name says which job runs daily. */}
-            <Switch id={id} aria-label={t(jobSchedule[job.job])} checked={scheduled} disabled={locked || (!!job.unavailable_reason && !scheduled)} onCheckedChange={onScheduled} />
+            <Switch id={id} aria-label={t(jobSchedule[job.job])} checked={scheduled} disabled={locked || ((!!job.unavailable_reason || !!runWaits) && !scheduled)} onCheckedChange={onScheduled} />
           </label>
         )}
       </div>
@@ -622,9 +763,9 @@ export function JobCard({
                   </Button>
                 </span>
               )}
-              {busy || waits ? (
+              {busy || runWait ? (
                 // A disabled button gets no hover, so the reason sits on its wrapper.
-                <span title={waits ?? t("maintenance.job.another_running")}>
+                <span title={waits ?? (busy ? t("maintenance.job.another_running") : runWaits)}>
                   <Button type="button" variant="outline" size="sm" disabled>
                     {t("maintenance.job.run_now")}
                   </Button>
@@ -842,6 +983,10 @@ function amount(t: TFunction, run: Schemas["MaintenanceRun"]): string {
     run.job === "remove-unlinked" && !run.dry_run && run.outcome !== "held" && run.deferred
       ? t("maintenance.runs.waiting", { count: run.deferred })
       : "";
+  if (run.job === "fetch-recovery-data") {
+    const parts = { count: run.files, size: bytes(run.bytes) };
+    return run.dry_run ? t("maintenance.runs.recovery_estimate", parts) : t("maintenance.runs.recovery_saved", parts);
+  }
   if (!run.files) return waiting;
   const size = bytes(run.bytes);
   if (run.job === "backup-database") return t("maintenance.runs.wrote", { size });

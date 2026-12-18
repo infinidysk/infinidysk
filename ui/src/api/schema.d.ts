@@ -3807,6 +3807,12 @@ export interface components {
              */
             backup: components["schemas"]["BackupSettings"];
             /**
+             * Format: int32
+             * @description Optional collection only. A zero allowance prevents new Usenet downloads.
+             * @default 0
+             */
+            recovery_download_mb: number;
+            /**
              * @description Jobs that run in the window, once each per window.
              * @default [
              *       "remove-dead-links"
@@ -3869,7 +3875,7 @@ export interface components {
          * @description A maintenance job, in the order the window runs them.
          * @enum {string}
          */
-        MaintenanceJob: "backup-database" | "remove-unlinked" | "remove-unread-downloads" | "remove-dead-links" | "compact-database";
+        MaintenanceJob: "backup-database" | "remove-unlinked" | "remove-unread-downloads" | "remove-dead-links" | "compact-database" | "fetch-recovery-data";
         MaintenanceJobView: {
             /** @description Runs in every window; `scheduled` cannot be turned off. */
             always_scheduled: boolean;
@@ -3917,6 +3923,7 @@ export interface components {
             outcome: components["schemas"]["RunOutcome"];
             /** @description Why the run stopped, or why a held run waits for review. */
             reason?: string | null;
+            recovery?: components["schemas"]["RecoveryReport"] | null;
             /** Format: int64 */
             removed: number;
             /** Format: int64 */
@@ -3947,7 +3954,7 @@ export interface components {
         MaintenanceRun: {
             /**
              * Format: int64
-             * @description Bytes removed, found or reclaimed, like `files`.
+             * @description Bytes removed, found or reclaimed, or bytes charged to the recovery budget.
              */
             bytes: number;
             /**
@@ -3959,7 +3966,7 @@ export interface components {
             /**
              * Format: int64
              * @description Files removed, or for dry runs and held runs the files found; databases
-             *     compacted for compact database.
+             *     compacted for compact database, or recovery packets for fetch recovery data.
              */
             files: number;
             /** Format: int64 */
@@ -5217,6 +5224,54 @@ export interface components {
              */
             since?: number | null;
         };
+        RecoveryReport: {
+            /**
+             * Format: int64
+             * @description Per-run provider allowance and charges including uncertain transfers.
+             */
+            budget_bytes: number;
+            budget_exhausted: boolean;
+            /** Format: int64 */
+            complete_sets: number;
+            /** Format: int64 */
+            covered_sources: number;
+            /**
+             * Format: int64
+             * @description Packet content, not the cost of discovery and whole article downloads.
+             */
+            packet_bytes: number;
+            /**
+             * Format: int64
+             * @description Missing recovery packets with a known slice size, before the run.
+             */
+            packets: number;
+            /** Format: int64 */
+            saved_indexes: number;
+            /** Format: int64 */
+            saved_packets: number;
+            /** Format: int64 */
+            sets: number;
+            /** Format: int64 */
+            skipped_sources: number;
+            /**
+             * Format: int64
+             * @description Imported sources and sources known to hold the complete target.
+             */
+            sources: number;
+            /** Format: int64 */
+            unindexed_sets: number;
+            /**
+             * Format: int64
+             * @description No complete set list, so these sources have no reliable total.
+             */
+            unknown_inventory_sources: number;
+            /** Format: int64 */
+            unsized_packets: number;
+            /** Format: int64 */
+            unsized_sets: number;
+            /** Format: int64 */
+            used_bytes: number;
+        };
         /**
          * @description A release health asked an Arr to replace. NZBs with its name or any of its articles
          *     fail to import until it expires.
@@ -5708,6 +5763,7 @@ export interface components {
              *         "dir": "",
              *         "keep": 3
              *       },
+             *       "recovery_download_mb": 0,
              *       "scheduled": [
              *         "remove-dead-links"
              *       ],
