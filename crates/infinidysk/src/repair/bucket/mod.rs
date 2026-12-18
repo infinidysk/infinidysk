@@ -18,6 +18,7 @@
 //! - [`Runtime`] decides when the bucket may be used and publishes a [`Session`] for it.
 //! - [`read::Reads`] reads confirmed repair copies back for readers, below the shared
 //!   repair lookup; [`read::fetch_patch`] is the same verified read for background work.
+//! - [`detach`] brings every bucket-only repair back to disk, then clears the binding.
 //!
 //! [`Lane::Playback`] fails fast for reads under a player; [`Lane::Background`] waits
 //! longer and retries more for uploads and checks. Both share one connection pool.
@@ -27,6 +28,7 @@
 
 pub mod api;
 pub(crate) mod copy;
+pub mod detach;
 pub mod estimate;
 pub(crate) mod fetch;
 pub mod format;

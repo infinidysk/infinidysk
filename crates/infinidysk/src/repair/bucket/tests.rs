@@ -64,7 +64,7 @@ pub(super) struct Fake {
     cond: Mutex<Cond>,
     pub(super) absent: Mutex<Absent>,
     faults: Mutex<VecDeque<Fault>>,
-    delay: Mutex<Duration>,
+    pub(super) delay: Mutex<Duration>,
     seen: Mutex<Vec<Seen>>,
 }
 

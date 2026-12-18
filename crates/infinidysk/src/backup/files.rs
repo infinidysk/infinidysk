@@ -325,12 +325,12 @@ pub(super) const fn reserve(bytes: u64) -> u64 {
 }
 
 /// `12.3 GB`, decimal.
-pub(super) fn gb(bytes: u64) -> String {
+pub(crate) fn gb(bytes: u64) -> String {
     format!("{}.{} GB", bytes / GB, bytes % GB / (GB / 10))
 }
 
 /// `Err` says how much `place` has and needs. `bytes` excludes the reserve.
-pub(super) fn room(free: Option<u64>, bytes: u64, place: &str, advice: &str) -> Result<(), String> {
+pub(crate) fn room(free: Option<u64>, bytes: u64, place: &str, advice: &str) -> Result<(), String> {
     let reserve = reserve(bytes);
     let need = bytes.saturating_add(reserve);
     match free {
@@ -350,7 +350,7 @@ pub(super) fn room(free: Option<u64>, bytes: u64, place: &str, advice: &str) -> 
 }
 
 /// Upper bound of the space one repair file wastes in its last filesystem block.
-const BLOCK_BYTES: u64 = 4096;
+pub(crate) const BLOCK_BYTES: u64 = 4096;
 
 /// Space a restore takes beyond what is on disk now. The database a restore replaces is
 /// renamed to the undo copy, so it takes no new space.
@@ -376,14 +376,14 @@ impl RestoreNeed {
 
 /// A folder's free space and the device it is on; `None` when unreadable.
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Volume {
+pub(crate) struct Volume {
     pub free: Option<u64>,
     pub device: Option<u64>,
 }
 
 impl Volume {
     /// `dir` or its nearest existing ancestor.
-    pub(super) fn of(dir: &Path) -> Self {
+    pub(crate) fn of(dir: &Path) -> Self {
         use std::os::unix::fs::MetadataExt as _;
         Self {
             free: infinidysk_stream::free_space(dir),
@@ -437,7 +437,7 @@ pub(super) fn restore_room(
 }
 
 const DB_ADVICE: &str = "Delete the undo copy or free some space.";
-const REPAIR_ADVICE: &str = "Free some space on its disk.";
+pub(crate) const REPAIR_ADVICE: &str = "Free some space on its disk.";
 
 /// Backups to delete so `keep` scheduled and manual ones remain: unpinned, kind
 /// `scheduled` or `manual`, not incomplete, past the newest `keep` by `created_ms`.

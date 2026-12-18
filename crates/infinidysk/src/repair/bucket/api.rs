@@ -23,15 +23,18 @@ pub struct BucketStatus {
     read_problem: Option<Problem>,
     /// Since this client connected. Independent of the provider statistics window.
     transfers: Option<super::transport::Transfers>,
+    /// The running or last detach since startup.
+    detach: Option<super::detach::Progress>,
 }
 
-fn status(repairs: &crate::repair::Repairs) -> BucketStatus {
+pub(super) fn status(repairs: &crate::repair::Repairs) -> BucketStatus {
     let session = repairs.bucket_session();
     BucketStatus {
         connection: repairs.bucket().state(),
         read_problem: session.as_ref().and_then(|s| s.reads.problem()),
         needs_write_test: session.as_ref().is_some_and(|s| s.tested_mode.is_none()),
         transfers: session.map(|s| s.client.transfers()),
+        detach: repairs.bucket().detach_progress(),
     }
 }
 

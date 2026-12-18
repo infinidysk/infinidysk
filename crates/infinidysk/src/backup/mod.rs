@@ -23,7 +23,10 @@ pub mod api;
 pub mod boot;
 mod files;
 
-use files::{Entry, Manifest, Part, RestoreNeed, Volume};
+/// The restore's space rules, shared with a repair bucket detach.
+pub(crate) use files::{BLOCK_BYTES, REPAIR_ADVICE, Volume, gb, room};
+
+use files::{Entry, Manifest, Part, RestoreNeed};
 pub use files::{Kind, LegacyView};
 
 const STALE_AFTER_MS: i64 = 3 * DAY_MS;

@@ -16,12 +16,15 @@
 //!   leave the binding as it is and the bucket unavailable.
 //! - Network I/O never runs under the settings lock or `Repairs::lifecycle`. Commits take
 //!   the lifecycle lock, so they never interleave with staging.
+//! - A detach ([`super::detach`]) pauses uploads, blocks their resume while it brings
+//!   repairs back, and clears the binding. It also forgets the last connection test, so
+//!   only a new test and save binds a bucket again.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use infinidysk_db::Db;
-use infinidysk_db::repair_bucket::{Binding, Mode};
+use infinidysk_db::repair_bucket::{Binding, Detach, Mode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{Semaphore, watch};
@@ -130,6 +133,8 @@ struct Shared {
     /// The running reconnection, cancelled when another change starts.
     reconnect: Option<CancellationToken>,
     save_recovery: bool,
+    /// The running or last detach of this process, for status.
+    detach: Option<super::detach::Progress>,
 }
 
 pub(crate) struct Runtime {
@@ -242,6 +247,7 @@ impl Runtime {
                 root: CancellationToken::new(),
                 reconnect: None,
                 save_recovery: false,
+                detach: None,
             }),
             transition: tokio::sync::Mutex::new(()),
             background: Arc::new(Semaphore::new(1)),
@@ -292,8 +298,11 @@ impl Runtime {
         shared.state = next;
     }
 
-    /// Replaces the session and cancels the old one's I/O.
-    pub(super) fn publish(&self, binding: Option<(Binding, Bucket, Option<WriteMode>)>) {
+    /// Replaces the session and cancels the old one's I/O. Returns the new session.
+    pub(super) fn publish(
+        &self,
+        binding: Option<(Binding, Bucket, Option<WriteMode>)>,
+    ) -> Option<Arc<Session>> {
         let mut shared = self.shared();
         shared.epoch += 1;
         let next = binding.map(|(binding, client, write_mode)| {
@@ -314,9 +323,10 @@ impl Runtime {
             })
         });
         drop(shared);
-        if let Some(old) = self.session.send_replace(next) {
+        if let Some(old) = self.session.send_replace(next.clone()) {
             old.cancel.cancel();
         }
+        next
     }
 
     /// Records a passed connection test of `settings` at settings `revision`. Only the
@@ -698,6 +708,12 @@ impl Runtime {
     pub(crate) async fn set_uploads(&self, on: bool) -> Result<(), Fail> {
         let not_ready = || Fail::Conflict("The bucket is not connected.".into());
         let _transition = self.transition.lock().await;
+        if on && self.detaching() {
+            return Err(Fail::Conflict(
+                "Repairs are coming back from the bucket for a detach. Uploads stay paused until it ends."
+                    .into(),
+            ));
+        }
         let session = self.session().ok_or_else(not_ready)?;
         if on && session.tested_mode.is_none() {
             return Err(Fail::Conflict(
@@ -723,4 +739,103 @@ impl Runtime {
         self.set_state(State::Ready { uploads: on });
         Ok(())
     }
+
+    /// Takes the settings-transition and lifecycle locks, in the order every commit
+    /// takes them. Never hold it across network I/O.
+    pub(super) async fn hold(&self) -> Hold<'_> {
+        let transition = self.transition.lock().await;
+        let lifecycle = self.lifecycle.lock().await;
+        Hold {
+            _transition: transition,
+            _lifecycle: lifecycle,
+        }
+    }
+
+    pub(super) fn detach_progress(&self) -> Option<super::detach::Progress> {
+        self.shared().detach.clone()
+    }
+
+    pub(super) fn set_detach(&self, progress: super::detach::Progress) {
+        self.shared().detach = Some(progress);
+    }
+
+    pub(super) fn update_detach(&self, change: impl FnOnce(&mut super::detach::Progress)) {
+        if let Some(progress) = self.shared().detach.as_mut() {
+            change(progress);
+        }
+    }
+
+    /// A detach is bringing repairs back: uploads may not resume.
+    pub(super) fn detaching(&self) -> bool {
+        self.shared()
+            .detach
+            .as_ref()
+            .is_some_and(super::detach::Progress::running)
+    }
+
+    /// Pauses uploads, eviction and collection for a detach and returns the session to
+    /// read with. Reads go on. Saved with the binding, so a restart stays paused.
+    pub(super) async fn pause_for_detach(&self, _hold: &Hold<'_>) -> Result<Arc<Session>, Fail> {
+        let not_ready = || Fail::Conflict("The bucket is not connected.".into());
+        let session = self.session().ok_or_else(not_ready)?;
+        if session.binding.mode == Mode::Paused {
+            return Ok(session);
+        }
+        let binding = self
+            .db
+            .revise_repair_bucket(&session.binding, Mode::Paused)
+            .await
+            .map_err(|e| not_saved(&e))?
+            .ok_or_else(|| Fail::Conflict("The bucket changed; try again.".into()))?;
+        let paused = self
+            .publish(Some((binding, session.client.clone(), session.tested_mode)))
+            .ok_or_else(not_ready)?;
+        self.set_state(State::Ready { uploads: false });
+        Ok(paused)
+    }
+
+    /// Clears `expected` once no repair is kept only in the bucket. Ends every session
+    /// and reconnection and forgets the last connection test, so only a new test and save
+    /// can bind a bucket again. Saved references and bucket objects stay.
+    pub(super) async fn detach(
+        &self,
+        _hold: &Hold<'_>,
+        expected: &Binding,
+    ) -> Result<Detach, infinidysk_db::Error> {
+        let detached = self.db.detach_repair_bucket(expected).await?;
+        if detached != Detach::Detached {
+            return Ok(detached);
+        }
+        {
+            let mut shared = self.shared();
+            if let Some(token) = shared.reconnect.take() {
+                token.cancel();
+            }
+            shared.tested = None;
+        }
+        self.publish(None);
+        // Off stays off; anything else had the bucket on in settings.
+        let next = match self.state() {
+            State::Off { .. } => State::Off { bound: false },
+            State::Disabled => State::Disabled,
+            _ => State::Unbound,
+        };
+        self.set_state(next);
+        tracing::info!("repair bucket detached; its objects stay in the bucket");
+        Ok(detached)
+    }
+
+    /// Publishes a session for `binding` through `client`, as a reconnection would.
+    #[cfg(test)]
+    pub(super) fn connect_for_test(&self, binding: Binding, client: Bucket, mode: WriteMode) {
+        let uploads = binding.mode == Mode::Active;
+        self.publish(Some((binding, client, Some(mode))));
+        self.set_state(State::Ready { uploads });
+    }
+}
+
+/// Both locks of a commit; see [`Runtime::hold`].
+pub(super) struct Hold<'a> {
+    _transition: tokio::sync::MutexGuard<'a, ()>,
+    _lifecycle: tokio::sync::MutexGuard<'a, Option<infinidysk_db::repair_jobs::Claim>>,
 }
