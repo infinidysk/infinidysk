@@ -643,25 +643,30 @@ async fn indexes_and_recovery_need_a_live_source_and_stay_bounded() {
                 .await
                 .unwrap()
         );
-        assert_eq!(
-            db.save_bucket_recovery(&moved, &source, SET, SLICE, 0, &recovery(30), 9)
+        // One repeated exponent and 15 new ones leave 31 rows across both buckets.
+        for n in 0..16 {
+            assert_eq!(
+                db.save_bucket_recovery(
+                    &moved,
+                    &source,
+                    SET,
+                    SLICE,
+                    u32::from(n) * 100,
+                    &recovery(30 + n),
+                    9
+                )
                 .await
                 .unwrap(),
-            RecoverySaved::Saved
-        );
+                RecoverySaved::Saved
+            );
+        }
         let sets = db
             .bucket_sets(source.nzb(), source.generation())
             .await
             .unwrap();
         assert_eq!((sets[0].destination, &sets[0].index), (B, &index_b));
-        assert_eq!(
-            sets[0]
-                .recovery
-                .iter()
-                .filter(|r| r.destination == A)
-                .count(),
-            15
-        );
+        assert_eq!(sets[0].recovery.len(), 16);
+        assert!(sets[0].recovery.iter().all(|r| r.destination == B));
         let summary = db.bucket_summary().await.unwrap();
         assert_eq!(
             (
@@ -669,7 +674,7 @@ async fn indexes_and_recovery_need_a_live_source_and_stay_bounded() {
                 summary.recovery.objects,
                 summary.elsewhere
             ),
-            (1, 1, 15)
+            (1, 16, 15)
         );
         assert_eq!(summary.last_verified_at, Some(9));
         f.close().await;

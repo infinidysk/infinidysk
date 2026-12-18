@@ -161,7 +161,7 @@ pub struct SavedSet {
     pub destination: [u8; 32],
     pub index: Object,
     pub verified_at: i64,
-    /// By exponent. Rows may sit at an earlier destination.
+    /// Packets at the index's destination, ordered by exponent.
     pub recovery: Vec<SavedRecovery>,
 }
 
@@ -888,6 +888,7 @@ impl Db {
             let packets = sqlx::query_as(
                 "SELECT r.set_ref, r.exponent, r.destination, r.object_key, r.sha256, r.encoded_bytes, \
                  r.verified_at FROM repair_bucket_recovery r JOIN repair_bucket_sets s ON s.id = r.set_ref \
+                 AND s.destination = r.destination \
                  JOIN blobs b ON b.id = s.nzb_blob AND b.generation = s.generation \
                  WHERE s.nzb_blob = $1 AND s.generation = $2 ORDER BY r.set_ref, r.exponent LIMIT $3")
                 .bind(nzb.0).bind(generation)
