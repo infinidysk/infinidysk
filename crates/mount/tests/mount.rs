@@ -702,3 +702,177 @@ async fn restart_waits_for_a_live_mount_then_clears_it_with_a_directory_still_op
     db.close().await;
     std::fs::remove_dir(mount).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs /dev/fuse"]
+async fn buffered_fuse_reads_never_cache_a_failed_copy_before_crc() {
+    use infinidysk_stream::Cache;
+    use infinidysk_testkit::{Corpus, Impairment};
+
+    // One 512 KiB segment split across four 128 KiB FUSE READs: without whole-article
+    // mode, the first three READs complete with streamed bytes of the failed copy and
+    // stay in the kernel page cache. A single segment also prevents slow-outlier hedging
+    // from racing the primary copy before its CRC fails at `=yend`.
+    const SEG: usize = 512 * 1024;
+    fn header_line(body: &[u8]) -> &[u8] {
+        body.split(|&b| b == b'\n').next().unwrap()
+    }
+    let corpus = Corpus::generate(1025, 1, SEG);
+    let key = b"pcrc32=";
+    let wire = &corpus.articles[0].wire;
+    let at = wire.windows(key.len()).rposition(|w| w == key).unwrap() + key.len();
+    let good = &wire[at..at + 8];
+    let other = Corpus::generate(7, 1, SEG).articles.remove(0).wire;
+    let other_at = other.windows(key.len()).rposition(|w| w == key).unwrap() + key.len();
+    let mut first = corpus.articles.clone();
+    first[0].wire = [&other[..other_at], good, &other[other_at + 8..]].concat();
+    assert_eq!(
+        header_line(&first[0].wire),
+        header_line(&corpus.articles[0].wire),
+        "bad copy must pass yEnc placement checks and fail only at CRC"
+    );
+
+    // Slow primary (256 KiB/s = 2 s) fails CRC at `=yend`; backup has the checked copy.
+    let slow = Impairment {
+        bandwidth: Some((SEG / 2) as u64),
+        ..Impairment::default()
+    };
+    let primary = LoopbackServer::start_impaired(first, slow).await.unwrap();
+    let backup = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let downloads = Downloads::new(16);
+    let pool_config = PoolConfig {
+        max_connections: 4,
+        pipeline_depth: 4,
+        idle_timeout: Duration::from_secs(5),
+        min_connections: 0,
+    };
+    let pool_for = |server: &LoopbackServer| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        Pool::new(endpoint, pool_config, Arc::clone(&downloads)).unwrap()
+    };
+    let client = Arc::new(Client::new([
+        Provider {
+            pool: pool_for(&primary),
+            key: "primary".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        },
+        Provider {
+            pool: pool_for(&backup),
+            key: "backup".into(),
+            name: String::new(),
+            priority: 1,
+            backbone: None,
+        },
+    ]));
+
+    let tmp = std::env::temp_dir().join(format!("infinidysk-fuse-{}", ItemId::new()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let db = Db::connect(&format!("sqlite:{}", tmp.join("db.sqlite").display()))
+        .await
+        .unwrap();
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let meta = FileMeta::Nzb(NzbFile {
+        segments: Segments {
+            items: corpus
+                .articles
+                .iter()
+                .map(|a| Segment {
+                    id: a.message_id.clone(),
+                    size: u32::try_from(SEG).unwrap(),
+                    fallbacks: Vec::new(),
+                })
+                .collect(),
+            sizes_trusted: true,
+            ..Segments::default()
+        },
+        proof: None,
+    });
+    let mut file = Item::child(&content, "sample.mkv", ItemKind::NzbFile).unwrap();
+    let blob_id = BlobId::new();
+    file.size = Some(meta.size());
+    file.meta_blob = Some(blob_id);
+    let encoded = blob::encode_meta(&meta).unwrap();
+    db.insert(std::slice::from_ref(&file), &[(blob_id, &encoded)])
+        .await
+        .unwrap();
+
+    let mount = tmp.join("mnt");
+    let mount_str = mount.to_str().unwrap().to_owned();
+    let cancel = CancellationToken::new();
+    let (state, mut kernel) = tokio::sync::watch::channel(Err(String::new()));
+    let vfs = Arc::new(
+        Vfs::new(
+            db.clone(),
+            client,
+            Budget::new(4 * SEG),
+            (2 * SEG) as u64,
+            &mount_str,
+        )
+        .with_cache(Arc::new(Cache::new(true, 4 * SEG as u64))),
+    );
+    let task = tokio::spawn(run(
+        vfs,
+        Arc::new(infinidysk_mount::Invalidator::default()),
+        Config {
+            mount_dir: mount.clone(),
+            uid: nix::unistd::geteuid().as_raw(),
+            gid: nix::unistd::getegid().as_raw(),
+            // 128 KiB requests end inside the 512 KiB segment.
+            max_read: 128 * 1024,
+            max_readahead: 128 * 1024,
+            max_background: 16,
+            epoch_times: false,
+        },
+        state,
+        cancel.clone(),
+    ));
+    tokio::time::timeout(Duration::from_secs(10), kernel.wait_for(Result::is_ok))
+        .await
+        .expect("mount starts")
+        .unwrap();
+
+    let expected = corpus.data;
+    let path = mount.join("content/sample.mkv");
+    let checks = tokio::task::spawn_blocking(move || {
+        let read_buffered = || {
+            let mut f = std::fs::File::open(&path).unwrap();
+            let mut out = Vec::with_capacity(expected.len());
+            let mut buf = vec![0u8; 32 * 1024];
+            loop {
+                let n = f.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            out
+        };
+        assert_eq!(read_buffered(), expected, "first buffered open");
+        assert_eq!(read_buffered(), expected, "second buffered open from cache");
+    });
+    let result = tokio::time::timeout(Duration::from_secs(15), checks)
+        .await
+        .expect("buffered FUSE reads finish");
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("mount stops after cancellation")
+        .unwrap();
+    db.close().await;
+    std::fs::remove_dir_all(&tmp).ok();
+    result.unwrap();
+    let id = &corpus.articles[0].message_id;
+    assert_eq!(primary.body_counts().get(id), Some(&1));
+    assert_eq!(backup.body_counts().get(id), Some(&1));
+}

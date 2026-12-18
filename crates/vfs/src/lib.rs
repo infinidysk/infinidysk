@@ -1014,6 +1014,7 @@ impl Vfs {
                     _lease,
                     ..
                 } = self.opening(item).await?;
+                let whole_articles = origin.delivery == Delivery::Fuse;
                 let Some(session) =
                     self.sessions
                         .start(item.id, item.path.clone(), item.size.unwrap_or(0), origin)
@@ -1034,6 +1035,7 @@ impl Vfs {
                         self.gap_tolerance.load(Ordering::Relaxed),
                     )),
                     watch: Some(session.watch()),
+                    whole_articles,
                 }
                 .reader(&meta, source, version)?;
                 Ok(Some(Handle::new(reader, Some(session))))
@@ -1064,6 +1066,7 @@ impl Vfs {
             report: None,
             gaps: None,
             watch: None,
+            whole_articles: true,
         }
         .reader(&meta, source, version)?;
         if let Reader::Live(live) = &mut reader {

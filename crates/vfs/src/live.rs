@@ -34,6 +34,8 @@ pub(crate) struct Opened {
     pub report: Option<FaultReport>,
     pub gaps: Option<(GapEntries, bool)>,
     pub watch: Option<Arc<Watch>>,
+    /// Never serve unverified partial article bytes (used for FUSE page-cached reads).
+    pub whole_articles: bool,
 }
 
 impl Opened {
@@ -80,6 +82,11 @@ impl Opened {
                 .with_item(self.item.id)
         } else {
             reader.into_strict()
+        };
+        let reader = if self.whole_articles {
+            reader.with_whole_articles()
+        } else {
+            reader
         };
         Ok(match &self.watch {
             Some(watch) => reader.with_watch(Arc::clone(watch)),
