@@ -30,6 +30,7 @@
 )]
 
 pub mod api;
+pub(crate) mod copy;
 pub mod format;
 mod probe;
 mod transport;

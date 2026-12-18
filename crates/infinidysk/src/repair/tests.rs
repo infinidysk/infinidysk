@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 
-const DATA: &[u8] = b"repaired article";
+pub(super) const DATA: &[u8] = b"repaired article";
 
 #[tokio::test]
 async fn invalid_descriptor_schedules_a_recheck_without_stopping_startup() {
@@ -1012,16 +1012,16 @@ impl Drop for Scratch {
     }
 }
 
-struct Fixture {
-    root: PathBuf,
-    db: Db,
-    source: Source,
-    patch: Patch,
+pub(super) struct Fixture {
+    pub(super) root: PathBuf,
+    pub(super) db: Db,
+    pub(super) source: Source,
+    pub(super) patch: Patch,
     _scratch: Scratch,
 }
 
 impl Fixture {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         Self::seed(false).await
     }
 
@@ -1116,13 +1116,13 @@ impl Fixture {
         }
     }
 
-    fn client(&self) -> Client {
+    pub(super) fn client(&self) -> Client {
         let client = Client::new([]);
         install(&client, self.db.clone(), self.root.join("repairs"));
         client
     }
 
-    async fn publish(&self) {
+    pub(super) async fn publish(&self) {
         assert!(
             self.db
                 .publish_patches((), &self.source, std::slice::from_ref(&self.patch))
@@ -1132,7 +1132,7 @@ impl Fixture {
     }
 
     /// Closes the database before `Scratch` removes its directory.
-    async fn close(self) {
+    pub(super) async fn close(self) {
         self.db.close().await;
     }
 }

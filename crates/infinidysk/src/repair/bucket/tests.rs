@@ -21,6 +21,8 @@ use super::transport::Put;
 use super::*;
 use crate::config::{Par2Bucket, Secret};
 
+mod copy;
+
 const BUCKET: &str = "repairs";
 
 /// How the server answers `If-None-Match: *` on `PUT`.
