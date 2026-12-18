@@ -757,7 +757,7 @@ async fn buffered_fuse_reads_never_cache_a_failed_copy_before_crc() {
             Duration::from_secs(5),
         )
         .unwrap();
-        Pool::new(endpoint, pool_config.clone(), Arc::clone(&downloads)).unwrap()
+        Pool::new(endpoint, pool_config, Arc::clone(&downloads)).unwrap()
     };
     let client = Arc::new(Client::new([
         Provider {

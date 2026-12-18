@@ -1003,7 +1003,7 @@ async fn fuse_reads_wait_for_whole_articles_while_webdav_streams_partial_bytes()
                 Duration::from_secs(5),
             )
             .unwrap();
-            Pool::new(endpoint, config.clone(), Arc::clone(&downloads)).unwrap()
+            Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap()
         };
         Arc::new(Client::new([
             Provider {

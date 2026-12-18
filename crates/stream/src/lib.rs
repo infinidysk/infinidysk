@@ -500,6 +500,13 @@ impl Partial {
     }
 }
 
+/// Whether a segment's bytes may stream to the reader before its CRC check passes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArticleDelivery {
+    Streamed,
+    Whole,
+}
+
 /// [`AsyncRead`] + [`AsyncSeek`] over a [`Layout`]. Keeps up to `prefetch` segments in
 /// flight ahead of the read position; a seek inside that window keeps them.
 pub struct SegmentReader {
@@ -509,8 +516,8 @@ pub struct SegmentReader {
     prewarm: bool,
     /// Background-priority reads that fail instead of filling, padding or cutting.
     strict: bool,
-    /// Never serve streamed bytes before an article finishes and passes its CRC check.
-    whole_articles: bool,
+    /// Whether segments wait for full CRC verification before any bytes are served.
+    delivery: ArticleDelivery,
     budget: Option<Budget>,
     cache: Option<Arc<Cache>>,
     /// Segments from here on are fetched only when read: the caller's range ends before.
@@ -580,7 +587,7 @@ impl SegmentReader {
             prefetch,
             prewarm: true,
             strict: false,
-            whole_articles: false,
+            delivery: ArticleDelivery::Streamed,
             budget: None,
             cache: None,
             end,
@@ -637,7 +644,7 @@ impl SegmentReader {
     /// bytes, while keeping streaming priority, prewarm, hedging and gap handling.
     #[must_use]
     pub const fn with_whole_articles(mut self) -> Self {
-        self.whole_articles = true;
+        self.delivery = ArticleDelivery::Whole;
         self
     }
 
@@ -1163,7 +1170,7 @@ impl SegmentReader {
         armed: bool,
         previous: Option<Partial>,
     ) -> (Option<Progress>, Option<Partial>) {
-        if self.strict || self.whole_articles {
+        if self.strict || self.delivery == ArticleDelivery::Whole {
             return (None, None);
         }
         if let Some(mut old) = previous.filter(|p| !p.served.is_empty()) {
