@@ -229,6 +229,13 @@ struct Backoff {
 }
 
 impl State {
+    /// A detached test pool never serves playback. Keep its whole budget available
+    /// to the test, including when a connection refusal lowers the limit.
+    fn update_admission(&self, admission: &Downloads, limit: usize, depth: usize) -> bool {
+        let (cap, reserve) = effective_admission(limit, depth);
+        admission.update_limits(cap, if self.detached { 0 } else { reserve })
+    }
+
     fn reserve(&mut self, slots: usize) {
         self.slots += slots;
         self.connecting += slots;
@@ -1171,8 +1178,7 @@ impl Pool {
         let grew = {
             let mut state = self.lock();
             let limit = self.limit(&state);
-            let (cap, reserve) = effective_admission(limit, self.config.pipeline_depth);
-            let grew = self.admission.update_limits(cap, reserve);
+            let grew = state.update_admission(&self.admission, limit, self.config.pipeline_depth);
             if limit >= self.config.max_connections {
                 state.throttle = None;
                 self.throttled.store(false, Ordering::Release);
@@ -2688,9 +2694,12 @@ impl Pool {
                                 state.back_off(started, now, true);
                             }
                             let limit = live.max(1);
-                            let (cap, reserve) = effective_admission(limit, config.pipeline_depth);
                             slot.throttled.store(true, Ordering::Release);
-                            grew = slot.admission.update_limits(cap, reserve);
+                            grew = state.update_admission(
+                                &slot.admission,
+                                limit,
+                                config.pipeline_depth,
+                            );
                             if state
                                 .throttle
                                 .replace((limit, now))
@@ -2819,7 +2828,11 @@ impl Pool {
             min_connections: 0,
         };
         let pool = Self::with_own_downloads(endpoint, config)?;
-        pool.lock().detached = true;
+        {
+            let mut state = pool.lock();
+            state.detached = true;
+            state.update_admission(&pool.admission, max_connections, pipeline_depth);
+        }
         Ok(pool)
     }
 
@@ -3362,8 +3375,7 @@ impl Slot {
             let regrown = state.limit(config.max_connections);
             let open = state.serving();
             let limit = open.max(regrown).min(config.max_connections);
-            let (cap, reserve) = effective_admission(limit, config.pipeline_depth);
-            grew = admission.update_limits(cap, reserve);
+            grew = state.update_admission(&admission, limit, config.pipeline_depth);
             if limit >= config.max_connections {
                 state.throttle = None;
                 throttled.store(false, Ordering::Release);

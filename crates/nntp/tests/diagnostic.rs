@@ -379,7 +379,7 @@ async fn a_detached_target_never_serves_other_requests_and_closes_with_quit() {
     let enabled = LoopbackServer::start(corpus.articles.clone())
         .await
         .unwrap();
-    let disabled = LoopbackServer::start(corpus.articles.clone())
+    let disabled = LoopbackServer::start_limited(corpus.articles.clone(), 4)
         .await
         .unwrap();
     let downloads = Downloads::new(32);
@@ -388,28 +388,30 @@ async fn a_detached_target_never_serves_other_requests_and_closes_with_quit() {
     let detached = || DiagnosticRequest {
         target: DiagnosticTarget::Detached {
             key: "off".to_owned(),
-            endpoint: setup(&disabled, 2, 2).endpoint,
-            max_connections: 2,
+            endpoint: setup(&disabled, 5, 2).endpoint,
+            max_connections: 5,
         },
         ..request("p", 2, &meter)
     };
     let mut diagnostic = client.diagnose(detached()).await.unwrap();
     let opening = diagnostic.open(PLAN).await;
-    assert_eq!((opening.reserved, opening.tested, opening.depth), (0, 2, 2));
+    assert_eq!((opening.reserved, opening.tested, opening.depth), (0, 4, 2));
+    assert!(matches!(opening.limit, LimitEvidence::Explicit(_)));
+    assert_eq!(opening.permit_limit, 8, "no playback reserve after refusal");
     assert_eq!(client.stats().len(), 1, "never published to the client");
-    for (worker, article) in corpus.articles.iter().take(2).enumerate() {
+    for (worker, article) in corpus.articles.iter().enumerate() {
         diagnostic.send(worker, &article.message_id, None).unwrap();
     }
-    for _ in 0..2 {
+    for _ in 0..4 {
         assert!(next(&mut diagnostic).await.result.is_ok());
     }
     let cleanup = diagnostic.finish().await;
     assert_eq!(
         (cleanup.returned, cleanup.closed, cleanup.verified),
-        (0, 2, 2)
+        (0, 4, 4)
     );
-    eventually("both sockets closed", || disabled.open_connections() == 0).await;
-    assert_eq!(disabled.quit_commands(), 2);
+    eventually("all sockets closed", || disabled.open_connections() == 0).await;
+    assert_eq!(disabled.quit_commands(), 4);
     assert_eq!(enabled.open_connections(), 0);
 
     // Dropping the lease must not hide a detached socket with an outstanding reply.

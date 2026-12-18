@@ -120,7 +120,11 @@ impl App {
 
     /// Starts a speed test of `provider`; returns the response code and body.
     async fn start_test(&self, provider: &str) -> (String, Value) {
-        let body = json!({"budget_bytes": TEN_GB, "revision": self.revision().await});
+        self.start_budget(provider, TEN_GB).await
+    }
+
+    async fn start_budget(&self, provider: &str, budget: u64) -> (String, Value) {
+        let body = json!({"budget_bytes": budget, "revision": self.revision().await});
         let path = format!("/api/v1/providers/{provider}/speed-test");
         self.send("POST", &path, &body.to_string()).await
     }
@@ -452,6 +456,142 @@ async fn the_user_settings_changes_and_playback_stop_a_test_and_keep_the_last_sp
         "no stopped test replaces a speed"
     );
     assert_eq!(status["speeds"][DISABLED], Value::Null);
+    app.stop().await;
+}
+
+/// A valid speed for both entries, stored before the app starts; returns it as the
+/// status shows it.
+async fn seed_speeds(db: &std::path::Path) -> Value {
+    let db = infinidysk_db::Db::connect(&format!("sqlite:{}", db.display()))
+        .await
+        .expect("a new database");
+    let speed = json!({"mb_per_s": 12.5, "at": 1});
+    let speeds = json!({ TARGET: speed, DISABLED: speed }).to_string();
+    db.write_config(&[(SPEEDS_KEY, &speeds)], &[])
+        .await
+        .expect("written");
+    db.close().await;
+    speed
+}
+
+/// The failed run's reason, after checking it saved no speed and gave a detail.
+fn failed(job: &Value) -> &str {
+    assert_eq!(job["state"], "failed", "{job}");
+    let run = &job["providers"][0];
+    assert_eq!(run["state"], "failed", "{run}");
+    assert_eq!(run["saved"], false, "{run}");
+    assert_eq!(run["warnings"], json!([]), "{run}");
+    assert!(
+        run["error"]["detail"]
+            .as_str()
+            .is_some_and(|d| !d.is_empty()),
+        "{run}"
+    );
+    run["error"]["reason"].as_str().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_target_without_the_test_articles_fails_before_any_body_and_never_falls_back() {
+    let db = database("missing");
+    let previous = seed_speeds(&db).await;
+    let empty = LoopbackServer::start(Vec::new())
+        .await
+        .expect("the loopback server starts");
+    let fallback = provider(&[]).await;
+    let mut backup = entry(DISABLED, fallback.addr().port(), true);
+    backup["priority"] = json!(1);
+    let app = App::start(
+        db,
+        &json!([entry(TARGET, empty.addr().port(), true), backup]),
+    )
+    .await;
+    app.started(TARGET).await;
+    let job = app.ended().await;
+    assert_eq!(failed(&job), "article_missing", "{job}");
+    assert_eq!(
+        empty.stat_commands(),
+        1,
+        "one STAT finds the corpus missing"
+    );
+    assert_eq!(empty.body_commands(), 0, "no BODY after a missing corpus");
+    assert_eq!(
+        (fallback.stat_commands(), fallback.body_commands()),
+        (0, 0),
+        "a test never falls back to another provider"
+    );
+    let status = app.status().await;
+    assert_eq!(status["speeds"][TARGET], previous);
+    assert_eq!(status["speeds"][DISABLED], previous);
+    app.stop().await;
+}
+
+#[tokio::test]
+async fn a_budget_too_small_to_open_and_close_fails_before_any_dial() {
+    let db = database("tiny");
+    let previous = seed_speeds(&db).await;
+    let off = provider(&[]).await;
+    let app = App::start(db, &json!([entry(DISABLED, off.addr().port(), false)])).await;
+    let (code, body) = app.start_budget(DISABLED, 1).await;
+    assert_eq!(
+        code, "HTTP/1.1 202 Accepted",
+        "a positive budget starts: {body}"
+    );
+    let job = app.ended().await;
+    assert_eq!(failed(&job), "budget", "{job}");
+    assert_eq!(job["budget_bytes"], 1, "{job}");
+    assert_eq!(job["providers"][0]["received_bytes"], 0, "{job}");
+    assert_eq!(
+        (off.peak_connections(), off.logins()),
+        (0, 0),
+        "nothing dials the provider"
+    );
+    assert_eq!(app.status().await["speeds"][DISABLED], previous);
+    app.stop().await;
+}
+
+#[tokio::test]
+async fn an_unconfirmed_goodbye_after_a_valid_window_keeps_the_last_speed() {
+    let db = database("goodbye");
+    let previous = seed_speeds(&db).await;
+    let nntp = provider(&[]).await;
+    nntp.answer_quit(infinidysk_testkit::QuitReply::Status(
+        "400 service discontinued".to_owned(),
+    ));
+    let app = App::start(db, &json!([entry(TARGET, nntp.addr().port(), true)])).await;
+    app.started(TARGET).await;
+    let job = app.ended().await;
+    assert_eq!(job["state"], "done", "{job}");
+    let run = &job["providers"][0];
+    // Only the goodbye keeps this otherwise valid speed from being saved.
+    assert!(run["sample"]["mb_per_s"].as_f64() > Some(0.0), "{run}");
+    let warnings = run["warnings"].as_array().expect("a list");
+    assert!(warnings.contains(&json!("cleanup_unverified")), "{run}");
+    assert!(!warnings.contains(&json!("permits_limited")), "{run}");
+    assert!(!warnings.contains(&json!("single_connection")), "{run}");
+    assert_eq!(run["saved"], false, "{run}");
+    assert!(nntp.quit_commands() > 0, "a test connection said goodbye");
+    let status = app.status().await;
+    assert_eq!(status["speeds"][TARGET], previous, "{status}");
+    app.stop().await;
+}
+
+#[tokio::test]
+async fn a_disabled_entry_measures_at_its_saved_depth_and_saves_its_speed() {
+    let db = database("detached");
+    let previous = seed_speeds(&db).await;
+    let off = provider(&[]).await;
+    let app = App::start(db, &json!([entry(DISABLED, off.addr().port(), false)])).await;
+    app.started(DISABLED).await;
+    let job = app.ended().await;
+    let run = &job["providers"][0];
+    assert_eq!(job["state"], "done", "{job}");
+    assert_eq!(run["reserved_connections"], 0, "{run}");
+    assert_eq!(run["sustained_connections"], 4, "{run}");
+    assert_eq!(run["sample"]["depth"], 2, "{run}");
+    assert_eq!(run["saved"], true, "{run}");
+    let status = app.status().await;
+    assert_ne!(status["speeds"][DISABLED], previous, "{status}");
+    assert_eq!(status["speeds"][DISABLED]["depth"], 2);
     app.stop().await;
 }
 
