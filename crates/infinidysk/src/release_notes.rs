@@ -445,7 +445,7 @@ mod tests {
         let line = "fix it, closes [plain text] [#40](https://example.com/issues/40)";
         let (text, links) = split_closes(line);
         assert_eq!(text, line);
-        assert!(links.is_empty());
+        assert_eq!(links, Vec::new());
         let (text, links) = split_closes("fix it, closes [#40](https://example.com/issues/40)");
         assert_eq!(text, "fix it");
         assert_eq!(links.len(), 1);
