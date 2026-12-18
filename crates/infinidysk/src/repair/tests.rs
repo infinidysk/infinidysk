@@ -939,6 +939,95 @@ async fn database_backup_embeds_verified_patches_and_restores_without_the_origin
 }
 
 #[tokio::test]
+async fn startup_reconciles_bucket_copies_offline_without_resetting_health() {
+    use infinidysk_db::{
+        HealthState, Recheck,
+        repair_bucket::{Mode, Object},
+    };
+    let f = Fixture::new().await;
+    f.publish().await;
+    let db = &f.db;
+    let item = db
+        .item_by_path("/content/source.bin")
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, mut health) = db.health(item.id).await.unwrap().unwrap();
+    health.state = HealthState::Healthy;
+    db.set_health(item.id, &health, Recheck::None)
+        .await
+        .unwrap();
+    let before = db.health(item.id).await.unwrap();
+    let binding = db
+        .bind_repair_bucket([1; 32], "marker/1", [2; 32], Mode::Active, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let work = db
+        .pending_patch_copies(&binding, None, 1, 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let envelope = bucket::format::Envelope::patch(&f.patch, DATA).unwrap();
+    let object = Object {
+        key: envelope.key(),
+        sha256: *envelope.digest(),
+        encoded_bytes: envelope.object_len(),
+    };
+    assert!(db.plan_patch_copy(&binding, &work, &object).await.unwrap());
+    assert!(
+        db.confirm_patch_copy(&binding, &work, &object, 2)
+            .await
+            .unwrap()
+    );
+    // A stop after the commit but before the unlink leaves a verified file.
+    assert!(
+        db.release_patch_copy(&binding, &work, &object, 3)
+            .await
+            .unwrap()
+    );
+    db.revise_repair_bucket(&binding, Mode::Off)
+        .await
+        .unwrap()
+        .unwrap();
+    let client = Client::new([]);
+    let repairs = install(&client, db.clone(), f.root.join("repairs"));
+    let id = f.patch.id;
+    repairs.restore_embedded().await.unwrap();
+    assert!(db.patch_copy(id).await.unwrap().unwrap().on_disk);
+    drop((repairs, client));
+
+    // A moved database may be missing a local copy. On the next startup the
+    // absence is expected. In both cases only the bucket can provide the bytes.
+    let client = Client::new([]);
+    let moved = install(&client, db.clone(), f.root.join("moved"));
+    for _ in 0..2 {
+        moved.restore_embedded().await.unwrap();
+        assert!(!db.patch_copy(id).await.unwrap().unwrap().on_disk);
+        assert_eq!(db.health(item.id).await.unwrap(), before);
+    }
+    // An offline SQLite restore repairs the same record without bucket access.
+    db.set_repair_payload(&f.patch, Some(DATA)).await.unwrap();
+    moved.restore_embedded().await.unwrap();
+    assert!(db.patch_copy(id).await.unwrap().unwrap().on_disk);
+    assert!(db.repair_payload(id).await.unwrap().is_none());
+    assert_eq!(
+        moved
+            .store(u64::MAX)
+            .unwrap()
+            .read(&f.patch)
+            .unwrap()
+            .data
+            .as_ref(),
+        DATA
+    );
+    assert_eq!(db.health(item.id).await.unwrap(), before);
+    drop((moved, client));
+    f.close().await;
+}
+
+#[tokio::test]
 async fn moving_the_database_without_its_repair_directory_requests_a_recheck() {
     use infinidysk_db::{HealthState, Recheck};
 

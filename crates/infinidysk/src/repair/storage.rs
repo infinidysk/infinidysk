@@ -285,24 +285,29 @@ impl Repairs {
     /// Called before delivery starts. Keep embedded bytes until the store is durable.
     pub async fn restore_embedded(self: &Arc<Self>) -> Result<()> {
         let mut after = None;
-        let mut damaged = Vec::new();
+        let mut missing_local = 0_u64;
+        let mut failed_restores = 0_u64;
         loop {
-            let patches = self.db.repair_file_page(after).await?;
+            let patches = self.db.startup_repairs(after).await?;
             if patches.is_empty() {
                 break;
             }
-            for (id, patch) in patches {
+            for entry in patches {
+                let id = entry.id;
                 after = Some(id);
-                let patch = match patch {
+                let patch = match entry.patch {
                     Ok(patch) => patch,
                     Err(error) => {
                         tracing::warn!(patch = %id, reason = %error, "saved repair descriptor is invalid; affected files need a check");
-                        damaged.push(id);
+                        self.db.recheck_missing_repair(id).await?;
                         continue;
                     }
                 };
-                let data = self.db.repair_payload(id).await?;
-                let embedded = data.is_some();
+                let data = if entry.embedded {
+                    self.db.repair_payload(id).await?
+                } else {
+                    None
+                };
                 let repairs = Arc::clone(self);
                 let result = tokio::task::spawn_blocking(move || -> Result<_> {
                     let store = repairs.store(u64::MAX)?;
@@ -314,17 +319,39 @@ impl Repairs {
                 })
                 .await?;
                 match result {
-                    Ok(patch) if embedded => self.db.set_repair_payload(&patch, None).await?,
-                    Ok(_) => {}
+                    Ok(patch) => {
+                        // An interrupted unlink can leave both copies. Restore local
+                        // presence before releasing a backup's last embedded bytes.
+                        if entry.on_disk == Some(false) {
+                            self.db.mark_patch_local(id).await?;
+                        }
+                        if entry.embedded {
+                            self.db.set_repair_payload(&patch, None).await?;
+                        }
+                    }
+                    Err(_) if entry.on_disk.is_some() => {
+                        // Bucket-only rows normally have no file. No startup S3 scan,
+                        // provider recheck or reset of a healthy file on that account.
+                        if entry.on_disk == Some(true) {
+                            self.db.record_missing_local_patch(id).await?;
+                            missing_local += 1;
+                        }
+                        failed_restores += u64::from(entry.embedded);
+                    }
                     Err(error) => {
                         tracing::warn!(reason = %error, "a saved repair is missing or corrupt; affected files need a check");
-                        damaged.push(id);
+                        self.db.recheck_missing_repair(id).await?;
                     }
                 }
             }
         }
-        for id in damaged {
-            self.db.recheck_missing_repair(id).await?;
+        if missing_local > 0 || failed_restores > 0 {
+            tracing::warn!(
+                missing_local,
+                failed_restores,
+                reason = "some local repair files could not be read or restored",
+                "keeping the bucket references and any embedded repair data"
+            );
         }
         Ok(())
     }

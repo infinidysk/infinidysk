@@ -406,6 +406,13 @@ async fn copies_follow_the_binding_and_refuse_stale_writes() {
             Detach::BucketOnly(1)
         );
         assert!(db.mark_patch_local(repair.id).await.unwrap());
+        // A moved catalog lost the local file. Startup restores the dependency
+        // while this bucket is bound, but cannot recreate it after detaching.
+        db.record_missing_local_patch(repair.id).await.unwrap();
+        let page = db.startup_repairs(None).await.unwrap();
+        let row = page.iter().find(|entry| entry.id == repair.id).unwrap();
+        assert_eq!(row.on_disk, Some(false));
+        assert!(db.mark_patch_local(repair.id).await.unwrap());
         assert_eq!(
             db.detach_repair_bucket(&stale).await.unwrap(),
             Detach::Stale
@@ -415,6 +422,8 @@ async fn copies_follow_the_binding_and_refuse_stale_writes() {
             Detach::Detached
         );
         assert_eq!(db.repair_bucket().await.unwrap(), None);
+        db.record_missing_local_patch(repair.id).await.unwrap();
+        assert!(db.patch_copy(repair.id).await.unwrap().unwrap().on_disk);
         assert!(
             !db.confirm_patch_copy(&active, &work, &planned, 70)
                 .await

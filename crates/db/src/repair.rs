@@ -183,6 +183,16 @@ pub(super) struct Row {
     descriptor: Vec<u8>,
 }
 
+/// Startup checks each descriptor independently. Read payloads only for the rows
+/// that actually have them, one at a time, even after a large offline restore.
+pub struct StartupRepair {
+    pub id: infinidysk_core::PatchId,
+    pub patch: Result<Patch, Error>,
+    pub embedded: bool,
+    /// Local presence, only for a verified copy at the bound destination.
+    pub on_disk: Option<bool>,
+}
+
 /// A dropped caller must not cancel a COMMIT that may land without its cache invalidation.
 async fn owned<T>(task: tokio::task::JoinHandle<Result<T, Error>>) -> Result<T, Error> {
     match task.await {
@@ -289,24 +299,41 @@ impl Db {
         &self,
         after: Option<infinidysk_core::PatchId>,
     ) -> Result<Vec<Patch>, Error> {
-        self.repair_file_page(after)
-            .await?
-            .into_iter()
-            .map(|(_, patch)| patch)
-            .collect()
-    }
-
-    pub async fn repair_file_page(
-        &self,
-        after: Option<infinidysk_core::PatchId>,
-    ) -> Result<Vec<(infinidysk_core::PatchId, Result<Patch, Error>)>, Error> {
         let rows: Vec<Row> = on!(self, pool => match after {
             Some(id) => sqlx::query_as(concat!(columns!(), " FROM repair_patches p WHERE p.id > $1 ORDER BY p.id LIMIT 64")).bind(id.0).fetch_all(pool).await?,
             None => sqlx::query_as(concat!(columns!(), " FROM repair_patches p ORDER BY p.id LIMIT 64")).fetch_all(pool).await?,
         });
+        rows.iter().map(decode).collect()
+    }
+
+    pub async fn startup_repairs(
+        &self,
+        after: Option<infinidysk_core::PatchId>,
+    ) -> Result<Vec<StartupRepair>, Error> {
+        #[derive(sqlx::FromRow)]
+        struct Entry {
+            #[sqlx(flatten)]
+            row: Row,
+            embedded: bool,
+            on_disk: Option<bool>,
+        }
+        const PAGE: &str = concat!(
+            columns!(),
+            ", p.backup_payload IS NOT NULL AS embedded, c.on_disk FROM repair_patches p \
+             LEFT JOIN repair_patch_copies c ON c.patch_id = p.id AND c.verified_at IS NOT NULL \
+             AND c.destination = (SELECT destination FROM repair_bucket WHERE id = 1) \
+             WHERE p.id >= $1 AND (p.id > $1 OR $2) ORDER BY p.id LIMIT 64"
+        );
+        let rows: Vec<Entry> = on!(self, pool => sqlx::query_as(PAGE)
+            .bind(after.map_or(Uuid::nil(), |id| id.0)).bind(after.is_none()).fetch_all(pool).await?);
         Ok(rows
             .iter()
-            .map(|row| (infinidysk_core::PatchId(row.id), decode(row)))
+            .map(|entry| StartupRepair {
+                id: infinidysk_core::PatchId(entry.row.id),
+                patch: decode(&entry.row),
+                embedded: entry.embedded,
+                on_disk: entry.on_disk,
+            })
             .collect())
     }
 

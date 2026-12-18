@@ -732,6 +732,16 @@ impl Db {
         Ok(changed > 0)
     }
 
+    /// Startup found no usable file for a verified copy at the bound bucket. This
+    /// only corrects the catalog. Never use it to authorize removing a live file.
+    pub async fn record_missing_local_patch(&self, id: PatchId) -> Result<(), Error> {
+        on!(self, pool => sqlx::query(
+            "UPDATE repair_patch_copies SET on_disk = FALSE WHERE patch_id = $1 AND on_disk \
+             AND verified_at IS NOT NULL AND destination = (SELECT destination FROM repair_bucket WHERE id = 1)")
+            .bind(id.0).execute(pool).await?.rows_affected());
+        Ok(())
+    }
+
     /// The repair's verified bytes are durable on disk again: after a refill, a restore
     /// or a restart that found an interrupted unlink. Needs no binding.
     pub async fn mark_patch_local(&self, id: PatchId) -> Result<bool, Error> {
