@@ -2629,6 +2629,94 @@
       "update_check_hint": "Asks the image registry (<code>ghcr.io</code>) once an hour whether a newer release is out. When off, no request is made and System offers no update.",
       "updates": "Updates"
     },
+    "par2_bucket": {
+      "bucket": "Bucket",
+      "bucket_hint": "A private bucket. Turn on versioning so a replaced object can be recovered.",
+      "connection": "Bucket connection",
+      "endpoint": "Endpoint",
+      "endpoint_hint": "The service’s https:// address, without the bucket or a path. infinidysk connects to it directly, not through the provider proxy, so the service sees this server’s IP address.",
+      "key_id": "Access key ID",
+      "keys": {
+        "clear": "Clear saved keys",
+        "env_moved": "This key comes from an environment variable and only goes to the bucket it was set for. Set the destination variables to point it somewhere new.",
+        "moved": "The bucket destination changed: enter the access key ID and secret again.",
+        "rekeyed": "A new access key ID needs its secret access key entered again."
+      },
+      "keys_hint": "The key needs to read and write objects below the prefix. It needs no permission to list, delete or create buckets.",
+      "not_running": "Bucket access needs the <link>S3-compatible storage experiment</link> and a restart.",
+      "off": {
+        "bucket_only_one": "{{count, number}} repaired articles are kept only in the bucket. infinidysk cannot read them while bucket storage is off. Nothing in the bucket is deleted.",
+        "bucket_only_other": "{{count, number}} repaired articles are kept only in the bucket. infinidysk cannot read them while bucket storage is off. Nothing in the bucket is deleted.",
+        "confirm": "Turn off",
+        "none": "Uploads and bucket reads stop. Every repair is still on disk, and nothing in the bucket is deleted.",
+        "title": "Turn off bucket storage?",
+        "unknown": "Repairs kept only in the bucket cannot be read while bucket storage is off. Nothing in the bucket is deleted."
+      },
+      "on": {
+        "backup": "Each SQLite backup then needs about {{size}} of free space and downloads any repair kept only in the bucket.",
+        "costs": "Storage, old versions, requests, check reads and downloads may cost money with your provider. infinidysk adds no encryption: anyone who can read the bucket can read what it stores. infinidysk never deletes objects in the bucket.",
+        "nothing": "No saved repairs wait to upload.",
+        "unknown": "The upload size could not be estimated.",
+        "upload_one": "Turning this on uploads {{count, number}} saved repaired articles ({{size}}) and reads each back once to check it ({{read}}).",
+        "upload_other": "Turning this on uploads {{count, number}} saved repaired articles ({{size}}) and reads each back once to check it ({{read}}).",
+        "upload_rest_one": "{{count, number}} saved repaired articles are not in the bucket yet. Turning this on uploads them ({{size}}) and reads each back once to check it ({{read}}).",
+        "upload_rest_other": "{{count, number}} saved repaired articles are not in the bucket yet. Turning this on uploads them ({{size}}) and reads each back once to check it ({{read}})."
+      },
+      "path_style": "Path-style addressing",
+      "path_style_hint": "Puts the bucket in the path instead of the host name. Needed for an IP address.",
+      "prefix": "Prefix",
+      "prefix_hint": "The folder for this server’s objects. Give each server its own.",
+      "reconnect": {
+        "button": "Reconnect bucket",
+        "done": "Bucket reconnected",
+        "hint": "The test passed. Reconnect to use the saved settings again."
+      },
+      "recovery": "Save recovery data",
+      "recovery_hint": "Keeps PAR2 recovery data that a repair already read, for damage found after the volumes expire. Downloads nothing extra from Usenet.",
+      "recovery_needs_repair": "Saves nothing until the PAR2 repair experiment is on.",
+      "recovery_needs_store": "Turn on Store repairs in my bucket first.",
+      "region": "Region",
+      "region_hint": "Use us-east-1 or auto when the service has no regions.",
+      "secret": "Secret access key",
+      "state": {
+        "connecting": "Connecting…",
+        "disabled": "Not running",
+        "label": "Bucket access",
+        "mismatch": "Settings point to another bucket",
+        "off": "Off",
+        "off_bound": "Saved repairs in the bucket wait for it to come back.",
+        "paused": "Uploads paused",
+        "ready": "Connected",
+        "reconnect": "Test and reconnect",
+        "unavailable": "Unavailable, retrying",
+        "unbound": "Test the connection and save",
+        "untested": "Uploads wait for a new connection test."
+      },
+      "step": {
+        "absent_read": "Read a missing object",
+        "create_only": "Create-only write",
+        "failed": "Failed · {{time}}",
+        "passed": "Passed · {{time}}",
+        "plain_write": "Plain write",
+        "read_back": "Read back",
+        "repeat_create": "Repeat create-only write"
+      },
+      "store": "Store repairs in my bucket",
+      "store_hint": "Copies verified repairs to your S3-compatible bucket, so they outlive the PAR2 volumes. Imports never wait for an upload.",
+      "test": {
+        "conditional": "The service supports create-only writes, so an upload never replaces an object.",
+        "failed": "Connection failed · {{time}}",
+        "hint": "Writes two small objects under probe/ and reads them back. Saves nothing.",
+        "ignored": "The service ignores create-only writes. infinidysk reads each object before writing it, which is safe only while this prefix has one writer.",
+        "left_one": "The test left {{count, number}} small objects under <code>probe/</code>. A lifecycle rule that expires <code>probe/</code> alone removes them.",
+        "left_other": "The test left {{count, number}} small objects under <code>probe/</code>. A lifecycle rule that expires <code>probe/</code> alone removes them.",
+        "needed": "Test the bucket connection with these settings before you save.",
+        "passed": "Connection works · {{time}}",
+        "rejected": "The service refuses create-only writes. infinidysk reads each object before writing it, which is safe only while this prefix has one writer.",
+        "stale": "Settings were saved since this test. Test again."
+      },
+      "title": "PAR2 bucket"
+    },
     "preview_change": "Preview change",
     "restart": {
       "banner": "Some changes take effect after a restart.",
