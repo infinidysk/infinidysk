@@ -1899,6 +1899,8 @@ fn is_transient(error: &io::Error) -> bool {
                     // A SOCKS5 proxy or the provider behind it may answer on a retry.
                     | Error::Proxy(_)
                     | Error::Tunnel(_)
+                    // Repair storage may be back on the next read; never a gap.
+                    | Error::RepairUnavailable
         )
     })
 }
@@ -2394,6 +2396,8 @@ mod tests {
         ))));
         assert!(is_transient(&wrap(Error::Tunnel(4))));
         assert!(is_transient(&wrap(Error::QuotaExhausted)));
+        assert!(is_transient(&wrap(Error::RepairUnavailable)));
+        assert!(!is_gap(&Error::RepairUnavailable));
         assert!(!is_transient(&wrap(Error::NotFound)));
     }
 
