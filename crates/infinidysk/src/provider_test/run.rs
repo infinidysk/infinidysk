@@ -219,6 +219,7 @@ pub(super) async fn run(admin: Arc<Admin>, job: Arc<Mutex<Job>>, start: Start) {
         job.providers[0].state = job.state;
     }
     let watcher = watch_stops(
+        &admin,
         start.guard.clone(),
         Arc::clone(&stops),
         deadline_rx,
@@ -275,8 +276,11 @@ pub(super) async fn run(admin: Arc<Admin>, job: Arc<Mutex<Job>>, start: Start) {
     job.state = state;
 }
 
-/// Ends with the first stop and records it; `done` ends it quietly.
+/// Ends with the first stop and records it; `done` ends it quietly. Records under the
+/// commit lock, as `DELETE` does, so a stop either lands before [`commit`] checks for
+/// one or finds the job already ended and changes nothing.
 async fn watch_stops(
+    admin: &Admin,
     mut guard: Guard,
     stops: Arc<Stops>,
     mut deadline: watch::Receiver<Option<tokio::time::Instant>>,
@@ -294,8 +298,14 @@ async fn watch_stops(
             changed = deadline.changed(), if armed => armed = changed.is_ok(),
         }
     };
-    stops.stop(why);
-    lock(&job).begin_stop();
+    // Only `DELETE`, which stops the job anyway, or this job's own commit holds the
+    // lock; the lease is over before the commit takes it.
+    let _commit = admin.tests.commit.lock().await;
+    let mut job = lock(&job);
+    if !job.state.ended() {
+        stops.stop(why);
+        job.begin_stop();
+    }
 }
 
 async fn sleep_until(at: Option<tokio::time::Instant>) {
