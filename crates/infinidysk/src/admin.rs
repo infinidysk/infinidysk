@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 use axum::extract::DefaultBodyLimit;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
 use infinidysk_health::Health;
 use infinidysk_nntp::Client;
@@ -165,6 +165,11 @@ pub struct Admin {
         crate::repair::api::delete_par2_repair,
         crate::repair::api::delete_par2_verify,
         crate::repair::api::get_par2_jobs,
+        crate::repair::bucket::api::get_bucket,
+        crate::repair::bucket::api::put_bucket_uploads,
+        crate::repair::bucket::api::post_bucket_check,
+        crate::repair::bucket::detach::post_bucket_detach,
+        crate::repair::bucket::estimate::get_bucket_estimate,
         crate::repair::api::delete_par2_job,
         files::post_analyze,
         files::get_nzb,
@@ -359,6 +364,26 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
         .route(
             "/api/v1/health/par2",
             get(crate::repair::api::get_par2_jobs),
+        )
+        .route(
+            "/api/v1/health/par2/bucket",
+            get(crate::repair::bucket::api::get_bucket),
+        )
+        .route(
+            "/api/v1/health/par2/bucket/uploads",
+            put(crate::repair::bucket::api::put_bucket_uploads),
+        )
+        .route(
+            "/api/v1/health/par2/bucket/check",
+            post(crate::repair::bucket::api::post_bucket_check),
+        )
+        .route(
+            "/api/v1/health/par2/bucket/detach",
+            post(crate::repair::bucket::detach::post_bucket_detach),
+        )
+        .route(
+            "/api/v1/health/par2/bucket/estimate",
+            get(crate::repair::bucket::estimate::get_bucket_estimate),
         )
         .route(
             "/api/v1/files/{id}/par2",
@@ -558,12 +583,21 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
             "/api/v1/backups/{name}/restore",
             post(backup::api::post_restore),
         )
+        // Keep unmatched `/api/v1` paths off the WebDAV fallback and its Basic challenge.
+        // `{*path}` requires a non-empty tail, so `/api/v1` and `/api/v1/` need their own routes.
+        .route("/api/v1", any(not_found))
+        .route("/api/v1/", any(not_found))
+        .route("/api/v1/{*path}", any(not_found))
         .route_layer(axum::middleware::from_fn_with_state(auth, auth::require))
         .route("/api/v1/upgrade/status", get(upgrade::get_upgrade_status))
         .route("/api/v1/database/cutover", get(database::get_cutover_none))
         .route("/api/v1/openapi.json", get(openapi))
         .merge(docs)
         .with_state(admin)
+}
+
+async fn not_found() -> Fail {
+    Fail::NotFound
 }
 
 async fn openapi() -> Json<utoipa::openapi::OpenApi> {

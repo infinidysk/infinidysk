@@ -20,7 +20,17 @@ import { api, body, HttpError, type Schemas } from "../api/client";
 import { useAuth } from "../auth";
 import { num, pct } from "../format";
 import type { MessageKey } from "../i18n";
-import { copyPending, copyText, MASK, notAPassword, type Settings as Doc, usePatchSettings, useRestart, useSettings } from "../settings";
+import {
+  copyPending,
+  copyText,
+  MASK,
+  notAPassword,
+  type Settings as Doc,
+  StaleSettings,
+  usePatchSettings,
+  useRestart,
+  useSettings,
+} from "../settings";
 import { LibraryPanel, PreviewDialog, type PreviewKind, previewKind, type PreviewRequest } from "../library";
 import { BackupsPanel } from "../backups";
 import { MaintenancePanel } from "../maintenance";
@@ -46,6 +56,7 @@ import { Slider } from "@/components/ui/slider";
 import { TagInput } from "@/components/ui/tag-input";
 import {
   choiceCard,
+  ConfirmDialog,
   DiscardDialog,
   Failure,
   Field,
@@ -63,6 +74,8 @@ import {
   useDiscardGuard,
 } from "../ui";
 import { ArrInstances } from "./arr";
+import { bucketGate, bucketShown } from "../par2-bucket";
+import { BucketSettings, bucketOffMessage, tested, useBucketCheck, useBucketEstimate } from "./par2-bucket";
 import { Notifications } from "./notifications";
 import { PerformanceSettings } from "./performance";
 import { Providers } from "./providers";
@@ -681,6 +694,10 @@ export function Settings() {
     enabled: slug === "mount" || slug === "access",
   }).data;
   const [draft, setDraft] = useState<Doc | null>(null);
+  const bucketCheck = useBucketCheck();
+  const bucketTest = useRef<HTMLButtonElement>(null);
+  const [bucketOff, setBucketOff] = useState(false);
+  const bucketEstimate = useBucketEstimate(slug === "health" && !!settings.data && bucketShown(settings.data));
   const [preview, setPreview] = useState<PreviewRequest | null>(null);
   const [refused, setRefused] = useState<PreviewRequest | null>(null);
   // The server document the draft started from, so updates from elsewhere keep the user's edits.
@@ -746,21 +763,39 @@ export function Settings() {
   const oidc = (v: Partial<Schemas["Oidc"]>) =>
     patch("auth", { oidc: { ...draft.auth.oidc, ...v }, ...(!ssoSaved && { local_login: true }) });
   const callback = `${draft.network.public_url || window.location.origin}/auth/oidc/callback`;
-  const submit = (event: FormEvent) => {
-    event.preventDefault();
-    if (passwordOffRefusal) {
-      toast.error(passwordOffRefusal);
-      return;
-    }
+  const bucket = bucketGate(view.settings.par2_bucket, view.revision, draft.par2_bucket, tested(bucketCheck));
+  const send = () => {
     // Only what this page changed, on the revision it was read at: a stale page must not
     // revert the provider proxy or any other setting saved elsewhere.
     submitted.current = draft;
     save.mutate({ revision: view.revision, changes: changed(draft, view.settings) }, {
       onSuccess: (view) => {
         reset(view.settings);
+        // The save moved the revision, so an earlier test no longer counts.
+        bucketCheck.reset();
         toast.success(t("settings.save.done"));
       },
     });
+  };
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    if (passwordOffRefusal) {
+      toast.error(passwordOffRefusal);
+      return;
+    }
+    // The save bar says why; the test button is where the user fixes it.
+    if (bucket.blocked) {
+      bucketTest.current?.scrollIntoView({ block: "center" });
+      bucketTest.current?.focus({ preventScroll: true });
+      return;
+    }
+    // Eviction can change this count while the page is open. Always confirm.
+    if (bucket.turningOff) {
+      void bucketEstimate.refetch();
+      setBucketOff(true);
+      return;
+    }
+    send();
   };
   /** A setting's label. `tip.about` labels the tip button: "About library folders". */
   const label = (text: string, path: string, tip?: { about: string; text: ReactNode }) => (
@@ -1239,6 +1274,19 @@ export function Settings() {
                     onChange={(degraded_tolerance) => patch("health", { degraded_tolerance })}
                   />
                 </SettingsPanel>
+                {bucketShown(view) && (
+                  <BucketSettings
+                    view={view}
+                    draft={draft.par2_bucket}
+                    gate={bucket}
+                    check={bucketCheck}
+                    locked={locked}
+                    dirty={dirty}
+                    saveError={(path) => fieldError(path)}
+                    testRef={bucketTest}
+                    onChange={(value) => patch("par2_bucket", value)}
+                  />
+                )}
               </Section>
             )}
 
@@ -1262,6 +1310,7 @@ export function Settings() {
                     draft.maintenance.unread_days !== saved.maintenance.unread_days ||
                     !same(draft.maintenance.unread_categories, saved.maintenance.unread_categories)
                   }
+                  recoveryBudgetDirty={draft.maintenance.recovery_download_mb !== saved.maintenance.recovery_download_mb}
                   onChange={(maintenance) => setDraft((d) => (d ? { ...d, maintenance } : d))}
                 />
               </Section>
@@ -1742,6 +1791,19 @@ export function Settings() {
         </div>
       </div>
       <PreviewDialog request={preview} onClose={() => setPreview(null)} />
+      <ConfirmDialog
+        open={bucketOff}
+        onOpenChange={setBucketOff}
+        variant="default"
+        title={t("settings.par2_bucket.off.title")}
+        message={
+          bucketEstimate.isFetching || bucketEstimate.isError
+            ? t("settings.par2_bucket.off.unknown")
+            : bucketOffMessage(t, bucketEstimate.data, false) ?? t("settings.par2_bucket.off.unknown")
+        }
+        confirm={t("settings.par2_bucket.off.confirm")}
+        onConfirm={send}
+      />
       <DiscardDialog
         open={blocker.state === "blocked"}
         description={t(categoryDiscards[category.slug])}
@@ -1759,14 +1821,16 @@ export function Settings() {
             <p role="alert" className="text-destructive mr-auto flex items-start gap-2">
               <CircleAlert className="mt-0.5 size-4 shrink-0" />
               {save.isError ? (
-                // A 409 carries this page's own translated message; any other failure is server or browser text.
-                <span lang={save.error instanceof HttpError && save.error.status === 409 ? undefined : "en"}>{save.error.message}</span>
+                // A stale page gets this page's own translated message; any other failure is server or browser text.
+                <span lang={save.error instanceof StaleSettings ? undefined : "en"}>{save.error.message}</span>
               ) : (
                 t(refusedMessages[previewKind(refused!)])
               )}
             </p>
           ) : (
-            <span className="text-muted-foreground mr-auto">{t("settings.save.unsaved")}</span>
+            <span className="text-muted-foreground mr-auto">
+              {bucket.blocked ? t("settings.par2_bucket.test.needed") : t("settings.save.unsaved")}
+            </span>
           )}
           <Button
             type="button"

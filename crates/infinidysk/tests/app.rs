@@ -200,6 +200,200 @@ async fn serves_the_api_browser_only_when_switched_on() {
 }
 
 #[tokio::test]
+async fn unknown_admin_api_paths_answer_json_404_instead_of_a_webdav_challenge() {
+    use reqwest::{Method, StatusCode, header};
+
+    let (addr, cancel, server, _) = start().await;
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let propfind = Method::from_bytes(b"PROPFIND").unwrap();
+    // admin:pw
+    let webdav_basic = "Basic YWRtaW46cHc=";
+
+    // Authenticated callers get JSON 404 (no Basic challenge) for every unmatched `/api/v1` path.
+    for (method, path) in [
+        (Method::GET, "/api/v1/does-not-exist"),
+        (Method::POST, "/api/v1/does-not-exist"),
+        (propfind.clone(), "/api/v1/does-not-exist"),
+        (Method::GET, "/api/v1"),
+        (Method::GET, "/api/v1/"),
+        (Method::GET, "/api/v1/files/123/does-not-exist"),
+    ] {
+        let res = http
+            .request(method.clone(), format!("{base}{path}"))
+            .header("X-Api-Key", "adminkey")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{method} {path}");
+        assert!(
+            !res.headers().contains_key(header::WWW_AUTHENTICATE),
+            "{method} {path}: {:?}",
+            res.headers()
+        );
+        assert!(
+            res.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("application/json")),
+            "{method} {path}: {:?}",
+            res.headers()
+        );
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body, json!({ "error": "not found" }), "{method} {path}");
+    }
+
+    let head = http
+        .head(format!("{base}/api/v1/does-not-exist"))
+        .header("X-Api-Key", "adminkey")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), StatusCode::NOT_FOUND);
+    assert!(!head.headers().contains_key(header::WWW_AUTHENTICATE));
+    assert!(head.bytes().await.unwrap().is_empty());
+
+    // Send valid WebDAV Basic credentials alongside the admin key so the old WebDAV fallback
+    // would have answered `200 OK` with `DAV: 1` instead of stopping at its Basic challenge.
+    let options = http
+        .request(Method::OPTIONS, format!("{base}/api/v1/does-not-exist"))
+        .header("X-Api-Key", "adminkey")
+        .header(header::AUTHORIZATION, webdav_basic)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(options.status(), StatusCode::NOT_FOUND);
+    assert!(!options.headers().contains_key(header::WWW_AUTHENTICATE));
+    assert!(!options.headers().contains_key("dav"));
+    assert_eq!(
+        options.json::<Value>().await.unwrap(),
+        json!({ "error": "not found" })
+    );
+
+    // Bearer tokens and session cookies behave like X-Api-Key.
+    let bearer = http
+        .get(format!("{base}/api/v1/does-not-exist"))
+        .header(header::AUTHORIZATION, "Bearer adminkey")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bearer.status(), StatusCode::NOT_FOUND);
+    assert!(!bearer.headers().contains_key(header::WWW_AUTHENTICATE));
+    assert_eq!(
+        bearer.json::<Value>().await.unwrap(),
+        json!({ "error": "not found" })
+    );
+
+    let setup = http
+        .post(format!("{base}/api/v1/auth/setup"))
+        .json(&json!({"username": "admin", "password": "password1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(setup.status(), StatusCode::NO_CONTENT);
+    let session = setup
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .expect("setup sets a session cookie")
+        .to_owned();
+    let cookie = http
+        .get(format!("{base}/api/v1/does-not-exist"))
+        .header(header::COOKIE, session)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cookie.status(), StatusCode::NOT_FOUND);
+    assert!(!cookie.headers().contains_key(header::WWW_AUTHENTICATE));
+    assert_eq!(
+        cookie.json::<Value>().await.unwrap(),
+        json!({ "error": "not found" })
+    );
+
+    // Without admin credentials (including with WebDAV Basic credentials), answer JSON 401.
+    for auth_header in [None, Some(webdav_basic)] {
+        for (method, path) in [
+            (Method::GET, "/api/v1/does-not-exist"),
+            (Method::POST, "/api/v1/does-not-exist"),
+            (Method::GET, "/api/v1"),
+            (Method::GET, "/api/v1/"),
+        ] {
+            let mut req = http.request(method.clone(), format!("{base}{path}"));
+            if let Some(value) = auth_header {
+                req = req.header(header::AUTHORIZATION, value);
+            }
+            let res = req.send().await.unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
+            assert!(
+                !res.headers().contains_key(header::WWW_AUTHENTICATE),
+                "{method} {path}: {:?}",
+                res.headers()
+            );
+            assert!(
+                res.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.starts_with("application/json")),
+                "{method} {path}: {:?}",
+                res.headers()
+            );
+            let body: Value = res.json().await.unwrap();
+            assert_eq!(body, json!({ "error": "not signed in" }), "{method} {path}");
+        }
+    }
+
+    // Existing admin routes, public auth routes, and WebDAV outside `/api/v1` keep working.
+    let wrong_method = http
+        .delete(format!("{base}/api/v1/status"))
+        .header("X-Api-Key", "adminkey")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let allow = wrong_method
+        .headers()
+        .get(header::ALLOW)
+        .and_then(|v| v.to_str().ok())
+        .expect("405 carries an Allow header")
+        .to_ascii_lowercase();
+    assert!(allow.contains("get") && allow.contains("head"), "{allow}");
+
+    let public_auth = http
+        .get(format!("{base}/api/v1/auth"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(public_auth.status(), StatusCode::OK);
+
+    let dav_root = http
+        .request(propfind, format!("{base}/"))
+        .header("Depth", "0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dav_root.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        dav_root
+            .headers()
+            .get(header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok()),
+        Some("Basic realm=\"infinidysk\"")
+    );
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("server stopped in time")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn a_refused_postgres_login_stops_startup_without_the_password() {
     // Short, and in none of the fixed texts.
     const SHORT: &str = "qz7";
@@ -4393,4 +4587,149 @@ async fn cache_pin_serves_offline_after_restart_and_releases_only_the_last_sourc
     cancel.cancel();
     server.await.unwrap().unwrap();
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn saving_provider_settings_during_a_read_does_not_exceed_its_connection_limit() {
+    use infinidysk_core::{BlobId, FileMeta, NzbFile, Segment, Segments, blob};
+    use infinidysk_testkit::{Corpus, LoopbackServer};
+
+    const PART_SIZE: usize = 16 * 1024;
+    let corpus = Corpus::generate(1025, 3, PART_SIZE);
+    let provider = LoopbackServer::start_limited(corpus.articles.clone(), 2)
+        .await
+        .unwrap();
+    let (a0, r0) = provider.hold_article(&corpus.articles[0].message_id);
+    let (a1, r1) = provider.hold_article(&corpus.articles[1].message_id);
+
+    let (addr, cancel, server, url) = start().await;
+    let (code, body) = tokio::time::timeout(
+        Duration::from_secs(5),
+        send(addr, &admin_request("GET", "/api/v1/settings", "")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let opened: Value = serde_json::from_str(&body).unwrap();
+    let provider_id = "0190f6c4-0000-7000-8000-0000000000a1";
+    let patch_provider = |revision: &Value, max_connections: u16| {
+        let changes = json!({
+            "providers": [{
+                "id": provider_id,
+                "name": "limited",
+                "hostname": "127.0.0.1",
+                "port": provider.addr().port(),
+                "tls": false,
+                "max_connections": max_connections,
+                "pipeline_depth": 1,
+                "priority": 0,
+                "enabled": true,
+            }]
+        });
+        admin_request(
+            "PATCH",
+            "/api/v1/settings",
+            &json!({"revision": revision, "changes": changes}).to_string(),
+        )
+    };
+    let (code, body) = tokio::time::timeout(
+        Duration::from_secs(5),
+        send(addr, &patch_provider(&opened["revision"], 2)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let saved: Value = serde_json::from_str(&body).unwrap();
+
+    // Seed a 3-segment file served over WebDAV.
+    let db = infinidysk_db::Db::connect(&url).await.unwrap();
+    let parent = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let mut item = Item::child(&parent, "read.bin", ItemKind::NzbFile).unwrap();
+    let blob_id = BlobId::new();
+    let meta = FileMeta::Nzb(NzbFile {
+        segments: Segments {
+            items: corpus
+                .articles
+                .iter()
+                .map(|a| Segment {
+                    id: a.message_id.clone(),
+                    size: u32::try_from(PART_SIZE).unwrap(),
+                    fallbacks: Vec::new(),
+                })
+                .collect(),
+            sizes_trusted: true,
+            ..Segments::default()
+        },
+        proof: None,
+    });
+    item.meta_blob = Some(blob_id);
+    item.size = Some(corpus.data.len() as u64);
+    db.insert(&[item], &[(blob_id, &blob::encode_meta(&meta).unwrap())])
+        .await
+        .unwrap();
+
+    let read_req = "GET /content/read.bin HTTP/1.1\r\nHost: x\r\nAuthorization: Basic YWRtaW46cHc=\r\nConnection: close\r\n\r\n";
+    let read_task = tokio::spawn(async move { exchange(addr, read_req).await });
+    tokio::time::timeout(Duration::from_secs(5), a0)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), a1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(provider.open_connections(), 2);
+
+    // Lower max_connections from 2 to 1 while both connections are busy; Live::apply
+    // retires the old pool and spawns warm(), which must not open a 3rd connection.
+    let (code, body) = tokio::time::timeout(
+        Duration::from_secs(5),
+        send(addr, &patch_provider(&saved["revision"], 1)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+
+    // Keep article 0 held so the old snapshot stays pinned if Live::apply used `replace`.
+    // Releasing article 1 must immediately QUIT that retired socket (leaving 1 open)
+    // without the lowered new pool (cap 1) opening a replacement beside article 0.
+    r1.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while provider.quit_commands() < 1 || provider.open_connections() != 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("retired socket for article 1 closed with QUIT while article 0 stayed held");
+    assert_eq!(provider.peak_connections(), 2);
+
+    r0.send(()).unwrap();
+    let (head, bytes) = tokio::time::timeout(Duration::from_secs(5), read_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(head.starts_with("http/1.1 200 ok"), "{head}");
+    assert_eq!(bytes, corpus.data);
+    assert_eq!(provider.peak_connections(), 2);
+
+    let (code, status_body) = tokio::time::timeout(
+        Duration::from_secs(5),
+        send(addr, &admin_request("GET", "/api/v1/providers/status", "")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, "HTTP/1.1 200 OK", "{status_body}");
+    let providers: Value = serde_json::from_str(&status_body).unwrap();
+    let stats = &providers[0];
+    assert_eq!(stats["id"], provider_id, "{providers}");
+    assert_eq!(stats["state"], "connected", "{providers}");
+    assert_eq!(stats["error"], Value::Null, "{providers}");
+    assert_eq!(stats["retry_in_ms"], Value::Null, "{providers}");
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }

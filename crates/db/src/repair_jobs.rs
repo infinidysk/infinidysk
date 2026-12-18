@@ -418,6 +418,14 @@ impl Db {
         Ok(ids.into_iter().map(ItemId).collect())
     }
 
+    /// Optional collection yields to running work and work ready for admission.
+    /// A deferred job waiting for the next retry does not block the whole window.
+    pub async fn par2_due(&self, now: i64) -> Result<bool, Error> {
+        Ok(on!(self, pool => sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM repair_jobs WHERE state = 1 OR (state IN (0, 4) AND next_at <= $1))"
+        ).bind(now).fetch_one(pool).await?))
+    }
+
     pub async fn par2_pending(&self) -> Result<i64, Error> {
         Ok(
             on!(self, pool => sqlx::query_scalar("SELECT COUNT(*) FROM repair_jobs WHERE state IN (0, 1, 4)").fetch_one(pool).await?),

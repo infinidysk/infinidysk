@@ -878,6 +878,29 @@ async fn a_wide_sample_still_bounds_local_repair_reads() {
 }
 
 #[tokio::test]
+async fn import_stat_uses_providers_during_a_repair_storage_outage() {
+    use infinidysk_nntp::Error as E;
+    use infinidysk_testkit::{LoopbackServer, post};
+
+    let server = LoopbackServer::start(post("present", "f.bin", &[1; 1000], 1000))
+        .await
+        .unwrap();
+    let client = check_client(&server, 4);
+    client.set_repairs(Box::new(|_| {
+        Some(Box::pin(async { Err(E::RepairUnavailable) }))
+    }));
+    let job = check_job(&client);
+    check_articles(&job, vec![sample_output("present", 1)], 100)
+        .await
+        .unwrap();
+    assert_eq!(server.stat_commands(), 1);
+    assert!(matches!(
+        check_articles(&job, vec![sample_output("missing", 1)], 100).await,
+        Err(Error::Retry(E::RepairUnavailable))
+    ));
+}
+
+#[tokio::test]
 async fn repair_errors_keep_the_first_sample_error_and_the_retry_policy() {
     use infinidysk_nntp::Error as E;
     let server = infinidysk_testkit::LoopbackServer::start([]).await.unwrap();

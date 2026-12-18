@@ -190,6 +190,17 @@
       "title": "Delete this backup?"
     },
     "dismiss": "Dismiss",
+    "estimate": {
+      "download": "Repairs kept only in the bucket are downloaded into the copy first: about {{size}}. If the bucket cannot be read, the backup stops and the last good one stays.",
+      "space": "This copy needs about {{size}} of free space in the backup folder.",
+      "unknown": "The size of this copy and any download from the repair bucket could not be estimated."
+    },
+    "expand": {
+      "confirm": "Expand and continue",
+      "message_one": "This backup holds {{count, number}} repair files ({{size}}), {{over}} more than the normal {{quota}} of repair storage. The restore writes all of them, so repair storage grows past its normal size. infinidysk checks that the disk has room before it restarts.",
+      "message_other": "This backup holds {{count, number}} repair files ({{size}}), {{over}} more than the normal {{quota}} of repair storage. The restore writes all of them, so repair storage grows past its normal size. infinidysk checks that the disk has room before it restarts.",
+      "title": "Expand repair storage for this restore?"
+    },
     "kind": {
       "added": "Added",
       "manual": "Manual",
@@ -221,6 +232,10 @@
       "items": "Items",
       "kind": "Kind",
       "pinned": "Pinned",
+      "repairs_one": "{{count, number}} repair files · {{size}}",
+      "repairs_other": "{{count, number}} repair files · {{size}}",
+      "repairs_over_one": "{{count, number}} repair files · {{size}}, more than the normal {{quota}}",
+      "repairs_over_other": "{{count, number}} repair files · {{size}}, more than the normal {{quota}}",
       "size": "Size",
       "title": "Saved backups"
     },
@@ -233,7 +248,14 @@
     "restore": {
       "confirm": "Restore",
       "message": "Restore {{name}} from {{date}}? infinidysk restarts into this backup. Settings, logins, downloads and history go back to how they were then; anything added since is gone, and imports queued then start again. You sign in with the password you had then. The current database is kept as an undo copy and replaces any earlier undo copy. Afterwards, run Remove dead links to clean up library links to downloads added since the backup.",
+      "repairs_one": "It also restores {{count, number}} repair files ({{size}}).",
+      "repairs_other": "It also restores {{count, number}} repair files ({{size}}).",
+      "repairs_expand_one": "It restores {{count, number}} repair files ({{size}}), more than the normal {{quota}} of repair storage, as you confirmed.",
+      "repairs_expand_other": "It restores {{count, number}} repair files ({{size}}), more than the normal {{quota}} of repair storage, as you confirmed.",
+      "repairs_unknown": "This version has not checked this backup, so the size of its repair files is unknown. If they are more than the normal {{quota}} of repair storage, the restore stops before anything changes. Verify the backup first to see the size.",
       "title": "Restore this backup?",
+      "unmeasured_failed": "If {{name}} holds more than the normal {{quota}} of repair files, verify it to measure them, then restore it again and confirm the larger repair storage.",
+      "verify_first": "Verify backup",
       "word": "restore"
     },
     "storage": {
@@ -1050,9 +1072,9 @@
         "about": "About Back up database",
         "blurb": "Writes a copy of the library database to the backup folder and keeps the newest copies.",
         "confirm": "Writes a copy about the size of the database’s used space plus any stored repair bytes. Imports and playback keep running.",
+        "details": "Copies the SQLite library database (settings, logins, downloads, history and file details) and verified repair bytes while infinidysk keeps running. Each copy is checked and gets a SHA-256 checksum. After a good copy, the oldest scheduled and manual backups beyond Copies to keep are deleted; pinned, uploaded and added backups stay. It stops without deleting anything if the backup folder lacks room for the copy plus a reserve. It runs first in the window, before the jobs that delete. Built-in backup and restore supports SQLite only. For PostgreSQL, stop infinidysk, take a database dump with pg_dump and copy the repair directory in your config folder (/config/repairs by default) as a matched pair. To restore, load the dump into a new, empty database, check that the import finished without errors, then put that database and the matching repair directory back in place before restarting infinidysk. When repairs use a storage bucket, also keep the bucket objects the dump references and access to that bucket. A dump alone cannot recover the repair bytes. Startup flags missing repairs for recheck.",
         "run_now": "Back up database now?",
         "schedule": "Run daily: Back up the database",
-        "tip": "Copies the SQLite library database (settings, logins, downloads, history and file details) and verified repair bytes while infinidysk keeps running. Each copy is checked and gets a SHA-256 checksum. After a good copy, the oldest scheduled and manual backups beyond Copies to keep are deleted; pinned, uploaded and added backups stay. It stops without deleting anything if the backup folder lacks room for the copy plus a reserve. It runs first in the window, before the jobs that delete. Built-in backup and restore supports SQLite only. For PostgreSQL, stop infinidysk, take a database dump with pg_dump and copy the repair directory in your config folder (/config/repairs by default) as a matched pair. To restore, load the dump into a new, empty database, check that the import finished without errors, then put that database and the matching repair directory back in place before restarting infinidysk. A dump alone cannot recover the repair bytes. Startup flags missing repairs for recheck.",
         "title": "Back up database"
       },
       "compact_database": {
@@ -1063,6 +1085,15 @@
         "schedule": "Run daily: Compact the database",
         "tip": "Runs in every window once at least 25% and 100 MB of a database file can be reclaimed; Run now reclaims any amount. It covers the library database and the metrics store, and skips a file when its disk lacks room for twice its size or the temp folder lacks room for its size. It waits while imports run, and writes wait while it runs. A PostgreSQL database is skipped; PostgreSQL reclaims space itself.",
         "title": "Compact database"
+      },
+      "fetch_recovery_data": {
+        "about": "About Fetch recovery data",
+        "blurb": "Downloads extra PAR2 recovery data from Usenet and keeps it in your repair bucket for later repairs. It repairs nothing itself.",
+        "confirm": "Downloads PAR2 recovery data from your Usenet providers into your repair bucket until the budget runs out. Imports, playback and repairs go first. Cancel stops it, and what it already saved stays.",
+        "run_now": "Fetch recovery data now?",
+        "schedule": "Run daily: Fetch recovery data",
+        "tip": "An experiment. It needs PAR2 repair, a tested repair bucket, Save recovery data and a download budget. For each PAR2 set it keeps a verified set index and up to 16 recovery packets, so a later repair still has recovery data after the posted PAR2 files expire. It visits new imports first, then continues through older ones where the last run stopped. It skips sets that are ambiguous, incomplete or too large, and sets without slice checksums; a skipped source is not a failed import. A run stops at its download budget, on Cancel or at the window end, and keeps what it saved. NZB discovery and retries count toward the budget, so provider downloads can exceed the estimate. Saved packets can help with scattered damage later, but they cannot bring back a whole expired post or guarantee that a file stays repairable. A dry run reads only the local catalog and downloads nothing.",
+        "title": "Fetch recovery data"
       },
       "remove_dead_links": {
         "about": "About Remove dead links",
@@ -1098,6 +1129,54 @@
       "held": "Waiting for review",
       "interrupted": "Window ended",
       "stopped": "Stopped"
+    },
+    "recovery": {
+      "budget": "Download budget per run (MB)",
+      "budget_hint": "Set at least 36 MB to allow one large article. Set 0 to turn off downloads. Discovery and retries count toward the budget.",
+      "dry_run_first": "Run a dry run first to see the estimate",
+      "estimate": {
+        "no_sized_packets": "No recovery packets of known size are wanted.",
+        "no_sources": "No NZB sources to look at.",
+        "packets_one": "About {{count, number}} recovery packet ({{size}}) is still wanted.",
+        "packets_other": "About {{count, number}} recovery packets ({{size}}) are still wanted.",
+        "sets_one": "{{count, number}} known PAR2 set: {{complete, number}} complete, {{unindexed, number}} without a saved index.",
+        "sets_other": "{{count, number}} known PAR2 sets: {{complete, number}} complete, {{unindexed, number}} without a saved index.",
+        "sources_one": "Of {{count, number}} NZB source, {{covered, number}} have an index and 16 recovery packets for every set.",
+        "sources_other": "Of {{count, number}} NZB sources, {{covered, number}} have an index and 16 recovery packets for every set.",
+        "uncertain": "Provider downloads can be higher: NZB discovery, retries and article framing count too. Packet counts cannot tell whether a file will stay repairable.",
+        "unknown_sources_one": "{{count, number}} source has no known PAR2 sets yet: a run reads its NZB first, so it is not in this estimate.",
+        "unknown_sources_other": "{{count, number}} sources have no known PAR2 sets yet: a run reads their NZBs first, so they are not in this estimate.",
+        "unsized_one": "{{count, number}} more packet {{in_sets}} has an unknown size.",
+        "unsized_other": "{{count, number}} more packets {{in_sets}} have an unknown size.",
+        "unsized_in_sets_one": "in {{count, number}} set without an index",
+        "unsized_in_sets_other": "in {{count, number}} sets without an index"
+      },
+      "note": {
+        "budget": "Each run has a {{size}} budget for estimated Usenet traffic. An interrupted transfer can use the full allowance for one article. Your provider may measure traffic differently.",
+        "costs": "Downloads count toward your provider quotas, and saved packets add to what your bucket provider bills. Saved recovery data can help a later repair but does not guarantee one.",
+        "estimated": "Estimated {{time}}:",
+        "no_budget": "With a download budget of 0, the job does not run."
+      },
+      "preview_first": "Run a dry run first. It reads only the local catalog, downloads nothing and shows the estimate that Run now and Run daily need.",
+      "run": {
+        "budget_exhausted": "The remaining budget cannot cover another article. The next run resumes here.",
+        "downloaded": "Used {{used}} of the {{budget}} budget.",
+        "partial": "The next run keeps the data already saved.",
+        "saved_indexes_one": "Saved {{count, number}} PAR2 set index.",
+        "saved_indexes_other": "Saved {{count, number}} PAR2 set indexes.",
+        "saved_no_packets": "Saved no recovery packets.",
+        "saved_packets_one": "Saved {{count, number}} recovery packet.",
+        "saved_packets_other": "Saved {{count, number}} recovery packets.",
+        "skipped_one": "Skipped {{count, number}} source: ambiguous, incomplete or too large sets, or sets without slice checksums. Skipping does not fail an import.",
+        "skipped_other": "Skipped {{count, number}} sources: ambiguous, incomplete or too large sets, or sets without slice checksums. Skipping does not fail an import.",
+        "visited_one": "Visited {{count, number}} NZB source out of {{total, number}}.",
+        "visited_other": "Visited {{count, number}} NZB sources out of {{total, number}}."
+      },
+      "schedule": {
+        "confirm": "Run daily",
+        "message": "It runs in each daily window until the budget, the window end or the work runs out. It starts once you save your settings.",
+        "title": "Fetch recovery data daily?"
+      }
     },
     "report": {
       "added": "Added {{time}}",
@@ -1145,6 +1224,10 @@
       "files_other": "{{count, number}} files · {{size}}",
       "links_one": "{{count, number}} link",
       "links_other": "{{count, number}} links",
+      "recovery_estimate_one": "about {{count, number}} packet · {{size}}",
+      "recovery_estimate_other": "about {{count, number}} packets · {{size}}",
+      "recovery_saved_one": "{{count, number}} packet saved · {{size}} of budget used",
+      "recovery_saved_other": "{{count, number}} packets saved · {{size}} of budget used",
       "title": "Recent runs",
       "waiting_one": "{{count, number}} waiting",
       "waiting_other": "{{count, number}} waiting",
@@ -1185,6 +1268,9 @@
         "would_remove_other": "Would remove {{count, number}} dead links."
       },
       "nothing_to_remove": "Nothing to remove.",
+      "recovery": {
+        "none": "No estimate was recorded."
+      },
       "removed_nothing": "Removed nothing.",
       "safety_check_failed": "A safety check failed.",
       "stopped_early": "The run stopped early:",
@@ -1282,7 +1368,7 @@
         "label": "Provider unavailable"
       },
       "queue_import_completed": {
-        "hint": "An NZB finished importing. Busy servers send many of these.",
+        "grouping_hint": "Successful imports are grouped for 30 seconds.",
         "label": "Import completed"
       },
       "queue_import_failed": {
@@ -1649,6 +1735,87 @@
       },
       "verify_unknown": "Availability for {{file}}: <state>{{state}}</state>"
     },
+    "bucket": {
+      "access": {
+        "connecting": "Connecting…",
+        "experiment_off": "Experiment off",
+        "mismatch": "Settings point elsewhere",
+        "needs_write_test": "Write test needed",
+        "off": "Access off",
+        "paused": "Uploads paused",
+        "reconnect": "Reconnect needed",
+        "unavailable": "Unavailable",
+        "unbound": "Not connected",
+        "unknown": "State <state>{{state}}</state>",
+        "uploading": "Uploads on"
+      },
+      "bucket_only": "Only in a bucket",
+      "bucket_only_articles_one": "{{count, number}} repaired articles {{from_sources}}",
+      "bucket_only_articles_other": "{{count, number}} repaired articles {{from_sources}}",
+      "detail": {
+        "detaching": "A detach is bringing repairs back to disk. Uploads stay paused until it ends.",
+        "experiment_off": "Reading this bucket needs its experiment in <link>Settings → Experiments</link> and a restart.",
+        "mismatch": "The saved settings point to another bucket than the one this server is bound to. Nothing is read or written until they point back.",
+        "needs_write_test": "Reads work. Test the connection and save the bucket settings to resume uploads.",
+        "off": "Bucket access is off in the settings. The saved references stay for when it is turned on again.",
+        "paused": "Reads work. New repairs stay on disk until uploads resume.",
+        "reconnect": "Test the connection and save the bucket settings to reconnect.",
+        "unavailable": "infinidysk keeps retrying. Until it connects, repairs kept only in the bucket cannot be read and nothing is uploaded.",
+        "unbound": "Test the connection and save the bucket settings to connect."
+      },
+      "elsewhere": "Left at an earlier bucket",
+      "elsewhere_count_one": "{{count, number}} set indexes and recovery packets",
+      "elsewhere_count_other": "{{count, number}} set indexes and recovery packets",
+      "failed_copies": "Failed copies",
+      "from_sources_one": "from {{count, number}} NZB sources",
+      "from_sources_other": "from {{count, number}} NZB sources",
+      "indexes": "PAR2 set indexes",
+      "last_verified": "Last checked",
+      "patches": "Repaired articles",
+      "pause": "Pause uploads",
+      "pausing": "Pausing…",
+      "pending_uploads": "Waiting to upload",
+      "problem": {
+        "absence_unclear": "Without create-only writes a missing object must read as missing, but it reads as access denied. Grant list permission on the prefix, or use storage that supports conditional writes.",
+        "ambiguous": "The storage service gave an unclear answer, so nothing was assumed.",
+        "capacity": "The storage account is full or over its quota.",
+        "clock": "The storage service rejected the request time. Sync this computer’s clock.",
+        "credentials": "The storage service rejected the access key ID or the secret access key.",
+        "mismatch": "The object in the bucket holds other bytes than expected.",
+        "missing": "The object is missing from the bucket.",
+        "network": "The connection to the storage service broke during the request.",
+        "no_bucket": "The bucket does not exist at this endpoint. Check the bucket name, the region and the addressing.",
+        "permission": "The key may not do this. Grant object read and write below the prefix in this bucket.",
+        "redirect": "The storage service redirected the request, and redirects are not followed. Check the endpoint and the region.",
+        "region": "The storage service expects another region. Set the region the bucket was created in.",
+        "rejected": "The storage service rejected the request.",
+        "server": "The storage service reported an internal error. Try again later.",
+        "settings": "The settings are incomplete or not valid.",
+        "throttled": "The storage service is limiting requests. Try again later.",
+        "timeout": "The storage service did not answer in time.",
+        "tls": "The secure connection to the storage service failed.",
+        "tls_expired": "The storage certificate has expired or is not valid yet. Check the certificate and this computer’s clock.",
+        "tls_name": "The storage certificate does not match the host name. With virtual-hosted addressing the name starts with the bucket; try path-style addressing.",
+        "tls_untrusted": "The storage certificate is not trusted. Use a certificate from a public authority, or add its CA to the system’s trusted certificates.",
+        "too_large": "The object in the bucket is larger than expected.",
+        "unknown": "The bucket cannot be read now: <code>{{problem}}</code>",
+        "unreachable": "Cannot connect to the storage endpoint. Check the address, the port and any firewall.",
+        "unsupported": "The storage service does not support this request."
+      },
+      "recovery": "Recovery packets",
+      "referenced": "Referenced storage, counted from this server’s catalog. The provider may bill for more, such as old object versions and objects nothing references.",
+      "resume": "Resume uploads",
+      "resuming": "Resuming…",
+      "stored_one": "{{count, number}} objects · {{size}}",
+      "stored_other": "{{count, number}} objects · {{size}}",
+      "title": "Repair bucket",
+      "toast": {
+        "paused": "Uploads paused",
+        "resumed": "Uploads resumed"
+      },
+      "unreadable_one": "{{count, number}} repaired articles are kept only in a bucket infinidysk cannot read now.",
+      "unreadable_other": "{{count, number}} repaired articles are kept only in a bucket infinidysk cannot read now."
+    },
     "cleanup_paused": {
       "open_backups": "Open backup settings",
       "open_database": "Open database settings",
@@ -1663,6 +1830,44 @@
       "sync_previous_sqlite": "infinidysk could not confirm on disk that the previous SQLite database at <code>{{path}}</code> is gone, so unused repair files are kept to protect rollback.",
       "sync_undo": "infinidysk could not confirm on disk that the restore undo database at <code>{{path}}</code> is gone, so unused repair files are kept to protect rollback.",
       "title": "Repair cleanup is paused"
+    },
+    "coverage": {
+      "both_one": "{{count, number}} repaired articles on disk and in the bucket",
+      "both_other": "{{count, number}} repaired articles on disk and in the bucket",
+      "bucket_only_one": "{{count, number}} repaired articles only in the bucket",
+      "bucket_only_other": "{{count, number}} repaired articles only in the bucket",
+      "depends_on_bucket": "Reading all of this file needs the repair bucket.",
+      "detached_one": "{{count, number}} repaired articles only in an earlier bucket",
+      "detached_other": "{{count, number}} repaired articles only in an earlier bucket",
+      "failed_one": "{{count, number}} bucket copies failed their last upload or check. infinidysk retries them.",
+      "failed_other": "{{count, number}} bucket copies failed their last upload or check. infinidysk retries them.",
+      "index": {
+        "elsewhere": "Index saved only at an earlier bucket",
+        "missing": "Index not saved",
+        "saved": "Index saved in the bucket"
+      },
+      "index_verified": "Index checked {{time}}",
+      "issue": {
+        "bucket_detached": "Some repaired articles are only in a bucket this install is not connected to now.",
+        "bucket_off": "Some repaired articles are only in the bucket, and bucket access is off.",
+        "bucket_unavailable": "Some repaired articles are only in the bucket, and infinidysk is not connected to it now.",
+        "conflicting_repairs": "Two saved repairs of one article differ, so reads of that article fail."
+      },
+      "last_verified": "Bucket copies last checked {{time}}",
+      "local_only_one": "{{count, number}} repaired articles on disk only",
+      "local_only_other": "{{count, number}} repaired articles on disk only",
+      "mapping_partial_one": "{{count, number}} articles have no known posted range, so their repair state is unknown.",
+      "mapping_partial_other": "{{count, number}} articles have no known posted range, so their repair state is unknown.",
+      "mapping_unknown": "Where this file’s saved repairs are kept cannot be read now.",
+      "none": "No article this file reads uses a saved repair now.",
+      "on_disk_one": "{{count, number}} repaired articles saved on disk",
+      "on_disk_other": "{{count, number}} repaired articles saved on disk",
+      "recovery_packets_one": "{{saved, number}} of {{count, number}} recovery packets saved",
+      "recovery_packets_other": "{{saved, number}} of {{count, number}} recovery packets saved",
+      "set": "PAR2 set {{number, number}}",
+      "title": "Saved repairs this file reads",
+      "without_set_one": "{{count, number}} posted files this file reads name no PAR2 set",
+      "without_set_other": "{{count, number}} posted files this file reads name no PAR2 set"
     },
     "enable_hint": "Enable PAR2 repair in <link>Settings → Experiments</link> and restart first.",
     "jobs": {
@@ -2598,6 +2803,131 @@
       "update_check_hint": "Asks the image registry (<code>ghcr.io</code>) once an hour whether a newer release is out. When off, no request is made and System offers no update.",
       "updates": "Updates"
     },
+    "par2_bucket": {
+      "bucket": "Bucket",
+      "bucket_hint": "A private bucket. Turn on versioning so a replaced object can be recovered.",
+      "connection": "Bucket connection",
+      "detach": {
+        "button": "Detach bucket",
+        "checking": "Checking what comes back from the bucket…",
+        "confirm": "Detach bucket",
+        "description": "Repairs kept only in the bucket come back to disk, then infinidysk stops using the bucket. Nothing in the bucket is deleted.",
+        "detaching": "Detaching…",
+        "done": "Detached. Repairs are back on disk.",
+        "done_toast": "Bucket detached",
+        "expand": "Let local repair storage grow to {{size}}, past its normal {{quota}}",
+        "expand_unknown": "Let local repair storage grow past its normal {{quota}} if these repairs need it. Its current size cannot be read.",
+        "failed": "Detach stopped",
+        "failed_hint": "The bucket stays bound with uploads and eviction paused. Repairs already back on disk stay there. Detach again to resume.",
+        "grows": "Local repair storage grows to {{size}}. Its normal size is {{quota}}.",
+        "hint": "Brings repairs kept only in the bucket back to disk, then stops using the bucket. Nothing in the bucket is deleted.",
+        "left_one": "{{count, number}} saved PAR2 index or recovery packet stays in the bucket. Repairs stop using it.",
+        "left_other": "{{count, number}} saved PAR2 indexes and recovery packets stay in the bucket. Repairs stop using them.",
+        "none": "No repairs are kept only in the bucket. Detaching stops using it at once and downloads nothing.",
+        "pause": "Uploads, eviction and recovery collection pause first. If the detach stops, the bucket stays bound and paused, and you can detach again to resume.",
+        "paused": "Uploads and eviction stay paused until the detach ends.",
+        "progress_one": "{{restored, number}} of {{count, number}} repaired article back on disk · {{size}} downloaded",
+        "progress_other": "{{restored, number}} of {{count, number}} repaired articles back on disk · {{size}} downloaded",
+        "progress_label": "Repairs back on disk",
+        "restore_one": "{{count, number}} repaired article is kept only in the bucket. Detaching downloads {{download}} and adds {{size}} to local repair storage.",
+        "restore_other": "{{count, number}} repaired articles are kept only in the bucket. Detaching downloads {{download}} and adds {{size}} to local repair storage.",
+        "retry": "Detach again",
+        "started": "Bringing repairs back from the bucket",
+        "then_choose": "The bucket settings stay saved as they are. Afterwards, turn bucket storage off here to stop using them.",
+        "then_off": "When it ends, bucket storage is turned off in these settings.",
+        "title": "Detach the bucket?",
+        "turn_off": "Turn off bucket storage",
+        "turn_off_dirty": "Bucket storage is still on in the saved settings. Save or discard your changes first, then turn it off.",
+        "turn_off_hint": "Bucket storage is still on in the saved settings. Turn it off to stop using these settings, or test and save to bind the bucket again.",
+        "turn_off_locked": "An environment variable keeps bucket storage on. Change it to stop using these settings.",
+        "turned_off": "Bucket storage turned off",
+        "unreadable_one": "{{count, number}} repaired article could not be read back. It stays in the bucket.",
+        "unreadable_other": "{{count, number}} repaired articles could not be read back. They stay in the bucket."
+      },
+      "endpoint": "Endpoint",
+      "endpoint_hint": "The service’s https:// address, without the bucket or a path. infinidysk connects to it directly, not through the provider proxy, so the service sees this server’s IP address.",
+      "key_id": "Access key ID",
+      "keys": {
+        "clear": "Clear saved keys",
+        "env_moved": "This key comes from an environment variable and only goes to the bucket it was set for. Set the destination variables to point it somewhere new.",
+        "moved": "The bucket destination changed: enter the access key ID and secret again.",
+        "rekeyed": "A new access key ID needs its secret access key entered again."
+      },
+      "keys_hint": "The key needs to read and write objects below the prefix. It needs no permission to list, delete or create buckets.",
+      "not_running": "Bucket access needs the <link>S3-compatible storage experiment</link> and a restart.",
+      "off": {
+        "bucket_only_one": "{{count, number}} repaired article is kept only in the bucket. infinidysk cannot read it while bucket storage is off. Nothing in the bucket is deleted.",
+        "bucket_only_other": "{{count, number}} repaired articles are kept only in the bucket. infinidysk cannot read them while bucket storage is off. Nothing in the bucket is deleted.",
+        "confirm": "Turn off",
+        "none": "The last check found no repairs kept only in the bucket. Turning off storage stops uploads and bucket reads. Nothing in the bucket is deleted.",
+        "title": "Turn off bucket storage?",
+        "unknown": "Repairs kept only in the bucket cannot be read while bucket storage is off. Nothing in the bucket is deleted."
+      },
+      "on": {
+        "backup": "Each SQLite backup then needs about {{size}} of free space and downloads any repair kept only in the bucket.",
+        "costs": "Storage, old versions, requests, check reads and downloads may cost money with your provider. infinidysk adds no encryption: anyone who can read the bucket can read what it stores. infinidysk never deletes objects in the bucket.",
+        "nothing": "No saved repairs wait to upload.",
+        "unknown": "The upload size could not be estimated.",
+        "upload_one": "Turning this on uploads {{count, number}} saved repaired articles ({{size}}) and reads each back once to check it ({{read}}).",
+        "upload_other": "Turning this on uploads {{count, number}} saved repaired articles ({{size}}) and reads each back once to check it ({{read}}).",
+        "upload_rest_one": "{{count, number}} saved repaired articles are not in the bucket yet. Turning this on uploads them ({{size}}) and reads each back once to check it ({{read}}).",
+        "upload_rest_other": "{{count, number}} saved repaired articles are not in the bucket yet. Turning this on uploads them ({{size}}) and reads each back once to check it ({{read}})."
+      },
+      "path_style": "Path-style addressing",
+      "path_style_hint": "Puts the bucket in the path instead of the host name. Needed for an IP address.",
+      "prefix": "Prefix",
+      "prefix_hint": "The folder for this server’s objects. Give each server its own.",
+      "reconnect": {
+        "button": "Reconnect bucket",
+        "done": "Bucket reconnected",
+        "hint": "The test passed. Reconnect to use the saved settings again."
+      },
+      "recovery": "Save recovery data",
+      "recovery_hint": "Keeps PAR2 recovery data that a repair already read, for damage found after the volumes expire. Downloads nothing extra from Usenet.",
+      "recovery_needs_repair": "Saves nothing until the PAR2 repair experiment is on.",
+      "recovery_needs_store": "Turn on Store repairs in my bucket first.",
+      "region": "Region",
+      "region_hint": "Use us-east-1 or auto when the service has no regions.",
+      "secret": "Secret access key",
+      "state": {
+        "connecting": "Connecting…",
+        "disabled": "Not running",
+        "label": "Bucket access",
+        "mismatch": "Settings point to another bucket",
+        "off": "Off",
+        "off_bound": "Saved repairs in the bucket wait for it to come back.",
+        "paused": "Uploads paused",
+        "ready": "Connected",
+        "reconnect": "Test and reconnect",
+        "unavailable": "Unavailable, retrying",
+        "unbound": "Test the connection and save",
+        "untested": "Uploads wait for a new connection test."
+      },
+      "step": {
+        "absent_read": "Read a missing object",
+        "create_only": "Create-only write",
+        "failed": "Failed · {{time}}",
+        "passed": "Passed · {{time}}",
+        "plain_write": "Plain write",
+        "read_back": "Read back",
+        "repeat_create": "Repeat create-only write"
+      },
+      "store": "Store repairs in my bucket",
+      "store_hint": "Copies verified repairs to your S3-compatible bucket, so they outlive the PAR2 volumes. Imports never wait for an upload.",
+      "test": {
+        "conditional": "The service supports create-only writes, so an upload never replaces an object.",
+        "failed": "Connection failed · {{time}}",
+        "hint": "Writes two small objects under probe/ and reads them back. Saves nothing.",
+        "ignored": "The service ignores create-only writes. infinidysk reads each object before writing it, which is safe only while this prefix has one writer.",
+        "left_one": "The test left {{count, number}} small objects under <code>probe/</code>. A lifecycle rule that expires <code>probe/</code> alone removes them.",
+        "left_other": "The test left {{count, number}} small objects under <code>probe/</code>. A lifecycle rule that expires <code>probe/</code> alone removes them.",
+        "needed": "Test the bucket connection with these settings before you save.",
+        "passed": "Connection works · {{time}}",
+        "rejected": "The service refuses create-only writes. infinidysk reads each object before writing it, which is safe only while this prefix has one writer.",
+        "stale": "Settings were saved since this test. Test again."
+      },
+      "title": "PAR2 bucket"
+    },
     "preview_change": "Preview change",
     "restart": {
       "banner": "Some changes take effect after a restart.",
@@ -2701,6 +3031,27 @@
       "time_open": "Time open",
       "title": "By app",
       "unknown": "Unknown"
+    },
+    "bucket": {
+      "bucket_only": "Only in a bucket",
+      "bucket_only_sources_one": "Articles from {{count, number}} NZB sources",
+      "bucket_only_sources_other": "Articles from {{count, number}} NZB sources",
+      "description": "Transfers since this connection started, apart from provider statistics and the time window",
+      "description_offline": "Not connected now, so no transfers are counted. Kept apart from provider statistics",
+      "downloaded": "Downloaded",
+      "downloaded_hint": "Complete objects, checks included",
+      "failed_copies_one": "{{count, number}} failed copies",
+      "failed_copies_other": "{{count, number}} failed copies",
+      "indexes": "PAR2 set indexes",
+      "last_success": "Last success",
+      "objects_one": "{{count, number}} objects",
+      "objects_other": "{{count, number}} objects",
+      "patches": "Repaired articles",
+      "recovery": "Recovery packets",
+      "title": "Repair bucket",
+      "uploaded": "Uploaded",
+      "uploaded_hint": "Acknowledged by the bucket",
+      "waiting": "Waiting to upload"
     },
     "description": {
       "all": "Providers, workloads, rescues and reads, all time",

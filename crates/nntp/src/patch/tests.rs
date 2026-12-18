@@ -237,3 +237,29 @@ fn callback_panic_requires_reopening_but_does_not_lose_old_data() {
     validate_after_failure(&path, &data);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn releasing_a_copy_kept_elsewhere_skips_receipts_and_frees_its_bytes() {
+    let root = root();
+    let store = Store::open(&root.join("repairs"), 10_000_000).unwrap();
+    let data = bytes();
+    let (old, new) = (patch(OLD, &data), patch(NEW, &data));
+    drop(store.write(&old, &data, || false).unwrap());
+    let receipt = store.write(&new, &data, || false).unwrap();
+    let size = Store::charge(&old).unwrap();
+    // An unpublished receipt is never a candidate and never released.
+    assert_eq!(store.least_recent(8).unwrap(), [(old.id, size)]);
+    let never = || -> Result<Option<()>, Error> { panic!("a receipt is not released") };
+    assert_eq!(store.release(new.id, never).unwrap(), None);
+    drop(receipt);
+    assert_eq!(store.least_recent(1).unwrap().len(), 1);
+    // Declined: the file stays.
+    assert_eq!(store.release(old.id, || Ok(None::<()>)).unwrap(), None);
+    assert_eq!(store.read(&old).unwrap().data.as_ref(), data);
+    assert_eq!(store.release(old.id, || Ok(Some(()))).unwrap(), Some(size));
+    assert_eq!(store.used_bytes().unwrap(), size);
+    assert!(store.read(&old).is_err());
+    assert_eq!(store.release(old.id, || Ok(Some(()))).unwrap(), None);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}

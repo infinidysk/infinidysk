@@ -724,6 +724,66 @@ async fn a_prefetch_that_failed_while_the_reader_paused_is_fetched_again() {
     assert_eq!(server.stalled(id), 2);
 }
 
+#[tokio::test]
+async fn whole_articles_keeps_partial_off_after_failed_prefetch() {
+    let corpus = Corpus::generate(1025, 4, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    // Shorter than the hedge delay, so the head is fetched again on demand, not hedged.
+    let (client, layout) = setup_timed(&corpus, &[&server], Duration::from_millis(200));
+    let cache = Arc::new(Cache::new(true, 64 * ARTICLE_SIZE as u64));
+    let id = &corpus.articles[2].message_id;
+
+    server.stall_article(id, 1, Duration::from_secs(2));
+    let trace = Arc::new(Trace::new(1024));
+    let mut reader = SegmentReader::new(client, layout, 8)
+        .with_cache(cache)
+        .with_whole_articles()
+        .with_trace(Arc::clone(&trace));
+    let mut all = vec![0; 2 * ARTICLE_SIZE];
+    reader.read_exact(&mut all).await.unwrap();
+    paused_until_failed(&server, id).await;
+
+    // Hold the demand retry's `=yend` trailer after all data lines are sent: if
+    // `refetch_head` re-armed partial streaming, the small read below would return early.
+    let (arrived, release) = server.hold_trailer(id);
+    let mut chunk = vec![0; 1024];
+    {
+        let mut read = std::pin::pin!(reader.read(&mut chunk));
+        tokio::select! {
+            result = &mut read => panic!("read returned before trailer was released: {result:?}"),
+            arrived = tokio::time::timeout(Duration::from_secs(5), arrived) => {
+                arrived.expect("refetch_head sent data lines").unwrap();
+            }
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut read)
+                .await
+                .is_err(),
+            "whole_articles must wait for the trailer after refetch_head"
+        );
+        let _ = release.send(());
+        let n = tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .expect("read finishes once trailer is released")
+            .unwrap();
+        assert!(n > 0);
+        all.extend_from_slice(&chunk[..n]);
+    }
+    reader.read_to_end(&mut all).await.unwrap();
+    assert_eq!(all, corpus.data);
+    assert_eq!(server.stalled(id), 1);
+    assert!(
+        !trace
+            .records()
+            .0
+            .iter()
+            .any(|record| matches!(record.event, Event::Partial { .. })),
+        "whole_articles must not emit Event::Partial"
+    );
+}
+
 /// Waits until `id`'s stalled request has timed out.
 async fn paused_until_failed(server: &LoopbackServer, id: &str) {
     while server.stalled(id) == 0 {
@@ -1388,6 +1448,48 @@ async fn a_damaged_local_repair_falls_back_to_providers_and_reports_only_when_th
     }
 }
 
+#[tokio::test]
+async fn a_repair_storage_outage_serves_providers_and_never_fills_or_reports_a_hole() {
+    let corpus = Corpus::generate(1025, 12, ARTICLE_SIZE);
+    for provider_has_it in [true, false] {
+        let served = corpus
+            .articles
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| (provider_has_it || i != MISSING).then_some(a.clone()));
+        let server = LoopbackServer::start(served).await.unwrap();
+        let (client, layout) = setup(&corpus, &server);
+        let repaired = corpus.articles[MISSING].message_id.clone();
+        client.set_repairs(Box::new(move |id| {
+            if !matches!(id, infinidysk_nntp::RepairKey::Article(id) if id == repaired) {
+                return None;
+            }
+            Some(Box::pin(async {
+                Err(infinidysk_nntp::Error::RepairUnavailable)
+            }))
+        }));
+        // A known hole would normally play as filler without asking anyone.
+        let gaps = Arc::new(Gaps::default());
+        gaps.refresh([MISSING].into_iter().collect(), true);
+        let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&reported);
+        let mut reader = SegmentReader::new(client, layout, 3)
+            .with_gaps(gaps)
+            .with_report(Arc::new(move |index, _| seen.lock().unwrap().push(index)));
+        let mut bytes = Vec::new();
+        let result = reader.read_to_end(&mut bytes).await;
+        if provider_has_it {
+            result.unwrap();
+            assert_eq!(bytes, corpus.data, "the provider's copy serves the article");
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.to_string(), "repair storage is unavailable");
+            assert_eq!(bytes, &corpus.data[..MISSING * ARTICLE_SIZE], "no filler");
+        }
+        assert!(reported.lock().unwrap().is_empty(), "no hole is reported");
+    }
+}
+
 /// A body to keep in a cache, posted at `offset` and announcing its own length.
 fn kept(offset: u64, data: bytes::Bytes) -> infinidysk_nntp::Body {
     infinidysk_nntp::Body {
@@ -1462,6 +1564,45 @@ async fn a_retry_never_mixes_its_bytes_with_a_failed_copy_already_read() {
             assert_eq!([&head[..n], &rest[..]].concat(), corpus.data);
         }
     }
+}
+
+#[tokio::test]
+async fn whole_articles_waits_for_verified_copy_on_slow_crc_failure() {
+    const SIZE: usize = 256 * 1024;
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    let key = b"pcrc32=";
+    let wire = &corpus.articles[0].wire;
+    let at = wire.windows(key.len()).rposition(|w| w == key).unwrap() + key.len();
+    let good = String::from_utf8(wire[at..at + 8].to_vec()).unwrap();
+    let other = Corpus::generate(7, 1, SIZE).articles[0].wire.clone();
+    let mut first = corpus.articles.clone();
+    first[0].wire = with_crc(&other, &good);
+    let slow = Impairment {
+        bandwidth: Some(SIZE as u64),
+        ..Impairment::default()
+    };
+    let a = LoopbackServer::start_impaired(first, slow).await.unwrap();
+    let b = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (client, layout) = setup_on(&corpus, &[&a, &b]);
+    let trace = Arc::new(Trace::new(1024));
+    let mut reader = SegmentReader::new(client, layout, 1)
+        .with_whole_articles()
+        .with_trace(Arc::clone(&trace));
+    let mut head = vec![0; 1024];
+    reader.read_exact(&mut head).await.unwrap();
+    let mut rest = Vec::new();
+    reader.read_to_end(&mut rest).await.unwrap();
+    assert_eq!([&head[..], &rest[..]].concat(), corpus.data);
+    assert!(
+        !trace
+            .records()
+            .0
+            .iter()
+            .any(|record| matches!(record.event, Event::Partial { .. })),
+        "whole_articles must not emit Event::Partial"
+    );
 }
 
 #[tokio::test]

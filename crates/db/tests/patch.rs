@@ -296,12 +296,12 @@ async fn backup_inspection_rejects_catalog_mismatches_even_with_valid_payloads()
             .await
             .unwrap();
         fixture.db.backup_into(&path, || false).await.unwrap();
+        let check = infinidysk_db::check_file(&path, || false).await.unwrap();
+        assert_eq!(check.problems, Vec::<String>::new());
+        // The restored file: the header the store writes, then the article.
         assert_eq!(
-            infinidysk_db::check_file(&path, || false)
-                .await
-                .unwrap()
-                .problems,
-            Vec::<String>::new()
+            (check.repair_files, check.repair_bytes),
+            (1, patch.encode().unwrap().len() as u64 + 3)
         );
         let mut conn = SqliteConnection::connect(&format!("sqlite://{}", path.display()))
             .await
@@ -1293,7 +1293,12 @@ async fn sibling_changes_before_or_after_settlement_require_a_new_check() {
 async fn additive_migration_keeps_existing_files_and_starts_their_generation_at_zero() {
     for mut fixture in fixtures().await {
         fixture.db.close().await;
-        let old_schema = "DROP TABLE cache_pins;
+        let old_schema = "DROP TABLE repair_bucket_inventory;
+            DROP TABLE repair_bucket_recovery;
+            DROP TABLE repair_bucket_sets;
+            DROP TABLE repair_patch_copies;
+            DROP TABLE repair_bucket;
+            DROP TABLE cache_pins;
             DROP TABLE legacy_job_ids;
             DROP TABLE legacy_paths;
             DROP TABLE replacement_reports;

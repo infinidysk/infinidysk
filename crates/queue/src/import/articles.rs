@@ -110,6 +110,11 @@ pub(super) async fn stat(job: &Job, id: &str, probe: &Probe) -> Result<bool, Err
                     .provider_stat(id, Workload::Queue, Some(probe))
                     .await
             }
+            Err(E::RepairUnavailable) => job
+                .client
+                .provider_stat(id, Workload::Queue, Some(probe))
+                .await
+                .map_err(|_| E::RepairUnavailable),
             Err(error) => Err(error),
         };
         job.progress.answer();

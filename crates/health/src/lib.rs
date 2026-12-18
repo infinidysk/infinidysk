@@ -170,6 +170,8 @@ impl Health {
         settings: watch::Receiver<Settings>,
     ) -> Result<Self, Error> {
         let http = reqwest::Client::builder()
+            // The S3 client turns on reqwest's HTTP/2; this one stays on HTTP/1.1.
+            .http1_only()
             .timeout(Duration::from_secs(30))
             .build()?;
         Ok(Self {

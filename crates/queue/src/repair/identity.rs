@@ -237,6 +237,7 @@ mod tests {
             candidates: None,
             probe: None,
             progress: None,
+            run: None,
             legacy_ids: std::collections::BTreeSet::new(),
             legacy_bytes: 0,
         }

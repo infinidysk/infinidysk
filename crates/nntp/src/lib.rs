@@ -45,7 +45,7 @@ pub use socks::Proxy;
 pub use stats::{
     LATENCY_BUCKETS, PauseKind, Paused, ProviderStats, Rescue, Workload, WorkloadStats,
 };
-pub use usage::Usage;
+pub use usage::{RunBudget, Usage};
 
 /// Provider login. `Debug` never prints the password.
 #[derive(Clone)]
@@ -85,6 +85,10 @@ pub enum Error {
     /// Every provider that could still have the article has used up its download quota.
     #[error("all providers have used up their download quota")]
     QuotaExhausted,
+    /// The request's [`RunBudget`] cannot cover another transfer. The caller's limit,
+    /// never a verdict on the article or a provider fault.
+    #[error("the run's provider download budget is spent")]
+    BudgetSpent,
     #[error("unexpected server response {code} {reply}")]
     Status { code: u16, reply: Box<str> },
     /// The provider refused the login: the credentials or the account.
@@ -99,6 +103,11 @@ pub enum Error {
     Repair(&'static str),
     #[error("local repair unavailable: stored article is missing or corrupt")]
     DamagedRepair(usize),
+    /// Storage that holds a committed repair cannot be read right now. Never a verdict on
+    /// the article: callers try providers for a named article, and otherwise stay
+    /// inconclusive, fill no gap and charge no attempt. Carries no storage detail.
+    #[error("repair storage is unavailable")]
+    RepairUnavailable,
     #[error("tls setup failed")]
     Tls(#[from] rustls::Error),
     /// The SOCKS5 proxy could not be used. A fault of the shared route, never of the

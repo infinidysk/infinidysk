@@ -379,6 +379,8 @@ impl Tests {
             .and_then(|(_, value)| serde_json::from_str(&value).ok())
             .unwrap_or_default();
         let http = reqwest::Client::builder()
+            // The S3 client turns on reqwest's HTTP/2; this one stays on HTTP/1.1.
+            .http1_only()
             .user_agent(crate::fetch::USER_AGENT)
             .timeout(Duration::from_secs(30))
             .https_only(true)

@@ -9,11 +9,13 @@ use std::ops::Range;
 
 use md5::{Digest, Md5};
 
+mod archive;
 mod field;
 mod plan;
 mod repair;
 mod verify;
 
+pub use archive::{CriticalSet, MAX_ARCHIVED_RECOVERY};
 pub use plan::{RepairSet, Source};
 pub use repair::{Error, Input, OwnedRecovery, Rank, Recovered, Recovery, Repair};
 pub use verify::{Verified, Verifier};
@@ -387,6 +389,19 @@ struct Kept {
     limit: usize,
     /// First limit/allocation failure for a required packet. Sticky: the reader is incomplete.
     overflow: Option<Overflow>,
+    /// Keeps only the rows one collection wants; see [`Reader::collecting`].
+    target: Option<Target>,
+}
+
+/// The recovery rows a collecting [`Reader`] keeps: up to `max_rows` new exponents of
+/// one `(set, slice_size)`.
+struct Target {
+    set: Id,
+    slice_size: usize,
+    max_rows: usize,
+    /// Normalized exponents the caller already holds.
+    skip: BTreeSet<u32>,
+    kept: usize,
 }
 
 impl Kept {
@@ -544,6 +559,13 @@ impl Kept {
         }
         self.ensure_room(MAP_ENTRY)?;
         self.recovery_digests.insert(key, payload_md5);
+        if let Some(target) = &self.target
+            && ((target.set, target.slice_size) != (set, slice_size)
+                || target.skip.contains(&exponent)
+                || target.kept >= target.max_rows)
+        {
+            return Ok(());
+        }
         let slot_need = if self.recovery_packets.len() == self.recovery_packets.capacity() {
             size_of::<Vec<u8>>()
         } else {
@@ -582,6 +604,9 @@ impl Kept {
         stored.extend_from_slice(packet);
         self.recovery_bytes += stored.capacity();
         self.recovery_packets.push(stored);
+        if let Some(target) = &mut self.target {
+            target.kept += 1;
+        }
         Ok(())
     }
 }
@@ -612,6 +637,43 @@ impl Reader {
             },
             ..Self::default()
         }
+    }
+
+    /// Keeps up to `max_rows` verified recovery packets of `(set, slice_size)` whose
+    /// normalized exponents are not in `skip`, and no other recovery rows. Kept rows are
+    /// required: they are never evicted, and one that does not fit makes the reader
+    /// incomplete. Metadata of every set is kept as usual.
+    pub fn collecting(set: Id, slice_size: usize, max_rows: usize, skip: &[u32]) -> Self {
+        Self {
+            kept: Kept {
+                target: Some(Target {
+                    set,
+                    slice_size,
+                    max_rows,
+                    skip: skip.iter().map(|exponent| exponent % 65_535).collect(),
+                    kept: 0,
+                }),
+                ..Kept::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Recovery rows a [`Self::collecting`] reader kept so far; zero otherwise.
+    pub fn collected(&self) -> usize {
+        self.kept.target.as_ref().map_or(0, |target| target.kept)
+    }
+
+    /// Take the verified rows of a collecting reader, including partial progress
+    /// when the next packet did not fit. Keep the original packet allocations.
+    pub fn into_collected(self) -> Result<Vec<Vec<u8>>, Error> {
+        let Some(target) = &self.kept.target else {
+            return Err(Error::Invalid("expected a collecting reader"));
+        };
+        if self.recovery_conflict(target.set, target.slice_size) {
+            return Err(Error::Invalid("conflicting recovery slices"));
+        }
+        Ok(self.kept.recovery_packets)
     }
 
     /// Admits input while the bytes pushed so far stay within `byte_limit`. The reader
@@ -785,6 +847,33 @@ impl Reader {
 
     pub fn recovery_slices(&self, set: Id, slice_size: usize) -> Result<Vec<Recovery<'_>>, Error> {
         plan::recovery(self, set, slice_size)
+    }
+
+    /// The exact verified recovery packets kept for `(set, slice_size)`, one per normalized
+    /// exponent, in the order they were read. Refuses a set whose rows conflict.
+    pub fn recovery_packets(&self, set: Id, slice_size: usize) -> Result<Vec<&[u8]>, Error> {
+        archive::recovery_packets(self, set, slice_size)
+    }
+
+    /// `row` differs from a verified recovery packet with its exponent (mod 65535) that
+    /// this reader saw, whether or not it kept that packet's payload.
+    pub fn contradicts(&self, row: &Recovery<'_>) -> bool {
+        let key = (row.set(), row.data.len(), row.exponent() % 65_535);
+        self.kept
+            .recovery_digests
+            .get(&key)
+            .is_some_and(|&seen| seen != <Id>::from(Md5::digest(row.data)))
+    }
+
+    /// Two verified recovery packets of `(set, slice_size)` shared an exponent but not
+    /// their payload.
+    fn recovery_conflict(&self, set: Id, slice_size: usize) -> bool {
+        self.kept.recovery_conflicts.contains(&(set, slice_size))
+    }
+
+    /// The complete critical packets of `set` as canonical bytes; see [`CriticalSet`].
+    pub fn critical_set(&self, set: Id, byte_limit: usize) -> Result<CriticalSet, Error> {
+        archive::critical_set(self, set, byte_limit)
     }
 
     /// Adds `set`'s recovery rows in packets found since packet `from` to `rank`, so a

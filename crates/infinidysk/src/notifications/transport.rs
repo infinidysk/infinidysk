@@ -282,6 +282,8 @@ impl Transport {
 
 fn client(policy: Policy) -> Result<Client, reqwest::Error> {
     Client::builder()
+        // The S3 client turns on reqwest's HTTP/2; this one stays on HTTP/1.1.
+        .http1_only()
         .user_agent(format!("infinidysk/{}", crate::update::VERSION))
         .redirect(redirect::Policy::none())
         .retry(retry::never())

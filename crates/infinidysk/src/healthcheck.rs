@@ -285,6 +285,8 @@ pub async fn probe(listen: SocketAddr) -> anyhow::Result<String> {
     );
     let url = format!("http://{}{PATH}", local(listen));
     let http = reqwest::Client::builder()
+        // The S3 client turns on reqwest's HTTP/2; this one stays on HTTP/1.1.
+        .http1_only()
         .no_proxy()
         .timeout(PROBE_TIMEOUT)
         .build()?;

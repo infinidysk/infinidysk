@@ -212,6 +212,10 @@ pub(super) struct Manifest {
     pub verified_ms: Option<i64>,
     pub verify_error: Option<String>,
     pub source_name: Option<String>,
+    /// From the last good check: repair files a restore writes, and their bytes with
+    /// headers. A hint for people; a restore measures its own checked copy.
+    pub repair_files: Option<u64>,
+    pub repair_bytes: Option<u64>,
 }
 
 pub(super) fn manifest_path(dir: &Path, name: &str) -> PathBuf {
@@ -321,12 +325,12 @@ pub(super) const fn reserve(bytes: u64) -> u64 {
 }
 
 /// `12.3 GB`, decimal.
-pub(super) fn gb(bytes: u64) -> String {
+pub(crate) fn gb(bytes: u64) -> String {
     format!("{}.{} GB", bytes / GB, bytes % GB / (GB / 10))
 }
 
 /// `Err` says how much `place` has and needs. `bytes` excludes the reserve.
-pub(super) fn room(free: Option<u64>, bytes: u64, place: &str, advice: &str) -> Result<(), String> {
+pub(crate) fn room(free: Option<u64>, bytes: u64, place: &str, advice: &str) -> Result<(), String> {
     let reserve = reserve(bytes);
     let need = bytes.saturating_add(reserve);
     match free {
@@ -344,6 +348,96 @@ pub(super) fn room(free: Option<u64>, bytes: u64, place: &str, advice: &str) -> 
         )),
     }
 }
+
+/// Upper bound of the space one repair file wastes in its last filesystem block.
+pub(crate) const BLOCK_BYTES: u64 = 4096;
+
+/// Space a restore takes beyond what is on disk now. The database a restore replaces is
+/// renamed to the undo copy, so it takes no new space.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct RestoreNeed {
+    /// The staged database copy; 0 once it is written.
+    pub staged: u64,
+    /// Repair files the next start writes from the copy.
+    pub repair_files: u64,
+    /// Their bytes with headers, as the repair store counts them against its quota.
+    pub repair_bytes: u64,
+}
+
+impl RestoreNeed {
+    /// The repair files on disk, rounded up to whole blocks.
+    // ponytail: counts files the live store already holds, so a restore of the same
+    // library asks for more than it uses; subtract present files if that blocks people.
+    const fn expansion(&self) -> u64 {
+        self.repair_bytes
+            .saturating_add(self.repair_files.saturating_mul(BLOCK_BYTES))
+    }
+}
+
+/// A folder's free space and the device it is on; `None` when unreadable.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Volume {
+    pub free: Option<u64>,
+    pub device: Option<u64>,
+}
+
+impl Volume {
+    /// `dir` or its nearest existing ancestor.
+    pub(crate) fn of(dir: &Path) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            free: infinidysk_stream::free_space(dir),
+            device: dir
+                .ancestors()
+                .find_map(|d| fs::metadata(d).ok().map(|m| m.dev())),
+        }
+    }
+}
+
+/// Whether a restore may go ahead: repair files beyond `quota` need `expand`, then the
+/// database folder needs the staged copy and the repair folder the expanded files, each
+/// plus a reserve. One volume holding both needs the sum. `Err` is for people.
+pub(super) fn restore_room(
+    db: Volume,
+    repairs: Volume,
+    need: RestoreNeed,
+    quota: u64,
+    expand: bool,
+) -> Result<(), String> {
+    if need.repair_bytes > quota && !expand {
+        return Err(format!(
+            "This backup restores {} of repair files, more than the normal {} repair \
+             storage. Confirm the expansion to restore all of them.",
+            gb(need.repair_bytes),
+            gb(quota)
+        ));
+    }
+    let expansion = need.expansion();
+    if need.staged == 0 && expansion == 0 {
+        return Ok(());
+    }
+    let same = db.device.is_some() && db.device == repairs.device;
+    // An unknown device may be either one, so each folder must fit both.
+    let unknown = db.device.is_none() || repairs.device.is_none();
+    if same || unknown {
+        let both = need.staged.saturating_add(expansion);
+        room(db.free, both, "The database folder", DB_ADVICE)?;
+        if unknown && expansion > 0 {
+            room(repairs.free, both, "The repair folder", REPAIR_ADVICE)?;
+        }
+        return Ok(());
+    }
+    if need.staged > 0 {
+        room(db.free, need.staged, "The database folder", DB_ADVICE)?;
+    }
+    if expansion > 0 {
+        room(repairs.free, expansion, "The repair folder", REPAIR_ADVICE)?;
+    }
+    Ok(())
+}
+
+const DB_ADVICE: &str = "Delete the undo copy or free some space.";
+pub(crate) const REPAIR_ADVICE: &str = "Free some space on its disk.";
 
 /// Backups to delete so `keep` scheduled and manual ones remain: unpinned, kind
 /// `scheduled` or `manual`, not incomplete, past the newest `keep` by `created_ms`.

@@ -17,6 +17,9 @@ export function useCatalog() {
   });
 }
 
+/** A save refused because the settings changed elsewhere. Its message is the page's own, translated. */
+export class StaleSettings extends HttpError {}
+
 /**
  * Changes only the given settings, on top of the `revision` they were read at, so a stale
  * page never reverts what someone else saved meanwhile. A conflict reloads the settings.
@@ -30,16 +33,31 @@ export function usePatchSettings() {
       } catch (error) {
         if (!(error instanceof HttpError) || error.status !== 409) throw error;
         // Reloaded before the user is asked to retry, so the retry carries the new revision.
+        let fresh;
         try {
-          client.setQueryData(["settings"], await body(api.GET("/api/v1/settings")));
+          fresh = await body(api.GET("/api/v1/settings"));
         } catch {
-          throw new HttpError(409, i18n.t("settings.conflict.reload_failed"));
+          throw new StaleSettings(409, i18n.t("settings.conflict.reload_failed"));
         }
-        throw new HttpError(409, i18n.t("settings.conflict.reloaded"));
+        // Still the same revision: the server refused the change itself, such as a bucket that needs a passed test.
+        if (fresh.revision === revision) throw error;
+        client.setQueryData(["settings"], fresh);
+        throw new StaleSettings(409, i18n.t("settings.conflict.reloaded"));
+      }
+    },
+    onError: (_, { changes }) => {
+      // A bucket change commits after the settings are saved, so a failure may follow a save that went through.
+      if (changes.par2_bucket) {
+        void client.invalidateQueries({ queryKey: ["settings"] });
+        void client.invalidateQueries({ queryKey: ["par2"] });
       }
     },
     onSuccess: (view, { changes }) => {
       client.setQueryData(["settings"], view);
+      if (changes.par2_bucket) {
+        void client.invalidateQueries({ queryKey: ["par2"] });
+        void client.invalidateQueries({ queryKey: ["par2-jobs"] });
+      }
       void client.invalidateQueries({ queryKey: ["auth"] });
       // Turning the version check off or on changes the offer the sidebar and System show.
       if (changes.update) {

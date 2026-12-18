@@ -11,11 +11,16 @@ pub struct Experiment {
     pub description: &'static str,
 }
 
-pub const EXPERIMENTS: [Experiment; 4] = [
+pub const EXPERIMENTS: [Experiment; 5] = [
     Experiment {
         name: "par2-repair",
         title: "Repair original articles with PAR2",
         description: "Repairs damaged files with their PAR2 recovery data when Arr replacement cannot, and checks degraded files before they fail. Repairs are stored on disk. Kernel and throughput validation is still pending; back up your config before enabling.",
+    },
+    Experiment {
+        name: "par2-bucket",
+        title: "Keep PAR2 repairs in S3-compatible storage",
+        description: "Lets you connect your own S3-compatible bucket under Health → PAR2 and test it. Every bucket option stays off until you turn it on, and infinidysk never deletes objects in the bucket. Storage, requests and downloads may cost money with your provider.",
     },
     Experiment {
         name: "win-floor",

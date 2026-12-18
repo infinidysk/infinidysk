@@ -8,16 +8,23 @@ use infinidysk_core::{
 use infinidysk_db::transfer::{self, Capture, PgConnection};
 use infinidysk_db::{
     Blocklisted, Conversion, Db, Handoff, HealthCheck, HealthResult, HealthState, HealthStatus,
-    HistoryEntry, Item, JobStatus, QueueEntry, Recheck, Repair, repair::Owner,
+    HistoryEntry, Item, JobStatus, QueueEntry, Recheck, Repair,
+    repair::Owner,
+    repair_bucket::{Mode, Object, RecoverySaved},
 };
 use sqlx::{AssertSqlSafe, SqlitePool};
 use std::path::PathBuf;
 use std::time::Duration;
 
 /// Every table, as the copy lists them.
-const ALL: [&str; 26] = [
+const ALL: [&str; 31] = [
     "blobs",
     "repair_patches",
+    "repair_patch_copies",
+    "repair_bucket",
+    "repair_bucket_sets",
+    "repair_bucket_recovery",
+    "repair_bucket_inventory",
     "items",
     "queue",
     "repair_jobs",
@@ -211,6 +218,50 @@ async fn seed(s: &Sqlite) -> Seeded {
         db.publish_patches((), &source, &[patch])
             .await
             .expect("publish")
+    );
+    let bucket = db
+        .bind_repair_bucket([7; 32], "v1/marker/1", [8; 32], Mode::Active, 1)
+        .await
+        .expect("bind")
+        .expect("unbound");
+    let stored = |kind: &str| Object {
+        key: format!(
+            "{kind}x{}{}",
+            if kind == "v1/index/" { '/' } else { '.' },
+            "05".repeat(32)
+        ),
+        sha256: [5; 32],
+        encoded_bytes: 9,
+    };
+    let work = db
+        .pending_patch_copies(&bucket, None, 0, 1)
+        .await
+        .expect("pending");
+    assert!(
+        db.plan_patch_copy(&bucket, &work[0], &stored("v1/patch/"))
+            .await
+            .expect("plan")
+    );
+    assert!(
+        db.confirm_patch_copy(&bucket, &work[0], &stored("v1/patch/"), 2)
+            .await
+            .expect("confirm")
+    );
+    assert!(
+        db.save_bucket_index(&bucket, &source, [1; 16], 4, &stored("v1/index/"), 2)
+            .await
+            .expect("index")
+    );
+    assert_eq!(
+        db.save_bucket_recovery(&bucket, &source, [1; 16], 4, 0, &stored("v1/recovery/"), 2)
+            .await
+            .expect("recovery"),
+        RecoverySaved::Saved
+    );
+    assert!(
+        db.record_set_inventory(&bucket, &source, &[[1; 16], [9; 16]])
+            .await
+            .expect("inventory")
     );
     let queued = JobId::new();
     db.enqueue(

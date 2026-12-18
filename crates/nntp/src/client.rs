@@ -11,10 +11,13 @@ use crate::breaker::{Breaker, Outcome};
 use crate::connection::validate_message_id;
 use crate::downloads::{Demand, Downloads, Lane};
 use crate::missing::Missing;
-use crate::pool::{Command, Failure, FetchGuard, Guarded, Load, Ownership, Pool, Tag, join_all};
+use crate::pool::{
+    Command, DisplacedHandle, Failure, FetchGuard, Guarded, Load, Ownership, Pool, ProviderSlots,
+    Tag, join_all,
+};
 use crate::stall::StallGuard;
 use crate::stats::{self, ProviderStats, Rescue, Stats, Workload};
-use crate::{ArticleFuture, Error, Progress};
+use crate::{ArticleFuture, Error, Progress, RunBudget};
 
 mod checks;
 mod diagnostic;
@@ -38,6 +41,9 @@ pub enum RepairKey<'a> {
     Article(&'a str),
     Omitted(&'a Omitted),
 }
+
+/// Maximum times one request follows successive [`Client::retire`] swaps.
+const MAX_RETIRE_MOVES: usize = 16;
 
 /// One provider's pool and its place in the cascade.
 pub struct Provider {
@@ -104,6 +110,39 @@ struct Known {
     key: String,
     name: String,
     stats: Arc<Stats>,
+    /// Tracks sockets still draining on retired generations of this provider key across
+    /// any mix of `retire` and `replace` calls, without blocking on un-retired pools.
+    retired_slots: Arc<ProviderSlots>,
+    /// Weak handles to pools displaced by [`Client::replace`] (not retired); a later
+    /// [`Client::retire`] retires them into `retired_slots`, and [`Client::close`] /
+    /// [`Client::exclusive`] wait for their open sockets to drain.
+    displaced: Vec<DisplacedHandle>,
+}
+
+impl Known {
+    fn has_occupied_draining(&mut self) -> bool {
+        let mut occupied = self.retired_slots.occupied() > 0;
+        self.displaced.retain(|handle| {
+            if !handle.is_alive() {
+                return false;
+            }
+            if handle.occupied() > 0 {
+                occupied = true;
+            }
+            true
+        });
+        occupied
+    }
+
+    fn retire_displaced(&mut self) {
+        self.displaced.retain(|handle| {
+            if !handle.is_alive() {
+                return false;
+            }
+            handle.retire();
+            false
+        });
+    }
 }
 
 /// Background admission state for one provider: its per-pool budget and, if distinct,
@@ -126,6 +165,9 @@ pub struct ProviderBudget {
 
 struct Entry {
     provider: Provider,
+    /// Miss-cache key: backbone when set, else provider key plus endpoint identity so
+    /// changing a custom provider's host/port does not inherit misses from the old server.
+    group: String,
     breaker: Arc<Breaker>,
     stall: Arc<StallGuard>,
     id: u16,
@@ -172,10 +214,7 @@ struct Preference {
 
 impl Entry {
     fn group(&self) -> &str {
-        self.provider
-            .backbone
-            .as_deref()
-            .unwrap_or(&self.provider.key)
+        &self.group
     }
 
     /// Whether this provider can serve new work right now.
@@ -213,7 +252,9 @@ impl Entry {
                 let fallback = if saturated { pool.busy_permille() } else { 0 };
                 (saturated, pool.stream_busy_permille(), fallback)
             }
-            Workload::Queue | Workload::Health => (false, pool.busy_permille(), 0),
+            Workload::Queue | Workload::Health => {
+                (!pool.background_ready(size), pool.busy_permille(), 0)
+            }
         };
         let hedge = if is_hedge && !saturated {
             match head.filter(|h| h.provider.priority == priority) {
@@ -274,22 +315,30 @@ impl Client {
 
     /// Switches every new request to `providers`, with fresh circuit breakers.
     pub fn replace(&self, providers: impl IntoIterator<Item = Provider>) {
-        drop(self.swap(providers));
+        drop(self.swap(providers, false));
     }
 
     /// [`replace`](Self::replace), and closes the old pools at once: requests already on
-    /// a connection finish, and nothing opens another connection the old way. For a new
-    /// route to the providers, such as another SOCKS5 proxy.
+    /// a connection finish, and nothing opens another connection the old way. Shares
+    /// per-provider socket reservations across the retiring and new generations so the
+    /// new pool does not exceed the configured connection limit while old sockets drain.
     pub fn retire(&self, providers: impl IntoIterator<Item = Provider>) {
-        for entry in self.swap(providers).iter() {
-            entry.provider.pool.retire();
-        }
+        drop(self.swap(providers, true));
     }
 
-    fn swap(&self, providers: impl IntoIterator<Item = Provider>) -> Arc<[Entry]> {
-        let next = {
+    fn swap(
+        &self,
+        providers: impl IntoIterator<Item = Provider>,
+        retire_previous: bool,
+    ) -> Arc<[Entry]> {
+        // Keep `known` locked across `self.providers.write()` so concurrent `retire` and
+        // `replace` calls assign trackers and publish snapshots in one serial order, and
+        // no old pool can reserve a slot under its old limit after `next` is visible.
+        // Drop both locks before `self.retired` and `refresh_checks` so awakened requests
+        // can snapshot `next` immediately.
+        let (next, previous) = {
             let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
-            providers
+            let next = providers
                 .into_iter()
                 .map(|mut provider| {
                     let index = known
@@ -300,28 +349,64 @@ impl Client {
                                 key: provider.key.clone(),
                                 name: String::new(),
                                 stats: Arc::default(),
+                                retired_slots: Arc::default(),
+                                displaced: Vec::new(),
                             });
                             known.len() - 1
                         });
                     known[index].name.clone_from(&provider.name);
                     provider.pool.set_stats(Arc::clone(&known[index].stats));
+                    provider
+                        .pool
+                        .set_slots(Arc::clone(&known[index].retired_slots));
+                    let group = provider.backbone.clone().unwrap_or_else(|| {
+                        format!(
+                            "{}\0{}:{}",
+                            provider.key,
+                            provider.pool.host(),
+                            provider.pool.port()
+                        )
+                    });
                     Entry {
                         stats: Arc::clone(&known[index].stats),
                         id: u16::try_from(index).unwrap_or(u16::MAX),
+                        group,
                         provider,
                         breaker: Arc::new(Breaker::new()),
                         stall: Arc::new(StallGuard::new()),
                     }
                 })
-                .collect::<Arc<[Entry]>>()
-        };
-        let previous = std::mem::replace(
-            &mut *self
+                .collect::<Arc<[Entry]>>();
+            let mut current = self
                 .providers
                 .write()
-                .unwrap_or_else(PoisonError::into_inner),
-            Arc::clone(&next),
-        );
+                .unwrap_or_else(PoisonError::into_inner);
+            if retire_previous {
+                for entry in current.iter() {
+                    entry.provider.pool.retire();
+                }
+                // Also retire any earlier `replace`-displaced pools so a `replace -> retire`
+                // sequence cannot let the new pool dial beside still-open displaced sockets.
+                for k in known.iter_mut() {
+                    k.retire_displaced();
+                }
+            } else {
+                // `replace` leaves prior pools open for in-flight cascades; stop any
+                // background warm-up on them and keep weak handles for a later `retire`,
+                // `close`, or `exclusive` without blocking `next`.
+                for entry in current.iter() {
+                    entry.provider.pool.stop_warming();
+                    if let Some(k) = known.get_mut(usize::from(entry.id)) {
+                        k.displaced.retain(DisplacedHandle::is_alive);
+                        k.displaced.push(entry.provider.pool.displaced_handle());
+                    }
+                }
+            }
+            let previous = std::mem::replace(&mut *current, Arc::clone(&next));
+            drop(current);
+            drop(known);
+            (next, previous)
+        };
         let mut retired = self.retired.lock().unwrap_or_else(PoisonError::into_inner);
         let mut retire_budget = |old: &Arc<Downloads>| {
             let kept = next.iter().any(|e| {
@@ -747,6 +832,9 @@ impl Client {
     /// Opens up to `connections` across the first healthy level, split by connection
     /// limits, so a stream's first reads skip the handshakes.
     pub async fn prewarm(&self, connections: usize) {
+        // Counted before preempting so a diagnostic being granted sees playback prewarm,
+        // without waiting on `self.gate` (which a preempted diagnostic still holds).
+        let _admitted = Load::acquire(&self.admitted);
         self.cancel_lease();
         let providers = self.snapshot();
         let healthy = || providers.iter().filter(|e| e.eligible());
@@ -788,6 +876,45 @@ impl Client {
         .await;
     }
 
+    /// Tops each pool up to its warm floor, retrying as retiring sockets from previous
+    /// generations close. Releases the diagnostic gate while waiting so a speed test or
+    /// tuning run is never held up by draining sockets, and stops if a newer swap retires
+    /// or displaces these pools.
+    pub async fn warm_after_retire(&self) {
+        let providers = self.snapshot();
+        join_all(
+            providers
+                .iter()
+                .filter(|e| e.provider.pool.min_connections() > 0)
+                .map(|e| {
+                    let providers = Arc::clone(&providers);
+                    async move {
+                        let pool = &e.provider.pool;
+                        loop {
+                            if !Arc::ptr_eq(&providers, &self.snapshot())
+                                || pool.is_closing()
+                                || e.breaker.is_open()
+                                || pool.exhausted()
+                                || pool.blocked()
+                            {
+                                break;
+                            }
+                            let limited_by_retired = {
+                                let Ok(_open) = self.gate.try_read() else {
+                                    break;
+                                };
+                                pool.prewarm_inner(pool.min_connections()).await
+                            };
+                            if !limited_by_retired || !pool.wait_for_warm_room().await {
+                                break;
+                            }
+                        }
+                    }
+                }),
+        )
+        .await;
+    }
+
     /// Tries a login to the provider with settings id `key` now, ending its pause when
     /// it works, and closes its circuit once a connection is open. Shares a login
     /// already being tried. Refused while a [`Diagnostic`] is held, as the login could take
@@ -809,14 +936,37 @@ impl Client {
     }
 
     /// Stops provider pools from accepting work. Waits up to `wait` for handshakes
-    /// and sockets to close; a handshake finishing later cannot publish a worker.
+    /// and sockets to close (including retired and displaced generations); a handshake
+    /// finishing later cannot publish a worker.
     pub async fn close(&self, wait: Duration) {
-        let providers = self.snapshot();
-        for entry in providers.iter() {
-            entry.provider.pool.close();
-        }
-        let deadline = Instant::now() + wait;
-        while providers.iter().any(|e| e.provider.pool.occupied() > 0) && Instant::now() < deadline
+        let providers = {
+            let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+            let current = self
+                .providers
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            for entry in current.iter() {
+                entry.provider.pool.close();
+            }
+            // Also retire any `replace`-displaced pools under the same lock order as
+            // `swap()` so queued requests on them cannot dial after `close()` returns.
+            for k in known.iter_mut() {
+                k.retire_displaced();
+            }
+            let snapshot = Arc::clone(&*current);
+            drop(current);
+            drop(known);
+            snapshot
+        };
+        let deadline = tokio::time::Instant::now() + wait;
+        while (providers.iter().any(|e| e.provider.pool.occupied() > 0)
+            || self
+                .known
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter_mut()
+                .any(Known::has_occupied_draining))
+            && tokio::time::Instant::now() < deadline
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -879,6 +1029,26 @@ impl Client {
             probe: probe.cloned(),
             progress: progress.cloned(),
             expect,
+            ..Tag::UNTRACKED
+        };
+        self.provider_body_tagged(message_id, tag).await
+    }
+
+    /// [`provider_body_with`](Self::provider_body_with) charging every transfer, retries
+    /// and other providers included, to `run` when given. Once `run` cannot cover another
+    /// transfer the request ends with [`Error::BudgetSpent`]: no further provider is
+    /// tried, and no miss or provider failure is recorded for it.
+    pub async fn provider_body_within(
+        &self,
+        message_id: &str,
+        workload: Workload,
+        probe: Option<&Probe>,
+        run: Option<&Arc<RunBudget>>,
+    ) -> Result<Body, Error> {
+        let tag = Tag {
+            workload,
+            probe: probe.cloned(),
+            run: run.cloned(),
             ..Tag::UNTRACKED
         };
         self.provider_body_tagged(message_id, tag).await
@@ -1086,6 +1256,14 @@ impl Client {
         match self.repaired(message_id, None).await {
             Ok(Some(_)) => return Ok(()),
             Err(Error::DamagedRepair(_)) if workload == Workload::Health => {}
+            // A storage outage is no verdict: a provider may still answer, and its miss
+            // must not stand in for the repair that could not be read.
+            Err(Error::RepairUnavailable) => {
+                return self
+                    .provider_stat(message_id, workload, probe)
+                    .await
+                    .map_err(|_| Error::RepairUnavailable);
+            }
             Err(error) => return Err(error),
             Ok(None) => {}
         }
@@ -1145,24 +1323,51 @@ impl Client {
         }
         validate_message_id(message_id)?;
         let _admitted = self.admit(base.workload).await;
-        // A route change retires the pools under a request; it moves to the new ones once.
+        // A settings or route change retires the pools under a request; move to newer
+        // snapshots up to MAX_RETIRE_MOVES times while providers keep changing.
         let mut providers = self.snapshot();
-        let mut moved = false;
+        let mut moves = 0;
         loop {
-            let (result, retired) = self.cascade(&providers, command, message_id, &base).await;
-            if result.is_err() && retired && !moved {
+            let outcome = self.cascade(&providers, command, message_id, &base).await;
+            if matches!(outcome.result, Ok(_) | Err(Error::BudgetSpent)) {
+                return outcome.result;
+            }
+            let retired = outcome.retired
+                || providers
+                    .iter()
+                    .any(|entry| entry.provider.pool.is_closing());
+            if retired && moves < MAX_RETIRE_MOVES {
                 let next = self.snapshot();
                 if !Arc::ptr_eq(&providers, &next) {
                     providers = next;
-                    moved = true;
+                    moves += 1;
                     continue;
                 }
+            }
+            let result = match outcome.result {
+                // If retirement migration ran out while a retired provider could still
+                // hold an intact copy, report a transient error rather than a false miss
+                // or bad-copy failure.
+                Err(error)
+                    if retired
+                        && moves >= MAX_RETIRE_MOVES
+                        && (error.is_bad_copy() || matches!(error, Error::NotFound)) =>
+                {
+                    Err(Error::Unavailable)
+                }
+                other => other,
+            };
+            if result.is_err()
+                && let Some(stats) = outcome.failed_stats
+            {
+                stats.failed(base.workload);
             }
             return result;
         }
     }
 
-    /// One pass of [`request`](Self::request) over `providers`; also whether a provider
+    /// One pass of [`request`](Self::request) over `providers`; also reports the provider
+    /// stats to blame if this error is returned to the caller, and whether any provider
     /// was skipped because its pool was retired.
     #[allow(clippy::significant_drop_tightening)] // False positive: `order` holds only references.
     async fn cascade(
@@ -1171,10 +1376,14 @@ impl Client {
         command: Command,
         message_id: &str,
         base: &Tag,
-    ) -> (Result<Option<Body>, Error>, bool) {
+    ) -> CascadeOutcome {
         let workload = base.workload;
         if providers.is_empty() {
-            return (Err(Error::Unavailable), false);
+            return CascadeOutcome {
+                result: Err(Error::Unavailable),
+                failed_stats: None,
+                retired: false,
+            };
         }
         let mut retired = false;
         let is_hedge = base.hedge.is_some();
@@ -1194,7 +1403,7 @@ impl Client {
 
         let mut state = CascadeState::default();
         // When every circuit is open, try them anyway: the fault is likely ours.
-        for force in [false, true] {
+        'pass: for force in [false, true] {
             let mut attempted = false;
             let req = CascadeReq {
                 command,
@@ -1221,24 +1430,44 @@ impl Client {
                         .try_entry(entry, &level[idx + 1..], &req, &mut state)
                         .await
                     {
-                        EntryStep::Done(body) => return (Ok(body), retired),
+                        EntryStep::Done(result) => {
+                            return CascadeOutcome {
+                                result,
+                                failed_stats: None,
+                                retired,
+                            };
+                        }
                         EntryStep::Deferred => deferred.push(entry),
                         EntryStep::Continue => {}
                         EntryStep::Attempted => attempted = true,
                         EntryStep::Retired => {
-                            attempted = true;
                             retired = true;
+                            // After `Client::retire`, stop walking the old snapshot at once
+                            // so a backup whose `retire()` is next in line cannot answer and
+                            // bypass migration. A route retired on its own leaves the
+                            // snapshot in place, so the other providers still serve.
+                            if self.superseded(providers) {
+                                break 'pass;
+                            }
                         }
                     }
                 }
                 for entry in deferred {
                     match self.try_entry(entry, &[], &req, &mut state).await {
-                        EntryStep::Done(body) => return (Ok(body), retired),
+                        EntryStep::Done(result) => {
+                            return CascadeOutcome {
+                                result,
+                                failed_stats: None,
+                                retired,
+                            };
+                        }
                         EntryStep::Deferred | EntryStep::Continue => {}
                         EntryStep::Attempted => attempted = true,
                         EntryStep::Retired => {
-                            attempted = true;
                             retired = true;
+                            if self.superseded(providers) {
+                                break 'pass;
+                            }
                         }
                     }
                 }
@@ -1258,22 +1487,31 @@ impl Client {
         };
         // ponytail: a request that never reached a provider (all skipped) is not
         // counted; give the client its own counter if quota cut-offs need showing.
-        let error = match last_error {
+        let (error, failed_stats) = match last_error {
             // A transiently skipped or failed provider may hold an intact copy.
             Some((error, stats)) if error.is_bad_copy() && (state.skipped || state.failed) => {
-                stats.failed(workload);
-                Error::Unavailable
+                (Error::Unavailable, Some(Arc::clone(stats)))
             }
-            Some((error, stats)) => {
-                stats.failed(workload);
-                error
+            Some((error, stats)) => (error, Some(Arc::clone(stats))),
+            None if retired => (Error::Closed, None),
+            None if state.skipped => (Error::Unavailable, None),
+            None if state.quota_skipped && state.first_miss.is_none() => {
+                (Error::QuotaExhausted, None)
             }
-            None if retired => Error::Closed,
-            None if state.skipped => Error::Unavailable,
-            None if state.quota_skipped && state.first_miss.is_none() => Error::QuotaExhausted,
-            None => Error::NotFound,
+            None => (Error::NotFound, None),
         };
-        (Err(error), retired)
+        CascadeOutcome {
+            result: Err(error),
+            failed_stats,
+            retired,
+        }
+    }
+
+    /// Whether [`swap`](Self::swap) has published a newer snapshot than `providers`.
+    /// `swap` retires the old pools under the write lock, so a request that sees a
+    /// retired pool from a swap waits here until the new snapshot is visible.
+    fn superseded(&self, providers: &Arc<[Entry]>) -> bool {
+        !Arc::ptr_eq(providers, &self.snapshot())
     }
 
     fn has_same_priority_peer(
@@ -1310,6 +1548,9 @@ impl Client {
         req: &CascadeReq<'_>,
         state: &mut CascadeState<'a>,
     ) -> EntryStep {
+        if entry.provider.pool.is_closing() {
+            return EntryStep::Retired;
+        }
         let backbone = entry.provider.backbone.as_deref();
         if backbone.is_some_and(|b| state.missed.contains(&b)) {
             return EntryStep::Continue;
@@ -1356,11 +1597,32 @@ impl Client {
             )
         };
         let defer = has_peer && (!req.is_hedge || peer_ready());
+        let check_bg_peer =
+            req.base.workload != Workload::Stream && !req.force && !peers.is_empty();
+        let bg_peer_ready = |held_shared: Option<(&Arc<Downloads>, usize)>| {
+            peers.iter().any(|other| {
+                other
+                    .provider
+                    .backbone
+                    .as_deref()
+                    .is_none_or(|b| !state.missed.contains(&b))
+                    && !self.missing.peek(other.group(), req.message_id)
+                    && !other.provider.pool.is_closing()
+                    && !other.provider.pool.exhausted()
+                    && !other.provider.pool.blocked()
+                    && other.breaker.may_attempt(false)
+                    && other
+                        .provider
+                        .pool
+                        .background_ready_for(req.size, held_shared)
+            })
+        };
         let guard = FetchGuard {
             breaker: &entry.breaker,
             force: req.force,
             stall: req.track_stall.then_some((&entry.stall, defer)),
             peer_ready: has_peer.then_some(&peer_ready as &(dyn Fn() -> bool + Sync)),
+            bg_peer_ready: check_bg_peer.then_some(&bg_peer_ready as crate::pool::BgPeerReady<'_>),
         };
         let guarded = entry
             .provider
@@ -1377,6 +1639,12 @@ impl Client {
                 state.quota_skipped = true;
                 return EntryStep::Continue;
             }
+            // The caller's limit, not the provider's: any attempt drops unrecorded.
+            Guarded::Unattempted(Failure::Request(Error::BudgetSpent))
+            | Guarded::Finished {
+                result: Err(Failure::Request(Error::BudgetSpent)),
+                ..
+            } => return EntryStep::Done(Err(Error::BudgetSpent)),
             Guarded::Unattempted(failure) => {
                 return match failure {
                     Failure::Request(Error::Closed) if entry.provider.pool.is_closing() => {
@@ -1442,7 +1710,7 @@ impl Client {
                         .entry((from, entry.id, reason))
                         .or_default() += 1;
                 }
-                return EntryStep::Done(body);
+                return EntryStep::Done(Ok(body));
             }
             Err(Failure::Request(Error::NotFound)) => (Outcome::Miss, None),
             Err(Failure::Request(error)) if error.is_bad_copy() => (Outcome::Miss, Some(error)),
@@ -1513,8 +1781,15 @@ struct CascadeState<'a> {
     placed: Option<(Box<Placement>, &'a Arc<Stats>)>,
 }
 
+struct CascadeOutcome {
+    result: Result<Option<Body>, Error>,
+    failed_stats: Option<Arc<Stats>>,
+    retired: bool,
+}
+
 enum EntryStep {
-    Done(Option<Body>),
+    /// A successful request or an exhausted run budget ends the cascade.
+    Done(Result<Option<Body>, Error>),
     Deferred,
     Continue,
     Attempted,
@@ -3560,6 +3835,972 @@ mod tests {
         assert_eq!(p0_srv.body_commands(), 1);
 
         stalled.abort();
+        drop(release);
+    }
+
+    #[tokio::test]
+    async fn lowering_limit_waits_for_client_side_slot_release_before_new_pool_dials() {
+        use std::task::{Context, Poll, Waker};
+
+        let corpus = Corpus::generate(1025, 3, 1024);
+        let server = LoopbackServer::start_limited(corpus.articles.clone(), 2)
+            .await
+            .unwrap();
+        let make = |max_connections, min_connections| {
+            let endpoint = Endpoint::new(
+                "127.0.0.1",
+                server.addr().port(),
+                TlsMode::Plain,
+                Some(crate::Credentials {
+                    username: "u".to_owned(),
+                    password: "p".to_owned(),
+                }),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let config = PoolConfig {
+                max_connections,
+                pipeline_depth: 1,
+                idle_timeout: Duration::from_secs(5),
+                min_connections,
+            };
+            Provider {
+                pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+                key: "lowered".to_owned(),
+                name: "lowered".to_owned(),
+                priority: 0,
+                backbone: None,
+            }
+        };
+        let client = Arc::new(Client::new([make(2, 0)]));
+        let retired_slots = Arc::clone(&client.known.lock().unwrap()[0].retired_slots);
+
+        let (a0, r0) = server.hold_article(&corpus.articles[0].message_id);
+        let (a1, r1) = server.hold_article(&corpus.articles[1].message_id);
+        let f0 = tokio::spawn({
+            let (client, id) = (Arc::clone(&client), corpus.articles[0].message_id.clone());
+            async move { client.body(&id, Workload::Queue, None).await.map(drop) }
+        });
+        let f1 = tokio::spawn({
+            let (client, id) = (Arc::clone(&client), corpus.articles[1].message_id.clone());
+            async move { client.body(&id, Workload::Queue, None).await.map(drop) }
+        });
+        tokio::time::timeout(Duration::from_secs(2), a0)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), a1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retired_slots.occupied(), 0);
+        let logins_before = server.logins();
+        assert_eq!(logins_before, 2);
+
+        // Lower cap from 2 to 1 with warm floor 1, and poll f2 into the new pool's slot wait.
+        client.retire([make(1, 1)]);
+        assert_eq!(retired_slots.occupied(), 2);
+        let mut f2 = Box::pin(client.body(&corpus.articles[2].message_id, Workload::Queue, None));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(f2.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(client.free_permits(), Some(0));
+
+        // Release only the first held BODY and wait for the client-side `Slot::drop` to
+        // decrement `retired_slots.occupied()` from 2 to 1.
+        r0.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), f0)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while retired_slots.occupied() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first retired slot dropped on the client side");
+
+        // Explicitly poll f2 and invoke warm() while the second old socket still holds
+        // the lone slot: neither may reserve or dial a replacement.
+        assert!(matches!(f2.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(client.stats()[0].connecting, 0);
+        client.warm().await;
+        assert_eq!(client.stats()[0].connecting, 0);
+        assert_eq!(retired_slots.occupied(), 1);
+        assert_eq!(server.logins(), logins_before);
+        assert_eq!(server.open_connections(), 1);
+
+        // Releasing the second old socket frees the final slot so f2 dials and completes.
+        r1.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), f1)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), f2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(server.logins(), logins_before + 1);
+        assert_eq!(server.peak_connections(), 2);
+        assert_eq!(client.stats()[0].connect_failures, 0);
+    }
+
+    #[tokio::test]
+    async fn warm_after_retire_warms_once_retired_sockets_quit_and_mixed_replace_retire_keeps_cap()
+    {
+        let corpus = Corpus::generate(1025, 2, 1024);
+        let server = LoopbackServer::start_limited(corpus.articles.clone(), 1)
+            .await
+            .unwrap();
+        let make = |min_connections| {
+            let endpoint = Endpoint::new(
+                "127.0.0.1",
+                server.addr().port(),
+                TlsMode::Plain,
+                Some(crate::Credentials {
+                    username: "u".to_owned(),
+                    password: "p".to_owned(),
+                }),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let config = PoolConfig {
+                max_connections: 1,
+                pipeline_depth: 1,
+                idle_timeout: Duration::from_secs(5),
+                min_connections,
+            };
+            Provider {
+                pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+                key: "mixed".to_owned(),
+                name: "mixed".to_owned(),
+                priority: 0,
+                backbone: None,
+            }
+        };
+        let client = Arc::new(Client::new([make(1)]));
+        let (a0, r0) = server.hold_article(&corpus.articles[0].message_id);
+        let f0 = tokio::spawn({
+            let (client, id) = (Arc::clone(&client), corpus.articles[0].message_id.clone());
+            async move { client.body(&id, Workload::Queue, None).await.map(drop) }
+        });
+        tokio::time::timeout(Duration::from_secs(2), a0)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Mix retire(B) -> replace(C) -> retire(D) while A still holds the sole slot.
+        client.retire([make(1)]);
+        client.replace([make(1)]);
+        client.retire([make(1)]);
+        let mut warm = Box::pin(client.warm_after_retire());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            warm.as_mut().poll(&mut cx),
+            std::task::Poll::Pending
+        ));
+        // D must not bypass cap 1 while retired A still holds the slot, and warm_after_retire
+        // must release the diagnostic gate while parked in wait_for_warm_room.
+        let gate_guard = client
+            .gate
+            .try_write()
+            .expect("warm_after_retire must drop the diagnostic gate while waiting");
+        drop(gate_guard);
+        assert_eq!(server.peak_connections(), 1);
+        assert_eq!(server.logins(), 1);
+
+        r0.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), f0)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), warm)
+            .await
+            .unwrap();
+        assert_eq!(client.stats()[0].live, 1);
+        assert_eq!(server.peak_connections(), 1);
+        assert_eq!(server.logins(), 2);
+        assert_eq!(client.stats()[0].connect_failures, 0);
+
+        // Also test the opposite mix: hold BODY on A -> replace(B) -> retire(C).
+        // `retire(C)` must retire displaced A too so C cannot dial while A holds the slot.
+        let (a1, r1) = server.hold_article(&corpus.articles[1].message_id);
+        let f1 = tokio::spawn({
+            let (client, id) = (Arc::clone(&client), corpus.articles[1].message_id.clone());
+            async move { client.body(&id, Workload::Queue, None).await.map(drop) }
+        });
+        tokio::time::timeout(Duration::from_secs(2), a1)
+            .await
+            .unwrap()
+            .unwrap();
+        let logins_before = server.logins();
+        client.replace([make(1)]);
+        client.retire([make(1)]);
+        let mut warm2 = Box::pin(client.warm_after_retire());
+        assert!(matches!(
+            warm2.as_mut().poll(&mut cx),
+            std::task::Poll::Pending
+        ));
+        assert_eq!(server.peak_connections(), 1);
+        assert_eq!(server.logins(), logins_before);
+
+        r1.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), f1)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), warm2)
+            .await
+            .unwrap();
+        assert_eq!(client.stats()[0].live, 1);
+        assert_eq!(server.peak_connections(), 1);
+        assert_eq!(server.logins(), logins_before + 1);
+        assert_eq!(client.stats()[0].connect_failures, 0);
+    }
+
+    #[tokio::test]
+    async fn replace_and_retire_detach_warm_handshake_releasing_gate_while_holding_slot_through_quit()
+     {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let make = |key: &str| {
+            let endpoint = Endpoint::new(
+                "127.0.0.1",
+                port,
+                TlsMode::Plain,
+                Some(crate::Credentials {
+                    username: "u".to_owned(),
+                    password: "p".to_owned(),
+                }),
+                Duration::from_secs(30),
+            )
+            .unwrap();
+            let config = PoolConfig {
+                max_connections: 1,
+                pipeline_depth: 1,
+                idle_timeout: Duration::from_secs(5),
+                min_connections: 1,
+            };
+            Provider {
+                pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+                key: key.to_owned(),
+                name: key.to_owned(),
+                priority: 0,
+                backbone: None,
+            }
+        };
+        let client = Arc::new(Client::new([make("warm")]));
+        let warm_task = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.warm_after_retire().await }
+        });
+        // Accept TCP, greet, and wait for AUTHINFO USER so the warm dial is guaranteed to
+        // be past the cancellable TCP stage and inside authentication before retiring.
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut conn = BufReader::new(stream);
+        conn.get_mut().write_all(b"200 ready\r\n").await.unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), conn.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(line.trim_end(), "AUTHINFO USER u");
+        assert_eq!(client.stats()[0].connecting, 1);
+
+        // Retiring for the same provider must release the diagnostic gate promptly while
+        // keeping the slot reserved through auth + QUIT so the replacement cannot overlap.
+        client.retire([make("warm")]);
+        tokio::time::timeout(Duration::from_secs(1), warm_task)
+            .await
+            .expect("warm_after_retire detached promptly instead of holding the gate")
+            .unwrap();
+        let gate_guard = client
+            .gate
+            .try_write()
+            .expect("detached warm handshake released the diagnostic gate");
+        drop(gate_guard);
+        let retired_slots = Arc::clone(&client.known.lock().unwrap()[0].retired_slots);
+        assert_eq!(retired_slots.occupied(), 1);
+
+        // Finish AUTHINFO PASS on the retired warm dial; it must send QUIT without
+        // publishing a worker, and the replacement must NOT dial until QUIT finishes.
+        let mut replacement_warm = Box::pin(client.warm_after_retire());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            replacement_warm.as_mut().poll(&mut cx),
+            std::task::Poll::Pending
+        ));
+        conn.get_mut().write_all(b"381 pass\r\n").await.unwrap();
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(2), conn.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(line.trim_end(), "AUTHINFO PASS p");
+        conn.get_mut().write_all(b"281 ok\r\n").await.unwrap();
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(2), conn.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(line.trim_end(), "QUIT");
+
+        tokio::select! {
+            () = &mut replacement_warm => panic!("replacement warmed before old QUIT finished"),
+            accepted = listener.accept() => {
+                panic!("replacement dialed before old warm session finished QUIT: {accepted:?}")
+            }
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+        assert_eq!(retired_slots.occupied(), 1);
+
+        // Answering QUIT releases the slot and lets the replacement warm up cleanly.
+        conn.get_mut().write_all(b"205 closing\r\n").await.unwrap();
+        drop(conn);
+        let accept_replacement = async {
+            let (stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut next = BufReader::new(stream);
+            next.get_mut().write_all(b"200 ready\r\n").await.unwrap();
+            let mut cmd = String::new();
+            tokio::time::timeout(Duration::from_secs(2), next.read_line(&mut cmd))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(cmd.trim_end(), "AUTHINFO USER u");
+            next.get_mut().write_all(b"381 pass\r\n").await.unwrap();
+            cmd.clear();
+            tokio::time::timeout(Duration::from_secs(2), next.read_line(&mut cmd))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(cmd.trim_end(), "AUTHINFO PASS p");
+            next.get_mut().write_all(b"281 ok\r\n").await.unwrap();
+            next
+        };
+        let ((), _next) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(replacement_warm, accept_replacement)
+        })
+        .await
+        .unwrap();
+        assert_eq!(retired_slots.occupied(), 0);
+        assert_eq!(client.stats()[0].live, 1);
+
+        // Plain `replace` must also stop and detach an in-flight warm handshake (releasing
+        // the diagnostic gate immediately), and a subsequent `retire` must still keep that
+        // displaced handshake's slot reserved through QUIT before the next pool dials.
+        let client2 = Arc::new(Client::new([make("warm-replace")]));
+        let warm_task2 = tokio::spawn({
+            let client = Arc::clone(&client2);
+            async move { client.warm_after_retire().await }
+        });
+        let (stream2, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut conn2 = BufReader::new(stream2);
+        conn2.get_mut().write_all(b"200 ready\r\n").await.unwrap();
+        let mut line2 = String::new();
+        tokio::time::timeout(Duration::from_secs(2), conn2.read_line(&mut line2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(line2.trim_end(), "AUTHINFO USER u");
+        assert_eq!(client2.stats()[0].connecting, 1);
+
+        client2.replace([make("warm-replace")]);
+        tokio::time::timeout(Duration::from_secs(1), warm_task2)
+            .await
+            .expect("replace detached warm_after_retire promptly instead of holding the gate")
+            .unwrap();
+        let gate_guard2 = client2
+            .gate
+            .try_write()
+            .expect("plain replace released the diagnostic gate");
+        drop(gate_guard2);
+
+        client2.retire([make("warm-replace")]);
+        let retired_slots2 = Arc::clone(&client2.known.lock().unwrap()[0].retired_slots);
+        assert_eq!(retired_slots2.occupied(), 1);
+        let mut replacement_warm2 = Box::pin(client2.warm_after_retire());
+        assert!(matches!(
+            replacement_warm2.as_mut().poll(&mut cx),
+            std::task::Poll::Pending
+        ));
+
+        conn2.get_mut().write_all(b"381 pass\r\n").await.unwrap();
+        line2.clear();
+        tokio::time::timeout(Duration::from_secs(2), conn2.read_line(&mut line2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(line2.trim_end(), "AUTHINFO PASS p");
+        conn2.get_mut().write_all(b"281 ok\r\n").await.unwrap();
+        line2.clear();
+        tokio::time::timeout(Duration::from_secs(2), conn2.read_line(&mut line2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(line2.trim_end(), "QUIT");
+
+        tokio::select! {
+            () = &mut replacement_warm2 => panic!("replacement warmed before displaced QUIT finished"),
+            accepted = listener.accept() => {
+                panic!("replacement dialed before displaced warm session finished QUIT: {accepted:?}")
+            }
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+        assert_eq!(retired_slots2.occupied(), 1);
+
+        conn2.get_mut().write_all(b"205 closing\r\n").await.unwrap();
+        drop(conn2);
+        let accept_replacement2 = async {
+            let (stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut next = BufReader::new(stream);
+            next.get_mut().write_all(b"200 ready\r\n").await.unwrap();
+            let mut cmd = String::new();
+            tokio::time::timeout(Duration::from_secs(2), next.read_line(&mut cmd))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(cmd.trim_end(), "AUTHINFO USER u");
+            next.get_mut().write_all(b"381 pass\r\n").await.unwrap();
+            cmd.clear();
+            tokio::time::timeout(Duration::from_secs(2), next.read_line(&mut cmd))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(cmd.trim_end(), "AUTHINFO PASS p");
+            next.get_mut().write_all(b"281 ok\r\n").await.unwrap();
+            next
+        };
+        let ((), _next2) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(replacement_warm2, accept_replacement2)
+        })
+        .await
+        .unwrap();
+        assert_eq!(retired_slots2.occupied(), 0);
+        assert_eq!(client2.stats()[0].live, 1);
+    }
+
+    #[tokio::test]
+    async fn background_work_defers_pool_blocked_by_retired_sockets_to_same_priority_peer() {
+        let corpus = Corpus::generate(1025, 3, 1024);
+        let a_srv = LoopbackServer::start_limited(corpus.articles.clone(), 1)
+            .await
+            .unwrap();
+        let b_srv = LoopbackServer::start_limited(corpus.articles.clone(), 1)
+            .await
+            .unwrap();
+        let make = |port, key: &str| {
+            let endpoint = Endpoint::new(
+                "127.0.0.1",
+                port,
+                TlsMode::Plain,
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let config = PoolConfig {
+                max_connections: 1,
+                pipeline_depth: 1,
+                idle_timeout: Duration::from_secs(5),
+                min_connections: 0,
+            };
+            Provider {
+                pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+                key: key.to_owned(),
+                name: key.to_owned(),
+                priority: 0,
+                backbone: None,
+            }
+        };
+        let client = Arc::new(Client::new([make(a_srv.addr().port(), "a")]));
+        let (a0, r0) = a_srv.hold_article(&corpus.articles[0].message_id);
+        let f0 = tokio::spawn({
+            let (client, id) = (Arc::clone(&client), corpus.articles[0].message_id.clone());
+            async move { client.body(&id, Workload::Queue, None).await.map(drop) }
+        });
+        tokio::time::timeout(Duration::from_secs(2), a0)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Retire A and add same-priority peer B while A's sole slot is still held.
+        client.retire([
+            make(a_srv.addr().port(), "a"),
+            make(b_srv.addr().port(), "b"),
+        ]);
+        // Queue and Health requests must pick ready same-priority peer B immediately
+        // instead of parking behind A's retired socket.
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            client.body(&corpus.articles[1].message_id, Workload::Queue, None),
+        )
+        .await
+        .expect("queue read used ready peer B without waiting for A's retired socket")
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            client.stat(&corpus.articles[2].message_id, Workload::Health, None),
+        )
+        .await
+        .expect("health stat used ready peer B without waiting for A's retired socket")
+        .unwrap();
+        assert_eq!(b_srv.body_commands(), 1);
+        assert_eq!(b_srv.stat_commands(), 1);
+        assert_eq!(a_srv.peak_connections(), 1);
+
+        r0.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), f0)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        // Also cover the 4-slot playback headroom case: with limit 4 and 3 retired sockets
+        // (and after warm() turns the 4th slot into A's sole idle worker), background work
+        // still cannot use A and must pick ready same-priority peer B immediately.
+        let corpus4 = Corpus::generate(1025, 6, 1024);
+        let a4_srv = LoopbackServer::start_limited(corpus4.articles.clone(), 4)
+            .await
+            .unwrap();
+        let b4_srv = LoopbackServer::start_limited(corpus4.articles.clone(), 4)
+            .await
+            .unwrap();
+        let make4 = |port, key: &str, min_connections| {
+            let endpoint = Endpoint::new(
+                "127.0.0.1",
+                port,
+                TlsMode::Plain,
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let config = PoolConfig {
+                max_connections: 4,
+                pipeline_depth: 1,
+                idle_timeout: Duration::from_secs(5),
+                min_connections,
+            };
+            Provider {
+                pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+                key: key.to_owned(),
+                name: key.to_owned(),
+                priority: 0,
+                backbone: None,
+            }
+        };
+        let client4 = Arc::new(Client::new([make4(a4_srv.addr().port(), "a4", 0)]));
+        let mut releases = Vec::new();
+        let mut tasks = Vec::new();
+        for article in &corpus4.articles[..3] {
+            let (arrived, release) = a4_srv.hold_article(&article.message_id);
+            let task = tokio::spawn({
+                let (client, id) = (Arc::clone(&client4), article.message_id.clone());
+                async move { client.body(&id, Workload::Stream, None).await.map(drop) }
+            });
+            tokio::time::timeout(Duration::from_secs(2), arrived)
+                .await
+                .unwrap()
+                .unwrap();
+            releases.push(release);
+            tasks.push(task);
+        }
+
+        // First with 1 unopened headroom slot remaining (3 retired of 4): Queue picks B.
+        client4.retire([
+            make4(a4_srv.addr().port(), "a4", 1),
+            make4(b4_srv.addr().port(), "b4", 0),
+        ]);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            client4.body(&corpus4.articles[3].message_id, Workload::Queue, None),
+        )
+        .await
+        .expect("queue read deferred to peer B while A held 3 retired + 1 headroom slot")
+        .unwrap();
+        assert_eq!(b4_srv.body_commands(), 1);
+
+        // Next warm A so the 4th slot becomes A's sole idle worker: Health still picks B.
+        client4.warm().await;
+        assert_eq!(client4.stats()[0].live, 1);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            client4.stat(&corpus4.articles[4].message_id, Workload::Health, None),
+        )
+        .await
+        .expect("health stat deferred to peer B while A held 3 retired + 1 idle headroom worker")
+        .unwrap();
+        assert_eq!(b4_srv.stat_commands(), 1);
+
+        // Force A to sort FIRST (a due breaker probe outranks `saturated` in Preference)
+        // so the request enters A and exercises `WorkerStep::Deferred` directly onto B.
+        {
+            let snap = client4.snapshot();
+            assert!(
+                snap[0]
+                    .breaker
+                    .attempt(true)
+                    .unwrap()
+                    .finish(Outcome::Fatal)
+            );
+            snap[0].breaker.lapse();
+            assert!(snap[0].breaker.probe_due());
+        }
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            client4.body(&corpus4.articles[5].message_id, Workload::Queue, None),
+        )
+        .await
+        .expect("due-probe A deferred via WorkerStep::Deferred to ready peer B")
+        .unwrap();
+        assert_eq!(b4_srv.body_commands(), 2);
+        assert_eq!(a4_srv.peak_connections(), 4);
+
+        for release in releases {
+            release.send(()).unwrap();
+        }
+        for task in tasks {
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn background_deferral_counts_own_shared_permit_and_rechecks_busy_peer() {
+        // Case 1: Shared `Downloads` budget of capacity 2. Request X holds 1 shared permit
+        // on A's retired socket. Queue request R enters A (forced first by a due breaker
+        // probe) holding the 2nd shared permit. `bg_peer_ready` must count R's own held
+        // shared permit as available on ready peer B and defer R immediately to B.
+        let corpus = Corpus::generate(1025, 4, 1024);
+        let a_srv = LoopbackServer::start_limited(corpus.articles.clone(), 1)
+            .await
+            .unwrap();
+        let b_srv = LoopbackServer::start_limited(corpus.articles.clone(), 1)
+            .await
+            .unwrap();
+        let shared = Downloads::new(2);
+        let make_shared = |port, key: &str| {
+            let endpoint = Endpoint::new(
+                "127.0.0.1",
+                port,
+                TlsMode::Plain,
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let config = PoolConfig {
+                max_connections: 1,
+                pipeline_depth: 1,
+                idle_timeout: Duration::from_secs(5),
+                min_connections: 0,
+            };
+            Provider {
+                pool: Pool::new(endpoint, config, Arc::clone(&shared)).unwrap(),
+                key: key.to_owned(),
+                name: key.to_owned(),
+                priority: 0,
+                backbone: None,
+            }
+        };
+        let client = Arc::new(Client::new([make_shared(a_srv.addr().port(), "a")]));
+        let (ax, rx) = a_srv.hold_article(&corpus.articles[0].message_id);
+        let fx = tokio::spawn({
+            let (client, id) = (Arc::clone(&client), corpus.articles[0].message_id.clone());
+            async move { client.body(&id, Workload::Queue, None).await.map(drop) }
+        });
+        tokio::time::timeout(Duration::from_secs(2), ax)
+            .await
+            .unwrap()
+            .unwrap();
+
+        client.retire([
+            make_shared(a_srv.addr().port(), "a"),
+            make_shared(b_srv.addr().port(), "b"),
+        ]);
+        // Force A to sort ahead of ready peer B via a due breaker probe so R enters A
+        // holding the 2nd shared permit and exercises `bg_peer_ready` with `held == 2`.
+        {
+            let snap = client.snapshot();
+            assert!(
+                snap[0]
+                    .breaker
+                    .attempt(true)
+                    .unwrap()
+                    .finish(Outcome::Fatal)
+            );
+            snap[0].breaker.lapse();
+            assert!(snap[0].breaker.probe_due());
+        }
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            client.body(&corpus.articles[1].message_id, Workload::Queue, None),
+        )
+        .await
+        .expect("queue read counted its own shared permit and deferred immediately to peer B")
+        .unwrap();
+        assert_eq!(b_srv.body_commands(), 1);
+        assert_eq!(a_srv.peak_connections(), 1);
+
+        rx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), fx)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        // Case 2: Separate budgets where peer B is initially busy when Queue request R
+        // enters retired-blocked A. R parks on A; once B finishes and frees capacity, A's
+        // bounded recheck wakes R and defers it to B before A's retired socket closes.
+        let a2_srv = LoopbackServer::start_limited(corpus.articles.clone(), 1)
+            .await
+            .unwrap();
+        let b2_srv = LoopbackServer::start_limited(corpus.articles.clone(), 1)
+            .await
+            .unwrap();
+        let make_own = |port, key: &str| {
+            let endpoint = Endpoint::new(
+                "127.0.0.1",
+                port,
+                TlsMode::Plain,
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let config = PoolConfig {
+                max_connections: 1,
+                pipeline_depth: 1,
+                idle_timeout: Duration::from_secs(5),
+                min_connections: 0,
+            };
+            Provider {
+                pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+                key: key.to_owned(),
+                name: key.to_owned(),
+                priority: 0,
+                backbone: None,
+            }
+        };
+        let client2 = Arc::new(Client::new([make_own(a2_srv.addr().port(), "a2")]));
+        let (a_arrived, a_release) = a2_srv.hold_article(&corpus.articles[0].message_id);
+        let fa = tokio::spawn({
+            let (client, id) = (Arc::clone(&client2), corpus.articles[0].message_id.clone());
+            async move { client.body(&id, Workload::Queue, None).await.map(drop) }
+        });
+        tokio::time::timeout(Duration::from_secs(2), a_arrived)
+            .await
+            .unwrap()
+            .unwrap();
+
+        client2.retire([
+            make_own(a2_srv.addr().port(), "a2"),
+            make_own(b2_srv.addr().port(), "b2"),
+        ]);
+        // Occupy B's sole permit/socket before R starts.
+        let (b_arrived, b_release) = b2_srv.hold_article(&corpus.articles[1].message_id);
+        let fb = tokio::spawn({
+            let (client, id) = (Arc::clone(&client2), corpus.articles[1].message_id.clone());
+            async move { client.body(&id, Workload::Queue, None).await.map(drop) }
+        });
+        tokio::time::timeout(Duration::from_secs(2), b_arrived)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Force A first so R parks on A while B is busy.
+        {
+            let snap = client2.snapshot();
+            assert!(
+                snap[0]
+                    .breaker
+                    .attempt(true)
+                    .unwrap()
+                    .finish(Outcome::Fatal)
+            );
+            snap[0].breaker.lapse();
+            assert!(snap[0].breaker.probe_due());
+        }
+        assert!(!client2.snapshot()[0].provider.pool.downloads().has_held());
+        let mut fr = Box::pin(client2.body(&corpus.articles[2].message_id, Workload::Queue, None));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            fr.as_mut().poll(&mut cx),
+            std::task::Poll::Pending
+        ));
+        // Confirm R entered A, acquired A's permit, checked busy peer B, and parked.
+        assert!(client2.snapshot()[0].provider.pool.downloads().has_held());
+
+        // Now free B while A's retired socket stays held: R must wake via recheck and
+        // finish on B without waiting for A.
+        b_release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), fb)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), fr)
+            .await
+            .expect("parked background read rechecked peer B after B freed capacity")
+            .unwrap();
+        assert_eq!(b2_srv.body_commands(), 2);
+        assert_eq!(a2_srv.peak_connections(), 1);
+
+        a_release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), fa)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_run_budget_charges_every_transfer_and_stops_without_blaming_a_provider() {
+        use crate::usage::wire_estimate;
+        const RESERVE: u64 = RunBudget::RESERVE;
+        let corpus = Corpus::generate(1025, 1, 64 * 1024);
+        let id = corpus.articles[0].message_id.clone();
+        let primary = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let backup = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(4);
+        let mut fallback = provider(&backup, &downloads);
+        fallback.priority = 1;
+        let client = Arc::new(Client::new([provider(&primary, &downloads), fallback]));
+        let body = wire_estimate(corpus.data.len());
+
+        // A body costs its estimate, a clean miss on every provider nothing, and a
+        // dropped transfer its whole reservation before the retry's body.
+        let run = Arc::new(RunBudget::new(4 * RESERVE));
+        let read = client.provider_body_within(&id, Workload::Health, None, Some(&run));
+        assert_eq!(read.await.unwrap().data, corpus.data);
+        assert_eq!(run.spent(), body);
+        let missing =
+            client.provider_body_within("gone@loopback", Workload::Health, None, Some(&run));
+        assert!(matches!(missing.await, Err(Error::NotFound)));
+        assert_eq!(backup.body_commands(), 1, "the miss failed over");
+        assert_eq!(run.spent(), body);
+        let (arrived, release) = primary.drop_midway(&id);
+        let read = tokio::spawn({
+            let (client, id, run) = (Arc::clone(&client), id.clone(), Arc::clone(&run));
+            async move {
+                client
+                    .provider_body_within(&id, Workload::Health, None, Some(&run))
+                    .await
+            }
+        });
+        arrived.await.unwrap();
+        drop(release);
+        assert_eq!(read.await.unwrap().unwrap().data, corpus.data);
+        assert_eq!(run.spent(), body + RESERVE + body);
+        assert_eq!(run.remaining(), 4 * RESERVE - run.spent());
+
+        // A run with room for one transfer: the dropped one spends it, so the retry
+        // stops the request. The breaker probe it ran as records nothing and the next
+        // provider is not asked.
+        let breaker = Arc::clone(&client.snapshot()[0].breaker);
+        assert!(breaker.attempt(true).unwrap().finish(Outcome::Fatal));
+        breaker.lapse();
+        let run = Arc::new(RunBudget::new(RESERVE + RESERVE / 2));
+        let (sent, backup_sent) = (primary.body_commands(), backup.body_commands());
+        let (arrived, release) = primary.drop_midway(&id);
+        let read = tokio::spawn({
+            let (client, id, run) = (Arc::clone(&client), id.clone(), Arc::clone(&run));
+            async move {
+                client
+                    .provider_body_within(&id, Workload::Health, None, Some(&run))
+                    .await
+            }
+        });
+        arrived.await.unwrap();
+        drop(release);
+        assert!(matches!(read.await.unwrap(), Err(Error::BudgetSpent)));
+        assert_eq!(primary.body_commands(), sent + 1);
+        assert_eq!(backup.body_commands(), backup_sent);
+        assert_eq!(run.spent(), RESERVE);
+        assert!(run.exhausted());
+        assert!(
+            breaker.probe_due(),
+            "the probe recorded nothing and freed its slot"
+        );
+        assert_eq!(client.stats()[0].workloads[2].failed, 0);
+        let spent = client.provider_body_within(&id, Workload::Health, None, Some(&run));
+        assert!(matches!(spent.await, Err(Error::BudgetSpent)));
+        assert_eq!(
+            primary.body_commands(),
+            sent + 1,
+            "a spent run sends nothing"
+        );
+
+        // Requests without the budget are untouched, and no miss was remembered.
+        let body = client.provider_body_with(&id, Workload::Health, None, None, None);
+        assert_eq!(body.await.unwrap().data, corpus.data);
+        assert_eq!(primary.body_commands(), sent + 2);
+    }
+
+    #[tokio::test]
+    async fn a_run_budget_holds_transfers_in_flight_and_charges_abandoned_ones() {
+        use crate::usage::wire_estimate;
+        const RESERVE: u64 = RunBudget::RESERVE;
+        let corpus = Corpus::generate(1025, 1, 64 * 1024);
+        let id = corpus.articles[0].message_id.clone();
+        let server = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(4);
+        let client = Arc::new(Client::new([provider(&server, &downloads)]));
+        let body = wire_estimate(corpus.data.len());
+        let run = Arc::new(RunBudget::new(RESERVE + RESERVE / 2));
+        let read = || {
+            let (client, id, run) = (Arc::clone(&client), id.clone(), Arc::clone(&run));
+            tokio::spawn(async move {
+                client
+                    .provider_body_within(&id, Workload::Health, None, Some(&run))
+                    .await
+            })
+        };
+
+        // Room for one transfer at a time: the second waits for the first to settle.
+        let (arrived, release) = server.hold_article(&id);
+        let first = read();
+        arrived.await.unwrap();
+        let second = read();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(server.body_commands(), 1);
+        assert_eq!(run.remaining(), RESERVE / 2);
+        release.send(()).unwrap();
+        assert_eq!(first.await.unwrap().unwrap().data, corpus.data);
+        assert_eq!(second.await.unwrap().unwrap().data, corpus.data);
+        assert_eq!(run.spent(), 2 * body);
+
+        // A caller that leaves mid-transfer is charged the whole reservation.
+        let (arrived, release) = server.hold_article(&id);
+        let third = read();
+        arrived.await.unwrap();
+        third.abort();
+        assert!(third.await.unwrap_err().is_cancelled());
+        assert_eq!(run.spent(), 2 * body + RESERVE);
+        assert!(run.exhausted());
         drop(release);
     }
 
