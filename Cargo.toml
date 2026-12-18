@@ -38,6 +38,7 @@ lzma-rust2 = { version = "0.26.0", default-features = false, features = ["std"] 
 md-5 = "0.11.0"
 minisign-verify = "0.3.0"
 nix = { version = "0.32.0", default-features = false, features = ["mount", "user"] }
+object_store = { version = "0.14.3", default-features = false, features = ["aws"] }
 openidconnect = { version = "4.1.0", default-features = false }
 percent-encoding = "2.3.2"
 postcard = { version = "1.1.3", default-features = false, features = ["use-std"] }

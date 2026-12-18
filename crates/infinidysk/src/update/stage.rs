@@ -384,6 +384,8 @@ async fn stage_in(
     let dir = root.join(&release.version);
     fresh(cleanup, &dir).await?;
     let http = reqwest::Client::builder()
+        // The S3 client turns on reqwest's HTTP/2; this one stays on HTTP/1.1.
+        .http1_only()
         .user_agent(format!("infinidysk/{VERSION}"))
         .connect_timeout(CONNECT)
         .timeout(source.limits.download)

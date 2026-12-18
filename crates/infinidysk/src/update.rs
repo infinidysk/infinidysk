@@ -192,6 +192,8 @@ impl Updates {
             }
         };
         let http = match reqwest::Client::builder()
+            // The S3 client turns on reqwest's HTTP/2; this one stays on HTTP/1.1.
+            .http1_only()
             .user_agent(format!("infinidysk/{VERSION}"))
             .timeout(Duration::from_secs(10))
             .build()

@@ -33,6 +33,8 @@ pub struct Fetcher {
 impl Fetcher {
     pub fn new() -> Result<Self, reqwest::Error> {
         let http = Client::builder()
+            // The S3 client turns on reqwest's HTTP/2; this one stays on HTTP/1.1.
+            .http1_only()
             .user_agent(USER_AGENT)
             .redirect(redirect::Policy::none())
             .no_proxy()

@@ -147,6 +147,8 @@ impl RcClient {
     pub(crate) fn new(rc: &RcloneRc) -> anyhow::Result<Self> {
         let url = rc.forget_url().context("reading the rclone RC URL")?;
         let mut http = reqwest::Client::builder()
+            // The S3 client turns on reqwest's HTTP/2; this one stays on HTTP/1.1.
+            .http1_only()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(ATTEMPT_TIMEOUT);
         // Plain HTTP is only allowed to loopback; a proxy would take it off the host.

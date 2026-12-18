@@ -814,6 +814,7 @@ pub async fn serve_with(
     let app = routes(sab, healthcheck, admin, auth, dav, webdav_stop.clone()).await;
     // Before routing, so probe calls reach the SAB route.
     let app = axum::middleware::map_request(probe_path).layer(app);
+    let app = axum::middleware::map_request(crate::listener::refuse_http2).layer(app);
 
     if !fuse {
         unread
