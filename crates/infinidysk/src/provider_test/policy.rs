@@ -193,10 +193,15 @@ pub(crate) fn previews(
         .collect()
 }
 
-/// Likely bytes one speed test of `provider` uses: the timed schedule at the latest
-/// comparable speed, held to `limit_mb_per_s`, plus every BODY that may still be owed at
-/// the end. `None` without a positive speed on `route` from the last 30 days; speeds
-/// saved before routes were recorded do not count.
+/// Likely bytes one speed test of `provider` downloads: the timed schedule at the
+/// latest comparable speed, held to `limit_mb_per_s`, plus every BODY that may still be
+/// owed when the window closes, which cleanup reads. `None` without a positive speed on
+/// `route` from the last 30 days; speeds saved before routes were recorded do not count.
+///
+/// A speed measured under a download limit says nothing above that limit, so it counts
+/// only while the limit now is the same or lower. This is what the test likely spends,
+/// not what it reserves: the start also holds budget room for every setup attempt and
+/// every QUIT until it settles them, and that room is not downloaded.
 pub(crate) fn estimate_bytes(
     provider: &config::Provider,
     speed: Option<&Speed>,
@@ -209,6 +214,8 @@ pub(crate) fn estimate_bytes(
             && now_ms.saturating_sub(s.at) <= COMPARABLE_FOR_MS
             && s.mb_per_s.is_finite()
             && s.mb_per_s > 0.0
+            && s.limit_mb_per_s
+                .is_none_or(|then| limit_mb_per_s.is_some_and(|now| now <= then))
     })?;
     let mut mb_per_s = speed.mb_per_s;
     if let Some(limit) = limit_mb_per_s {
@@ -216,12 +223,15 @@ pub(crate) fn estimate_bytes(
     }
     #[allow(clippy::cast_precision_loss)] // MB is exact in an f64.
     let timed = mb_per_s * MB as f64 * (WARMUP + MEASURED + SETTLE).as_secs_f64();
-    // One connection has no spare and runs at depth 1.
-    let depth = if provider.max_connections <= 1 {
+    // One enabled connection has no spare for playback and runs at depth 1. A disabled
+    // entry serves no playback and keeps its depth.
+    let depth = if provider.enabled && provider.max_connections <= 1 {
         1
     } else {
         crate::app::pipeline_depth(provider) as u64
     };
+    // ponytail: counts the playback reserve as tested, so an enabled entry's owed bytes
+    // are an upper bound. Take the reserve off once the preview knows the entry's level.
     let owed = u64::from(provider.max_connections)
         .saturating_mul(depth)
         .saturating_mul(OWED_BODY_BYTES);
@@ -542,7 +552,46 @@ mod tests {
         assert_eq!(
             estimate_bytes(&p, Some(&recent), Route::Direct, None, NOW),
             Some(1_300_000_000 + OWED_BODY_BYTES),
-            "one connection runs at depth 1"
+            "one enabled connection runs at depth 1"
+        );
+        p.enabled = false;
+        assert_eq!(
+            estimate_bytes(&p, Some(&recent), Route::Direct, None, NOW),
+            Some(1_300_000_000 + 2 * OWED_BODY_BYTES),
+            "a disabled entry keeps its depth on one connection"
+        );
+    }
+
+    #[test]
+    fn a_speed_held_to_a_limit_predicts_nothing_above_it() {
+        let mut p = provider(1, "user", "news.example.com");
+        p.max_connections = 4;
+        p.pipeline_depth = 2;
+        let owed = 4 * 2 * OWED_BODY_BYTES;
+        let capped = Speed {
+            mb_per_s: 10.0,
+            at: NOW,
+            route: Some(Route::Direct),
+            limit_mb_per_s: Some(10),
+            ..Speed::default()
+        };
+        let estimate = |limit| estimate_bytes(&p, Some(&capped), Route::Direct, limit, NOW);
+        // The limit was removed or raised: the provider may be much faster now.
+        assert_eq!(estimate(None), None);
+        assert_eq!(estimate(Some(11)), None);
+        // The same or a lower limit still holds the test.
+        assert_eq!(estimate(Some(10)), Some(130_000_000 + owed));
+        assert_eq!(estimate(Some(5)), Some(65_000_000 + owed));
+        // A test that ignored the limit ran without one and stays comparable.
+        let ignored = Speed {
+            mb_per_s: 100.0,
+            limit_mb_per_s: None,
+            ignore_download_limit: Some(true),
+            ..capped
+        };
+        assert_eq!(
+            estimate_bytes(&p, Some(&ignored), Route::Direct, None, NOW),
+            Some(1_300_000_000 + owed)
         );
     }
 
