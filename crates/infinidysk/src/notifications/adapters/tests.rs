@@ -1449,11 +1449,16 @@ fn an_unread_reply_is_classified_without_guessing() {
 
 #[test]
 fn retry_after_accepts_an_http_date() {
-    let printer = jiff::fmt::rfc2822::DateTimePrinter::new();
-    let date = |offset: jiff::SignedDuration| {
-        let date = printer
-            .timestamp_to_rfc9110_string(&(jiff::Timestamp::now() + offset))
-            .expect("a near timestamp prints");
+    // RFC 9110 recipients accept all three HTTP-date formats.
+    let formats = [
+        "%a, %d %b %Y %H:%M:%S GMT", // IMF-fixdate
+        "%A, %d-%b-%y %H:%M:%S GMT", // obsolete RFC 850
+        "%a %b %e %H:%M:%S %Y",      // obsolete asctime
+    ];
+    let date = |format: &str, offset: jiff::SignedDuration| {
+        let date = (jiff::Timestamp::now() + offset)
+            .strftime(format)
+            .to_string();
         let mut map = HeaderMap::new();
         map.insert(
             RETRY_AFTER,
@@ -1461,27 +1466,30 @@ fn retry_after_accepts_an_http_date() {
         );
         map
     };
-    let in_an_hour = date(jiff::SignedDuration::from_hours(1));
-    let Outcome::Retry {
-        after: Some(after),
-        reason,
-    } = webhook("").interpret(StatusCode::SERVICE_UNAVAILABLE, &in_an_hour, b"")
-    else {
-        panic!("a 503 with an HTTP-date is a timed retry");
-    };
-    assert_eq!(reason, "the service is unavailable");
-    // HTTP-dates have whole seconds, and the clock moved on since printing.
-    assert!(
-        (Duration::from_secs(3598)..=Duration::from_secs(3600)).contains(&after),
-        "{after:?}"
-    );
-    // A date already past means retry now, not "no delay named".
-    let an_hour_ago = date(jiff::SignedDuration::from_hours(-1));
-    assert_eq!(
-        discord().interpret(StatusCode::TOO_MANY_REQUESTS, &an_hour_ago, b""),
-        Outcome::Retry {
-            after: Some(Duration::ZERO),
-            reason: "the service is rate limiting notifications",
-        }
-    );
+    for format in formats {
+        let in_an_hour = date(format, jiff::SignedDuration::from_hours(1));
+        let Outcome::Retry {
+            after: Some(after),
+            reason,
+        } = webhook("").interpret(StatusCode::SERVICE_UNAVAILABLE, &in_an_hour, b"")
+        else {
+            panic!("a 503 with an HTTP-date is a timed retry: {format}");
+        };
+        assert_eq!(reason, "the service is unavailable");
+        // HTTP-dates have whole seconds, and the clock moved on since printing.
+        assert!(
+            (Duration::from_secs(3598)..=Duration::from_secs(3600)).contains(&after),
+            "{format}: {after:?}"
+        );
+        // A date already past means retry now, not "no delay named".
+        let an_hour_ago = date(format, jiff::SignedDuration::from_hours(-1));
+        assert_eq!(
+            discord().interpret(StatusCode::TOO_MANY_REQUESTS, &an_hour_ago, b""),
+            Outcome::Retry {
+                after: Some(Duration::ZERO),
+                reason: "the service is rate limiting notifications",
+            },
+            "{format}"
+        );
+    }
 }

@@ -22,6 +22,8 @@ static WORKER: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::n
 
 /// Health policy §7.2: repair at most this many missing slices.
 const MAX_MISSING_SLICES: usize = 8;
+/// The limit error source resolution and the slice pass both report.
+pub(super) const SLICE_LIMIT: &str = "8 missing slice";
 /// Health policy §7.2: repair releases of at most 16 GB, counted as the NZB's article
 /// bytes as SABnzbd sizes a job.
 const MAX_RELEASE_BYTES: u64 = 16_000_000_000;
@@ -184,8 +186,18 @@ async fn run(
         reader.repair_set(id)?
     };
     let parity_files = context.parity.clone();
-    let (layouts, mut budget) =
-        resolve_budget(client, Arc::clone(&nzb), &set, limits, context, cancel).await?;
+    // Verification reports every damaged slice; only a repair can stop at the limit.
+    let limit = (!verify_only).then_some(MAX_MISSING_SLICES);
+    let (layouts, mut budget) = resolve_budget(
+        client,
+        Arc::clone(&nzb),
+        &set,
+        limits,
+        limit,
+        context,
+        cancel,
+    )
+    .await?;
     budget.cancel = cancel.clone();
     if layouts.iter().all(|layout| layout.verified) && budget.legacy_ids.is_empty() {
         for source in set
@@ -272,7 +284,7 @@ async fn run(
             }
             missing.push(index);
             if !verify_only && missing.len() > MAX_MISSING_SLICES {
-                return Err(Error::Limit("8 missing slice"));
+                return Err(Error::Limit(SLICE_LIMIT));
             }
             let (source, _) = set
                 .source(index)

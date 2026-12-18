@@ -733,6 +733,103 @@ async fn missing_import(complete_during_import: bool) {
         .unwrap()
         .unwrap();
     assert_eq!(repair.state, if complete_during_import { 3 } else { 0 });
+    // A finished repair needs no backoff; a pending one keeps it.
+    let due = db.next_jobs(infinidysk_db::now_ms(), 10).await.unwrap();
+    assert_eq!(due.iter().any(|j| j.id == id), complete_during_import);
+}
+
+/// How the repair a waiting import asked for ends.
+#[derive(Clone, Copy, Debug)]
+enum RepairEnd {
+    Unavailable,
+    Cancelled,
+    Deferred,
+}
+
+#[tokio::test]
+async fn a_waiting_import_continues_as_soon_as_its_repair_ends() {
+    for end in [
+        RepairEnd::Unavailable,
+        RepairEnd::Cancelled,
+        RepairEnd::Deferred,
+    ] {
+        repair_ends(end).await;
+    }
+}
+
+async fn repair_ends(end: RepairEnd) {
+    let missing = post("missing-obfuscated", "obfuscated", &[1; 1000], 1000);
+    let parity = fixture("par2/tests/fixtures/set.par2");
+    let index = post("surviving-index", "set.par2", &parity, 32 << 10);
+    let xml = nzb(&[
+        ("obfuscated", &missing, 1000, 1000),
+        ("set.par2", &index, parity.len(), 32 << 10),
+    ]);
+    let (_server, queue) = setup(index).await;
+    queue.enable_par2();
+    let db = queue.db();
+    // Four failed attempts put the next wait at 15 minutes.
+    let job = infinidysk_db::QueueEntry {
+        id: infinidysk_core::JobId::new(),
+        created_at: 1,
+        file_name: "input.nzb".into(),
+        job_name: "input".into(),
+        category: "tv".into(),
+        priority: 0,
+        post_processing: 0,
+        nzb_blob: infinidysk_core::BlobId::new(),
+        nzb_size: xml.len() as u64,
+        total_bytes: 1000,
+        paused: false,
+        retry_at: None,
+        attempts: 4,
+        stuck_count: 0,
+        last_error: None,
+        content_hash: None,
+    };
+    db.enqueue(&job, &blob::encode_nzb(&xml).unwrap())
+        .await
+        .unwrap();
+    assert!(queue.process_next().await);
+    let parked = db.queue().await.unwrap()[0].retry_at.unwrap();
+    assert!(parked - infinidysk_db::now_ms() > 14 * 60_000, "{end:?}");
+    assert!(!queue.process_next().await, "{end:?}: parked");
+    let repair = db
+        .par2_result(infinidysk_db::repair::Owner::Queue(job.id), false)
+        .await
+        .unwrap()
+        .unwrap();
+    let now = infinidysk_db::now_ms();
+    match end {
+        RepairEnd::Cancelled => db.cancel_par2(repair.id, now).await.unwrap(),
+        RepairEnd::Unavailable | RepairEnd::Deferred => {
+            let claimed = db.claim_par2(now).await.unwrap().unwrap();
+            assert_eq!(claimed.id, repair.id);
+            let (state, retry) = match end {
+                RepairEnd::Deferred => (4, Some(now + 6 * 3_600_000)),
+                _ => (5, None),
+            };
+            db.finish_par2(claimed.claim(), state, "result", 0, 0, now, retry, 0)
+                .await
+                .unwrap();
+        }
+    }
+    if matches!(end, RepairEnd::Deferred) {
+        assert!(
+            !queue.process_next().await,
+            "a deferred repair keeps it waiting"
+        );
+        assert!(db.history_entry(job.id).await.unwrap().is_none());
+        return;
+    }
+    assert!(queue.process_next().await, "{end:?}: due at once");
+    let failed = db.history_entry(job.id).await.unwrap().unwrap();
+    assert_eq!(failed.status, JobStatus::Failed, "{end:?}");
+    let message = failed.fail_message.unwrap();
+    assert!(
+        message.starts_with("Missing articles: "),
+        "{end:?}: {message}"
+    );
 }
 
 #[tokio::test]

@@ -263,6 +263,61 @@ pub async fn delete_par2_verify(
     cancel(&admin, id, true).await
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupResolution {
+    /// Inspect the file or delete the saved cutover copy in Settings → Database.
+    DatabaseSettings,
+    /// Inspect the file or delete the restore undo copy in Settings → Backups.
+    BackupSettings,
+    /// Inspect the file, any journal sidecars, and folder permissions on disk.
+    Manual,
+    /// Check the volume and folder permissions so the directory sync succeeds.
+    DirectorySync,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
+pub struct RepairCleanupPause {
+    /// Which saved database prevented repair cleanup from running.
+    pub database: super::storage::RollbackDatabase,
+    /// Path to the affected saved database on disk.
+    pub path: String,
+    /// Why the saved database could not be read reliably.
+    pub reason: String,
+    /// Where the operator can resolve the saved copy without automatic deletion.
+    pub resolution: CleanupResolution,
+}
+
+pub(super) fn cleanup_pause_view(
+    pause: super::storage::CleanupPause,
+    is_postgres: bool,
+    env_managed: bool,
+    undo_listed: bool,
+) -> RepairCleanupPause {
+    use super::storage::RollbackDatabase;
+
+    let resolution = if pause.directory_sync {
+        CleanupResolution::DirectorySync
+    } else {
+        match pause.database {
+            RollbackDatabase::Cutover if is_postgres && !env_managed => {
+                CleanupResolution::DatabaseSettings
+            }
+            // Backups hides the undo copy when only its sidecars remain or a restore waits.
+            RollbackDatabase::Undo if undo_listed => CleanupResolution::BackupSettings,
+            RollbackDatabase::PreviousSqlite
+            | RollbackDatabase::Cutover
+            | RollbackDatabase::Undo => CleanupResolution::Manual,
+        }
+    };
+    RepairCleanupPause {
+        database: pause.database,
+        path: pause.path.display().to_string(),
+        reason: pause.reason,
+        resolution,
+    }
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct Par2Jobs {
     enabled: bool,
@@ -271,12 +326,24 @@ pub struct Par2Jobs {
     jobs: Vec<Par2Job>,
     /// `None` when the repair store cannot be read; the jobs stay usable.
     storage_used_bytes: Option<u64>,
+    /// Set when repair cleanup paused to protect an unreadable rollback database.
+    cleanup_pause: Option<RepairCleanupPause>,
 }
 
 /// PAR2 jobs of every file, pending ones first, and the space the repair store uses.
 #[utoipa::path(get, path = "/api/v1/health/par2", tag = "health",
     responses((status = 200, body = Par2Jobs), (status = 500, body = ApiError)))]
 pub async fn get_par2_jobs(State(admin): State<Arc<Admin>>) -> Result<Json<Par2Jobs>, Fail> {
+    let cleanup_pause = admin.repairs.cleanup_pause().map(|pause| {
+        let undo_listed =
+            pause.database == super::storage::RollbackDatabase::Undo && admin.backups.undo_listed();
+        cleanup_pause_view(
+            pause,
+            admin.database.is_postgres(),
+            admin.database.is_env_managed(),
+            undo_listed,
+        )
+    });
     Ok(Json(Par2Jobs {
         enabled: infinidysk_core::experiment("par2-repair"),
         pending_jobs: admin.queue.db().par2_pending().await?,
@@ -296,6 +363,7 @@ pub async fn get_par2_jobs(State(admin): State<Arc<Admin>>) -> Result<Json<Par2J
                 tracing::warn!(reason = %error, "repair storage use could not be read");
             })
             .ok(),
+        cleanup_pause,
     }))
 }
 
@@ -372,5 +440,68 @@ mod tests {
         }
         let status = &spec["paths"]["/api/v1/status"]["get"]["parameters"];
         assert!(status.as_array().is_none_or(Vec::is_empty));
+    }
+
+    #[test]
+    fn cleanup_pause_view_picks_valid_resolution_for_each_database() {
+        use std::path::PathBuf;
+
+        use super::super::storage::{CleanupPause, RollbackDatabase};
+        use super::{CleanupResolution, cleanup_pause_view};
+
+        let make = |database, directory_sync| CleanupPause {
+            database,
+            path: PathBuf::from("/config/saved.sqlite"),
+            reason: "rollback database has a journal (-wal)".into(),
+            directory_sync,
+        };
+
+        assert_eq!(
+            cleanup_pause_view(make(RollbackDatabase::Cutover, false), true, false, false)
+                .resolution,
+            CleanupResolution::DatabaseSettings
+        );
+        assert_eq!(
+            cleanup_pause_view(make(RollbackDatabase::Cutover, false), true, true, false)
+                .resolution,
+            CleanupResolution::Manual
+        );
+        assert_eq!(
+            cleanup_pause_view(make(RollbackDatabase::Cutover, false), false, false, false)
+                .resolution,
+            CleanupResolution::Manual
+        );
+        assert_eq!(
+            cleanup_pause_view(make(RollbackDatabase::Undo, false), false, false, true).resolution,
+            CleanupResolution::BackupSettings
+        );
+        // Only sidecars remain, or a restore waits: Backups shows no delete control.
+        assert_eq!(
+            cleanup_pause_view(make(RollbackDatabase::Undo, false), false, false, false).resolution,
+            CleanupResolution::Manual
+        );
+        assert_eq!(
+            cleanup_pause_view(make(RollbackDatabase::Undo, false), true, false, false).resolution,
+            CleanupResolution::Manual
+        );
+        assert_eq!(
+            cleanup_pause_view(
+                make(RollbackDatabase::PreviousSqlite, false),
+                true,
+                false,
+                false
+            )
+            .resolution,
+            CleanupResolution::Manual
+        );
+        assert_eq!(
+            cleanup_pause_view(make(RollbackDatabase::Cutover, true), true, false, false)
+                .resolution,
+            CleanupResolution::DirectorySync
+        );
+        assert_eq!(
+            cleanup_pause_view(make(RollbackDatabase::Undo, true), false, false, false).resolution,
+            CleanupResolution::DirectorySync
+        );
     }
 }

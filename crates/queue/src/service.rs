@@ -18,6 +18,7 @@ use infinidysk_nntp::Client;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::import::{
     self, FailureKind, Imported, Inspection, Inspector, Level, Output, Progress, Snapshot, Step,
@@ -246,6 +247,11 @@ enum Outcome {
     /// Failed after the attempt replaced the queued NZB; history names the replacement.
     FailedAs(Box<QueueEntry>, String),
     Retry(String),
+    /// Waits for PAR2 repair `repair`, which wakes the job when it settles or is cancelled.
+    AwaitRepair {
+        repair: Uuid,
+        reason: String,
+    },
     /// The watchdog cancelled it.
     Stuck,
     /// The job was removed from the queue; nothing is recorded.
@@ -784,6 +790,14 @@ impl Queue {
                     .await
                     .map_err(Error::from)
             }
+            Outcome::AwaitRepair { repair, reason } => {
+                tracing::warn!(job = %job.id, %reason, "import interrupted; retrying later");
+                self.count(RETRIED, 1);
+                self.db
+                    .retry_job_after_par2(job.id, repair, retry_at(job.attempts), &reason)
+                    .await
+                    .map_err(Error::from)
+            }
             Outcome::Failed(reason) => self.fail(job, started, reason).await,
             Outcome::FailedAs(failed, reason) => self.fail(&failed, started, reason).await,
             Outcome::Stuck if job.stuck_count.saturating_add(1) >= STUCK_LIMIT => {
@@ -951,7 +965,10 @@ impl Queue {
         let prior_success = if par2 {
             match self.db.par2_result(repair_owner, false).await? {
                 Some(job) if job.pending() => {
-                    return Ok(Outcome::Retry("Waiting for PAR2 repair.".to_owned()));
+                    return Ok(Outcome::AwaitRepair {
+                        repair: job.id,
+                        reason: "Waiting for PAR2 repair.".to_owned(),
+                    });
                 }
                 Some(job) if matches!(job.state, 2 | 3) => Some(job.claim()),
                 _ => None,
@@ -1073,19 +1090,25 @@ impl Queue {
                     }
                     if let Some(result) = self.db.par2_result(repair_owner, false).await? {
                         if result.pending() {
-                            return Ok(Outcome::Retry("Waiting for PAR2 repair.".to_owned()));
+                            return Ok(Outcome::AwaitRepair {
+                                repair: result.id,
+                                reason: "Waiting for PAR2 repair.".to_owned(),
+                            });
                         }
+                        // The repair has ended, so the park makes the job due at once.
                         if matches!(result.state, 2 | 3) && Some(result.claim()) != prior_success {
-                            return Ok(Outcome::Retry(
-                                "PAR2 completed during the import.".to_owned(),
-                            ));
+                            return Ok(Outcome::AwaitRepair {
+                                repair: result.id,
+                                reason: "PAR2 completed during the import.".to_owned(),
+                            });
                         }
                     } else {
                         match self.db.request_par2(repair_owner, false, now_ms()).await {
-                            Ok(Some(_)) => {
-                                return Ok(Outcome::Retry(format!(
-                                    "Waiting for PAR2 repair: {error}"
-                                )));
+                            Ok(Some(repair)) => {
+                                return Ok(Outcome::AwaitRepair {
+                                    repair,
+                                    reason: format!("Waiting for PAR2 repair: {error}"),
+                                });
                             }
                             Err(infinidysk_db::Error::RepairQueueFull) => {
                                 return Ok(Outcome::Retry("The repair queue is full.".to_owned()));

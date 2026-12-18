@@ -264,7 +264,7 @@ impl Db {
     pub async fn retry_job(&self, id: JobId, at: i64, error: &str) -> Result<(), Error> {
         on!(self, pool => {
             sqlx::query(
-                "UPDATE queue SET retry_at = $2, last_error = $3, \
+                "UPDATE queue SET retry_at = $2, last_error = $3, waiting_par2_job = NULL, \
                  attempts = CASE WHEN attempts < 2147483647 THEN attempts + 1 ELSE attempts END \
                  WHERE id = $1",
             )
@@ -278,11 +278,63 @@ impl Db {
         Ok(())
     }
 
+    /// Counts a failed attempt that waits for PAR2 repair `repair`. While the repair is
+    /// pending, holds the job until `at` (Unix milliseconds) and records the wait, so
+    /// settling or cancelling the repair ends it at once. A repair that already ended,
+    /// or no longer belongs to the job's NZB, makes the job due now.
+    pub async fn retry_job_after_par2(
+        &self,
+        id: JobId,
+        repair: Uuid,
+        at: i64,
+        error: &str,
+    ) -> Result<(), Error> {
+        let postgres = matches!(self.pool, Pool::Postgres(_));
+        on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            if postgres {
+                // Each statement reads what committed before it. Lock as a settlement does:
+                // the repair, then the queue row. A settlement in progress commits before the
+                // check below, even when it never saw this queue row; a later one waits for
+                // this park. Only a pending repair is locked, so a finished one never waits.
+                sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                    .execute(&mut *tx).await?;
+                sqlx::query("SELECT id FROM repair_jobs WHERE id = $1 AND state IN (0, 1, 4) FOR SHARE")
+                    .bind(repair).execute(&mut *tx).await?;
+                sqlx::query("SELECT id FROM queue WHERE id = $1 FOR UPDATE")
+                    .bind(id.0).execute(&mut *tx).await?;
+            }
+            let pending: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM queue q JOIN repair_jobs j ON j.nzb_blob = q.nzb_blob \
+                 JOIN blobs b ON b.id = j.nzb_blob WHERE q.id = $1 AND j.id = $2 \
+                 AND j.generation = b.generation AND j.state IN (0, 1, 4))",
+            )
+            .bind(id.0)
+            .bind(repair)
+            .fetch_one(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE queue SET retry_at = $2, waiting_par2_job = $3, last_error = $4, \
+                 attempts = CASE WHEN attempts < 2147483647 THEN attempts + 1 ELSE attempts END \
+                 WHERE id = $1",
+            )
+            .bind(id.0)
+            .bind(pending.then_some(at))
+            .bind(pending.then_some(repair))
+            .bind(error)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+        });
+        self.notify(Change::Queue);
+        Ok(())
+    }
+
     /// Counts a stalled attempt and moves the job behind every other job of its priority.
     pub async fn requeue_stuck(&self, id: JobId, error: &str) -> Result<(), Error> {
         on!(self, pool => {
             sqlx::query(
-                "UPDATE queue SET last_error = $2, retry_at = NULL, \
+                "UPDATE queue SET last_error = $2, retry_at = NULL, waiting_par2_job = NULL, \
                  stuck_count = CASE WHEN stuck_count < 2147483647 THEN stuck_count + 1 ELSE stuck_count END, \
                  sort_order = (SELECT MAX(q.sort_order) + 1 FROM queue q) \
                  WHERE id = $1",
@@ -298,10 +350,13 @@ impl Db {
 
     /// Holds or releases queued jobs; returns how many exist.
     pub async fn pause_jobs(&self, ids: &[JobId], paused: bool) -> Result<u64, Error> {
+        // Lock rows in ID order, as a PAR2 settlement does, so the two cannot deadlock.
+        let mut sorted = ids.to_vec();
+        sorted.sort_unstable_by_key(|id| id.0);
         let changed = on!(self, pool => {
             let mut tx = pool.begin().await?;
             let mut changed = 0;
-            for id in ids {
+            for id in &sorted {
                 changed += sqlx::query("UPDATE queue SET paused = $2 WHERE id = $1")
                     .bind(id.0)
                     .bind(paused)
