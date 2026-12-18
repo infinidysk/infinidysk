@@ -191,7 +191,7 @@ export function Notifications({
     refetchInterval: 5000,
   });
 
-  if (settings.isPending || settings.isError)
+  if (!settings.data)
     return (
       <SettingsSection title={title} description={description}>
         {settings.isError ? <Failure error={settings.error} /> : <Loading />}

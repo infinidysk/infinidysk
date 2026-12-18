@@ -711,7 +711,8 @@ export function Settings() {
   if (slug === "support") return <Navigate to="/system" replace />;
   if (!category) return <Navigate to={`/settings/${categories[0].slug}`} replace />;
   if (settings.isPending) return <Loading />;
-  if (settings.isError) return <Failure error={settings.error} />;
+  // A failed refresh must leave the cached settings and any open editor mounted.
+  if (!settings.data) return <Failure error={settings.error} />;
   if (!draft) return <Loading />;
 
   const view = settings.data;
@@ -797,6 +798,7 @@ export function Settings() {
   return (
     <>
       <PageHeader title={t("settings.title")} description={t("settings.description")} tab={[t(categoryTitles[category.slug]), t("settings.title")]} />
+      {settings.isError && <Failure error={settings.error} />}
       <RestartBanner required={view.restart_required} />
       <div className="grid gap-6 md:grid-cols-[12rem_1fr] md:gap-10">
         <CategoryNav current={category} />
