@@ -796,6 +796,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/health/par2/bucket": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Current access and completed transfers. Reads no objects or credentials. */
+        get: operations["get_bucket"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/health/par2/bucket/check": {
         parameters: {
             query?: never;
@@ -813,6 +830,23 @@ export interface paths {
          *     experiment.
          */
         post: operations["post_bucket_check"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/health/par2/bucket/uploads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Pause or resume new uploads, recovery collection and live eviction. Reads continue. */
+        put: operations["put_bucket_uploads"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2510,6 +2544,12 @@ export interface components {
          * @enum {string}
          */
         BucketMode: "off" | "paused" | "active";
+        BucketStatus: {
+            connection: components["schemas"]["RepairBucketState"];
+            /** @description A marker read succeeded, but this connection has no tested write mode. */
+            needs_write_test: boolean;
+            transfers?: components["schemas"]["Transfers"] | null;
+        };
         /**
          * @description Referenced bucket storage and copy work from the local catalog. The provider may
          *     bill more, such as old versions and objects no row references.
@@ -2552,6 +2592,9 @@ export interface components {
              * @description Set indexes and recovery packets saved only at an earlier bucket.
              */
             references_elsewhere: number;
+        };
+        BucketUploads: {
+            enabled: boolean;
         };
         /** @description Counters since start; sizes are bytes. */
         CacheView: {
@@ -2653,7 +2696,7 @@ export interface components {
          * @description A current problem with reading the file's repaired articles.
          * @enum {string}
          */
-        CoverageIssue: "bucket_detached" | "bucket_off" | "copy_failed" | "conflicting_repairs" | "unknown_mapping";
+        CoverageIssue: "bucket_detached" | "bucket_off" | "bucket_unavailable" | "copy_failed" | "conflicting_repairs" | "unknown_mapping";
         CutoverProgress: {
             /** Format: int64 */
             done: number;
@@ -5130,6 +5173,35 @@ export interface components {
             links: string[];
             path: string;
         };
+        /** @description Where the bucket stands, for status displays. */
+        RepairBucketState: {
+            /** @enum {string} */
+            state: "disabled";
+        } | {
+            bound: boolean;
+            /** @enum {string} */
+            state: "off";
+        } | {
+            /** @enum {string} */
+            state: "unbound";
+        } | {
+            /** @enum {string} */
+            state: "reconnect";
+        } | {
+            /** @enum {string} */
+            state: "connecting";
+        } | {
+            /** @enum {string} */
+            state: "ready";
+            uploads: boolean;
+        } | {
+            problem: components["schemas"]["Problem"];
+            /** @enum {string} */
+            state: "unavailable";
+        } | {
+            /** @enum {string} */
+            state: "mismatch";
+        };
         RepairCleanupPause: {
             /** @description Which saved database prevented repair cleanup from running. */
             database: components["schemas"]["RollbackDatabase"];
@@ -5874,6 +5946,22 @@ export interface components {
              * @description Unix milliseconds; absent while tracing is off.
              */
             until?: number | null;
+        };
+        /**
+         * @description Complete object bodies on this connection, including verification and marker reads.
+         *     A lost PUT reply cannot confirm an upload. These counts exclude partial transfers,
+         *     service errors and HTTP overhead, and never enter provider statistics.
+         */
+        Transfers: {
+            /** Format: int64 */
+            downloaded_bytes: number;
+            /**
+             * Format: int64
+             * @description Unix milliseconds of the last complete GET or acknowledged PUT.
+             */
+            last_success_at?: number | null;
+            /** Format: int64 */
+            uploaded_bytes: number;
         };
         /** @description Concrete performance values: a preset with its overrides applied. */
         Tuning: {
@@ -7841,6 +7929,25 @@ export interface operations {
             };
         };
     };
+    get_bucket: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BucketStatus"];
+                };
+            };
+        };
+    };
     post_bucket_check: {
         parameters: {
             query?: never;
@@ -7871,6 +7978,45 @@ export interface operations {
                 };
             };
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    put_bucket_uploads: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BucketUploads"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BucketStatus"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -13,6 +13,8 @@ import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Failure, InfoTip, Loading, PageHeader, ReleaseName, Status } from "../ui";
 import { useSettings } from "../settings";
+import { BucketState, BucketUnreadable, par2Jobs, useBucketStatus } from "../par2";
+import { type BucketStatus, JOBS_UPLOADS_POLL_MS, access, bucketKey, uploading } from "../repair-bucket";
 import {
   Card,
   type History,
@@ -125,6 +127,7 @@ export function Stats() {
           )}
           <Catalogue history={history.data} />
           <Lifetime history={history.data} />
+          <RepairBucket />
         </div>
       )}
     </>
@@ -670,3 +673,80 @@ const Lifetime = memo(function Lifetime({ history: h }: { history: History }) {
     </Card>
   );
 });
+
+/**
+ * The repair bucket's own transfers and referenced storage. They never enter the provider
+ * statistics and do not follow the time window: the counters start with the connection.
+ */
+function RepairBucket() {
+  const { t } = useTranslation();
+  const client = useQueryClient();
+  const status = useBucketStatus();
+  // Without the experiment there is no bucket I/O to count, so skip the catalog read.
+  const on = status.data != null && access(status.data) !== "experiment_off";
+  const jobs = useQuery({
+    queryKey: ["par2-jobs"],
+    queryFn: par2Jobs,
+    enabled: on,
+    // Every render reads this again, so a new bucket status starts or stops it.
+    refetchInterval: (q) =>
+      uploading(client.getQueryData<BucketStatus>(bucketKey), q.state.data?.bucket?.pending_uploads ?? 0) ? JOBS_UPLOADS_POLL_MS : false,
+  });
+  const bucket = on ? jobs.data?.bucket : undefined;
+  const transfers = status.data?.transfers;
+  const failure = status.isError ? status.error : jobs.isError ? jobs.error : null;
+  if (!failure && bucket == null && transfers == null) return null;
+  const stored = (objects: Schemas["StoredObjects"]) => t("stats.bucket.objects", { count: objects.objects });
+  return (
+    <Card
+      title={t("stats.bucket.title")}
+      description={transfers ? t("stats.bucket.description") : t("stats.bucket.description_offline")}
+      action={
+        <span role="status" className="text-sm">
+          <BucketState status={status.data} />
+        </span>
+      }
+    >
+      <div className="space-y-4">
+        {failure && <Failure error={failure} />}
+        {bucket && <BucketUnreadable bucket={bucket} status={status.data} />}
+        <Tiles
+          flush
+          tiles={[
+            [t("stats.bucket.downloaded"), transfers ? bytes(transfers.downloaded_bytes) : "–", t("stats.bucket.downloaded_hint")],
+            [t("stats.bucket.uploaded"), transfers ? bytes(transfers.uploaded_bytes) : "–", t("stats.bucket.uploaded_hint")],
+            [
+              t("stats.bucket.last_success"),
+              transfers?.last_success_at != null ? <span title={stamp(transfers.last_success_at)}>{ago(transfers.last_success_at)}</span> : "–",
+            ],
+            [
+              t("stats.bucket.waiting"),
+              bucket ? num(bucket.pending_uploads) : "–",
+              bucket && bucket.failed_copies > 0 && (
+                <span className="text-warning-text">{t("stats.bucket.failed_copies", { count: bucket.failed_copies })}</span>
+              ),
+            ],
+          ]}
+        />
+        {bucket && (
+          <div className="space-y-2">
+            <p className="text-muted-foreground text-xs">{t("par2.bucket.referenced")}</p>
+            <Tiles
+              flush
+              tiles={[
+                [t("stats.bucket.patches"), bytes(bucket.patches.encoded_bytes), stored(bucket.patches)],
+                [t("stats.bucket.indexes"), bytes(bucket.indexes.encoded_bytes), stored(bucket.indexes)],
+                [t("stats.bucket.recovery"), bytes(bucket.recovery.encoded_bytes), stored(bucket.recovery)],
+                [
+                  t("stats.bucket.bucket_only"),
+                  num(bucket.bucket_only_articles),
+                  t("stats.bucket.bucket_only_sources", { count: bucket.bucket_only_sources }),
+                ],
+              ]}
+            />
+          </div>
+        )}
+      </div>
+    </Card>
+  );
+}
