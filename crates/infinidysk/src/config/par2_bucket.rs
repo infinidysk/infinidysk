@@ -59,17 +59,13 @@ pub(super) const PATH_STYLE: [&str; 2] = ["par2_bucket", "path_style"];
 pub(super) const KEY_ID: [&str; 2] = ["par2_bucket", "access_key_id"];
 pub(super) const SECRET: [&str; 2] = ["par2_bucket", "secret_access_key"];
 /// The settings that decide where the keys go.
-pub(super) const DESTINATION: [[&str; 2]; 4] = [ENDPOINT, BUCKET, REGION, PATH_STYLE];
-
-/// Where saved keys may be sent: the normalized endpoint, bucket, addressing and region.
-/// The prefix is left out: it stays inside the same bucket.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct KeyDestination {
-    endpoint: String,
-    bucket: String,
-    path_style: bool,
-    region: String,
-}
+pub(super) const DESTINATION: [[&str; 2]; 5] = [
+    ENDPOINT,
+    BUCKET,
+    REGION,
+    PATH_STYLE,
+    ["par2_bucket", "prefix"],
+];
 
 /// Endpoint, bucket and prefix after [`Par2Bucket::check_values`]; with the region and
 /// addressing, what a client needs besides the keys.
@@ -94,31 +90,15 @@ impl Par2Bucket {
         self.enabled && self.save_recovery
     }
 
-    /// The parts of the settings that say where the access key ID may go.
-    pub(crate) fn key_destination(&self) -> KeyDestination {
-        KeyDestination {
+    /// Compare the same normalized destination for saved, draft and overridden keys.
+    pub(crate) fn destination(&self) -> Destination {
+        Destination {
             endpoint: normalized_endpoint(&self.endpoint)
                 .unwrap_or_else(|| self.endpoint.trim().to_ascii_lowercase()),
             bucket: self.bucket.trim().to_owned(),
             path_style: self.path_style,
             region: self.region.trim().to_owned(),
-        }
-    }
-
-    /// The settings of a check or a client, once [`Self::check_values`] passed.
-    pub(crate) fn destination(&self) -> Destination {
-        let KeyDestination {
-            endpoint,
-            bucket,
-            path_style,
-            region,
-        } = self.key_destination();
-        Destination {
-            endpoint,
-            bucket,
-            region,
-            prefix: self.prefix.clone(),
-            path_style,
+            prefix: normalized_prefix(&self.prefix).unwrap_or_else(|| self.prefix.clone()),
         }
     }
 
@@ -264,7 +244,7 @@ impl Par2Bucket {
         env_key_id: bool,
         env_secret: bool,
     ) -> Result<(), Error> {
-        let moved = self.key_destination() != current.key_destination();
+        let moved = self.destination() != current.destination();
         let key_id_kept = self.access_key_id.0 == MASK || env_key_id;
         if key_id_kept && !current.access_key_id.0.is_empty() && moved {
             return Err(kept_key_error("par2_bucket.access_key_id", env_key_id));
@@ -310,7 +290,7 @@ impl Par2Bucket {
 fn kept_key_error(path: &'static str, env: bool) -> Error {
     let message = if env {
         "This key comes from an environment variable, so it only goes to the current bucket \
-         destination. Set the endpoint, bucket, region and addressing variables to point it \
+         destination. Set the endpoint, bucket, region, prefix and addressing variables to point it \
          somewhere new"
     } else {
         "The bucket destination or access key ID changed: enter the access key ID and secret \
@@ -499,13 +479,14 @@ mod tests {
         };
         let mut same = masked();
         same.endpoint = "HTTPS://S3.EXAMPLE.INVALID/".into();
-        same.prefix = "other/".into();
+        same.prefix = "/infinidysk".into();
         same.restore_keys(&saved).unwrap();
         assert_eq!(same.secret_access_key, saved.secret_access_key);
 
-        let moves: [fn(&mut Par2Bucket); 4] = [
+        let moves: [fn(&mut Par2Bucket); 5] = [
             |b| b.endpoint = "https://s3.other.invalid".into(),
             |b| b.bucket = "elsewhere".into(),
+            |b| b.prefix = "other/".into(),
             |b| b.region = "eu-central-1".into(),
             |b| b.path_style = false,
         ];

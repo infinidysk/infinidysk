@@ -1209,11 +1209,7 @@ impl ConfigStore {
             return;
         }
         let effective = serde_json::to_value(new).unwrap_or(Value::Null);
-        let mut binding = BUCKET_DESTINATION.to_vec();
-        if secret {
-            binding.push(BUCKET_KEY_ID);
-        }
-        for path in binding {
+        for path in BUCKET_DESTINATION {
             if self.env_owns(path)
                 && let Some(value) = effective.get(path[1])
             {
@@ -1228,10 +1224,20 @@ impl ConfigStore {
         let stored = Par2Bucket::from_tree(&Value::Object(self.stored.clone()));
         let next = Par2Bucket::from_tree(tree);
         let key_id_kept = !entered[0] || self.env_owns(BUCKET_KEY_ID);
+        // A secret cannot outlive the key ID it was entered for. Never copy a
+        // variable's credential into the database to make that pairing persist.
+        if entered[1]
+            && !self.env_owns(BUCKET_SECRET)
+            && self.env_owns(BUCKET_KEY_ID)
+            && next.access_key_id != self.settings.par2_bucket.access_key_id
+        {
+            return Err(invalid("par2_bucket.secret_access_key",
+                "Set the secret access key in the environment alongside the access key ID, or enter both keys here".to_owned()));
+        }
         if key_id_kept
             && !next.access_key_id.0.is_empty()
             && next.access_key_id == stored.access_key_id
-            && next.key_destination() != stored.key_destination()
+            && next.destination() != stored.destination()
         {
             return Err(bucket_binding_error(
                 BUCKET_KEY_ID,
@@ -1242,7 +1248,7 @@ impl ConfigStore {
         if secret_kept
             && !next.secret_access_key.0.is_empty()
             && next.secret_access_key == stored.secret_access_key
-            && (next.key_destination() != stored.key_destination()
+            && (next.destination() != stored.destination()
                 || next.access_key_id != stored.access_key_id)
         {
             return Err(bucket_binding_error(
@@ -1654,13 +1660,13 @@ fn check_bucket_override(
     let saved = Par2Bucket::from_tree(&Value::Object(stored.clone()));
     if !owns(BUCKET_KEY_ID)
         && !bucket.access_key_id.0.is_empty()
-        && saved.key_destination() != bucket.key_destination()
+        && saved.destination() != bucket.destination()
     {
         return Err(bucket_binding_error(BUCKET_KEY_ID, "par2_bucket.endpoint"));
     }
     if !owns(BUCKET_SECRET)
         && !bucket.secret_access_key.0.is_empty()
-        && (saved.key_destination() != bucket.key_destination()
+        && (saved.destination() != bucket.destination()
             || saved.access_key_id != bucket.access_key_id)
     {
         return Err(bucket_binding_error(BUCKET_SECRET, "par2_bucket.endpoint"));
@@ -1890,6 +1896,7 @@ mod tests {
         // A variable that points the saved keys elsewhere stops startup.
         for env in [
             vec![bucket_env("ENDPOINT", OTHER)],
+            vec![bucket_env("PREFIX", "different/")],
             vec![bucket_env("REGION", "eu-central-1")],
             vec![bucket_env("ACCESS_KEY_ID", "env-id")],
         ] {
@@ -1916,6 +1923,23 @@ mod tests {
 
         // Keys entered under a variable's endpoint are stored with that endpoint.
         db.write_config(&[], &["par2_bucket"]).await.unwrap();
+        let mut env_id = ConfigStore::load(db.clone(), [bucket_env("ACCESS_KEY_ID", "env-id")])
+            .await
+            .unwrap();
+        let mut mixed = env_id.settings().masked();
+        mixed.par2_bucket.secret_access_key = Secret("entered".into());
+        assert_eq!(
+            env_id.save(mixed).await.unwrap_err().path(),
+            Some("par2_bucket.secret_access_key")
+        );
+        assert_eq!(
+            ConfigStore::load(db.clone(), [])
+                .await
+                .unwrap()
+                .settings()
+                .par2_bucket,
+            Par2Bucket::default()
+        );
         let mut store = ConfigStore::load(db.clone(), [bucket_env("ENDPOINT", OTHER)])
             .await
             .unwrap();

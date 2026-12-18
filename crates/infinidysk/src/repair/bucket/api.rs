@@ -26,7 +26,7 @@ pub struct BucketCheck {
 }
 
 /// Tests an S3-compatible bucket with settings, saved or not, and changes no settings.
-/// Masked keys are the saved ones, only for the saved endpoint, bucket, region and
+/// Masked keys are the saved ones, only for the saved endpoint, bucket, prefix, region and
 /// addressing (and, for the secret, the saved access key ID). Writes two small objects
 /// under `probe/` below the prefix and never deletes them. Needs the `par2-bucket`
 /// experiment.
