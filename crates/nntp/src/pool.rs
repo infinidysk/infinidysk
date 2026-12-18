@@ -179,9 +179,13 @@ struct Recovery {
     slots: usize,
     /// A replacement connect was refused: connects go one at a time from `next_at`.
     refused: bool,
+    /// When the last refusal set `next_at`; connects started before it were refused in
+    /// the same burst and take no further step.
+    refused_at: Instant,
     next_at: Instant,
     attempts: u32,
-    probing: bool,
+    /// The one recovery connect in flight, by probe id; only it lets the next one go.
+    probing: Option<u64>,
 }
 
 /// Grace after a diagnostic closes sockets, while the provider may still count them.
@@ -196,7 +200,26 @@ const RECOVERY_STEPS: [Duration; 3] = [
 impl Recovery {
     /// Whether new connects wait for the pacing of a refused replacement.
     fn blocks(&self, now: Instant) -> bool {
-        self.refused && (self.probing || now < self.next_at)
+        self.refused && (self.probing.is_some() || now < self.next_at)
+    }
+
+    /// A replacement connect that `started` was refused; `probe` is its slot's probe id.
+    /// One step per burst: refusals of connects already running at the last step are
+    /// the same answer, so they never skip a delay.
+    fn refuse(&mut self, started: Instant, now: Instant, probe: Option<u64>) {
+        if probe.is_some() && self.probing == probe {
+            self.probing = None;
+        }
+        if self.refused && started < self.refused_at {
+            return;
+        }
+        let step = usize::try_from(self.attempts)
+            .unwrap_or(usize::MAX)
+            .min(RECOVERY_STEPS.len() - 1);
+        self.refused = true;
+        self.refused_at = now;
+        self.next_at = now + RECOVERY_STEPS[step];
+        self.attempts = self.attempts.saturating_add(1);
     }
 }
 
@@ -281,8 +304,10 @@ impl State {
     }
 
     /// Takes up to `want` connects, and the probe id when the first is the probe: after
-    /// a pause ends, one connect goes alone and decides.
+    /// a pause ends, or a recovery connect was refused, one connect goes alone and
+    /// decides.
     fn take_dials(&mut self, want: usize, now: Instant) -> (usize, Option<u64>) {
+        let id = self.probes + 1;
         if want > 0
             && let Some(recovery) = self.recovery(now)
             && recovery.refused
@@ -290,16 +315,17 @@ impl State {
             if recovery.blocks(now) {
                 return (0, None);
             }
-            recovery.probing = true;
-            return (1, None);
+            recovery.probing = Some(id);
+            self.probes = id;
+            return (1, Some(id));
         }
         match &mut self.pause {
             _ if want == 0 => (0, None),
             None => (want, None),
             Some(pause) if now >= pause.until && pause.probing.is_none() => {
-                self.probes += 1;
-                pause.probing = Some(self.probes);
-                (1, Some(self.probes))
+                self.probes = id;
+                pause.probing = Some(id);
+                (1, Some(id))
             }
             Some(_) => (0, None),
         }
@@ -342,6 +368,16 @@ impl State {
         {
             pause.probing = None;
         }
+        if let Some(recovery) = &mut self.recovery
+            && recovery.probing == Some(id)
+        {
+            recovery.probing = None;
+        }
+    }
+
+    /// Whether `probe` is the connect the current pause waits on.
+    fn pause_probe(&self, probe: Option<u64>) -> bool {
+        probe.is_some() && self.pause.as_ref().is_some_and(|p| p.probing == probe)
     }
 
     fn live(&self) -> usize {
@@ -2556,13 +2592,7 @@ impl Pool {
                         // A slot a diagnostic just closed may still count at the
                         // provider: pace one replacement connect at a time instead of
                         // pausing or throttling. Requests fall back meanwhile.
-                        let step = usize::try_from(recovery.attempts)
-                            .unwrap_or(usize::MAX)
-                            .min(RECOVERY_STEPS.len() - 1);
-                        recovery.refused = true;
-                        recovery.probing = false;
-                        recovery.next_at = now + RECOVERY_STEPS[step];
-                        recovery.attempts = recovery.attempts.saturating_add(1);
+                        recovery.refuse(started, now, slot.probe);
                         tracing::debug!(
                             host = endpoint.host(),
                             port = endpoint.port(),
@@ -2602,7 +2632,7 @@ impl Pool {
                     // A probe that failed for another reason, such as an unreachable
                     // server, ends the pause: that failure is reported and paced as any
                     // other connect failure, not as another refusal.
-                    if refusal.is_none() && slot.probe.is_some() && !route {
+                    if refusal.is_none() && state.pause_probe(slot.probe) && !route {
                         state.pause = None;
                     }
                     // Not while another connect is in flight: it may still get in, so
@@ -3061,9 +3091,10 @@ impl Pool {
             until: now + RECOVERY_GRACE,
             slots,
             refused: false,
+            refused_at: now,
             next_at: now,
             attempts: 0,
-            probing: false,
+            probing: None,
         });
     }
 
@@ -3322,7 +3353,7 @@ impl Slot {
             // One closed slot is replaced; connects go at the usual pace again.
             recovery.slots -= 1;
             recovery.refused = false;
-            recovery.probing = false;
+            recovery.probing = None;
             recovery.attempts = 0;
         }
         let (tx, rx) = mpsc::channel(config.pipeline_depth);
@@ -3452,14 +3483,10 @@ impl Drop for Slot {
             Role::Closing => state.closing_sockets -= 1,
             Role::Serving => {}
         }
+        // A probe that ended without a verdict lets the next connect go; any other
+        // connect, such as an earlier one of a refused burst, leaves the probe be.
         if let Some(id) = self.probe {
             state.end_probe(id);
-        }
-        // A connect that ended without a verdict lets the next recovery connect go.
-        if self.role == Role::Connecting
-            && let Some(recovery) = &mut state.recovery
-        {
-            recovery.probing = false;
         }
         drop(state);
         let sender = self
@@ -5864,6 +5891,94 @@ mod tests {
         assert!(pool.paused().is_none());
     }
 
+    #[tokio::test]
+    async fn a_burst_of_refused_replacements_takes_one_recovery_step() {
+        let corpus = infinidysk_testkit::Corpus::generate(1025, 1, 4096);
+        let server = infinidysk_testkit::LoopbackServer::start_limited(corpus.articles, 1)
+            .await
+            .unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        // The provider still counts the account's one slot.
+        let _lingering = Connection::connect(&endpoint).await.unwrap();
+        let pool = plain_pool(server.addr().port(), 4);
+        pool.begin_recovery(3);
+
+        // Three replacements start together and are all refused.
+        pool.prewarm(3).await;
+        settled(&pool).await;
+        let mut state = pool.lock();
+        assert!(state.pause.is_none());
+        let recovery = *state.recovery(Instant::now()).unwrap();
+        drop(state);
+        assert!(recovery.refused);
+        assert_eq!(recovery.attempts, 1, "one burst, one step");
+        assert_eq!(
+            recovery.next_at - recovery.refused_at,
+            RECOVERY_STEPS[0],
+            "the first delay, not the last"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_recovery_probe_lets_the_next_recovery_connect_go() {
+        let pool = plain_pool(9, 4);
+        pool.begin_recovery(2);
+        let start = Instant::now();
+        // Two connects of a burst are still running when the first refusal lands.
+        pool.lock().reserve(2);
+        let (first, second) = (pool.slot(None), pool.slot(None));
+        let refused = start + Duration::from_millis(10);
+        {
+            let mut state = pool.lock();
+            let recovery = state.recovery(refused).unwrap();
+            recovery.refuse(start, refused, None);
+            recovery.refuse(start, refused + Duration::from_millis(5), None);
+            let recovery = *recovery;
+            drop(state);
+            assert_eq!(recovery.attempts, 1);
+            assert_eq!(recovery.next_at, refused + RECOVERY_STEPS[0]);
+        }
+        drop(first);
+
+        let due = refused + RECOVERY_STEPS[0];
+        let probe = {
+            let mut state = pool.lock();
+            let (reserved, probe) = state.take_dials(4, due);
+            assert_eq!(reserved, 1, "one recovery connect at a time");
+            state.reserve(reserved);
+            probe
+        };
+        assert!(probe.is_some());
+        let probing = pool.slot(probe);
+        // The burst's other connect ends without a verdict: the probe still decides.
+        drop(second);
+        assert!(!pool.lock().may_dial(due));
+
+        // The probe is refused too: the next step, and only now another connect.
+        let again = due + Duration::from_millis(1);
+        {
+            let mut state = pool.lock();
+            let recovery = state.recovery(again).unwrap();
+            recovery.refuse(due, again, probe);
+            let recovery = *recovery;
+            drop(state);
+            assert_eq!(recovery.attempts, 2);
+            assert_eq!(recovery.next_at, again + RECOVERY_STEPS[1]);
+        }
+        drop(probing);
+        let state = pool.lock();
+        assert!(!state.may_dial(again));
+        assert!(state.may_dial(again + RECOVERY_STEPS[1]));
+        assert_eq!((state.slots, state.connecting), (0, 0));
+    }
+
     #[test]
     fn recovery_ends_with_its_grace_and_never_extends_it() {
         let now = Instant::now();
@@ -5872,9 +5987,10 @@ mod tests {
                 until: now + RECOVERY_GRACE,
                 slots: 2,
                 refused: true,
+                refused_at: now,
                 next_at: now + RECOVERY_STEPS[0],
                 attempts: 1,
-                probing: false,
+                probing: None,
             }),
             ..State::default()
         };
@@ -5884,7 +6000,7 @@ mod tests {
         assert!(state.may_dial(later));
         assert_eq!(
             state.take_dials(4, later),
-            (1, None),
+            (1, Some(1)),
             "one recovery connect at a time"
         );
         assert!(!state.may_dial(later));
