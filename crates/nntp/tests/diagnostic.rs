@@ -1375,3 +1375,187 @@ async fn a_test_body_silent_mid_body_at_handover_is_cut_by_the_silence_guard() {
     eventually("permits are back", || downloads.available_permits() == 32).await;
     drop(release);
 }
+
+/// Reads `ids` at once, as a stream's prefetch does after a seek; returns when the last
+/// body arrived.
+async fn read_after_seek(client: &Arc<Client>, ids: &[String]) -> Duration {
+    let started = Instant::now();
+    let mut reads = tokio::task::JoinSet::new();
+    for id in ids {
+        let (client, id) = (Arc::clone(client), id.clone());
+        reads.spawn(async move { client.body(&id, Workload::Stream, None).await });
+    }
+    while let Some(read) = reads.join_next().await {
+        read.unwrap().unwrap();
+    }
+    started.elapsed()
+}
+
+#[tokio::test]
+async fn capped_playback_after_preemption_gets_the_whole_limit_while_test_replies_drain() {
+    // A live-like shape: 10 sockets at depth 4 under a 10 MB/s download limit, an
+    // 8 MB seek, and 32 test replies of about 730 kB owed at handover.
+    const SIZE: usize = 700 * 1024;
+    const SEEK: usize = 11;
+    const TESTED: usize = 8;
+    const DEPTH: usize = 4;
+    let corpus = Corpus::generate(1025, SEEK + TESTED * DEPTH, SIZE);
+    let server = LoopbackServer::start_impaired(
+        corpus.articles.clone(),
+        Impairment {
+            response_delay: Duration::from_millis(20),
+            ..Impairment::default()
+        },
+    )
+    .await
+    .unwrap();
+    let ids: Vec<String> = corpus
+        .articles
+        .iter()
+        .map(|a| a.message_id.clone())
+        .collect();
+    let (seek, test) = ids.split_at(SEEK);
+    let limit = Arc::new(Bandwidth::new(Some(10_000_000)));
+    let quota = Arc::new(Usage::default());
+    let mut s = setup(&server, 10, DEPTH);
+    s.endpoint = s
+        .endpoint
+        .with_bandwidth(Arc::clone(&limit))
+        .with_usage(Arc::clone(&quota));
+    let downloads = Downloads::new(64);
+    let client = Arc::new(Client::new([provider("p", s, &downloads)]));
+    client.prewarm(10).await;
+    eventually("ten warm sockets", || server.open_connections() == 10).await;
+
+    // Control: the same seek on the idle warm pool, then a full second for the limit's
+    // burst to come back.
+    let warm = quota.used();
+    let control = read_after_seek(&client, seek).await;
+    let seek_bytes = quota.used() - warm;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let meter = Arc::new(Usage::within(Arc::clone(&quota)));
+    let mut diagnostic = client.diagnose(request("p", DEPTH, &meter)).await.unwrap();
+    let opening = diagnostic.open(PLAN).await;
+    assert_eq!((opening.reserved, opening.tested), (2, TESTED));
+    for (i, id) in test.iter().enumerate() {
+        diagnostic.send(i % TESTED, id, None).unwrap();
+    }
+    // Mid-window: the replies are flowing at the limit.
+    let early = next(&mut diagnostic).await;
+    assert!(early.result.is_ok() && !early.after_handover);
+
+    let seeked = read_after_seek(&client, seek).await;
+    assert!(diagnostic.preempted());
+    // The test's replies had used the limit's burst before handover, and that debt
+    // stays paid; past it, the seek gets the whole limit, not a share of it.
+    let at_limit = Duration::from_nanos(seek_bytes * 100); // 10 MB/s
+    assert!(
+        seeked <= at_limit + Duration::from_millis(300),
+        "8 MB took {seeked:?}: {at_limit:?} at the limit, {control:?} on the idle pool"
+    );
+
+    // The owed replies still drain, each exactly once and billed to the test.
+    let cleanup = tokio::time::timeout(Duration::from_secs(10), diagnostic.finish())
+        .await
+        .expect("the owed replies drain");
+    assert!(cleanup.preempted);
+    assert_eq!(cleanup.completions.len(), TESTED * DEPTH - 1);
+    assert!(
+        cleanup
+            .completions
+            .iter()
+            .all(|c| c.sent && c.result.is_ok())
+    );
+    let wire: u64 = early.wire_bytes
+        + cleanup
+            .completions
+            .iter()
+            .map(|c| c.wire_bytes)
+            .sum::<u64>();
+    assert_eq!(meter.used(), opening.setup_bytes + wire);
+    assert_eq!(
+        quota.used(),
+        warm + 2 * seek_bytes + meter.used(),
+        "the quota counts both seeks and the test, each once"
+    );
+    assert_eq!(downloads.available_permits(), 64, "no permit leaked");
+}
+
+#[tokio::test]
+async fn playback_and_hedges_skip_sockets_still_owing_test_replies() {
+    let corpus = Corpus::generate(1025, 12, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let downloads = Downloads::new(32);
+    let client = Arc::new(Client::new([provider(
+        "p",
+        setup(&server, 4, 2),
+        &downloads,
+    )]));
+    let meter = Arc::new(Usage::default());
+    let mut diagnostic = client.diagnose(request("p", 2, &meter)).await.unwrap();
+    let opening = diagnostic.open(PLAN).await;
+    assert_eq!((opening.reserved, opening.tested), (1, 3));
+
+    // Each tested socket owes two replies, both held at the provider.
+    let ids: Vec<_> = corpus.articles.iter().map(|a| &a.message_id).collect();
+    let (mut firsts, mut seconds) = (Vec::new(), Vec::new());
+    for worker in 0..3 {
+        let (arrived, release) = server.hold_article(ids[worker]);
+        seconds.push(server.hold_article(ids[worker + 3]).1);
+        diagnostic.send(worker, ids[worker], None).unwrap();
+        diagnostic.send(worker, ids[worker + 3], None).unwrap();
+        arrived.await.unwrap();
+        firsts.push(release);
+    }
+
+    // Playback preempts and fills the reserve, its first reply held; the pool's
+    // permits keep the next read and a hedge waiting.
+    let read = |id: &String| {
+        let (client, id) = (Arc::clone(&client), id.clone());
+        async move { client.body(&id, Workload::Stream, None).await }
+    };
+    let mut reads = tokio::task::JoinSet::new();
+    let (head_arrived, head_release) = server.hold_article(ids[6]);
+    reads.spawn(read(ids[6]));
+    head_arrived.await.unwrap();
+    assert!(diagnostic.preempted());
+    reads.spawn(read(ids[7]));
+    reads.spawn(read(ids[8]));
+    let hedge = ids[9].clone();
+    reads.spawn({
+        let client = Arc::clone(&client);
+        async move {
+            client
+                .provider_hedge_with(&hedge, None, None, None, None)
+                .await
+        }
+    });
+    // Two test sockets finish one reply each and are the least loaded, but each
+    // still owes a held one: the waiting read and hedge pipeline on the reserve.
+    for release in firsts.drain(..2) {
+        release.send(()).unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    head_release.send(()).unwrap();
+    while let Some(read) = tokio::time::timeout(Duration::from_secs(1), reads.join_next())
+        .await
+        .expect("no read waits behind a held test reply")
+    {
+        read.unwrap().unwrap();
+    }
+
+    for release in firsts.into_iter().chain(seconds) {
+        release.send(()).unwrap();
+    }
+    let cleanup = tokio::time::timeout(Duration::from_secs(5), diagnostic.finish())
+        .await
+        .unwrap();
+    assert_eq!(cleanup.owed_at_handover, 6);
+    assert_eq!(cleanup.completions.len(), 6);
+    assert!(cleanup.completions.iter().all(|c| c.result.is_ok()));
+    assert_eq!(server.open_connections(), 4, "no socket was given up");
+    assert_eq!(downloads.available_permits(), 32, "no permit leaked");
+}

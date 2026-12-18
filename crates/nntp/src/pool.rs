@@ -2266,6 +2266,9 @@ impl Pool {
                         let load = w.load.load(Ordering::Relaxed);
                         let avoided = avoid_connection == Some(w.link.id);
                         let stalled = w.link.is_suspected_stalled_at(pick_now, stall_age);
+                        // Still reading replies of an ended diagnostic: production work
+                        // would wait unsent until they are read. Last among healthy ones.
+                        let indebted = owes_diagnostic(w);
                         let yield_idle = reserve_for_fresh && load == 0;
                         // Prefer the lowest-index healthy idle socket (matching v2.1.0) so
                         // low-concurrency bursts reuse warm TCP congestion windows under
@@ -2276,7 +2279,7 @@ impl Pool {
                         } else {
                             (i + n - (start % n)) % n
                         };
-                        (avoided, stalled, yield_idle, load, tie)
+                        (avoided, stalled, indebted, yield_idle, load, tie)
                     });
                 let reserved = match best {
                     // Spread before pipelining: providers cap bandwidth per connection,
@@ -2292,6 +2295,9 @@ impl Pool {
                                 && (impatient || !spare)) =>
                     {
                         let ahead = w.load.load(Ordering::Relaxed);
+                        if owes_diagnostic(w) {
+                            w.link.want();
+                        }
                         let chosen = (
                             w.tx.clone(),
                             Load::watched(&w.load, &self.changed),
@@ -3513,8 +3519,8 @@ impl Drop for Retrying<'_> {
 
 /// Whether `worker` is a valid pipelining fallback for a `fresh` hedge once
 /// `fallback_at` elapses: never the avoided socket, never a socket already suspected
-/// stalled, and never the sole live socket when the caller did not identify which socket
-/// it is racing.
+/// stalled, never one still owing diagnostic replies, and never the sole live socket
+/// when the caller did not identify which socket it is racing.
 fn fresh_fallback_candidate(
     worker: &Worker,
     workers_len: usize,
@@ -3523,7 +3529,14 @@ fn fresh_fallback_candidate(
 ) -> bool {
     avoid != Some(worker.link.id)
         && !worker.link.is_suspected_stalled(stall_age)
+        && !owes_diagnostic(worker)
         && (avoid.is_some() || workers_len > 1)
+}
+
+/// Whether a production worker still owes replies to a diagnostic lease: a request
+/// sent to it now is not flushed until they are read. Idle, it takes one at once.
+fn owes_diagnostic(worker: &Worker) -> bool {
+    worker.link.is_diagnostic() && worker.load.load(Ordering::Relaxed) > 0
 }
 
 /// Parameters for a `fresh` hedge request: an optional connection to avoid and the

@@ -23,6 +23,7 @@ use tokio_util::either::Either;
 use tokio_util::sync::CancellationToken;
 
 use crate::article::{Body, DecodingBuffer, Expect};
+use crate::bandwidth::Lane;
 #[cfg(test)]
 use crate::framing::DECODE_SLACK;
 pub(crate) use crate::framing::validate_message_id;
@@ -473,6 +474,12 @@ pub(crate) struct Link {
     drain_cut: AtomicBool,
     /// Wakes a read waiting on the socket when `left` is set.
     leaving: Notify,
+    /// Its replies count for a diagnostic lease: production work sent to it waits
+    /// until they are read.
+    diagnostic: AtomicBool,
+    /// Production work waits behind those replies, so they pay the download limit in
+    /// turn instead of yielding to other readers.
+    wanted: AtomicBool,
 }
 
 impl Link {
@@ -487,7 +494,35 @@ impl Link {
             left: AtomicBool::new(false),
             drain_cut: AtomicBool::new(false),
             leaving: Notify::new(),
+            diagnostic: AtomicBool::new(false),
+            wanted: AtomicBool::new(false),
         }
+    }
+
+    /// Its next replies count for a diagnostic lease, or for production again.
+    fn count_for(&self, diagnostic: bool) {
+        self.diagnostic.store(diagnostic, Ordering::Relaxed);
+        self.wanted.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether its replies count for a diagnostic lease, so production work sent to it
+    /// would wait until they are read.
+    pub(crate) fn is_diagnostic(&self) -> bool {
+        self.diagnostic.load(Ordering::Relaxed)
+    }
+
+    /// Production work was sent behind its diagnostic replies: they stop yielding the
+    /// download limit to other readers. Until the connection counts for another owner.
+    pub(crate) fn want(&self) {
+        self.wanted.store(true, Ordering::Relaxed);
+    }
+
+    /// Bytes of an abandoned diagnostic reply that no production work waits behind
+    /// pay the download limit behind other readers.
+    fn yields(&self) -> bool {
+        self.diagnostic.load(Ordering::Relaxed)
+            && self.left.load(Ordering::Relaxed)
+            && !self.wanted.load(Ordering::Relaxed)
     }
 
     /// The caller of the reply being read has left: the rest of it is drained, and a
@@ -893,6 +928,7 @@ impl Connection {
             self.stream.unpaid = 0;
         }
         self.uncapped = uncapped;
+        self.stream.link.count_for(meter.is_some());
         self.stream.usage = meter.cloned().or_else(|| self.base_usage.clone());
     }
 
@@ -973,6 +1009,7 @@ impl Connection {
         let tunneled = Instant::now();
         *stage = Stage::Tls;
         let link = Arc::new(Link::new());
+        link.count_for(setup.is_some());
         let tcp = BufReader::with_capacity(
             READ_BUFFER_LEN,
             TrackedTcp {
@@ -1484,7 +1521,12 @@ impl Connection {
             if let Some(wait) = &wait {
                 wait.pacing();
             }
-            bandwidth.take(unpaid).await;
+            let lane = if link.yields() {
+                Lane::Yield
+            } else {
+                Lane::Normal
+            };
+            bandwidth.take(unpaid, lane).await;
             let now = now_ns();
             if let Some(wait) = &wait {
                 wait.progressed(now);
@@ -2701,6 +2743,24 @@ mod tests {
             started.elapsed()
         );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn only_abandoned_diagnostic_replies_nobody_waits_behind_yield_the_limit() {
+        let link = Link::new();
+        link.left.store(true, Ordering::Relaxed);
+        assert!(!link.yields(), "an abandoned production reply pays in turn");
+        link.count_for(true);
+        assert!(link.yields());
+        link.left.store(false, Ordering::Relaxed);
+        assert!(!link.yields(), "a diagnostic still measuring pays in turn");
+        link.left.store(true, Ordering::Relaxed);
+        link.want();
+        assert!(!link.yields(), "production work waits behind it");
+        link.count_for(true);
+        assert!(link.yields(), "a new owner starts unwanted");
+        link.count_for(false);
+        assert!(!link.yields() && !link.is_diagnostic());
     }
 
     #[tokio::test]
