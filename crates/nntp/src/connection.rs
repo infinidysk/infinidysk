@@ -201,6 +201,9 @@ struct Metered {
     link: Arc<Link>,
     /// The wait of the request being read, told each time bytes arrive.
     wait: Option<Arc<Wait>>,
+    /// NNTP bytes handed to the reader so far, so one reply's wire size is exact even
+    /// when the buffer already holds bytes of the next one.
+    consumed: u64,
 }
 
 impl Metered {
@@ -356,6 +359,7 @@ impl AsyncBufRead for Metered {
     fn consume(mut self: Pin<&mut Self>, amt: usize) {
         Pin::new(&mut self.inner).consume(amt);
         self.accounted = self.accounted.saturating_sub(amt);
+        self.consumed += amt as u64;
     }
 }
 
@@ -374,6 +378,7 @@ impl AsyncRead for Metered {
         let before = buf.filled().len();
         let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
         let read = buf.filled().len() - before;
+        self.consumed += read as u64;
         let already = read.min(self.accounted);
         self.accounted -= already;
         self.account((read - already) as u64);
@@ -844,6 +849,11 @@ pub struct Connection {
     timeout: Duration,
     timing: Timing,
     bandwidth: Option<Arc<Bandwidth>>,
+    /// The endpoint's [`Usage`]; replies read for another meter go back to it.
+    base_usage: Option<Arc<Usage>>,
+    /// Replies are read without paying the download limit, and their bytes are
+    /// forgiven, not billed to the next read.
+    uncapped: bool,
 }
 
 /// Where the last body read spent its time.
@@ -862,6 +872,28 @@ impl Connection {
 
     pub(crate) fn link(&self) -> &Arc<Link> {
         &self.stream.link
+    }
+
+    /// NNTP bytes the reader consumed so far; the difference across one reply is its
+    /// exact wire size.
+    pub(crate) const fn consumed(&self) -> u64 {
+        self.stream.consumed
+    }
+
+    /// Counts the next replies into `meter` (which must count into the endpoint's own
+    /// usage, as [`Usage::within`] does) or, with `None`, the endpoint's usage again;
+    /// with `uncapped`, reads them without paying the download limit. Bytes already
+    /// read under the limit are paid first; bytes read uncapped are never billed to a
+    /// later read. Call only between replies of different owners.
+    pub(crate) async fn attribute(&mut self, meter: Option<&Arc<Usage>>, uncapped: bool) {
+        if uncapped && !self.uncapped {
+            self.pay().await;
+        }
+        if self.uncapped && !uncapped {
+            self.stream.unpaid = 0;
+        }
+        self.uncapped = uncapped;
+        self.stream.usage = meter.cloned().or_else(|| self.base_usage.clone());
     }
 
     /// Starts reading the reply to the oldest request: `wait` hears of its progress,
@@ -967,6 +999,7 @@ impl Connection {
                 tls_error: None,
                 link,
                 wait: None,
+                consumed: 0,
             },
             line: Vec::with_capacity(1024),
             write_buf: Vec::with_capacity(4096),
@@ -975,6 +1008,8 @@ impl Connection {
             timing: Timing::default(),
             // Set after login, so the connect deadline never covers a local limit wait.
             bandwidth: None,
+            base_usage: endpoint.usage.clone(),
+            uncapped: false,
         };
         *stage = Stage::Greeting;
         match conn.read_status().await? {
@@ -1420,6 +1455,10 @@ impl Connection {
     /// Waits out the download limit for bytes already read. Outside the read timeout,
     /// so a slow limit never fails a healthy connection.
     async fn pay(&mut self) {
+        if self.uncapped {
+            self.stream.unpaid = 0;
+            return;
+        }
         if let Some(bandwidth) = &self.bandwidth
             && self.stream.unpaid > 0
         {

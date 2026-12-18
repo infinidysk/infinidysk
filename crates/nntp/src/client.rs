@@ -19,7 +19,13 @@ use crate::stats::{self, ProviderStats, Rescue, Stats, Workload};
 use crate::{ArticleFuture, Error, Progress};
 
 mod checks;
+mod diagnostic;
 pub use checks::ImportChecks;
+pub use diagnostic::{
+    Busy, CheckAdmission, Cleanup, Diagnostic, DiagnosticRequest, DiagnosticTarget, LimitEvidence,
+    OpenPlan, Opening, Refused, Reserve, Sibling,
+};
+use diagnostic::{LeaseShared, Registration};
 
 /// Sees every body a request returns, with the message-id, who asked, and whether the
 /// caller had already left (the reply was drained to keep the connection in sync).
@@ -83,24 +89,26 @@ pub struct Client {
     rescues: Mutex<HashMap<(u16, u16, trace::Outcome), u64>>,
     /// Background requests pass this before being counted; a [`Lease`] holds it shut.
     gate: Arc<tokio::sync::RwLock<()>>,
-    /// The current [`Lease`]'s token; playback cancels it instead of waiting.
-    preempt: Arc<Mutex<Option<CancellationToken>>>,
+    /// The registered lease ([`Lease`] or [`Diagnostic`]); playback ends it instead of
+    /// waiting.
+    preempt: Arc<Mutex<Option<Arc<LeaseShared>>>>,
+    /// Set while a lease is registered, so playback skips the lock otherwise.
+    lease_active: Arc<std::sync::atomic::AtomicBool>,
     /// Requests admitted and not yet finished.
     admitted: Arc<AtomicUsize>,
     /// Download budgets a [`Client::replace`] swapped out. Requests admitted under them can
     /// still hold their slots, which the current budget does not count.
     retired: Mutex<Vec<Weak<Downloads>>>,
-    /// Pools a [`Client::replace`] swapped out, by settings id, while any of their
-    /// handshakes or sockets is alive.
+    /// Replaced and detached pools, by settings id, until their last slot is gone.
     retired_pools: Mutex<Vec<(String, Ownership)>>,
 }
 
 /// Exclusive use of the providers for a diagnostic: background requests wait at
 /// admission until it drops, and playback cancels [`token`](Self::token).
 pub struct Lease {
-    _gate: OwnedRwLockWriteGuard<()>,
     token: CancellationToken,
-    preempt: Arc<Mutex<Option<CancellationToken>>>,
+    _registration: Registration,
+    _gate: OwnedRwLockWriteGuard<()>,
 }
 
 impl Lease {
@@ -108,12 +116,6 @@ impl Lease {
     #[must_use]
     pub const fn token(&self) -> &CancellationToken {
         &self.token
-    }
-}
-
-impl Drop for Lease {
-    fn drop(&mut self) {
-        *self.preempt.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 
@@ -280,6 +282,7 @@ impl Client {
             rescues: Mutex::default(),
             gate: Arc::default(),
             preempt: Arc::default(),
+            lease_active: Arc::default(),
             admitted: Arc::default(),
             retired: Mutex::default(),
             retired_pools: Mutex::default(),
@@ -358,7 +361,7 @@ impl Client {
             .retired_pools
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        pools.retain(|(_, owner)| owner.sockets().0 > 0);
+        pools.retain(|(_, owner)| owner.alive());
         pools.extend(
             previous
                 .iter()
@@ -523,7 +526,7 @@ impl Client {
             if keys.contains(&key.as_str()) {
                 open += slots;
             }
-            slots > 0
+            owner.alive()
         });
         drop(pools);
         open
@@ -1127,46 +1130,64 @@ impl Client {
     /// connections of provider `close`, so a diagnostic can open its own within the
     /// provider's limit. `None` if work is still running after `drain` or playback
     /// started meanwhile.
+    /// `drain` bounds the whole wait, the background gate included. The lease is
+    /// registered before anything is waited for, so playback starting at any point
+    /// wins. Also `None` while another lease is held or wanted, or while sockets of a
+    /// retired route generation of `close` are still open.
     pub async fn exclusive(&self, close: &str, drain: Duration) -> Option<Lease> {
-        let gate = Arc::clone(&self.gate).write_owned().await;
-        let token = CancellationToken::new();
-        *self.preempt.lock().unwrap_or_else(PoisonError::into_inner) = Some(token.clone());
-        let lease = Lease {
-            _gate: gate,
-            token,
-            preempt: Arc::clone(&self.preempt),
+        let shared = LeaseShared::new(CancellationToken::new());
+        let registration = self.register(&shared)?;
+        let deadline = tokio::time::Instant::now() + drain;
+        let gate = tokio::select! {
+            biased;
+            () = shared.token.cancelled() => return None,
+            gate = tokio::time::timeout_at(deadline, Arc::clone(&self.gate).write_owned()) => gate.ok()?,
         };
-        let deadline = Instant::now() + drain;
         let providers = self.snapshot();
         while self.admitted.load(Ordering::SeqCst) > 0
             || providers.iter().any(|e| e.provider.pool.busy() > 0)
+            || self.retired_sockets(&[close]) > 0
         {
-            if lease.token.is_cancelled() || Instant::now() >= deadline {
+            if shared.token.is_cancelled() || tokio::time::Instant::now() >= deadline {
                 return None;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         if let Some(entry) = providers.iter().find(|e| e.provider.key == close) {
             let pool = &entry.provider.pool;
             pool.close_idle();
-            while pool.live() > 0 && Instant::now() < deadline {
+            while pool.live() > 0 && tokio::time::Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
-        (!lease.token.is_cancelled()).then_some(lease)
+        self.grant(&shared).ok()?;
+        Some(Lease {
+            token: shared.token.clone(),
+            _registration: registration,
+            _gate: gate,
+        })
     }
 
+    /// Ends a registered lease at once. Lock-free unless one is registered.
     fn cancel_lease(&self) {
-        if let Some(token) = &*self.preempt.lock().unwrap_or_else(PoisonError::into_inner) {
-            token.cancel();
+        // Pairs with the fence in `grant`: either this sees the lease, or the lease
+        // sees this request counted in `admitted`.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if !self.lease_active.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(lease) = &*self.preempt.lock().unwrap_or_else(PoisonError::into_inner) {
+            lease.preempt();
         }
     }
 
     /// Playback preempts a [`Lease`]; other work waits for it.
     async fn admit(&self, workload: Workload) -> Load {
         if workload == Workload::Stream {
+            // Counted before the lease check, so a lease granted after it sees it.
+            let admitted = Load::acquire(&self.admitted);
             self.cancel_lease();
-            return Load::acquire(&self.admitted);
+            return admitted;
         }
         // Counted before the gate opens again, so a lease sees it.
         let _open = self.gate.read().await;
