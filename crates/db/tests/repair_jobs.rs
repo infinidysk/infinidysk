@@ -385,8 +385,14 @@ async fn durable_requests(db: &mut Db, url: &str) {
         .unwrap()
         .unwrap();
     assert_eq!(first, duplicate);
+    assert!(!db.par2_due(9).await.unwrap());
+    assert!(db.par2_due(10).await.unwrap());
     let job = db.claim_par2(12).await.unwrap().unwrap();
     assert_eq!(job.id, first);
+    assert!(
+        db.par2_due(9).await.unwrap(),
+        "running even if time moved back"
+    );
     db.update_par2_progress(job.claim(), "Discovering PAR2 files", 40, 0, 13)
         .await
         .unwrap();
@@ -422,6 +428,7 @@ async fn durable_requests(db: &mut Db, url: &str) {
         .await
         .unwrap();
     assert!(db.claim_par2(15).await.unwrap().is_none());
+    assert!(!db.par2_due(15).await.unwrap());
     assert_eq!(
         db.par2_result(Owner::Item(item.id), false)
             .await
