@@ -3,6 +3,7 @@ import {
   DndContext,
   type DragEndEvent,
   KeyboardSensor,
+  type UniqueIdentifier,
   PointerSensor,
   pointerWithin,
   rectIntersection,
@@ -13,7 +14,21 @@ import {
 } from "@dnd-kit/core";
 import { CSS } from "@dnd-kit/utilities";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, Ellipsis, Gauge, GripVertical, Info, Loader2, Pencil, Plus, RotateCcw, Trash2, Zap } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowDownToLine,
+  ArrowUp,
+  Ellipsis,
+  Gauge,
+  GripVertical,
+  Info,
+  Loader2,
+  Pencil,
+  Plus,
+  RotateCcw,
+  Trash2,
+  Zap,
+} from "lucide-react";
 import {
   type CSSProperties,
   type FormEvent,
@@ -117,6 +132,10 @@ export function Providers({ title, description }: { title: string; description: 
   const [removing, setRemoving] = useState<Provider | null>(null);
   const [dragging, setDragging] = useState(false);
   const rows = useRef(new Map<string, HTMLElement>());
+  // A move from a row menu remounts the row in its new level; focus follows it to the new row's menu button.
+  const moving = useRef<string | null>(null);
+  // A drag starts over its own level; announcing that would replace "Picked up …" in the live region.
+  const pickedUp = useRef(false);
   const usage = useQuery({
     queryKey: USAGE,
     queryFn: () => body(api.GET("/api/v1/provider-usage")),
@@ -169,14 +188,65 @@ export function Providers({ title, description }: { title: string; description: 
       },
     });
   };
+  const nameOf = (id: UniqueIdentifier) => providers.find((p) => p.id === id)?.name ?? "";
+  const levelOf = (id: UniqueIdentifier) => levels.findIndex((level) => level.some((p) => p.id === id));
+  /** The level a drop on `over` moves provider `id` to, or null when it stays where it is. */
+  const targetOf = (id: UniqueIdentifier, over: UniqueIdentifier | undefined): number | null => {
+    if (over === undefined) return null;
+    const from = levelOf(id);
+    const to = over === "new" ? levels.length : Number(over);
+    // Alone on the last level, a new level is the same level.
+    const alone = from === levels.length - 1 && levels[from]?.length === 1;
+    return from < 0 || to === from || (to === levels.length && alone) ? null : to;
+  };
+  /** Moves a provider to level `target` (`levels.length` is a new level) and saves at once, like a drop. */
+  const move = (id: UniqueIdentifier, target: number) => {
+    // On compacted priorities, so level index and priority agree. Compacting again closes any gap the move leaves.
+    store(compact(providers).map((p) => (p.id === id ? { ...p, priority: target } : p)));
+  };
   const onDragEnd = ({ active, over }: DragEndEvent) => {
     setDragging(false);
-    if (!over) return;
-    const target = over.id === "new" ? levels.length : Number(over.id);
-    const moved = providers.find((p) => p.id === active.id);
-    if (!moved || moved.priority === target) return;
-    // Compacting closes any gap the move leaves behind.
-    store(providers.map((p) => (p.id === moved.id ? { ...p, priority: target } : p)));
+    const target = targetOf(active.id, over?.id);
+    if (target !== null) move(active.id, target);
+  };
+  // Screen readers hear provider and level names; a cancel never sounds like a save.
+  const stays = (id: UniqueIdentifier, cancelled: boolean) => {
+    const name = nameOf(id);
+    const level = levelOf(id);
+    if (cancelled)
+      return level === 0
+        ? t("providers.dnd.cancelled_primary", { name })
+        : t("providers.dnd.cancelled_fallback", { name, level });
+    return level === 0 ? t("providers.dnd.stays_primary", { name }) : t("providers.dnd.stays_fallback", { name, level });
+  };
+  const accessibility = {
+    screenReaderInstructions: { draggable: t("providers.dnd.instructions") },
+    announcements: {
+      onDragStart: ({ active }: { active: { id: UniqueIdentifier } }) => {
+        pickedUp.current = true;
+        const name = nameOf(active.id);
+        const level = levelOf(active.id);
+        return level === 0 ? t("providers.dnd.start_primary", { name }) : t("providers.dnd.start_fallback", { name, level });
+      },
+      onDragOver: ({ active, over }: { active: { id: UniqueIdentifier }; over: { id: UniqueIdentifier } | null }) => {
+        const name = nameOf(active.id);
+        const first = pickedUp.current;
+        pickedUp.current = false;
+        if (first && over && String(over.id) === String(levelOf(active.id))) return undefined;
+        if (!over) return t("providers.dnd.over_none", { name });
+        if (over.id === "new") return t("providers.dnd.over_new", { name });
+        const level = Number(over.id);
+        return level === 0 ? t("providers.dnd.over_primary", { name }) : t("providers.dnd.over_fallback", { name, level });
+      },
+      onDragEnd: ({ active, over }: { active: { id: UniqueIdentifier }; over: { id: UniqueIdentifier } | null }) => {
+        const name = nameOf(active.id);
+        const target = targetOf(active.id, over?.id);
+        if (target === null) return stays(active.id, false);
+        if (target === levels.length) return t("providers.dnd.moved_new", { name });
+        return target === 0 ? t("providers.dnd.moved_primary", { name }) : t("providers.dnd.moved_fallback", { name, level: target });
+      },
+      onDragCancel: ({ active }: { active: { id: UniqueIdentifier } }) => stays(active.id, true),
+    },
   };
   const onSave = (provider: Provider) => {
     const next = existing ? providers.map((p) => (p.id === provider.id ? provider : p)) : [...providers, provider];
@@ -239,6 +309,7 @@ export function Providers({ title, description }: { title: string; description: 
       ) : (
         <DndContext
           sensors={sensors}
+          accessibility={accessibility}
           collisionDetection={collision}
           onDragStart={() => setDragging(true)}
           onDragCancel={() => setDragging(false)}
@@ -295,11 +366,59 @@ export function Providers({ title, description }: { title: string; description: 
                         {(p.quota || !locked) && (
                           <DropdownMenu>
                             <DropdownMenuTrigger asChild>
-                              <IconButton label={t("common.more_actions", { name: p.name })}>
+                              <IconButton data-row-menu label={t("common.more_actions", { name: p.name })}>
                                 <Ellipsis />
                               </IconButton>
                             </DropdownMenuTrigger>
-                            <DropdownMenuContent align="end">
+                            <DropdownMenuContent
+                              align="end"
+                              onCloseAutoFocus={(event) => {
+                                if (moving.current !== p.id) return;
+                                moving.current = null;
+                                const next = rows.current.get(p.id)?.querySelector<HTMLElement>("[data-row-menu]");
+                                if (!next) return;
+                                event.preventDefault();
+                                next.focus();
+                              }}
+                            >
+                              {/* The same moves as drag and drop, without dragging. */}
+                              {!locked && i > 0 && (
+                                <DropdownMenuItem
+                                  disabled={save.isPending}
+                                  onSelect={() => {
+                                    moving.current = p.id;
+                                    move(p.id, i - 1);
+                                  }}
+                                >
+                                  <ArrowUp />
+                                  {t("providers.row.move_up")}
+                                </DropdownMenuItem>
+                              )}
+                              {!locked && i < levels.length - 1 && (
+                                <DropdownMenuItem
+                                  disabled={save.isPending}
+                                  onSelect={() => {
+                                    moving.current = p.id;
+                                    move(p.id, i + 1);
+                                  }}
+                                >
+                                  <ArrowDown />
+                                  {t("providers.row.move_down")}
+                                </DropdownMenuItem>
+                              )}
+                              {!locked && (i < levels.length - 1 || level.length > 1) && (
+                                <DropdownMenuItem
+                                  disabled={save.isPending}
+                                  onSelect={() => {
+                                    moving.current = p.id;
+                                    move(p.id, levels.length);
+                                  }}
+                                >
+                                  <ArrowDownToLine />
+                                  {t("providers.row.move_new")}
+                                </DropdownMenuItem>
+                              )}
+                              {!locked && (levels.length > 1 || level.length > 1) && <DropdownMenuSeparator />}
                               {p.quota && (
                                 <DropdownMenuItem onSelect={() => setResetting(p)}>
                                   <RotateCcw />
@@ -554,7 +673,8 @@ const connectionHints: Record<ConnectionStatus["state"], MessageKey> = {
   login_rejected: "providers.connection_hint.login_rejected",
 };
 
-function ConnectionState({ status }: { status: ConnectionStatus }) {
+/** The status, and its meaning in an `InfoTip`, which opens on tap and focus too. */
+function ConnectionState({ name, status }: { name: string; status: ConnectionStatus }) {
   const { t } = useTranslation();
   const tone = connectionTones[status.state];
   const label = t(connectionLabels[status.state]);
@@ -562,14 +682,10 @@ function ConnectionState({ status }: { status: ConnectionStatus }) {
   const left = status.open_for_ms ?? status.retry_in_ms;
   const wait = left != null ? ` · ${duration(Math.ceil(left / 1000))}` : "";
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <span tabIndex={0} className="text-xs">
-          <Status tone={tone}>{`${label}${wait}`}</Status>
-        </span>
-      </TooltipTrigger>
-      <TooltipContent>{hint}</TooltipContent>
-    </Tooltip>
+    <span className="inline-flex items-center gap-1.5 text-xs">
+      <Status tone={tone}>{`${label}${wait}`}</Status>
+      <InfoTip label={t("providers.connection.about", { name })}>{hint}</InfoTip>
+    </span>
   );
 }
 
@@ -643,11 +759,12 @@ function Row({
       )}
     >
       {!disabled && (
-        <Tooltip>
+        // Closed while dragging, so the tip does not cover the row it moves with.
+        <Tooltip open={isDragging ? false : undefined}>
           <TooltipTrigger asChild>
             <button
               type="button"
-              className="text-muted-foreground/60 hover:text-foreground -m-1.5 cursor-grab touch-none p-1.5 active:cursor-grabbing"
+              className="text-muted-foreground hover:text-foreground -m-1.5 cursor-grab touch-none p-1.5 active:cursor-grabbing"
               aria-label={t("providers.row.move", { name: provider.name })}
               {...attributes}
               {...listeners}
@@ -670,7 +787,7 @@ function Row({
               {backbone}
             </Badge>
           )}
-          {provider.enabled && status && <ConnectionState status={status} />}
+          {provider.enabled && status && <ConnectionState name={provider.name} status={status} />}
         </div>
         <div className="text-muted-foreground font-mono text-xs wrap-anywhere sm:truncate">
           {provider.username && `${provider.username}@`}

@@ -59,7 +59,10 @@ const stateLabels: Record<Run["state"], MessageKey> = {
   cancelled: "providers.test.state.cancelled",
 };
 
-/** Explains a provider test, starts it, then shows progress and results; closing it stops a running test. */
+/**
+ * Explains a provider test, starts it, then shows progress and results. Closing it only hides a running test:
+ * the page header's "Test running" button opens it again, and Stop is the one way to end it early.
+ */
 export function ProviderTestDialog({ target, onClose }: { target: TestTarget | null; onClose: () => void }) {
   const { t } = useTranslation();
   const client = useQueryClient();
@@ -85,7 +88,6 @@ export function ProviderTestDialog({ target, onClose }: { target: TestTarget | n
   }, [running, client]);
 
   const close = () => {
-    if (running) cancel.mutate();
     start.reset();
     onClose();
   };
@@ -122,6 +124,7 @@ export function ProviderTestDialog({ target, onClose }: { target: TestTarget | n
             ))}
           </ul>
         )}
+        {running && <p className="text-muted-foreground text-xs">{t("providers.test.runs_on")}</p>}
         {start.isError && <Failure error={start.error} />}
         {cancel.isError && <Failure error={cancel.error} />}
         <DialogFooter>

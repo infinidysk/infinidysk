@@ -115,3 +115,15 @@ test("a typed webhook secret keeps its spaces, and other fields are trimmed", ()
   assert.equal(n.entered("token", " two words "), "two words");
   assert.equal(n.entered("url", "  "), "");
 });
+
+test("a test needs every required field and a URL that parses", () => {
+  const blank = n.blankService("webhook");
+  assert.equal(n.incomplete(blank), "missing");
+  assert.equal(n.incomplete(n.setText(blank, "url", "not a url")), "url");
+  assert.equal(n.complete(n.setText(blank, "url", "not a url")), false);
+  assert.equal(n.incomplete(n.setText(blank, "url", "https://example.com/notify")), null);
+  // A stored URL is masked, and still counts.
+  assert.equal(n.incomplete({ kind: "webhook", url: MASK, secret: "" }), null);
+  // Services without a URL only need their fields filled.
+  assert.equal(n.incomplete({ kind: "telegram", token: "t", chat_id: "1", topic_id: null }), null);
+});

@@ -239,7 +239,8 @@ function CategoryNav({ current }: { current: Category }) {
         <SelectTrigger aria-label={t("settings.nav.category")} className="w-full md:hidden">
           <SelectValue />
         </SelectTrigger>
-        <SelectContent>
+        {/* Opens below the trigger from the first group, not scrolled to the current category. */}
+        <SelectContent position="popper">
           {groups.map((group) => (
             <SelectGroup key={group}>
               <SelectLabel>{t(groupLabels[group])}</SelectLabel>
@@ -373,10 +374,10 @@ function SecretField({
       label={
         <>
           {label}
-          {tip && <InfoTip label={tip.about}>{tip.text}</InfoTip>}
           <Locked locked={locked} />
         </>
       }
+      aside={tip && <InfoTip label={tip.about}>{tip.text}</InfoTip>}
       hint={!stored && value && generate && !reveal ? t("settings.secret.copy_now") : hint}
       error={failed ?? error}
     >
@@ -797,11 +798,10 @@ export function Settings() {
     }
     send();
   };
-  /** A setting's label. `tip.about` labels the tip button: "About library folders". */
-  const label = (text: string, path: string, tip?: { about: string; text: ReactNode }) => (
+  /** A setting's label. Its `InfoTip` goes in the field's `aside`, so the tip's name stays out of the control's name. */
+  const label = (text: string, path: string) => (
     <>
       {text}
-      {tip && <InfoTip label={tip.about}>{tip.text}</InfoTip>}
       <Locked locked={locked(path)} />
     </>
   );
@@ -1002,10 +1002,8 @@ export function Settings() {
                   )}
                 <SettingsPanel title={t("settings.library.dirs.panel")}>
                   <Field
-                    label={label(t("settings.library.dirs.label"), "imports.library_dirs", {
-                      about: t("settings.library.dirs.about"),
-                      text: t("settings.library.dirs.tip"),
-                    })}
+                    label={label(t("settings.library.dirs.label"), "imports.library_dirs")}
+                    aside={<InfoTip label={t("settings.library.dirs.about")}>{t("settings.library.dirs.tip")}</InfoTip>}
                     hint={t("settings.library.dirs.hint")}
                     error={fieldError("imports.library_dirs")}
                   >
@@ -1085,10 +1083,11 @@ export function Settings() {
                     layout="row"
                     label={
                       <span className="flex w-full justify-between">
-                        {label(t("settings.imports.concurrency"), "queue.concurrency", {
-                          about: t("settings.imports.concurrency_about"),
-                          text: t("settings.imports.concurrency_tip"),
-                        })}
+                        {/* The slider is named by its aria-label, so the tip may sit in the label here. */}
+                        <span className="flex items-center gap-2">
+                          {label(t("settings.imports.concurrency"), "queue.concurrency")}
+                          <InfoTip label={t("settings.imports.concurrency_about")}>{t("settings.imports.concurrency_tip")}</InfoTip>
+                        </span>
                         <span className="font-mono tabular-nums">{num(draft.queue.concurrency)}</span>
                       </span>
                     }
@@ -1150,10 +1149,8 @@ export function Settings() {
                   <Field
                     id="queue-retention"
                     layout="row"
-                    label={label(t("settings.imports.retention"), "queue.nzb_retention_days", {
-                      about: t("settings.imports.retention_about"),
-                      text: t("settings.imports.retention_tip"),
-                    })}
+                    label={label(t("settings.imports.retention"), "queue.nzb_retention_days")}
+                    aside={<InfoTip label={t("settings.imports.retention_about")}>{t("settings.imports.retention_tip")}</InfoTip>}
                     hint={t("settings.imports.retention_hint")}
                     error={fieldError("queue.nzb_retention_days")}
                   >
@@ -1173,10 +1170,8 @@ export function Settings() {
                 <SettingsPanel title={t("settings.imports.arr_queue")}>
                   <Toggle
                     id="queue-management"
-                    label={label(t("settings.imports.clear_stuck"), "arr.queue_management", {
-                      about: t("settings.imports.clear_stuck_about"),
-                      text: t("settings.imports.clear_stuck_tip"),
-                    })}
+                    label={label(t("settings.imports.clear_stuck"), "arr.queue_management")}
+                    aside={<InfoTip label={t("settings.imports.clear_stuck_about")}>{t("settings.imports.clear_stuck_tip")}</InfoTip>}
                     hint={t("settings.imports.clear_stuck_hint")}
                     disabled={locked("arr.queue_management")}
                     checked={draft.arr.queue_management}
@@ -1224,10 +1219,8 @@ export function Settings() {
                   </Field>
                   <Toggle
                     id="health-media"
-                    label={label(t("settings.health.media"), "health.media_probe", {
-                      about: t("settings.health.media_about"),
-                      text: t("settings.health.media_tip"),
-                    })}
+                    label={label(t("settings.health.media"), "health.media_probe")}
+                    aside={<InfoTip label={t("settings.health.media_about")}>{t("settings.health.media_tip")}</InfoTip>}
                     hint={t("settings.health.media_hint")}
                     disabled={locked("health.media_probe")}
                     checked={draft.health.media_probe}
@@ -1594,10 +1587,8 @@ export function Settings() {
                   </Field>
                   <Field
                     id="oidc-issuer"
-                    label={label(t("settings.access.sso.issuer"), "auth.oidc.issuer", {
-                      about: t("settings.access.sso.issuer_about"),
-                      text: t("settings.access.sso.issuer_tip"),
-                    })}
+                    label={label(t("settings.access.sso.issuer"), "auth.oidc.issuer")}
+                    aside={<InfoTip label={t("settings.access.sso.issuer_about")}>{t("settings.access.sso.issuer_tip")}</InfoTip>}
                     hint={t("settings.access.sso.issuer_hint")}
                     error={fieldError("auth.oidc.issuer")}
                   >
@@ -1724,10 +1715,8 @@ export function Settings() {
                 <SettingsPanel>
                   <Field
                     id="public-url"
-                    label={label(t("settings.network.public_url"), "network.public_url", {
-                      about: t("settings.network.public_url_about"),
-                      text: t("settings.network.public_url_tip"),
-                    })}
+                    label={label(t("settings.network.public_url"), "network.public_url")}
+                    aside={<InfoTip label={t("settings.network.public_url_about")}>{t("settings.network.public_url_tip")}</InfoTip>}
                     hint={t("settings.network.public_url_hint")}
                     error={fieldError("network.public_url")}
                   >
@@ -1755,10 +1744,8 @@ export function Settings() {
                     )}
                   </Field>
                   <Field
-                    label={label(t("settings.network.proxies"), "network.trusted_proxies", {
-                      about: t("settings.network.proxies_about"),
-                      text: t("settings.network.proxies_tip"),
-                    })}
+                    label={label(t("settings.network.proxies"), "network.trusted_proxies")}
+                    aside={<InfoTip label={t("settings.network.proxies_about")}>{t("settings.network.proxies_tip")}</InfoTip>}
                     hint={<Trans i18nKey="settings.network.proxies_hint" components={{ code: <code /> }} />}
                     error={fieldError("network.trusted_proxies")}
                   >
@@ -1816,9 +1803,10 @@ export function Settings() {
       />
 
       {(dirty || save.isError) && (
-        <div className="bg-background/90 sticky bottom-0 -mx-4 mt-8 flex items-center justify-end gap-2 border-t px-4 py-3 backdrop-blur lg:-mx-8 lg:px-8">
+        // On phones the message takes its own row above the buttons, instead of a narrow column beside them.
+        <div className="bg-background/90 sticky bottom-0 -mx-4 mt-8 flex flex-wrap items-center justify-end gap-2 border-t px-4 py-3 backdrop-blur lg:-mx-8 lg:px-8">
           {save.isError || (refused && dirty) ? (
-            <p role="alert" className="text-destructive mr-auto flex items-start gap-2">
+            <p role="alert" className="text-destructive flex min-w-0 basis-full items-start gap-2 break-words sm:basis-0 sm:grow">
               <CircleAlert className="mt-0.5 size-4 shrink-0" />
               {save.isError ? (
                 // A stale page gets this page's own translated message; any other failure is server or browser text.
@@ -1828,7 +1816,7 @@ export function Settings() {
               )}
             </p>
           ) : (
-            <span className="text-muted-foreground mr-auto">
+            <span className="text-muted-foreground basis-full sm:basis-0 sm:grow">
               {bucket.blocked ? t("settings.par2_bucket.test.needed") : t("settings.save.unsaved")}
             </span>
           )}
@@ -1839,6 +1827,8 @@ export function Settings() {
             onClick={() => {
               reset(view.settings);
               save.reset();
+              // The save bar goes away with the edits; keep focus on the category heading instead of <body>.
+              document.querySelector<HTMLElement>('main [data-slot="section-title"]')?.focus();
             }}
           >
             {t("settings.save.discard")}
