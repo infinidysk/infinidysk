@@ -11,9 +11,11 @@ import {
   afterStart,
   type Job,
   type Preview,
+  type Rate,
   type Run,
   type RunState,
   shownEstimate,
+  shownRate,
   stopOnClose,
   timedPercent,
   type Track,
@@ -87,7 +89,7 @@ const reasonLabels: Record<Schemas["TestReason"], MessageKey> = {
   time_limit: "providers.test.reason.time_limit",
   test_nzb: "providers.test.reason.test_nzb",
   connect: "providers.test.reason.connect",
-  budget: "providers.test.reason.budget",
+  budget: "providers.test.reason.budget_full",
   quota: "providers.test.reason.quota",
   article_missing: "providers.test.reason.article_missing",
   invalid_reply: "providers.test.reason.invalid_reply",
@@ -98,6 +100,14 @@ const reasonLabels: Record<Schemas["TestReason"], MessageKey> = {
   internal: "providers.test.reason.internal",
 };
 
+const rateLabels: Record<Rate["kind"], MessageKey> = {
+  warming: "providers.test.rate_warming",
+  window: "providers.test.rate_window",
+  checking: "providers.test.rate_checking",
+  result: "providers.test.rate_result",
+  none: "providers.test.rate_none",
+};
+
 /** Stops the user or the app asked for; the rest are failures. */
 const stops = new Set<Schemas["TestReason"]>(["cancelled", "shutdown", "settings_changed", "playback"]);
 
@@ -105,7 +115,7 @@ const warningLabels: Record<Schemas["TestWarning"], MessageKey> = {
   reduced_capacity: "providers.test.warning.reduced_capacity",
   single_connection: "providers.test.warning.single_connection",
   permits_limited: "providers.test.warning.permits_limited",
-  stalls: "providers.test.warning.stalls",
+  stalls: "providers.test.warning.wire_stalls",
   repeated_articles: "providers.test.warning.repeated_articles",
   cleanup_unverified: "providers.test.warning.cleanup_unverified",
   not_stored: "providers.test.warning.not_stored",
@@ -376,12 +386,12 @@ function Draft({
         <Fact label={t("providers.test.remaining_quota")} tip={t("providers.test.remaining_quota_tip")}>
           {remaining == null ? t("providers.test.no_quota") : bytes(remaining)}
         </Fact>
-        <Fact label={t("providers.test.estimate")} tip={t("providers.test.estimate_tip")}>
+        <Fact label={t("providers.test.estimate")} tip={t("providers.test.estimate_download_tip")}>
           {estimate != null
             ? t("providers.test.estimate_about", { size: bytes(estimate) })
             : ignoreLimit && limited
               ? t("providers.test.estimate_unknown_unlimited")
-              : t("providers.test.estimate_unknown")}
+              : t("providers.test.estimate_unknown_comparable")}
         </Fact>
       </dl>
       {usedUp && (
@@ -397,7 +407,7 @@ function Draft({
         hint={
           <>
             <span className="block">
-              {budgetValid ? t("providers.test.budget_bytes", { count: budgetBytes }) : t("providers.test.budget_hint")}
+              {budgetValid ? t("providers.test.budget_at_most", { count: budgetBytes }) : t("providers.test.budget_reserve_hint")}
             </span>
             {budgetValid && remaining != null && remaining > 0 && budgetBytes > remaining && (
               <span className="block">{t("providers.test.budget_held", { size: bytes(remaining) })}</span>
@@ -501,6 +511,8 @@ function RunView({ job, run, kept }: { job: Job; run: Run; kept: boolean }) {
   const { t } = useTranslation();
   const s = run.sample;
   const running = active(run.state);
+  const rate = shownRate(run);
+  const rateValue = rate?.kind === "window" || rate?.kind === "result" ? rate.mb_per_s : null;
   const percent = running ? timedPercent(s) : undefined;
   const now =
     run.state === "pending" && !run.phase
@@ -518,13 +530,14 @@ function RunView({ job, run, kept }: { job: Job; run: Run; kept: boolean }) {
         </p>
         <Status tone={stateTones[run.state]}>{t(stateLabels[run.state])}</Status>
       </div>
-      {s && (
+      {rate && (
         <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-          <span className={cn("font-mono text-2xl font-medium tabular-nums", s.mb_per_s == null && "text-muted-foreground")}>
-            {s.mb_per_s != null ? mbps(s.mb_per_s) : "–"}
+          <span className={cn("font-mono text-2xl font-medium tabular-nums", rateValue == null && "text-muted-foreground")}>
+            {rateValue != null ? mbps(rateValue) : "–"}
           </span>
-          <span className="text-muted-foreground text-xs">
-            {s.warming ? t("providers.test.rate_warming") : running ? t("providers.test.rate_window") : t("providers.test.rate_result")}
+          <span className="text-muted-foreground inline-flex items-center gap-1.5 text-xs">
+            {t(rateLabels[rate.kind])}
+            <InfoTip label={t(rateLabels[rate.kind])}>{t("providers.test.rate_tip")}</InfoTip>
           </span>
         </div>
       )}
@@ -559,14 +572,17 @@ function RunView({ job, run, kept }: { job: Job; run: Run; kept: boolean }) {
       <Connections run={run} />
       {run.limit_evidence && run.limit_evidence.kind !== "none" && <Evidence evidence={run.limit_evidence} />}
       {s && (s.stalls > 0 || s.repeats > 0 || s.longest_silence_ms != null) && (
-        <p className="text-muted-foreground text-xs tabular-nums">
-          {[
-            s.stalls > 0 && t("providers.test.stalls", { count: s.stalls }),
-            s.repeats > 0 && t("providers.test.repeats", { count: s.repeats }),
-            s.longest_silence_ms != null && t("providers.test.longest_silence", { time: millis(s.longest_silence_ms) }),
-          ]
-            .filter(Boolean)
-            .join(" · ")}
+        <p className="text-muted-foreground flex items-center gap-1.5 text-xs tabular-nums">
+          <span>
+            {[
+              s.stalls > 0 && t("providers.test.stall_count", { count: s.stalls }),
+              s.repeats > 0 && t("providers.test.repeats", { count: s.repeats }),
+              s.longest_silence_ms != null && t("providers.test.longest_silence", { time: millis(s.longest_silence_ms) }),
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </span>
+          <InfoTip label={t("providers.test.stalls_title")}>{t("providers.test.stalls_tip")}</InfoTip>
         </p>
       )}
       {s && !running && (s.status_wait || s.body) && <Timings sample={s} />}
@@ -653,17 +669,23 @@ function Timings({ sample }: { sample: Schemas["Sample"] }) {
   const { t } = useTranslation();
   const line = (p: Schemas["TestPercentiles"]) =>
     t("providers.test.percentiles", { p50: millis(p.p50), p90: millis(p.p90), p99: millis(p.p99) });
+  const label = (name: string, tip: string) => (
+    <dt className="text-muted-foreground inline-flex items-center gap-1.5">
+      {name}
+      <InfoTip label={name}>{tip}</InfoTip>
+    </dt>
+  );
   return (
-    <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-xs tabular-nums">
+    <dl className="grid grid-cols-[auto_1fr] items-center gap-x-3 gap-y-0.5 text-xs tabular-nums">
       {sample.status_wait && (
         <>
-          <dt className="text-muted-foreground">{t("providers.test.status_wait")}</dt>
+          {label(t("providers.test.status_wait"), t("providers.test.status_wait_tip"))}
           <dd>{line(sample.status_wait)}</dd>
         </>
       )}
       {sample.body && (
         <>
-          <dt className="text-muted-foreground">{t("providers.test.body_time")}</dt>
+          {label(t("providers.test.body_time"), t("providers.test.body_time_tip"))}
           <dd>{line(sample.body)}</dd>
         </>
       )}

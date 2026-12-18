@@ -75,25 +75,41 @@ test("ignoring the download limit drops the capped estimate", () => {
   assert.equal(s.shownEstimate({ ...preview, estimate_bytes: null }, false), null);
 });
 
+const sample = {
+  articles: 0,
+  bytes: 0,
+  decoded_bytes: 0,
+  depth: 4,
+  elapsed_ms: 3000,
+  repeats: 0,
+  seconds_mb_per_s: [],
+  stalls: 0,
+  warming: false,
+  warmup_ms: 2000,
+  window_articles: 0,
+  window_bytes: 0,
+  window_ms: 10_000,
+};
+
 test("progress covers the warm-up and the measured window", () => {
-  const sample = {
-    articles: 0,
-    bytes: 0,
-    decoded_bytes: 0,
-    depth: 4,
-    elapsed_ms: 3000,
-    repeats: 0,
-    seconds_mb_per_s: [],
-    stalls: 0,
-    warming: false,
-    warmup_ms: 2000,
-    window_articles: 0,
-    window_bytes: 0,
-    window_ms: 10_000,
-  };
   assert.equal(s.timedPercent(sample), 25);
   assert.equal(s.timedPercent({ ...sample, elapsed_ms: 20_000 }), 100);
   assert.equal(s.timedPercent(null), undefined);
+});
+
+test("only a done run shows a measured result, and a live rate only while the window runs", () => {
+  const measured = { ...sample, mb_per_s: 47.2 };
+  assert.equal(s.shownRate(run), null);
+  const warming = { ...run, phase: "warming_up" as const, sample: { ...sample, warming: true } };
+  assert.deepEqual(s.shownRate(warming), { kind: "warming" });
+  assert.deepEqual(s.shownRate({ ...run, phase: "measuring", sample: measured }), { kind: "window", mb_per_s: 47.2 });
+  // Cleanup reads replies after the window; the rate waits for the verified result.
+  assert.deepEqual(s.shownRate({ ...run, phase: "cleaning_up", sample: measured }), { kind: "checking" });
+  assert.deepEqual(s.shownRate({ ...run, state: "done", sample: measured }), { kind: "result", mb_per_s: 47.2 });
+  // A stopped or failed run carries a rate from an older server: never shown as measured.
+  for (const state of ["stopping", "cancelled", "failed"] as const) {
+    assert.deepEqual(s.shownRate({ ...run, state, phase: "cleaning_up", sample: measured }), { kind: "none" });
+  }
 });
 
 test("a stored speed shows counts only when it has them and they differ", () => {
@@ -101,11 +117,27 @@ test("a stored speed shows counts only when it has them and they differ", () => 
   // An older record: no counts, nothing invented.
   assert.equal(s.speedConnections(speed, 50), null);
   assert.equal(s.speedDepth(speed, 4), null);
-  const full = { ...speed, configured_connections: 50, sustained_connections: 50, depth: 4 };
+  const full = { ...speed, configured_connections: 50, sustained_connections: 50, reserved_connections: 0, depth: 4 };
   assert.equal(s.speedConnections(full, 50), null);
   assert.equal(s.speedDepth(full, 4), null);
-  assert.deepEqual(s.speedConnections({ ...full, sustained_connections: 28 }, 50), { sustained: 28, of: 50 });
+  assert.deepEqual(s.speedConnections({ ...full, sustained_connections: 28, reserved_connections: 2 }, 50), {
+    productive: 28,
+    reserved: 2,
+    configured: 50,
+  });
+  // A healthy pool can have fewer productive connections solely because of its playback reserve.
+  assert.deepEqual(s.speedConnections({ ...full, sustained_connections: 48, reserved_connections: 2 }, 50), {
+    productive: 48,
+    reserved: 2,
+    configured: 50,
+  });
   // Measured at another connection limit or depth than the saved one.
-  assert.deepEqual(s.speedConnections(full, 40), { sustained: 50, of: 50 });
+  assert.deepEqual(s.speedConnections(full, 40), { productive: 50, reserved: 0, configured: 50 });
   assert.equal(s.speedDepth(full, 8), 4);
+  // A record without the reserved count says nothing about it.
+  assert.deepEqual(s.speedConnections({ ...speed, configured_connections: 10, sustained_connections: 8 }, 10), {
+    productive: 8,
+    reserved: null,
+    configured: 10,
+  });
 });

@@ -604,17 +604,24 @@ function RetryLogin({ provider }: { provider: Provider }) {
 }
 
 /**
- * What a stored speed covered, when it differs from the provider now: fewer connections than configured, another
- * connection limit or another depth, and the download limit it ran under. An older record without counts says nothing.
+ * What a stored speed covered, when it differs from the provider now: the connections that delivered data, those kept
+ * for playback and the configured limit when they cover fewer than configured or the limit changed, another depth, the
+ * download limit it ran under or ignored, and repeated test articles. An older record without counts says nothing.
  */
 function SpeedDetails({ speed, provider }: { speed: Schemas["Speed"]; provider: Provider }) {
   const { t } = useTranslation();
   const connections = speedConnections(speed, provider.max_connections);
   const depth = speedDepth(speed, provider.pipeline_depth);
+  const repeats = speed.repeats ?? 0;
+  const reserved = connections?.reserved ?? 0;
   const parts = [
-    connections && t("providers.row.speed_connections", { sustained: connections.sustained, count: connections.of }),
+    connections && t("providers.row.speed_productive", { count: connections.productive }),
+    reserved > 0 && t("providers.row.speed_reserved", { count: reserved }),
+    connections && t("providers.row.speed_configured", { count: connections.configured }),
     depth != null && t("providers.row.speed_depth", { depth }),
     speed.limit_mb_per_s != null && t("providers.row.speed_limit", { rate: mbps(speed.limit_mb_per_s, 0) }),
+    speed.ignore_download_limit === true && t("providers.row.speed_limit_ignored"),
+    repeats > 0 && t("providers.row.speed_repeats", { count: repeats }),
   ].filter(Boolean);
   // Separate details, joined as everywhere else (DESIGN.md › Copywriting).
   return parts.length > 0 ? ` · ${parts.join(" · ")}` : null;

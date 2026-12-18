@@ -57,8 +57,8 @@ export function afterStart(closed: boolean, id: string, now: number): { follow: 
 }
 
 /**
- * The estimate to show, or `null` for unknown. The server holds its estimate to the download limit, so a run that
- * ignores the limit has no estimate.
+ * The estimated download to show, or `null` for unknown. The server holds its estimate to the download limit, so a run
+ * that ignores the limit has no estimate. It is what the test likely downloads, not what it reserves.
  */
 export function shownEstimate(preview: Preview, ignoreLimit: boolean): number | null {
   if (ignoreLimit && preview.limit_mb_per_s != null) return null;
@@ -74,14 +74,42 @@ export function timedPercent(sample: Schemas["Sample"] | null | undefined): numb
 }
 
 /**
- * Connections a stored speed covers when that is fewer than were configured then, or the configured limit changed
- * since: `null` when nothing is worth saying, and always for an older record without counts.
+ * The rate a run may show. A live rate only while the warm-up or the measured window runs, and a result only for a
+ * done run. A stopping, stopped or failed run shows none, whatever its last sample carries: after a stop that sample
+ * can count replies read after the window. Cleanup shows none until the result is verified.
  */
-export function speedConnections(speed: Speed, configured: number): { sustained: number; of: number } | null {
-  const sustained = speed.sustained_connections;
+export type Rate =
+  | { kind: "warming" }
+  | { kind: "window"; mb_per_s: number | null }
+  | { kind: "checking" }
+  | { kind: "result"; mb_per_s: number | null }
+  | { kind: "none" };
+
+export function shownRate(run: Run): Rate | null {
+  const s = run.sample;
+  if (!s) return null;
+  if (run.state === "done") return { kind: "result", mb_per_s: s.mb_per_s ?? null };
+  if (run.state !== "running") return { kind: "none" };
+  if (s.warming || run.phase === "warming_up") return { kind: "warming" };
+  if (run.phase === "measuring") return { kind: "window", mb_per_s: s.mb_per_s ?? null };
+  return { kind: "checking" };
+}
+
+/**
+ * The connections a stored speed covers, when that is fewer than were configured then, or the configured limit changed
+ * since: the ones that delivered data, the ones kept for playback (`null` when not recorded) and the configured limit
+ * then. Kept connections are not lost capacity, so both always show together. `null` when nothing is worth saying, and
+ * always for an older record without counts.
+ */
+export function speedConnections(
+  speed: Speed,
+  configured: number,
+): { productive: number; reserved: number | null; configured: number } | null {
+  const productive = speed.sustained_connections;
   const of = speed.configured_connections;
-  if (sustained == null || of == null) return null;
-  return sustained < of || of !== configured ? { sustained, of } : null;
+  if (productive == null || of == null) return null;
+  if (productive >= of && of === configured) return null;
+  return { productive, reserved: speed.reserved_connections ?? null, configured: of };
 }
 
 /** The depth a stored speed ran at when it differs from the saved one; `null` for an older record without it. */
