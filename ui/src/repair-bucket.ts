@@ -55,7 +55,8 @@ export function problem(status: BucketStatus): string | undefined {
 /** Connecting settles in seconds; an unavailable bucket retries with backoff on the server. */
 export const CONNECTING_POLL_MS = 2000;
 export const UNAVAILABLE_POLL_MS = 10_000;
-/** Transfer counters move only while uploads run and wait. */
+/** Reads and backups move the counters even while uploads are paused. */
+export const READS_POLL_MS = 30_000;
 export const UPLOADS_POLL_MS = 5000;
 /** The PAR2 overview reads the catalog, so it refreshes more slowly for uploads alone. */
 export const JOBS_UPLOADS_POLL_MS = 10_000;
@@ -64,15 +65,12 @@ export const JOBS_UPLOADS_POLL_MS = 10_000;
 export const uploading = (status: BucketStatus | undefined, pendingUploads: number) =>
   !!status && pendingUploads > 0 && access(status) === "uploading";
 
-/**
- * How often to reread the bucket status. Nothing polls while the experiment, access or uploads
- * are off, or while the state only changes with a settings save or a pause or resume; those
- * refresh the status themselves.
- */
+/** Refresh counters for every readable connection, more often during uploads. */
 export function bucketPoll(status: BucketStatus | undefined, pendingUploads: number): number | false {
   if (!status) return false;
   const a = access(status);
   if (a === "connecting") return CONNECTING_POLL_MS;
   if (a === "unavailable") return UNAVAILABLE_POLL_MS;
-  return uploading(status, pendingUploads) ? UPLOADS_POLL_MS : false;
+  if (uploading(status, pendingUploads)) return UPLOADS_POLL_MS;
+  return status.connection.state === "ready" ? READS_POLL_MS : false;
 }

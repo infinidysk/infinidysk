@@ -396,11 +396,7 @@ const problems = {
 const cachedPendingUploads = (client: QueryClient) =>
   client.getQueryData<Schemas["Par2Jobs"]>(["par2-jobs"])?.bucket?.pending_uploads ?? 0;
 
-/**
- * The bucket's live access, one cache entry for every view. Reads no objects. It polls only
- * while the state can change by itself, or while uploads run and the cached PAR2 overview
- * counts some waiting.
- */
+/** Read access and counters from one shared cache entry. This requests no objects. */
 export function useBucketStatus({ enabled = true }: { enabled?: boolean } = {}) {
   const client = useQueryClient();
   return useQuery({

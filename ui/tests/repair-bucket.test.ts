@@ -30,18 +30,18 @@ test("only a string problem code counts", () => {
   assert.equal(b.problem(status({ state: "connecting" })), undefined);
 });
 
-test("the status polls only while it can change by itself or uploads move", () => {
+test("readable connections refresh counters even without active uploads", () => {
   assert.equal(b.bucketPoll(undefined, 5), false);
   assert.equal(b.bucketPoll(status({ state: "disabled" }), 5), false);
   assert.equal(b.bucketPoll(status({ state: "off", bound: true }), 5), false);
   assert.equal(b.bucketPoll(status({ state: "mismatch" }), 5), false);
   assert.equal(b.bucketPoll(status({ state: "connecting" }), 0), b.CONNECTING_POLL_MS);
   assert.equal(b.bucketPoll(status({ state: "unavailable", problem: "timeout" } as unknown as b.BucketStatus["connection"]), 0), b.UNAVAILABLE_POLL_MS);
-  assert.equal(b.bucketPoll(status({ state: "ready", uploads: true }), 0), false);
+  assert.equal(b.bucketPoll(status({ state: "ready", uploads: true }), 0), b.READS_POLL_MS);
   assert.equal(b.bucketPoll(status({ state: "ready", uploads: true }), 3), b.UPLOADS_POLL_MS);
   // Paused or untested uploads do not move, however many wait.
-  assert.equal(b.bucketPoll(status({ state: "ready", uploads: false }), 3), false);
-  assert.equal(b.bucketPoll(status({ state: "ready", uploads: false }, true), 3), false);
+  assert.equal(b.bucketPoll(status({ state: "ready", uploads: false }), 3), b.READS_POLL_MS);
+  assert.equal(b.bucketPoll(status({ state: "ready", uploads: false }, true), 3), b.READS_POLL_MS);
 });
 
 test("the PAR2 overview refreshes for uploads only while they move", () => {
