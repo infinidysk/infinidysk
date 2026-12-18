@@ -8,6 +8,7 @@ import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
 import { ago, bucketTime, bytes, clock, duration, fixed, longDuration, millis, num, pct, rate, seconds, share, stamp } from "../format";
 import type { MessageKey } from "../i18n";
+import { parseImportReport } from "../import-report";
 import { copyText } from "../settings";
 import { cn } from "@/lib/utils";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -257,7 +258,7 @@ function Attention({ live }: { live?: Live }) {
   const down = live?.providers.filter((p) => p.open_for_ms != null) ?? [];
   const items: { id: string; to: string; tone: Tone; text: ReactNode }[] = [];
   if (actionNeeded > 0) items.push({ id: "action-needed", to: "/health", tone: "warning", text: t("overview.attention.action_needed", { count: actionNeeded }) });
-  if (arrIssues > 0) items.push({ id: "arr-issues", to: "/queue#arr-issues", tone: "warning", text: t("overview.attention.arr_issues", { count: arrIssues }) });
+  if (arrIssues > 0) items.push({ id: "arr-issues", to: "/queue", tone: "warning", text: t("overview.attention.arr_issues", { count: arrIssues }) });
   for (const q of partialQueues) {
     items.push({
       id: `partial-${q.name}`,
@@ -392,37 +393,6 @@ function Leftovers() {
   );
 }
 
-/**
- * The parts of the import report every source writes the same way (`Imported`'s `Display` in `crates/import`).
- * The server sends one text blob, so this reads only lines it recognises and returns null when the counts line is
- * missing; the dialog then shows the raw report alone. Settings and survey lines stay in the raw report.
- */
-function parseImportReport(text: string) {
-  const counts = /^Imported (\d+) directories, (\d+) files, (\d+) NZBs, (\d+) history rows, (\d+) queued jobs$/m.exec(text);
-  if (!counts) return null;
-  const lines = text.split("\n");
-  const notes: string[] = [];
-  const skipped: { reason: string; count: number; paths: string[] }[] = [];
-  const omitted: string[] = [];
-  let section: "notes" | "skipped" | "omitted" | undefined;
-  for (const line of lines) {
-    if (!line.startsWith("  ")) section = undefined;
-    const note = /^Note: (.+)$/.exec(line);
-    if (note) notes.push(note[1]!);
-    else if (line === "Notes:") section = "notes";
-    else if (/^Files not carried over: \d+$/.test(line)) section = "skipped";
-    else if (/^Queued jobs not carried over: \d+$/.test(line)) section = "omitted";
-    else if (section === "notes" && line.startsWith("  - ")) notes.push(line.slice(4));
-    else if (section === "skipped") {
-      const reason = /^ {2}(\d+): (.+)$/.exec(line);
-      if (reason) skipped.push({ reason: reason[2]!, count: Number(reason[1]), paths: [] });
-      else if (line.startsWith("    ")) skipped.at(-1)?.paths.push(line.slice(4));
-    } else if (section === "omitted" && line.length > 2) omitted.push(line.slice(2));
-  }
-  const [, directories, files, nzbs, history, queued] = counts.map(Number);
-  return { counts: { directories, files, nzbs, history, queued }, notes, skipped, omitted };
-}
-
 const reportCounts: Record<"directories" | "files" | "nzbs" | "history" | "queued", MessageKey> = {
   directories: "overview.import_report.count.directories",
   files: "overview.import_report.count.files",
@@ -467,7 +437,14 @@ export function ImportReportDialog({
         </DialogHeader>
         {parsed && (
           <>
-            <Tiles tiles={(["directories", "files", "nzbs", "history", "queued"] as const).map((id) => [t(reportCounts[id]), num(parsed.counts[id] ?? 0)])} />
+            <Tiles tiles={(["directories", "files", "nzbs", "history", "queued"] as const).map((id) => [t(reportCounts[id]), num(parsed.counts[id])])} />
+            {parsed.other.length > 0 && (
+              <div lang="en" className="space-y-1 break-words">
+                {parsed.other.map((line, i) => (
+                  <p key={i}>{line}</p>
+                ))}
+              </div>
+            )}
             {parsed.notes.length > 0 && (
               <section>
                 <h3 className="text-muted-foreground mb-1 text-xs font-medium tracking-wide uppercase">{t("overview.import_report.notes")}</h3>
@@ -478,33 +455,36 @@ export function ImportReportDialog({
                 </ul>
               </section>
             )}
-            <section>
-              <h3 className="text-muted-foreground mb-1 text-xs font-medium tracking-wide uppercase">{t("overview.import_report.not_carried_over")}</h3>
-              {parsed.skipped.length === 0 && parsed.omitted.length === 0 ? (
-                <p className="text-muted-foreground">{t("overview.import_report.nothing_left_behind")}</p>
-              ) : (
-                <div className="divide-y">
-                  {parsed.skipped.map((group, i) => (
-                    <ReportGroup key={i} title={<span lang="en" className="break-words">{group.reason}</span>} count={group.count}>
-                      <ul className="max-h-48 space-y-0.5 overflow-auto font-mono text-xs break-all">
-                        {group.paths.map((path, j) => (
-                          <li key={j}>{path}</li>
-                        ))}
-                      </ul>
-                    </ReportGroup>
-                  ))}
-                  {parsed.omitted.length > 0 && (
-                    <ReportGroup title={t("overview.import_report.queued_jobs")} count={parsed.omitted.length}>
-                      <ul lang="en" className="max-h-48 space-y-0.5 overflow-auto font-mono text-xs break-all">
-                        {parsed.omitted.map((line, j) => (
-                          <li key={j}>{line}</li>
-                        ))}
-                      </ul>
-                    </ReportGroup>
-                  )}
-                </div>
-              )}
-            </section>
+            {/* Text the parser does not read (above) may say what was left behind, so only a report with none claims nothing was. */}
+            {(parsed.nothingLeftBehind || parsed.skipped.length > 0 || parsed.omitted.length > 0) && (
+              <section>
+                <h3 className="text-muted-foreground mb-1 text-xs font-medium tracking-wide uppercase">{t("overview.import_report.not_carried_over")}</h3>
+                {parsed.nothingLeftBehind ? (
+                  <p className="text-muted-foreground">{t("overview.import_report.nothing_left_behind")}</p>
+                ) : (
+                  <div className="divide-y">
+                    {parsed.skipped.map((group, i) => (
+                      <ReportGroup key={i} title={<span lang="en" className="break-words">{group.reason}</span>} count={group.count}>
+                        <ul className="max-h-48 space-y-0.5 overflow-auto font-mono text-xs break-all">
+                          {group.paths.map((path, j) => (
+                            <li key={j}>{path}</li>
+                          ))}
+                        </ul>
+                      </ReportGroup>
+                    ))}
+                    {parsed.omitted.length > 0 && (
+                      <ReportGroup title={t("overview.import_report.queued_jobs")} count={parsed.omitted.length}>
+                        <ul lang="en" className="max-h-48 space-y-0.5 overflow-auto font-mono text-xs break-all">
+                          {parsed.omitted.map((line, j) => (
+                            <li key={j}>{line}</li>
+                          ))}
+                        </ul>
+                      </ReportGroup>
+                    )}
+                  </div>
+                )}
+              </section>
+            )}
           </>
         )}
         {/* The server writes the report, and users paste it into support issues. Unparsed, it is all there is. */}

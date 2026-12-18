@@ -70,14 +70,19 @@ function Item({ name, category, id, children }: { name: string; category?: strin
   );
 }
 
-/** The only row of a three-column table with nothing in it yet, saying when rows will appear. */
+/**
+ * The only row of a three-column table with nothing in it yet, saying when rows will appear. The message spans the two
+ * columns phones show; a cell spanning all three would bring back the third column there (a `table-fixed` table counts
+ * it), so that cell keeps its breakpoint like the column head.
+ */
 function EmptyRow({ title, children }: { title: string; children: ReactNode }) {
   return (
     <TableRow className="hover:bg-transparent">
-      <TableCell colSpan={3} className="py-6 text-center whitespace-normal">
+      <TableCell colSpan={2} className="py-6 text-center whitespace-normal">
         <p className="font-medium">{title}</p>
         <p className="text-muted-foreground mt-1">{children}</p>
       </TableCell>
+      <TableCell className="hidden sm:table-cell" />
     </TableRow>
   );
 }

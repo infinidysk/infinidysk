@@ -453,6 +453,18 @@ function DestinationSheet({
         {shown?.message}
       </span>
     ) : undefined;
+  // Nothing shows near Save for a field error, so focus moves to the field, which scrolls it into view.
+  const invalid =
+    !onField || about === undefined
+      ? undefined
+      : about === "name"
+        ? "notify-name"
+        : about === "service.topic_id"
+          ? "notify-topic-id"
+          : `notify-${about.slice("service.".length)}`;
+  useEffect(() => {
+    if (invalid) document.getElementById(invalid)?.focus();
+  }, [shown, invalid]);
 
   return (
     <EditorSheet

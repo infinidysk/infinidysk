@@ -519,7 +519,7 @@ export function BucketSettings({
           {checkFailure && (
             <p role="alert" className="text-destructive flex min-w-0 items-start gap-2">
               <CircleAlert className="mt-0.5 size-4 shrink-0" />
-              <span lang={checkFailure instanceof HttpError || checkFailure instanceof TypeError ? "en" : undefined} className="min-w-0 break-words">
+              <span lang={(checkFailure instanceof HttpError && checkFailure.server) || checkFailure instanceof TypeError ? "en" : undefined} className="min-w-0 break-words">
                 {checkFailure.message}
               </span>
             </p>

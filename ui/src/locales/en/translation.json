@@ -2808,7 +2808,7 @@
         },
         "symlinks": {
           "blurb": "Plex, or any media server that sees the mount",
-          "switch": "Switch to symlinks",
+          "switch_to": "Switch to symlinks",
           "title": "Symlinks"
         }
       },

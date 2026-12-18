@@ -86,7 +86,7 @@ export function Failure({ error, className }: { error: Error; className?: string
     <Alert variant="destructive" className={className}>
       <CircleAlert />
       {/* Server messages are English whatever the UI language; messages built in the browser are translated. */}
-      <AlertDescription lang={error instanceof HttpError ? "en" : undefined} className="break-words">
+      <AlertDescription lang={error instanceof HttpError && error.server ? "en" : undefined} className="break-words">
         {error.message}
       </AlertDescription>
     </Alert>

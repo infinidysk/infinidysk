@@ -55,16 +55,21 @@ type Note = { at: number; text: string };
 /** Why the stream request failed: the HTTP status and the server's text, or no answer at all. */
 type StreamFailure = { status: number; detail: string } | { status: null };
 
+/** How long the probe waits for the server before it counts as no answer. */
+const PROBE_TIMEOUT_MS = 10_000;
+
 /**
  * Asks for the first byte of `url`. Browsers report a failed request as an unsupported source, so this tells an HTTP
- * error apart from a format the browser cannot play. `null` means the request works.
+ * error apart from a format the browser cannot play. `null` means the request works. Rejects once `signal` aborts.
  */
 async function probeStream(url: string, signal: AbortSignal): Promise<StreamFailure | null> {
+  const timed = AbortSignal.any([signal, AbortSignal.timeout(PROBE_TIMEOUT_MS)]);
   let res: Response;
   try {
-    res = await fetch(url, { headers: { Range: "bytes=0-0" }, cache: "no-store", signal });
+    res = await fetch(url, { headers: { Range: "bytes=0-0" }, cache: "no-store", signal: timed });
   } catch (e) {
     if (signal.aborted) throw e;
+    // A network error or the timeout.
     return { status: null };
   }
   if (res.ok) {
@@ -74,6 +79,7 @@ async function probeStream(url: string, signal: AbortSignal): Promise<StreamFail
   // A reverse proxy may answer with an HTML page, which is no message to show. The API answers `{"error": "…"}`.
   const type = res.headers.get("content-type") ?? "";
   const raw = type.includes("html") ? "" : (await res.text().catch(() => "")).trim();
+  signal.throwIfAborted();
   let text = raw;
   if (type.includes("json")) {
     try {
@@ -235,6 +241,8 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
   const [failed, setFailed] = useState<string | null>(null);
   const [streamFailure, setStreamFailure] = useState<StreamFailure | null>(null);
   const [diagnostics, setDiagnostics] = useState(false);
+  /** The stream probe after a source error. A reload or a new source makes its answer stale, so both abort it. */
+  const probing = useRef<AbortController | null>(null);
 
   const note = useCallback((text: string) => {
     stats.current.errors = [...stats.current.errors.slice(-19), { at: Date.now(), text }];
@@ -254,6 +262,7 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
         return;
       }
       if (!force) s.recoveries++;
+      probing.current?.abort();
       note(`${force ? "reload" : "recovery"}: ${why}`);
       const resume = s.lastGoodTime;
       s.stallStartedAt = null;
@@ -276,7 +285,6 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
     if (!el || !src) return;
     const s = stats.current;
     const now = () => performance.now();
-    const probing = new AbortController();
     const direct = link.data;
     const handlers: Record<string, () => void> = {
       canplay: () => {
@@ -320,9 +328,14 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
           // A failed request reads the same as an unsupported format, so ask the server before blaming the format.
           const unsupported = () => setUnsupported(t("player.unsupported_format", { message }));
           if (!direct) unsupported();
-          else
-            probeStream(direct, probing.signal).then(
+          else {
+            probing.current?.abort();
+            const probe = new AbortController();
+            probing.current = probe;
+            probeStream(direct, probe.signal).then(
               (failure) => {
+                // A reload, a closed player or playback that started since makes this answer stale.
+                if (probe.signal.aborted || s.startupMs != null || !el.error) return;
                 if (!failure) unsupported();
                 else {
                   note(failure.status == null ? "stream request: no answer" : `stream request: HTTP ${failure.status}`);
@@ -331,6 +344,7 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
               },
               () => undefined,
             );
+          }
         } else if (err?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED || err?.code === MediaError.MEDIA_ERR_DECODE) {
           setFailed(t("player.decode_stopped", { message }));
         } else {
@@ -349,7 +363,7 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
     return () => {
       for (const [name, fn] of Object.entries(handlers)) el.removeEventListener(name, fn);
       window.clearInterval(tick);
-      probing.abort();
+      probing.current?.abort();
     };
   }, [src, link.data, audio, recover, note, t]);
 

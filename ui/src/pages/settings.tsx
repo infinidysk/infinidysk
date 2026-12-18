@@ -85,7 +85,7 @@ const strategies: { value: Schemas["ImportStrategy"]; title: MessageKey; blurb: 
     value: "symlinks",
     title: "settings.library.strategy.symlinks.title",
     blurb: "settings.library.strategy.symlinks.blurb",
-    switchTo: "settings.library.strategy.symlinks.switch",
+    switchTo: "settings.library.strategy.symlinks.switch_to",
   },
   {
     value: "strm",
@@ -336,7 +336,7 @@ function SecretField({
   };
   // The server's reason, or the browser's when the request failed, is English; this page's own messages are not.
   const reason = (e: unknown): ReactNode =>
-    e instanceof HttpError || e instanceof TypeError ? (
+    (e instanceof HttpError && e.server) || e instanceof TypeError ? (
       <span lang="en">{e.message}</span>
     ) : e instanceof Error ? (
       e.message

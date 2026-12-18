@@ -199,11 +199,12 @@ export function Providers({ title, description }: { title: string; description: 
     const alone = from === levels.length - 1 && levels[from]?.length === 1;
     return from < 0 || to === from || (to === levels.length && alone) ? null : to;
   };
-  /** Moves a provider to level `target` (`levels.length` is a new level) and saves at once, like a drop. */
-  const move = (id: UniqueIdentifier, target: number) => {
+  /** The list after moving a provider to level `target` (`levels.length` is a new level). */
+  const moved = (id: UniqueIdentifier, target: number) =>
     // On compacted priorities, so level index and priority agree. Compacting again closes any gap the move leaves.
-    store(compact(providers).map((p) => (p.id === id ? { ...p, priority: target } : p)));
-  };
+    compact(compact(providers).map((p) => (p.id === id ? { ...p, priority: target } : p)));
+  /** Moves a provider to level `target` and saves at once, like a drop. */
+  const move = (id: UniqueIdentifier, target: number) => store(moved(id, target));
   const onDragEnd = ({ active, over }: DragEndEvent) => {
     setDragging(false);
     const target = targetOf(active.id, over?.id);
@@ -243,7 +244,9 @@ export function Providers({ title, description }: { title: string; description: 
         const target = targetOf(active.id, over?.id);
         if (target === null) return stays(active.id, false);
         if (target === levels.length) return t("providers.dnd.moved_new", { name });
-        return target === 0 ? t("providers.dnd.moved_primary", { name }) : t("providers.dnd.moved_fallback", { name, level: target });
+        // The level it lands on once the move closes gaps: the last provider of Primary dropped on Fallback 1 is Primary.
+        const level = moved(active.id, target).find((p) => p.id === active.id)?.priority ?? target;
+        return level === 0 ? t("providers.dnd.moved_primary", { name }) : t("providers.dnd.moved_fallback", { name, level });
       },
       onDragCancel: ({ active }: { active: { id: UniqueIdentifier } }) => stays(active.id, true),
     },
@@ -327,7 +330,7 @@ export function Providers({ title, description }: { title: string; description: 
                     {t("providers.level.still_missing")}
                   </div>
                 )}
-                <Level id={String(i)} title={i === 0 ? t("providers.level.primary") : t("providers.level.fallback", { level: i })} disabled={locked}>
+                <Level id={String(i)} title={i === 0 ? t("providers.level.primary") : t("providers.level.fallback", { level: i })} disabled={locked || save.isPending}>
                   {level.map((p) => {
                     const twin = levels
                       .slice(0, i)
@@ -345,6 +348,7 @@ export function Providers({ title, description }: { title: string; description: 
                         usage={usage.data?.providers[p.id]}
                         status={status.data?.find((s) => s.id === p.id)}
                         disabled={locked}
+                        saving={save.isPending}
                       >
                         <IconButton
                           label={t("providers.row.speed_test", { name: p.name })}
@@ -724,6 +728,7 @@ function Row({
   usage,
   status,
   disabled,
+  saving,
   children,
 }: {
   provider: Provider;
@@ -736,11 +741,14 @@ function Row({
   usage: Usage | undefined;
   /** Absent for disabled providers. */
   status: ConnectionStatus | undefined;
+  /** Locked settings: no handle at all. */
   disabled: boolean;
+  /** A save is pending: the handle stays (it may hold focus after a keyboard drop) but cannot drag, so no move saves on a stale revision. */
+  saving: boolean;
   children: ReactNode;
 }) {
   const { t } = useTranslation();
-  const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({ id: provider.id, disabled });
+  const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({ id: provider.id, disabled: disabled || saving });
   const track = useCallback(
     (el: HTMLElement | null) => {
       setNodeRef(el);
@@ -764,7 +772,7 @@ function Row({
           <TooltipTrigger asChild>
             <button
               type="button"
-              className="text-muted-foreground hover:text-foreground -m-1.5 cursor-grab touch-none p-1.5 active:cursor-grabbing"
+              className="text-muted-foreground hover:text-foreground -m-1.5 cursor-grab touch-none p-1.5 active:cursor-grabbing aria-disabled:cursor-default"
               aria-label={t("providers.row.move", { name: provider.name })}
               {...attributes}
               {...listeners}

@@ -183,12 +183,23 @@ const indent = "pl-[calc(var(--depth)*0.75rem)] sm:pl-[calc(var(--depth)*1.25rem
 const inset = "pl-[calc(var(--depth)*0.75rem+1.75rem)] sm:pl-[calc(var(--depth)*1.25rem+1.75rem)]";
 
 /**
- * A tree row with one message under Name and Health. A single cell spanning all six columns would bring back the
- * columns phones hide (a `table-fixed` table counts them) and squeeze the names, so the other cells keep their breakpoints.
+ * A row with one message under Name and Health, in the tree or the list. A single cell spanning all six columns would
+ * bring back the columns phones hide (a `table-fixed` table counts them) and squeeze the names, so the other cells keep
+ * their breakpoints.
  */
-function MessageRow({ depth, className, children }: { depth: number; className?: string; children: ReactNode }) {
+function MessageRow({
+  depth,
+  className,
+  rowClassName,
+  children,
+}: {
+  depth: number;
+  className?: string;
+  rowClassName?: string;
+  children: ReactNode;
+}) {
   return (
-    <TableRow>
+    <TableRow className={rowClassName}>
       <TableCell colSpan={2} style={{ "--depth": depth } as CSSProperties} className={cn("whitespace-normal", className)}>
         {children}
       </TableCell>
@@ -1306,19 +1317,17 @@ export function Explorer() {
                 {header}
                 <TableBody>
                   {list.data.total === 0 && (
-                    <TableRow className="[&>td]:hover:bg-inherit">
-                      <TableCell colSpan={6} className="py-10 text-center whitespace-normal">
-                        <p className="font-medium">{t("common.no_results")}</p>
-                        <p className="text-muted-foreground mt-1">
-                          {filters.search
-                            ? t("explorer.list.no_match", { term: filters.search })
-                            : t("explorer.list.no_match_filters")}
-                        </p>
-                        <Button variant="outline" size="sm" className="mt-4" onClick={clearFilters}>
-                          {t("common.clear_filters")}
-                        </Button>
-                      </TableCell>
-                    </TableRow>
+                    <MessageRow depth={0} rowClassName="[&>td]:hover:bg-inherit" className="py-10">
+                      <p className="font-medium">{t("common.no_results")}</p>
+                      <p className="text-muted-foreground mt-1">
+                        {filters.search
+                          ? t("explorer.list.no_match", { term: filters.search })
+                          : t("explorer.list.no_match_filters")}
+                      </p>
+                      <Button variant="outline" size="sm" className="mt-4" onClick={clearFilters}>
+                        {t("common.clear_filters")}
+                      </Button>
+                    </MessageRow>
                   )}
                   {list.data.entries.map((entry) => (
                     <TableRow key={entry.path} data-state={entry.item_id === selected ? "selected" : undefined}>
