@@ -286,6 +286,51 @@ async fn repeated_tests_restore_a_warm_pool_and_quit_every_extra_socket() {
 }
 
 #[tokio::test]
+async fn playback_while_finish_waits_for_goodbyes_is_recorded_as_preemption() {
+    let corpus = Corpus::generate(1025, 9, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let mut s = setup(&server, 10, 2);
+    s.config.min_connections = 2;
+    let downloads = Downloads::new(64);
+    let client = Arc::new(Client::new([provider("p", s, &downloads)]));
+    client.prewarm(2).await;
+
+    let meter = Arc::new(Usage::default());
+    let mut diagnostic = client.diagnose(request("p", 2, &meter)).await.unwrap();
+    let opening = diagnostic.open(PLAN).await;
+    assert_eq!(opening.tested, 8);
+    let (test, play) = corpus.articles.split_at(8);
+    for (worker, article) in test.iter().enumerate() {
+        diagnostic.send(worker, &article.message_id, None).unwrap();
+    }
+    for _ in test {
+        assert!(next(&mut diagnostic).await.result.is_ok());
+    }
+    // The extra sockets wait for their 205 while playback starts.
+    server.answer_quit(QuitReply::Hang);
+    let finish = tokio::spawn(diagnostic.finish());
+    eventually("the goodbyes", || server.quit_commands() == 8).await;
+    let body = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.body(&play[0].message_id, Workload::Stream, None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(body.data.len(), ARTICLE_SIZE);
+    let cleanup = tokio::time::timeout(Duration::from_secs(10), finish)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        cleanup.preempted && !cleanup.handed_over,
+        "playback during the goodbyes: {cleanup:?}"
+    );
+}
+
+#[tokio::test]
 async fn playback_preempts_at_once_and_owed_test_replies_drain_in_production() {
     let corpus = Corpus::generate(1025, 4, ARTICLE_SIZE);
     let server = LoopbackServer::start(corpus.articles.clone())

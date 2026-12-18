@@ -1010,6 +1010,11 @@ impl Diagnostic {
         cleanup.verified = tally.verified;
         cleanup.unverified = tally.unverified;
         cleanup.lost += tally.lost;
+        if !cleanup.handed_over {
+            // Playback that preempted the lease during the goodbyes still counts; read
+            // before this teardown ends the lease.
+            cleanup.preempted = self.preempted();
+        }
         self.shared.end();
         while let Some(completion) = self.try_next() {
             cleanup.completions.push(completion);
