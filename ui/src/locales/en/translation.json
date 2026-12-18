@@ -123,6 +123,9 @@
       "setup": "Set up",
       "sign_in": "Sign in"
     },
+    "throttled": {
+      "message": "Too many sign-in attempts. Try again in {{time}}."
+    },
     "title": {
       "setup": "Welcome to <wordmark />",
       "sign_in": "Sign in to <wordmark />"

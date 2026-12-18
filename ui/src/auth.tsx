@@ -300,6 +300,64 @@ function UpgradeFailed({ status }: { status: Schemas["UpgradeStatus"] }) {
   );
 }
 
+/** A 429 whose `Retry-After` says when sign-in opens again. */
+class Throttled extends HttpError {
+  /** When the server refused (`at`) and when it takes sign-ins again (`until`), in Unix ms. */
+  readonly at = Date.now();
+  readonly until: number;
+  constructor(message: string, seconds: number) {
+    super(429, message);
+    this.until = this.at + seconds * 1000;
+  }
+}
+
+/** Seconds from a `Retry-After` header (seconds or an HTTP date); `null` when absent or bad. */
+function retryAfter(value: string | null): number | null {
+  if (value === null || value.trim() === "") return null;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds);
+  const date = Date.parse(value);
+  return Number.isNaN(date) ? null : Math.max(0, (date - Date.now()) / 1000);
+}
+
+/** The sign-in or setup answer; a 429 with `Retry-After` becomes `Throttled`. */
+async function credentials(
+  request: Promise<{ data?: unknown; error?: unknown; response: Response }>,
+): Promise<unknown> {
+  const result = await request;
+  try {
+    return await body(Promise.resolve(result));
+  } catch (error) {
+    const wait = retryAfter(result.response.headers.get("Retry-After"));
+    if (error instanceof HttpError && error.status === 429 && wait !== null) {
+      throw new Throttled(error.message, wait);
+    }
+    throw error;
+  }
+}
+
+/** "Try again in 25 s", counting down. Screen readers get the first value once, not every tick. */
+function ThrottledMessage({ error, onEnd }: { error: Throttled; onEnd: () => void }) {
+  const { t } = useTranslation();
+  const [now, setNow] = useState(error.at);
+  useEffect(() => {
+    const tick = () => {
+      const time = Date.now();
+      setNow(time);
+      if (time >= error.until) onEnd();
+    };
+    const timer = setInterval(tick, 250);
+    return () => clearInterval(timer);
+  }, [error, onEnd]);
+  const left = (from: number) => duration(Math.max(1, Math.ceil((error.until - from) / 1000)));
+  return (
+    <>
+      <span aria-hidden="true">{t("auth.throttled.message", { time: left(Math.max(now, error.at)) })}</span>
+      <span className="sr-only">{t("auth.throttled.message", { time: left(error.at) })}</span>
+    </>
+  );
+}
+
 function credentialsError(t: TFunction, error: Error, setup: boolean): ReactNode {
   if (!(error instanceof HttpError)) return t("auth.error.unreachable");
   if (error.status === 401 && !setup) return t("auth.error.wrong");
@@ -342,7 +400,7 @@ function Credentials({ setup, status }: { setup: boolean; status?: Schemas["Auth
   const submit = useMutation({
     mutationFn: () => {
       const login = { body: { username, password } };
-      return body(setup ? api.POST("/api/v1/auth/setup", login) : api.POST("/api/v1/auth/login", login));
+      return credentials(setup ? api.POST("/api/v1/auth/setup", login) : api.POST("/api/v1/auth/login", login));
     },
     onSuccess: () => client.invalidateQueries(),
     // The disabled submit button drops focus; hand it back to the field most likely to need fixing.
@@ -352,6 +410,9 @@ function Credentials({ setup, status }: { setup: boolean; status?: Schemas["Auth
     },
   });
   const wrong = !setup && submit.error instanceof HttpError && submit.error.status === 401;
+  // Sign in stays off until the server takes sign-ins again; the message then clears.
+  const throttled = submit.error instanceof Throttled ? submit.error : null;
+  const { reset } = submit;
   useTitle(setup ? t("auth.tab.setup") : t("auth.tab.sign_in"));
   const onSubmit = (event: FormEvent) => {
     event.preventDefault();
@@ -454,7 +515,7 @@ function Credentials({ setup, status }: { setup: boolean; status?: Schemas["Auth
                   )}
                 </div>
               )}
-              <Button className="w-full" disabled={submit.isPending || mismatch}>
+              <Button className="w-full" disabled={submit.isPending || mismatch || throttled !== null}>
                 {submit.isPending && <Loader2 className="animate-spin" />}
                 {submit.isPending
                   ? setup
@@ -468,7 +529,13 @@ function Credentials({ setup, status }: { setup: boolean; status?: Schemas["Auth
                 <div id="credentials-error">
                   <Alert variant="destructive">
                     <CircleAlert />
-                    <AlertDescription>{credentialsError(t, submit.error, setup)}</AlertDescription>
+                    <AlertDescription>
+                      {throttled ? (
+                        <ThrottledMessage error={throttled} onEnd={reset} />
+                      ) : (
+                        credentialsError(t, submit.error, setup)
+                      )}
+                    </AlertDescription>
                   </Alert>
                 </div>
               )}
