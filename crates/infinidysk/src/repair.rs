@@ -75,6 +75,10 @@ pub struct Repairs {
     cleanup_wake: Arc<Notify>,
     /// A publication while copying is busy leaves one wake for the next pass.
     copy_wake: Notify,
+    /// Starts an idle trim round: after a confirmed upload, and from [`Self::wake_cleanup`].
+    trim_wake: Notify,
+    /// Set by [`Self::wake_cleanup`]: idle trim cuts its pause short.
+    trim_urgent: AtomicBool,
     /// Storage deferrals per job: their backoff and any known space shortfall. Lost on restart.
     blocked: Mutex<HashMap<uuid::Uuid, worker::Deferral>>,
     /// Held by tests to stop the worker before its next cancellation poll.
@@ -128,6 +132,8 @@ fn install_with(
         cleanup_due: AtomicBool::new(false),
         cleanup_wake: Arc::new(Notify::new()),
         copy_wake: Notify::new(),
+        trim_wake: Notify::new(),
+        trim_urgent: AtomicBool::new(false),
         blocked: Mutex::new(HashMap::new()),
         #[cfg(test)]
         poll_gate: tokio::sync::Mutex::new(()),
@@ -217,10 +223,13 @@ impl Repairs {
         self.db.notify(infinidysk_db::Change::Health);
     }
 
-    /// Asks the repair worker to recheck rollback copies and clean up unused repairs soon.
+    /// Asks the repair worker to recheck rollback copies and clean up unused repairs soon,
+    /// and idle trim to free room for staging without waiting out its pause.
     pub fn wake_cleanup(&self) {
         self.cleanup_due.store(true, Ordering::Release);
         self.cleanup_wake.notify_one();
+        self.trim_urgent.store(true, Ordering::Release);
+        self.trim_wake.notify_one();
     }
 
     pub(super) fn take_cleanup_wake(&self) -> bool {

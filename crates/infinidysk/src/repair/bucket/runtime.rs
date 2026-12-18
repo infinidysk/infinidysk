@@ -209,7 +209,7 @@ struct SavedMode {
     write_mode: WriteMode,
 }
 
-fn marker(binding: &Binding) -> Result<Marker, Problem> {
+pub(super) fn marker(binding: &Binding) -> Result<Marker, Problem> {
     Ok(Marker {
         key: Key::new(binding.marker_key.clone()).ok_or(Problem::Settings)?,
         sha256: binding.marker_sha256,

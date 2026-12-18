@@ -729,12 +729,22 @@ pub async fn serve_with(
     repairs
         .bucket()
         .start(&settings.par2_bucket, cancel.clone());
+    // Uploads, then idle trim of verified local copies; neither needs `par2-repair`.
     let bucket_task = infinidysk_core::experiment(crate::repair::bucket::EXPERIMENT).then(|| {
-        tokio::spawn(crate::repair::bucket::copy::follow(
+        let copies = crate::repair::bucket::copy::follow(
             Arc::clone(&repairs),
             repairs.bucket_changes(),
             cancel.clone(),
-        ))
+        );
+        let trim = crate::repair::bucket::idle::follow(
+            Arc::clone(&repairs),
+            Arc::clone(&vfs),
+            repairs.bucket_changes(),
+            cancel.clone(),
+        );
+        tokio::spawn(async move {
+            tokio::join!(copies, trim);
+        })
     });
     let restart = Arc::new(AtomicBool::new(false));
     let backups = Arc::new(

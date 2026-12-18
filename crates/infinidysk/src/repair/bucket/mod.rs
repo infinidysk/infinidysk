@@ -32,6 +32,7 @@ pub mod detach;
 pub mod estimate;
 pub(crate) mod fetch;
 pub mod format;
+pub(crate) mod idle;
 mod probe;
 pub(crate) mod read;
 mod runtime;

@@ -14,26 +14,26 @@ use super::super::{Stored, WriteMode};
 use super::*;
 use crate::repair::tests::{DATA, Fixture};
 
-struct Setup {
-    f: Fixture,
-    server: Server,
-    bucket: Bucket,
-    repairs: Arc<Repairs>,
-    vfs: Arc<Vfs>,
-    binding: Binding,
-    slot: Arc<Semaphore>,
-    cancel: CancellationToken,
-    file: PathBuf,
+pub(in crate::repair::bucket) struct Setup {
+    pub(in crate::repair::bucket) f: Fixture,
+    pub(in crate::repair::bucket) server: Server,
+    pub(in crate::repair::bucket) bucket: Bucket,
+    pub(in crate::repair::bucket) repairs: Arc<Repairs>,
+    pub(in crate::repair::bucket) vfs: Arc<Vfs>,
+    pub(in crate::repair::bucket) binding: Binding,
+    pub(in crate::repair::bucket) slot: Arc<Semaphore>,
+    pub(in crate::repair::bucket) cancel: CancellationToken,
+    pub(in crate::repair::bucket) file: PathBuf,
     /// The object's key below the prefix, and as the server stores it.
-    key: String,
-    stored: String,
-    object: Vec<u8>,
-    size: u64,
+    pub(in crate::repair::bucket) key: String,
+    pub(in crate::repair::bucket) stored: String,
+    pub(in crate::repair::bucket) object: Vec<u8>,
+    pub(in crate::repair::bucket) size: u64,
     /// Object reads before the test starts: the read-back of the upload.
-    uploaded: usize,
+    pub(in crate::repair::bucket) uploaded: usize,
 }
 
-async fn setup() -> Setup {
+pub(in crate::repair::bucket) async fn setup() -> Setup {
     let f = Fixture::new().await;
     f.publish().await;
     let client = Arc::new(Client::new([]));
@@ -126,7 +126,7 @@ fn reads(server: &Server, key: &str) -> usize {
 
 impl Setup {
     /// One byte short of the reserve beside the stored file.
-    const fn room(&self) -> Room {
+    pub(in crate::repair::bucket) const fn room(&self) -> Room {
         Room {
             capacity: self.size,
             reserve: 1,
@@ -134,7 +134,7 @@ impl Setup {
     }
 
     async fn trim(&self) -> Trimmed {
-        trim_within(
+        trim(
             &self.repairs,
             &self.vfs,
             &self.binding,
@@ -158,19 +158,19 @@ impl Setup {
             self.room(),
         );
         tokio::spawn(async move {
-            trim_within(&repairs, &vfs, &binding, &bucket, &slot, &cancel, room)
+            trim(&repairs, &vfs, &binding, &bucket, &slot, &cancel, room)
                 .await
                 .unwrap()
         })
     }
 
     /// Reads of the repair's object the bucket served.
-    fn reads(&self) -> usize {
+    pub(in crate::repair::bucket) fn reads(&self) -> usize {
         reads(&self.server, &self.key) - self.uploaded
     }
 
     /// Waits until the bucket has served `count` reads of the repair's object.
-    async fn object_reads(&self, count: usize) {
+    pub(in crate::repair::bucket) async fn object_reads(&self, count: usize) {
         for _ in 0..500 {
             if self.reads() >= count {
                 return;
@@ -181,7 +181,7 @@ impl Setup {
     }
 
     /// The local file still serves the repair, and its row still says so.
-    async fn kept(&self) {
+    pub(in crate::repair::bucket) async fn kept(&self) {
         let body = self
             .repairs
             .store(u64::MAX)
@@ -222,7 +222,7 @@ impl Setup {
             .unwrap()
     }
 
-    async fn close(self) {
+    pub(in crate::repair::bucket) async fn close(self) {
         drop((self.vfs, self.repairs));
         self.f.close().await;
     }
@@ -243,7 +243,13 @@ async fn a_verified_copy_leaves_the_disk_under_pressure_and_keeps_its_repair() {
     let s = setup().await;
     // A few bytes in a 4 GB store need no room.
     let roomy = trim(
-        &s.repairs, &s.vfs, &s.binding, &s.bucket, &s.slot, &s.cancel,
+        &s.repairs,
+        &s.vfs,
+        &s.binding,
+        &s.bucket,
+        &s.slot,
+        &s.cancel,
+        Room::STORE,
     )
     .await
     .unwrap();
@@ -341,14 +347,14 @@ async fn an_outage_or_a_bad_object_keeps_the_local_copy() {
     let id = s.f.patch.id;
     lock(&s.server.fake.objects).remove(&s.stored);
     let missing = s.trim().await;
-    assert_eq!(missing.unconfirmed, [id]);
+    assert_eq!(missing.unconfirmed, [(id, Problem::Missing)]);
     assert_eq!((missing.files, missing.stop), (0, Stop::Candidates));
     s.kept().await;
 
     let mut other = s.object.clone();
     *other.last_mut().unwrap() ^= 1;
     lock(&s.server.fake.objects).insert(s.stored.clone(), other.into());
-    assert_eq!(s.trim().await.unconfirmed, [id]);
+    assert_eq!(s.trim().await.unconfirmed, [(id, Problem::Mismatch)]);
     s.kept().await;
 
     // A refused object read, unlike a missing key, stops the pass.

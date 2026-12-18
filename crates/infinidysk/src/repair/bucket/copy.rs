@@ -192,6 +192,9 @@ impl Copier<'_> {
                 };
                 match self.copy(work, cancel).await? {
                     Step::Copied => {
+                        // Idle trim checks whether the store needs room; it never runs
+                        // a cleanup per copy.
+                        self.repairs.trim_wake.notify_one();
                         if self.outage.take().is_some() {
                             tracing::info!("repair bucket copies resumed");
                         }
@@ -376,7 +379,7 @@ fn skip_or_stop(error: &infinidysk_db::Error) -> Result<Step, Stop> {
 }
 
 /// The stored failure category: the API name of the problem, such as `timeout`.
-fn category(problem: Problem) -> String {
+pub(super) fn category(problem: Problem) -> String {
     match serde_json::to_value(problem) {
         Ok(serde_json::Value::String(name)) => name,
         _ => "ambiguous".to_owned(),

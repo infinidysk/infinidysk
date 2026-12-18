@@ -36,7 +36,7 @@ use super::{Bucket, Key, Lane, Marker, Problem, format};
 use crate::repair::{READERS, Repairs, worker};
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// Free space kept for one maximum repair batch: the worker's memory ceiling plus a
 /// descriptor header for each article it may stage.
@@ -61,7 +61,7 @@ impl Room {
     };
 
     /// Bytes to free before `reserve` fits beside `used`.
-    const fn short(self, used: u64) -> u64 {
+    pub(super) const fn short(self, used: u64) -> u64 {
         used.saturating_add(self.reserve)
             .saturating_sub(self.capacity)
     }
@@ -91,9 +91,10 @@ pub(crate) struct Trimmed {
     /// Local files removed and their bytes.
     pub files: u64,
     pub bytes: u64,
-    /// Verified copies whose object read as missing or held other bytes. Their local
-    /// files stay. Confirming a loss is the caller's call.
-    pub unconfirmed: Vec<PatchId>,
+    /// Verified copies whose object read as missing ([`Problem::Missing`]) or held other
+    /// bytes ([`Problem::Mismatch`]). Their local files stay. Confirming a loss is the
+    /// caller's call.
+    pub unconfirmed: Vec<(PatchId, Problem)>,
     pub stop: Stop,
 }
 
@@ -149,20 +150,9 @@ fn unchanged(planned: &CopyWork, current: &CopyWork) -> bool {
         && planned.generation == current.generation
 }
 
-/// One bounded pass at the store's normal size. See the module docs.
+/// One bounded pass that keeps `room` free; the server uses [`Room::STORE`]. See the
+/// module docs.
 pub(crate) async fn trim(
-    repairs: &Arc<Repairs>,
-    vfs: &Vfs,
-    binding: &Binding,
-    bucket: &Bucket,
-    slot: &Arc<Semaphore>,
-    cancel: &CancellationToken,
-) -> Result<Trimmed> {
-    trim_within(repairs, vfs, binding, bucket, slot, cancel, Room::STORE).await
-}
-
-/// [`trim`] against another store size.
-pub(crate) async fn trim_within(
     repairs: &Arc<Repairs>,
     vfs: &Vfs,
     binding: &Binding,
@@ -331,9 +321,13 @@ impl Pass<'_> {
             drop(permit);
             let object = match read {
                 Ok(Some(object)) => object,
+                Ok(None) => {
+                    trimmed.unconfirmed.push((id, Problem::Missing));
+                    continue;
+                }
                 // A copy too large for its key holds other bytes.
-                Ok(None) | Err(Problem::TooLarge) => {
-                    trimmed.unconfirmed.push(id);
+                Err(Problem::TooLarge) => {
+                    trimmed.unconfirmed.push((id, Problem::Mismatch));
                     continue;
                 }
                 // Never remove a local copy while the bucket is unclear.
@@ -343,7 +337,7 @@ impl Pass<'_> {
             if digest
                 .is_none_or(|digest| format::verify_patch(&object, &work.patch, &digest).is_err())
             {
-                trimmed.unconfirmed.push(id);
+                trimmed.unconfirmed.push((id, Problem::Mismatch));
                 continue;
             }
             drop(object);
