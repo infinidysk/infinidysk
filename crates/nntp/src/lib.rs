@@ -97,6 +97,11 @@ pub enum Error {
     Repair(&'static str),
     #[error("local repair unavailable: stored article is missing or corrupt")]
     DamagedRepair(usize),
+    /// Storage that holds a committed repair cannot be read right now. Never a verdict on
+    /// the article: callers try providers for a named article, and otherwise stay
+    /// inconclusive, fill no gap and charge no attempt. Carries no storage detail.
+    #[error("repair storage is unavailable")]
+    RepairUnavailable,
     #[error("tls setup failed")]
     Tls(#[from] rustls::Error),
     /// The SOCKS5 proxy could not be used. A fault of the shared route, never of the

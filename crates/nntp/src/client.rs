@@ -1068,6 +1068,14 @@ impl Client {
         match self.repaired(message_id, None).await {
             Ok(Some(_)) => return Ok(()),
             Err(Error::DamagedRepair(_)) if workload == Workload::Health => {}
+            // A storage outage is no verdict: a provider may still answer, and its miss
+            // must not stand in for the repair that could not be read.
+            Err(Error::RepairUnavailable) => {
+                return self
+                    .provider_stat(message_id, workload, probe)
+                    .await
+                    .map_err(|_| Error::RepairUnavailable);
+            }
             Err(error) => return Err(error),
             Ok(None) => {}
         }

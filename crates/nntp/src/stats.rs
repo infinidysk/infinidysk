@@ -218,7 +218,8 @@ pub(crate) const fn outcome(error: &Error) -> Outcome {
         | Error::QuotaExhausted
         | Error::InvalidArgument(_)
         | Error::Repair(_)
-        | Error::DamagedRepair(_) => Reason::Other,
+        | Error::DamagedRepair(_)
+        | Error::RepairUnavailable => Reason::Other,
     };
     Outcome::NotRetrieved(reason)
 }
