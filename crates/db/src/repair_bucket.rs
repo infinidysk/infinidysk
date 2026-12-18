@@ -553,6 +553,18 @@ impl Db {
         rows.into_iter().map(CopyRow::work).collect()
     }
 
+    /// Repairs without embedded bytes, with their bucket copy if any, in ID order. For a
+    /// private backup copy that is filling in what it could not read locally.
+    pub async fn unembedded_patches(
+        &self,
+        after: Option<PatchId>,
+        limit: usize,
+    ) -> Result<Vec<CopyWork>, Error> {
+        let rows: Vec<CopyRow> = on!(self, pool => sqlx::query_as(copy_page!("p.backup_payload IS NULL"))
+            .bind(after_id(after)).bind(page_limit(limit)).fetch_all(pool).await?);
+        rows.into_iter().map(CopyRow::work).collect()
+    }
+
     pub async fn patch_copy(&self, id: PatchId) -> Result<Option<PatchCopy>, Error> {
         let row: Option<CopyColumns> = on!(self, pool => sqlx::query_as(
                 "SELECT destination, object_key, sha256, encoded_bytes, verified_at, on_disk, attempts, \

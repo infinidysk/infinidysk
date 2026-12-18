@@ -117,7 +117,7 @@ impl Setup {
     }
 }
 
-async fn until<F: Future<Output = bool>>(what: &str, mut check: impl FnMut() -> F) {
+pub(super) async fn until<F: Future<Output = bool>>(what: &str, mut check: impl FnMut() -> F) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while !check().await {
             tokio::time::sleep(Duration::from_millis(10)).await;

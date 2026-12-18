@@ -30,28 +30,32 @@ async fn database() -> (Db, Scratch) {
     (db, Scratch(root))
 }
 
-const ON: Experiments = Experiments {
+pub(super) const ON: Experiments = Experiments {
     bucket: true,
     repair: true,
 };
 
 fn runtime(server: &Server, db: &Db) -> Arc<Runtime> {
-    let (addr, cert) = (server.addr, server.cert.clone());
-    let connect: Connect = Arc::new(move |settings: &Par2Bucket| {
-        let root = reqwest::Certificate::from_der(&cert).unwrap();
-        Bucket::connect_with(settings, move |b| {
-            b.tls_certs_only([root]).resolve("localhost", addr)
-        })
-    });
     Arc::new(Runtime::new(
         db.clone(),
         Arc::new(tokio::sync::Mutex::new(None)),
-        connect,
+        connector(server),
         ON,
     ))
 }
 
-fn off(server: &Server) -> Par2Bucket {
+/// Builds clients that trust the loopback server, as the runtime's injected [`Connect`].
+pub(super) fn connector(server: &Server) -> Connect {
+    let (addr, cert) = (server.addr, server.cert.clone());
+    Arc::new(move |settings: &Par2Bucket| {
+        let root = reqwest::Certificate::from_der(&cert).unwrap();
+        Bucket::connect_with(settings, move |b| {
+            b.tls_certs_only([root]).resolve("localhost", addr)
+        })
+    })
+}
+
+pub(super) fn off(server: &Server) -> Par2Bucket {
     Par2Bucket {
         enabled: false,
         ..server.settings()
@@ -68,7 +72,7 @@ async fn test(server: &Server, runtime: &Runtime, settings: &Par2Bucket, revisio
 }
 
 /// The bucket part of a settings save from `current` to `next`.
-async fn save(
+pub(super) async fn save(
     runtime: &Runtime,
     current: &Par2Bucket,
     next: &Par2Bucket,
@@ -103,7 +107,7 @@ fn conflict<T>(result: Result<T, Fail>) -> String {
 }
 
 /// Turns the bucket on in `runtime` from off.
-async fn activate(server: &Server, runtime: &Runtime) {
+pub(super) async fn activate(server: &Server, runtime: &Runtime) {
     let revision = Uuid::new_v4();
     test(server, runtime, &server.settings(), revision).await;
     save(runtime, &off(server), &server.settings(), revision)

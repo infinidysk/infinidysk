@@ -28,6 +28,7 @@
 pub mod api;
 pub(crate) mod copy;
 pub mod estimate;
+pub(crate) mod fetch;
 pub mod format;
 mod probe;
 pub(crate) mod read;
@@ -46,7 +47,7 @@ use utoipa::ToSchema;
 use crate::config::Par2Bucket;
 
 pub(crate) use probe::Probe;
-pub(crate) use runtime::{Experiments, Runtime, Session};
+pub(crate) use runtime::{Connect, Experiments, Runtime, Session};
 pub(crate) use transport::Bucket;
 
 /// The experiment that shows the bucket settings and allows bucket traffic; its entry is

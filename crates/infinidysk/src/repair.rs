@@ -88,12 +88,29 @@ pub struct Repairs {
 
 /// Install once per client; publishers must retain this same service/store owner.
 pub fn install(client: &Client, db: Db, path: PathBuf) -> Arc<Repairs> {
+    install_with(
+        client,
+        db,
+        path,
+        Arc::new(bucket::Bucket::connect),
+        bucket::Experiments::current(),
+    )
+}
+
+/// [`install`] with a bucket client builder and experiments of the caller's choice.
+fn install_with(
+    client: &Client,
+    db: Db,
+    path: PathBuf,
+    connect: bucket::Connect,
+    experiments: bucket::Experiments,
+) -> Arc<Repairs> {
     let lifecycle = Arc::new(tokio::sync::Mutex::new(None));
     let bucket = Arc::new(bucket::Runtime::new(
         db.clone(),
         Arc::clone(&lifecycle),
-        Arc::new(bucket::Bucket::connect),
-        bucket::Experiments::current(),
+        connect,
+        experiments,
     ));
     let repairs = Arc::new(Repairs {
         db,

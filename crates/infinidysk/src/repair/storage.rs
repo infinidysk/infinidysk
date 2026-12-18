@@ -11,7 +11,7 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
 
-use super::{READERS, Repairs};
+use super::{READERS, Repairs, bucket};
 
 /// Which saved rollback database prevented repair cleanup from running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
@@ -163,12 +163,17 @@ impl Repairs {
         }
     }
 
+    /// Writes a self-contained SQLite copy to `path`: every repair it references carries
+    /// its bytes. Local and already embedded bytes are taken under the lifecycle lock.
+    /// Repairs whose only usable copy is in the bucket are fetched after it, one article at
+    /// a time, into the private copy. If one of them cannot be fetched and verified, the
+    /// backup fails.
     pub async fn backup_into(
         self: &Arc<Self>,
         path: &Path,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let _lifecycle = tokio::select! {
+        let lifecycle = tokio::select! {
             lifecycle = self.lifecycle.lock() => lifecycle,
             () = cancel.cancelled() => anyhow::bail!("backup cancelled"),
         };
@@ -178,53 +183,11 @@ impl Repairs {
             .await?;
         let snapshot = Db::connect(&crate::app::sqlite_url(path)).await?;
         let result = async {
-            let mut after = None;
-            loop {
-                let patches = snapshot.repair_files(after).await?;
-                if patches.is_empty() {
-                    break;
-                }
-                for patch in patches {
-                    anyhow::ensure!(!cancel.is_cancelled(), "backup cancelled");
-                    after = Some(patch.id);
-                    let repairs = Arc::clone(self);
-                    // A backup is not a client read, so it keeps the eviction order.
-                    let (patch, data) = tokio::task::spawn_blocking(move || {
-                        // A store that cannot open is a failed read; an embedded copy may remain.
-                        let data = repairs
-                            .store(u64::MAX)
-                            .and_then(|store| store.read_untouched(&patch))
-                            .map(|body| body.data);
-                        (patch, data)
-                    })
-                    .await?;
-                    let error = match data {
-                        Ok(data) => {
-                            snapshot.set_repair_payload(&patch, Some(&data)).await?;
-                            continue;
-                        }
-                        Err(error) => error,
-                    };
-                    // Startup keeps an embedded payload it could not move into the live store,
-                    // so the copied catalog may still hold it. Keep it only if its bytes match.
-                    if let Some(data) = snapshot.repair_payload(patch.id).await? {
-                        match snapshot.set_repair_payload(&patch, Some(&data)).await {
-                            Ok(()) => continue,
-                            Err(infinidysk_db::Error::Corrupt(_)) => {}
-                            Err(error) => return Err(error.into()),
-                        }
-                    }
-                    // A restore has no live store, so the backup drops the reference
-                    // as eviction would, and its files are checked again after restore.
-                    tracing::warn!(
-                        patch = %patch.id,
-                        reason = %error,
-                        "a stored repair cannot be read and is left out of the backup"
-                    );
-                    snapshot.evict_patch(patch.id).await?;
-                }
-            }
-            Ok::<_, anyhow::Error>(())
+            self.embed_local(&snapshot, cancel).await?;
+            // From here on only the private copy and the bucket are read, so publication,
+            // staging and eviction may go on.
+            drop(lifecycle);
+            self.embed_remote(&snapshot, cancel).await
         }
         .await;
         snapshot.close().await;
@@ -232,6 +195,116 @@ impl Repairs {
         let path = path.to_owned();
         tokio::task::spawn_blocking(move || std::fs::File::open(path)?.sync_all()).await??;
         Ok(())
+    }
+
+    /// Embeds the local or previously embedded bytes of every repair in `snapshot`. Leaves
+    /// repairs with a confirmed bucket copy for [`Self::embed_remote`] and drops the rest.
+    async fn embed_local(
+        self: &Arc<Self>,
+        snapshot: &Db,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let bound = snapshot.repair_bucket().await?.map(|b| b.destination);
+        let mut after = None;
+        loop {
+            let patches = snapshot.repair_files(after).await?;
+            if patches.is_empty() {
+                return Ok(());
+            }
+            for patch in patches {
+                anyhow::ensure!(!cancel.is_cancelled(), "backup cancelled");
+                after = Some(patch.id);
+                let repairs = Arc::clone(self);
+                // A backup is not a client read, so it keeps the eviction order.
+                let (patch, data) = tokio::task::spawn_blocking(move || {
+                    // A store that cannot open is a failed read; an embedded copy may remain.
+                    let data = repairs
+                        .store(u64::MAX)
+                        .and_then(|store| store.read_untouched(&patch))
+                        .map(|body| body.data);
+                    (patch, data)
+                })
+                .await?;
+                let error = match data {
+                    Ok(data) => {
+                        snapshot.set_repair_payload(&patch, Some(&data)).await?;
+                        continue;
+                    }
+                    Err(error) => error,
+                };
+                // Startup keeps an embedded payload it could not move into the live store,
+                // so the copied catalog may still hold it. Keep it only if its bytes match.
+                if let Some(data) = snapshot.repair_payload(patch.id).await? {
+                    match snapshot.set_repair_payload(&patch, Some(&data)).await {
+                        Ok(()) => continue,
+                        Err(infinidysk_db::Error::Corrupt(_)) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                // A released local copy, or a verified one at the bound destination: the
+                // bucket has the bytes. Never drop such a reference from the backup.
+                let remote = snapshot.patch_copy(patch.id).await?.is_some_and(|copy| {
+                    !copy.on_disk || (copy.verified_at.is_some() && Some(copy.destination) == bound)
+                });
+                if remote {
+                    continue;
+                }
+                // A restore has no live store, so the backup drops the reference
+                // as eviction would, and its files are checked again after restore.
+                tracing::warn!(
+                    patch = %patch.id,
+                    reason = %error,
+                    "a stored repair cannot be read and is left out of the backup"
+                );
+                snapshot.evict_patch(patch.id).await?;
+            }
+        }
+    }
+
+    /// Fetches every repair [`Self::embed_local`] left without bytes from the bucket, one
+    /// article at a time in the shared background slot, and embeds it. Reads only the
+    /// references in `snapshot`; holds no lock, permit or transaction across the request.
+    async fn embed_remote(&self, snapshot: &Db, cancel: &CancellationToken) -> Result<()> {
+        const PAGE: usize = 64;
+        let failed = |reason: &dyn std::fmt::Display| {
+            anyhow::anyhow!(
+                "a repair kept in the bucket could not be added to the backup: {reason}"
+            )
+        };
+        let mut after = None;
+        loop {
+            let page = snapshot.unembedded_patches(after, PAGE).await?;
+            let Some(last) = page.last() else {
+                return Ok(());
+            };
+            after = Some(last.patch.id);
+            for work in &page {
+                anyhow::ensure!(!cancel.is_cancelled(), "backup cancelled");
+                let Some(copy) = &work.copy else {
+                    return Err(failed(&"it has no bucket copy"));
+                };
+                let session = self
+                    .bucket_session()
+                    .ok_or_else(|| failed(&"the repair bucket is not connected"))?;
+                let article = {
+                    let _slot = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => anyhow::bail!("backup cancelled"),
+                        () = session.cancel.cancelled() => return Err(failed(&bucket::fetch::Error::Cancelled)),
+                        slot = session.background.acquire() => slot.map_err(|_| failed(&bucket::fetch::Error::Cancelled))?,
+                    };
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => anyhow::bail!("backup cancelled"),
+                        article = bucket::fetch::patch(&session, bucket::Lane::Background, &work.patch, copy, None) => article,
+                    }
+                };
+                let article = article.map_err(|error| failed(&error))?;
+                snapshot
+                    .set_repair_payload(&work.patch, Some(&article))
+                    .await?;
+            }
+        }
     }
 
     async fn scan_rollback(
