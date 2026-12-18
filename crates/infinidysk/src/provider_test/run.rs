@@ -418,10 +418,13 @@ async fn provider(
         })
     };
     let setup = reserve(Command::Setup(plan.max_attempts()))?;
-    let quit = reserve(Command::Quit(plan.connections))?;
+    let mut quit = reserve(Command::Quit(plan.connections))?;
 
     cx.phase(Phase::Opening);
     let opening = diagnostic.open(plan).await;
+    // Cleanup says QUIT on the cohort at most: the reserve stays in production, and
+    // nothing joins the cohort after it opened. Free the rest for test articles.
+    quit.shrink(Command::Quit(opening.tested));
     let setup_result = setup.finish(Outcome::Complete {
         bytes: opening.setup_bytes,
     });
@@ -703,6 +706,9 @@ struct Flight<'a> {
     depth: usize,
     permits_limited: bool,
     articles: usize,
+    /// In the measured window, a request the budget holds back would lower the depth
+    /// the speed is measured at, so the budget refuses it instead of waiting.
+    measuring: bool,
 }
 
 /// Check up to three shuffled articles outside the timed workload. Wait for
@@ -818,10 +824,17 @@ impl Flight<'_> {
                     .held
                     .take()
                     .unwrap_or_else(|| self.cursor.next_body().article);
-                let ticket = match self.ledger.admit(Command::Body(article)) {
+                let command = Command::Body(article);
+                // Nothing reports progress when no request is in flight: never wait then.
+                let ticket = if self.measuring || self.tickets.is_empty() {
+                    self.ledger.admit_now(command)
+                } else {
+                    self.ledger.admit(command)
+                };
+                let ticket = match ticket {
                     Ok(ticket) => ticket,
                     Err(Refused::Pending) => {
-                        // Retried after the next completion or tick.
+                        // Retried after the next completion or the window start.
                         self.held = Some(article);
                         return Ok(());
                     }
@@ -952,6 +965,7 @@ pub(super) async fn measure(
         depth: opening.depth,
         permits_limited: opening.permit_limit < opening.tested * opening.depth,
         articles: 0,
+        measuring: false,
     };
     let first = Instant::now();
     let base = meter.used();
@@ -999,6 +1013,10 @@ pub(super) async fn measure(
                 window = Some((Window::start(now, wire, &flight.pending()), now, wire));
                 ticks = tokio::time::interval_at(tokio::time::Instant::from_std(now) + SECOND, SECOND);
                 ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // A request the budget held back in the warm-up goes out now, or the
+                // window fails for the budget.
+                flight.measuring = true;
+                halt = flight.fill(diagnostic).err();
                 show(Phase::Measuring, Some((now, wire)), flight.articles, progress);
             }
             _ = ticks.tick(), if window.is_some() => {

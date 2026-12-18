@@ -170,12 +170,24 @@ impl Ledger {
     /// Reserves `command`'s reply before it is sent. Reads every counter again for every
     /// command. Report the reply on the returned ticket.
     pub fn admit(self: &Arc<Self>, command: Command<'_>) -> Result<Ticket, Refused> {
+        self.admit_or(command, Wait::Pending)
+    }
+
+    /// Like [`admit`](Self::admit), but never [`Refused::Pending`]: a command that
+    /// only fits once replies report their progress is refused for the budget or quota
+    /// it does not fit now, and nothing more is admitted. For when waiting would hold
+    /// back requests that must go out now, such as in a measured window.
+    pub fn admit_now(self: &Arc<Self>, command: Command<'_>) -> Result<Ticket, Refused> {
+        self.admit_or(command, Wait::Never)
+    }
+
+    fn admit_or(self: &Arc<Self>, command: Command<'_>, wait: Wait) -> Result<Ticket, Refused> {
         let reserved = command.reservation();
         let mut state = self.lock();
         if let Some(reason) = state.refused {
             return Err(reason);
         }
-        self.reserve(&mut state, reserved, self.meter.used())?;
+        self.reserve(&mut state, reserved, self.meter.used(), wait)?;
         drop(state);
         Ok(Ticket {
             ledger: Arc::clone(self),
@@ -186,7 +198,13 @@ impl Ledger {
     }
 
     /// Check the job reading against live quota counters under the admission lock.
-    fn reserve(&self, state: &mut State, reserved: u64, received: u64) -> Result<(), Refused> {
+    fn reserve(
+        &self,
+        state: &mut State,
+        reserved: u64,
+        received: u64,
+        wait: Wait,
+    ) -> Result<(), Refused> {
         let quota = self.account.remaining_quota_bytes(received);
         let owed_after = |owed: u64| {
             let owed = owed.checked_add(reserved).ok_or(Refused::Budget)?;
@@ -208,7 +226,10 @@ impl Ledger {
                 // The socket may have charged the target between the meter and quota
                 // reads above. Recheck only to decide whether to retry, never to admit.
                 let pending = self.meter.used().saturating_sub(state.reported);
-                if state.open > 0 && owed_after(state.owed.saturating_sub(pending)).is_ok() {
+                if wait == Wait::Pending
+                    && state.open > 0
+                    && owed_after(state.owed.saturating_sub(pending)).is_ok()
+                {
                     return Err(Refused::Pending);
                 }
                 state.refused.get_or_insert(refused);
@@ -235,6 +256,13 @@ impl Ledger {
     }
 }
 
+/// Whether a command may wait for replies to report the bytes they already read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    Pending,
+    Never,
+}
+
 /// One admitted command's reservation. End it with [`finish`](Self::finish); dropping
 /// it unended keeps its owed bytes charged.
 #[must_use = "a dropped ticket keeps its bytes charged"]
@@ -251,6 +279,18 @@ impl Ticket {
     #[must_use]
     pub const fn reserved(&self) -> u64 {
         self.reserved
+    }
+
+    /// Lowers the reservation to `command`'s once fewer replies can come than were
+    /// reserved for, such as QUITs once the cohort is known. Never below what already
+    /// arrived, and never above the reservation: the budget never grows.
+    pub fn shrink(&mut self, command: Command<'_>) {
+        let reserved = command.reservation().max(self.arrived).min(self.reserved);
+        let mut state = self.ledger.lock();
+        // `owed` holds this ticket's unarrived part; only that part shrinks.
+        state.owed = state.owed.saturating_sub(self.reserved - reserved);
+        drop(state);
+        self.reserved = reserved;
     }
 
     /// `total` bytes of the reply have arrived so far. Call it only after the meter
@@ -404,7 +444,7 @@ mod tests {
         let before = ledger.meter().used();
         receive(&ledger, 400_000);
         assert_eq!(
-            ledger.reserve(&mut state, reserved, before),
+            ledger.reserve(&mut state, reserved, before, Wait::Pending),
             Err(Refused::Pending)
         );
         drop(state);
@@ -443,6 +483,53 @@ mod tests {
                 ..Reconciled::default()
             }
         );
+    }
+
+    #[test]
+    fn a_command_that_must_go_out_now_is_refused_instead_of_waiting() {
+        let body = Command::Body(&article(640_000));
+        let reserved = body.reservation();
+        // Room for two bodies once the first one's arrived bytes are reported.
+        let ledger = Ledger::new(solo(), budget(2 * reserved + 1_000)).expect("no quota");
+        let first = ledger.admit(body).expect("fits");
+        // Read from the socket, not yet reported: counted twice for now.
+        receive(&ledger, 400_000);
+        assert_eq!(ledger.admit(body).err(), Some(Refused::Pending));
+        assert_eq!(
+            ledger.spend().refused,
+            None,
+            "waiting refuses nothing for good"
+        );
+        assert_eq!(ledger.admit_now(body).err(), Some(Refused::Budget));
+        assert_eq!(ledger.spend().refused, Some(Refused::Budget));
+        assert_eq!(
+            ledger.admit(Command::Stat(&article(1))).err(),
+            Some(Refused::Budget),
+            "nothing more is sent"
+        );
+        first
+            .finish(Outcome::Complete { bytes: 640_000 })
+            .expect("within the reservation");
+        assert_eq!(ledger.spend().owed, 0);
+    }
+
+    #[test]
+    fn a_shrunk_reservation_frees_only_what_cannot_arrive() {
+        let ledger = Ledger::new(solo(), budget(100 * MB)).expect("no quota");
+        let mut quit = ledger.admit(Command::Quit(16)).expect("fits");
+        assert_eq!(ledger.spend().owed, 16 * QUIT_MAX_BYTES);
+        quit.shrink(Command::Quit(4));
+        assert_eq!(ledger.spend().owed, 4 * QUIT_MAX_BYTES);
+        quit.shrink(Command::Quit(8));
+        assert_eq!(ledger.spend().owed, 4 * QUIT_MAX_BYTES, "it never grows");
+        receive(&ledger, 30);
+        quit.arrived(30).expect("within the reservation");
+        quit.shrink(Command::Quit(0));
+        assert_eq!(ledger.spend().owed, 0, "never below what arrived");
+        quit.finish(Outcome::Complete { bytes: 30 })
+            .expect("within the reservation");
+        let spend = ledger.spend();
+        assert_eq!((spend.received, spend.owed, spend.open), (30, 0, 0));
     }
 
     #[test]

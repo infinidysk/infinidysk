@@ -304,6 +304,77 @@ async fn a_used_up_budget_stops_sending_and_every_request_still_ends() {
     assert!(diagnostic.finish().await.is_clean());
 }
 
+#[tokio::test]
+async fn a_budget_that_would_hold_back_a_measured_request_fails_the_window() {
+    let s = setup(3, 2, None).await;
+    let body = {
+        let again = Arc::new(Workload::new(Arc::clone(&s.corpus), 1025));
+        let cursor = again.cursor();
+        Command::Body(cursor.next_body().article).reservation()
+    };
+    let quit = Command::Quit(1).reservation();
+    // (measuring, a reply in flight that can still report): whether the budget waits.
+    for (measuring, in_flight, waits) in [
+        (false, true, true),
+        (true, true, false),
+        (false, false, false),
+    ] {
+        // Room for one more body once bytes read but not yet reported are reconciled.
+        let ledger = Ledger::new(
+            account(&s.quota),
+            NonZeroU64::new(body + quit + quit / 2).expect("positive"),
+        )
+        .expect("no quota");
+        let (mut diagnostic, opening) = s.lease(&ledger, 2).await;
+        // Bytes a socket read for a reply in flight that has not reported them yet;
+        // a run's open QUIT reservation stands in for that reply.
+        let reply = ledger.admit(Command::Quit(1)).expect("fits");
+        let meter = ledger.meter();
+        meter.set_used(meter.used() + quit);
+        s.quota.set_used(s.quota.used() + quit);
+        let cursor = s.workload.cursor();
+        let mut flight = Flight {
+            ledger: &ledger,
+            cursor: &cursor,
+            tickets: HashMap::new(),
+            owed: vec![0; opening.tested],
+            held: None,
+            depth: opening.depth,
+            permits_limited: false,
+            articles: 0,
+            measuring,
+        };
+        let mut reply = Some(reply);
+        if in_flight {
+            flight
+                .tickets
+                .extend(reply.take().map(|t| (u64::MAX, (t, 0))));
+        }
+        let filled = flight.fill(&mut diagnostic);
+        if waits {
+            // The warm-up may wait: the reply reports its bytes when it ends.
+            assert!(filled.is_ok(), "{filled:?}");
+            assert!(flight.held.is_some());
+            assert_eq!(ledger.spend().refused, None);
+        } else {
+            // In the window a wait would lower the measured depth, and without a reply
+            // in flight it would never end.
+            match filled {
+                Err(Halt::Fail(problem)) => assert_eq!(problem.reason, Reason::Budget),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(ledger.spend().refused, Some(Refused::Budget));
+        }
+        assert_eq!(s.server.body_commands(), 0, "nothing was sent");
+        let reply = reply
+            .or_else(|| flight.tickets.remove(&u64::MAX).map(|(t, _)| t))
+            .expect("one reply");
+        drop(flight);
+        reply.finish(Outcome::Unsent).expect("nothing arrived");
+        assert!(diagnostic.finish().await.is_clean());
+    }
+}
+
 #[test]
 fn the_queue_hold_keeps_trying_until_its_deadline() {
     let second = Duration::from_secs(1);
