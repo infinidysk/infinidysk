@@ -138,17 +138,29 @@ impl Notice {
             ),
             Some(E::ImportCompleted) => (
                 "Import completed",
-                "An import finished. Open History for details.".into(),
+                if count == 1 {
+                    "An import finished. Open History for details.".into()
+                } else {
+                    format!("{count} imports finished. Open History for details.")
+                },
                 Severity::Success,
             ),
             Some(E::ActionNeeded) => (
                 "Manual intervention required",
-                "A file needs attention. Open Health for details.".into(),
+                if count == 1 {
+                    "A file needs attention. Open Health for details.".into()
+                } else {
+                    format!("{count} files need attention. Open Health for details.")
+                },
                 Severity::Warning,
             ),
             Some(E::HealthRecovered) => (
                 "File recovered",
-                "A file that needed attention passed its health check.".into(),
+                if count == 1 {
+                    "A file that needed attention passed its health check.".into()
+                } else {
+                    format!("{count} files that needed attention passed their health checks.")
+                },
                 Severity::Success,
             ),
             Some(E::ProviderUnavailable) => (

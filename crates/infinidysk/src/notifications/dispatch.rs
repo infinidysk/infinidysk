@@ -20,7 +20,8 @@ use crate::config::{NotificationDestination, NotificationEvent as Event};
 
 const CAPACITY: usize = 256;
 const COLLECT: Duration = Duration::from_secs(30);
-const RETRIES: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(10)];
+// Give a brief network outage time to clear before the final attempt.
+const RETRIES: [Duration; 2] = [Duration::from_secs(2), Duration::from_mins(1)];
 /// How long one notification may keep retrying. Service pacing is not capped by it.
 const MAX_WAIT: Duration = Duration::from_mins(5);
 const QUOTA_FALLBACK_PAUSE: Duration = Duration::from_hours(1);
@@ -150,6 +151,26 @@ impl Gates {
             .or_else(|| self.service.refusal())
     }
 
+    /// Pushover can reject a user key while the application still works. A manual
+    /// test can verify a repair on the service side. Never bypass application
+    /// quotas, cooldowns or a deleted Discord webhook (which shares one gate).
+    fn test_refusal(&self) -> Option<&'static str> {
+        self.service.refusal()
+    }
+
+    fn record_test(&self, outcome: Outcome, min_retry: Duration) {
+        self.record(outcome, min_retry);
+        if matches!(outcome, Outcome::Accepted | Outcome::AcceptedWait { .. })
+            && !Arc::ptr_eq(&self.credentials, &self.service)
+        {
+            *self
+                .credentials
+                .paused
+                .write()
+                .unwrap_or_else(PoisonError::into_inner) = None;
+        }
+    }
+
     /// For producers: never waits on a lock.
     fn admits(&self) -> bool {
         let now = Instant::now();
@@ -203,7 +224,14 @@ impl Gates {
         if wait.is_zero() {
             return;
         }
-        match now.checked_add(wait.min(MAX_QUOTA_PAUSE)) {
+        // Do not hold a queue of stale alerts beyond the retry window.
+        if wait > MAX_WAIT {
+            return self.service.pause(
+                Pause::from_resume(Resume::After(wait), jiff::Timestamp::now(), now),
+                LIMITED,
+            );
+        }
+        match now.checked_add(wait) {
             Some(at) => {
                 let mut ready_at = self.service.ready_at();
                 *ready_at = Some(ready_at.map_or(at, |ready| ready.max(at)));
@@ -577,14 +605,14 @@ impl Notifications {
         let Ok(_turn) = gates.service.turn.try_lock() else {
             return Err(gates.refusal().unwrap_or(BUSY));
         };
-        if let Some(refusal) = gates.refusal() {
+        if let Some(refusal) = gates.test_refusal() {
             return Err(refusal);
         }
         let outcome = tokio::select! {
             () = self.cancel.cancelled() => return Err("Notification delivery stopped."),
             outcome = self.delivery.test(destination) => outcome?,
         };
-        gates.record(outcome, destination.service.min_retry());
+        gates.record_test(outcome, destination.service.min_retry());
         match outcome {
             Outcome::Accepted | Outcome::AcceptedWait { .. } => Ok(()),
             Outcome::Retry { reason, .. }
@@ -601,6 +629,45 @@ struct Worker {
     status: Arc<Progress>,
     /// Cancelled when an edit replaces these settings.
     retire: CancellationToken,
+}
+
+/// Group consecutive events already waiting for this receiver. Never wait to fill
+/// a batch or combine opposite transitions. Keep the first other event for later.
+fn batch(
+    rx: &mut mpsc::Receiver<(Event, Uuid)>,
+    pending: &mut Option<(Event, Uuid)>,
+    recent: &mut VecDeque<Uuid>,
+    event: Event,
+) -> usize {
+    if !matches!(
+        event,
+        Event::ActionNeeded | Event::HealthRecovered | Event::ImportCompleted
+    ) {
+        return 1;
+    }
+    let mut count = 1;
+    for _ in 1..CAPACITY {
+        let Ok((next, id)) = rx.try_recv() else { break };
+        if next != event {
+            *pending = Some((next, id));
+            break;
+        }
+        if event != Event::ImportCompleted || new_job(recent, id) {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn new_job(recent: &mut VecDeque<Uuid>, id: Uuid) -> bool {
+    if recent.contains(&id) {
+        return false;
+    }
+    if recent.len() == CAPACITY {
+        recent.pop_front();
+    }
+    recent.push_back(id);
+    true
 }
 
 impl Worker {
@@ -621,6 +688,7 @@ impl Worker {
         let gates = &self.status.gates;
         let mut failures = HashSet::new();
         let mut recent = VecDeque::new();
+        let mut pending = None;
         let mut flush = Instant::now();
         let mut reported = 0;
         let mut warn_after = Instant::now();
@@ -629,7 +697,7 @@ impl Worker {
                 biased;
                 () = self.retire.cancelled() => {
                     rx.close();
-                    let mut queued = failures.len();
+                    let mut queued = failures.len() + usize::from(pending.is_some());
                     while rx.try_recv().is_ok() {
                         queued += 1;
                     }
@@ -641,7 +709,12 @@ impl Worker {
                     failures.clear();
                     (Event::ImportFailed, n)
                 }
-                msg = rx.recv() => {
+                msg = async {
+                    match pending.take() {
+                        Some(message) => Some(message),
+                        None => rx.recv().await,
+                    }
+                } => {
                     let Some((event, id)) = msg else { return };
                     // Another worker or a test may have paused these settings.
                     if gates.paused().is_some() {
@@ -650,10 +723,8 @@ impl Worker {
                     }
                     // A committed job only ever has one outcome. Health and provider
                     // transitions can recur for the same id after a recovery.
-                    if matches!(event, Event::ImportFailed | Event::ImportCompleted) {
-                        if recent.contains(&id) { continue; }
-                        if recent.len() == CAPACITY { recent.pop_front(); }
-                        recent.push_back(id);
+                    if matches!(event, Event::ImportFailed | Event::ImportCompleted) && !new_job(&mut recent, id) {
+                        continue;
                     }
                     if event == Event::ImportFailed {
                         if failures.is_empty() { flush = Instant::now() + COLLECT; }
@@ -661,7 +732,7 @@ impl Worker {
                         if failures.len() == CAPACITY { flush = Instant::now(); }
                         continue;
                     }
-                    (event, 1)
+                    (event, batch(&mut rx, &mut pending, &mut recent, event))
                 }
             };
             let overflow = self.status.overflow.load(Ordering::Relaxed);
@@ -690,7 +761,8 @@ impl Worker {
         let mut delays = RETRIES.into_iter();
         let min_retry = self.settings.service.min_retry();
         let mut first: Option<(Instant, Arc<Notice>)> = None;
-        // Spread retries from different destinations without another RNG dependency.
+        // ponytail: a fixed 0–255 ms offset spreads a small set of destinations.
+        // Draw fresh jitter per retry if synchronized retries become a problem.
         let jitter = Duration::from_millis(u64::from(self.settings.id.as_bytes()[15]));
         loop {
             // The first attempt waits out any pacing. Retries keep within the budget.
@@ -750,8 +822,8 @@ impl Worker {
                 let mut status = self.status.last();
                 status.last_attempt_ms = Some(now_ms());
                 status.sending = true;
-                self.status.set_retry(None);
             }
+            self.status.set_retry(None);
             let result = attempt(Arc::clone(notice)).await;
             drop(permit);
             gates.record(result, min_retry);
@@ -1062,6 +1134,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_health_burst_preserves_counts_and_transition_order() {
+        let (tx, mut responses) = mpsc::channel(4);
+        let url = serve(Router::new().route(
+            "/",
+            post(move |body: String| async move {
+                tx.send(serde_json::from_str::<serde_json::Value>(&body).unwrap())
+                    .await
+                    .unwrap();
+                StatusCode::NO_CONTENT
+            }),
+        ))
+        .await;
+        let app = Notifications::new(CancellationToken::new());
+        let mut d = hook(url);
+        d.events
+            .extend([Event::HealthRecovered, Event::ImportCompleted]);
+        app.configure(&[d]);
+        for _ in 0..200 {
+            app.emit(Event::ActionNeeded, Uuid::new_v4());
+        }
+        app.emit(Event::HealthRecovered, Uuid::new_v4());
+        let id = Uuid::new_v4();
+        for job in [id, id, Uuid::new_v4()] {
+            app.emit(Event::ImportCompleted, job);
+        }
+        for (event, count) in [
+            ("health.action_needed", 200),
+            ("health.recovered", 1),
+            ("queue.import.completed", 2),
+        ] {
+            let body = timeout(Duration::from_secs(2), responses.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(body["event"], event);
+            assert_eq!(body["data"]["count"], count);
+            if count > 1 {
+                assert!(
+                    body["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&count.to_string())
+                );
+            }
+        }
+        assert_eq!(app.status().dropped, 0);
+        app.configure(&[]);
+    }
+
+    #[tokio::test]
     async fn failures_are_coalesced_by_job_and_retries_keep_the_same_body() {
         let (tx, mut received) = mpsc::channel(4);
         let url = serve(Router::new().route(
@@ -1132,7 +1254,7 @@ mod tests {
         );
         assert_eq!(
             retry_delay(RETRIES[1], jitter, min_retry, None),
-            Duration::from_millis(10_120)
+            Duration::from_millis(60_120)
         );
         assert_eq!(
             retry_delay(RETRIES[0], jitter, Duration::ZERO, None),
@@ -1369,7 +1491,7 @@ mod tests {
         tx.send((Event::ActionNeeded, Uuid::new_v4()))
             .await
             .unwrap();
-        tx.send((Event::ActionNeeded, Uuid::new_v4()))
+        tx.send((Event::HealthRecovered, Uuid::new_v4()))
             .await
             .unwrap();
         tokio::task::yield_now().await;
@@ -1509,10 +1631,12 @@ mod tests {
         });
 
         let origin = Instant::now();
-        for _ in 0..3 {
-            tx.send((Event::ActionNeeded, Uuid::new_v4()))
-                .await
-                .unwrap();
+        for event in [
+            Event::ActionNeeded,
+            Event::HealthRecovered,
+            Event::ActionNeeded,
+        ] {
+            tx.send((event, Uuid::new_v4())).await.unwrap();
         }
         drop(tx);
         join(task).await;
@@ -1523,13 +1647,16 @@ mod tests {
             .iter()
             .map(|at| at.duration_since(origin).as_secs())
             .collect();
-        // The first message retries once within its budget. Retry-After: 600 outlasts
-        // the second message's budget, but the third still waits the full 600 s.
-        assert_eq!(offsets, [0, 300, 600, 1200]);
-        // The second message was attempted before its budget ran out.
-        assert_eq!(status.snapshot().dropped, 0);
-        assert_eq!(status.snapshot().error, None);
+        // The second event sees a long pause. Drop the queued third event
+        // instead of delivering it ten minutes late.
+        assert_eq!(offsets, [0, 300, 600]);
+        assert_eq!(status.snapshot().dropped, 1);
         assert_eq!(status.snapshot().retry_at_ms, None);
+        assert_eq!(status.snapshot().paused_reason, Some(LIMITED));
+        tokio::time::advance(Duration::from_secs(599)).await;
+        assert!(!status.gates.admits());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(status.gates.admits());
     }
 
     #[tokio::test]
@@ -1577,14 +1704,8 @@ mod tests {
             ..draft.clone()
         }]);
         app.emit(Event::ActionNeeded, Uuid::new_v4());
-        let gates = app.gates(&draft.service);
-        timeout(Duration::from_secs(5), async {
-            while gates.service.turn.try_lock().is_ok() {
-                sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the worker takes the turn and waits out the cooldown");
+        assert_eq!(app.status().destinations[0].paused_reason, Some(LIMITED));
+        assert_eq!(app.status().destinations[0].dropped, 1);
         assert_eq!(hits.load(Ordering::SeqCst), 2, "the worker has not sent");
         assert_eq!(app.test(&draft).await, Err(LIMITED));
         // A changed secret is a different service and can be tested.
@@ -1645,10 +1766,14 @@ mod tests {
                 .await;
         });
 
-        for _ in 0..5 {
-            tx.send((Event::ActionNeeded, Uuid::new_v4()))
-                .await
-                .unwrap();
+        for event in [
+            Event::ActionNeeded,
+            Event::HealthRecovered,
+            Event::ActionNeeded,
+            Event::HealthRecovered,
+            Event::ActionNeeded,
+        ] {
+            tx.send((event, Uuid::new_v4())).await.unwrap();
         }
         drop(tx);
         join(task).await;
@@ -1706,10 +1831,12 @@ mod tests {
         });
 
         let origin = Instant::now();
-        for _ in 0..3 {
-            tx.send((Event::ImportCompleted, Uuid::new_v4()))
-                .await
-                .unwrap();
+        for event in [
+            Event::ImportCompleted,
+            Event::HealthRecovered,
+            Event::ImportCompleted,
+        ] {
+            tx.send((event, Uuid::new_v4())).await.unwrap();
         }
         drop(tx);
         join(task).await;
@@ -1831,6 +1958,37 @@ mod tests {
         tokio::time::advance(Duration::from_hours(1)).await;
         assert_eq!(reasons(), [Some(rejected), None]);
         app.configure(&[]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_confirmed_pushover_test_can_end_a_user_pause() {
+        let app = Notifications::new(CancellationToken::new());
+        let gates = app.gates(&pushover_destination().service);
+        let rejected = Outcome::Paused {
+            resume: Resume::OnChange,
+            reason: "rejected",
+        };
+        gates.record(rejected, Duration::ZERO);
+        assert!(!gates.admits());
+        assert_eq!(gates.test_refusal(), None);
+        gates.record_test(
+            Outcome::Retry {
+                after: None,
+                reason: "timeout",
+            },
+            Duration::from_secs(5),
+        );
+        assert_eq!(gates.test_refusal(), Some(LIMITED));
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(!gates.admits());
+        assert_eq!(gates.test_refusal(), None);
+        gates.record_test(Outcome::Accepted, Duration::ZERO);
+        assert!(gates.admits());
+        let discord = app.gates(&Destination::Discord {
+            url: "https://discord.com/api/webhooks/1/tok".into(),
+        });
+        discord.record(rejected, Duration::ZERO);
+        assert_eq!(discord.test_refusal(), Some(REJECTED));
     }
 
     #[tokio::test(start_paused = true)]

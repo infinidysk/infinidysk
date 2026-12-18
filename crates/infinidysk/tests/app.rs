@@ -1152,7 +1152,11 @@ async fn notification_tests_respect_environment_locked_destinations() {
     assert_eq!(code, "HTTP/1.1 200 OK");
     assert_eq!(serde_json::from_str::<Value>(&result).unwrap()["ok"], true);
     cancel.cancel();
-    server.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     receiver.abort();
 }
 
