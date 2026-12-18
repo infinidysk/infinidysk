@@ -1,4 +1,4 @@
-// The notification destination draft rules. Pure, so Node runs them as they are: `npm test`.
+// Notification destination and delivery rules. Pure, so Node runs them as they are: `npm test`.
 import type { Schemas } from "./api/client";
 
 export type Destination = Schemas["NotificationDestination"];
@@ -7,6 +7,11 @@ export type Kind = Service["kind"];
 export type NotificationEvent = Schemas["NotificationEvent"];
 /** A text field of a service. `topic_id` is a number, and `kind` is not a field. */
 export type TextField = "url" | "token" | "chat_id" | "topic" | "user_key" | "secret";
+
+/** A destination ID can outlive its receiver. Only pair a report with the settings it describes. */
+export function currentReport(report: Schemas["NotificationReport"] | undefined, revision: string | undefined) {
+  return report?.revision === revision ? report : undefined;
+}
 
 /** The server sends this in place of stored values: `MASK` in `settings.ts`, repeated so Node runs this file alone. */
 const MASK = "********";

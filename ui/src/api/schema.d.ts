@@ -3972,6 +3972,13 @@ export interface components {
         };
         /** @enum {string} */
         NotificationEvent: "queue.import.failed" | "queue.import.completed" | "health.action_needed" | "health.recovered" | "provider.unavailable" | "provider.recovered";
+        NotificationReport: components["schemas"]["NotificationStatus"] & {
+            /**
+             * Format: uuid
+             * @description Match this to the settings revision before displaying results beside a destination.
+             */
+            revision: string;
+        };
         NotificationStatus: {
             destinations: components["schemas"]["DestinationStatus"][];
             /** Format: int64 */
@@ -8262,7 +8269,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["NotificationStatus"];
+                    "application/json": components["schemas"]["NotificationReport"];
                 };
             };
         };

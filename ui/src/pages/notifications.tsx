@@ -11,6 +11,7 @@ import {
   allowsPrivate,
   blankDestination,
   complete,
+  currentReport,
   type Destination,
   entered,
   events,
@@ -178,6 +179,7 @@ export function Notifications({
   onDirtyChange: (dirty: boolean) => void;
 }) {
   const { t } = useTranslation();
+  const client = useQueryClient();
   const settings = useSettings();
   const save = usePatchSettings();
   const [editing, setEditing] = useState<{ initial: Destination; saved?: Destination; revision: string } | null>(null);
@@ -191,6 +193,14 @@ export function Notifications({
     refetchInterval: 5000,
   });
 
+  const report = currentReport(deliveries.data, settings.data?.revision);
+  const mismatch = !!deliveries.data && !report;
+  // Another session can replace a receiver. Retry a failed refresh on the next
+  // successful status poll, even when the report itself has not changed.
+  useEffect(() => {
+    if (mismatch) void client.invalidateQueries({ queryKey: ["settings"] }, { cancelRefetch: false });
+  }, [client, mismatch, deliveries.dataUpdatedAt]);
+
   if (!settings.data)
     return (
       <SettingsSection title={title} description={description}>
@@ -203,8 +213,8 @@ export function Notifications({
   const list = view.settings.notification_destinations;
   const saved = editing?.saved;
   const stale = editing !== null && editing.revision !== view.revision;
-  const statusOf = (id: string | undefined) => deliveries.data?.destinations.find((s) => s.id === id);
-  const dropped = deliveries.data?.dropped ?? 0;
+  const statusOf = (id: string | undefined) => report?.destinations.find((s) => s.id === id);
+  const dropped = report?.dropped ?? 0;
   // Only the list, on the revision it was read at: a stale page must not revert another setting saved elsewhere.
   const store = (next: Destination[], after?: () => void) =>
     save.mutate({ revision: view.revision, changes: { notification_destinations: next } }, { onSuccess: after });
@@ -263,7 +273,7 @@ export function Notifications({
                 <div className="text-muted-foreground text-xs">
                   {d.events.length === 0 ? t("notifications.events_none") : t("notifications.events", { count: d.events.length })}
                 </div>
-                {d.enabled && <Summary delivery={statusOf(d.id)} />}
+                {d.enabled && !mismatch && <Summary delivery={statusOf(d.id)} />}
               </div>
               <div className="flex shrink-0 items-center gap-2">
                 <Switch
@@ -309,7 +319,7 @@ export function Notifications({
         locked={locked}
         stale={stale}
         revision={view.revision}
-        delivery={statusOf(saved?.id)}
+        delivery={stale ? undefined : statusOf(saved?.id)}
         error={editing ? save.error : null}
         submitted={save.variables?.changes.notification_destinations?.find((d) => d.id === editing?.initial.id)}
         saving={save.isPending}
@@ -549,7 +559,7 @@ function DestinationSheet({
               <Paused reason={delivery.paused_reason} saved />
             </p>
           )}
-          {saved && (
+          {saved && !stale && (
             <FieldGroup title={t("notifications.sheet.delivery")}>
               <DeliveryDetails delivery={delivery} />
             </FieldGroup>

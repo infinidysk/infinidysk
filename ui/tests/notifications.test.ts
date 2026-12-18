@@ -14,6 +14,18 @@ const savedGotify: n.Destination = {
   service: { kind: "gotify", url: MASK, token: MASK },
 };
 
+test("a replacement receiver's results stay hidden until its settings revision loads", () => {
+  const report = {
+    revision: "new",
+    destinations: [{ id: savedGotify.id, last_success_ms: 123, dropped: 2, sending: false }],
+    dropped: 2,
+  };
+  assert.equal(n.currentReport(report, "old"), undefined);
+  assert.equal(n.currentReport(report, undefined), undefined);
+  assert.equal(n.currentReport(undefined, "new"), undefined);
+  assert.equal(n.currentReport(report, "new"), report);
+});
+
 test("a new destination sends every event except routine completions", () => {
   assert.deepEqual(n.blankDestination("x").events, ["queue.import.failed", "health.action_needed", "provider.unavailable", "provider.recovered"]);
 });

@@ -11,11 +11,25 @@ use super::{Admin, ApiError, Fail};
 use crate::config::NotificationDestination;
 use crate::notifications::NotificationStatus;
 
+#[derive(Serialize, ToSchema)]
+pub(super) struct NotificationReport {
+    /// Match this to the settings revision before displaying results beside a destination.
+    revision: Uuid,
+    #[serde(flatten)]
+    status: NotificationStatus,
+}
+
 /// Delivery results and overflow since startup. No credentials or response bodies.
 #[utoipa::path(get, path = "/api/v1/notifications", tag = "notifications",
-    responses((status = 200, body = NotificationStatus)))]
-pub(super) async fn get_notifications(State(admin): State<Arc<Admin>>) -> Json<NotificationStatus> {
-    Json(admin.live.notifications.status())
+    responses((status = 200, body = NotificationReport)))]
+pub(super) async fn get_notifications(State(admin): State<Arc<Admin>>) -> Json<NotificationReport> {
+    // Settings writes replace the routes under the config write lock. Keep the
+    // read guard until both the revision and the route snapshot are captured.
+    let store = admin.config.read().await;
+    Json(NotificationReport {
+        revision: store.revision(),
+        status: admin.live.notifications.status(),
+    })
 }
 
 #[derive(Deserialize, ToSchema)]

@@ -1235,6 +1235,7 @@ async fn notification_test_restores_a_saved_signature_only_for_the_original_rece
     assert_eq!(call("POST", test, &draft, ok).await["ok"], true);
     assert_eq!(received.load(Ordering::Relaxed), 1);
     let report = call("GET", "/api/v1/notifications", &Value::Null, ok).await;
+    assert_eq!(report["revision"], saved["revision"]);
     assert_eq!(report["destinations"][0]["id"], d["id"]);
     assert!(report["destinations"][0]["last_attempt_ms"].is_null());
 
@@ -1259,8 +1260,12 @@ async fn notification_test_restores_a_saved_signature_only_for_the_original_rece
     moved["service"]["secret"] = json!("");
     let patch =
         json!({"revision": kept["revision"], "changes": {"notification_destinations": [moved]}});
-    call("PATCH", settings, &patch, ok).await;
+    let updated = call("PATCH", settings, &patch, ok).await;
     assert_eq!(stored().await[0]["service"], moved["service"]);
+    let current = call("GET", "/api/v1/notifications", &Value::Null, ok).await;
+    assert_eq!(current["destinations"][0]["id"], d["id"]);
+    assert_ne!(current["revision"], report["revision"]);
+    assert_eq!(current["revision"], updated["revision"]);
 
     // An explicit empty list still removes them.
     old["notification_destinations"] = json!([]);
