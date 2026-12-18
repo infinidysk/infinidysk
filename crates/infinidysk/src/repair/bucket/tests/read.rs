@@ -3,7 +3,6 @@
 use infinidysk_core::repair::Omitted;
 use infinidysk_db::repair_bucket::{Binding, Mode, Object};
 use infinidysk_nntp::{Body, Client, Error, RepairKey, Workload};
-use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::repair::bucket::format::Envelope;
@@ -23,7 +22,6 @@ struct Remote {
     omitted: Option<Omitted>,
     client: Client,
     repairs: Arc<Repairs>,
-    cancel: CancellationToken,
 }
 
 impl Remote {
@@ -107,7 +105,6 @@ impl Remote {
             omitted,
             client,
             repairs,
-            cancel: CancellationToken::new(),
         };
         remote.attach(binding);
         remote
@@ -115,13 +112,10 @@ impl Remote {
 
     /// Fresh bucket reads for `binding`, as activation attaches them.
     fn attach(&self, binding: Binding) -> Arc<Reads> {
-        let reads = Arc::new(Reads::new(
-            binding,
-            self.bucket.clone(),
-            self.cancel.clone(),
-        ));
-        self.repairs.set_bucket_reads(Some(Arc::clone(&reads)));
-        reads
+        self.repairs
+            .bucket()
+            .publish(Some((binding, self.bucket.clone(), None)));
+        Arc::clone(&self.repairs.bucket_session().unwrap().reads)
     }
 
     async fn read(&self) -> Result<Option<Body>, Error> {
@@ -146,6 +140,7 @@ impl Remote {
     }
 
     async fn close(self) {
+        drop(self.repairs.lifecycle.lock().await);
         drop(self.client);
         drop(self.repairs);
         self.f.close().await;
@@ -176,10 +171,20 @@ async fn waiting_readers_share_one_verified_get_of_a_bucket_only_repair() {
         Ok(None)
     ));
     assert_eq!(r.gets(), 1);
+    // Once a verified refill is durable, the same request needs no second GET.
+    drop(r.repairs.lifecycle.lock().await);
+    assert!(
+        r.f.db
+            .patch_copy(r.f.patch.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .on_disk
+    );
     *lock(&r.server.fake.delay) = Duration::ZERO;
     let body = r.client.body(ID, Workload::Stream, None).await.unwrap();
     assert_eq!(body.data.as_ref(), DATA);
-    assert_eq!(r.gets(), 2);
+    assert_eq!(r.gets(), 1);
     r.close().await;
 }
 
@@ -212,7 +217,7 @@ async fn a_good_local_copy_wins_and_a_damaged_one_falls_back_to_the_bucket() {
 async fn a_bucket_copy_that_cannot_be_read_is_unavailable_never_missing() {
     let r = Remote::new(false, false).await;
     // No reads: the settings are off, or keys are missing.
-    r.repairs.set_bucket_reads(None);
+    r.repairs.bucket().publish(None);
     assert!(matches!(r.read().await, Err(Error::RepairUnavailable)));
     // Health must not see a provider miss in place of the repair.
     assert!(matches!(
@@ -237,8 +242,14 @@ async fn a_bucket_copy_that_cannot_be_read_is_unavailable_never_missing() {
     assert!(matches!(r.read().await, Err(Error::RepairUnavailable)));
     assert!(matches!(r.read().await, Err(Error::RepairUnavailable)));
     assert_eq!(r.gets(), 1, "no request during the pause");
+    let reads = Arc::clone(&r.repairs.bucket_session().unwrap().reads);
+    assert!(reads.problem().is_some());
     tokio::time::sleep(Duration::from_millis(1100)).await;
+    // Playback must not wait for a writer or queue refills behind it.
+    let busy = r.repairs.lifecycle.lock().await;
     served(r.read().await);
+    drop(busy);
+    assert!(reads.problem().is_none());
     assert_eq!(r.gets(), 2);
     let copy = r.f.db.patch_copy(r.f.patch.id).await.unwrap().unwrap();
     assert_eq!((copy.on_disk, copy.error), (false, None));
@@ -299,7 +310,17 @@ async fn a_copy_is_lost_only_after_a_repeat_and_a_good_marker() {
         assert_eq!(copy.error, None);
 
         lock(&r.server.fake.objects).insert(marker, saved);
-        r.attach(r.binding.clone());
+        let binding = if corrupt {
+            r.f.db
+                .revise_repair_bucket(&r.binding, Mode::Paused)
+                .await
+                .unwrap()
+                .unwrap()
+        } else {
+            r.binding.clone()
+        };
+        r.attach(binding);
+        let before_loss = infinidysk_db::now_ms();
         assert!(matches!(r.read().await, Err(Error::DamagedRepair(0))));
         assert_eq!(r.gets(), before + 4);
         let copy = r.f.db.patch_copy(r.f.patch.id).await.unwrap().unwrap();
@@ -312,6 +333,7 @@ async fn a_copy_is_lost_only_after_a_repeat_and_a_good_marker() {
             ),
             "the reference stays"
         );
+        assert!(copy.retry_at.unwrap() >= before_loss + 3_600_000);
         // The recorded loss is not asked again until its retry time.
         assert!(matches!(r.read().await, Err(Error::DamagedRepair(0))));
         assert_eq!(r.gets(), before + 4);
@@ -334,7 +356,7 @@ async fn abandoned_and_cancelled_reads_stop_their_transfer() {
     let started = Instant::now();
     let cancel = async {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        r.cancel.cancel();
+        r.repairs.bucket().publish(None);
     };
     let (read, ()) = tokio::join!(r.read(), cancel);
     assert!(matches!(read, Err(Error::RepairUnavailable)));

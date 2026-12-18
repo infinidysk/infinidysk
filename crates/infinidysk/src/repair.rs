@@ -82,8 +82,6 @@ pub struct Repairs {
     poll_gate: tokio::sync::Mutex<()>,
     /// The bucket connection; does nothing without the `par2-bucket` experiment.
     bucket: Arc<bucket::Runtime>,
-    /// Bucket reads of the current binding revision; none while the bucket cannot be read.
-    bucket_reads: Mutex<Option<Arc<bucket::read::Reads>>>,
 }
 
 /// Install once per client; publishers must retain this same service/store owner.
@@ -134,7 +132,6 @@ fn install_with(
         #[cfg(test)]
         poll_gate: tokio::sync::Mutex::new(()),
         bucket,
-        bucket_reads: Mutex::new(None),
     });
     client.set_repairs(Box::new({
         let repairs = Arc::clone(&repairs);
@@ -243,37 +240,20 @@ impl Repairs {
         opened.as_ref().expect("opened above").limited(capacity)
     }
 
-    /// Attaches the bucket reads of the current binding revision, or `None` while the
-    /// bucket cannot be read. Cancelling a replaced value's token is the caller's job.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "bucket activation of #2236 lands later")
-    )]
-    pub(crate) fn set_bucket_reads(&self, reads: Option<Arc<bucket::read::Reads>>) {
-        *self
-            .bucket_reads
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = reads;
-    }
-
     /// After every local copy failed: the bucket copies of the same candidates. A copy
     /// the bucket cannot answer for now gives [`Error::RepairUnavailable`], never the local
     /// failure, so no caller takes an outage for a missing repair. Holds no local permit.
     async fn read_bucket(
         &self,
-        patches: Vec<Patch>,
+        patches: &[Patch],
         local: Error,
     ) -> Result<(Body, Patch, Arc<bucket::read::Reads>), Error> {
         use bucket::read::Failure;
         let deadline = tokio::time::Instant::now() + bucket::Lane::Playback.total();
-        let reads = self
-            .bucket_reads
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let session = self.bucket_session();
         let mut unavailable = false;
-        // Equivalent copies often name the same object: one answer serves them all.
-        let mut tried: Vec<(String, Failure)> = Vec::new();
+        let mut tried = HashMap::new();
+        let mut lost = Vec::new();
         for patch in patches {
             let copy = self
                 .db
@@ -284,24 +264,35 @@ impl Repairs {
             let Some(copy) = copy.filter(|copy| !copy.on_disk || copy.verified_at.is_some()) else {
                 continue;
             };
-            let Some(reads) = &reads else {
+            let Some(session) = &session else {
                 unavailable = true;
                 continue;
             };
-            let failure = match tried.iter().find(|(key, _)| *key == copy.object.key) {
-                Some((_, failure)) => {
-                    reads.record_loss(&self.db, &patch, *failure).await;
-                    *failure
-                }
-                None => match reads.read(&self.db, &patch, &copy, deadline).await {
-                    Ok(body) => return Ok((body, patch, Arc::clone(reads))),
-                    Err(failure) => {
-                        tried.push((copy.object.key, failure));
-                        failure
+            match session.reads.read(patch, &copy, deadline, &mut tried).await {
+                Ok(body) => return Ok((body, patch.clone(), Arc::clone(&session.reads))),
+                Err(failure @ (Failure::Missing | Failure::Corrupt)) => {
+                    if !bucket::read::retry_later(&copy) {
+                        lost.push((patch.id, copy, failure));
                     }
-                },
-            };
-            unavailable |= !matches!(failure, Failure::Missing | Failure::Corrupt);
+                }
+                Err(_) => unavailable = true,
+            }
+        }
+        // Don't reset Health if another candidate might still work, or if the local
+        // store could not be inspected. A stale verdict is inconclusive too.
+        if !unavailable
+            && matches!(local, Error::DamagedRepair(_))
+            && let Some(session) = &session
+        {
+            for (id, copy, failure) in lost {
+                if !session
+                    .reads
+                    .record_loss(&self.db, id, &copy, failure)
+                    .await
+                {
+                    unavailable = true;
+                }
+            }
         }
         Err(if unavailable {
             Error::RepairUnavailable
@@ -445,7 +436,8 @@ impl Repairs {
             return Err(Error::Repair("committed article identities conflict"));
         }
         let repairs = Arc::clone(self);
-        let equivalent = patches.clone();
+        let equivalent = Arc::new(patches);
+        let patches = Arc::clone(&equivalent);
         let local = tokio::task::spawn_blocking(move || {
             // Keep admission inside the blocking task if its async caller is cancelled.
             let store = {
@@ -471,9 +463,9 @@ impl Repairs {
             };
             let mut failure = None;
             let mut consumed = 0;
-            for patch in patches {
-                match store.read_counted(&patch, &mut consumed) {
-                    Ok(body) => return Ok((body, patch, permit)),
+            for patch in patches.iter() {
+                match store.read_counted(patch, &mut consumed) {
+                    Ok(body) => return Ok((body, patch.clone(), permit)),
                     Err(
                         infinidysk_nntp::patch::Error::Integrity(_)
                         | infinidysk_nntp::patch::Error::Descriptor(_),
@@ -492,7 +484,7 @@ impl Repairs {
         let (body, selected, _permit, remote) = match local {
             Ok((body, selected, permit)) => (body, selected, Some(permit), None),
             Err(local) => {
-                let (body, selected, reads) = self.read_bucket(equivalent, local).await?;
+                let (body, selected, reads) = self.read_bucket(&equivalent, local).await?;
                 (body, selected, None, Some(reads))
             }
         };
@@ -502,10 +494,13 @@ impl Repairs {
             return Err(Error::Repair("committed article identities changed"));
         }
         // Bucket bytes are delivered only while the revision that read them is current.
-        if let Some(reads) = remote
-            && !reads.current(&self.db).await
-        {
-            return Err(Error::RepairUnavailable);
+        if let Some(reads) = remote {
+            if !reads.current(&self.db).await {
+                return Err(Error::RepairUnavailable);
+            }
+            if current.contains(&selected) {
+                reads.refill(self, selected, body.data.clone());
+            }
         }
         // Every current copy has the selected body, so a replaced copy still serves it.
         // Revocation of every copy still reports a miss.

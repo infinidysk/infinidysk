@@ -19,6 +19,8 @@ pub struct BucketStatus {
     connection: super::runtime::State,
     /// A marker read succeeded, but this connection has no tested write mode.
     needs_write_test: bool,
+    /// A read outage can coexist with a connected session and working pause controls.
+    read_problem: Option<Problem>,
     /// Since this client connected. Independent of the provider statistics window.
     transfers: Option<super::transport::Transfers>,
 }
@@ -27,6 +29,7 @@ fn status(repairs: &crate::repair::Repairs) -> BucketStatus {
     let session = repairs.bucket_session();
     BucketStatus {
         connection: repairs.bucket().state(),
+        read_problem: session.as_ref().and_then(|s| s.reads.problem()),
         needs_write_test: session.as_ref().is_some_and(|s| s.tested_mode.is_none()),
         transfers: session.map(|s| s.client.transfers()),
     }

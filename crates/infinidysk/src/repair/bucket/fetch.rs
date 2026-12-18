@@ -9,11 +9,12 @@
 use bytes::Bytes;
 use infinidysk_core::repair::Patch;
 use infinidysk_db::repair_bucket::PatchCopy;
-use infinidysk_nntp::MAX_DECODED_LEN;
 use tokio::time::Instant;
 
-use super::format::{Header, verify_patch};
-use super::{Key, Lane, OBJECT_MAX, Problem, Session};
+use super::{
+    Lane, Problem, Session,
+    read::{Failure, fetch_patch},
+};
 
 /// Why a repair could not be read from the bucket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -50,31 +51,16 @@ pub(crate) async fn patch(
     if copy.destination != session.binding.destination {
         return Err(Error::Elsewhere);
     }
-    if patch.source.range.len() > MAX_DECODED_LEN as u64 {
-        return Err(Error::Reference);
-    }
-    let header = Header::patch(patch).map_err(|_| Error::Reference)?;
-    let size = copy.object.encoded_bytes;
-    if copy.object.key != header.key(&copy.object.sha256)
-        || size != header.object_len()
-        || size > OBJECT_MAX
-    {
-        return Err(Error::Reference);
-    }
-    let key = Key::new(copy.object.key.clone()).ok_or(Error::Reference)?;
-    let object = tokio::select! {
+    tokio::select! {
         biased;
-        () = session.cancel.cancelled() => return Err(Error::Cancelled),
-        object = session.client.get(lane, &key, size, deadline) => object,
-    };
-    let object = match object {
-        Ok(Some(object)) => object,
-        Ok(None) => return Err(Error::Missing),
-        Err(Problem::TooLarge | Problem::Mismatch) => return Err(Error::Corrupt),
-        Err(problem) => return Err(Error::Bucket(problem)),
-    };
-    let payload = verify_patch(&object, patch, &copy.object.sha256)
-        .map_err(|_| Error::Corrupt)?
-        .len();
-    Ok(object.slice(object.len() - payload..))
+        () = session.cancel.cancelled() => Err(Error::Cancelled),
+        result = fetch_patch(&session.client, lane, patch, &copy.object, deadline) => match result {
+            Ok(body) => Ok(body.data),
+            Err(Failure::Reference) => Err(Error::Reference),
+            Err(Failure::Missing) => Err(Error::Missing),
+            Err(Failure::Corrupt) => Err(Error::Corrupt),
+            Err(Failure::Unavailable(Some(problem))) => Err(Error::Bucket(problem)),
+            Err(Failure::Unavailable(None)) => Err(Error::Cancelled),
+        }
+    }
 }

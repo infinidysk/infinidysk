@@ -139,6 +139,7 @@ pub(crate) struct Marker {
 /// Why a bucket request failed, without any text from the service.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
+#[schema(as = BucketProblem)]
 pub enum Problem {
     #[error("The settings are incomplete or not valid.")]
     Settings,

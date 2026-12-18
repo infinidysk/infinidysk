@@ -372,15 +372,27 @@ async fn copies_follow_the_binding_and_refuse_stale_writes() {
             [] as [infinidysk_db::repair_bucket::CopyWork; 0]
         );
 
-        // A lost bucket-only object keeps its reference for loss handling.
+        // Only one observer of a loss starts a Health recheck. The reference stays.
         assert!(
-            db.fail_patch_copy(&active, repair.id, "missing", 60, true)
+            !db.record_patch_loss(&stale, repair.id, &copy, "missing", 60)
                 .await
                 .unwrap()
         );
+        let before = db.health(f.file.id).await.unwrap().unwrap().1;
+        for changed in [true, false] {
+            assert_eq!(
+                db.record_patch_loss(&active, repair.id, &copy, "missing", 60)
+                    .await
+                    .unwrap(),
+                changed
+            );
+            let after = db.health(f.file.id).await.unwrap().unwrap().1;
+            assert_eq!(after.repair_request, before.repair_request + 1);
+        }
         let copy = db.patch_copy(repair.id).await.unwrap().unwrap();
         assert_eq!((copy.on_disk, copy.verified_at), (false, Some(40)));
 
+        assert!(!db.record_patch_refill(&stale, repair.id, 61).await.unwrap());
         let coverage = db
             .bucket_patch_coverage(work.nzb, work.generation)
             .await
@@ -417,7 +429,16 @@ async fn copies_follow_the_binding_and_refuse_stale_writes() {
             db.detach_repair_bucket(&active).await.unwrap(),
             Detach::BucketOnly(1)
         );
-        assert!(db.mark_patch_local(repair.id).await.unwrap());
+        assert!(
+            db.record_patch_refill(&active, repair.id, 62)
+                .await
+                .unwrap()
+        );
+        let healed = db.patch_copy(repair.id).await.unwrap().unwrap();
+        assert_eq!(
+            (healed.on_disk, healed.verified_at, healed.error),
+            (true, Some(62), None)
+        );
         // A moved catalog lost the local file. Startup restores the dependency
         // while this bucket is bound, but cannot recreate it after detaching.
         db.record_missing_local_patch(repair.id).await.unwrap();

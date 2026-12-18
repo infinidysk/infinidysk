@@ -122,6 +122,7 @@ macro_rules! reset_patch_items {
         )
     };
 }
+pub(super) use reset_patch_items;
 
 macro_rules! capture {
     ($executor:expr, $owner:expr) => {

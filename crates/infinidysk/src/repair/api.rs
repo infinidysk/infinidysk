@@ -150,7 +150,10 @@ pub async fn get_par2_status(
         && !coverage
             .issues
             .contains(&coverage::CoverageIssue::BucketOff)
-        && admin.repairs.bucket_session().is_none()
+        && admin
+            .repairs
+            .bucket_session()
+            .is_none_or(|session| session.reads.problem().is_some())
     {
         coverage
             .issues

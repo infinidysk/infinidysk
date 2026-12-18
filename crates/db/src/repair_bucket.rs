@@ -681,6 +681,78 @@ impl Db {
         Ok(changed > 0)
     }
 
+    /// A verified playback GET was stored durably with the original patch ID.
+    /// Keep the article local only while the same binding and live owner remain.
+    pub async fn record_patch_refill(
+        &self,
+        binding: &Binding,
+        id: PatchId,
+        verified_at: i64,
+    ) -> Result<bool, Error> {
+        let changed = on!(self, pool => sqlx::query(concat!(
+            "UPDATE repair_patch_copies SET on_disk = TRUE, verified_at = $4, attempts = 0, \
+             retry_at = NULL, error = NULL WHERE patch_id = $1 AND destination = $2 \
+             AND verified_at IS NOT NULL AND EXISTS (SELECT id FROM repair_bucket \
+             WHERE id = 1 AND destination = $2 AND revision = $3 AND mode <> 0) \
+             AND EXISTS (SELECT p.id FROM repair_patches p JOIN blobs b ON b.id = p.nzb_blob \
+             WHERE p.id = $1 AND ", live!(), ")"))
+            .bind(id.0).bind(&binding.destination[..]).bind(binding.revision).bind(verified_at)
+            .execute(pool).await?.rows_affected());
+        Ok(changed > 0)
+    }
+
+    /// The reader has ruled out all local and remote candidates. Keep the verified
+    /// reference for recovery, but request a Health recheck only on the first loss.
+    /// The binding may be paused. A changed owner, verification or refill invalidates
+    /// the observation, as does another reader recording the same loss first.
+    pub async fn record_patch_loss(
+        &self,
+        binding: &Binding,
+        id: PatchId,
+        copy: &PatchCopy,
+        error: &str,
+        retry_at: i64,
+    ) -> Result<bool, Error> {
+        if !matches!(error, "missing" | "corrupt") {
+            return Err(Error::BucketReference("loss category"));
+        }
+        if copy.destination != binding.destination || binding.mode == Mode::Off {
+            return Ok(false);
+        }
+        let postgres = matches!(self.pool, Pool::Postgres(_));
+        let changed = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let held: Option<i16> = sqlx::query_scalar(if postgres {
+                "SELECT id FROM repair_bucket WHERE id = 1 AND destination = $1 AND revision = $2 AND mode <> 0 FOR SHARE"
+            } else {
+                "SELECT id FROM repair_bucket WHERE id = 1 AND destination = $1 AND revision = $2 AND mode <> 0"
+            })
+                .bind(&binding.destination[..]).bind(binding.revision).fetch_optional(&mut *tx).await?;
+            if held.is_none() {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            let updated = sqlx::query(concat!(
+                "UPDATE repair_patch_copies SET attempts = attempts + 1, retry_at = $3, error = $4, on_disk = FALSE \
+                 WHERE patch_id = $1 AND destination = $2 AND object_key = $5 AND sha256 = $6 \
+                 AND on_disk = $7 AND verified_at = $8 AND attempts = $9 \
+                 AND EXISTS (SELECT p.id FROM repair_patches p JOIN blobs b ON b.id = p.nzb_blob \
+                 WHERE p.id = $1 AND ", live!(), ")"))
+                .bind(id.0).bind(&binding.destination[..]).bind(retry_at).bind(error)
+                .bind(&copy.object.key).bind(&copy.object.sha256[..]).bind(copy.on_disk)
+                .bind(copy.verified_at).bind(copy.attempts)
+                .execute(&mut *tx).await?.rows_affected();
+            if updated > 0 && !matches!(copy.error.as_deref(), Some("missing" | "corrupt")) {
+                sqlx::query(crate::repair::reset_patch_items!(
+                    "nzb_blob = (SELECT nzb_blob FROM repair_patches WHERE id = $1)"
+                )).bind(id.0).execute(&mut *tx).await?;
+            }
+            tx.commit().await?;
+            updated
+        });
+        Ok(changed > 0)
+    }
+
     /// Confirms a complete GET of the planned object that matched the local descriptor.
     /// False when the binding, source or planned object changed.
     pub async fn confirm_patch_copy(

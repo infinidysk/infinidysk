@@ -213,7 +213,22 @@ impl Bucket {
     ) -> Result<Option<Bytes>, Problem> {
         let start = Instant::now();
         let end = deadline.map_or_else(|| start + lane.total(), |d| d.min(start + lane.total()));
-        let first_by = end.min(start + lane.first_byte());
+        self.get_before(lane, key, limit, end.min(start + lane.first_byte()), end)
+            .await
+    }
+
+    /// Playback also charges the time spent waiting for admission to its first byte.
+    pub(super) async fn get_before(
+        &self,
+        lane: Lane,
+        key: &Key,
+        limit: u64,
+        first_by: Instant,
+        end: Instant,
+    ) -> Result<Option<Bytes>, Problem> {
+        if Instant::now() >= first_by {
+            return Err(Problem::Timeout);
+        }
         let store = match lane {
             Lane::Playback => &self.0.playback,
             Lane::Background => &self.0.background,

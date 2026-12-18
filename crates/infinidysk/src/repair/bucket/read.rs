@@ -12,7 +12,6 @@
 //! [`fetch_patch`] is the same verified read for background work on a saved snapshot.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -20,8 +19,8 @@ use bytes::Bytes;
 use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Shared, WeakShared};
 use infinidysk_core::repair::Patch;
-use infinidysk_db::Db;
 use infinidysk_db::repair_bucket::{Binding, Mode, Object, PatchCopy};
+use infinidysk_db::{Db, now_ms};
 use infinidysk_nntp::{Body, MAX_DECODED_LEN};
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout_at};
@@ -36,7 +35,7 @@ const TRANSFERS: usize = 8;
 const MIN_PAUSE: Duration = Duration::from_secs(1);
 const MAX_PAUSE: Duration = Duration::from_secs(60);
 /// After a confirmed loss, reads treat the copy as lost for this long without asking.
-const LOSS_RETRY: i64 = 3600;
+const LOSS_RETRY_MS: i64 = 3_600_000;
 /// Copy error categories for a confirmed loss.
 const MISSING: &str = "missing";
 const CORRUPT: &str = "corrupt";
@@ -88,7 +87,10 @@ fn expected(patch: &Patch, object: &Object) -> Result<(Key, Header), Failure> {
         return Err(Failure::Reference);
     }
     let header = Header::patch(patch).map_err(|_| Failure::Reference)?;
-    if object.encoded_bytes != header.object_len() || header.key(&object.sha256) != object.key {
+    if object.encoded_bytes > super::OBJECT_MAX
+        || object.encoded_bytes != header.object_len()
+        || header.key(&object.sha256) != object.key
+    {
         return Err(Failure::Reference);
     }
     let key = Key::new(object.key.clone()).ok_or(Failure::Reference)?;
@@ -106,7 +108,15 @@ async fn fetch(
     deadline: Option<Instant>,
 ) -> Result<Bytes, Failure> {
     let length = header.object_len();
-    let found = match bucket.get(lane, key, length, deadline).await {
+    let response = match (lane, deadline) {
+        (Lane::Playback, Some(end)) => {
+            bucket
+                .get_before(lane, key, length, first_by(end), end)
+                .await
+        }
+        _ => bucket.get(lane, key, length, deadline).await,
+    };
+    let found = match response {
         Ok(Some(found)) => found,
         Ok(None) => return Err(Failure::Missing),
         Err(Problem::TooLarge | Problem::Mismatch) => return Err(Failure::Corrupt),
@@ -141,6 +151,7 @@ struct Outage {
     /// No new transfer starts before this time, except one probe.
     until: Option<Instant>,
     probing: bool,
+    problem: Option<Problem>,
 }
 
 /// Bucket reads for one binding revision. Holds no lock or permit across a request.
@@ -152,18 +163,21 @@ pub(crate) struct Reads {
     /// Running transfers by object key. Weak, so the last reader to leave stops one.
     flights: Mutex<HashMap<String, WeakShared<Transfer>>>,
     outage: Mutex<Outage>,
-    /// Set once a marker read failed after a suspected loss, until reads work again.
-    marker_warned: AtomicBool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+fn first_by(end: Instant) -> Instant {
+    end - Lane::Playback
+        .total()
+        .saturating_sub(Lane::Playback.first_byte())
+}
+
+pub(crate) fn retry_later(copy: &PatchCopy) -> bool {
+    matches!(copy.error.as_deref(), Some(MISSING | CORRUPT))
+        && copy.retry_at.is_some_and(|at| at > now_ms())
 }
 
 impl Reads {
@@ -177,19 +191,17 @@ impl Reads {
             admission: Arc::new(Semaphore::new(TRANSFERS)),
             flights: Mutex::new(HashMap::new()),
             outage: Mutex::new(Outage::default()),
-            marker_warned: AtomicBool::new(false),
         }
     }
 
     /// Reads `patch` from its confirmed `copy` for a waiting reader, by `deadline`.
-    /// [`Failure::Missing`] and [`Failure::Corrupt`] are confirmed losses, recorded on
-    /// the copy so reads do not ask again for a while.
+    /// Reuse a previous candidate's failure only after checking this reference too.
     pub(crate) async fn read(
         self: &Arc<Self>,
-        db: &Db,
         patch: &Patch,
         copy: &PatchCopy,
         deadline: Instant,
+        tried: &mut HashMap<String, Failure>,
     ) -> Result<Body, Failure> {
         if self.cancel.is_cancelled()
             || self.binding.mode == Mode::Off
@@ -198,15 +210,15 @@ impl Reads {
             return Err(Failure::Unavailable(None));
         }
         let (key, header) = expected(patch, &copy.object)?;
-        let recorded = match copy.error.as_deref() {
-            Some(MISSING) => Some(Failure::Missing),
-            Some(CORRUPT) => Some(Failure::Corrupt),
-            _ => None,
-        };
-        if let Some(lost) = recorded
-            && copy.retry_at.is_some_and(|at| at > unix_now())
-        {
-            return Err(lost);
+        if retry_later(copy) {
+            return Err(if copy.error.as_deref() == Some(MISSING) {
+                Failure::Missing
+            } else {
+                Failure::Corrupt
+            });
+        }
+        if let Some(failure) = tried.get(key.as_str()) {
+            return Err(*failure);
         }
         let transfer = self.join(&key, patch, &copy.object, deadline)?;
         let result = tokio::select! {
@@ -221,37 +233,52 @@ impl Reads {
             Ok((found, _)) if found != header => Err(Failure::Reference),
             Ok((_, payload)) => Ok(body(patch, payload)),
             Err(failure) => {
-                if failure.lost().is_some() {
-                    self.record_loss(db, patch, failure).await;
-                }
+                tried.insert(copy.object.key.clone(), failure);
                 Err(failure)
             }
         }
     }
 
-    /// Records a confirmed loss on `patch`'s copy. Keeps the reference. Needs the binding
-    /// to be current and active; while reads are paused it records nothing.
-    pub(crate) async fn record_loss(&self, db: &Db, patch: &Patch, failure: Failure) {
+    /// Keep the reference. Only the first report requests a new Health check.
+    pub(crate) async fn record_loss(
+        &self,
+        db: &Db,
+        id: infinidysk_core::PatchId,
+        copy: &PatchCopy,
+        failure: Failure,
+    ) -> bool {
         let Some(category) = failure.lost() else {
-            return;
+            return false;
         };
-        tracing::warn!(
-            reason = category,
-            "a repaired article's bucket copy is lost; checking providers"
-        );
-        // ponytail: a paused binding cannot record the loss, so each read asks the bucket
-        // again (two GETs and a marker read). Upgrade: an in-memory loss list per revision.
-        if let Err(error) = db
-            .fail_patch_copy(
+        if self.cancel.is_cancelled() {
+            return false;
+        }
+        match db
+            .record_patch_loss(
                 &self.binding,
-                patch.id,
+                id,
+                copy,
                 category,
-                unix_now().saturating_add(LOSS_RETRY),
-                true,
+                now_ms().saturating_add(LOSS_RETRY_MS),
             )
             .await
         {
-            tracing::debug!(reason = %error, "a lost bucket copy could not be recorded");
+            Ok(true) => {
+                tracing::warn!(
+                    reason = category,
+                    "a repaired article is missing locally and in the bucket"
+                );
+                true
+            }
+            Ok(false) => {
+                self.current(db).await
+                    && matches!(db.patch_copy(id).await, Ok(Some(current))
+                if current.destination == copy.destination && current.object == copy.object && retry_later(&current))
+            }
+            Err(error) => {
+                tracing::warn!(reason = %error, "a lost bucket copy could not be recorded");
+                false
+            }
         }
     }
 
@@ -263,6 +290,57 @@ impl Reads {
                 if binding.destination == self.binding.destination
                     && binding.revision == self.binding.revision
                     && binding.mode != Mode::Off)
+    }
+
+    /// Last failed transfer causing a pause. No probe is needed for a status query.
+    pub(crate) fn problem(&self) -> Option<Problem> {
+        lock(&self.outage).problem
+    }
+
+    /// At most one refill. Never wait for publication or keep a queue of article bytes.
+    /// The lifecycle guard and the receipt both survive until catalog reconciliation.
+    pub(crate) fn refill(
+        self: &Arc<Self>,
+        repairs: &Arc<crate::repair::Repairs>,
+        patch: Patch,
+        data: Bytes,
+    ) {
+        let Ok(guard) = Arc::clone(&repairs.lifecycle).try_lock_owned() else {
+            return;
+        };
+        let reads = Arc::clone(self);
+        let repairs = Arc::clone(repairs);
+        let verified_at = now_ms();
+        tokio::spawn(async move {
+            let id = patch.id;
+            let cancel = reads.cancel.clone();
+            let db = repairs.db.clone();
+            let stored = tokio::task::spawn_blocking(move || {
+                let capacity = crate::repair::worker::STORE_BYTES - super::trim::RESERVE_BYTES;
+                let store = repairs.store(capacity).ok()?;
+                if store
+                    .used_bytes()
+                    .ok()?
+                    .checked_add(infinidysk_nntp::patch::Store::charge(&patch).ok()?)?
+                    > capacity
+                {
+                    return None;
+                }
+                let receipt = store
+                    .restore(&patch, &data, || cancel.is_cancelled())
+                    .ok()?;
+                Some((guard, receipt))
+            })
+            .await;
+            if let Ok(Some(_held)) = stored
+                && !reads.cancel.is_cancelled()
+                && let Err(error) = db
+                    .record_patch_refill(&reads.binding, id, verified_at)
+                    .await
+            {
+                tracing::debug!(reason = %error, "the local repair refill could not be recorded");
+            }
+        });
     }
 
     /// No transfer runs and no admission is held.
@@ -356,7 +434,7 @@ impl Reads {
         object: &Object,
         deadline: Instant,
     ) -> Result<Bytes, Failure> {
-        let admit_by = deadline.min(Instant::now() + Lane::Playback.first_byte());
+        let admit_by = first_by(deadline);
         let _permit = timeout_at(admit_by, Arc::clone(&self.admission).acquire_owned())
             .await
             .map_err(|_| Failure::Unavailable(None))?
@@ -384,6 +462,10 @@ impl Reads {
             }
             other => return other,
         };
+        if first != second {
+            // Two different failures are not a repeatable loss.
+            return Err(Failure::Unavailable(None));
+        }
         let marker = Key::new(self.binding.marker_key.clone()).map(|key| Marker {
             key,
             sha256: self.binding.marker_sha256,
@@ -396,15 +478,7 @@ impl Reads {
         };
         match checked {
             Ok(()) => Err(second),
-            Err(problem) => {
-                if !self.marker_warned.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(
-                        reason = %problem,
-                        "the repair bucket marker cannot be read, so no bucket copy is treated as lost; reads pause"
-                    );
-                }
-                Err(Failure::Unavailable(Some(problem)))
-            }
+            Err(problem) => Err(Failure::Unavailable(Some(problem))),
         }
     }
 }
@@ -426,6 +500,7 @@ impl Gate {
         }
         let (paused, resumed) = match result {
             Err(Failure::Unavailable(Some(problem))) => {
+                outage.problem = Some(*problem);
                 outage.failures = outage.failures.saturating_add(1);
                 let pause = MIN_PAUSE
                     .saturating_mul(1 << outage.failures.saturating_sub(1).min(6))
@@ -438,7 +513,6 @@ impl Gate {
             Ok(_) | Err(Failure::Missing | Failure::Corrupt) => {
                 let resumed = outage.until.is_some();
                 *outage = Outage::default();
-                self.reads.marker_warned.store(false, Ordering::Relaxed);
                 (None, resumed)
             }
         };
