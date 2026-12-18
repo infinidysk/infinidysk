@@ -12,8 +12,8 @@ const BURST: Duration = Duration::from_millis(250);
 /// turn: enough that yielding readers alone keep the limit busy between their timer
 /// wakeups, small next to [`BURST`], so a normal reader arriving then is not held.
 const YIELD_LEAD: Duration = Duration::from_millis(25);
-/// A [`Lane::Yield`] reader takes its turn at least this often, also while normal
-/// readers keep the limit busy, so its connection keeps moving.
+/// While normal readers keep the limit busy, allow one yielding chunk per
+/// interval across the whole pool.
 const YIELD_STARVE: Duration = Duration::from_secs(1);
 
 /// How a reader's bytes queue on the limit. Both lanes pay the same limit.
@@ -107,7 +107,7 @@ impl Bandwidth {
 
     /// Waits until `bytes` already read fit under the limit. Normal readers queue in
     /// order; a [`Lane::Yield`] reader queues behind them.
-    pub(crate) async fn take(&self, bytes: u64, lane: Lane) {
+    pub(crate) async fn take(&self, bytes: u64, lane: impl Fn() -> Lane) {
         loop {
             let changed = self.changed.notified();
             let rate = self.rate.load(Ordering::Relaxed);
@@ -116,6 +116,9 @@ impl Bandwidth {
             }
             let nanos = u128::from(bytes) * 1_000_000_000 / u128::from(rate);
             let cost = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
+            // Playback can queue behind this reply while it waits for a turn.
+            // Recheck before queuing the bytes. Once queued they stay charged.
+            let lane = lane();
             let wait = self
                 .clock
                 .lock()
@@ -146,9 +149,33 @@ mod tests {
     /// Takes `chunk` bytes `count` times in `lane`, as one connection reading a reply.
     async fn read(limit: Arc<Bandwidth>, lane: Lane, chunk: u64, count: usize) -> Instant {
         for _ in 0..count {
-            limit.take(chunk, lane).await;
+            limit.take(chunk, || lane).await;
         }
         Instant::now()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_drain_pays_in_turn_once_playback_needs_its_socket() {
+        let limit = Bandwidth::new(Some(1_000_000));
+        limit.take(100_000, || Lane::Normal).await;
+        let start = Instant::now();
+        let wanted = std::cell::Cell::new(false);
+        let drain = limit.take(10_000, || {
+            if wanted.get() {
+                Lane::Normal
+            } else {
+                Lane::Yield
+            }
+        });
+        let playback = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            wanted.set(true);
+            limit.take(100_000, || Lane::Normal).await;
+        };
+        tokio::join!(biased; drain, playback);
+        // At the first wake (75 ms) the drain now fits the burst. Staying behind
+        // playback would defer this chunk to at least 175 ms.
+        assert!(start.elapsed() < Duration::from_millis(100));
     }
 
     #[tokio::test(start_paused = true)]
@@ -206,7 +233,7 @@ mod tests {
             .collect();
         tokio::time::sleep(Duration::from_secs(2)).await;
         let start = Instant::now();
-        limit.take(100_000, Lane::Normal).await;
+        limit.take(100_000, || Lane::Normal).await;
         assert_eq!(Instant::now(), start, "within the burst at once");
         // Then it pays at the full rate: its own 1.1 MB, behind at most the lead, one
         // yielding chunk queued before it and one starved turn, less the burst.

@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use infinidysk_nntp::{
-    Bandwidth, Busy, Cleanup, Completion, Diagnostic, DiagnosticRequest, DiagnosticTarget,
-    Error as NntpError, OpenPlan, Opening, ProviderRoute, Refused as SendRefused, Reserve, Sibling,
+    Busy, Cleanup, Completion, Diagnostic, DiagnosticRequest, DiagnosticTarget, Error as NntpError,
+    OpenPlan, Opening, ProviderRoute, Refused as SendRefused, Reserve, Sibling,
 };
 use infinidysk_queue::{DiagnosticHold, Queue};
 use tokio::sync::watch;
@@ -603,15 +603,10 @@ fn target(cx: &Cx<'_>, start: &Start) -> Result<DiagnosticTarget, Problem> {
     }
     let endpoint = crate::app::endpoint(provider, &start.route)
         .map_err(|e| Problem::new(Reason::Connect, e.connect_problem()))?
-        .with_usage(cx.admin.live.quotas().usage(provider.id));
-    // Nothing else downloads during the test, so a limiter of its own at the same rate
-    // holds the test to the limit without touching the shared one.
-    let endpoint = match start.admission.limit_mb_per_s {
-        Some(mb) => {
-            endpoint.with_bandwidth(Arc::new(Bandwidth::new(Some(u64::from(mb) * 1_000_000))))
-        }
-        None => endpoint,
-    };
+        .with_usage(cx.admin.live.quotas().usage(provider.id))
+        // Detached replies may still drain when playback starts. Share the limit
+        // through handover. The job's uncapped flag applies only to its own reads.
+        .with_bandwidth(Arc::clone(cx.admin.live.bandwidth()));
     Ok(DiagnosticTarget::Detached {
         key,
         endpoint,

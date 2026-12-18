@@ -1677,6 +1677,11 @@ impl Live {
         self.quotas.changes()
     }
 
+    /// One download limit for playback and all provider tests, including detached pools.
+    pub(crate) const fn bandwidth(&self) -> &Arc<Bandwidth> {
+        &self.bandwidth
+    }
+
     pub fn quotas(&self) -> &Quotas {
         &self.quotas
     }

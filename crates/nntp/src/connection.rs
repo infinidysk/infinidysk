@@ -1521,10 +1521,12 @@ impl Connection {
             if let Some(wait) = &wait {
                 wait.pacing();
             }
-            let lane = if link.yields() {
-                Lane::Yield
-            } else {
-                Lane::Normal
+            let lane = || {
+                if link.yields() {
+                    Lane::Yield
+                } else {
+                    Lane::Normal
+                }
             };
             bandwidth.take(unpaid, lane).await;
             let now = now_ns();
