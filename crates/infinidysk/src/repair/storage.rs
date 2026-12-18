@@ -237,7 +237,10 @@ impl Repairs {
                 if let Some(data) = snapshot.repair_payload(patch.id).await? {
                     match snapshot.set_repair_payload(&patch, Some(&data)).await {
                         Ok(()) => continue,
-                        Err(infinidysk_db::Error::Corrupt(_)) => {}
+                        Err(infinidysk_db::Error::Corrupt(_)) => {
+                            // The remote pass visits only rows without a payload.
+                            snapshot.set_repair_payload(&patch, None).await?;
+                        }
                         Err(error) => return Err(error.into()),
                     }
                 }

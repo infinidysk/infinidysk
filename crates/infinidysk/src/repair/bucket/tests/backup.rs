@@ -289,3 +289,23 @@ async fn a_backup_fails_when_a_bucket_only_repair_cannot_be_fetched_and_verified
     s.still_bucket_only().await;
     s.close().await;
 }
+
+#[tokio::test]
+async fn backup_replaces_a_damaged_embedded_article_from_the_bucket() {
+    let s = setup().await;
+    let pool = sqlx::SqlitePool::connect(&crate::app::sqlite_url(&s.f.root.join("data.sqlite")))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE repair_patches SET backup_payload = X'00'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    s.backup("fixed.sqlite").await.unwrap();
+    assert_eq!(s.gets(), 1);
+    assert_eq!(
+        s.f.db.repair_payload(s.f.patch.id).await.unwrap(),
+        Some(vec![0])
+    );
+    s.close().await;
+}
