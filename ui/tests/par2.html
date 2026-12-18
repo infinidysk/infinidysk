@@ -157,7 +157,62 @@
       await expectRequest("DELETE /api/v1/health/par2-jobs/job", "Cancel job stops that job");
       check(submitted === 0, "Cancelling a job must not submit a surrounding form");
 
-      client.setQueryData(["par2-jobs"], { enabled: false, pending_jobs: 0, jobs: [], storage_used_bytes: 0 });
+      client.setQueryData(["par2-jobs"], {
+        enabled: true,
+        pending_jobs: 0,
+        jobs: [],
+        storage_used_bytes: 5000,
+        cleanup_pause: {
+          database: "cutover",
+          path: "/config/infinidysk.sqlite.pre-postgres",
+          reason: "rollback database has a journal (-wal)",
+          resolution: "database_settings",
+        },
+      });
+      await render(createElement(Par2Jobs));
+      check(text().includes("Repair cleanup is paused"), "Show cleanup pause title");
+      check(text().includes("/config/infinidysk.sqlite.pre-postgres"), "Name the affected saved database");
+      check(text().includes("rollback database has a journal (-wal)"), "Show the server pause reason");
+      check(text().includes("does not delete rollback copies automatically"), "Explain rollback copies are kept");
+      check(document.querySelector('a[href="/settings/database"]'), "Link to Settings → Database for managed cutover copy");
+      check(!document.querySelector('a[href="/settings/backups"]'), "Do not link to backups for cutover copy");
+
+      client.setQueryData(["par2-jobs"], {
+        enabled: true,
+        pending_jobs: 0,
+        jobs: [],
+        storage_used_bytes: 5000,
+        cleanup_pause: {
+          database: "undo",
+          path: "/config/infinidysk.sqlite.before-restore",
+          reason: "saved database file is empty",
+          resolution: "backup_settings",
+        },
+      });
+      await render(createElement(Par2Jobs));
+      check(text().includes("/config/infinidysk.sqlite.before-restore"), "Name the affected undo database");
+      check(document.querySelector('a[href="/settings/backups"]'), "Link to Settings → Backups for SQLite undo copy");
+      check(!document.querySelector('a[href="/settings/database"]'), "Do not link to database settings for undo copy");
+
+      client.setQueryData(["par2-jobs"], {
+        enabled: false,
+        pending_jobs: 0,
+        jobs: [],
+        storage_used_bytes: 5000,
+        cleanup_pause: {
+          database: "previous_sqlite",
+          path: "/config/infinidysk.sqlite",
+          reason: "could not sync the folder after checking that the saved database is gone: invalid input",
+          resolution: "directory_sync",
+        },
+      });
+      await render(createElement(Par2Jobs));
+      check(text().includes("Repair cleanup is paused"), "Keep cleanup pause visible even while disabled");
+      check(text().includes("could not confirm on disk"), "Explain directory sync pause accurately");
+      check(!document.querySelector('a[href="/settings/database"]'), "No settings button for directory sync failure");
+      check(!document.querySelector('a[href="/settings/backups"]'), "No backups button for directory sync failure");
+
+      client.setQueryData(["par2-jobs"], { enabled: false, pending_jobs: 0, jobs: [], storage_used_bytes: 0, cleanup_pause: null });
       await render(createElement(Par2Jobs));
       check(!document.querySelector('[aria-label="Article checks and PAR2 repairs"]'), "Hide the empty list while disabled");
       await act(settle);

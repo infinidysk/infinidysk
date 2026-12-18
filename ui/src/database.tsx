@@ -125,7 +125,10 @@ function Rollback({ copy }: { copy: Schemas["DatabaseView"]["rollback"] }) {
       );
       toast.success(t("database.rollback.deleted"));
     },
-    onSettled: () => client.invalidateQueries({ queryKey: ["database"] }),
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: ["database"] });
+      void client.invalidateQueries({ queryKey: ["par2-jobs"] });
+    },
   });
   if (!copy && !remove.isError) return null;
   return (

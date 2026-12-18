@@ -2535,6 +2535,95 @@ async fn missing_rollback_copy_requires_a_durable_directory() {
         error.downcast_ref::<std::io::Error>().unwrap().kind(),
         std::io::ErrorKind::InvalidInput
     );
+    let pause = repairs.cleanup_pause().expect("directory sync pause");
+    assert_eq!(pause.database, super::storage::RollbackDatabase::Cutover);
+    assert!(pause.directory_sync);
+    assert!(pause.reason.contains("could not sync"));
+    f.close().await;
+}
+
+#[tokio::test]
+async fn cleanup_pause_transitions_notify_health_once() {
+    use infinidysk_db::Change;
+
+    let f = Fixture::new().await;
+    let (repairs, vfs, reader) = delivery(&f).await;
+    drop(reader);
+    let mut changes = f.db.subscribe();
+    let pause = super::storage::CleanupPause {
+        database: super::storage::RollbackDatabase::Undo,
+        path: f.root.join("undo.sqlite"),
+        reason: "saved database file is empty".into(),
+        directory_sync: false,
+    };
+
+    repairs.set_cleanup_pause(Some(pause.clone()));
+    assert!(matches!(changes.try_recv(), Ok(Change::Health)));
+    // An unchanged retry stays silent.
+    repairs.set_cleanup_pause(Some(pause));
+    assert!(changes.try_recv().is_err());
+    repairs.set_cleanup_pause(None);
+    assert!(matches!(changes.try_recv(), Ok(Change::Health)));
+    repairs.set_cleanup_pause(None);
+    assert!(changes.try_recv().is_err());
+    drop((repairs, vfs));
+    f.close().await;
+}
+
+#[tokio::test]
+async fn cleanup_pause_records_affected_rollback_database_and_clears_when_resolved() {
+    use super::storage::RollbackDatabase;
+
+    let f = Fixture::new().await;
+    let (repairs, vfs, reader) = delivery(&f).await;
+    drop(reader);
+    let cancel = tokio_util::sync::CancellationToken::new();
+
+    // A cancelled rollback scan never records a false pause.
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    assert!(repairs.rollback_patches(&cancelled).await.is_err());
+    assert_eq!(repairs.cleanup_pause(), None);
+
+    // A journaled pre-PostgreSQL copy pauses cleanup and stays untouched on disk.
+    let cutover = f.root.join(crate::database::PRE_POSTGRES);
+    let cutover_wal = f
+        .root
+        .join(format!("{}-wal", crate::database::PRE_POSTGRES));
+    std::fs::write(&cutover, b"not-a-db").unwrap();
+    std::fs::write(&cutover_wal, b"pending").unwrap();
+    assert_eq!(repairs.cleanup(&vfs, &cancel).await.unwrap(), 0);
+    let pause = repairs.cleanup_pause().expect("cutover pause");
+    assert_eq!(pause.database, RollbackDatabase::Cutover);
+    assert_eq!(pause.path, cutover);
+    assert!(!pause.directory_sync);
+    assert!(pause.reason.contains("-wal"));
+    assert!(cutover.exists() && cutover_wal.exists());
+
+    // Removing the cutover copy exposes a separate problem on the restore undo copy.
+    std::fs::remove_file(&cutover_wal).unwrap();
+    std::fs::remove_file(&cutover).unwrap();
+    let undo = crate::backup::boot::Paths {
+        live: f.db.sqlite_stats().await.unwrap().unwrap().path,
+    }
+    .undo();
+    std::fs::write(&undo, b"").unwrap();
+    assert_eq!(repairs.cleanup(&vfs, &cancel).await.unwrap(), 0);
+    let pause = repairs.cleanup_pause().expect("undo pause");
+    assert_eq!(pause.database, RollbackDatabase::Undo);
+    assert_eq!(pause.path, undo);
+    assert!(!pause.directory_sync);
+    assert!(pause.reason.contains("empty"));
+    assert!(undo.exists());
+
+    // Once the operator removes the broken undo copy, cleanup resumes and clears the notice.
+    std::fs::remove_file(&undo).unwrap();
+    repairs.wake_cleanup();
+    assert!(repairs.take_cleanup_wake());
+    assert!(!repairs.take_cleanup_wake());
+    assert_eq!(repairs.cleanup(&vfs, &cancel).await.unwrap(), 1);
+    assert_eq!(repairs.cleanup_pause(), None);
+    drop((repairs, vfs));
     f.close().await;
 }
 
@@ -3055,12 +3144,18 @@ async fn repair_restores_a_sliced_file_and_its_plaintext() {
 #[tokio::test]
 async fn worker_checks_the_16_gb_limit_before_discovery_only_for_repair() {
     // The data accounts for 15,999,999,999 bytes. Parity determines admission.
-    worker_size_case(2, false).await;
-    worker_size_case(1, false).await;
-    worker_size_case(2, true).await;
+    worker_size_case(2, false, false).await;
+    worker_size_case(1, false, false).await;
+    worker_size_case(2, true, false).await;
 }
 
-async fn worker_size_case(parity_bytes: u32, verify_only: bool) {
+#[tokio::test]
+async fn a_repair_that_stops_early_wakes_the_import_waiting_for_it() {
+    worker_size_case(2, false, true).await;
+}
+
+/// With `queued`, the NZB belongs to an import parked at its 15-minute retry step.
+async fn worker_size_case(parity_bytes: u32, verify_only: bool, queued: bool) {
     use std::time::Duration;
 
     use infinidysk_core::{FileMeta, ItemKind, NzbFile, Segment, Segments, blob};
@@ -3105,21 +3200,47 @@ async fn worker_size_case(parity_bytes: u32, verify_only: bool) {
         },
         proof: None,
     });
-    let parent = f.db.item(ItemId::CONTENT).await.unwrap().unwrap();
-    let mut item = Item::child(&parent, "big.bin", ItemKind::NzbFile).unwrap();
     let (nzb, meta_id) = (BlobId::new(), BlobId::new());
-    item.nzb_blob = Some(nzb);
-    item.meta_blob = Some(meta_id);
-    item.size = Some(15_999_999_999);
-    f.db.insert(
-        &[item.clone()],
-        &[
-            (nzb, &blob::encode_nzb(xml.as_bytes()).unwrap()),
-            (meta_id, &blob::encode_meta(&meta).unwrap()),
-        ],
-    )
-    .await
-    .unwrap();
+    let importing = infinidysk_db::QueueEntry {
+        id: infinidysk_core::JobId::new(),
+        created_at: 1,
+        file_name: "input.nzb".into(),
+        job_name: "input".into(),
+        category: String::new(),
+        priority: 0,
+        post_processing: 0,
+        nzb_blob: nzb,
+        nzb_size: xml.len() as u64,
+        total_bytes: 16_000_000_000,
+        paused: false,
+        retry_at: None,
+        attempts: 4,
+        stuck_count: 0,
+        last_error: None,
+        content_hash: None,
+    };
+    let owner = if queued {
+        f.db.enqueue(&importing, &blob::encode_nzb(xml.as_bytes()).unwrap())
+            .await
+            .unwrap();
+        Owner::Queue(importing.id)
+    } else {
+        let parent = f.db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let mut item = Item::child(&parent, "big.bin", ItemKind::NzbFile).unwrap();
+        item.nzb_blob = Some(nzb);
+        item.meta_blob = Some(meta_id);
+        item.size = Some(15_999_999_999);
+        f.db.insert(
+            &[item.clone()],
+            &[
+                (nzb, &blob::encode_nzb(xml.as_bytes()).unwrap()),
+                (meta_id, &blob::encode_meta(&meta).unwrap()),
+            ],
+        )
+        .await
+        .unwrap();
+        Owner::Item(item.id)
+    };
 
     let server = LoopbackServer::start(index).await.unwrap();
     let endpoint = Endpoint::new(
@@ -3165,11 +3286,18 @@ async fn worker_size_case(parity_bytes: u32, verify_only: bool) {
     let health = Arc::new(
         infinidysk_health::Health::new(f.db.clone(), Arc::clone(&client), arr, settings).unwrap(),
     );
-    let owner = Owner::Item(item.id);
-    f.db.request_par2(owner, verify_only, 0)
-        .await
-        .unwrap()
-        .unwrap();
+    let repair =
+        f.db.request_par2(owner, verify_only, 0)
+            .await
+            .unwrap()
+            .unwrap();
+    if queued {
+        let parked = infinidysk_db::now_ms() + 900_000;
+        f.db.retry_job_after_par2(importing.id, repair, parked, "Waiting for PAR2 repair.")
+            .await
+            .unwrap();
+        assert_eq!(f.db.queue().await.unwrap()[0].retry_at, Some(parked));
+    }
     let job = f.db.claim_par2(1).await.unwrap().unwrap();
     let cancel = tokio_util::sync::CancellationToken::new();
     tokio::time::timeout(
@@ -3197,6 +3325,188 @@ async fn worker_size_case(parity_bytes: u32, verify_only: bool) {
         assert!(saved.reason.contains("16 GB release size"), "{saved:?}");
         assert!(saved.reason.contains("Checking original NZB"), "{saved:?}");
     }
+    if queued {
+        // The import fails at its next poll instead of waiting out its 15 minutes.
+        let woken = f.db.queue().await.unwrap();
+        assert_eq!(woken[0].retry_at, None, "{woken:?}");
+    }
+    drop(publisher);
+    drop(repairs);
+    drop(client);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_queued_repair_stops_reading_at_adjacent_unavailable_articles() {
+    use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+    use infinidysk_testkit::{LoopbackServer, post};
+    use std::fmt::Write as _;
+    use std::time::Duration;
+    use tokio::sync::watch;
+
+    let f = Fixture::new().await;
+    let mut data = (0..100_000)
+        .map(|i: usize| ((i * 31 + i / 251) % 256).to_le_bytes()[0])
+        .collect::<Vec<_>>();
+    data[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
+    let b_data = (0..8192)
+        .map(|i: usize| ((i * 31 + i / 251) % 256).to_le_bytes()[0])
+        .collect::<Vec<_>>();
+    let a = post("stop-a", "a.bin", &data, 7000);
+    let b = post("stop-b", "b.bin", &b_data, 3000);
+    let index = post(
+        "stop-p",
+        "proof.par2",
+        include_bytes!("../../tests/fixtures/repair.par2"),
+        7000,
+    );
+    let volume = post(
+        "stop-v",
+        "proof.vol0+3.par2",
+        include_bytes!("../../tests/fixtures/repair.vol0+3.par2"),
+        7000,
+    );
+    let mut xml = "<nzb>".to_owned();
+    for (name, articles) in [
+        ("a.mkv", &a),
+        ("b.bin", &b),
+        ("proof.par2", &index),
+        ("proof.vol0+3.par2", &volume),
+    ] {
+        write!(xml, "<file subject=\"{name}\"><segments>").unwrap();
+        // Declared sizes order the early stop's probes, as a real NZB's would.
+        for (i, article) in articles.iter().enumerate() {
+            write!(
+                xml,
+                "<segment bytes=\"{}\" number=\"{}\">{}</segment>",
+                article.wire.len(),
+                i + 1,
+                article.message_id
+            )
+            .unwrap();
+        }
+        xml.push_str("</segments></file>");
+    }
+    xml.push_str("</nzb>");
+    // Two neighbouring articles are gone. Without stored ranges, the boundary between
+    // them cannot be known, so no amount of parity can place a repair.
+    let unread: Vec<String> = a[5..]
+        .iter()
+        .chain(&b[1..])
+        .map(|article| article.message_id.clone())
+        .collect();
+    let b_first = b[0].message_id.clone();
+    let server = LoopbackServer::start(
+        a.into_iter()
+            .enumerate()
+            .filter_map(|(i, article)| (i != 3 && i != 4).then_some(article))
+            .chain(b)
+            .chain(index)
+            .chain(volume),
+    )
+    .await
+    .unwrap();
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    // One connection reads one article at a time, so the stop point is exact.
+    let pool = Pool::new(
+        endpoint,
+        PoolConfig {
+            max_connections: 1,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_secs(3),
+            min_connections: 0,
+        },
+        Downloads::new(4),
+    )
+    .unwrap();
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: String::new(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]));
+    let repairs = install(&client, f.db.clone(), f.root.join("repairs"));
+    let vfs = Arc::new(
+        infinidysk_vfs::Vfs::new(
+            f.db.clone(),
+            Arc::clone(&client),
+            infinidysk_stream::Budget::new(1_000_000),
+            0,
+            "/mnt",
+        )
+        .with_repair_publisher(),
+    );
+    let publisher = Publisher::new(Arc::clone(&repairs), vfs).unwrap();
+    let (_arr_tx, arr) = watch::channel(vec![]);
+    let (_settings_tx, settings) = watch::channel(infinidysk_health::Settings::default());
+    let health = Arc::new(
+        infinidysk_health::Health::new(f.db.clone(), Arc::clone(&client), arr, settings).unwrap(),
+    );
+    let queue = infinidysk_queue::Queue::new(f.db.clone(), Arc::clone(&client));
+    queue.enable_par2();
+    queue.update_rules(|rules| rules.check_percent = 100);
+    let importing = queue
+        .enqueue(
+            &infinidysk_queue::Submission {
+                file_name: "input.nzb",
+                category: "test",
+                priority: 0,
+                post_processing: 0,
+            },
+            xml.as_bytes(),
+        )
+        .await
+        .unwrap();
+    assert!(queue.process_next().await);
+    let owner = Owner::Queue(importing);
+    assert_eq!(
+        f.db.par2_result(owner, false).await.unwrap().unwrap().state,
+        0
+    );
+
+    let before = server.body_counts();
+    let job = f.db.claim_par2(i64::MAX).await.unwrap().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        repairs.attempt(
+            &client,
+            &publisher,
+            &health,
+            &job,
+            &tokio_util::sync::CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    let saved = f.db.par2_result(owner, false).await.unwrap().unwrap();
+    assert_eq!((saved.state, saved.attempts, saved.outcome), (5, 1, 0));
+    assert_eq!(saved.next_at, saved.updated_at, "no retry");
+    assert!(
+        saved.reason.contains("adjacent unavailable articles"),
+        "{saved:?}"
+    );
+    assert_eq!(saved.missing_requests, 2);
+    // One probe of each PAR2 file finds a length no source has, so `b.bin` is the only
+    // later posting and its own source needs it: nothing after the gap is read. The
+    // PAR2 files declare sizes furthest from a source, so `b.bin` needs no probe.
+    // Discovery reads the first article of every other file once to classify it.
+    let after = server.body_counts();
+    for id in &unread {
+        assert_eq!(after.get(id), before.get(id), "{id} was read after the gap");
+    }
+    assert_eq!(
+        after.get(&b_first).copied().unwrap_or(0),
+        before.get(&b_first).copied().unwrap_or(0) + 1
+    );
+    assert_eq!(f.db.repair_files(None).await.unwrap(), []);
     drop(publisher);
     drop(repairs);
     drop(client);

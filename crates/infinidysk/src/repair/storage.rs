@@ -1,61 +1,149 @@
 //! Standalone SQLite backups carry verified patch bytes; the live store stays separate.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use infinidysk_core::PatchId;
 use infinidysk_db::Db;
 use infinidysk_vfs::Vfs;
+use serde::Serialize;
 use tokio_util::sync::CancellationToken;
+use utoipa::ToSchema;
 
 use super::{READERS, Repairs};
+
+/// Which saved rollback database prevented repair cleanup from running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RollbackDatabase {
+    /// `infinidysk.sqlite` left beside PostgreSQL after an incomplete rename.
+    PreviousSqlite,
+    /// `infinidysk.sqlite.pre-postgres` kept by a switch to PostgreSQL.
+    Cutover,
+    /// `<db>.before-restore` kept by a SQLite backup restore.
+    Undo,
+}
+
+impl RollbackDatabase {
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::PreviousSqlite => "previous SQLite database",
+            Self::Cutover => "pre-PostgreSQL database",
+            Self::Undo => "database kept for undo",
+        }
+    }
+}
+
+/// Recorded reason repair cleanup or capacity eviction paused for rollback safety.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CleanupPause {
+    pub database: RollbackDatabase,
+    pub path: PathBuf,
+    pub reason: String,
+    /// True when the file was missing and syncing its parent folder failed.
+    pub directory_sync: bool,
+}
 
 /// Rollback copies are made at boot and stay offline. Never open them through
 /// `Db::connect`, which would migrate the catalog and change its journal.
 async fn read_rollback(
+    database: RollbackDatabase,
     path: &Path,
     ids: &mut Option<Vec<PatchId>>,
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> std::result::Result<(), (anyhow::Error, Option<CleanupPause>)> {
     // Bound the combined list of 16-byte IDs. On overflow keep everything.
     const MAX_IDS: usize = 1 << 18;
+    if cancel.is_cancelled() {
+        return Err((anyhow::anyhow!("rollback scan cancelled"), None));
+    }
+    let pause = |reason: String, directory_sync: bool| {
+        Some(CleanupPause {
+            database,
+            path: path.to_path_buf(),
+            reason,
+            directory_sync,
+        })
+    };
     // Immutable mode ignores uncheckpointed changes. Opening in WAL mode
     // instead could create or modify shared memory beside the saved copy.
     for suffix in ["-wal", "-journal"] {
         let mut sidecar = path.as_os_str().to_owned();
         sidecar.push(suffix);
-        anyhow::ensure!(
-            !tokio::fs::try_exists(sidecar).await?,
-            "rollback database has a journal"
-        );
+        match tokio::fs::try_exists(&sidecar).await {
+            Ok(true) => {
+                let reason = format!("rollback database has a journal ({suffix})");
+                return Err((anyhow::anyhow!("{reason}"), pause(reason, false)));
+            }
+            Ok(false) => {}
+            Err(error) => {
+                let reason = format!("could not check for {suffix} journal file: {error}");
+                return Err((anyhow::Error::from(error), pause(reason, false)));
+            }
+        }
     }
     let meta = match tokio::fs::symlink_metadata(path).await {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // A concurrent delete may have unlinked the copy without syncing its
             // directory yet. Make the absence durable before releasing any repairs.
-            tokio::fs::File::open(path.with_file_name("."))
-                .await?
-                .sync_all()
-                .await?;
+            let sync = async {
+                tokio::fs::File::open(path.with_file_name("."))
+                    .await?
+                    .sync_all()
+                    .await
+            }
+            .await;
+            if let Err(error) = sync {
+                let reason = format!(
+                    "could not sync the folder after checking that the saved database is gone: {error}"
+                );
+                return Err((anyhow::Error::from(error), pause(reason, true)));
+            }
             return Ok(());
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            let reason = format!("could not inspect the saved database: {error}");
+            return Err((anyhow::Error::from(error), pause(reason, false)));
+        }
     };
-    anyhow::ensure!(
-        meta.is_file() && meta.len() > 0,
-        "invalid rollback database"
-    );
+    if !meta.is_file() || meta.len() == 0 {
+        let reason = if meta.is_file() {
+            "saved database file is empty"
+        } else {
+            "saved database path is not a regular file"
+        };
+        return Err((
+            anyhow::anyhow!("invalid rollback database: {reason}"),
+            pause(reason.to_owned(), false),
+        ));
+    }
     let ids = ids.get_or_insert_default();
-    infinidysk_db::repair::rollback_patch_ids(path, |id| {
-        if ids.len() == MAX_IDS || cancel.is_cancelled() {
+    let mut overflow = false;
+    if let Err(error) = infinidysk_db::repair::rollback_patch_ids(path, |id| {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        if ids.len() == MAX_IDS {
+            overflow = true;
             return false;
         }
         ids.push(id);
         true
     })
-    .await?;
+    .await
+    {
+        if cancel.is_cancelled() {
+            return Err((anyhow::anyhow!("rollback scan cancelled"), None));
+        }
+        if overflow {
+            let reason = "saved database references more repair files than the rollback scan limit";
+            return Err((anyhow::anyhow!("{reason}"), pause(reason.to_owned(), false)));
+        }
+        let reason = error.to_string();
+        return Err((anyhow::Error::from(error), pause(reason, false)));
+    }
     Ok(())
 }
 
@@ -146,6 +234,24 @@ impl Repairs {
         Ok(())
     }
 
+    async fn scan_rollback(
+        &self,
+        database: RollbackDatabase,
+        path: &Path,
+        ids: &mut Option<Vec<PatchId>>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        match read_rollback(database, path, ids, cancel).await {
+            Ok(()) => Ok(()),
+            Err((error, pause)) => {
+                if let Some(pause) = pause {
+                    self.set_cleanup_pause(Some(pause));
+                }
+                Err(error.context(format!("cannot read the {}", database.label())))
+            }
+        }
+    }
+
     /// Keep the union across cutover and restore. An undo copy can still
     /// exist after switching to PostgreSQL. A failed rename can also leave
     /// the original SQLite file beside the cutover copy.
@@ -159,22 +265,20 @@ impl Repairs {
             stats.path
         } else {
             let path = self.path.with_file_name(crate::database::DEFAULT_SQLITE);
-            read_rollback(&path, &mut ids, cancel)
-                .await
-                .context("cannot read the previous SQLite database")?;
+            self.scan_rollback(RollbackDatabase::PreviousSqlite, &path, &mut ids, cancel)
+                .await?;
             path
         };
         let undo = crate::backup::boot::Paths { live }.undo();
         let cutover = self.path.with_file_name(crate::database::PRE_POSTGRES);
-        read_rollback(&cutover, &mut ids, cancel)
-            .await
-            .context("cannot read the pre-PostgreSQL database")?;
-        read_rollback(&undo, &mut ids, cancel)
-            .await
-            .context("cannot read the database kept for undo")?;
+        self.scan_rollback(RollbackDatabase::Cutover, &cutover, &mut ids, cancel)
+            .await?;
+        self.scan_rollback(RollbackDatabase::Undo, &undo, &mut ids, cancel)
+            .await?;
         if let Some(ids) = &mut ids {
             ids.sort_unstable();
         }
+        self.set_cleanup_pause(None);
         Ok(ids)
     }
 
@@ -231,12 +335,16 @@ impl Repairs {
             () = cancel.cancelled() => anyhow::bail!("cleanup cancelled"),
         };
         if !self.path.try_exists()? {
+            self.set_cleanup_pause(None);
             return Ok(0);
         }
         let retained = match self.rollback_patches(cancel).await {
             Ok(ids) => ids.unwrap_or_default(),
+            Err(error) if cancel.is_cancelled() => return Err(error),
             Err(error) => {
-                tracing::warn!(reason = %error, "repair cleanup paused to protect rollback files");
+                if self.cleanup_pause().is_none() {
+                    tracing::warn!(reason = %error, "repair cleanup paused to protect rollback files");
+                }
                 return Ok(0);
             }
         };

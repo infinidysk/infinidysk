@@ -16,6 +16,67 @@ pub(super) struct Slots {
     parts: Vec<Slot>,
     length: Option<u64>,
     total: Option<usize>,
+    ledger: Ledger,
+}
+
+pub(super) const ADJACENT: &str = "adjacent unavailable articles have ambiguous boundaries; trusted stored byte ranges are needed";
+
+/// Proven damage over the slots read so far, walked in file order.
+#[derive(Default)]
+struct Ledger {
+    /// Next slot to examine.
+    next: usize,
+    /// End of the last exact range.
+    end: u64,
+    /// A read slot without a range, waiting for the next exact start.
+    open: Option<usize>,
+    missing: SliceCount,
+    /// Two neighbouring slots have no range, so `finish` cannot place them.
+    ambiguous: bool,
+    /// The ranges do not chain; the ledger stops and `finish` reports why.
+    stopped: bool,
+}
+
+/// Distinct PAR2 slices touched by ascending byte ranges.
+#[derive(Default)]
+struct SliceCount {
+    last: Option<u64>,
+    count: usize,
+}
+
+impl SliceCount {
+    fn add(&mut self, range: &Range<u64>, size: u64) {
+        if range.is_empty() || size == 0 {
+            return;
+        }
+        let first = (range.start / size).max(self.last.map_or(0, |last| last + 1));
+        let last = (range.end - 1) / size;
+        if first <= last {
+            self.count = self
+                .count
+                .saturating_add(usize::try_from(last - first + 1).unwrap_or(usize::MAX));
+            self.last = Some(last);
+        }
+    }
+}
+
+/// Distinct slices of a layout that overlap an article every provider answered as missing.
+pub(super) fn missing_slices(articles: &[Article], size: u64) -> usize {
+    let mut slices = SliceCount::default();
+    for article in articles {
+        if article.id.is_some() && article.damage == Some(Damage::Missing) {
+            slices.add(&article.range, size);
+        }
+    }
+    slices.count
+}
+
+/// One article's exact range at `offset`, as `finish` requires.
+fn contiguous(range: &Range<u64>, offset: u64, length: u64) -> bool {
+    range.start == offset
+        && range.end > offset
+        && range.end <= length
+        && range.end - offset <= MAX_DECODED_LEN as u64
 }
 
 impl Slots {
@@ -24,6 +85,7 @@ impl Slots {
             parts: Vec::new(),
             length: None,
             total: None,
+            ledger: Ledger::default(),
         };
         let count = file.segments.iter().try_fold(0, |count, segment| {
             let number = usize::try_from(segment.number)
@@ -87,6 +149,58 @@ impl Slots {
     }
     pub fn damage(&mut self, index: usize, damage: Damage) {
         self.parts[index].damage = Some(damage);
+    }
+
+    /// The file length every observed yEnc header agreed on.
+    pub const fn length(&self) -> Option<u64> {
+        self.length
+    }
+
+    /// Distinct slices of `size` bytes that the ledger proved damaged.
+    pub const fn missing_slices(&self) -> usize {
+        self.ledger.missing.count
+    }
+
+    /// Whether two neighbouring read slots have no range, so `finish` must fail.
+    pub const fn ambiguous(&self) -> bool {
+        self.ledger.ambiguous
+    }
+
+    /// Walks the slots read before `upto` in order. Counts the slices of an article
+    /// only when every provider answered it as missing and its range is exact:
+    /// stored, or bounded by its neighbours. Omitted parts and corrupt bodies are
+    /// left to the slice pass, which can still find a saved repair or a good copy.
+    pub fn advance(&mut self, upto: usize, size: u64) {
+        let length = self.length.unwrap_or(u64::MAX);
+        let ledger = &mut self.ledger;
+        let lost = |slot: &Slot| slot.id.is_some() && slot.damage == Some(Damage::Missing);
+        while !ledger.stopped && !ledger.ambiguous && ledger.next < upto.min(self.parts.len()) {
+            let slot = &self.parts[ledger.next];
+            if let Some(range) = &slot.range {
+                if let Some(open) = ledger.open.take() {
+                    let gap = ledger.end..range.start;
+                    if !contiguous(&gap, ledger.end, length) {
+                        ledger.stopped = true;
+                        break;
+                    }
+                    if lost(&self.parts[open]) {
+                        ledger.missing.add(&gap, size);
+                    }
+                    ledger.end = gap.end;
+                }
+                if !contiguous(range, ledger.end, length) {
+                    ledger.stopped = true;
+                    break;
+                }
+                if lost(slot) {
+                    ledger.missing.add(range, size);
+                }
+                ledger.end = range.end;
+            } else if ledger.open.replace(ledger.next).is_some() {
+                ledger.ambiguous = true;
+            }
+            ledger.next += 1;
+        }
     }
 
     pub(super) fn remember(&mut self, index: usize, range: Range<u64>) -> Result<(), Error> {
@@ -160,9 +274,7 @@ impl Slots {
                 let end = if let Some(next) = self.parts.get(i + 1) {
                     next.range
                         .as_ref()
-                        .ok_or(Error::Unavailable(
-                            "adjacent unavailable articles have ambiguous boundaries; trusted stored byte ranges are needed",
-                        ))?
+                        .ok_or(Error::Unavailable(ADJACENT))?
                         .start
                 } else if self.total == Some(self.parts.len()) {
                     // Only a validated yEnc part count proves no article follows.
@@ -174,11 +286,7 @@ impl Slots {
                 };
                 offset..end
             };
-            if range.start != offset
-                || range.end <= offset
-                || range.end > length
-                || range.end - offset > MAX_DECODED_LEN as u64
-            {
+            if !contiguous(&range, offset, length) {
                 return Err(Error::Unavailable(
                     "article ranges do not provide exact contiguous source coverage",
                 ));
@@ -275,6 +383,43 @@ mod tests {
         slots.damage(1, Damage::Missing);
         let articles = slots.finish(20).unwrap();
         assert_eq!(articles[1].range, 10..20);
+    }
+
+    #[test]
+    fn the_ledger_counts_each_slice_a_missing_range_touches_once() {
+        let mut budget = budget();
+        let mut slots = Slots::new(&file(10), &mut budget).unwrap();
+        for i in [0, 2, 4, 6, 8, 9] {
+            let part = u32::try_from(i + 1).unwrap();
+            slots
+                .observe(i, &body(part, Some(10), 100), &mut budget)
+                .unwrap();
+        }
+        for i in [1, 3, 5] {
+            slots.damage(i, Damage::Missing);
+        }
+        // Only the slice pass judges a corrupt body: another read may still match.
+        slots.damage(7, Damage::Corrupt);
+        // With 15-byte slices, 10..20 touches slices 0 and 1, 30..40 slice 2, 50..60 slice 3.
+        slots.advance(4, 15);
+        assert_eq!(slots.missing_slices(), 2, "30..40 waits for its end");
+        slots.advance(10, 15);
+        assert_eq!(slots.missing_slices(), 4);
+        assert!(!slots.ambiguous());
+
+        let mut slots = Slots::new(&file(4), &mut budget).unwrap();
+        slots
+            .observe(0, &body(1, Some(4), 40), &mut budget)
+            .unwrap();
+        slots.damage(1, Damage::Missing);
+        slots.damage(2, Damage::Missing);
+        slots.advance(3, 15);
+        assert!(slots.ambiguous());
+        assert_eq!(slots.missing_slices(), 0);
+        assert!(matches!(
+            slots.finish(40),
+            Err(Error::Unavailable(super::ADJACENT))
+        ));
     }
 
     #[test]
