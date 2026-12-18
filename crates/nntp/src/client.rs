@@ -5,8 +5,6 @@ use std::time::{Duration, Instant};
 
 use infinidysk_core::repair::Omitted;
 use infinidysk_core::trace::{self, Probe};
-use tokio::sync::OwnedRwLockWriteGuard;
-use tokio_util::sync::CancellationToken;
 
 use crate::article::{Body, Expect, Placement};
 use crate::breaker::{Breaker, Outcome};
@@ -21,11 +19,11 @@ use crate::{ArticleFuture, Error, Progress};
 mod checks;
 mod diagnostic;
 pub use checks::ImportChecks;
+use diagnostic::LeaseShared;
 pub use diagnostic::{
     Busy, CheckAdmission, Cleanup, Diagnostic, DiagnosticRequest, DiagnosticTarget, LimitEvidence,
     OpenPlan, Opening, QUIT_MAX_BYTES, Refused, Reserve, SETUP_ATTEMPT_MAX_BYTES, Sibling,
 };
-use diagnostic::{LeaseShared, Registration};
 
 /// Sees every body a request returns, with the message-id, who asked, and whether the
 /// caller had already left (the reply was drained to keep the connection in sync).
@@ -87,10 +85,9 @@ pub struct Client {
     repairs: OnceLock<RepairLookup>,
     /// Rare (a miss followed by a hit), so a lock is fine.
     rescues: Mutex<HashMap<(u16, u16, trace::Outcome), u64>>,
-    /// Background requests pass this before being counted; a [`Lease`] holds it shut.
+    /// Background requests pass this before being counted; a [`Diagnostic`] holds it shut.
     gate: Arc<tokio::sync::RwLock<()>>,
-    /// The registered lease ([`Lease`] or [`Diagnostic`]); playback ends it instead of
-    /// waiting.
+    /// Playback ends the registered diagnostic instead of waiting.
     preempt: Arc<Mutex<Option<Arc<LeaseShared>>>>,
     /// Set while a lease is registered, so playback skips the lock otherwise.
     lease_active: Arc<std::sync::atomic::AtomicBool>,
@@ -101,22 +98,6 @@ pub struct Client {
     retired: Mutex<Vec<Weak<Downloads>>>,
     /// Replaced and detached pools, by settings id, until their last slot is gone.
     retired_pools: Mutex<Vec<(String, Ownership)>>,
-}
-
-/// Exclusive use of the providers for a diagnostic: background requests wait at
-/// admission until it drops, and playback cancels [`token`](Self::token).
-pub struct Lease {
-    token: CancellationToken,
-    _registration: Registration,
-    _gate: OwnedRwLockWriteGuard<()>,
-}
-
-impl Lease {
-    /// Cancelled when playback needs the providers.
-    #[must_use]
-    pub const fn token(&self) -> &CancellationToken {
-        &self.token
-    }
 }
 
 struct Known {
@@ -786,7 +767,7 @@ impl Client {
     }
 
     /// Tops each pool up to its warm floor, skipping open circuits and used-up quotas.
-    /// Does nothing while a [`Lease`] is held, and a lease waits for it to finish.
+    /// Does nothing while a [`Diagnostic`] is held, and a lease waits for it to finish.
     /// Failed opens are left to the pool's connect backoff, not the circuit breaker.
     pub async fn warm(&self) {
         let Ok(_open) = self.gate.try_read() else {
@@ -809,7 +790,7 @@ impl Client {
 
     /// Tries a login to the provider with settings id `key` now, ending its pause when
     /// it works, and closes its circuit once a connection is open. Shares a login
-    /// already being tried. Refused while a [`Lease`] is held, as the login could take
+    /// already being tried. Refused while a [`Diagnostic`] is held, as the login could take
     /// a connection the diagnostic counts on. `None` when no provider in use has that id.
     pub async fn retry(&self, key: &str) -> Option<Result<(), Arc<str>>> {
         let providers = self.snapshot();
@@ -1126,48 +1107,6 @@ impl Client {
         self.request(Command::Stat, message_id, tag).await.map(drop)
     }
 
-    /// Takes a [`Lease`] once every admitted request has finished and closes the idle
-    /// connections of provider `close`, so a diagnostic can open its own within the
-    /// provider's limit. `None` if work is still running after `drain` or playback
-    /// started meanwhile.
-    /// `drain` bounds the whole wait, the background gate included. The lease is
-    /// registered before anything is waited for, so playback starting at any point
-    /// wins. Also `None` while another lease is held or wanted, or while sockets of a
-    /// retired route generation of `close` are still open.
-    pub async fn exclusive(&self, close: &str, drain: Duration) -> Option<Lease> {
-        let shared = LeaseShared::new(CancellationToken::new());
-        let registration = self.register(&shared)?;
-        let deadline = tokio::time::Instant::now() + drain;
-        let gate = tokio::select! {
-            biased;
-            () = shared.token.cancelled() => return None,
-            gate = tokio::time::timeout_at(deadline, Arc::clone(&self.gate).write_owned()) => gate.ok()?,
-        };
-        let providers = self.snapshot();
-        while self.admitted.load(Ordering::SeqCst) > 0
-            || providers.iter().any(|e| e.provider.pool.busy() > 0)
-            || self.retired_sockets(&[close]) > 0
-        {
-            if shared.token.is_cancelled() || tokio::time::Instant::now() >= deadline {
-                return None;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        if let Some(entry) = providers.iter().find(|e| e.provider.key == close) {
-            let pool = &entry.provider.pool;
-            pool.close_idle();
-            while pool.live() > 0 && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }
-        self.grant(&shared).ok()?;
-        Some(Lease {
-            token: shared.token.clone(),
-            _registration: registration,
-            _gate: gate,
-        })
-    }
-
     /// Ends a registered lease at once. Lock-free unless one is registered.
     fn cancel_lease(&self) {
         // Pairs with the fence in `grant`: either this sees the lease, or the lease
@@ -1181,7 +1120,7 @@ impl Client {
         }
     }
 
-    /// Playback preempts a [`Lease`]; other work waits for it.
+    /// Playback preempts a [`Diagnostic`]; other work waits for it.
     async fn admit(&self, workload: Workload) -> Load {
         if workload == Workload::Stream {
             // Counted before the lease check, so a lease granted after it sees it.
@@ -1593,6 +1532,7 @@ mod tests {
     use super::*;
     use crate::{Downloads, Endpoint, PauseKind, PoolConfig, TlsMode};
     use infinidysk_testkit::{Corpus, Impairment, LoopbackServer};
+    use tokio_util::sync::CancellationToken;
 
     #[allow(clippy::unwrap_used)] // Test helper; panics are the assertions.
     fn provider(server: &LoopbackServer, downloads: &Arc<Downloads>) -> Provider {

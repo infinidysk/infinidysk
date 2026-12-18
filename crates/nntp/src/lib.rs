@@ -31,7 +31,7 @@ pub use article::{
 pub use bandwidth::Bandwidth;
 pub use client::{
     BodySink, Busy, CheckAdmission, Cleanup, Client, Diagnostic, DiagnosticRequest,
-    DiagnosticTarget, HedgeHint, ImportChecks, Lease, LimitEvidence, OpenPlan, Opening, Provider,
+    DiagnosticTarget, HedgeHint, ImportChecks, LimitEvidence, OpenPlan, Opening, Provider,
     ProviderBudget, QUIT_MAX_BYTES, Refused, RepairKey, RepairLookup, Reserve,
     SETUP_ATTEMPT_MAX_BYTES, Sibling,
 };

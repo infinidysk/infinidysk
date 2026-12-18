@@ -1270,13 +1270,6 @@ impl Pool {
         }
     }
 
-    /// Closes connections with no request on them.
-    pub(crate) fn close_idle(&self) {
-        self.lock()
-            .workers
-            .retain(|w| !w.tx.is_closed() && w.load.load(Ordering::Relaxed) > 0);
-    }
-
     /// Lets go of every connection: each says QUIT once its requests are answered.
     pub(crate) fn close(&self) {
         let mut state = self.lock();
