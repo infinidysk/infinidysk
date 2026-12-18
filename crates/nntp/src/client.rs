@@ -1253,6 +1253,8 @@ impl Client {
             token,
             preempt: Arc::clone(&self.preempt),
         };
+        // Set once a drain sleep ran; the deadline then holds even if work finished meanwhile.
+        let mut waited = false;
         while self.admitted.load(Ordering::SeqCst) > 0
             || self.snapshot().iter().any(|e| e.provider.pool.busy() > 0)
         {
@@ -1261,9 +1263,10 @@ impl Client {
                 return None;
             }
             tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
+            waited = true;
         }
-        // Deadline checks run only before a wait, so a zero `drain` still takes an idle
-        // client at once.
+        // Without a wait the deadline is not checked, so a zero `drain` still takes an
+        // idle client at once.
         loop {
             if lease.token.is_cancelled() {
                 return None;
@@ -1289,8 +1292,10 @@ impl Client {
                 return None;
             }
             tokio::time::sleep(Duration::from_millis(10).min(remaining)).await;
+            waited = true;
         }
-        (!lease.token.is_cancelled()).then_some(lease)
+        let expired = waited && tokio::time::Instant::now() >= deadline;
+        (!lease.token.is_cancelled() && !expired).then_some(lease)
     }
 
     fn cancel_lease(&self) {
