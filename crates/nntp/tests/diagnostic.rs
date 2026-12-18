@@ -11,7 +11,7 @@ use infinidysk_nntp::{
     DialProblem, Downloads, Endpoint, LimitEvidence, OpenPlan, Pool, PoolConfig, Provider, Refused,
     Reserve, SETUP_ATTEMPT_MAX_BYTES, Sibling, TlsMode, Usage, Workload,
 };
-use infinidysk_testkit::{Corpus, LoopbackServer, Refusal, post};
+use infinidysk_testkit::{Corpus, Impairment, LoopbackServer, Refusal, post};
 use tokio_util::sync::CancellationToken;
 
 const ARTICLE_SIZE: usize = 64 * 1024;
@@ -1071,4 +1071,213 @@ async fn playback_falls_back_while_a_closed_slot_lingers_and_recovers_when_it_re
     assert_eq!(primary.authenticated_connections(), 1);
     assert!(stats("p").paused.is_none());
     assert_eq!(downloads.available_permits(), 32);
+}
+
+/// Loopback pace for the slow test body: 64 kB chunks about a third of a second apart,
+/// so the reply is slow but never quiet for the 2 s silence guard.
+const PACED: u64 = 200_000;
+/// About 3.5 s at [`PACED`]: it is still arriving well past 1.5 s after any handover.
+const SLOW_BODY: usize = 700_000;
+const SMALL: usize = 4_000;
+/// The silence guard for a reply nobody waits for any more (`DRAIN_STALL`).
+const SILENCE: Duration = Duration::from_secs(2);
+
+/// One enabled provider with a single socket, so playback must share the test's, and
+/// an endpoint timeout far beyond the silence guard.
+fn single_socket(server: &LoopbackServer, downloads: &Arc<Downloads>) -> Client {
+    let mut s = setup(server, 1, 4);
+    s.endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    Client::new([provider("p", s, downloads)])
+}
+
+/// The provider's one open connection.
+fn only_connection(client: &Client) -> u32 {
+    let connections = &client.stats()[0].connections;
+    assert_eq!(connections.len(), 1);
+    connections[0].id
+}
+
+#[tokio::test]
+async fn a_test_body_still_arriving_at_handover_finishes_on_its_socket_before_playback() {
+    let slow = Corpus::generate(1025, 1, SLOW_BODY).data;
+    let small = Corpus::generate(1025, 2, SMALL).data;
+    let test = post("slow", "a.bin", &slow, SLOW_BODY);
+    let play = post("play", "b.bin", &small, SMALL);
+    let server = LoopbackServer::start_impaired(
+        test.iter().chain(&play).cloned(),
+        Impairment {
+            bandwidth: Some(PACED),
+            ..Impairment::default()
+        },
+    )
+    .await
+    .unwrap();
+    let downloads = Downloads::new(32);
+    let client = Arc::new(single_socket(&server, &downloads));
+    client.prewarm(1).await;
+    let socket = only_connection(&client);
+    // Control: the same playback workload on the idle warm socket.
+    let started = Instant::now();
+    let body = client
+        .body(&play[0].message_id, Workload::Stream, None)
+        .await
+        .unwrap();
+    let control = started.elapsed();
+    assert_eq!(&body.data[..], &small[..SMALL]);
+
+    let meter = Arc::new(Usage::default());
+    let mut diagnostic = client.diagnose(request("p", 4, &meter)).await.unwrap();
+    let opening = diagnostic.open(PLAN).await;
+    assert_eq!(
+        (
+            opening.reused,
+            opening.reserved,
+            opening.tested,
+            opening.depth
+        ),
+        (1, 0, 1, 1)
+    );
+    // Opening may meter setup traffic; only the delta from here is the BODY's.
+    let opened = meter.used();
+    diagnostic.send(0, &test[0].message_id, None).unwrap();
+    eventually("the test body is under way", || {
+        meter.used() - opened > 2 * 64 * 1024
+    })
+    .await;
+
+    let started = Instant::now();
+    let playback = tokio::spawn({
+        let (client, id) = (Arc::clone(&client), play[1].message_id.clone());
+        async move {
+            let body = client.body(&id, Workload::Stream, None).await;
+            (body, started.elapsed())
+        }
+    });
+    eventually("playback preempts", || diagnostic.preempted()).await;
+    let completion = next(&mut diagnostic).await;
+    let drained = started.elapsed();
+    assert!(completion.sent && completion.after_handover);
+    assert_eq!(
+        completion.result.as_ref().ok(),
+        Some(&SLOW_BODY),
+        "the whole body, CRC-checked"
+    );
+    assert_eq!(completion.connection, socket);
+    assert!(
+        drained >= Duration::from_millis(1500),
+        "the handed-back body kept arriving: {drained:?}"
+    );
+
+    let (body, first_usable) = playback.await.unwrap();
+    let body = body.unwrap();
+    assert_eq!(&body.data[..], &small[SMALL..], "no test bytes in playback");
+    assert!(
+        first_usable <= drained + control + Duration::from_millis(300),
+        "playback waits only for the owed reply: {first_usable:?}, drained {drained:?}, \
+         control {control:?}"
+    );
+    assert_eq!(
+        meter.used() - opened,
+        completion.wire_bytes,
+        "the test owns its reply and nothing of playback's"
+    );
+    assert_eq!(server.peak_connections(), 1, "no redial");
+    assert_eq!(
+        only_connection(&client),
+        socket,
+        "the same socket served both"
+    );
+    assert_eq!(server.body_counts().get(&test[0].message_id), Some(&1));
+    let cleanup = diagnostic.finish().await;
+    assert!(cleanup.preempted);
+    eventually("permits are back", || downloads.available_permits() == 32).await;
+}
+
+#[tokio::test]
+async fn a_test_body_silent_mid_body_at_handover_is_cut_by_the_silence_guard() {
+    let corpus = Corpus::generate(1025, 4, ARTICLE_SIZE);
+    let article = |i: usize| &corpus.data[i * ARTICLE_SIZE..(i + 1) * ARTICLE_SIZE];
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let downloads = Downloads::new(32);
+    let client = Arc::new(single_socket(&server, &downloads));
+    client.prewarm(1).await;
+    let socket = only_connection(&client);
+    let started = Instant::now();
+    client
+        .body(&corpus.articles[1].message_id, Workload::Stream, None)
+        .await
+        .unwrap();
+    let control = started.elapsed();
+
+    let meter = Arc::new(Usage::default());
+    let mut diagnostic = client.diagnose(request("p", 4, &meter)).await.unwrap();
+    let opening = diagnostic.open(PLAN).await;
+    assert_eq!(
+        (opening.reused, opening.reserved, opening.tested),
+        (1, 0, 1)
+    );
+    let opened = meter.used();
+    let test = &corpus.articles[0].message_id;
+    // The release is kept, so the provider stays silent mid-body with the socket open.
+    let (arrived, release) = server.drop_midway(test);
+    diagnostic.send(0, test, None).unwrap();
+    arrived.await.unwrap();
+    eventually("half the body was read", || {
+        meter.used() - opened > ARTICLE_SIZE as u64 / 3
+    })
+    .await;
+
+    let started = Instant::now();
+    let body = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.body(&corpus.articles[2].message_id, Workload::Stream, None),
+    )
+    .await
+    .expect("playback recovers before the endpoint timeout")
+    .unwrap();
+    let first_usable = started.elapsed();
+    assert!(diagnostic.preempted());
+    assert_eq!(&body.data[..], article(2), "no test bytes in playback");
+    // The ordinary guards would wait 5 s (progress grace) or 10 s (reply timeout).
+    assert!(
+        first_usable <= SILENCE + control + Duration::from_millis(500),
+        "recovery starts at the silence guard: {first_usable:?}, control {control:?}"
+    );
+    assert_ne!(
+        only_connection(&client),
+        socket,
+        "the silent socket was replaced"
+    );
+
+    let completion = next(&mut diagnostic).await;
+    assert!(completion.sent && completion.after_handover);
+    assert!(completion.result.is_err(), "{:?}", completion.result);
+    assert_eq!(completion.connection, socket);
+    assert_eq!(meter.used() - opened, completion.wire_bytes);
+    assert!(completion.wire_bytes < corpus.articles[0].wire.len() as u64);
+    let cleanup = diagnostic.finish().await;
+    assert!(cleanup.preempted);
+
+    // The test's silence is no provider failure: playback is not paused or demoted.
+    let stats = &client.stats()[0];
+    assert_eq!((stats.trips, stats.connect_failures), (0, 0));
+    assert!(stats.paused.is_none());
+    let started = Instant::now();
+    let body = client
+        .body(&corpus.articles[3].message_id, Workload::Stream, None)
+        .await
+        .unwrap();
+    assert_eq!(&body.data[..], article(3));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    eventually("permits are back", || downloads.available_permits() == 32).await;
+    drop(release);
 }
