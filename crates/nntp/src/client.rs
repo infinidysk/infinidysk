@@ -1936,14 +1936,25 @@ mod tests {
             .unwrap();
         let client = Client::new([login_provider(&server, &Downloads::new(4), 0)]);
         let key = client.snapshot()[0].provider.key.clone();
-        let lease = client
-            .exclusive(&key, Duration::from_secs(1))
+        let diagnostic = client
+            .diagnose(DiagnosticRequest {
+                target: DiagnosticTarget::Enabled {
+                    key: key.clone(),
+                    reserve: Reserve::Primary,
+                },
+                siblings: Vec::new(),
+                depth: 1,
+                meter: Arc::new(crate::Usage::default()),
+                uncapped: false,
+                wait: Duration::from_secs(1),
+                cancel: CancellationToken::new(),
+            })
             .await
             .unwrap();
         let reason = client.retry(&key).await.unwrap().expect_err("busy");
         assert!(reason.contains("speed test"), "{reason}");
         assert_eq!(server.logins(), 0);
-        drop(lease);
+        drop(diagnostic);
         assert_eq!(client.retry(&key).await, Some(Ok(())));
         assert_eq!(server.logins(), 1);
     }

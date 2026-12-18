@@ -276,8 +276,12 @@ pub async fn post_provider_retry(
 
 #[cfg(test)]
 mod tests {
-    use infinidysk_nntp::{Downloads, Pool, PoolConfig, Provider, TlsMode};
+    use infinidysk_nntp::{
+        Busy, DiagnosticRequest, DiagnosticTarget, Downloads, Pool, PoolConfig, Provider, Reserve,
+        TlsMode, Usage,
+    };
     use infinidysk_testkit::{LoopbackServer, QuitReply};
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
 
@@ -301,13 +305,26 @@ mod tests {
             priority: 0,
             backbone: None,
         }]));
-        let drain = Duration::from_millis(100);
+        let lease = || {
+            client.diagnose(DiagnosticRequest {
+                target: DiagnosticTarget::Enabled {
+                    key: "p".to_owned(),
+                    reserve: Reserve::Primary,
+                },
+                siblings: Vec::new(),
+                depth: 1,
+                meter: Arc::new(Usage::default()),
+                uncapped: false,
+                wait: Duration::from_millis(100),
+                cancel: CancellationToken::new(),
+            })
+        };
 
         // A check while a lease is held is busy and never dials.
-        let lease = client.exclusive("p", drain).await.unwrap();
+        let lease_held = lease().await.unwrap();
         assert!(connect_once(&client, &endpoint()).await.is_none());
         assert_eq!(server.peak_connections(), 0);
-        drop(lease);
+        drop(lease_held);
 
         // A check that worked ends with QUIT.
         assert!(matches!(
@@ -330,9 +347,9 @@ mod tests {
         })
         .await
         .expect("the check sent QUIT");
-        assert!(client.exclusive("p", drain).await.is_none());
+        assert_eq!(lease().await.err(), Some(Busy::Deadline("background work")));
         assert_eq!(check.await.unwrap(), Some(true));
-        assert!(client.exclusive("p", drain).await.is_some());
+        assert!(lease().await.is_ok());
     }
 
     #[test]

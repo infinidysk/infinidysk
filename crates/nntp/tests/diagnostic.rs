@@ -451,40 +451,7 @@ async fn playback_arriving_while_a_lease_waits_for_the_gate_wins() {
         &downloads,
     )]));
 
-    // A manual check holds the gate open; the old lease waited for it without a bound.
-    let check = client.admit_check().unwrap();
-    let started = Instant::now();
-    assert!(
-        client
-            .exclusive("p", Duration::from_millis(100))
-            .await
-            .is_none()
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "the deadline covers the gate"
-    );
-
-    let lease = tokio::spawn({
-        let client = Arc::clone(&client);
-        async move {
-            client
-                .exclusive("p", Duration::from_secs(5))
-                .await
-                .is_some()
-        }
-    });
-    eventually("the lease registers", || client.lease_registered()).await;
-    client
-        .body(&corpus.articles[0].message_id, Workload::Stream, None)
-        .await
-        .unwrap();
-    drop(check);
-    assert!(
-        !lease.await.unwrap(),
-        "playback registered during the wait wins"
-    );
-
+    // A manual check holds the gate open while the diagnostic waits for it.
     let check = client.admit_check().unwrap();
     let diagnose = tokio::spawn({
         let client = Arc::clone(&client);
