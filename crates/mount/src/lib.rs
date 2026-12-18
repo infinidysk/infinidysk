@@ -1122,7 +1122,7 @@ fn parent_app(
 
 /// `comm` for `pid`, or the full name when the kernel may have cut it short.
 fn untruncated(pid: u32, comm: String) -> String {
-    if comm.len() < COMM_MAX {
+    if !maybe_cut(&comm) {
         return comm;
     }
     let cmdline = read_proc(&format!("/proc/{pid}/cmdline"));
@@ -1132,14 +1132,23 @@ fn untruncated(pid: u32, comm: String) -> String {
 /// The file name of `argv[0]` when `comm` fills the kernel's limit and that file name
 /// starts with it; `comm` otherwise, so a process that rewrote its arguments keeps it.
 fn full_name(comm: String, cmdline: Option<&str>) -> String {
-    if comm.len() < COMM_MAX {
+    if !maybe_cut(&comm) {
         return comm;
     }
+    // The cut can split a UTF-8 character (decoded lossily as U+FFFD) or end in a space.
+    let prefix =
+        comm.trim_end_matches(|c: char| c == char::REPLACEMENT_CHARACTER || c.is_whitespace());
     cmdline
         .and_then(|cmdline| cmdline.split('\0').next())
         .and_then(|argv0| argv0.rsplit('/').next())
-        .filter(|name| name.len() > comm.len() && name.starts_with(comm.as_str()))
-        .map_or(comm, str::to_owned)
+        .filter(|name| name.len() > prefix.len() && name.starts_with(prefix))
+        .map_or_else(|| comm.trim_end().to_owned(), str::to_owned)
+}
+
+/// Whether the kernel may have cut `comm`. Readers trim the trailing newline and
+/// whitespace, so a cut that ended in a space arrives one byte short of the limit.
+const fn maybe_cut(comm: &str) -> bool {
+    comm.len() >= COMM_MAX - 1
 }
 
 fn read_proc(path: &str) -> Option<String> {
@@ -2507,6 +2516,24 @@ mod tests {
             "argv[0] of another program keeps comm"
         );
         assert_eq!(full_name("worker-process-".into(), None), "worker-process-");
+        assert_eq!(
+            full_name(
+                "Media Server \u{FFFD}".into(),
+                Some("/opt/Media Server Ünïcode\0")
+            ),
+            "Media Server Ünïcode",
+            "a cut inside a multibyte character still finds argv[0]"
+        );
+        assert_eq!(
+            full_name("Media Server".into(), Some("/opt/Media Server Main\0")),
+            "Media Server",
+            "a 12-byte name is whole"
+        );
+        assert_eq!(
+            full_name("Media Servers1".into(), Some("/opt/Media Servers1 Main\0")),
+            "Media Servers1 Main",
+            "a cut that ended in a space arrives trimmed to 14 bytes"
+        );
         assert_eq!(
             full_name("worker-process-".into(), Some("")),
             "worker-process-"

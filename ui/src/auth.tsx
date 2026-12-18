@@ -329,7 +329,9 @@ async function credentials(
     return await body(Promise.resolve(result));
   } catch (error) {
     const wait = retryAfter(result.response.headers.get("Retry-After"));
-    if (error instanceof HttpError && error.status === 429 && wait !== null) {
+    // A one-second wait is a busy or full sign-in table (or the last second of a lockout):
+    // the server's own message says which, so only a longer lockout gets the countdown.
+    if (error instanceof HttpError && error.status === 429 && wait !== null && wait > 1) {
       throw new Throttled(error.message, wait);
     }
     throw error;

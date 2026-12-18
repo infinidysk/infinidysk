@@ -1,6 +1,6 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCheck, ChevronRight, Download, Info, Loader2, Pause, Play, RotateCcw, Search, Trash2, TriangleAlert, Upload } from "lucide-react";
-import { type ReactNode, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { Link, useLocation } from "react-router";
 import { toast } from "sonner";
@@ -21,12 +21,15 @@ import { Empty, Failure, IconButton, InfoTip, Loading, PAGE, PageHeader, Pager, 
 const RING = 2 * Math.PI * 6;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SEEN = "infinidysk.queue.seen-through";
+/** Fired on `window` after this tab changes the seen marker, so a mounted Queue reads it again. */
+const SEEN_CHANGED = "infinidysk:queue-seen";
 
 /** Stores the seen marker; `undefined` clears it. False when the browser refused to store it. */
 function writeSeenThrough(value: number | undefined) {
   try {
     if (value === undefined) localStorage.removeItem(SEEN);
     else localStorage.setItem(SEEN, String(value));
+    dispatchEvent(new Event(SEEN_CHANGED));
     return true;
   } catch {
     return false;
@@ -445,6 +448,23 @@ export function Queue() {
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState<"any" | Schemas["HistoryStatus"]>("any");
   const [seenThrough, setSeenThrough] = useState(readSeenThrough);
+  // The toast's Undo can run after this page was left and opened again, and another tab can
+  // move the marker: follow the stored value either way.
+  useEffect(() => {
+    const sync = () => {
+      setSeenThrough(readSeenThrough());
+      setOffset(0);
+    };
+    const fromTab = (e: StorageEvent) => {
+      if (e.key === SEEN || e.key === null) sync();
+    };
+    addEventListener(SEEN_CHANGED, sync);
+    addEventListener("storage", fromTab);
+    return () => {
+      removeEventListener(SEEN_CHANGED, sync);
+      removeEventListener("storage", fromTab);
+    };
+  }, []);
   const term = search.trim();
   const filtered = term !== "" || status !== "any";
   const queue = useQuery({ queryKey: ["queue"], queryFn: () => body(api.GET("/api/v1/queue")) });
@@ -526,8 +546,9 @@ export function Queue() {
       action: {
         label: t("queue.toast.undo"),
         // Only while nothing has moved the marker since; a later mark or Show all wins.
+        // Writes storage only: the Queue on screen, maybe a newer one, follows SEEN_CHANGED.
         onClick: () => {
-          if (readSeenThrough() === through) setSeen(before);
+          if (readSeenThrough() === through) writeSeenThrough(before);
         },
       },
     });

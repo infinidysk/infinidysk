@@ -174,7 +174,11 @@ fn accepts_gzip(request: &HeaderMap) -> bool {
         let mut parts = coding.split(';');
         let name = parts.next().unwrap_or_default().trim();
         let allowed = parts
-            .filter_map(|p| p.trim().strip_prefix("q="))
+            .filter_map(|p| {
+                let p = p.trim();
+                // Parameter names are case-insensitive: `Q=0` refuses gzip too.
+                (p.len() >= 2 && p[..2].eq_ignore_ascii_case("q=")).then(|| &p[2..])
+            })
             .all(|q| q.trim().parse::<f32>().is_ok_and(|q| q > 0.0));
         if name.eq_ignore_ascii_case("gzip") || name.eq_ignore_ascii_case("x-gzip") {
             return allowed;
@@ -202,15 +206,18 @@ async fn gzipped(data: &[u8], hash: [u8; 32]) -> Option<Bytes> {
     }
     // One copy per file content, on the first request only.
     let data = data.to_vec();
-    // A failed task is not cached: the next request tries again.
-    let body = tokio::task::spawn_blocking(move || gzip(&data))
-        .await
-        .ok()?;
-    CACHE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(hash, body.clone());
-    body
+    // The task stores its result itself, so the work is kept when this request goes away
+    // while it runs. A task that panics stores nothing: the next request tries again.
+    tokio::task::spawn_blocking(move || {
+        let body = gzip(&data);
+        CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(hash, body.clone());
+        body
+    })
+    .await
+    .ok()?
 }
 
 /// `None` when gzip does not make the file smaller.
