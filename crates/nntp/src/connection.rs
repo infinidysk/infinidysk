@@ -1122,19 +1122,31 @@ impl Connection {
     /// Ends the connection the way downloaders do: QUIT, the 205 reply, then a clean
     /// close. Best effort within [`QUIT_WAIT`]. With replies still owed it only closes,
     /// since QUIT would queue behind them.
-    pub async fn quit(mut self) {
+    pub async fn quit(self) {
+        let _ = self.quit_verified().await;
+    }
+
+    /// [`quit`](Self::quit), with its outcome: `Ok` only when the provider answered
+    /// 205 and the socket closed cleanly within [`QUIT_WAIT`]. With replies still owed
+    /// it only closes and fails as [`Error::InvalidArgument`]; another status fails as
+    /// [`Error::Status`].
+    pub async fn quit_verified(mut self) -> Result<(), Error> {
         if !self.pending.is_empty() {
-            return;
+            return Err(Error::InvalidArgument("quit with replies owed"));
         }
         self.write_buf.clear();
         self.write_buf.extend_from_slice(b"QUIT\r\n");
-        let _ = timeout(QUIT_WAIT, async {
+        timeout(QUIT_WAIT, async {
             self.flush().await?;
-            self.read_status().await?;
+            match self.read_status().await? {
+                205 => {}
+                code => return Err(self.unexpected(code)),
+            }
             self.stream.shutdown().await?;
             Ok::<(), Error>(())
         })
-        .await;
+        .await
+        .unwrap_or(Err(Error::Timeout))
     }
 
     /// Sends all queued commands in one write.

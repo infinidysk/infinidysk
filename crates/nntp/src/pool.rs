@@ -124,9 +124,13 @@ const LARGE_ARTICLE: u32 = 2_097_152;
 #[derive(Default)]
 struct State {
     workers: Vec<Worker>,
-    /// Reserved from before the handshake until the socket closes, including QUIT.
+    /// Reserved from before the handshake until the socket closes, including QUIT. Each
+    /// slot has one owner, a [`Slot`], in exactly one [`Role`]: `connecting`,
+    /// `closing`, or serving (the rest).
     slots: usize,
     connecting: usize,
+    /// Sockets out of dispatch that are still open: saying QUIT or draining to close.
+    closing_sockets: usize,
     closing: bool,
     /// `(limit, since)` after the provider turned a connect away while others were up.
     throttle: Option<(usize, Instant)>,
@@ -265,6 +269,11 @@ impl State {
 
     fn live(&self) -> usize {
         self.workers.iter().filter(|w| !w.tx.is_closed()).count()
+    }
+
+    /// Sockets that hold a slot and finished their handshake, closing ones included.
+    const fn open_sockets(&self) -> usize {
+        self.slots - self.connecting
     }
 
     /// Effective connection limit, regrowing one per [`THROTTLE_STEP`] after a throttle.
@@ -1296,10 +1305,20 @@ impl Pool {
         self.stream_busy.load(Ordering::Relaxed)
     }
 
-    /// Open connections.
+    /// Open connections, closing ones included.
     pub(crate) fn live(&self) -> usize {
-        let state = self.lock();
-        state.slots - state.connecting
+        self.lock().open_sockets()
+    }
+
+    /// Open connections out of dispatch that are saying QUIT or closing.
+    pub(crate) fn closing_sockets(&self) -> usize {
+        self.lock().closing_sockets
+    }
+
+    /// Who owns this pool's slots, for a caller that must see them close after the
+    /// pool itself is gone (a retired route generation).
+    pub(crate) fn ownership(&self) -> Ownership {
+        Ownership(Arc::downgrade(&self.state))
     }
 
     /// Connection tasks taking requests, and how many of them have none.
@@ -2399,13 +2418,28 @@ impl Pool {
             changed: Arc::clone(&self.changed),
             admission: Arc::clone(&self.admission),
             throttled: Arc::clone(&self.throttled),
-            connecting: true,
+            role: Role::Connecting,
             probe,
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The slots of one pool, seen after the pool is dropped. Every handshake and worker
+/// task holds the pool's state, so it lives exactly as long as some socket does.
+#[derive(Clone)]
+pub(crate) struct Ownership(std::sync::Weak<Mutex<State>>);
+
+impl Ownership {
+    /// `(slots, connecting, closing)`: all zero once every socket is gone.
+    pub(crate) fn sockets(&self) -> (usize, usize, usize) {
+        self.0.upgrade().map_or((0, 0, 0), |state| {
+            let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            (state.slots, state.connecting, state.closing_sockets)
+        })
     }
 }
 
@@ -2438,13 +2472,25 @@ async fn dispatch(tx: &mpsc::Sender<Request>, mut request: Request) -> Option<Re
     response.await.ok()
 }
 
+/// What the one owner of a [`Slot`] is doing with it. Each role has its own count in
+/// [`State`], so held capacity, open sockets and closing sockets never drift apart.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Role {
+    /// Resolving, connecting or logging in.
+    Connecting,
+    /// Logged in and owned by its worker task.
+    Serving,
+    /// Out of dispatch: saying QUIT or closing.
+    Closing,
+}
+
 /// One provider slot, owned first by the handshake and then by the worker.
 struct Slot {
     state: Arc<Mutex<State>>,
     changed: Arc<Notify>,
     admission: Arc<Downloads>,
     throttled: Arc<AtomicBool>,
-    connecting: bool,
+    role: Role,
     /// The one connect after a pause, by id; ending it in any way lets the next one go.
     probe: Option<u64>,
 }
@@ -2462,8 +2508,7 @@ impl Slot {
         usage: Option<Arc<Usage>>,
         host: String,
     ) -> ((mpsc::Sender<Request>, Load, u32), bool) {
-        state.connecting -= 1;
-        self.connecting = false;
+        self.set_role(state, Role::Serving);
         if let Some(id) = self.probe.take() {
             state.end_probe(id);
         }
@@ -2503,6 +2548,30 @@ impl Slot {
         ((tx, acquired, id), grew)
     }
 
+    /// Moves this slot to `role`, under the caller's lock.
+    fn set_role(&mut self, state: &mut State, role: Role) {
+        match self.role {
+            Role::Connecting => state.connecting -= 1,
+            Role::Closing => state.closing_sockets -= 1,
+            Role::Serving => {}
+        }
+        match role {
+            Role::Connecting => state.connecting += 1,
+            Role::Closing => state.closing_sockets += 1,
+            Role::Serving => {}
+        }
+        self.role = role;
+    }
+
+    /// The worker left dispatch and closes its socket now.
+    fn closing(&mut self) {
+        if self.role != Role::Closing {
+            let state = Arc::clone(&self.state);
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            self.set_role(&mut state, Role::Closing);
+        }
+    }
+
     fn retire(&self, rx: &mut mpsc::Receiver<Request>, floor: usize) -> bool {
         let state = self.lock();
         if state.workers.iter().filter(|w| !w.tx.is_closed()).count() <= floor {
@@ -2517,10 +2586,13 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut state = self.lock();
+        let state = Arc::clone(&self.state);
+        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
         state.slots -= 1;
-        if self.connecting {
-            state.connecting -= 1;
+        match self.role {
+            Role::Connecting => state.connecting -= 1,
+            Role::Closing => state.closing_sockets -= 1,
+            Role::Serving => {}
         }
         if let Some(id) = self.probe {
             state.end_probe(id);
@@ -2610,7 +2682,7 @@ enum Idle {
 /// connection-level error. Any requests still queued are dropped, which callers see
 /// as unanswered and retry.
 async fn run(
-    slot: Slot,
+    mut slot: Slot,
     mut conn: Connection,
     mut rx: mpsc::Receiver<Request>,
     config: PoolConfig,
@@ -2634,7 +2706,10 @@ async fn run(
             match idle {
                 Idle::Received => match received {
                     Some(request) => enqueue(&mut conn, &mut in_flight, request),
-                    None => return conn.quit().await,
+                    None => {
+                        slot.closing();
+                        return conn.quit().await;
+                    }
                 },
                 Idle::HungUp => {
                     drop(rx);
@@ -2656,6 +2731,7 @@ async fn run(
                     if slot.retire(&mut rx, floor) {
                         // Closed before QUIT, so no request is sent to this connection.
                         drop(rx);
+                        slot.closing();
                         return conn.quit().await;
                     }
                     // A warm connection waits on, silent like a downloader's.
@@ -4641,5 +4717,144 @@ mod tests {
         assert!(woke.is_some());
         drop(woke);
         drop(held);
+    }
+
+    /// A provider that greets and logs in but never answers anything after that.
+    async fn mute_server() -> u16 {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    write.write_all(b"200 ready\r\n").await.unwrap();
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(_)) = lines.next_line().await {}
+                    drop(write);
+                });
+            }
+        });
+        port
+    }
+
+    fn plain_pool(port: u16, max_connections: usize) -> Pool {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(30),
+            min_connections: 0,
+        };
+        Pool::with_own_downloads(endpoint, config).unwrap()
+    }
+
+    async fn settled(pool: &Pool) {
+        for _ in 0..400 {
+            if pool.occupied() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let state = pool.lock();
+        assert_eq!(
+            (state.slots, state.connecting, state.closing_sockets),
+            (0, 0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn every_slot_has_one_owner_through_failed_dials_close_and_quit() {
+        // Failed dials release their slot and their connecting count.
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        let pool = plain_pool(dead_port, 3);
+        pool.prewarm(3).await;
+        settled(&pool).await;
+
+        // A closing socket keeps its slot, counted apart from serving and connecting
+        // ones, until its QUIT ends.
+        let pool = plain_pool(mute_server().await, 2);
+        pool.prewarm(2).await;
+        assert_eq!(pool.live(), 2);
+        assert_eq!(pool.closing_sockets(), 0);
+        let owner = pool.ownership();
+        pool.close();
+        for _ in 0..100 {
+            if pool.closing_sockets() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(pool.closing_sockets(), 2, "unanswered QUIT keeps the slot");
+        assert_eq!(pool.live(), 2);
+        assert_eq!(pool.lock().connecting, 0);
+        drop(pool);
+        assert_eq!(
+            owner.sockets(),
+            (2, 0, 2),
+            "the dropped pool's sockets stay visible"
+        );
+        for _ in 0..400 {
+            if owner.sockets().0 == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(owner.sockets(), (0, 0, 0));
+
+        // A retired route stops connects; every reservation is returned.
+        let server = infinidysk_testkit::LoopbackServer::start(Vec::new())
+            .await
+            .unwrap();
+        let pool = plain_pool(server.addr().port(), 2);
+        pool.prewarm(1).await;
+        pool.retire();
+        pool.prewarm(2).await;
+        settled(&pool).await;
+        assert_eq!(server.quit_commands(), 1);
+    }
+
+    #[tokio::test]
+    async fn verified_quit_reports_the_goodbye_and_its_absence() {
+        let server = infinidysk_testkit::LoopbackServer::start(Vec::new())
+            .await
+            .unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let conn = Connection::connect(&endpoint).await.unwrap();
+        conn.quit_verified().await.unwrap();
+
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            mute_server().await,
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let conn = Connection::connect(&endpoint).await.unwrap();
+        assert!(matches!(conn.quit_verified().await, Err(Error::Timeout)));
+
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        conn.send_stat("owed@test").unwrap();
+        assert!(matches!(
+            conn.quit_verified().await,
+            Err(Error::InvalidArgument(_))
+        ));
     }
 }

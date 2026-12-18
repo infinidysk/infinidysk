@@ -13,7 +13,7 @@ use crate::breaker::{Breaker, Outcome};
 use crate::connection::validate_message_id;
 use crate::downloads::{Demand, Downloads, Lane};
 use crate::missing::Missing;
-use crate::pool::{Command, Failure, FetchGuard, Guarded, Load, Pool, Tag, join_all};
+use crate::pool::{Command, Failure, FetchGuard, Guarded, Load, Ownership, Pool, Tag, join_all};
 use crate::stall::StallGuard;
 use crate::stats::{self, ProviderStats, Rescue, Stats, Workload};
 use crate::{ArticleFuture, Error, Progress};
@@ -90,6 +90,9 @@ pub struct Client {
     /// Download budgets a [`Client::replace`] swapped out. Requests admitted under them can
     /// still hold their slots, which the current budget does not count.
     retired: Mutex<Vec<Weak<Downloads>>>,
+    /// Pools a [`Client::replace`] swapped out, by settings id, while any of their
+    /// handshakes or sockets is alive.
+    retired_pools: Mutex<Vec<(String, Ownership)>>,
 }
 
 /// Exclusive use of the providers for a diagnostic: background requests wait at
@@ -279,6 +282,7 @@ impl Client {
             preempt: Arc::default(),
             admitted: Arc::default(),
             retired: Mutex::default(),
+            retired_pools: Mutex::default(),
         };
         client.replace(providers);
         client
@@ -350,6 +354,17 @@ impl Client {
             retire_budget(entry.provider.pool.admission());
         }
         drop(retired);
+        let mut pools = self
+            .retired_pools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pools.retain(|(_, owner)| owner.sockets().0 > 0);
+        pools.extend(
+            previous
+                .iter()
+                .map(|e| (e.provider.key.clone(), e.provider.pool.ownership())),
+        );
+        drop(pools);
         self.refresh_checks();
         previous
     }
@@ -493,6 +508,25 @@ impl Client {
                 count,
             })
             .collect()
+    }
+
+    /// Handshakes and sockets, closing ones included, still alive in swapped-out pools
+    /// of the providers with these settings ids.
+    pub(crate) fn retired_sockets(&self, keys: &[&str]) -> usize {
+        let mut pools = self
+            .retired_pools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut open = 0;
+        pools.retain(|(key, owner)| {
+            let (slots, _, _) = owner.sockets();
+            if keys.contains(&key.as_str()) {
+                open += slots;
+            }
+            slots > 0
+        });
+        drop(pools);
+        open
     }
 
     fn has_retired_in_flight(&self) -> bool {
@@ -3555,5 +3589,36 @@ mod tests {
 
         stalled.abort();
         drop(release);
+    }
+
+    #[tokio::test]
+    async fn a_retired_generation_keeps_its_sockets_counted_until_they_close() {
+        let corpus = Corpus::generate(1025, 1, 4096);
+        let server = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(4);
+        let client = Arc::new(Client::new([provider(&server, &downloads)]));
+        let key = server.addr().port().to_string();
+        let id = corpus.articles[0].message_id.clone();
+        let (arrived, release) = server.hold_article(&id);
+        let read = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.body(&id, Workload::Queue, None).await }
+        });
+        arrived.await.unwrap();
+        assert_eq!(client.retired_sockets(&[key.as_str()]), 0);
+        client.retire([provider(&server, &downloads)]);
+        assert_eq!(client.retired_sockets(&[key.as_str()]), 1);
+        assert_eq!(client.retired_sockets(&["other"]), 0);
+        release.send(()).unwrap();
+        read.await.unwrap().unwrap();
+        for _ in 0..200 {
+            if client.retired_sockets(&[key.as_str()]) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(client.retired_sockets(&[key.as_str()]), 0);
     }
 }
