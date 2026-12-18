@@ -1406,7 +1406,8 @@ export interface paths {
         /**
          * Opens one connection with a provider's settings, saved or not, and logs in, through
          *     the saved provider proxy when it is on. A masked password is the saved password of
-         *     the provider with the same id.
+         *     the provider with the same id. Busy, without connecting, while a speed test holds the
+         *     providers.
          */
         post: operations["post_provider_check"];
         delete?: never;
@@ -1428,6 +1429,7 @@ export interface paths {
          * Opens a tunnel through a SOCKS5 proxy, saved or not, to a saved provider and reads
          *     its greeting with that provider's TLS setting. Stops before the provider login, so
          *     the proxy tried never gets the provider's username or password. Changes nothing.
+         *     Busy, without connecting, while a speed test holds the providers.
          */
         post: operations["post_proxy_check"];
         delete?: never;
