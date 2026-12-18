@@ -37,7 +37,7 @@ enum Cond {
 
 /// How the server answers a `GET` of a key it does not have.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Absent {
+pub(super) enum Absent {
     NoSuchKey,
     Denied,
 }
@@ -51,28 +51,28 @@ struct Fault {
 }
 
 #[derive(Debug, Clone)]
-struct Seen {
-    method: Method,
+pub(super) struct Seen {
+    pub(super) method: Method,
     host: String,
-    path: String,
+    pub(super) path: String,
     signed: bool,
 }
 
-struct Fake {
-    objects: Mutex<HashMap<String, Bytes>>,
+pub(super) struct Fake {
+    pub(super) objects: Mutex<HashMap<String, Bytes>>,
     cond: Mutex<Cond>,
-    absent: Mutex<Absent>,
+    pub(super) absent: Mutex<Absent>,
     faults: Mutex<VecDeque<Fault>>,
     delay: Mutex<Duration>,
     seen: Mutex<Vec<Seen>>,
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Fake {
-    fn fault(&self, status: u16, code: &'static str) {
+    pub(super) fn fault(&self, status: u16, code: &'static str) {
         lock(&self.faults).push_back(Fault {
             status,
             code,
@@ -86,7 +86,7 @@ impl Fake {
         keys
     }
 
-    fn seen(&self) -> Vec<Seen> {
+    pub(super) fn seen(&self) -> Vec<Seen> {
         lock(&self.seen).clone()
     }
 }
@@ -216,8 +216,8 @@ impl axum::serve::Listener for Tls {
     }
 }
 
-struct Server {
-    fake: Arc<Fake>,
+pub(super) struct Server {
+    pub(super) fake: Arc<Fake>,
     addr: SocketAddr,
     cert: CertificateDer<'static>,
 }
@@ -229,7 +229,7 @@ fn certificate(names: &[&str]) -> (CertificateDer<'static>, PrivateKeyDer<'stati
     (cert.cert.der().clone(), key)
 }
 
-async fn server() -> Server {
+pub(super) async fn server() -> Server {
     let (cert, key) = certificate(&["localhost", "repairs.localhost"]);
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
@@ -287,7 +287,7 @@ impl Server {
         .unwrap()
     }
 
-    fn connect(&self) -> Bucket {
+    pub(super) fn connect(&self) -> Bucket {
         self.connect_trusting(&self.settings(), std::slice::from_ref(&self.cert))
     }
 }

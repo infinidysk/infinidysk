@@ -32,6 +32,7 @@ mod probe;
 pub(crate) mod read;
 mod runtime;
 mod transport;
+pub(crate) mod trim;
 
 #[cfg(test)]
 mod tests;

@@ -28,7 +28,7 @@ const COOLDOWN_MS: i64 = 6 * 3_600_000;
 /// Health policy §7.3: least recently read repairs make room for new ones.
 pub(super) const STORE_BYTES: u64 = 4_000_000_000;
 const CHECK_CONCURRENCY: usize = 64;
-const MEMORY_BYTES: usize = 256_000_000;
+pub(super) const MEMORY_BYTES: usize = 256_000_000;
 /// Fixed framing reserve covering worker tasks, DB handles, and small per-job structures
 /// beyond the measured parsed NZB and stored `FileMeta` heap bytes.
 const WORKER_RESERVE_BYTES: usize = 8_000_000;
