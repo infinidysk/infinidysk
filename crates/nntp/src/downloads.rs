@@ -681,6 +681,11 @@ impl Permit {
     pub(crate) const fn slots(&self) -> usize {
         self.1
     }
+
+    /// The budget this permit belongs to and the weight it holds.
+    pub(crate) fn budget_and_slots(&self) -> Option<(&Arc<Downloads>, usize)> {
+        self.0.as_ref().map(|owner| (owner, self.1))
+    }
 }
 
 impl Drop for Permit {
@@ -775,16 +780,23 @@ impl Downloads {
     /// Whether [`Self::acquire`] would admit a request in `lane` right now. A read-only
     /// snapshot, not a reservation.
     pub(crate) fn can_acquire(&self, lane: Lane, weight: usize) -> bool {
+        self.can_acquire_with_held(lane, weight, 0)
+    }
+
+    /// Like [`Self::can_acquire`], treating `released` weight already held by the caller
+    /// on this budget as available once dropped before re-acquiring.
+    pub(crate) fn can_acquire_with_held(&self, lane: Lane, weight: usize, released: usize) -> bool {
         let lanes = self.lock();
         let weight = lanes.clamp_weight(lane, weight);
+        let held_after = lanes.held.saturating_sub(released);
         match lane {
             Lane::Blocking | Lane::ReadAhead => {
-                !lanes.has_live_ahead(lane) && lanes.free() >= weight
+                !lanes.has_live_ahead(lane) && lanes.capacity.saturating_sub(held_after) >= weight
             }
             Lane::Background => {
                 lanes.background_cap() > 0
                     && !lanes.has_live_ahead(lane)
-                    && lanes.background_free() >= weight
+                    && lanes.background_cap().saturating_sub(held_after) >= weight
             }
         }
     }

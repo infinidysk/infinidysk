@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,9 @@ const STREAM_WAIT: Duration = Duration::from_secs(30);
 /// How long a blocking playback read waits for a download slot on a saturated pool before
 /// deferring to an untried, non-demoted same-priority peer.
 const PEER_PERMIT_WAIT: Duration = Duration::from_millis(400);
+/// How often a background request parked behind retired sockets rechecks whether a busy
+/// same-priority peer has freed capacity.
+const BG_PEER_RECHECK: Duration = Duration::from_millis(50);
 /// Playback waits at most this long (or half the endpoint timeout) for a new connection
 /// while another is live, then pipelines on that one.
 const STREAM_CONNECT_WAIT: Duration = Duration::from_secs(3);
@@ -62,6 +65,9 @@ const FRESH_FALLBACK_WAIT: Duration = Duration::from_millis(80);
 /// How long a direct hedge without a specific avoided connection waits for an idle or
 /// spare socket before falling back to pipelining.
 const FRESH_IDLE_WAIT: Duration = Duration::from_millis(250);
+/// How long a manual [`Pool::retry`] waits for retired connections to finish closing
+/// before returning so it does not hold the diagnostic gate indefinitely.
+const RETRY_SLOT_WAIT: Duration = Duration::from_secs(5);
 /// From this effective limit up, background work leaves one connection slot for playback.
 const STREAM_HEADROOM_MIN_CONNECTIONS: usize = 4;
 
@@ -100,6 +106,9 @@ pub struct Pool {
     /// Cancelled by [`retire`](Self::retire): connects still on their way to the
     /// provider stop, so a retired route opens no socket after the cutover.
     retired: CancellationToken,
+    /// Cancelled by [`stop_warming`](Self::stop_warming) when [`Client::replace`] displaces
+    /// this pool: in-flight cascades may still run, but background warm-up stops at once.
+    stop_warm: CancellationToken,
     /// Counts every failed connect, background ones included.
     stats: Arc<Stats>,
     stream_wait: Duration,
@@ -121,11 +130,124 @@ const fn effective_admission(limit: usize, pipeline_depth: usize) -> (usize, usi
 /// Articles this large are never pipelined under `weight-large`.
 const LARGE_ARTICLE: u32 = 2_097_152;
 
+/// Counts sockets still open on retired generations of one provider, waking active
+/// generations' `changed` notifiers as each retired socket drops.
+#[derive(Default)]
+pub(crate) struct ProviderSlots {
+    occupied: AtomicUsize,
+    waiters: Mutex<Vec<Weak<Notify>>>,
+}
+
+impl ProviderSlots {
+    pub(crate) fn occupied(&self) -> usize {
+        self.occupied.load(Ordering::Acquire)
+    }
+
+    fn add(&self, count: usize) {
+        self.occupied.fetch_add(count, Ordering::AcqRel);
+    }
+
+    fn release(&self, count: usize) {
+        self.occupied.fetch_sub(count, Ordering::AcqRel);
+        let siblings = {
+            let mut waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut live = Vec::new();
+            waiters.retain(|weak| match weak.upgrade() {
+                Some(notify) => {
+                    live.push(notify);
+                    true
+                }
+                None => false,
+            });
+            live
+        };
+        for notify in siblings {
+            notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn register(&self, changed: &Arc<Notify>) {
+        let mut waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut present = false;
+        waiters.retain(|weak| match weak.upgrade() {
+            Some(notify) => {
+                if Arc::ptr_eq(&notify, changed) {
+                    present = true;
+                }
+                true
+            }
+            None => false,
+        });
+        if !present {
+            waiters.push(Arc::downgrade(changed));
+        }
+    }
+}
+
+/// Weak handle to a pool displaced by [`Client::replace`] so a later [`Client::retire`]
+/// can retire it and move its remaining sockets into the shared [`ProviderSlots`], and
+/// [`Client::close`] / [`Client::exclusive`] can wait for its open sockets to drain.
+pub(crate) struct DisplacedHandle {
+    state: Weak<Mutex<State>>,
+    changed: Weak<Notify>,
+    retired: CancellationToken,
+    own_slots: Weak<AtomicUsize>,
+}
+
+impl DisplacedHandle {
+    pub(crate) fn is_alive(&self) -> bool {
+        self.own_slots.strong_count() > 0
+    }
+
+    pub(crate) fn occupied(&self) -> usize {
+        self.own_slots
+            .upgrade()
+            .map_or(0, |count| count.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn retire(&self) {
+        if let Some(state_lock) = self.state.upgrade() {
+            let mut state = state_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            retire_state(&mut state);
+        }
+        if let Some(changed) = self.changed.upgrade() {
+            changed.notify_waiters();
+        }
+        self.retired.cancel();
+    }
+}
+
+fn retire_state(state: &mut State) {
+    state.closing = true;
+    state.workers.clear();
+    if let RetiredTracking::Observing(slots) = std::mem::take(&mut state.retired_tracking) {
+        if state.slots > 0 {
+            slots.add(state.slots);
+        }
+        state.retired_tracking = RetiredTracking::Retired(slots);
+    }
+}
+
+/// How a pool's sockets relate to its provider's shared [`ProviderSlots`].
+#[derive(Default)]
+enum RetiredTracking {
+    #[default]
+    None,
+    /// Active pool observing a provider's shared retired-socket counter.
+    Observing(Arc<ProviderSlots>),
+    /// Retired pool whose open/connecting `slots` were moved into the shared counter.
+    Retired(Arc<ProviderSlots>),
+}
+
 #[derive(Default)]
 struct State {
     workers: Vec<Worker>,
     /// Reserved from before the handshake until the socket closes, including QUIT.
     slots: usize,
+    /// Mirror of `slots` for tracking `replace`-displaced pools in `close`/`exclusive`.
+    own_slots: Arc<AtomicUsize>,
+    /// Relation to the provider's shared counter of draining retired sockets.
+    retired_tracking: RetiredTracking,
     connecting: usize,
     closing: bool,
     /// `(limit, since)` after the provider turned a connect away while others were up.
@@ -182,10 +304,80 @@ struct Backoff {
     reached: bool,
 }
 
+/// One dial slot reserved for a manual [`Pool::retry`] login.
+struct RetryReservation {
+    probe: Option<u64>,
+}
+
 impl State {
-    fn reserve(&mut self, slots: usize) {
-        self.slots += slots;
-        self.connecting += slots;
+    fn retired_occupied(&self) -> usize {
+        match &self.retired_tracking {
+            RetiredTracking::None => 0,
+            RetiredTracking::Observing(slots) | RetiredTracking::Retired(slots) => slots.occupied(),
+        }
+    }
+
+    /// Sockets held by this pool plus any draining on retired generations of the same
+    /// provider (without double-counting once this pool itself is retired).
+    fn total_occupied(&self) -> usize {
+        match &self.retired_tracking {
+            RetiredTracking::None => self.slots,
+            RetiredTracking::Observing(slots) => self.slots + slots.occupied(),
+            RetiredTracking::Retired(slots) => slots.occupied(),
+        }
+    }
+
+    /// Whether background work must leave the final idle or unopened slot for playback.
+    const fn hold_background_headroom(limit: usize, idle_count: usize, room: usize) -> bool {
+        limit >= STREAM_HEADROOM_MIN_CONNECTIONS && idle_count + room <= 1
+    }
+
+    /// Reserves up to `want` dial slots bounded by pause state and `total_occupied <= cap`,
+    /// returning `(reserved, probe, limited_by_retired)` computed from one occupancy read.
+    /// Leaves local counters and `pause.probing` untouched when zero slots are granted.
+    fn reserve_dials_checked(
+        &mut self,
+        want: usize,
+        cap: usize,
+        now: Instant,
+    ) -> (usize, Option<u64>, bool) {
+        let retired = self.retired_occupied();
+        let occupied = match &self.retired_tracking {
+            RetiredTracking::Retired(_) => retired,
+            RetiredTracking::None | RetiredTracking::Observing(_) => self.slots + retired,
+        };
+        let room = cap.saturating_sub(occupied);
+        let (reserved, probe) = self.take_dials(want.min(room), now);
+        self.slots += reserved;
+        self.connecting += reserved;
+        self.own_slots.fetch_add(reserved, Ordering::AcqRel);
+        let limited_by_retired = reserved < want && room < want && retired > 0;
+        (reserved, probe, limited_by_retired)
+    }
+
+    /// Reserves up to `want` dial slots bounded by pause state and `total_occupied <= cap`.
+    /// Leaves local counters and `pause.probing` untouched when zero slots are granted.
+    fn reserve_dials(&mut self, want: usize, cap: usize, now: Instant) -> (usize, Option<u64>) {
+        let (reserved, probe, _) = self.reserve_dials_checked(want, cap, now);
+        (reserved, probe)
+    }
+
+    /// Reserves one slot for a manual [`Pool::retry`] login, forcing any active pause due
+    /// only when retired generations leave room under `cap`.
+    fn reserve_retry(&mut self, cap: usize, now: Instant) -> Option<RetryReservation> {
+        if self.total_occupied() >= cap {
+            return None;
+        }
+        if let Some(pause) = &mut self.pause {
+            pause.until = pause.until.min(now);
+        }
+        let (reserved, probe) = self.take_dials(1, now);
+        debug_assert_eq!(reserved, 1);
+        self.slots += reserved;
+        self.connecting += reserved;
+        self.own_slots.fetch_add(reserved, Ordering::AcqRel);
+        self.retrying += 1;
+        Some(RetryReservation { probe })
     }
 
     /// Until when new connects wait; never while nothing is open, so an outage still
@@ -623,6 +815,8 @@ impl Drop for Load {
 }
 
 /// Coordination passed into [`Pool::fetch_guarded`].
+pub(crate) type BgPeerReady<'a> = &'a (dyn Fn(Option<(&Arc<Downloads>, usize)>) -> bool + Sync);
+
 #[derive(Clone, Copy)]
 pub(crate) struct FetchGuard<'a> {
     pub(crate) breaker: &'a Arc<Breaker>,
@@ -633,6 +827,15 @@ pub(crate) struct FetchGuard<'a> {
     /// Live readiness probe for deferring a blocking permit wait onto an untried,
     /// non-demoted same-priority peer that can admit the read right now.
     pub(crate) peer_ready: Option<&'a (dyn Fn() -> bool + Sync)>,
+    /// Live readiness probe for deferring a background worker wait behind retired sockets
+    /// onto an untried same-priority peer that can admit the read right now.
+    pub(crate) bg_peer_ready: Option<BgPeerReady<'a>>,
+}
+
+enum WorkerStep {
+    Worker((mpsc::Sender<Request>, Load, usize, u32)),
+    Exhausted,
+    Deferred,
 }
 
 /// Outcome of [`Pool::fetch_guarded`] when coordinated with a circuit [`Breaker`] and
@@ -779,6 +982,7 @@ impl Pool {
         let (cap, reserve) = effective_admission(config.max_connections, config.pipeline_depth);
         let admission = Downloads::with_reserve(cap, reserve);
         let retired = endpoint.route.retired.child_token();
+        let stop_warm = retired.child_token();
         Ok(Self {
             endpoint,
             config,
@@ -790,6 +994,7 @@ impl Pool {
             state: Arc::default(),
             changed: Arc::default(),
             retired,
+            stop_warm,
             stats: Arc::default(),
             stream_wait: STREAM_WAIT,
             weight_large: false,
@@ -806,6 +1011,7 @@ impl Pool {
         let admission = Downloads::with_reserve(cap, reserve);
         let downloads = Arc::clone(&admission);
         let retired = endpoint.route.retired.child_token();
+        let stop_warm = retired.child_token();
         Ok(Self {
             endpoint,
             config,
@@ -817,6 +1023,7 @@ impl Pool {
             state: Arc::default(),
             changed: Arc::default(),
             retired,
+            stop_warm,
             stats: Arc::default(),
             stream_wait: STREAM_WAIT,
             weight_large: false,
@@ -844,8 +1051,31 @@ impl Pool {
         }
     }
 
+    pub(crate) fn host(&self) -> &str {
+        self.endpoint.host()
+    }
+
+    pub(crate) const fn port(&self) -> u16 {
+        self.endpoint.port()
+    }
+
     pub(crate) fn set_stats(&mut self, stats: Arc<Stats>) {
         self.stats = stats;
+    }
+
+    pub(crate) fn set_slots(&mut self, slots: Arc<ProviderSlots>) {
+        slots.register(&self.changed);
+        self.lock().retired_tracking = RetiredTracking::Observing(slots);
+    }
+
+    pub(crate) fn displaced_handle(&self) -> DisplacedHandle {
+        let own_slots = Arc::downgrade(&self.lock().own_slots);
+        DisplacedHandle {
+            state: Arc::downgrade(&self.state),
+            changed: Arc::downgrade(&self.changed),
+            retired: self.retired.clone(),
+            own_slots,
+        }
     }
 
     #[cfg(test)]
@@ -893,10 +1123,16 @@ impl Pool {
     /// Opens connections concurrently until `connections` (capped at the limit) are open
     /// or connecting. Best effort: failures are left to the next request.
     pub async fn prewarm(&self, connections: usize) {
-        let reserved = {
+        let _ = self.prewarm_inner(connections).await;
+    }
+
+    /// Like [`prewarm`](Self::prewarm), returning `true` when retired generations' sockets
+    /// prevented reserving all requested warm connections.
+    pub(crate) async fn prewarm_inner(&self, connections: usize) -> bool {
+        let (slots, limited_by_retired) = {
             let mut state = self.lock();
-            if state.closing {
-                return;
+            if state.closing || self.retired.is_cancelled() || self.stop_warm.is_cancelled() {
+                return false;
             }
             state.workers.retain(|w| !w.tx.is_closed());
             let open = state.slots;
@@ -904,19 +1140,85 @@ impl Pool {
                 && state
                     .failed_at
                     .is_some_and(|at| at.elapsed() < CONNECT_BACKOFF);
-            let (reserved, probe) = if backoff || state.held(open).is_some() {
-                (0, None)
+            let (reserved, probe, limited_by_retired) = if backoff || state.held(open).is_some() {
+                (0, None, false)
             } else {
-                let want = connections.min(self.limit(&state)).saturating_sub(open);
-                state.take_dials(want, Instant::now())
+                let cap = self.limit(&state);
+                let want = connections.min(cap).saturating_sub(open);
+                state.reserve_dials_checked(want, cap, Instant::now())
             };
-            state.reserve(reserved);
             drop(state);
-            (reserved, probe)
+            // Wrap every reservation in a `Slot` guard synchronously before any `.await`.
+            let slots: Vec<Slot> = (0..reserved)
+                .map(|i| self.slot(probe.filter(|_| i == 0)))
+                .collect();
+            (slots, limited_by_retired)
         };
-        let (reserved, probe) = reserved;
         // Dropping a new connection's load leaves it idle in the pool.
-        join_all((0..reserved).map(|i| self.open(self.slot(probe.filter(|_| i == 0)), None))).await;
+        let futures: Vec<_> = slots
+            .into_iter()
+            .map(|slot| self.open_with_cancel(slot, None, self.stop_warm.clone()))
+            .collect();
+        let mut dials = Box::pin(join_all(futures));
+        tokio::select! {
+            biased;
+            () = &mut dials => {}
+            () = self.stop_warm.cancelled() => {
+                // Pre-TCP dials stop via `stop_warm`; any dial that already reached the
+                // provider keeps its `Slot` alive through bounded handshake + QUIT in the
+                // background while returning at once so the diagnostic gate is released.
+                tokio::spawn(dials);
+            }
+        }
+        limited_by_retired
+    }
+
+    /// Prevents further warm-up dials on a pool displaced by [`Client::replace`] and wakes
+    /// any waiting warm-up task, while leaving in-flight request cascades intact.
+    pub(crate) fn stop_warming(&self) {
+        let _state = self.lock();
+        self.stop_warm.cancel();
+    }
+
+    /// Waits for a retired generation to release a slot after [`prewarm_inner`](Self::prewarm_inner)
+    /// reported that retired sockets limited warm-up. Returns `true` when another warm pass
+    /// should run (including when the last retired socket already closed before this check),
+    /// or `false` when already warm, closing/retired/displaced, backed off, or paused.
+    pub(crate) async fn wait_for_warm_room(&self) -> bool {
+        let mut changed = pin!(self.changed.notified());
+        changed.as_mut().enable();
+        let should_wait = {
+            let mut state = self.lock();
+            if state.closing || self.retired.is_cancelled() || self.stop_warm.is_cancelled() {
+                return false;
+            }
+            state.workers.retain(|w| !w.tx.is_closed());
+            let open = state.slots;
+            let cap = self.limit(&state);
+            let target = self.config.min_connections.min(cap);
+            let backoff = open == 0
+                && state
+                    .failed_at
+                    .is_some_and(|at| at.elapsed() < CONNECT_BACKOFF);
+            if open >= target
+                || backoff
+                || state.held(open).is_some()
+                || !state.may_dial(Instant::now())
+            {
+                return false;
+            }
+            let retired = state.retired_occupied();
+            drop(state);
+            open + retired >= cap
+        };
+        if !should_wait {
+            return true;
+        }
+        tokio::select! {
+            () = changed => !self.is_closing() && !self.stop_warm.is_cancelled(),
+            () = self.retired.cancelled() => false,
+            () = self.stop_warm.cancelled() => false,
+        }
     }
 
     /// Ends every connection now, abandoning the requests on them.
@@ -943,11 +1245,12 @@ impl Pool {
         self.changed.notify_waiters();
     }
 
-    /// [`close`](Self::close), and stops connects still resolving, connecting or
-    /// negotiating with a proxy; a handshake that reached the provider finishes and
-    /// says QUIT. For a route that must open no more sockets.
+    /// [`close`](Self::close), stops connects still resolving, connecting or negotiating
+    /// with a proxy, and moves any open/connecting slots into the provider's shared
+    /// retired counter so replacement pools respect the connection limit until QUIT ends.
     pub(crate) fn retire(&self) {
-        self.close();
+        retire_state(&mut self.lock());
+        self.changed.notify_waiters();
         self.retired.cancel();
     }
 
@@ -978,6 +1281,65 @@ impl Pool {
         self.lock().probe_due(Instant::now())
     }
 
+    /// Whether background work cannot dispatch on this pool because retired generations
+    /// occupy its slots (including when the last remaining slot is reserved for playback
+    /// headroom).
+    pub(crate) fn waiting_on_retired(&self) -> bool {
+        let state = self.lock();
+        if state.retired_occupied() == 0 {
+            return false;
+        }
+        let limit = self.limit(&state);
+        let room = limit.saturating_sub(state.total_occupied());
+        let mut live = 0;
+        let mut idle = 0;
+        for worker in &state.workers {
+            if !worker.tx.is_closed() {
+                live += 1;
+                if worker.load.load(Ordering::Relaxed) == 0 {
+                    idle += 1;
+                }
+            }
+        }
+        drop(state);
+        let hold_headroom = State::hold_background_headroom(limit, idle, room);
+        let usable_live = if hold_headroom { live - idle } else { live };
+        let can_dial = room > 0 && !hold_headroom;
+        usable_live == 0 && !can_dial
+    }
+
+    /// Whether a background request of `size` bytes can acquire a permit right now on
+    /// both budgets and is not blocked behind retired generations' sockets.
+    pub(crate) fn background_ready(&self, size: Option<u32>) -> bool {
+        self.background_ready_for(size, None)
+    }
+
+    /// Like [`background_ready`](Self::background_ready), counting a caller's own held
+    /// permit on `held_shared` as available when this pool shares that same budget.
+    pub(crate) fn background_ready_for(
+        &self,
+        size: Option<u32>,
+        held_shared: Option<(&Arc<Downloads>, usize)>,
+    ) -> bool {
+        self.sync_admission();
+        let weight = self.weight(size);
+        if !self.admission.can_acquire(Lane::Background, weight) {
+            return false;
+        }
+        if !Arc::ptr_eq(&self.admission, &self.downloads) {
+            let released = held_shared
+                .filter(|(budget, _)| Arc::ptr_eq(&self.downloads, budget))
+                .map_or(0, |(_, slots)| slots);
+            if !self
+                .downloads
+                .can_acquire_with_held(Lane::Background, weight, released)
+            {
+                return false;
+            }
+        }
+        !self.waiting_on_retired()
+    }
+
     /// Whether requests skip this provider: new connects wait and none is open.
     pub(crate) fn blocked(&self) -> bool {
         let state = self.lock();
@@ -989,10 +1351,11 @@ impl Pool {
     /// another. `Ok` once a connection is open; else why none could be.
     pub async fn retry(&self) -> Result<(), Arc<str>> {
         let mut joined = false;
+        let mut slot_deadline: Option<tokio::time::Instant> = None;
         loop {
             let mut changed = pin!(self.changed.notified());
             changed.as_mut().enable();
-            let probe = {
+            let (reservation, waiting_slot) = {
                 let mut state = self.lock();
                 if state.closing || self.retired.is_cancelled() {
                     return Err("The provider settings changed; try again.".into());
@@ -1002,39 +1365,50 @@ impl Pool {
                     return Ok(());
                 }
                 let probing = state.pause.as_ref().is_some_and(|p| p.probing.is_some());
-                let busy =
+                let local_busy =
                     probing || state.retrying > 0 || state.slots >= self.config.max_connections;
-                if joined && !busy {
+                if joined && !local_busy {
                     // The probe this joined ended without opening a connection.
                     return Err(state
                         .connect_error
                         .clone()
                         .unwrap_or_else(|| "The provider could not be reached.".into()));
                 }
-                if busy {
+                if local_busy {
                     joined = true;
-                    None
+                    (None, false)
                 } else {
-                    let now = Instant::now();
-                    if let Some(pause) = &mut state.pause {
-                        pause.until = pause.until.min(now);
-                    }
-                    let (reserved, probe) = state.take_dials(1, now);
-                    state.reserve(reserved);
-                    state.retrying += 1;
+                    let reservation =
+                        state.reserve_retry(self.config.max_connections, Instant::now());
                     drop(state);
-                    Some(probe)
+                    let waiting = reservation.is_none();
+                    (reservation, waiting)
                 }
             };
-            let Some(probe) = probe else {
-                tokio::select! {
-                    () = changed => {},
-                    () = self.retired.cancelled() => {},
+            let Some(reservation) = reservation else {
+                let wait = async {
+                    tokio::select! {
+                        () = changed => {},
+                        () = self.retired.cancelled() => {},
+                    }
+                };
+                if waiting_slot {
+                    let until = *slot_deadline.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + RETRY_SLOT_WAIT.min(self.endpoint.timeout())
+                    });
+                    if tokio::time::timeout_at(until, wait).await.is_err() {
+                        return Err(
+                            "The provider's previous connections are still closing; try again."
+                                .into(),
+                        );
+                    }
+                } else {
+                    wait.await;
                 }
                 continue;
             };
             let _retrying = Retrying(self);
-            return match self.open(self.slot(probe), None).await {
+            return match self.open(self.slot(reservation.probe), None).await {
                 Ok(Some(_)) => Ok(()),
                 Ok(None) => Err(self
                     .connect_error()
@@ -1118,7 +1492,7 @@ impl Pool {
                 && state
                     .failed_at
                     .is_some_and(|at| at.elapsed() < CONNECT_BACKOFF);
-            open < self.limit(&state)
+            state.total_occupied() < self.limit(&state)
                 && !backed_off
                 && state.held(open).is_none()
                 && state.may_dial(Instant::now())
@@ -1578,6 +1952,11 @@ impl Pool {
             drop(waiting);
             tag.step(Step::Permitted { provider });
             let stream_busy = stream.then(|| Load::acquire(&self.stream_busy));
+            let bg_peer_ready = guard.and_then(|g| g.bg_peer_ready);
+            let held_shared = shared_download
+                .as_ref()
+                .unwrap_or(&download)
+                .budget_and_slots();
             let (tx, load, ahead, connection) = match self
                 .worker_with_budget(
                     stream,
@@ -1585,11 +1964,14 @@ impl Pool {
                     &mut budget,
                     attempt.as_ref(),
                     tag.stats.as_ref(),
+                    bg_peer_ready,
+                    held_shared,
                 )
                 .await
             {
-                Ok(Some(worker)) => worker,
-                Ok(None) => return FetchOutcome::Exhausted,
+                Ok(WorkerStep::Worker(worker)) => worker,
+                Ok(WorkerStep::Exhausted) => return FetchOutcome::Exhausted,
+                Ok(WorkerStep::Deferred) => return FetchOutcome::Deferred,
                 Err(failure) => return FetchOutcome::Finished(Err(failure), attempt),
             };
             drop(fresh_guard);
@@ -1677,7 +2059,7 @@ impl Pool {
                 let limit = self.limit(&state);
                 let held = state.held(open);
                 let dial = state.may_dial(Instant::now());
-                let spare = open < limit && held.is_none() && dial;
+                let spare = state.total_occupied() < limit && held.is_none() && dial;
                 let idle = state
                     .workers
                     .iter()
@@ -1781,12 +2163,18 @@ impl Pool {
             }
             None => AdmissionBudget::new(false, None, Duration::ZERO),
         };
-        self.worker_with_budget(stream, fresh, &mut budget, None, None)
+        match self
+            .worker_with_budget(stream, fresh, &mut budget, None, None, None, None)
             .await?
-            .ok_or(Failure::Request(Error::Unavailable))
+        {
+            WorkerStep::Worker(worker) => Ok(worker),
+            WorkerStep::Exhausted | WorkerStep::Deferred => {
+                Err(Failure::Request(Error::Unavailable))
+            }
+        }
     }
 
-    /// Returns `Ok(None)` when the provider's quota ran out before a worker was claimed.
+    #[allow(clippy::too_many_arguments)] // Private helper threading per-attempt state without allocating a wrapper struct.
     async fn worker_with_budget(
         &self,
         stream: bool,
@@ -1794,7 +2182,9 @@ impl Pool {
         budget: &mut AdmissionBudget<'_>,
         attempt: Option<&Attempt>,
         stats: Option<&Arc<Stats>>,
-    ) -> Result<Option<(mpsc::Sender<Request>, Load, usize, u32)>, Failure> {
+        bg_peer_ready: Option<BgPeerReady<'_>>,
+        held_shared: Option<(&Arc<Downloads>, usize)>,
+    ) -> Result<WorkerStep, Failure> {
         let (mut impatient, mut first) = (false, true);
         let mut peer_wait_since: Option<tokio::time::Instant> = None;
         let peer_patience = PEER_CONNECT_PATIENCE.min(self.endpoint.timeout() / 2);
@@ -1805,7 +2195,7 @@ impl Pool {
         let avoid_connection = fresh.and_then(|f| f.avoid);
         loop {
             if self.exhausted() {
-                return Ok(None);
+                return Ok(WorkerStep::Exhausted);
             }
             let deadline = budget.sync();
             let now = tokio::time::Instant::now();
@@ -1819,7 +2209,7 @@ impl Pool {
             let fallback_armed = fresh.is_some_and(|f| now >= f.fallback_at);
             let mut changed = pin!(self.changed.notified());
             changed.as_mut().enable();
-            let (reserved, live, usable_live, rerun, held, peer_wake) = {
+            let (reserved, live, usable_live, rerun, defer_bg, held, peer_wake) = {
                 let mut state = self.lock();
                 if state.closing || self.retired.is_cancelled() {
                     return Err(Failure::Request(Error::Closed));
@@ -1827,17 +2217,18 @@ impl Pool {
                 state.workers.retain(|w| !w.tx.is_closed());
                 let open = state.slots;
                 let limit = self.limit(&state);
+                let room = limit.saturating_sub(state.total_occupied());
                 let held = state.held(open);
-                let dial = state.may_dial(Instant::now());
+                let now_std = Instant::now();
+                let dial = state.may_dial(now_std);
                 let idle_count = state
                     .workers
                     .iter()
                     .filter(|worker| worker.load.load(Ordering::Relaxed) == 0)
                     .count();
-                let hold_headroom = !stream
-                    && limit >= STREAM_HEADROOM_MIN_CONNECTIONS
-                    && idle_count + limit.saturating_sub(open) <= 1;
-                let spare = open < limit && !hold_headroom && held.is_none() && dial;
+                let hold_headroom =
+                    !stream && State::hold_background_headroom(limit, idle_count, room);
+                let spare = room > 0 && !hold_headroom && held.is_none() && dial;
                 let live = !state.workers.is_empty();
                 let n = state.workers.len();
                 let usable_live = if is_fresh {
@@ -1913,7 +2304,7 @@ impl Pool {
                         if let Some(demand) = budget.demand {
                             demand.mark_connected();
                         }
-                        return Ok(Some(chosen));
+                        return Ok(WorkerStep::Worker(chosen));
                     }
                     _ if deadline.is_some_and(|deadline| now >= deadline) => {
                         return Err(Failure::Request(Error::Unavailable));
@@ -1932,9 +2323,8 @@ impl Pool {
                         });
                     }
                     _ if spare => {
-                        let (reserved, probe) = state.take_dials(1, Instant::now());
-                        state.reserve(reserved);
-                        Some(probe)
+                        let (reserved, probe) = state.reserve_dials(1, limit, now_std);
+                        (reserved == 1).then_some(probe)
                     }
                     // A fresh hedge with no healthy fallback socket fails over to the
                     // next provider instead of holding a permit here: once its fallback
@@ -1961,18 +2351,33 @@ impl Pool {
                 } else {
                     None
                 };
-                // The scan saw a healthy fallback socket, but the pick crossed the stall
-                // threshold between the two checks: select again instead of waiting.
-                let rerun = reserved.is_none()
-                    && is_fresh
-                    && fallback_armed
-                    && usable_live
-                    && !hold_headroom;
+                // Re-evaluate immediately if another generation took the last shared slot
+                // mid-reserve (so a live worker can pipeline instead of waiting) or if the
+                // pick crossed the stall threshold between scan and selection.
+                let rerun = (spare && reserved.is_none())
+                    || (reserved.is_none()
+                        && is_fresh
+                        && fallback_armed
+                        && usable_live
+                        && !hold_headroom);
+                let defer_bg =
+                    !stream && reserved.is_none() && !rerun && state.retired_occupied() > 0;
                 drop(state);
-                (reserved, live, usable_live, rerun, held, peer_wake)
+                (
+                    reserved,
+                    live,
+                    usable_live,
+                    rerun,
+                    defer_bg,
+                    held,
+                    peer_wake,
+                )
             };
             if rerun {
                 continue;
+            }
+            if defer_bg && bg_peer_ready.is_some_and(|ready| ready(held_shared)) {
+                return Ok(WorkerStep::Deferred);
             }
             if let Some(probe) = reserved {
                 if let Some(demand) = budget.demand {
@@ -2081,16 +2486,18 @@ impl Pool {
                     open.await
                 };
                 if let Some((tx, load, id)) = opened? {
-                    return Ok(Some((tx, load, 0, id)));
+                    return Ok(WorkerStep::Worker((tx, load, 0, id)));
                 }
                 continue;
             }
             let fallback_wake = fresh.map(|f| f.fallback_at).filter(|&at| now < at);
+            let bg_peer_wake = (defer_bg && bg_peer_ready.is_some()).then(|| now + BG_PEER_RECHECK);
             let wake = [
                 held.map(tokio::time::Instant::from),
                 deadline,
                 peer_wake,
                 fallback_wake,
+                bg_peer_wake,
             ]
             .into_iter()
             .flatten()
@@ -2146,17 +2553,26 @@ impl Pool {
         until: Option<tokio::time::Instant>,
     ) -> impl Future<Output = Result<Option<(mpsc::Sender<Request>, Load, u32)>, Failure>> + Send + 'static
     {
+        self.open_with_cancel(slot, until, self.retired.clone())
+    }
+
+    fn open_with_cancel(
+        &self,
+        slot: Slot,
+        until: Option<tokio::time::Instant>,
+        cancel: CancellationToken,
+    ) -> impl Future<Output = Result<Option<(mpsc::Sender<Request>, Load, u32)>, Failure>> + Send + 'static
+    {
         let (endpoint, config) = (self.endpoint.clone(), self.config);
         let usage = endpoint.usage().cloned();
         let stats = Arc::clone(&self.stats);
-        let retired = self.retired.clone();
         async move {
             let started = Instant::now();
             // Capture whether this dial is a retry within the same failure sequence after
             // a prior post-accept failure (not an unrelated TCP failure or stale backoff).
             let retry_after_reached_backoff = {
                 let state = slot.lock();
-                if state.closing {
+                if state.closing || cancel.is_cancelled() {
                     return Err(Failure::Request(Error::Closed));
                 }
                 state
@@ -2165,11 +2581,11 @@ impl Pool {
             };
             let limit = tokio::time::Instant::now() + endpoint.timeout();
             let until = until.map_or(limit, |until| until.min(limit));
-            let conn = match Connection::connect_staged_until(&endpoint, until, &retired).await {
+            let conn = match Connection::connect_staged_until(&endpoint, until, &cancel).await {
                 Ok(conn) => conn,
                 Err((stage, error)) => {
                     let mut state = slot.lock();
-                    if state.closing || retired.is_cancelled() {
+                    if state.closing || cancel.is_cancelled() {
                         return Err(Failure::Request(Error::Closed));
                     }
                     let live = state.workers.iter().filter(|w| !w.tx.is_closed()).count();
@@ -2358,7 +2774,7 @@ impl Pool {
                 let changed = Arc::clone(&slot.changed);
                 let admission = Arc::clone(&slot.admission);
                 let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                if !state.closing && !retired.is_cancelled() {
+                if !state.closing && !cancel.is_cancelled() {
                     state.route_failed = false;
                     if let Some(backoff) = state.backoff.take() {
                         tracing::info!(
@@ -2517,15 +2933,24 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut state = self.lock();
-        state.slots -= 1;
-        if self.connecting {
-            state.connecting -= 1;
+        let retired_slots = {
+            let mut state = self.lock();
+            state.slots -= 1;
+            state.own_slots.fetch_sub(1, Ordering::AcqRel);
+            if self.connecting {
+                state.connecting -= 1;
+            }
+            if let Some(id) = self.probe {
+                state.end_probe(id);
+            }
+            match &state.retired_tracking {
+                RetiredTracking::Retired(slots) => Some(Arc::clone(slots)),
+                RetiredTracking::None | RetiredTracking::Observing(_) => None,
+            }
+        };
+        if let Some(retired_slots) = retired_slots {
+            retired_slots.release(1);
         }
-        if let Some(id) = self.probe {
-            state.end_probe(id);
-        }
-        drop(state);
         self.changed.notify_waiters();
     }
 }
@@ -3411,10 +3836,9 @@ mod tests {
         // Second connect hits transient EOF after accept: must back off, NOT clamp throttle.
         let (reserved, probe) = {
             let mut state = pool.lock();
-            let (r, p) = state.take_dials(1, Instant::now());
-            state.reserve(r);
+            let result = state.reserve_dials(1, config.max_connections, Instant::now());
             drop(state);
-            (r, p)
+            result
         };
         assert_eq!(reserved, 1);
         let opened = pool.open(pool.slot(probe), None).await;
@@ -3480,10 +3904,9 @@ mod tests {
 
         let (reserved, probe) = {
             let mut state = pool.lock();
-            let (r, p) = state.take_dials(1, Instant::now());
-            state.reserve(r);
+            let result = state.reserve_dials(1, config.max_connections, Instant::now());
             drop(state);
-            (r, p)
+            result
         };
         assert_eq!(reserved, 1);
         let opened = pool.open(pool.slot(probe), None).await;
@@ -3541,10 +3964,9 @@ mod tests {
         pool.prewarm(1).await;
         let (reserved, probe) = {
             let mut state = pool.lock();
-            let (r, p) = state.take_dials(1, Instant::now());
-            state.reserve(r);
+            let result = state.reserve_dials(1, config.max_connections, Instant::now());
             drop(state);
-            (r, p)
+            result
         };
         assert_eq!(reserved, 1);
         let opened = pool.open(pool.slot(probe), None).await;
@@ -3619,8 +4041,7 @@ mod tests {
 
         let dial_one = || {
             let mut state = pool.lock();
-            let (r, p) = state.take_dials(1, Instant::now());
-            state.reserve(r);
+            let (r, p) = state.reserve_dials(1, config.max_connections, Instant::now());
             drop(state);
             assert_eq!(r, 1);
             p
@@ -3707,8 +4128,7 @@ mod tests {
 
         let probe = {
             let mut state = pool.lock();
-            let (r, p) = state.take_dials(1, Instant::now());
-            state.reserve(r);
+            let (r, p) = state.reserve_dials(1, config.max_connections, Instant::now());
             drop(state);
             assert_eq!(r, 1);
             p
@@ -3774,8 +4194,7 @@ mod tests {
 
         let dial_one = || {
             let mut state = pool.lock();
-            let (r, p) = state.take_dials(1, Instant::now());
-            state.reserve(r);
+            let (r, p) = state.reserve_dials(1, config.max_connections, Instant::now());
             drop(state);
             assert_eq!(r, 1);
             p
@@ -4587,7 +5006,12 @@ mod tests {
 
         // Open one connection, then simulate a throttle clamped at 1 connection whose
         // first THROTTLE_STEP has elapsed (regrown limit = 2) before sync_admission ran.
-        pool.lock().reserve(1);
+        assert_eq!(
+            pool.lock()
+                .reserve_dials(1, config.max_connections, Instant::now())
+                .0,
+            1
+        );
         assert!(
             pool.open(pool.slot(None), None)
                 .await
@@ -4623,7 +5047,12 @@ mod tests {
 
         // Opening the second connection brings `open == regrown` (2 == 2): Slot::start
         // must still widen admission to 4, wake the waiter, and keep the throttle clock.
-        pool.lock().reserve(1);
+        assert_eq!(
+            pool.lock()
+                .reserve_dials(1, config.max_connections, Instant::now())
+                .0,
+            1
+        );
         assert!(
             pool.open(pool.slot(None), None)
                 .await

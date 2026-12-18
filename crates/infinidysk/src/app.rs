@@ -1545,9 +1545,12 @@ impl Live {
                     applied.proxy.clone()
                 };
                 let next = providers(&settings.providers, &proxy, &self.quotas, &self.bandwidth)?;
+                // Retire old pools on every rebuild so idle sockets close immediately,
+                // queued admission waiters move to `next`, and in-flight sockets stay
+                // counted against each provider's shared connection limit until they quit.
+                self.client.retire(next);
                 if new_route {
                     // Nothing connects the old way after this.
-                    self.client.retire(next);
                     applied.proxy.retire();
                     applied
                         .generation
@@ -1556,15 +1559,13 @@ impl Live {
                         proxy = route.is_some(),
                         "provider connections take the new route"
                     );
-                } else {
-                    self.client.replace(next);
                 }
                 applied.providers.clone_from(&settings.providers);
                 applied.route = route.cloned();
                 applied.proxy = proxy;
                 drop(applied);
                 let client = Arc::clone(&self.client);
-                tokio::spawn(async move { client.warm().await });
+                tokio::spawn(async move { client.warm_after_retire().await });
             }
         }
         {
