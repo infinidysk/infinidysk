@@ -317,7 +317,7 @@ mod tests {
     use infinidysk_nntp::Body;
     use tokio_util::sync::CancellationToken;
 
-    use super::super::{Budget, Damage, Error, Limits};
+    use super::super::{Budget, Damage, Error, Limits, Progress};
     use super::Slots;
     use crate::nzb;
 
@@ -431,6 +431,74 @@ mod tests {
         slots.damage(1, Damage::Missing);
         let articles = slots.finish(30).unwrap();
         assert_eq!(articles[1].range, 10..20);
+    }
+
+    #[tokio::test]
+    async fn a_repair_storage_outage_survives_a_provider_miss_in_single_and_batched_reads() {
+        use infinidysk_nntp::{
+            Client, Downloads, Endpoint, Error as ReadError, MAX_DECODED_LEN, Pool, PoolConfig,
+            Provider, RepairKey, TlsMode,
+        };
+        use infinidysk_testkit::{LoopbackServer, post};
+        let data = b"posted article";
+        let articles = post("outage", "f.bin", data, data.len());
+        let id = articles[0].message_id.clone();
+        let server = LoopbackServer::start(articles).await.unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 1,
+            pipeline_depth: 1,
+            idle_timeout: std::time::Duration::from_secs(5),
+            min_connections: 0,
+        };
+        let client = Client::new([Provider {
+            pool: Pool::new(endpoint, config, Downloads::new(4)).unwrap(),
+            key: "test".to_owned(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]);
+        client.set_repairs(Box::new(|key| match key {
+            RepairKey::Article(id) if id != "unrelated@test" => {
+                Some(Box::pin(async { Err(ReadError::RepairUnavailable) }))
+            }
+            _ => None,
+        }));
+        let progress = std::sync::Arc::new(Progress::default());
+        let mut budget = budget();
+        budget.progress = Some(std::sync::Arc::clone(&progress));
+        budget.limits.decoded_bytes = 8 * MAX_DECODED_LEN as u64;
+        // A provider copy still serves the article.
+        let body = budget.body(&client, &id).await.unwrap();
+        assert_eq!(body.data.as_ref(), data);
+        assert!(matches!(
+            budget.body(&client, "missing@test").await,
+            Err(Error::Source(ReadError::RepairUnavailable))
+        ));
+        let batch = budget
+            .bodies(
+                &client,
+                &[id.as_str(), "missing-batch@test", "unrelated@test"],
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            batch.as_slice(),
+            [
+                Ok(_),
+                Err(Error::Source(ReadError::RepairUnavailable)),
+                Err(Error::Source(ReadError::NotFound)),
+            ]
+        ));
+        // Only the article with no repair counts as a provider miss.
+        assert_eq!(progress.requests(), (5, 1));
     }
 
     #[tokio::test]

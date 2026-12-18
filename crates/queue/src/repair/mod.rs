@@ -939,11 +939,15 @@ impl Budget {
             () = self.cancel.cancelled() => return Err(Error::Cancelled),
             result = client.repaired(id, None) => result,
         };
+        // A repair that storage could not read is no evidence of loss: a provider failure
+        // after it reports the outage, never a missing article.
+        let mut outage = false;
         match local {
             Ok(Some(body)) => return Ok(body),
             Ok(None) => {}
             // A damaged local repair must not hide a provider's copy of this article.
             Err(error) => {
+                outage = matches!(error, infinidysk_nntp::Error::RepairUnavailable);
                 tracing::debug!(reason = %error, "a stored repair cannot be read; asking providers");
             }
         }
@@ -967,6 +971,7 @@ impl Budget {
                 }
                 Ok(None) => {}
                 Err(error) => {
+                    outage |= matches!(error, infinidysk_nntp::Error::RepairUnavailable);
                     tracing::debug!(reason = %error, "a legacy repair cannot be read; asking providers");
                 }
             }
@@ -985,7 +990,7 @@ impl Budget {
             result = client.provider_body_with(id, Workload::Health, self.probe.as_ref(), None, None) => result,
         };
         if let Some(progress) = &self.progress {
-            progress.finish(matches!(result, Err(infinidysk_nntp::Error::NotFound)));
+            progress.finish(!outage && matches!(result, Err(infinidysk_nntp::Error::NotFound)));
         }
         let bytes = match &result {
             Ok(body) => body.data.len().min(MAX_DECODED_LEN),
@@ -1006,7 +1011,13 @@ impl Budget {
         {
             return Err(Error::Source(infinidysk_nntp::Error::TooLarge));
         }
-        result.map_err(Error::Source)
+        result.map_err(|error| {
+            Error::Source(if outage {
+                infinidysk_nntp::Error::RepairUnavailable
+            } else {
+                error
+            })
+        })
     }
 }
 
