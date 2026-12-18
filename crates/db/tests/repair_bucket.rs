@@ -10,7 +10,7 @@ use infinidysk_core::{
 use infinidysk_db::{
     Db, Error, Item,
     repair::{Owner, Source},
-    repair_bucket::{Binding, Detach, Mode, Object, RecoverySaved, Summary},
+    repair_bucket::{Articles, Binding, Detach, Estimate, Mode, Object, RecoverySaved, Summary},
 };
 use sqlx::{AssertSqlSafe, Connection as _, PgConnection, PgPool, SqliteConnection};
 
@@ -459,6 +459,119 @@ async fn copies_follow_the_binding_and_refuse_stale_writes() {
                 copy.attempts
             ),
             (B, moved, None, 0)
+        );
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn estimates_follow_where_each_repair_is() {
+    for f in fixtures().await {
+        let db = &f.db;
+        assert_eq!(db.bucket_estimate().await.unwrap(), Estimate::default());
+        let (local, both, remote) = (patch(0, "a@test"), patch(3, "b@test"), patch(6, "c@test"));
+        f.publish(&[local.clone(), both.clone(), remote.clone()])
+            .await;
+        let three = Articles {
+            count: 3,
+            payload_bytes: 9,
+        };
+        let none = Articles::default();
+
+        // No bucket bound: every local repair would upload; a backup embeds them all.
+        let unbound = db.bucket_estimate().await.unwrap();
+        assert_eq!(
+            (
+                unbound.binding,
+                unbound.pending,
+                unbound.all,
+                unbound.bucket_only
+            ),
+            (None, three, three, none)
+        );
+
+        // Local only, on disk and verified in the bucket, and bucket only.
+        let active = bind(db, A).await;
+        let work = db
+            .pending_patch_copies(&active, None, 10, 10)
+            .await
+            .unwrap();
+        for (repair, seed) in [(&both, 1), (&remote, 2)] {
+            let work = work.iter().find(|w| w.patch.id == repair.id).unwrap();
+            let planned = object("v1/patch/", seed);
+            assert!(db.plan_patch_copy(&active, work, &planned).await.unwrap());
+            if seed == 2 {
+                assert_eq!(
+                    db.bucket_estimate().await.unwrap().pending,
+                    Articles {
+                        count: 2,
+                        payload_bytes: 6
+                    },
+                    "a planned copy still uploads; a verified one does not"
+                );
+            }
+            assert!(
+                db.confirm_patch_copy(&active, work, &planned, 30)
+                    .await
+                    .unwrap()
+            );
+            if seed == 2 {
+                assert!(
+                    db.release_patch_copy(&active, work, &planned, 40)
+                        .await
+                        .unwrap()
+                );
+            }
+        }
+        let header = remote.encode().unwrap().len() as u64;
+        let bound = db.bucket_estimate().await.unwrap();
+        assert_eq!(
+            bound,
+            Estimate {
+                binding: Some(active.clone()),
+                pending: Articles {
+                    count: 1,
+                    payload_bytes: 3
+                },
+                all: three,
+                bucket_only: Articles {
+                    count: 1,
+                    payload_bytes: 3
+                },
+                bucket_only_encoded_bytes: 102,
+                bucket_only_header_bytes: header,
+            }
+        );
+        // Off keeps the binding and its references: the same uploads wait for it.
+        let off = db
+            .revise_repair_bucket(&active, Mode::Off)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(db.bucket_estimate().await.unwrap().pending, bound.pending);
+
+        // Switching buckets: copies verified at the old one upload again to the new one.
+        assert!(db.mark_patch_local(remote.id).await.unwrap());
+        assert_eq!(
+            db.detach_repair_bucket(&off).await.unwrap(),
+            Detach::Detached
+        );
+        let detached = db.bucket_estimate().await.unwrap();
+        assert_eq!(
+            (detached.pending, detached.bucket_only),
+            (three, none),
+            "unbound, every local repair counts"
+        );
+        bind(db, B).await;
+        let switched = db.bucket_estimate().await.unwrap();
+        assert_eq!(
+            (
+                switched.pending,
+                switched.all,
+                switched.bucket_only,
+                switched.bucket_only_encoded_bytes
+            ),
+            (three, three, none, 0)
         );
         f.close().await;
     }

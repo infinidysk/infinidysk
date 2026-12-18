@@ -169,6 +169,7 @@ pub struct Admin {
         crate::repair::bucket::api::get_bucket,
         crate::repair::bucket::api::put_bucket_uploads,
         crate::repair::bucket::api::post_bucket_check,
+        crate::repair::bucket::estimate::get_bucket_estimate,
         crate::repair::api::delete_par2_job,
         files::post_analyze,
         files::get_nzb,
@@ -375,6 +376,10 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
         .route(
             "/api/v1/health/par2/bucket/check",
             post(crate::repair::bucket::api::post_bucket_check),
+        )
+        .route(
+            "/api/v1/health/par2/bucket/estimate",
+            get(crate::repair::bucket::estimate::get_bucket_estimate),
         )
         .route(
             "/api/v1/files/{id}/par2",

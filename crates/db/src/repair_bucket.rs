@@ -262,8 +262,11 @@ macro_rules! live_patch {
     };
 }
 
-// After the macros it uses.
+// After the macros they use.
+mod estimate;
 mod inventory;
+
+pub use estimate::{Articles, Estimate};
 
 #[derive(sqlx::FromRow)]
 struct CopyRow {
