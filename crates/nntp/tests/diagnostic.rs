@@ -1559,3 +1559,129 @@ async fn playback_and_hedges_skip_sockets_still_owing_test_replies() {
     assert_eq!(server.open_connections(), 4, "no socket was given up");
     assert_eq!(downloads.available_permits(), 32, "no permit leaked");
 }
+
+#[tokio::test]
+async fn wire_silence_counts_a_stalled_reply_once_and_not_a_slow_streaming_one() {
+    // 192 KB articles at 200 KB/s per connection: each reply takes about 1 s, in
+    // 64 KB pieces about 330 ms apart. The first one is held 1.5 s before its status.
+    const SIZE: usize = 192 * 1024;
+    let corpus = Corpus::generate(1025, 3, SIZE);
+    let server = LoopbackServer::start_impaired(
+        corpus.articles.clone(),
+        Impairment {
+            bandwidth: Some(200_000),
+            ..Impairment::default()
+        },
+    )
+    .await
+    .unwrap();
+    let ids: Vec<_> = corpus
+        .articles
+        .iter()
+        .map(|a| a.message_id.clone())
+        .collect();
+    server.stall_article(&ids[0], 1, Duration::from_millis(1500));
+    let downloads = Downloads::new(32);
+    let client = Client::new([provider("p", setup(&server, 3, 1), &downloads)]);
+    let meter = Arc::new(Usage::default());
+    let mut diagnostic = client.diagnose(request("p", 1, &meter)).await.unwrap();
+    let opening = diagnostic.open(PLAN).await;
+    assert_eq!(opening.tested, 2);
+    diagnostic.watch(Duration::from_secs(1));
+    let size = Some(u32::try_from(SIZE).unwrap());
+    let sent = Instant::now();
+    diagnostic.send(0, &ids[0], size).unwrap();
+    diagnostic.send(1, &ids[1], size).unwrap();
+
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let silence = diagnostic.silence();
+    assert_eq!(silence[0].stalls, 1, "a silence still going on counts");
+    assert!(
+        silence[0].longest >= Duration::from_millis(1100),
+        "{silence:?}"
+    );
+
+    let mut completions = Vec::new();
+    while completions.len() < 3 {
+        let completion = next(&mut diagnostic).await;
+        if completion.sequence == 2 {
+            diagnostic.send(1, &ids[2], size).unwrap();
+        }
+        completions.push(completion);
+    }
+    let silence = diagnostic.silence();
+    assert_eq!(
+        silence[0].stalls, 1,
+        "counted once after it ended: {silence:?}"
+    );
+    assert!(
+        silence[0].longest >= Duration::from_millis(1400)
+            && silence[0].longest < Duration::from_millis(2500),
+        "{silence:?}"
+    );
+    assert_eq!(
+        silence[1].stalls, 0,
+        "two replies of about 1 s each still sent bytes every 330 ms: {silence:?}"
+    );
+    assert!(
+        silence[1].longest < Duration::from_millis(800),
+        "{silence:?}"
+    );
+
+    let stalled = completions.iter().find(|c| c.sequence == 1).unwrap();
+    assert!(stalled.status_wait.unwrap() >= Duration::from_millis(1400));
+    for slow in completions.iter().filter(|c| c.worker == 1) {
+        let body = slow.body_time.unwrap();
+        assert!(
+            body >= Duration::from_millis(400) && body < Duration::from_millis(1500),
+            "socket wait between the pieces: {body:?}"
+        );
+        assert!(slow.status_wait.unwrap() < Duration::from_millis(500));
+    }
+    assert!(sent.elapsed() >= Duration::from_millis(2000));
+    assert!(diagnostic.finish().await.is_clean());
+}
+
+#[tokio::test]
+async fn wire_silence_leaves_out_the_download_limit() {
+    // The provider sends at once; a 64 KB/s limit then holds each 128 KB read buffer
+    // for up to 2 s. The socket is quiet only because nobody reads it.
+    const SIZE: usize = 128 * 1024;
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let mut s = setup(&server, 2, 1);
+    s.endpoint = s
+        .endpoint
+        .with_bandwidth(Arc::new(Bandwidth::new(Some(64_000))));
+    let downloads = Downloads::new(32);
+    let client = Client::new([provider("p", s, &downloads)]);
+    let meter = Arc::new(Usage::default());
+    let mut diagnostic = client.diagnose(request("p", 1, &meter)).await.unwrap();
+    let opening = diagnostic.open(PLAN).await;
+    assert_eq!(opening.tested, 1);
+    diagnostic.watch(Duration::from_secs(1));
+    let started = Instant::now();
+    diagnostic
+        .send(0, &corpus.articles[0].message_id, u32::try_from(SIZE).ok())
+        .unwrap();
+    let completion = next(&mut diagnostic).await;
+    assert!(completion.result.is_ok());
+    assert!(
+        started.elapsed() >= Duration::from_millis(1500),
+        "the limit paced the reply"
+    );
+    let silence = diagnostic.silence();
+    assert_eq!(silence[0].stalls, 0, "{silence:?}");
+    assert!(
+        silence[0].longest < Duration::from_millis(500),
+        "{silence:?}"
+    );
+    assert!(
+        completion.body_time.unwrap() < Duration::from_millis(500),
+        "pacing is not body time: {:?}",
+        completion.body_time
+    );
+    assert!(diagnostic.finish().await.is_clean());
+}

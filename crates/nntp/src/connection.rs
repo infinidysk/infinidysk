@@ -75,6 +75,8 @@ struct TrackedTcp {
     link: Arc<Link>,
     /// The wait of the request being read, told each time socket bytes arrive.
     wait: Option<Arc<Wait>>,
+    /// Track pending socket reads only while serving a diagnostic reply.
+    watch: bool,
 }
 
 impl TrackedTcp {
@@ -92,6 +94,9 @@ impl AsyncRead for TrackedTcp {
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if self.watch {
+            self.link.socket_wait(poll.is_pending(), now_ns());
+        }
         if buf.filled().len() > before {
             let now = now_ns();
             self.link.last_byte.store(now, Ordering::Relaxed);
@@ -480,6 +485,34 @@ pub(crate) struct Link {
     /// Production work waits behind those replies, so they pay the download limit in
     /// turn instead of yielding to other readers.
     wanted: AtomicBool,
+    /// Wire silence of diagnostic reads, from [`watch`](Self::watch) on.
+    quiet: Mutex<Quiet>,
+}
+
+/// Wire silence of a connection's diagnostic reads: the gaps between arriving bytes
+/// while a reply is being read, not counting local bandwidth pacing.
+#[derive(Default)]
+struct Quiet {
+    /// When the socket first returned Pending, clipped to the measurement window.
+    pending: Option<u64>,
+    /// Nanoseconds of silence that count as a stall.
+    stall: u64,
+    /// Longest silence that ended, in nanoseconds.
+    longest: u64,
+    /// Silences of at least `stall` that ended.
+    stalls: u32,
+}
+
+/// Wire silence of one connection since [`Diagnostic::watch`](crate::Diagnostic::watch):
+/// the longest time it went without receiving a byte while it was reading a reply, and
+/// how many such silences reached the stall threshold. Local bandwidth pacing, decode
+/// work and time without a request are not silence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Silence {
+    /// Longest silence, the one still going on included.
+    pub longest: Duration,
+    /// Silences of at least the stall threshold, the one still going on included.
+    pub stalls: u32,
 }
 
 impl Link {
@@ -496,6 +529,43 @@ impl Link {
             leaving: Notify::new(),
             diagnostic: AtomicBool::new(false),
             wanted: AtomicBool::new(false),
+            quiet: Mutex::default(),
+        }
+    }
+
+    /// Start a new window. A read pending at the boundary counts from now on.
+    pub(crate) fn watch(&self, stall: Duration) {
+        let mut quiet = self.quiet.lock().unwrap_or_else(PoisonError::into_inner);
+        *quiet = Quiet {
+            pending: quiet.pending.map(|_| now_ns()),
+            stall: u64::try_from(stall.as_nanos()).unwrap_or(u64::MAX),
+            ..Quiet::default()
+        };
+    }
+
+    /// Only a pending TCP read waits for the provider. Buffered reads, decoding
+    /// and local pacing happen between waits, even during the transfer phase.
+    fn socket_wait(&self, pending: bool, now: u64) {
+        let mut quiet = self.quiet.lock().unwrap_or_else(PoisonError::into_inner);
+        if pending {
+            quiet.pending.get_or_insert(now);
+        } else if let Some(start) = quiet.pending.take() {
+            let gap = now.saturating_sub(start);
+            quiet.longest = quiet.longest.max(gap);
+            quiet.stalls += u32::from(gap >= quiet.stall);
+        }
+    }
+
+    /// Count a pending wait once, in the same snapshot as the completed waits.
+    pub(crate) fn silence(&self, now: u64) -> Silence {
+        let quiet = self.quiet.lock().unwrap_or_else(PoisonError::into_inner);
+        if quiet.stall == 0 {
+            return Silence::default();
+        }
+        let ongoing = quiet.pending.map_or(0, |start| now.saturating_sub(start));
+        Silence {
+            longest: Duration::from_nanos(quiet.longest.max(ongoing)),
+            stalls: quiet.stalls + u32::from(ongoing >= quiet.stall),
         }
     }
 
@@ -883,6 +953,8 @@ pub struct Connection {
     pending: VecDeque<String>,
     timeout: Duration,
     timing: Timing,
+    /// Socket wait of the last fill: zero when its bytes were already buffered.
+    waited: Duration,
     bandwidth: Option<Arc<Bandwidth>>,
     /// The endpoint's [`Usage`]; replies read for another meter go back to it.
     base_usage: Option<Arc<Usage>>,
@@ -896,6 +968,9 @@ pub struct Connection {
 pub struct Timing {
     /// Spent decoding yEnc and checking the CRC.
     pub decode: Duration,
+    /// Spent waiting on the socket for reply bytes after the status line: local
+    /// bandwidth pacing and decode work excluded, bytes already buffered free.
+    pub body_wait: Duration,
 }
 
 impl Connection {
@@ -933,13 +1008,19 @@ impl Connection {
     }
 
     /// Starts reading the reply to the oldest request: `wait` hears of its progress,
-    /// and `left` says its caller already left. Until [`served`](Self::served).
-    pub(crate) fn serve(&mut self, wait: Option<Arc<Wait>>, left: bool) {
+    /// `left` says its caller already left, and `watch` measures its wire silence (a
+    /// diagnostic's reply). Until [`served`](Self::served).
+    pub(crate) fn serve(&mut self, wait: Option<Arc<Wait>>, left: bool, watch: bool) {
         let tcp = match &mut self.stream.inner {
             Either::Left(buf_tcp) => buf_tcp.get_mut(),
             Either::Right(tls) => tls.get_mut().0.get_mut(),
         };
         tcp.wait.clone_from(&wait);
+        if tcp.watch && !watch {
+            // A timeout can end a reply while its socket read is still pending.
+            tcp.link.socket_wait(false, now_ns());
+        }
+        tcp.watch = watch;
         self.stream.wait = wait;
         self.stream.link.left.store(left, Ordering::Relaxed);
         self.stream.link.drain_cut.store(false, Ordering::Relaxed);
@@ -949,7 +1030,7 @@ impl Connection {
     /// local [`DRAIN_STALL`] cutoff before its own budget expired.
     pub(crate) fn served(&mut self) -> bool {
         let drain_cut = self.stream.link.drain_cut.load(Ordering::Relaxed);
-        self.serve(None, false);
+        self.serve(None, false, false);
         drain_cut
     }
 
@@ -1016,6 +1097,7 @@ impl Connection {
                 inner: tcp,
                 link: Arc::clone(&link),
                 wait: None,
+                watch: false,
             },
         );
         let stream = match &endpoint.tls {
@@ -1053,6 +1135,7 @@ impl Connection {
             pending: VecDeque::new(),
             timeout: timeout_after,
             timing: Timing::default(),
+            waited: Duration::ZERO,
             // Set after login, so the connect deadline never covers a local limit wait.
             bandwidth: None,
             base_usage: endpoint.usage.clone(),
@@ -1271,7 +1354,9 @@ impl Connection {
 
     /// [`read_body_with`](Self::read_body_with), counting the decode buffer under
     /// `workload` so routine health checks stay apart from foreground decodes.
-    /// Passes the unpaced status-line wait duration into `replied`.
+    /// Passes the status-line wait into `replied`: socket wait from the head of the
+    /// queue, without local bandwidth pacing. It is zero when the status line was
+    /// already buffered, as it often is with pipelining, so it is no round trip.
     pub(crate) async fn read_body_for(
         &mut self,
         workload: Workload,
@@ -1320,6 +1405,10 @@ impl Connection {
                 self.timing.decode += started.elapsed();
             }
             self.stream.consume(outcome.consumed);
+            // The status callback is consumed once, before the first body fill.
+            if replied.is_none() {
+                self.timing.body_wait += self.waited;
+            }
             if wait_kind == WaitKind::Peek {
                 // A `=ypart` line seen by the peek gets its own full line budget.
                 line_remaining = reply_limit;
@@ -1447,9 +1536,8 @@ impl Connection {
         let started = empty.then(Instant::now);
         let link = Arc::clone(self.link());
         let res = bounded(&link, *remaining, self.stream.fill_buf()).await;
-        if let Some(started) = started {
-            *remaining = remaining.saturating_sub(started.elapsed());
-        }
+        self.waited = started.map_or(Duration::ZERO, |started| started.elapsed());
+        *remaining = remaining.saturating_sub(self.waited);
         res
     }
 
@@ -1464,9 +1552,8 @@ impl Connection {
         let started = empty.then(Instant::now);
         let link = Arc::clone(self.link());
         let res = bounded(&link, self.timeout, self.stream.fill_buf()).await;
-        if let Some(started) = started {
-            *wait_acc += started.elapsed();
-        }
+        self.waited = started.map_or(Duration::ZERO, |started| started.elapsed());
+        *wait_acc += self.waited;
         res
     }
 
@@ -2919,5 +3006,208 @@ mod tests {
             consumed < 16 * 1024 && plaintext_len < 16 * 1024,
             "decrypt_buffered_tls should stop as soon as plaintext is ready (consumed={consumed}, plaintext={plaintext_len}) instead of filling rustls's 16 KiB plaintext buffer"
         );
+    }
+
+    /// Answers each BODY on one connection `status_delay` after its command arrives,
+    /// then sends the reply in four pieces 10 ms apart (status line with the first).
+    async fn paced_body_server(
+        articles: Vec<infinidysk_testkit::Article>,
+        status_delay: Duration,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ = stream.set_nodelay(true);
+            let (read, mut write) = stream.into_split();
+            write.write_all(b"200 ready\r\n").await.unwrap();
+            let mut lines = BufReader::new(read);
+            for article in &articles {
+                let mut line = String::new();
+                lines.read_line(&mut line).await.unwrap();
+                tokio::time::sleep(status_delay).await;
+                let mut reply = format!("222 0 <{}>\r\n", article.message_id).into_bytes();
+                reply.extend_from_slice(&article.wire);
+                for (i, piece) in reply.chunks(reply.len().div_ceil(4)).enumerate() {
+                    if i > 0 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    write.write_all(piece).await.unwrap();
+                    write.flush().await.unwrap();
+                }
+            }
+        });
+        (port, server)
+    }
+
+    /// Reads one BODY; returns its status wait, body wait and wall time after the
+    /// status line.
+    async fn timed_body(conn: &mut Connection, id: &str) -> (Duration, Duration, Duration) {
+        conn.send_body(id).unwrap();
+        conn.flush().await.unwrap();
+        let mut status = (Duration::MAX, Instant::now());
+        conn.read_body_for(Workload::Stream, None, None, |wait| {
+            status = (wait, Instant::now());
+        })
+        .await
+        .unwrap();
+        (status.0, conn.timing().body_wait, status.1.elapsed())
+    }
+
+    #[tokio::test]
+    async fn status_wait_is_the_unbuffered_wait_at_the_head_on_every_article() {
+        let corpus = infinidysk_testkit::Corpus::generate(1025, 3, 64 * 1024);
+        let (port, server) =
+            paced_body_server(corpus.articles.clone(), Duration::from_millis(50)).await;
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        for article in &corpus.articles {
+            let (status, body, _) = timed_body(&mut conn, &article.message_id).await;
+            assert!(
+                status >= Duration::from_millis(45),
+                "a request alone on its connection waits out the provider: {status:?}"
+            );
+            assert!(
+                body >= Duration::from_millis(20) && body < Duration::from_millis(500),
+                "three 10 ms gaps after the status line: {body:?}"
+            );
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn body_wait_leaves_out_local_bandwidth_pacing() {
+        // 64 KB articles under a 128 KB/s limit: about 0.5 s of pacing each after the
+        // first burst, against about 30 ms of provider gaps.
+        let corpus = infinidysk_testkit::Corpus::generate(1025, 3, 64 * 1024);
+        let (port, server) = paced_body_server(corpus.articles.clone(), Duration::ZERO).await;
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_bandwidth(Arc::new(Bandwidth::new(Some(128_000))));
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        let (mut waited, mut wall) = (Duration::ZERO, Duration::ZERO);
+        for article in &corpus.articles {
+            let (_, body, elapsed) = timed_body(&mut conn, &article.message_id).await;
+            assert!(
+                body < Duration::from_millis(250),
+                "pacing is not body time: {body:?}"
+            );
+            waited += body;
+            wall += elapsed;
+        }
+        assert!(
+            wall >= waited + Duration::from_millis(400),
+            "the limit did pace the bodies: wall {wall:?}, socket wait {waited:?}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_buffered_pipelined_reply_has_no_status_or_body_wait() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let corpus = infinidysk_testkit::Corpus::generate(1025, 2, 1024);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let articles = corpus.articles.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            write.write_all(b"200 ready\r\n").await.unwrap();
+            let mut lines = BufReader::new(read);
+            let mut replies = Vec::new();
+            for article in &articles {
+                let mut line = String::new();
+                lines.read_line(&mut line).await.unwrap();
+                replies.extend_from_slice(format!("222 0 <{}>\r\n", article.message_id).as_bytes());
+                replies.extend_from_slice(&article.wire);
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            write.write_all(&replies).await.unwrap();
+            write.flush().await.unwrap();
+            // Keep the socket open until the client is done.
+            let mut rest = String::new();
+            let _ = lines.read_line(&mut rest).await;
+        });
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        for article in &corpus.articles {
+            conn.send_body(&article.message_id).unwrap();
+        }
+        conn.flush().await.unwrap();
+        let mut waits = Vec::new();
+        for _ in &corpus.articles {
+            let mut status = Duration::MAX;
+            conn.read_body_for(Workload::Stream, None, None, |wait| status = wait)
+                .await
+                .unwrap();
+            waits.push((status, conn.timing().body_wait));
+        }
+        assert!(waits[0].0 >= Duration::from_millis(25), "{waits:?}");
+        assert_eq!(
+            waits[1],
+            (Duration::ZERO, Duration::ZERO),
+            "the second reply was already buffered behind the first"
+        );
+        drop(conn);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn wire_silence_counts_only_pending_reads_once() {
+        const MS: u64 = 1_000_000;
+        let link = Link::new();
+        link.socket_wait(true, 1);
+        link.watch(Duration::from_secs(1));
+        let from = link.quiet.lock().unwrap().pending.unwrap();
+        let poll = |pending, ms: u64| link.socket_wait(pending, from + ms * MS);
+        let snapshot = |ms: u64| link.silence(from + ms * MS);
+
+        // A read pending during warmup counts only from the window boundary.
+        poll(false, 300);
+        assert_eq!(snapshot(300).longest, Duration::from_millis(300));
+        // Decode or pace for two seconds, then read more bytes immediately.
+        link.set(Phase::Transfer);
+        assert_eq!(snapshot(2_300).stalls, 0);
+        poll(false, 2_300);
+        assert_eq!(snapshot(2_300).longest, Duration::from_millis(300));
+
+        // Another pending poll does not reset the wait. The same stall is
+        // visible before and after the socket becomes ready.
+        poll(true, 2_500);
+        poll(true, 3_400);
+        assert_eq!(snapshot(4_000).stalls, 1);
+        poll(false, 4_000);
+        assert_eq!(
+            snapshot(7_000),
+            Silence {
+                longest: Duration::from_millis(1_500),
+                stalls: 1
+            }
+        );
+        link.watch(Duration::from_secs(1));
+        assert_eq!(link.silence(now_ns()), Silence::default());
     }
 }

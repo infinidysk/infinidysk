@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::budget::{Command, Ledger, Outcome, Refused, Ticket};
 use super::policy::Admission;
-use super::window::{MEASURED, Reply, Report, Tick, WARMUP, Window};
+use super::window::{MEASURED, Reply, Report, STALL, Tick, WARMUP, Window};
 use super::workload::{Article, Cursor, Workload};
 use super::{
     Job, LimitEvidence, LimitKind, Percentiles, Phase, Problem, Reason, Run, RunState, Sample,
@@ -941,10 +941,6 @@ impl Flight<'_> {
             )),
         }
     }
-
-    fn pending(&self) -> Vec<bool> {
-        self.owed.iter().map(|&n| n > 0).collect()
-    }
 }
 
 fn fail(reason: Reason, detail: impl Into<String>) -> Halt {
@@ -1020,7 +1016,8 @@ pub(super) async fn measure(
             () = tokio::time::sleep_until(warm), if window.is_none() => {
                 let now = Instant::now();
                 let wire = meter.used();
-                window = Some((Window::start(now, wire, &flight.pending()), now, wire));
+                diagnostic.watch(STALL);
+                window = Some((Window::start(now, wire, opening.tested), now, wire));
                 ticks = tokio::time::interval_at(tokio::time::Instant::from_std(now) + SECOND, SECOND);
                 ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 // A request the budget held back in the warm-up goes out now, or the
@@ -1032,7 +1029,7 @@ pub(super) async fn measure(
             _ = ticks.tick(), if window.is_some() => {
                 let Some((w, at, wire)) = &mut window else { continue };
                 let (now, used) = (Instant::now(), meter.used());
-                if w.tick(now, used, &flight.pending()) == Tick::Done {
+                if w.tick(now, used) == Tick::Done {
                     end = Some((now, used));
                     break;
                 }
@@ -1053,6 +1050,10 @@ pub(super) async fn measure(
             }
         }
     }
+    // Silence measured up to the last tick; the drain after it is not measured.
+    if let Some((w, _, _)) = &mut window {
+        w.hear(diagnostic.silence());
+    }
     let start = window.as_ref().map(|(_, at, wire)| (*at, *wire));
     // The sample ends with the measurement: the drain reads bytes outside the window,
     // and a window that did not run its full length has no speed.
@@ -1062,7 +1063,7 @@ pub(super) async fn measure(
         frozen.mb_per_s = None;
         if let Some((w, _, _)) = &mut window {
             // Preserve bytes and completions since the last whole second.
-            w.tick(now, used, &flight.pending());
+            w.tick(now, used);
         }
     }
     progress(Phase::CleaningUp, frozen.clone());
@@ -1172,7 +1173,7 @@ fn finish_sample(sample: &mut Sample, report: Option<&Report>, repeats: u64) {
         .iter()
         .map(|b| rate(b.wire_bytes, b.elapsed))
         .collect();
-    sample.stalls = report.buckets.iter().filter(|b| b.stalled).count();
+    sample.stalls = usize::try_from(report.stalls()).unwrap_or(usize::MAX);
     let ms = |p: super::window::Percentiles| Percentiles {
         p50: p.p50.as_secs_f64() * 1000.0,
         p90: p.p90.as_secs_f64() * 1000.0,

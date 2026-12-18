@@ -1,17 +1,26 @@
 //! The measured window of a standalone speed test. It only does bookkeeping: the runner
-//! passes in monotonic times, decrypted NNTP byte counts and valid BODY completions, and
-//! gets back the speed and the evidence around it. No I/O, no clock reads, no async.
+//! passes in monotonic times, decrypted NNTP byte counts, valid BODY completions and
+//! each worker's wire silence, and gets back the speed and the evidence around it. No
+//! I/O, no clock reads, no async.
 //!
 //! The runner calls [`Window::start`] at the warmup boundary, [`Window::tick`] about once
-//! a second until it returns [`Tick::Done`], [`Window::complete`] for every valid BODY
-//! reply (late reports are fine), and [`Window::finish`] after the drain. Invalid replies,
-//! lost workers, budget, route and cleanup failures stay with the runner.
+//! a second until it returns [`Tick::Done`], [`Window::hear`] with the wire silence its
+//! connections measured since the start once ticking stops, [`Window::complete`] for
+//! every valid BODY reply (late reports are fine), and [`Window::finish`] after the
+//! drain. Invalid replies, lost workers, budget, route and cleanup failures stay with the
+//! runner.
 use std::time::{Duration, Instant};
+
+use infinidysk_nntp::Silence;
 
 /// Length of the warm-up before the measured window.
 pub(super) const WARMUP: Duration = Duration::from_secs(2);
 /// Length of the measured window, after warmup.
 pub(super) const MEASURED: Duration = Duration::from_secs(10);
+/// Wire silence on one tested connection, while it waits for a reply, that counts as a
+/// stall. A slow reply that keeps sending bytes is no stall, and neither is local
+/// bandwidth pacing.
+pub(super) const STALL: Duration = Duration::from_secs(1);
 const MB: f64 = 1_000_000.0;
 
 /// Whether the runner keeps ticking.
@@ -30,9 +39,10 @@ pub(super) struct Reply {
     /// When the last body byte arrived.
     pub at: Instant,
     pub decoded_bytes: u64,
-    /// From the command reaching the head of the worker's queue to its status line.
+    /// Socket wait for the status line once the command reached the head of the
+    /// worker's queue; zero when it was already buffered.
     pub status_wait: Duration,
-    /// From the status line to the last body byte.
+    /// Socket wait for the rest of the reply, without pacing and decode work.
     pub body: Duration,
 }
 
@@ -55,18 +65,18 @@ pub(super) struct Bucket {
     pub elapsed: Duration,
     pub wire_bytes: u64,
     pub completions: usize,
-    /// Work was pending at both ends, and no byte arrived.
-    pub stalled: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct WorkerStats {
     pub completions: usize,
     pub decoded_bytes: u64,
-    /// Longest time without a completion, counting from the window start to its end.
+    /// Longest time its connection received no byte while it waited for a reply, in
+    /// the window. Local bandwidth pacing does not count.
     pub longest_silence: Duration,
-    /// Buckets where this worker had work pending at both ends and completed nothing.
-    pub silent_buckets: usize,
+    /// Silences of at least [`STALL`] in the window, each counted once, also when it
+    /// spans several ticks.
+    pub stalls: u32,
 }
 
 /// Nearest-rank percentiles.
@@ -116,37 +126,40 @@ impl Report {
         self.rejection.map_or_else(|| Ok(self.mb_per_s()), Err)
     }
 
+    /// Silences of at least [`STALL`] across the tested connections.
+    pub fn stalls(&self) -> u32 {
+        self.workers.iter().map(|w| w.stalls).sum()
+    }
+
     /// A slow BODY can span several buckets. Only a lack of wire progress is a stall.
     pub fn unstable(&self) -> bool {
-        self.buckets.iter().any(|b| b.stalled)
+        self.stalls() > 0
     }
 }
 
 pub(super) struct Window {
     workers: usize,
     snapshots: Vec<(Instant, u64)>,
-    /// `workers` flags per snapshot.
-    pending: Vec<bool>,
+    /// Each worker's wire silence, once heard.
+    silence: Option<Vec<Silence>>,
     replies: Vec<Reply>,
     done: bool,
     fault: Option<&'static str>,
 }
 
 impl Window {
-    /// Starts the window at the warmup boundary. `pending` has one flag per tested worker,
-    /// true while that worker has a command outstanding.
-    pub fn start(at: Instant, wire_bytes: u64, pending: &[bool]) -> Self {
+    /// Starts the window at the warmup boundary with `workers` tested workers.
+    pub fn start(at: Instant, wire_bytes: u64, workers: usize) -> Self {
         let mut window = Self {
-            workers: pending.len(),
+            workers,
             snapshots: Vec::with_capacity(12),
-            pending: Vec::with_capacity(pending.len() * 12),
+            silence: None,
             replies: Vec::new(),
             done: false,
             fault: None,
         };
         window.snapshots.push((at, wire_bytes));
-        window.pending.extend_from_slice(pending);
-        if pending.is_empty() {
+        if workers == 0 {
             window.fail("no tested workers");
         }
         window
@@ -154,27 +167,34 @@ impl Window {
 
     /// Records a snapshot. Returns [`Tick::Done`] once [`MEASURED`] has elapsed, or at
     /// once when an input breaks a rule; later ticks are ignored.
-    pub fn tick(&mut self, at: Instant, wire_bytes: u64, pending: &[bool]) -> Tick {
+    pub fn tick(&mut self, at: Instant, wire_bytes: u64) -> Tick {
         if self.done {
             return Tick::Done;
         }
         let (start, _) = self.snapshots[0];
         let (last_at, last_wire) = self.snapshots[self.snapshots.len() - 1];
-        if pending.len() != self.workers {
-            self.fail("pending flags do not match the worker count");
-        } else if at < last_at {
+        if at < last_at {
             self.fail("time went backwards");
         } else if wire_bytes < last_wire {
             self.fail("the byte counter went backwards");
         } else {
             self.snapshots.push((at, wire_bytes));
-            self.pending.extend_from_slice(pending);
             self.done = at - start >= MEASURED;
         }
         if self.done {
             Tick::Done
         } else {
             Tick::Measuring
+        }
+    }
+
+    /// Reports each worker's wire silence from the window start until ticking stopped,
+    /// by worker index, as its connection measured it.
+    pub fn hear(&mut self, silence: Vec<Silence>) {
+        if silence.len() == self.workers {
+            self.silence = Some(silence);
+        } else {
+            self.fail("silence does not match the worker count");
         }
     }
 
@@ -198,7 +218,9 @@ impl Window {
         let (end, last_wire) = self.snapshots[self.snapshots.len() - 1];
         let ticks: Vec<Instant> = self.snapshots.iter().map(|&(at, _)| at).collect();
         let n = self.workers;
-        let pending = |snapshot: usize, worker: usize| self.pending[snapshot * n + worker];
+        if self.silence.is_none() {
+            self.fail("wire silence was not reported");
+        }
 
         self.replies.retain(|b| b.at <= end);
         self.replies.sort_by_key(|b| b.at);
@@ -210,39 +232,20 @@ impl Window {
                 elapsed: pair[1].0 - pair[0].0,
                 wire_bytes: pair[1].1 - pair[0].1,
                 completions: 0,
-                stalled: false,
             })
             .collect();
-        let count = buckets.len();
-        let mut active = vec![false; n * count];
         let mut workers = vec![WorkerStats::default(); n];
-        let mut last_seen = vec![start; n];
+        for (stats, silence) in workers.iter_mut().zip(self.silence.iter().flatten()) {
+            stats.longest_silence = silence.longest;
+            stats.stalls = silence.stalls;
+        }
         for reply in &self.replies {
             // `start < at <= end`, so the bucket is in range.
             let bucket = ticks.partition_point(|&t| t < reply.at) - 1;
             buckets[bucket].completions += 1;
-            active[reply.worker * count + bucket] = true;
             let stats = &mut workers[reply.worker];
             stats.completions += 1;
             stats.decoded_bytes += reply.decoded_bytes;
-            let silence = reply.at - last_seen[reply.worker];
-            stats.longest_silence = stats.longest_silence.max(silence);
-            last_seen[reply.worker] = reply.at;
-        }
-        for (worker, stats) in workers.iter_mut().enumerate() {
-            stats.longest_silence = stats.longest_silence.max(end - last_seen[worker]);
-        }
-        for (b, bucket) in buckets.iter_mut().enumerate() {
-            let mut any_pending = false;
-            for (worker, stats) in workers.iter_mut().enumerate() {
-                if pending(b, worker) && pending(b + 1, worker) {
-                    any_pending = true;
-                    if !active[worker * count + b] {
-                        stats.silent_buckets += 1;
-                    }
-                }
-            }
-            bucket.stalled = any_pending && bucket.wire_bytes == 0;
         }
 
         let wire_bytes = last_wire - first_wire;
@@ -304,11 +307,17 @@ mod tests {
         }
     }
 
+    fn quiet(longest_ms: u64, stalls: u32) -> Silence {
+        Silence {
+            longest: Duration::from_millis(longest_ms),
+            stalls,
+        }
+    }
+
     /// Ten one-second buckets of 1 MB each, every worker completing once a second.
     fn steady(workers: usize) -> (Window, Instant) {
         let t0 = Instant::now();
-        let busy = vec![true; workers];
-        let mut window = Window::start(t0, 5_000, &busy);
+        let mut window = Window::start(t0, 5_000, workers);
         for s in 1..=10 {
             let at = t0 + SECOND * s;
             for w in 0..workers {
@@ -317,9 +326,10 @@ mod tests {
                     t0 + Duration::from_millis(1000 * u64::from(s) - 500),
                 ));
             }
-            let tick = window.tick(at, 5_000 + 1_000_000 * u64::from(s), &busy);
+            let tick = window.tick(at, 5_000 + 1_000_000 * u64::from(s));
             assert_eq!(tick == Tick::Done, s == 10);
         }
+        window.hear(vec![quiet(30, 0); workers]);
         (window, t0)
     }
 
@@ -344,7 +354,11 @@ mod tests {
         assert!(!report.unstable());
         let worker = report.workers[0];
         assert_eq!((worker.completions, worker.decoded_bytes), (10, 7_000_000));
-        assert_eq!(worker.longest_silence, SECOND);
+        assert_eq!(
+            worker.longest_silence,
+            Duration::from_millis(30),
+            "wire silence, not the second between completions"
+        );
         let ms = Duration::from_millis;
         assert_eq!(
             report.status_wait.map(|p| (p.p50, p.p90, p.p99)),
@@ -356,63 +370,92 @@ mod tests {
     #[test]
     fn a_late_tick_lengthens_the_window() {
         let t0 = Instant::now();
-        let mut window = Window::start(t0, 0, &[true]);
+        let mut window = Window::start(t0, 0, 1);
         window.complete(reply(0, t0 + SECOND));
-        assert_eq!(
-            window.tick(t0 + SECOND * 5, 1_000, &[true]),
-            Tick::Measuring
-        );
-        assert_eq!(
-            window.tick(t0 + SECOND * 12, 21_000_000, &[true]),
-            Tick::Done
-        );
+        assert_eq!(window.tick(t0 + SECOND * 5, 1_000), Tick::Measuring);
+        assert_eq!(window.tick(t0 + SECOND * 12, 21_000_000), Tick::Done);
+        window.hear(vec![quiet(200, 0)]);
         let report = window.finish();
         assert_eq!(report.speed(), Ok(21.0 / 12.0));
-        assert_eq!(report.workers[0].longest_silence, SECOND * 11);
-        assert!(!report.unstable(), "bytes arrived in both intervals");
+        assert_eq!(
+            report.workers[0].longest_silence,
+            Duration::from_millis(200),
+            "one completion in 12 s is a slow reply, not a silence"
+        );
+        assert!(!report.unstable(), "bytes kept arriving");
     }
 
     #[test]
-    fn stalls_and_silent_workers_show_but_idle_workers_reject() {
+    fn one_silent_worker_is_a_stall_while_the_others_keep_the_buckets_busy() {
+        // Worker 1 goes 1.5 s without a byte across the second tick; worker 0 keeps
+        // every bucket moving, so no bucket is empty.
+        let (mut window, _) = steady(2);
+        window.hear(vec![quiet(30, 0), quiet(1_500, 1)]);
+        let report = window.finish();
+        assert_eq!(report.speed(), Ok(1.0), "a stall warns, it does not reject");
+        assert!(report.unstable());
+        assert_eq!(report.stalls(), 1);
+        assert_eq!(report.workers[1].longest_silence, SECOND * 3 / 2);
+        assert!(report.buckets.iter().all(|b| b.wire_bytes > 0));
+    }
+
+    #[test]
+    fn idle_workers_reject() {
         let t0 = Instant::now();
-        let mut window = Window::start(t0, 0, &[true, true]);
+        let mut window = Window::start(t0, 0, 2);
         for s in 1..=10u32 {
             let at = t0 + SECOND * s;
-            if s != 3 {
-                window.complete(reply(0, at));
-            }
-            // Bucket 3 moves no bytes while both workers wait.
-            let wire = 1_000 * u64::from(if s >= 3 { s - 1 } else { s });
-            window.tick(at, wire, &[true, true]);
+            window.complete(reply(0, at));
+            window.tick(at, 1_000 * u64::from(s));
         }
+        window.hear(vec![quiet(30, 0), quiet(10_000, 1)]);
         let report = window.finish();
         assert_eq!(report.rejection, Some(Rejection::IdleWorkers(1)));
         assert_eq!(report.speed(), Err(Rejection::IdleWorkers(1)));
-        assert!(report.unstable());
-        assert!(report.buckets[2].stalled);
-        assert_eq!(report.buckets.iter().filter(|b| b.stalled).count(), 1);
-        assert_eq!(report.workers[0].silent_buckets, 1);
-        assert_eq!(report.workers[1].silent_buckets, 10);
+        assert_eq!(report.stalls(), 1, "one silence, counted once");
         assert_eq!(report.workers[1].longest_silence, SECOND * 10);
     }
 
     #[test]
     fn an_unfinished_or_inconsistent_window_gives_no_speed() {
         let t0 = Instant::now();
-        let mut early = Window::start(t0, 0, &[true]);
-        early.tick(t0 + SECOND, 1_000, &[true]);
+        let mut early = Window::start(t0, 0, 1);
+        early.tick(t0 + SECOND, 1_000);
+        early.hear(vec![Silence::default()]);
         assert_eq!(early.finish().rejection, Some(Rejection::Incomplete));
 
-        let mut quiet = Window::start(t0, 0, &[true]);
-        quiet.complete(reply(0, t0 + SECOND));
-        quiet.tick(t0 + MEASURED, 0, &[true]);
-        assert_eq!(quiet.finish().rejection, Some(Rejection::NoWireProgress));
+        let mut quiet_window = Window::start(t0, 0, 1);
+        quiet_window.complete(reply(0, t0 + SECOND));
+        quiet_window.tick(t0 + MEASURED, 0);
+        quiet_window.hear(vec![Silence::default()]);
+        assert_eq!(
+            quiet_window.finish().rejection,
+            Some(Rejection::NoWireProgress)
+        );
 
-        let mut backwards = Window::start(t0, 5_000, &[true]);
-        assert_eq!(backwards.tick(t0 + SECOND, 4_000, &[true]), Tick::Done);
+        let mut backwards = Window::start(t0, 5_000, 1);
+        assert_eq!(backwards.tick(t0 + SECOND, 4_000), Tick::Done);
+        backwards.hear(vec![Silence::default()]);
         assert_eq!(
             backwards.finish().rejection,
             Some(Rejection::Inconsistent("the byte counter went backwards"))
+        );
+
+        let mut unheard = Window::start(t0, 0, 1);
+        unheard.complete(reply(0, t0 + SECOND));
+        unheard.tick(t0 + MEASURED, 1_000);
+        assert_eq!(
+            unheard.finish().rejection,
+            Some(Rejection::Inconsistent("wire silence was not reported"))
+        );
+
+        let mut mismatched = Window::start(t0, 0, 2);
+        mismatched.hear(vec![Silence::default()]);
+        assert_eq!(
+            mismatched.finish().rejection,
+            Some(Rejection::Inconsistent(
+                "silence does not match the worker count"
+            ))
         );
     }
 

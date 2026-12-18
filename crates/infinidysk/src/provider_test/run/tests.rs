@@ -472,8 +472,7 @@ fn opening(configured: usize, peak_open: usize, depth: usize, limit: Evidence) -
 /// second.
 fn steady_of(workers: usize, active: usize) -> Measurement {
     let t0 = Instant::now();
-    let busy = vec![true; workers];
-    let mut window = Window::start(t0, 0, &busy);
+    let mut window = Window::start(t0, 0, workers);
     for s in 1..=10u32 {
         for worker in 0..active {
             window.complete(Reply {
@@ -484,8 +483,9 @@ fn steady_of(workers: usize, active: usize) -> Measurement {
                 body: Duration::from_millis(40),
             });
         }
-        window.tick(t0 + SECOND * s, u64::from(s) * 2_000_000, &busy);
+        window.tick(t0 + SECOND * s, u64::from(s) * 2_000_000);
     }
+    window.hear(vec![infinidysk_nntp::Silence::default(); workers]);
     Measurement {
         halt: None,
         report: Some(window.finish()),

@@ -5162,12 +5162,13 @@ export interface components {
         };
         /** @description Progress of a timed run and, once it ends, its result. */
         Sample: {
-            /** @description Valid article replies, warm-up included. */
+            /** @description Valid article replies, warm-up included, to the end of the measurement. */
             articles: number;
             body?: components["schemas"]["TestPercentiles"] | null;
             /**
              * Format: int64
-             * @description NNTP bytes since the first request, warm-up included.
+             * @description NNTP bytes from the first request, warm-up included, to the end of the
+             *     measurement. The run's `received_bytes` counts setup, the drain and cleanup too.
              */
             bytes: number;
             /**
@@ -5179,19 +5180,20 @@ export interface components {
             depth: number;
             /**
              * Format: int64
-             * @description Since the first request.
+             * @description From the first request to now, or to the end of the measurement once it ended.
+             *     The drain of replies still owed after it is not included.
              */
             elapsed_ms: number;
             /**
              * Format: int64
-             * @description Longest time a tested connection went without completing an article in the
-             *     measured window.
+             * @description Longest time a tested connection received no byte while it waited for a reply
+             *     in the measured window. Local bandwidth pacing does not count.
              */
             longest_silence_ms?: number | null;
             /**
              * Format: double
              * @description Decimal MB per second of NNTP data in the measured window; `null` while warming
-             *     up.
+             *     up, and after the run ends unless it is `done`.
              */
             mb_per_s?: number | null;
             /**
@@ -5201,7 +5203,11 @@ export interface components {
             repeats: number;
             /** @description MB/s of each one-second interval of the measured window. */
             seconds_mb_per_s: number[];
-            /** @description One-second intervals that moved no bytes while requests were pending. */
+            /**
+             * @description Silences of at least 1 s on a tested connection while it waited for a reply in
+             *     the measured window; each silence counts once per connection, however many
+             *     seconds it spans. Local bandwidth pacing does not count.
+             */
             stalls: number;
             status_wait?: components["schemas"]["TestPercentiles"] | null;
             warming: boolean;
@@ -5211,7 +5217,7 @@ export interface components {
             window_articles: number;
             /**
              * Format: int64
-             * @description NNTP bytes of the measured window so far.
+             * @description NNTP bytes of the measured window so far; never the drain after it.
              */
             window_bytes: number;
             /** Format: int64 */

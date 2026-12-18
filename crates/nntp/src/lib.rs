@@ -36,8 +36,8 @@ pub use client::{
     SETUP_ATTEMPT_MAX_BYTES, Sibling,
 };
 pub use connection::{
-    Connection, ConnectionStats, Endpoint, Phase, Progress, ProviderRoute, Streamed, Timing,
-    TlsMode,
+    Connection, ConnectionStats, Endpoint, Phase, Progress, ProviderRoute, Silence, Streamed,
+    Timing, TlsMode,
 };
 pub use downloads::{Blocker, Demand, Downloads, FollowGuard};
 pub use pool::{Completion, DialFailure, DialProblem, Goodbye, Pool, PoolConfig};

@@ -664,8 +664,8 @@ pub(crate) struct Diag {
     /// The command reached the connection's write buffer.
     sent: bool,
     head: Option<Instant>,
-    replied: Option<Instant>,
     status_wait: Option<Duration>,
+    body_wait: Duration,
     wire_bytes: u64,
     after_handover: bool,
 }
@@ -690,8 +690,8 @@ impl Diag {
             left,
             sent: false,
             head: None,
-            replied: None,
             status_wait: None,
+            body_wait: Duration::ZERO,
             wire_bytes: 0,
             after_handover: false,
         }
@@ -709,7 +709,7 @@ impl Diag {
             wire_bytes: self.wire_bytes,
             queued: self.head.unwrap_or(now).saturating_duration_since(started),
             status_wait: self.status_wait,
-            body_time: self.replied.map(|at| now.saturating_duration_since(at)),
+            body_time: self.status_wait.map(|_| self.body_wait),
             after_handover: self.after_handover || self.left.is_cancelled(),
         };
         let _ = self.done.send(completion);
@@ -741,10 +741,15 @@ pub struct Completion {
     pub wire_bytes: u64,
     /// From the send to the head of its connection's reply queue.
     pub queued: Duration,
-    /// From the head of the queue to the status line, without local bandwidth pacing.
-    /// `None` for a STAT: its round trip is `at` less the head of the queue.
+    /// Socket wait for the status line once the request reached the head of its
+    /// connection's queue, without local bandwidth pacing. Zero when the status line
+    /// was already buffered (usual when pipelined replies arrive back to back), so it
+    /// is a round trip only when nothing was in flight ahead of it and no download-limit
+    /// wait overlapped it. `None` for a STAT: its round trip is `at` less the head of
+    /// the queue.
     pub status_wait: Option<Duration>,
-    /// From the status line to the last byte.
+    /// Socket wait for the rest of the reply after the status line: local bandwidth
+    /// pacing and yEnc decode excluded, bytes already buffered free.
     pub body_time: Option<Duration>,
     /// It ended after the lease ended, drained by the production worker.
     pub after_handover: bool,
@@ -3028,6 +3033,7 @@ impl Pool {
                 tx: w.tx.clone(),
                 load: Arc::clone(&w.load),
                 id: w.link.id,
+                link: Arc::clone(&w.link),
             })
             .collect()
     }
@@ -3191,6 +3197,7 @@ pub(crate) struct Member {
     tx: mpsc::Sender<Request>,
     load: Arc<AtomicUsize>,
     pub(crate) id: u32,
+    pub(crate) link: Arc<Link>,
 }
 
 impl Member {
@@ -3741,12 +3748,11 @@ async fn run(
             Phase::Reply
         });
         let wait = request.tag.probe.as_ref().and_then(|p| p.wait.clone());
-        conn.serve(wait, abandoned);
         let diag = request.diag.is_some();
+        conn.serve(wait, abandoned, diag);
         let before = conn.consumed();
         let head = diag.then(Instant::now);
         let mut reply_wait = None;
-        let mut replied = None;
         let result = {
             let (command, tag) = (&request.command, &request.tag);
             let read = async {
@@ -3754,9 +3760,6 @@ async fn run(
                     Command::Body => conn
                         .read_body_for(tag.workload, tag.progress.as_ref(), tag.expect, |wait| {
                             reply_wait = Some(wait);
-                            if diag {
-                                replied = Some(Instant::now());
-                            }
                             tag.step(Step::Receiving { provider });
                         })
                         .await
@@ -3798,7 +3801,7 @@ async fn run(
         };
         if let Some(diag) = request.diag.as_mut() {
             diag.head = head;
-            diag.replied = replied;
+            diag.body_wait = timing.body_wait;
             diag.wire_bytes = conn.consumed() - before;
         }
         let reusable = result

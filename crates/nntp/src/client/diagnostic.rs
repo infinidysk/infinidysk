@@ -19,7 +19,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::{Client, Entry};
-use crate::connection::{READ_BUFFER_LEN, validate_message_id};
+use crate::connection::{READ_BUFFER_LEN, Silence, validate_message_id};
 use crate::framing::MAX_LINE_LEN;
 use crate::pool::{
     Command, Completion, Diag, DialFailure, DialProblem, Goodbye, Member, Pool, PoolHandle,
@@ -794,6 +794,23 @@ impl Diagnostic {
     #[must_use]
     pub fn connections(&self) -> Vec<u32> {
         self.cohort.iter().map(|m| m.id).collect()
+    }
+
+    /// Starts measuring each cohort worker's wire silence now, forgetting earlier
+    /// silences; a silence of `stall` or more counts as a stall. Only this
+    /// diagnostic's reads are measured, so production reads pay nothing for it.
+    pub fn watch(&self, stall: Duration) {
+        for member in &self.cohort {
+            member.link.watch(stall);
+        }
+    }
+
+    /// Each cohort worker's wire silence since [`watch`](Self::watch), up to now, by
+    /// worker index. Default (none) for a worker never watched.
+    #[must_use]
+    pub fn silence(&self) -> Vec<Silence> {
+        let now = infinidysk_core::wait::now_ns();
+        self.cohort.iter().map(|m| m.link.silence(now)).collect()
     }
 
     /// Sends one BODY pinned to cohort worker `worker`, holding its permits until its

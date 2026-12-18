@@ -164,7 +164,8 @@ pub enum Warning {
     /// The request budgets admitted fewer requests than connections × depth. The speed
     /// is not stored.
     PermitsLimited,
-    /// A one-second interval moved no bytes while requests were pending.
+    /// A tested connection received no byte for at least 1 s while it waited for a
+    /// reply. Local bandwidth pacing does not count.
     Stalls,
     /// Test articles were downloaded again; the provider may have served them from a
     /// cache.
@@ -232,14 +233,21 @@ pub struct Sample {
     window_articles: usize,
     /// Decoded article bytes of the window's replies; the speed counts NNTP bytes.
     decoded_bytes: u64,
-    /// Longest time a tested connection went without completing an article in the
-    /// measured window.
+    /// Longest time a tested connection received no byte while it waited for a reply
+    /// in the measured window. Local bandwidth pacing does not count.
     longest_silence_ms: Option<u64>,
-    /// One-second intervals that moved no bytes while requests were pending.
+    /// Silences of at least 1 s on a tested connection while it waited for a reply in
+    /// the measured window; each silence counts once per connection, however many
+    /// seconds it spans. Local bandwidth pacing does not count.
     stalls: usize,
-    /// From a request reaching the head of its connection's queue to its status line.
+    /// Socket wait for the status line once a request reached the head of its
+    /// connection's queue, without local bandwidth pacing. Zero when the status line
+    /// was already buffered behind the previous reply, as it usually is with several
+    /// requests in flight, so it is a round trip only at depth 1, and then only when
+    /// no download-limit wait overlapped it.
     status_wait: Option<Percentiles>,
-    /// From the status line to the last byte.
+    /// Socket wait for the rest of the reply after the status line, without local
+    /// bandwidth pacing and decode work.
     body: Option<Percentiles>,
     /// Test articles this run downloaded that the job had handed out before.
     repeats: u64,
