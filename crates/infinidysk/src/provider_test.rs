@@ -617,6 +617,8 @@ pub async fn delete_provider_test(
         .map(|c| (c.cancel.clone(), Arc::clone(&c.job)))
         .ok_or(Fail::NotFound)?;
     cancel.cancel();
+    // A job that already committed its result published it under the commit lock, so
+    // this changes nothing then.
     lock(&job).begin_stop();
     Ok(StatusCode::NO_CONTENT)
 }

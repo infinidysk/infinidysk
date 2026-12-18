@@ -567,9 +567,10 @@ async fn provider(
     })
 }
 
-/// Stores a verified speed unless anything stopped the job first. Under the settings
-/// read guard and the commit lock, so no settings save or cancellation lands between
-/// the last check and the write.
+/// Stores a verified speed, when it is one to store, unless anything stopped the job
+/// first, and publishes the job as done. Under the settings read guard and the commit
+/// lock, so no settings save or cancellation lands between the last check and the
+/// write, and a `DELETE` after it finds the job ended.
 async fn commit(
     cx: &Cx<'_>,
     guard: &Guard,
@@ -577,9 +578,6 @@ async fn commit(
     verified: Verified,
 ) -> Result<(), Problem> {
     let Verified { speed, store } = verified;
-    if !store {
-        return Ok(());
-    }
     let tests = &cx.admin.tests;
     let settings = cx.admin.config.read().await;
     let commit = tests.commit.lock().await;
@@ -589,16 +587,28 @@ async fn commit(
     if cx.stops.why().is_some() {
         return Err(cx.stops.problem());
     }
-    let stored = tests.store(id, speed).await;
+    let stored = if store {
+        Some(tests.store(id, speed).await)
+    } else {
+        None
+    };
+    if let Some(Err(reason)) = &stored {
+        tracing::warn!(%reason, "could not store the provider speed");
+    }
+    {
+        let mut job = lock(cx.job);
+        let run = &mut job.providers[0];
+        match stored {
+            Some(Ok(())) => run.saved = true,
+            Some(Err(_)) => run.warnings.push(Warning::NotStored),
+            None => {}
+        }
+        run.state = RunState::Done;
+        run.phase = None;
+        job.state = RunState::Done;
+    }
     drop(commit);
     drop(settings);
-    match stored {
-        Ok(()) => cx.edit(|run| run.saved = true),
-        Err(reason) => {
-            tracing::warn!(%reason, "could not store the provider speed");
-            cx.edit(|run| run.warnings.push(Warning::NotStored));
-        }
-    }
     Ok(())
 }
 
