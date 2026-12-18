@@ -7,7 +7,7 @@ use infinidysk_nntp::{
 use infinidysk_testkit::{Corpus as Generated, Impairment, LoopbackServer};
 
 use super::super::window::Window;
-use super::super::workload::Corpus;
+use super::super::workload::{Article, Corpus};
 use super::*;
 
 const ARTICLE_SIZE: usize = 64 * 1024;
@@ -801,4 +801,53 @@ async fn sustained_capped_playback_reconciles_ledger_and_ends_measure_promptly()
         assert!(tokio::time::Instant::now() < deadline, "permits leaked");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+fn completion(
+    sequence: u64,
+    sent: bool,
+    result: Result<usize, NntpError>,
+    wire: u64,
+) -> Completion {
+    Completion {
+        at: Instant::now(),
+        worker: 0,
+        sequence,
+        connection: 0,
+        sent,
+        result,
+        wire_bytes: wire,
+        queued: Duration::ZERO,
+        status_wait: None,
+        body_time: None,
+        after_handover: false,
+    }
+}
+
+#[test]
+fn an_oversized_missing_reply_is_an_invalid_reply() {
+    let quota = Arc::new(Usage::default());
+    let ledger = ledger(&quota);
+    let article = Article {
+        id: "a@provider".to_owned(),
+        bytes: 1,
+    };
+    let reserved = Command::Stat(&article).reservation();
+    // A normal 430 first: an overrun refuses later admissions.
+    for (wire, reason) in [
+        (reserved, Reason::ArticleMissing),
+        (reserved + 1, Reason::InvalidReply),
+    ] {
+        let ticket = ledger.admit_now(Command::Stat(&article)).expect("fits");
+        let missing = completion(1, true, Err(NntpError::NotFound), wire);
+        let settled = settle_reply(ticket, &missing).map_or_else(
+            |halt| match halt {
+                Halt::Fail(problem) => Some(problem.reason),
+                Halt::Ended => None,
+            },
+            |()| Some(Reason::ArticleMissing),
+        );
+        assert_eq!(settled, Some(reason), "{wire} of {reserved} bytes");
+    }
+    assert_eq!(ledger.spend().open, 0, "both tickets are reconciled");
 }

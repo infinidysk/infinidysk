@@ -792,11 +792,15 @@ fn settle_reply(mut ticket: Ticket, completion: &Completion) -> Result<(), Halt>
         (Err(NntpError::NotFound), true) => Outcome::Missing,
         (Err(_), true) => Outcome::Closed,
     };
-    if completion.sent {
-        // Within the reservation, or `finish` reports the overrun.
-        let _ = ticket.arrived(completion.wire_bytes);
-    }
-    if ticket.finish(outcome).is_err() {
+    // `arrived` reports an overrun of any sent reply, `finish` only of a complete one;
+    // the ticket is reconciled either way.
+    let arrived = if completion.sent {
+        ticket.arrived(completion.wire_bytes)
+    } else {
+        Ok(())
+    };
+    let finished = ticket.finish(outcome);
+    if arrived.is_err() || finished.is_err() {
         return Err(fail(
             Reason::InvalidReply,
             "a reply was larger than its declared size",
