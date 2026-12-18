@@ -29,6 +29,7 @@ use crate::metrics::unix_ms;
 
 mod budget;
 mod policy;
+mod window;
 mod workload;
 
 use workload::{Corpus, Cursor, MANIFEST, MANIFEST_MAX, Workload};
