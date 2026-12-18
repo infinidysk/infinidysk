@@ -161,16 +161,12 @@ impl Drop for Part<'_> {
     }
 }
 
-/// Unlink least recently read files until `room(used)` holds. Reads refresh the
+/// A stored repair file: last read time, name, ID and size.
+pub(super) type Aged = ((i64, i64), String, PatchId, u64);
+
+/// Every stored repair file, least recently read first. Reads refresh the
 /// modification time, so the order survives restarts.
-pub(super) fn evict<G>(
-    dir: &File,
-    mut used: u64,
-    room: impl Fn(u64) -> bool,
-    eligible: impl Fn(PatchId) -> Result<bool, Error>,
-    remove: impl Fn(PatchId) -> Result<Option<G>, Error>,
-    cancelled: &impl Fn() -> bool,
-) -> Result<u64, Error> {
+pub(super) fn by_age(dir: &File) -> Result<Vec<Aged>, Error> {
     let mut files = Vec::new();
     let mut entries = Dir::openat(
         dir,
@@ -196,7 +192,19 @@ pub(super) fn evict<G>(
         files.push(((metadata.st_mtime, metadata.st_mtime_nsec), name, id, size));
     }
     files.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-    let mut files = files.into_iter();
+    Ok(files)
+}
+
+/// Unlink least recently read files until `room(used)` holds.
+pub(super) fn evict<G>(
+    dir: &File,
+    mut used: u64,
+    room: impl Fn(u64) -> bool,
+    eligible: impl Fn(PatchId) -> Result<bool, Error>,
+    remove: impl Fn(PatchId) -> Result<Option<G>, Error>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<u64, Error> {
+    let mut files = by_age(dir)?.into_iter();
     let mut plan = Vec::new();
     let mut planned = used;
     while !room(planned) {
