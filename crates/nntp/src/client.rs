@@ -16,7 +16,7 @@ use crate::missing::Missing;
 use crate::pool::{Command, Failure, FetchGuard, Guarded, Load, Pool, Tag, join_all};
 use crate::stall::StallGuard;
 use crate::stats::{self, ProviderStats, Rescue, Stats, Workload};
-use crate::{ArticleFuture, Error, Progress};
+use crate::{ArticleFuture, Error, Progress, RunBudget};
 
 mod checks;
 pub use checks::ImportChecks;
@@ -866,6 +866,26 @@ impl Client {
         self.provider_body_tagged(message_id, tag).await
     }
 
+    /// [`provider_body_with`](Self::provider_body_with) charging every transfer, retries
+    /// and other providers included, to `run` when given. Once `run` cannot cover another
+    /// transfer the request ends with [`Error::BudgetSpent`]: no further provider is
+    /// tried, and no miss or provider failure is recorded for it.
+    pub async fn provider_body_within(
+        &self,
+        message_id: &str,
+        workload: Workload,
+        probe: Option<&Probe>,
+        run: Option<&Arc<RunBudget>>,
+    ) -> Result<Body, Error> {
+        let tag = Tag {
+            workload,
+            probe: probe.cloned(),
+            run: run.cloned(),
+            ..Tag::UNTRACKED
+        };
+        self.provider_body_tagged(message_id, tag).await
+    }
+
     /// Provider-only playback BODY whose permit priority follows `demand` (read-ahead
     /// until promoted to blocking).
     pub async fn provider_stream_body(
@@ -1236,6 +1256,7 @@ impl Client {
                         .await
                     {
                         EntryStep::Done(body) => return (Ok(body), retired),
+                        EntryStep::Spent => return (Err(Error::BudgetSpent), retired),
                         EntryStep::Deferred => deferred.push(entry),
                         EntryStep::Continue => {}
                         EntryStep::Attempted => attempted = true,
@@ -1248,6 +1269,7 @@ impl Client {
                 for entry in deferred {
                     match self.try_entry(entry, &[], &req, &mut state).await {
                         EntryStep::Done(body) => return (Ok(body), retired),
+                        EntryStep::Spent => return (Err(Error::BudgetSpent), retired),
                         EntryStep::Deferred | EntryStep::Continue => {}
                         EntryStep::Attempted => attempted = true,
                         EntryStep::Retired => {
@@ -1391,6 +1413,12 @@ impl Client {
                 state.quota_skipped = true;
                 return EntryStep::Continue;
             }
+            // The caller's limit, not the provider's: any attempt drops unrecorded.
+            Guarded::Unattempted(Failure::Request(Error::BudgetSpent))
+            | Guarded::Finished {
+                result: Err(Failure::Request(Error::BudgetSpent)),
+                ..
+            } => return EntryStep::Spent,
             Guarded::Unattempted(failure) => {
                 return match failure {
                     Failure::Request(Error::Closed) if entry.provider.pool.is_closing() => {
@@ -1529,6 +1557,8 @@ struct CascadeState<'a> {
 
 enum EntryStep {
     Done(Option<Body>),
+    /// The request's run budget is spent; the cascade ends.
+    Spent,
     Deferred,
     Continue,
     Attempted,
@@ -3562,6 +3592,139 @@ mod tests {
         assert_eq!(p0_srv.body_commands(), 1);
 
         stalled.abort();
+        drop(release);
+    }
+
+    #[tokio::test]
+    async fn a_run_budget_charges_every_transfer_and_stops_without_blaming_a_provider() {
+        use crate::usage::wire_estimate;
+        const RESERVE: u64 = RunBudget::RESERVE;
+        let corpus = Corpus::generate(1025, 1, 64 * 1024);
+        let id = corpus.articles[0].message_id.clone();
+        let primary = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let backup = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(4);
+        let mut fallback = provider(&backup, &downloads);
+        fallback.priority = 1;
+        let client = Arc::new(Client::new([provider(&primary, &downloads), fallback]));
+        let body = wire_estimate(corpus.data.len());
+
+        // A body costs its estimate, a clean miss on every provider nothing, and a
+        // dropped transfer its whole reservation before the retry's body.
+        let run = Arc::new(RunBudget::new(4 * RESERVE));
+        let read = client.provider_body_within(&id, Workload::Health, None, Some(&run));
+        assert_eq!(read.await.unwrap().data, corpus.data);
+        assert_eq!(run.spent(), body);
+        let missing =
+            client.provider_body_within("gone@loopback", Workload::Health, None, Some(&run));
+        assert!(matches!(missing.await, Err(Error::NotFound)));
+        assert_eq!(backup.body_commands(), 1, "the miss failed over");
+        assert_eq!(run.spent(), body);
+        let (arrived, release) = primary.drop_midway(&id);
+        let read = tokio::spawn({
+            let (client, id, run) = (Arc::clone(&client), id.clone(), Arc::clone(&run));
+            async move {
+                client
+                    .provider_body_within(&id, Workload::Health, None, Some(&run))
+                    .await
+            }
+        });
+        arrived.await.unwrap();
+        drop(release);
+        assert_eq!(read.await.unwrap().unwrap().data, corpus.data);
+        assert_eq!(run.spent(), body + RESERVE + body);
+        assert_eq!(run.remaining(), 4 * RESERVE - run.spent());
+
+        // A run with room for one transfer: the dropped one spends it, so the retry
+        // stops the request. The breaker probe it ran as records nothing and the next
+        // provider is not asked.
+        let breaker = Arc::clone(&client.snapshot()[0].breaker);
+        assert!(breaker.attempt(true).unwrap().finish(Outcome::Fatal));
+        breaker.lapse();
+        let run = Arc::new(RunBudget::new(RESERVE + RESERVE / 2));
+        let (sent, backup_sent) = (primary.body_commands(), backup.body_commands());
+        let (arrived, release) = primary.drop_midway(&id);
+        let read = tokio::spawn({
+            let (client, id, run) = (Arc::clone(&client), id.clone(), Arc::clone(&run));
+            async move {
+                client
+                    .provider_body_within(&id, Workload::Health, None, Some(&run))
+                    .await
+            }
+        });
+        arrived.await.unwrap();
+        drop(release);
+        assert!(matches!(read.await.unwrap(), Err(Error::BudgetSpent)));
+        assert_eq!(primary.body_commands(), sent + 1);
+        assert_eq!(backup.body_commands(), backup_sent);
+        assert_eq!(run.spent(), RESERVE);
+        assert!(run.exhausted());
+        assert!(
+            breaker.probe_due(),
+            "the probe recorded nothing and freed its slot"
+        );
+        assert_eq!(client.stats()[0].workloads[2].failed, 0);
+        let spent = client.provider_body_within(&id, Workload::Health, None, Some(&run));
+        assert!(matches!(spent.await, Err(Error::BudgetSpent)));
+        assert_eq!(
+            primary.body_commands(),
+            sent + 1,
+            "a spent run sends nothing"
+        );
+
+        // Requests without the budget are untouched, and no miss was remembered.
+        let body = client.provider_body_with(&id, Workload::Health, None, None, None);
+        assert_eq!(body.await.unwrap().data, corpus.data);
+        assert_eq!(primary.body_commands(), sent + 2);
+    }
+
+    #[tokio::test]
+    async fn a_run_budget_holds_transfers_in_flight_and_charges_abandoned_ones() {
+        use crate::usage::wire_estimate;
+        const RESERVE: u64 = RunBudget::RESERVE;
+        let corpus = Corpus::generate(1025, 1, 64 * 1024);
+        let id = corpus.articles[0].message_id.clone();
+        let server = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(4);
+        let client = Arc::new(Client::new([provider(&server, &downloads)]));
+        let body = wire_estimate(corpus.data.len());
+        let run = Arc::new(RunBudget::new(RESERVE + RESERVE / 2));
+        let read = || {
+            let (client, id, run) = (Arc::clone(&client), id.clone(), Arc::clone(&run));
+            tokio::spawn(async move {
+                client
+                    .provider_body_within(&id, Workload::Health, None, Some(&run))
+                    .await
+            })
+        };
+
+        // Room for one transfer at a time: the second waits for the first to settle.
+        let (arrived, release) = server.hold_article(&id);
+        let first = read();
+        arrived.await.unwrap();
+        let second = read();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(server.body_commands(), 1);
+        assert_eq!(run.remaining(), RESERVE / 2);
+        release.send(()).unwrap();
+        assert_eq!(first.await.unwrap().unwrap().data, corpus.data);
+        assert_eq!(second.await.unwrap().unwrap().data, corpus.data);
+        assert_eq!(run.spent(), 2 * body);
+
+        // A caller that leaves mid-transfer is charged the whole reservation.
+        let (arrived, release) = server.hold_article(&id);
+        let third = read();
+        arrived.await.unwrap();
+        third.abort();
+        assert!(third.await.unwrap_err().is_cancelled());
+        assert_eq!(run.spent(), 2 * body + RESERVE);
+        assert!(run.exhausted());
         drop(release);
     }
 }

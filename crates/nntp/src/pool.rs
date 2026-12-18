@@ -17,7 +17,7 @@ use crate::connection::{ConnectionStats, Link, Phase, Timing, validate_message_i
 use crate::downloads::{self, Demand, Downloads, Lane, Permit};
 use crate::stall::{PROMPT_REPLY, SLOW_STALL, StallAttempt, StallGuard, StallOutcome};
 use crate::stats::{PauseKind, Paused, Stats, Workload, outcome};
-use crate::{Connection, Endpoint, Error, Progress, Usage};
+use crate::{Connection, Endpoint, Error, Progress, RunBudget, Usage};
 
 /// Retries after this request's own read failed at the connection level (stale idle
 /// socket, stall) before giving up.
@@ -355,6 +355,8 @@ pub(crate) struct Tag {
     /// Blocking vs read-ahead priority for playback stream requests; `None` treats a
     /// stream request as blocking.
     pub(crate) demand: Option<Demand>,
+    /// Charged for every transfer of this request, retries included.
+    pub(crate) run: Option<Arc<RunBudget>>,
 }
 
 impl Tag {
@@ -371,6 +373,7 @@ impl Tag {
         hedge: None,
         remember: true,
         demand: None,
+        run: None,
     };
 
     fn step(&self, step: Step) {
@@ -1395,6 +1398,18 @@ impl Pool {
         let mut attempt = None;
         let mut stall_attempt: Option<StallAttempt> = None;
         loop {
+            // Reserved before admission, so a spent run takes no permit or connection.
+            let mut charge = None;
+            if let Some(run) = &tag.run {
+                let Some(reserved) = run.reserve().await else {
+                    let spent = Failure::Request(Error::BudgetSpent);
+                    return match attempt {
+                        Some(attempt) => FetchOutcome::Finished(Err(spent), Some(attempt)),
+                        None => FetchOutcome::Unattempted(spent),
+                    };
+                };
+                charge = Some(reserved);
+            }
             budget.start_attempt();
             let weight = self.weight(tag.probe.as_ref().map(|probe| probe.size));
             // A transport retry holding an active recovery probe runs in the blocking
@@ -1621,7 +1636,14 @@ impl Pool {
                 recorded: false,
                 _ticket: ticket,
             };
-            let final_result = match dispatch(&tx, request).await {
+            if let Some(charge) = &mut charge {
+                charge.send();
+            }
+            let reply = dispatch(&tx, request).await;
+            if let Some(charge) = charge {
+                charge.settle(reply.as_ref());
+            }
+            let final_result = match reply {
                 // Playback fails over to the next provider rather than wait out another stall.
                 Some(Err(Error::Timeout)) if stream => Err(Failure::Request(Error::Timeout)),
                 // A 400 ends the session (RFC 3977 §3.2.1); the server closes after it. A

@@ -43,7 +43,7 @@ pub use socks::Proxy;
 pub use stats::{
     LATENCY_BUCKETS, PauseKind, Paused, ProviderStats, Rescue, Workload, WorkloadStats,
 };
-pub use usage::Usage;
+pub use usage::{RunBudget, Usage};
 
 /// Provider login. `Debug` never prints the password.
 #[derive(Clone)]
@@ -83,6 +83,10 @@ pub enum Error {
     /// Every provider that could still have the article has used up its download quota.
     #[error("all providers have used up their download quota")]
     QuotaExhausted,
+    /// The request's [`RunBudget`] cannot cover another transfer. The caller's limit,
+    /// never a verdict on the article or a provider fault.
+    #[error("the run's provider download budget is spent")]
+    BudgetSpent,
     #[error("unexpected server response {code} {reply}")]
     Status { code: u16, reply: Box<str> },
     /// The provider refused the login: the credentials or the account.
