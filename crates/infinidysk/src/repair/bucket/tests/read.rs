@@ -13,21 +13,21 @@ use crate::repair::{Repairs, install};
 const DESTINATION: [u8; 32] = [7; 32];
 const ID: &str = "repair@loopback";
 
-struct Remote {
-    f: Fixture,
-    server: Server,
+pub(super) struct Remote {
+    pub(super) f: Fixture,
+    pub(super) server: Server,
     bucket: Bucket,
     binding: Binding,
     object: Object,
     omitted: Option<Omitted>,
-    client: Client,
-    repairs: Arc<Repairs>,
+    pub(super) client: Arc<Client>,
+    pub(super) repairs: Arc<Repairs>,
 }
 
 impl Remote {
     /// A published repair with a confirmed bucket copy, read through attached bucket
     /// reads. Without `local` the bucket holds the only copy.
-    async fn new(omitted: bool, local: bool) -> Self {
+    pub(super) async fn new(omitted: bool, local: bool) -> Self {
         let f = Fixture::seed(omitted).await;
         f.publish().await;
         let server = server().await;
@@ -94,7 +94,7 @@ impl Remote {
         });
         // Count only what reads ask from here on, not the write's read-back.
         lock(&server.fake.seen).clear();
-        let client = Client::new([]);
+        let client = Arc::new(Client::new([]));
         let repairs = install(&client, f.db.clone(), f.root.join("repairs"));
         let remote = Self {
             f,
@@ -126,7 +126,7 @@ impl Remote {
     }
 
     /// Requests for the repair's object so far.
-    fn gets(&self) -> usize {
+    pub(super) fn gets(&self) -> usize {
         self.server
             .fake
             .seen()
@@ -139,7 +139,7 @@ impl Remote {
         format!("infinidysk/{}", self.object.key)
     }
 
-    async fn close(self) {
+    pub(super) async fn close(self) {
         drop(self.repairs.lifecycle.lock().await);
         drop(self.client);
         drop(self.repairs);
