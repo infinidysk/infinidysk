@@ -418,8 +418,10 @@ fn closes_links(mut tail: &str) -> Option<Vec<ReleaseLink>> {
     let mut links = Vec::new();
     tail = tail.trim();
     while !tail.is_empty() {
-        let (label, after) = tail.strip_prefix('[')?.split_once("](")?;
-        let (url, after) = after.split_once(')')?;
+        // The label ends at the first `]`, and `(` must follow it at once: `[plain text] [#40](…)`
+        // is text, not one link labelled `plain text] [#40`.
+        let (label, after) = tail.strip_prefix('[')?.split_once(']')?;
+        let (url, after) = after.strip_prefix('(')?.split_once(')')?;
         links.push(ReleaseLink {
             label: label.to_owned(),
             url: https(url)?,
@@ -437,6 +439,17 @@ fn https(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closes_tail_with_plain_text_stays_in_the_text() {
+        let line = "fix it, closes [plain text] [#40](https://example.com/issues/40)";
+        let (text, links) = split_closes(line);
+        assert_eq!(text, line);
+        assert!(links.is_empty());
+        let (text, links) = split_closes("fix it, closes [#40](https://example.com/issues/40)");
+        assert_eq!(text, "fix it");
+        assert_eq!(links.len(), 1);
+    }
 
     #[test]
     fn parses_release_please_output() {

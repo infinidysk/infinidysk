@@ -2490,7 +2490,9 @@ mod tests {
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);
         let mine = parse_status(&read_proc(&format!("/proc/{me}/status")).unwrap()).unwrap();
-        assert_eq!(found.parent, Some(mine.0));
+        // The test binary's name passes the kernel's 15-byte limit, so the lookup reads it
+        // back from argv[0]; expect the same name.
+        assert_eq!(found.parent, Some(untruncated(me, mine.0)));
     }
 
     #[test]

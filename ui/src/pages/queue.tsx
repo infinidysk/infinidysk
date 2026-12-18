@@ -23,12 +23,25 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const SEEN = "infinidysk.queue.seen-through";
 /** Fired on `window` after this tab changes the seen marker, so a mounted Queue reads it again. */
 const SEEN_CHANGED = "infinidysk:queue-seen";
+/**
+ * Counts marker changes in this tab, including ones another tab made. An Undo acts only while
+ * the count is the one its own mark left: the stored timestamp alone cannot tell a later mark of
+ * the same imports from the mark the Undo belongs to.
+ */
+let seenChanges = 0;
+// Registered once with the module, so marks from other tabs count while no Queue is on screen.
+addEventListener("storage", (e) => {
+  if (e.key !== SEEN && e.key !== null) return;
+  seenChanges++;
+  dispatchEvent(new Event(SEEN_CHANGED));
+});
 
 /** Stores the seen marker; `undefined` clears it. False when the browser refused to store it. */
 function writeSeenThrough(value: number | undefined) {
   try {
     if (value === undefined) localStorage.removeItem(SEEN);
     else localStorage.setItem(SEEN, String(value));
+    seenChanges++;
     dispatchEvent(new Event(SEEN_CHANGED));
     return true;
   } catch {
@@ -455,15 +468,8 @@ export function Queue() {
       setSeenThrough(readSeenThrough());
       setOffset(0);
     };
-    const fromTab = (e: StorageEvent) => {
-      if (e.key === SEEN || e.key === null) sync();
-    };
     addEventListener(SEEN_CHANGED, sync);
-    addEventListener("storage", fromTab);
-    return () => {
-      removeEventListener(SEEN_CHANGED, sync);
-      removeEventListener("storage", fromTab);
-    };
+    return () => removeEventListener(SEEN_CHANGED, sync);
   }, []);
   const term = search.trim();
   const filtered = term !== "" || status !== "any";
@@ -541,13 +547,15 @@ export function Queue() {
       toast.warning(t("queue.toast.finished_seen_not_saved"));
       return;
     }
+    const mark = seenChanges;
     toast.success(t("queue.toast.marked_finished_seen"), {
       action: {
         label: t("queue.toast.undo"),
-        // Only while nothing has moved the marker since; a later mark or Show all wins.
+        // Only while nothing has changed the marker since, in this tab or another: a later
+        // mark, even of the same imports, or Show all wins.
         // Writes storage only: the Queue on screen, maybe a newer one, follows SEEN_CHANGED.
         onClick: () => {
-          if (readSeenThrough() === through) writeSeenThrough(before);
+          if (seenChanges === mark) writeSeenThrough(before);
         },
       },
     });
