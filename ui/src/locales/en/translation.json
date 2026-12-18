@@ -190,6 +190,11 @@
       "title": "Delete this backup?"
     },
     "dismiss": "Dismiss",
+    "estimate": {
+      "download": "Repairs kept only in the bucket are downloaded into the copy first: about {{size}}. If the bucket cannot be read, the backup stops and the last good one stays.",
+      "space": "This copy needs about {{size}} of free space in the backup folder.",
+      "unknown": "The size of this copy and any download from the repair bucket could not be estimated."
+    },
     "expand": {
       "confirm": "Expand and continue",
       "message_one": "This backup holds {{count, number}} repair files ({{size}}), {{over}} more than the normal {{quota}} of repair storage. The restore writes all of them, so repair storage grows past its normal size. infinidysk checks that the disk has room before it restarts.",

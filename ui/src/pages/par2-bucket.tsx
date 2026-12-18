@@ -62,6 +62,25 @@ export function bucketOffMessage(t: TFunction, estimate: Estimate | undefined, f
   return failed ? t("settings.par2_bucket.off.unknown") : null;
 }
 
+/** The sentences a SQLite backup confirmation adds: free space, and downloads of repairs kept only in the bucket. */
+export function BackupEstimate() {
+  const { t } = useTranslation();
+  const estimate = useBucketEstimate(true);
+  const backup = estimate.data?.backup;
+  // An unknown size is said, not left out. PostgreSQL has no SQLite size and adds nothing.
+  if (estimate.isError) return <span className="mt-2 block">{t("backups.estimate.unknown")}</span>;
+  if (backup?.sqlite_file_bytes == null) return null;
+  // Inside a dialog description paragraph, so each sentence is a block span rather than a paragraph.
+  return (
+    <>
+      <span className="mt-2 block">{t("backups.estimate.space", { size: bytes(backup.sqlite_file_bytes) })}</span>
+      {backup.get_bytes > 0 && (
+        <span className="text-foreground mt-2 block">{t("backups.estimate.download", { size: bytes(backup.get_bytes) })}</span>
+      )}
+    </>
+  );
+}
+
 const steps: Record<Schemas["StepName"], MessageKey> = {
   create_only: "settings.par2_bucket.step.create_only",
   read_back: "settings.par2_bucket.step.read_back",

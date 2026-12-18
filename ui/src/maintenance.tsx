@@ -491,6 +491,7 @@ export function JobCard({
   scheduled,
   locked,
   unsaved,
+  confirmNote,
   onScheduled,
   children,
 }: {
@@ -502,6 +503,8 @@ export function JobCard({
   locked: boolean;
   /** Its commands wait though it could run: they run with saved settings, and the draft changes them. */
   unsaved?: boolean;
+  /** Added to the Run now confirmation, such as what a backup would download first. */
+  confirmNote?: ReactNode;
   onScheduled: (on: boolean) => void;
   /** The job's own settings. */
   children?: ReactNode;
@@ -635,7 +638,12 @@ export function JobCard({
                   variant="outline"
                   label={t("maintenance.job.run_now")}
                   title={t(jobRunNow[job.job])}
-                  message={t(jobConfirms[job.job])}
+                  message={
+                    <>
+                      {t(jobConfirms[job.job])}
+                      {confirmNote}
+                    </>
+                  }
                   confirm={t("maintenance.job.run_now")}
                   onConfirm={() => start.mutate(false)}
                 />
