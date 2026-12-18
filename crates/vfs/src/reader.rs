@@ -305,6 +305,23 @@ impl Reader {
         }
     }
 
+    /// Waits for each article to finish and pass its CRC check before serving any bytes.
+    #[must_use]
+    pub(crate) fn with_whole_articles(self) -> Self {
+        match self {
+            Self::Memory(_) | Self::Live(_) => self,
+            Self::Segments(r) => Self::Segments(r.with_whole_articles()),
+            Self::Parts(mut r) => {
+                r.inner = r.inner.with_whole_articles();
+                Self::Parts(r)
+            }
+            Self::Crypt(mut r) => {
+                r.inner.inner = r.inner.inner.with_whole_articles();
+                Self::Crypt(r)
+            }
+        }
+    }
+
     /// The caller reads no further than `end`, so read-ahead stops there.
     pub fn set_end(&mut self, end: u64) {
         match self {

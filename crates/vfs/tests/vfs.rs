@@ -959,3 +959,283 @@ async fn pin_skips_articles_after_the_member_ends(sizes_trusted: bool) {
         "only the articles that hold member bytes are pinned"
     );
 }
+
+#[tokio::test]
+async fn fuse_reads_wait_for_whole_articles_while_webdav_streams_partial_bytes() {
+    use infinidysk_core::trace::Event;
+    use infinidysk_testkit::Impairment;
+    use std::time::Instant;
+
+    const SIZE: usize = 256 * 1024;
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    let key = b"pcrc32=";
+    let wire = &corpus.articles[0].wire;
+    let at = wire.windows(key.len()).rposition(|w| w == key).unwrap() + key.len();
+    let good = &wire[at..at + 8];
+    let other = Corpus::generate(7, 1, SIZE).articles[0].wire.clone();
+    let other_at = other.windows(key.len()).rposition(|w| w == key).unwrap() + key.len();
+    let mut first = corpus.articles.clone();
+    first[0].wire = [&other[..other_at], good, &other[other_at + 8..]].concat();
+
+    let slow = Impairment {
+        bandwidth: Some(SIZE as u64),
+        ..Impairment::default()
+    };
+    let primary = LoopbackServer::start_impaired(first, slow).await.unwrap();
+    let backup = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+
+    let make_client = || {
+        let downloads = Downloads::new(8);
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        let pool_for = |server: &LoopbackServer| {
+            let endpoint = Endpoint::new(
+                "127.0.0.1",
+                server.addr().port(),
+                TlsMode::Plain,
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            Pool::new(endpoint, config.clone(), Arc::clone(&downloads)).unwrap()
+        };
+        Arc::new(Client::new([
+            Provider {
+                pool: pool_for(&primary),
+                key: "primary".into(),
+                name: String::new(),
+                priority: 0,
+                backbone: None,
+            },
+            Provider {
+                pool: pool_for(&backup),
+                key: "backup".into(),
+                name: String::new(),
+                priority: 1,
+                backbone: None,
+            },
+        ]))
+    };
+
+    let meta = FileMeta::Nzb(NzbFile {
+        segments: Segments {
+            items: vec![Segment {
+                id: corpus.articles[0].message_id.clone(),
+                size: u32::try_from(SIZE).unwrap(),
+                fallbacks: Vec::new(),
+            }],
+            sizes_trusted: true,
+            ..Segments::default()
+        },
+        proof: None,
+    });
+
+    // Give FUSE and WebDAV independent cold caches so the first run cannot hide the second.
+    for delivery in [Delivery::Fuse, Delivery::WebDav] {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let mut blobs = Vec::new();
+        let item = file(&content, "clip.mkv", &meta, &mut blobs);
+        let blob_refs: Vec<(BlobId, &[u8])> =
+            blobs.iter().map(|(id, b)| (*id, b.as_slice())).collect();
+        db.insert(std::slice::from_ref(&item), &blob_refs)
+            .await
+            .unwrap();
+        let vfs = Vfs::new(
+            db,
+            make_client(),
+            Budget::new(4 * SIZE),
+            SIZE as u64,
+            "/mnt",
+        )
+        .with_cache(Arc::new(Cache::new(true, 4 * SIZE as u64)));
+        vfs.sessions().set_tracing(Some(Tracing {
+            until: Instant::now() + Duration::from_secs(60),
+            capacity: 1024,
+        }));
+        let node = Node::Item(item);
+        let mut handle = vfs
+            .open(
+                &node,
+                Origin {
+                    delivery,
+                    client: "test".into(),
+                    player: None,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let mut head = vec![0; 1024];
+        let n = handle.read(&mut head).await.unwrap();
+        assert!(n > 0);
+        let mut rest = Vec::new();
+        if delivery == Delivery::Fuse {
+            handle.read_to_end(&mut rest).await.unwrap();
+            assert_eq!([&head[..n], &rest[..]].concat(), corpus.data);
+            drop(handle);
+            let traced = vfs.sessions().traced();
+            assert_eq!(traced.len(), 1);
+            assert!(
+                !traced[0]
+                    .trace
+                    .as_ref()
+                    .unwrap()
+                    .records()
+                    .0
+                    .iter()
+                    .any(|record| matches!(record.event, Event::Partial { .. })),
+                "FUSE reads must not emit Event::Partial"
+            );
+        } else {
+            let error = handle.read_to_end(&mut rest).await.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            drop(handle);
+            let traced = vfs.sessions().traced();
+            assert_eq!(traced.len(), 1);
+            assert!(
+                traced[0]
+                    .trace
+                    .as_ref()
+                    .unwrap()
+                    .records()
+                    .0
+                    .iter()
+                    .any(|record| matches!(record.event, Event::Partial { .. })),
+                "WebDAV reads must keep partial streaming"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn fuse_repair_reload_preserves_whole_article_reads() {
+    use infinidysk_core::trace::Event;
+    use std::time::Instant;
+
+    let corpus = Corpus::generate(1025, 2, ARTICLE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let pool = Pool::new(
+        endpoint,
+        PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        },
+        Downloads::new(8),
+    )
+    .unwrap();
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: "p".into(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]));
+
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let nzb = BlobId::new();
+    let meta = FileMeta::Nzb(NzbFile {
+        segments: segments(&corpus.articles, corpus.data.len()),
+        proof: None,
+    });
+    let mut blobs = vec![(nzb, b"nzb".to_vec())];
+    let mut item = file(&content, "reloaded.mkv", &meta, &mut blobs);
+    item.nzb_blob = Some(nzb);
+    let blob_refs: Vec<(BlobId, &[u8])> = blobs.iter().map(|(id, b)| (*id, b.as_slice())).collect();
+    db.insert(std::slice::from_ref(&item), &blob_refs)
+        .await
+        .unwrap();
+
+    let vfs = Vfs::new(db, client, Budget::new(1 << 20), 0, "/mnt").with_repair_publisher();
+    vfs.sessions().set_tracing(Some(Tracing {
+        until: Instant::now() + Duration::from_secs(60),
+        capacity: 1024,
+    }));
+    let node = Node::Item(item);
+    let mut handle = vfs
+        .open(
+            &node,
+            Origin {
+                delivery: Delivery::Fuse,
+                client: "test".into(),
+                player: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let mut first = vec![0; ARTICLE];
+    handle.read_exact(&mut first).await.unwrap();
+    assert_eq!(first, corpus.data[..ARTICLE]);
+
+    // Retire the open reader so LiveReader reloads through Opened::build on the next read.
+    let publication = vfs.begin_publication(nzb, &[]).unwrap();
+    let mut writers = publication.writers().await;
+    infinidysk_vfs::WriteLease::arm(&mut writers)
+        .retire()
+        .unwrap()
+        .acknowledge_after(async { Ok(()) })
+        .await
+        .unwrap();
+    drop(writers);
+    drop(publication);
+
+    let (arrived, release) = server.hold_trailer(&corpus.articles[1].message_id);
+    let mut chunk = vec![0; 64];
+    let n = {
+        let mut read = std::pin::pin!(handle.read(&mut chunk));
+        tokio::select! {
+            result = &mut read => panic!("reloaded FUSE read returned before trailer release: {result:?}"),
+            arrived = tokio::time::timeout(Duration::from_secs(5), arrived) => {
+                arrived.expect("reloaded FUSE reader sent data lines").unwrap();
+            }
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut read)
+                .await
+                .is_err(),
+            "reloaded FUSE reader must still wait for the trailer"
+        );
+        let _ = release.send(());
+        tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .expect("reloaded FUSE read finishes after trailer release")
+            .unwrap()
+    };
+    let mut rest = chunk[..n].to_vec();
+    handle.read_to_end(&mut rest).await.unwrap();
+    assert_eq!(rest, corpus.data[ARTICLE..]);
+    drop(handle);
+    let traced = vfs.sessions().traced();
+    assert_eq!(traced.len(), 1);
+    assert!(
+        !traced[0]
+            .trace
+            .as_ref()
+            .unwrap()
+            .records()
+            .0
+            .iter()
+            .any(|record| matches!(record.event, Event::Partial { .. })),
+        "reloaded FUSE reader must not emit Event::Partial"
+    );
+}

@@ -509,6 +509,8 @@ pub struct SegmentReader {
     prewarm: bool,
     /// Background-priority reads that fail instead of filling, padding or cutting.
     strict: bool,
+    /// Never serve streamed bytes before an article finishes and passes its CRC check.
+    whole_articles: bool,
     budget: Option<Budget>,
     cache: Option<Arc<Cache>>,
     /// Segments from here on are fetched only when read: the caller's range ends before.
@@ -578,6 +580,7 @@ impl SegmentReader {
             prefetch,
             prewarm: true,
             strict: false,
+            whole_articles: false,
             budget: None,
             cache: None,
             end,
@@ -627,6 +630,14 @@ impl SegmentReader {
     pub const fn with_strict(mut self) -> Self {
         self.strict = true;
         self.prewarm = false;
+        self
+    }
+
+    /// Waits for each article to finish and pass its CRC check before serving any of its
+    /// bytes, while keeping streaming priority, prewarm, hedging and gap handling.
+    #[must_use]
+    pub const fn with_whole_articles(mut self) -> Self {
+        self.whole_articles = true;
         self
     }
 
@@ -1003,18 +1014,8 @@ impl SegmentReader {
             let probe = self.probe(index, wait.clone(), false);
             probe.step(Step::Queued);
             // Bodies stream in once armed below, so a segment is readable before it
-            // fully arrives; strict reads never stream.
-            let (progress, partial) = if strict {
-                (None, None)
-            } else {
-                let wanted = Arc::new(AtomicBool::new(false));
-                let (tx, rx) = mpsc::unbounded_channel();
-                let progress = Progress {
-                    tx,
-                    wanted: Arc::clone(&wanted),
-                };
-                (Some(progress), Some(Partial::new(rx, wanted)))
-            };
+            // fully arrives; strict and whole-article reads never stream.
+            let (progress, partial) = self.partial_fetch(false, None);
             let expect = Arc::new(Mutex::new(None));
             let hole = Hole {
                 expect: ExpectPolicy::Head(Arc::clone(&expect)),
@@ -1154,6 +1155,31 @@ impl SegmentReader {
         self.cached_hedge_delay
     }
 
+    /// Partial-body progress channel for a fetch, or `(None, None)` when this reader
+    /// serves only whole verified articles. On a retry after bytes were already served,
+    /// streaming stops and the prior partial state stays for the divergence check.
+    fn partial_fetch(
+        &self,
+        armed: bool,
+        previous: Option<Partial>,
+    ) -> (Option<Progress>, Option<Partial>) {
+        if self.strict || self.whole_articles {
+            return (None, None);
+        }
+        if let Some(mut old) = previous.filter(|p| !p.served.is_empty()) {
+            // Compare the replacement with every byte already delivered before serving more.
+            old.stopped = true;
+            return (None, Some(old));
+        }
+        let wanted = Arc::new(AtomicBool::new(armed));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let progress = Progress {
+            tx,
+            wanted: Arc::clone(&wanted),
+        };
+        (Some(progress), Some(Partial::new(rx, wanted)))
+    }
+
     /// Replace just the head, keeping read-ahead. A blocking retry skips the budget.
     fn refetch_head(
         &mut self,
@@ -1170,19 +1196,7 @@ impl SegmentReader {
         let wait = Some(Arc::new(Wait::default()));
         let probe = self.probe(index, wait.clone(), false);
         probe.step(Step::Queued);
-        let (progress, partial) = if let Some(mut old) = previous.filter(|p| !p.served.is_empty()) {
-            // Compare the replacement with every byte already delivered before serving more.
-            old.stopped = true;
-            (None, old)
-        } else {
-            let wanted = Arc::new(AtomicBool::new(true));
-            let (tx, rx) = mpsc::unbounded_channel();
-            let progress = Progress {
-                tx,
-                wanted: Arc::clone(&wanted),
-            };
-            (Some(progress), Partial::new(rx, wanted))
-        };
+        let (progress, partial) = self.partial_fetch(true, previous);
         let expect = Arc::new(Mutex::new(None));
         let hole = Hole {
             expect: ExpectPolicy::Head(Arc::clone(&expect)),
@@ -1229,7 +1243,7 @@ impl SegmentReader {
             started: Instant::now(),
             expect,
             waited: true,
-            partial: Some(partial),
+            partial,
             urgent: None,
             demand: Some(demand),
             blocker: Some(blocker),
@@ -1734,7 +1748,8 @@ impl SegmentReader {
     /// Serves the head segment's bytes already received; `false` when none are new.
     /// Streamed bytes are served before the article's CRC is checked; a copy that fails
     /// later stops the stream, and the whole body must start with what was served.
-    // ponytail: bytes the kernel cached from a read that later fails stay cached.
+    /// Callers with a persistent page cache (such as FUSE) disable this via
+    /// [`Self::with_whole_articles`].
     fn read_partial(
         &mut self,
         cx: &mut Context<'_>,
