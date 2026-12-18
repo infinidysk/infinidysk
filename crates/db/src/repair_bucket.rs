@@ -263,9 +263,11 @@ macro_rules! live_patch {
 }
 
 // After the macros they use.
+mod collection;
 mod estimate;
 mod inventory;
 
+pub use collection::{Candidate, CollectionEstimate, CollectionPage, Cursor, Phase};
 pub use estimate::{Articles, Estimate};
 
 #[derive(sqlx::FromRow)]
