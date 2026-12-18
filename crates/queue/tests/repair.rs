@@ -3608,3 +3608,630 @@ async fn concurrent_reads_stop_after_the_proving_batch() {
     .await
     .expect("every download permit returns");
 }
+
+// Kept PAR2 data (#2236): stored indexes and recovery rows outlive the provider's parity.
+
+mod kept {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use infinidysk_par2::{CriticalSet, Id, OwnedRecovery};
+    use infinidysk_queue::repair::{
+        ArchiveOutcomes, ArchiveReport, ArchivedRecovery, Capture, Context, Error, Fetched, Limits,
+        RecoveryFetch, Seed, Supplement, collect_recovery, discover, discover_seeded, execute_with,
+    };
+    use infinidysk_testkit::{Article, LoopbackServer, post};
+    use tokio_util::sync::CancellationToken;
+
+    use super::{build_set, client, document};
+
+    const BLOCK: usize = 1024;
+    const REPEAT: usize = 4;
+    const SLICE: usize = BLOCK * REPEAT;
+    const ARTICLE: usize = 3000;
+    /// The missing source article; it lies inside slice 2 only.
+    const LOST: usize = 3;
+
+    struct Posting {
+        file: Vec<u8>,
+        set: Id,
+        source: Vec<Article>,
+        parity: Vec<Article>,
+        parity_ids: Vec<String>,
+        nzb: Arc<infinidysk_queue::nzb::Nzb>,
+    }
+
+    /// One 8-slice file, its index and two volumes of `rows / 2` recovery packets each.
+    fn posting(rows: u32) -> Posting {
+        let blocks: Vec<Vec<u8>> = (0..8usize)
+            .map(|s| {
+                (0..BLOCK)
+                    .map(|i| (i * (s + 3) + s * 7).to_le_bytes()[0])
+                    .collect()
+            })
+            .collect();
+        let exponents: Vec<u32> = (0..rows).collect();
+        let mut set = build_set(&[("video.bin", blocks)], REPEAT, &exponents);
+        let file = set.files.remove(0);
+        let source = post("kept-src", "video.bin", &file, ARTICLE);
+        let index = post("kept-idx", "set.par2", &set.index, ARTICLE);
+        let half = set.recovery.len() / 2;
+        let volumes: Vec<(String, Vec<Article>)> = set
+            .recovery
+            .chunks(half)
+            .enumerate()
+            .map(|(v, rows)| {
+                let name = format!("set.vol{:02}+{half:02}.par2", v * half);
+                let bytes = [rows.concat(), set.index.clone()].concat();
+                let articles = post(&format!("kept-vol{v}"), &name, &bytes, ARTICLE);
+                (name, articles)
+            })
+            .collect();
+        let mut files: Vec<(&str, &[Article])> = vec![("video.bin", &source), ("set.par2", &index)];
+        for (name, articles) in &volumes {
+            files.push((name, articles));
+        }
+        let nzb = Arc::new(document(&files));
+        let parity: Vec<Article> = index
+            .iter()
+            .chain(volumes.iter().flat_map(|(_, articles)| articles))
+            .cloned()
+            .collect();
+        Posting {
+            file,
+            set: set.id,
+            parity_ids: parity.iter().map(|a| a.message_id.clone()).collect(),
+            source,
+            parity,
+            nzb,
+        }
+    }
+
+    fn limits() -> Limits {
+        Limits {
+            requests: 1000,
+            decoded_bytes: 512_000_000,
+            memory_bytes: 64_000_000,
+            comparisons: 1_000_000,
+            retained_bytes: 1_000_000,
+        }
+    }
+
+    fn exponent(packet: &[u8]) -> u32 {
+        u32::from_le_bytes(packet[64..68].try_into().expect("recovery packet exponent"))
+    }
+
+    /// Serves stored packets from memory, as a bucket would.
+    fn store(packets: HashMap<u32, Fetched>) -> RecoveryFetch {
+        let packets = Arc::new(std::sync::Mutex::new(packets));
+        Arc::new(move |exponent, max| {
+            let fetched = match packets.lock().expect("store lock").remove(&exponent) {
+                Some(Fetched::Packet(packet)) if packet.len() > max => Fetched::Missing,
+                Some(fetched) => fetched,
+                None => Fetched::Missing,
+            };
+            Box::pin(async move { fetched })
+        })
+    }
+
+    fn kept(
+        exponents: Vec<u32>,
+        packets: HashMap<u32, Fetched>,
+    ) -> (ArchivedRecovery, Arc<ArchiveReport>) {
+        let report = Arc::new(ArchiveReport::default());
+        (
+            ArchivedRecovery {
+                exponents,
+                fetch: store(packets),
+                report: Arc::clone(&report),
+            },
+            report,
+        )
+    }
+
+    /// Sources without `LOST`, and no PAR2 article at all.
+    async fn expired(posting: &Posting) -> LoopbackServer {
+        LoopbackServer::start(
+            posting
+                .source
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != LOST)
+                .map(|(_, article)| article.clone()),
+        )
+        .await
+        .expect("loopback server starts")
+    }
+
+    /// Phase one: everything is posted. Keep what a healthy check and a collection read.
+    async fn keep(posting: &Posting) -> (CriticalSet, HashMap<u32, Vec<u8>>) {
+        let server = LoopbackServer::start(posting.source.iter().chain(&posting.parity).cloned())
+            .await
+            .expect("loopback server starts");
+        let nntp = client(&server);
+        let cancel = CancellationToken::new();
+        let (reader, remaining, _) = discover(&nntp, &posting.nzb, limits(), &cancel)
+            .await
+            .expect("posted parity is found");
+        let result = execute_with(
+            &nntp,
+            Arc::clone(&posting.nzb),
+            Arc::new(reader),
+            posting.set,
+            remaining,
+            false,
+            Context::default(),
+            Supplement {
+                recovery: None,
+                capture: Some(Capture {
+                    max_packets: 16,
+                    byte_limit: 1_000_000,
+                    known: Vec::new(),
+                }),
+            },
+            &cancel,
+        )
+        .await
+        .expect("healthy sources verify");
+        assert_eq!(result.patches.len(), 0);
+        let captured = result.captured.expect("capture was asked for");
+        let critical = captured
+            .critical
+            .expect("a verified set yields its critical packets");
+        let mut packets: HashMap<u32, Vec<u8>> = captured
+            .recovery
+            .into_iter()
+            .map(|p| (exponent(&p), p))
+            .collect();
+        let known: Vec<u32> = packets.keys().copied().collect();
+        let collection = collect_recovery(
+            &nntp,
+            &posting.nzb,
+            &critical,
+            &known,
+            limits(),
+            Context::default(),
+            &cancel,
+        )
+        .await
+        .expect("collection reads the volumes");
+        assert!(collection.stopped.is_none(), "{:?}", collection.stopped);
+        for packet in collection.packets {
+            assert!(
+                packets.insert(exponent(&packet), packet).is_none(),
+                "known rows are not read again"
+            );
+        }
+        (critical, packets)
+    }
+
+    #[tokio::test]
+    async fn kept_index_and_rows_repair_after_all_provider_parity_disappears() {
+        let posting = posting(20);
+        let (critical, packets) = keep(&posting).await;
+        assert_eq!(packets.len(), 16, "collection stops at 16 rows per set");
+        for packet in packets.values() {
+            OwnedRecovery::from_packet(packet.clone(), posting.set, SLICE)
+                .expect("every kept packet is an exact verified packet");
+        }
+
+        let server = expired(&posting).await;
+        let nntp = client(&server);
+        let cancel = CancellationToken::new();
+        assert!(
+            matches!(
+                discover(&nntp, &posting.nzb, limits(), &cancel).await,
+                Err(Error::Unavailable(_))
+            ),
+            "without kept data, discovery finds no PAR2 set"
+        );
+        let seed = Seed {
+            indexes: vec![(posting.set, critical.as_bytes().to_vec())],
+            inventory: vec![posting.set],
+        };
+        let requests = server.body_commands();
+        let seeded = discover_seeded(
+            &nntp,
+            &posting.nzb,
+            limits(),
+            Context::default(),
+            &seed,
+            &cancel,
+        )
+        .await
+        .expect("the kept index seeds discovery");
+        assert_eq!(seeded.rejected, Vec::<Id>::new());
+        assert!(
+            seeded.provider_skipped,
+            "a complete inventory needs no provider discovery"
+        );
+        assert_eq!(server.body_commands(), requests);
+        let mut exponents: Vec<u32> = packets.keys().copied().collect();
+        exponents.sort_unstable();
+        let (recovery, report) = kept(
+            exponents,
+            packets
+                .into_iter()
+                .map(|(e, p)| (e, Fetched::Packet(p)))
+                .collect(),
+        );
+        let before = server.body_counts();
+        let result = execute_with(
+            &nntp,
+            Arc::clone(&posting.nzb),
+            Arc::new(seeded.reader),
+            posting.set,
+            seeded.limits,
+            false,
+            Context::default(),
+            Supplement {
+                recovery: Some(recovery),
+                capture: None,
+            },
+            &cancel,
+        )
+        .await
+        .expect("kept rows rebuild the lost article");
+        let lost = &posting.source[LOST].message_id;
+        let (_, bytes) = result
+            .patches
+            .iter()
+            .find(|(patch, _)| patch.source.message_id.as_ref() == Some(lost))
+            .expect("the lost article is rebuilt");
+        assert_eq!(bytes, &posting.file[LOST * ARTICLE..(LOST + 1) * ARTICLE]);
+        assert_eq!(
+            report.outcomes().used.len(),
+            1,
+            "one missing slice needs one row"
+        );
+        let after = server.body_counts();
+        assert!(
+            posting
+                .parity_ids
+                .iter()
+                .all(|id| after.get(id) == before.get(id)),
+            "rank was full before supplemental provider parity"
+        );
+    }
+
+    #[tokio::test]
+    async fn bad_kept_rows_are_quarantined_and_an_outage_defers_the_verdict() {
+        let posting = posting(4);
+        let (critical, mut packets) = keep(&posting).await;
+        let seed = Seed {
+            indexes: vec![(posting.set, critical.as_bytes().to_vec())],
+            inventory: vec![posting.set],
+        };
+        let mut corrupt = packets[&0].clone();
+        corrupt[100] ^= 1;
+        let truncated = packets[&1][..100].to_vec();
+        // A verified packet filed under another exponent.
+        let misfiled = packets[&3].clone();
+        let good = packets.remove(&2).expect("row 2 was kept");
+        let run = |recovery: ArchivedRecovery| {
+            let posting = &posting;
+            let seed = &seed;
+            async move {
+                let server = expired(posting).await;
+                let nntp = client(&server);
+                let cancel = CancellationToken::new();
+                let seeded = discover_seeded(
+                    &nntp,
+                    &posting.nzb,
+                    limits(),
+                    Context::default(),
+                    seed,
+                    &cancel,
+                )
+                .await
+                .expect("the kept index seeds discovery");
+                execute_with(
+                    &nntp,
+                    Arc::clone(&posting.nzb),
+                    Arc::new(seeded.reader),
+                    posting.set,
+                    seeded.limits,
+                    false,
+                    Context::default(),
+                    Supplement {
+                        recovery: Some(recovery),
+                        capture: None,
+                    },
+                    &cancel,
+                )
+                .await
+            }
+        };
+        let (recovery, report) = kept(
+            vec![0, 1, 7, 4, 65_535, 2],
+            HashMap::from([
+                (0, Fetched::Packet(corrupt)),
+                (1, Fetched::Packet(truncated)),
+                (4, Fetched::Packet(misfiled)),
+                (2, Fetched::Packet(good.clone())),
+            ]),
+        );
+        run(recovery)
+            .await
+            .expect("a good row replaces the bad ones");
+        assert_eq!(
+            report.outcomes(),
+            ArchiveOutcomes {
+                used: vec![2],
+                rejected: vec![0, 1, 4],
+                missing: vec![7],
+                unavailable: Vec::new(),
+            },
+            "65535 repeats exponent 0 and is not read again"
+        );
+
+        let (recovery, report) = kept(
+            vec![2, 3],
+            HashMap::from([(2, Fetched::Unavailable), (3, Fetched::Unavailable)]),
+        );
+        assert!(
+            matches!(run(recovery).await, Err(Error::Archive(_))),
+            "an unreachable store is not a missing-parity verdict"
+        );
+        assert_eq!(report.outcomes().unavailable, vec![2, 3]);
+    }
+
+    #[tokio::test]
+    async fn seeds_cannot_make_a_partial_inventory_look_complete() {
+        let posting = posting(4);
+        let (critical, _) = keep(&posting).await;
+        let server = expired(&posting).await;
+        let nntp = client(&server);
+        let cancel = CancellationToken::new();
+        let index = (posting.set, critical.as_bytes().to_vec());
+        let partial = Seed {
+            indexes: vec![index.clone()],
+            inventory: vec![posting.set, [7; 16]],
+        };
+        assert!(matches!(
+            discover_seeded(
+                &nntp,
+                &posting.nzb,
+                limits(),
+                Context::default(),
+                &partial,
+                &cancel
+            )
+            .await,
+            Err(Error::Unavailable(_))
+        ));
+        // A damaged or foreign stored index is not used; provider discovery still runs.
+        let mut damaged = index.1.clone();
+        damaged.push(0);
+        let foreign = Seed {
+            indexes: vec![(posting.set, damaged), ([7; 16], index.1.clone())],
+            inventory: Vec::new(),
+        };
+        let parity = LoopbackServer::start(posting.parity.iter().cloned())
+            .await
+            .expect("loopback server starts");
+        let seeded = discover_seeded(
+            &client(&parity),
+            &posting.nzb,
+            limits(),
+            Context::default(),
+            &foreign,
+            &cancel,
+        )
+        .await
+        .expect("provider parity still answers");
+        assert_eq!(seeded.rejected, vec![posting.set, [7; 16]]);
+        assert!(!seeded.provider_skipped);
+        assert!(seeded.reader.repair_set(posting.set).is_ok());
+    }
+
+    #[tokio::test]
+    async fn collection_reads_only_parity_and_keeps_partial_progress_at_its_budget() {
+        let posting = posting(20);
+        let server = LoopbackServer::start(posting.source.iter().chain(&posting.parity).cloned())
+            .await
+            .expect("loopback server starts");
+        let nntp = client(&server);
+        let cancel = CancellationToken::new();
+        let (reader, _, _) = discover(&nntp, &posting.nzb, limits(), &cancel)
+            .await
+            .expect("posted parity is found");
+        let critical = reader
+            .critical_set(posting.set, usize::MAX)
+            .expect("discovery read the whole index");
+        let before = server.body_counts();
+        let known = [0, 1, 65_537];
+        let collection = collect_recovery(
+            &nntp,
+            &posting.nzb,
+            &critical,
+            &known,
+            limits(),
+            Context::default(),
+            &cancel,
+        )
+        .await
+        .expect("collection reads the volumes");
+        assert!(collection.stopped.is_none());
+        let mut exponents: Vec<u32> = collection.packets.iter().map(|p| exponent(p)).collect();
+        exponents.sort_unstable();
+        assert_eq!(
+            exponents,
+            (3..16).collect::<Vec<_>>(),
+            "16 rows in all, known ones skipped"
+        );
+        let after = server.body_counts();
+        let source_reads: usize = posting
+            .source
+            .iter()
+            .map(|a| {
+                after.get(&a.message_id).unwrap_or(&0) - before.get(&a.message_id).unwrap_or(&0)
+            })
+            .sum();
+        assert_eq!(source_reads, 0, "collection ends once it holds 16 rows");
+        assert!(collection.remaining.requests < limits().requests);
+
+        let short = Limits {
+            requests: 4,
+            ..limits()
+        };
+        let partial = collect_recovery(
+            &nntp,
+            &posting.nzb,
+            &critical,
+            &[],
+            short,
+            Context::default(),
+            &cancel,
+        )
+        .await
+        .expect("a budget stop keeps what was read");
+        assert!(
+            matches!(partial.stopped, Some(Error::Limit(_))),
+            "{:?}",
+            partial.stopped
+        );
+        // Four 3000-byte articles of the first volume hold two whole 4164-byte packets.
+        assert_eq!(partial.packets.len(), 2);
+        for packet in &partial.packets {
+            OwnedRecovery::from_packet(packet.clone(), posting.set, SLICE)
+                .expect("only complete verified packets are kept");
+        }
+
+        cancel.cancel();
+        let requests = server.body_commands();
+        let cancelled = collect_recovery(
+            &nntp,
+            &posting.nzb,
+            &critical,
+            &[],
+            limits(),
+            Context::default(),
+            &cancel,
+        )
+        .await;
+        assert!(
+            matches!(cancelled, Err(Error::Cancelled))
+                || cancelled.is_ok_and(|c| matches!(c.stopped, Some(Error::Cancelled)))
+        );
+        assert_eq!(server.body_commands(), requests);
+    }
+
+    #[tokio::test]
+    async fn collection_probes_a_source_posting_but_never_reads_it_whole() {
+        let posting = posting(8);
+        let server = LoopbackServer::start(posting.source.iter().chain(&posting.parity).cloned())
+            .await
+            .expect("loopback server starts");
+        let nntp = client(&server);
+        let cancel = CancellationToken::new();
+        let (reader, _, _) = discover(&nntp, &posting.nzb, limits(), &cancel)
+            .await
+            .expect("posted parity is found");
+        let critical = reader
+            .critical_set(posting.set, usize::MAX)
+            .expect("discovery read the whole index");
+        let before = server.body_counts();
+        let collection = collect_recovery(
+            &nntp,
+            &posting.nzb,
+            &critical,
+            &[],
+            limits(),
+            Context::default(),
+            &cancel,
+        )
+        .await
+        .expect("collection reads the volumes");
+        assert!(collection.stopped.is_none());
+        assert_eq!(
+            collection.packets.len(),
+            8,
+            "every posted row, short of the target"
+        );
+        let after = server.body_counts();
+        let reads: usize = posting
+            .source
+            .iter()
+            .map(|a| {
+                after.get(&a.message_id).unwrap_or(&0) - before.get(&a.message_id).unwrap_or(&0)
+            })
+            .sum();
+        assert_eq!(reads, 1, "one probe shows it is not PAR2");
+    }
+
+    #[tokio::test]
+    async fn a_repair_captures_the_rows_it_read_and_skips_copies_without_room() {
+        let posting = posting(4);
+        let server = LoopbackServer::start(
+            posting
+                .source
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != LOST)
+                .map(|(_, article)| article)
+                .chain(&posting.parity)
+                .cloned(),
+        )
+        .await
+        .expect("loopback server starts");
+        let nntp = client(&server);
+        let cancel = CancellationToken::new();
+        let repair = |capture: Capture| {
+            let nntp = Arc::clone(&nntp);
+            let posting = &posting;
+            let cancel = cancel.clone();
+            async move {
+                let (reader, remaining, _) = discover(&nntp, &posting.nzb, limits(), &cancel)
+                    .await
+                    .expect("posted parity is found");
+                execute_with(
+                    &nntp,
+                    Arc::clone(&posting.nzb),
+                    Arc::new(reader),
+                    posting.set,
+                    remaining,
+                    false,
+                    Context::default(),
+                    Supplement {
+                        recovery: None,
+                        capture: Some(capture),
+                    },
+                    &cancel,
+                )
+                .await
+                .expect("posted parity repairs the lost article")
+            }
+        };
+        let result = repair(Capture {
+            max_packets: 16,
+            byte_limit: 1_000_000,
+            known: Vec::new(),
+        })
+        .await;
+        let patches = result.patches.len();
+        assert!(patches > 0);
+        let captured = result.captured.expect("capture was asked for");
+        assert!(captured.critical.is_some());
+        assert_ne!(captured.recovery.len(), 0);
+        let mut seen = std::collections::HashSet::new();
+        for packet in &captured.recovery {
+            assert!(seen.insert(exponent(packet) % 65_535));
+            OwnedRecovery::from_packet(packet.clone(), posting.set, SLICE).expect("exact packet");
+        }
+
+        let result = repair(Capture {
+            max_packets: 16,
+            byte_limit: 100,
+            known: Vec::new(),
+        })
+        .await;
+        assert_eq!(
+            result.patches.len(),
+            patches,
+            "optional copies never block a repair"
+        );
+        let captured = result.captured.expect("capture was asked for");
+        assert!(captured.critical.is_none() && captured.recovery.is_empty());
+    }
+}

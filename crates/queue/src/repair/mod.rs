@@ -1,11 +1,16 @@
 //! Read-only matching of complete posted files to PAR2 recovery sources.
 
+mod archive;
 mod execute;
 mod identity;
 mod layout;
 mod metadata;
 
-pub use execute::{Execution, check_release_size, execute};
+pub use archive::{
+    ArchiveOutcomes, ArchiveReport, ArchivedRecovery, Capture, Captured, Collection, Fetched,
+    RecoveryFetch, Seed, Seeded, collect_recovery, discover_seeded,
+};
+pub use execute::{Execution, Supplement, check_release_size, execute, execute_with};
 pub use metadata::{VerifiedSource, refresh_metadata, refresh_metadata_bounded};
 
 /// PAR2 classification recorded during discovery so supplemental recovery skips
@@ -113,20 +118,10 @@ pub async fn discover_with_parity(
     context: Context,
     cancel: &CancellationToken,
 ) -> Result<(infinidysk_par2::Reader, ParityFiles, Limits, u64), Error> {
-    let mut budget = Budget {
-        limits,
-        scratch: 0,
-        cancel: cancel.clone(),
-        network_bytes: 0,
-        source: context.source,
-        candidates: context.candidates,
-        probe: context.probe,
-        progress: context.progress,
-        legacy_ids: std::collections::BTreeSet::new(),
-        legacy_bytes: 0,
-    };
+    let mut budget = Budget::new(limits, cancel.clone(), context);
     budget.scratch(MAX_DECODED_LEN)?;
-    let (reader, parity) = read_parity(client, nzb, &mut budget).await?;
+    let reader = discovery_reader(&budget);
+    let (reader, parity) = read_parity(client, nzb, reader, 0, &mut budget).await?;
     budget.scratch(0)?;
     if reader.sets().is_empty() {
         return Err(Error::Unavailable("no verified PAR2 packets are available"));
@@ -140,9 +135,18 @@ fn volume_stem(name: &str) -> Option<&str> {
     (start.parse::<u32>().is_ok() && count.parse::<u32>().is_ok()).then_some(stem)
 }
 
+/// Discovery keeps some recovery rows, since a provider may not serve them again, but
+/// redundant volumes must not crowd out the metadata of a set read later.
+fn discovery_reader(budget: &Budget) -> infinidysk_par2::Reader {
+    infinidysk_par2::Reader::with_recovery_limit(budget.available() / 4)
+}
+
+/// `charged` is what `budget` already holds for `reader`.
 async fn read_parity(
     client: &Client,
     nzb: &nzb::Nzb,
+    reader: infinidysk_par2::Reader,
+    charged: usize,
     budget: &mut Budget,
 ) -> Result<(infinidysk_par2::Reader, ParityFiles), Error> {
     let mut order = Vec::new();
@@ -154,7 +158,7 @@ async fn read_parity(
         names += name.len() + 64;
         order.push((index, file, name));
     }
-    let result = read_volumes(client, order, budget).await?;
+    let result = read_volumes(client, order, reader, charged, budget).await?;
     // The sorted names are gone; the reader stays charged for what it keeps.
     budget.refund(names);
     Ok(result)
@@ -211,14 +215,12 @@ fn end_volume(
 async fn read_volumes(
     client: &Client,
     mut order: Vec<(usize, &nzb::File, String)>,
+    mut reader: infinidysk_par2::Reader,
+    mut charged: usize,
     budget: &mut Budget,
 ) -> Result<(infinidysk_par2::Reader, ParityFiles), Error> {
-    // Discovery keeps some recovery rows, since a provider may not serve them again, but
-    // redundant volumes must not crowd out the metadata of a set read later.
-    let mut reader = infinidysk_par2::Reader::with_recovery_limit(budget.available() / 4);
     let mut found_files = ParityFiles::default();
-    // Bytes of `reader` and `found_files` already charged to the budget.
-    let mut charged = 0;
+    // `charged` is what the budget holds for `reader`; `parity_charged` for `found_files`.
     let mut parity_charged = 0;
     order.sort_by_key(|(_, file, name)| (volume_stem(name).is_some(), file.segments.len()));
     let mut indexes = HashSet::new();
@@ -528,7 +530,7 @@ impl Progress {
 }
 
 /// Per-call work bounds. Caller-owned NZB/PAR2 buffers and NNTP transport buffers are separate.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub requests: usize,
     /// Accepted decoded payload; uncertain failures reserve a full article allowance.
@@ -566,6 +568,10 @@ pub enum Error {
     Allocation,
     #[error("PAR2 content verification failed: {0}")]
     Content(#[source] infinidysk_par2::Error),
+    /// Kept recovery data could not be read and the repair lacked other rows. No verdict
+    /// on the source was reached.
+    #[error("kept PAR2 data is unavailable: {0}")]
+    Archive(&'static str),
 }
 
 impl From<infinidysk_par2::Error> for Error {
@@ -781,6 +787,21 @@ struct Budget {
 }
 
 impl Budget {
+    fn new(limits: Limits, cancel: CancellationToken, context: Context) -> Self {
+        Self {
+            limits,
+            scratch: 0,
+            cancel,
+            network_bytes: 0,
+            source: context.source,
+            candidates: context.candidates,
+            probe: context.probe,
+            progress: context.progress,
+            legacy_ids: std::collections::BTreeSet::new(),
+            legacy_bytes: 0,
+        }
+    }
+
     fn available(&self) -> usize {
         self.limits.memory_bytes.saturating_sub(self.scratch)
     }
