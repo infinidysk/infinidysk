@@ -7608,6 +7608,8 @@ export interface operations {
                 status?: components["schemas"]["HistoryStatus"];
                 /** @description Hides old stored failures without deleting them; missing-folder completed jobs still match `status=failed` at any age but return `completed`. */
                 failed_max_age_ms?: number;
+                /** @description Hide stored completions at or before this finish time (Unix milliseconds). */
+                completed_after_ms?: number;
             };
             header?: never;
             path?: never;
