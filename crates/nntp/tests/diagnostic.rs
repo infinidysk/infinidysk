@@ -7,11 +7,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use infinidysk_nntp::{
-    Bandwidth, Busy, Client, Completion, DiagnosticRequest, DiagnosticTarget, DialProblem,
-    Downloads, Endpoint, LimitEvidence, OpenPlan, Pool, PoolConfig, Provider, Refused, Reserve,
-    Sibling, TlsMode, Usage, Workload,
+    Bandwidth, Busy, Client, Completion, Credentials, DiagnosticRequest, DiagnosticTarget,
+    DialProblem, Downloads, Endpoint, LimitEvidence, OpenPlan, Pool, PoolConfig, Provider, Refused,
+    Reserve, Sibling, TlsMode, Usage, Workload,
 };
-use infinidysk_testkit::{Corpus, LoopbackServer, post};
+use infinidysk_testkit::{Corpus, LoopbackServer, Refusal, post};
 use tokio_util::sync::CancellationToken;
 
 const ARTICLE_SIZE: usize = 64 * 1024;
@@ -608,4 +608,200 @@ async fn uncapped_test_replies_skip_the_limit_and_are_never_billed_to_playback()
         .unwrap();
     assert!(started.elapsed() < Duration::from_secs(1));
     assert_eq!(server.open_connections(), 1);
+}
+
+/// A target that logs in, so a [`Refusal::Login`] limit applies.
+fn login_setup(server: &LoopbackServer, max_connections: usize, depth: usize) -> Setup {
+    let mut s = setup(server, max_connections, depth);
+    s.endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        Some(Credentials {
+            username: "user".to_owned(),
+            password: "pass".to_owned(),
+        }),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    s
+}
+
+const LOGIN_LIMIT: &str = "481 too many connections for this account";
+
+#[tokio::test]
+async fn a_login_limit_below_the_configured_count_measures_only_the_productive_cohort() {
+    const CONFIGURED: usize = 50;
+    const ACCEPTED: usize = 30;
+    const DEPTH: usize = 2;
+    let corpus = Corpus::generate(1025, 56, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    server.limit_slots(ACCEPTED, Refusal::Login(LOGIN_LIMIT.to_owned()));
+    let downloads = Downloads::new(256);
+    let client = Client::new([provider(
+        "p",
+        login_setup(&server, CONFIGURED, DEPTH),
+        &downloads,
+    )]);
+    let meter = Arc::new(Usage::default());
+    let mut diagnostic = client.diagnose(request("p", DEPTH, &meter)).await.unwrap();
+    let plan = OpenPlan {
+        connections: CONFIGURED,
+        ..PLAN
+    };
+    let opening = tokio::time::timeout(Duration::from_secs(10), diagnostic.open(plan))
+        .await
+        .expect("the ramp stops at the refusal");
+    assert_eq!(opening.configured, CONFIGURED);
+    assert_eq!((opening.reused, opening.dialed), (0, ACCEPTED));
+    assert_eq!(opening.peak_open, ACCEPTED, "never the configured 50");
+    assert_eq!(server.peak_authenticated(), ACCEPTED);
+    assert_eq!(
+        (opening.reserved, opening.tested),
+        (2, 28),
+        "8 or more usable sockets keep two for playback"
+    );
+    assert!(diagnostic.reserve_intact());
+    match &opening.limit {
+        LimitEvidence::Explicit(failure) => {
+            assert_eq!(failure.stage, "auth");
+            assert_eq!(failure.problem, DialProblem::Limit);
+        }
+        other => panic!("{other:?}"),
+    }
+    // Every refused connect is reported; none was retried, and only connects already
+    // under way when the first refusal came settled after it.
+    assert_eq!(opening.attempts, ACCEPTED + opening.failures.len());
+    assert!((1..=PLAN.parallel).contains(&opening.failures.len()));
+    assert_eq!(server.logins(), opening.attempts);
+    assert_eq!(server.limit_refusals(), opening.failures.len());
+    assert!(
+        opening
+            .failures
+            .iter()
+            .all(|f| f.problem == DialProblem::Limit)
+    );
+    assert_eq!(opening.depth, DEPTH);
+    assert_eq!(opening.permit_limit, opening.tested * DEPTH);
+
+    let size = Some(u32::try_from(ARTICLE_SIZE).unwrap());
+    let ids: Vec<_> = corpus
+        .articles
+        .iter()
+        .map(|a| a.message_id.as_str())
+        .collect();
+    for (n, id) in ids.iter().enumerate() {
+        diagnostic.send(n % opening.tested, id, size).unwrap();
+    }
+    assert_eq!(
+        diagnostic.send(0, ids[0], size),
+        Err(Refused::Full),
+        "no request beyond the trial depth"
+    );
+    let mut per_worker = vec![0; opening.tested];
+    let mut connections = std::collections::HashSet::new();
+    let mut wire = 0;
+    for _ in 0..ids.len() {
+        let completion = next(&mut diagnostic).await;
+        assert!(completion.sent && !completion.after_handover);
+        assert_eq!(completion.result.as_ref().ok(), Some(&ARTICLE_SIZE));
+        per_worker[completion.worker] += 1;
+        connections.insert(completion.connection);
+        wire += completion.wire_bytes;
+    }
+    assert!(per_worker.iter().all(|&n| n == DEPTH), "{per_worker:?}");
+    assert_eq!(connections.len(), 28, "28 distinct productive sockets");
+    assert_eq!(meter.used(), wire);
+    assert!(
+        server.body_counts().values().all(|&n| n == 1),
+        "no BODY was sent twice"
+    );
+    assert_eq!(server.body_commands(), ids.len());
+    assert_eq!(
+        server.logins(),
+        opening.attempts,
+        "no new dial while measuring"
+    );
+    assert_eq!(server.authenticated_connections(), ACCEPTED);
+
+    let cleanup = diagnostic.finish().await;
+    assert!(cleanup.is_clean(), "{cleanup:?}");
+    assert_eq!(
+        (cleanup.returned, cleanup.closed, cleanup.verified),
+        (0, 28, 28)
+    );
+    assert!(cleanup.completions.is_empty());
+    eventually("the cohort said QUIT", || server.quit_commands() == 28).await;
+    assert_eq!(downloads.available_permits(), 256, "no permit leaked");
+    assert_eq!(client.stats()[0].connections.len(), 2, "the reserve stays");
+}
+
+#[tokio::test]
+async fn playback_falls_back_while_a_closed_slot_lingers_and_recovers_when_it_returns() {
+    let corpus = Corpus::generate(1025, 3, ARTICLE_SIZE);
+    let primary = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let fallback = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    primary.limit_slots(1, Refusal::Login(LOGIN_LIMIT.to_owned()));
+    let downloads = Downloads::new(32);
+    let client = Client::new([
+        provider("p", login_setup(&primary, 1, 2), &downloads),
+        Provider {
+            priority: 1,
+            ..provider("f", setup(&fallback, 2, 2), &downloads)
+        },
+    ]);
+    let stats = |key: &str| client.stats().into_iter().find(|s| s.key == key).unwrap();
+
+    // A one-socket account: the diagnostic owns its only slot and closes it.
+    let meter = Arc::new(Usage::default());
+    let mut diagnostic = client.diagnose(request("p", 2, &meter)).await.unwrap();
+    let opening = diagnostic.open(PLAN).await;
+    assert_eq!((opening.reserved, opening.tested, opening.depth), (0, 1, 1));
+    diagnostic
+        .send(0, &corpus.articles[0].message_id, None)
+        .unwrap();
+    assert!(next(&mut diagnostic).await.result.is_ok());
+    // The provider keeps counting the closed socket until told otherwise.
+    primary.delay_slot_release(Duration::from_secs(60));
+    let cleanup = diagnostic.finish().await;
+    assert_eq!((cleanup.closed, cleanup.verified), (1, 1), "{cleanup:?}");
+    eventually("the socket closed", || primary.open_connections() == 0).await;
+    assert_eq!(primary.held_slots(), 1, "its slot still counts");
+    assert_eq!(stats("p").live, 0);
+
+    // Playback right after the close: the replacement login is refused, and the
+    // fallback serves at once instead of a zero-live limit pause.
+    let logins = primary.logins();
+    let started = Instant::now();
+    client
+        .body(&corpus.articles[1].message_id, Workload::Stream, None)
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "fallback without waiting: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(primary.logins(), logins + 1, "one refused replacement");
+    assert_eq!(primary.limit_refusals(), 1);
+    assert_eq!(fallback.body_commands(), 1);
+    assert!(stats("p").paused.is_none(), "no limit pause");
+
+    // The provider frees the slot: the next paced connect replaces it.
+    primary.release_slots();
+    eventually("the slot is free", || primary.held_slots() == 0).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let id = &corpus.articles[2].message_id;
+    client.body(id, Workload::Stream, None).await.unwrap();
+    assert_eq!(primary.body_counts().get(id), Some(&1), "served by p again");
+    assert_eq!(fallback.body_commands(), 1);
+    assert_eq!(primary.authenticated_connections(), 1);
+    assert!(stats("p").paused.is_none());
+    assert_eq!(downloads.available_permits(), 32);
 }
