@@ -1252,6 +1252,16 @@ async fn notification_test_restores_a_saved_signature_only_for_the_original_rece
         d["id"]
     );
     assert_eq!(stored().await, before);
+
+    // Moving the webhook is safe when the editor explicitly clears the signing key.
+    let mut moved = d.clone();
+    moved["service"]["url"] = json!(format!("{url}/other"));
+    moved["service"]["secret"] = json!("");
+    let patch =
+        json!({"revision": kept["revision"], "changes": {"notification_destinations": [moved]}});
+    call("PATCH", settings, &patch, ok).await;
+    assert_eq!(stored().await[0]["service"], moved["service"]);
+
     // An explicit empty list still removes them.
     old["notification_destinations"] = json!([]);
     let cleared = call("PUT", settings, &old, ok).await;
