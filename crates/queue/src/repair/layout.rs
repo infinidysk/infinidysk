@@ -337,6 +337,7 @@ mod tests {
             candidates: None,
             probe: None,
             progress: None,
+            run: None,
             legacy_ids: BTreeSet::new(),
             legacy_bytes: 0,
         }

@@ -511,6 +511,10 @@ pub struct Context {
     pub metadata: Option<Arc<infinidysk_core::FileMeta>>,
     /// Parity classification recorded during discovery to avoid re-probing non-PAR2 files.
     pub parity: Option<Arc<ParityFiles>>,
+    /// Provider download budget shared by a whole run, across calls, sets and sources.
+    /// Every provider transfer is charged, retries included; once it cannot cover
+    /// another, reads stop with [`Error::Limit`]. `None` leaves reads uncharged.
+    pub run: Option<Arc<infinidysk_nntp::RunBudget>>,
 }
 
 /// Completed provider read requests and definitive misses, including cached misses and repeated reads.
@@ -733,6 +737,7 @@ async fn resolve_budget(
     budget.candidates = context.candidates;
     budget.probe = context.probe;
     budget.progress = context.progress;
+    budget.run = context.run;
     budget.source = context.source;
     let metadata = context.metadata;
     let checksums = set.inputs().is_some();
@@ -781,6 +786,7 @@ struct Budget {
     candidates: Option<Arc<infinidysk_nntp::RepairLookup>>,
     probe: Option<infinidysk_core::trace::Probe>,
     progress: Option<Arc<Progress>>,
+    run: Option<Arc<infinidysk_nntp::RunBudget>>,
     legacy_ids: std::collections::BTreeSet<String>,
     /// Charged bytes of `legacy_ids`.
     legacy_bytes: usize,
@@ -797,6 +803,7 @@ impl Budget {
             candidates: context.candidates,
             probe: context.probe,
             progress: context.progress,
+            run: context.run,
             legacy_ids: std::collections::BTreeSet::new(),
             legacy_bytes: 0,
         }
@@ -863,6 +870,7 @@ impl Budget {
                     candidates: self.candidates.clone(),
                     probe: self.probe.clone(),
                     progress: self.progress.clone(),
+                    run: self.run.clone(),
                     legacy_ids: std::collections::BTreeSet::new(),
                     legacy_bytes: 0,
                 };
@@ -1008,8 +1016,12 @@ impl Budget {
         let result = tokio::select! {
             biased;
             () = self.cancel.cancelled() => return Err(Error::Cancelled),
-            result = client.provider_body_with(id, Workload::Health, self.probe.as_ref(), None, None) => result,
+            result = client.provider_body_within(id, Workload::Health, self.probe.as_ref(), self.run.as_ref()) => result,
         };
+        // The run's limit: no verdict on the article, like the decoded-byte limit.
+        if matches!(result, Err(infinidysk_nntp::Error::BudgetSpent)) {
+            return Err(Error::Limit("provider download"));
+        }
         if let Some(progress) = &self.progress {
             progress.finish(!outage && matches!(result, Err(infinidysk_nntp::Error::NotFound)));
         }
@@ -1068,6 +1080,7 @@ fn snapshot(
         candidates: None,
         probe: None,
         progress: None,
+        run: None,
         legacy_ids: std::collections::BTreeSet::new(),
         legacy_bytes: 0,
     };
@@ -1735,6 +1748,7 @@ mod tests {
             candidates: Some(Arc::new(lookup)),
             probe: None,
             progress: None,
+            run: None,
             legacy_ids: std::collections::BTreeSet::new(),
             legacy_bytes: 0,
         };

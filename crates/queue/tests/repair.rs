@@ -1169,6 +1169,7 @@ async fn legacy_candidates_become_patches_only_after_complete_par2_verification(
             progress: None,
             metadata: None,
             parity: None,
+            run: None,
         },
         &CancellationToken::new(),
     )
@@ -4115,6 +4116,79 @@ mod kept {
                 || cancelled.is_ok_and(|c| matches!(c.stopped, Some(Error::Cancelled)))
         );
         assert_eq!(server.body_commands(), requests);
+    }
+
+    #[tokio::test]
+    async fn one_run_budget_spans_discovery_and_collection_and_stops_them() {
+        use infinidysk_nntp::RunBudget;
+        let posting = posting(20);
+        let server = LoopbackServer::start(posting.source.iter().chain(&posting.parity).cloned())
+            .await
+            .expect("loopback server starts");
+        let nntp = client(&server);
+        let cancel = CancellationToken::new();
+        let run = Arc::new(RunBudget::new(100 * RunBudget::RESERVE));
+        let context = Context {
+            run: Some(Arc::clone(&run)),
+            ..Context::default()
+        };
+        let (reader, _, discovered) = infinidysk_queue::repair::discover_with_context(
+            &nntp,
+            &posting.nzb,
+            limits(),
+            context.clone(),
+            &cancel,
+        )
+        .await
+        .expect("posted parity is found");
+        let after_discovery = run.spent();
+        assert!(after_discovery >= discovered && after_discovery > 0);
+        let critical = reader
+            .critical_set(posting.set, usize::MAX)
+            .expect("discovery read the whole index");
+        let collection = collect_recovery(
+            &nntp,
+            &posting.nzb,
+            &critical,
+            &[],
+            limits(),
+            context,
+            &cancel,
+        )
+        .await
+        .expect("collection reads the volumes");
+        assert!(collection.stopped.is_none(), "{:?}", collection.stopped);
+        assert!(run.spent() >= after_discovery + collection.transferred_bytes);
+        assert!(collection.transferred_bytes > 0);
+
+        // Room for a few 3000-byte articles past one reservation: collection keeps
+        // what it read and stops at the run's limit, as at its own.
+        let budget = RunBudget::RESERVE + 10_000;
+        let run = Arc::new(RunBudget::new(budget));
+        let requests = server.body_commands();
+        let partial = collect_recovery(
+            &nntp,
+            &posting.nzb,
+            &critical,
+            &[],
+            limits(),
+            Context {
+                run: Some(Arc::clone(&run)),
+                ..Context::default()
+            },
+            &cancel,
+        )
+        .await
+        .expect("a budget stop keeps what was read");
+        assert!(
+            matches!(partial.stopped, Some(Error::Limit("provider download"))),
+            "{:?}",
+            partial.stopped
+        );
+        let sent = server.body_commands() - requests;
+        assert!((1..=3).contains(&sent), "{sent} reads");
+        assert!(run.exhausted() && run.spent() <= budget);
+        assert!(partial.remaining.requests > limits().requests - 10);
     }
 
     #[tokio::test]

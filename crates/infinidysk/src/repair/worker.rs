@@ -728,6 +728,7 @@ impl Repairs {
             progress: Some(Arc::clone(&progress.requests)),
             metadata: None,
             parity: None,
+            run: None,
         };
         let metadata = if let infinidysk_db::repair::Owner::Item(id) = owner
             && let Some(item) = self.db.item(id).await?
