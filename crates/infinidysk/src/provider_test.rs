@@ -27,8 +27,11 @@ use crate::app;
 use crate::config;
 use crate::metrics::unix_ms;
 
-const MANIFEST: &str = "https://sabnzbd.org/tests/test_download_1GB.nzb";
-const MANIFEST_MAX: usize = 4 << 20;
+mod budget;
+mod workload;
+
+use workload::{Corpus, Cursor, MANIFEST, MANIFEST_MAX, Workload};
+
 /// How long running work gets to finish before a test gives up as busy.
 const DRAIN: Duration = Duration::from_secs(10);
 /// Connections ramp up and TCP windows open before the measurement starts. Tests run for
@@ -130,8 +133,8 @@ pub struct Started {
 pub struct Tests {
     current: Mutex<Option<Current>>,
     speeds: Mutex<HashMap<Uuid, Speed>>,
-    /// Message-ids of the test NZB, fetched once.
-    manifest: tokio::sync::Mutex<Option<Arc<[String]>>>,
+    /// Test articles of the test NZB, fetched once.
+    manifest: tokio::sync::Mutex<Option<Arc<Corpus>>>,
     http: reqwest::Client,
     db: Db,
 }
@@ -165,7 +168,7 @@ impl Tests {
         })
     }
 
-    async fn manifest(&self) -> Result<Arc<[String]>, String> {
+    async fn manifest(&self) -> Result<Arc<Corpus>, String> {
         let mut cached = self.manifest.lock().await;
         if let Some(ids) = &*cached {
             return Ok(Arc::clone(ids));
@@ -186,15 +189,10 @@ impl Tests {
             }
         }
         let parsed = nzb::parse(&raw).map_err(|e| format!("the test NZB is invalid: {e}"))?;
-        let ids: Arc<[String]> = parsed
-            .files
-            .into_iter()
-            .flat_map(|f| f.segments)
-            .map(|s| s.id)
-            .collect();
-        *cached = Some(Arc::clone(&ids));
+        let corpus = Arc::new(Corpus::from_nzb(parsed).map_err(|e| e.to_string())?);
+        *cached = Some(Arc::clone(&corpus));
         drop(cached);
-        Ok(ids)
+        Ok(corpus)
     }
 
     async fn record(&self, id: Uuid, mb_per_s: f64, route: Route) {
@@ -371,7 +369,7 @@ async fn run(
     let mut routes = admin.live.route_changes();
     let edit = |index: usize, f: &dyn Fn(&mut Run)| f(&mut lock(&job).providers[index]);
     edit(0, &|r| "downloading the test NZB".clone_into(&mut r.phase));
-    let ids = tokio::select! {
+    let corpus = tokio::select! {
         biased;
         reason = test_cancelled(cancel, &mut routes, generation) => {
             let mut job = lock(&job);
@@ -384,14 +382,10 @@ async fn run(
             drop(job);
             return;
         }
-        ids = admin.tests.manifest() => ids,
+        corpus = admin.tests.manifest() => corpus,
     };
-    let ids = match ids {
-        Ok(ids) if ids.is_empty() => Err("the test NZB has no articles".to_owned()),
-        ids => ids,
-    };
-    let ids = match ids {
-        Ok(ids) => ids,
+    let corpus = match corpus {
+        Ok(corpus) => corpus,
         Err(reason) => {
             tracing::warn!(%reason, "provider test failed");
             let mut job = lock(&job);
@@ -405,6 +399,14 @@ async fn run(
             return;
         }
     };
+    let (articles, median_bytes) = (corpus.len(), corpus.median_bytes());
+    let workload = Arc::new(Workload::new(corpus, Workload::random_seed()));
+    tracing::debug!(
+        seed = workload.seed(),
+        articles,
+        median_bytes,
+        "provider test articles"
+    );
 
     let mut state = RunState::Done;
     for (index, provider) in providers.iter().enumerate() {
@@ -434,13 +436,23 @@ async fn run(
                     "measuring download speed".clone_into(&mut r.phase);
                 });
                 let quota = admin.live.quotas().usage(provider.id);
-                let measured = measure(provider, proxy, &quota, &ids, &progress);
-                tokio::select! {
+                let cursor = workload.cursor();
+                let measured = measure(provider, proxy, &quota, &cursor, &progress);
+                let result = tokio::select! {
                     biased;
                     reason = test_cancelled(cancel, &mut routes, generation) => Err(Stop::Cancelled(reason)),
                     () = lease.token().cancelled() => Err(Stop::Cancelled("playback started")),
                     result = measured => result.map_err(Stop::Failed),
+                };
+                let exposure = cursor.exposure();
+                if exposure.repeats > 0 {
+                    tracing::info!(
+                        repeats = exposure.repeats,
+                        drawn = exposure.drawn,
+                        "the test downloaded some test articles twice; the provider may have served them from a cache"
+                    );
                 }
+                result
             }
         };
         let outcome = match result {
@@ -508,14 +520,23 @@ async fn measure(
     provider: &config::Provider,
     proxy: &ProviderRoute,
     quota: &Arc<Usage>,
-    ids: &[String],
+    cursor: &Cursor,
     progress: &(dyn Fn(Sample) + Sync),
 ) -> Result<Sample, String> {
     let endpoint = app::endpoint(provider, proxy).map_err(|e| e.to_string())?;
     let connections = usize::from(provider.max_connections);
     let depth = provider.pipeline_depth.into();
     let timing = (SPEED_WARMUP, SPEED_WINDOW);
-    sample(endpoint, quota, connections, depth, ids, timing, progress).await
+    sample(
+        endpoint,
+        quota,
+        connections,
+        depth,
+        cursor,
+        timing,
+        progress,
+    )
+    .await
 }
 
 /// Ends every test connection when the sample stops, finished or not.
@@ -548,7 +569,7 @@ impl Reading {
     }
 }
 
-/// Downloads `ids` round and round through a pool of its own, with
+/// Downloads the cursor's articles through a pool of its own, with
 /// `connections × depth` requests in flight, for `warmup` then `window`. Rates the NNTP
 /// bytes its own connections read between two readings, so yEnc framing and the article
 /// the window cuts off count, and TLS overhead does not. Those bytes count against
@@ -560,7 +581,7 @@ async fn sample(
     quota: &Arc<Usage>,
     connections: usize,
     depth: usize,
-    ids: &[String],
+    cursor: &Cursor,
     (warmup, window): (Duration, Duration),
     progress: &(dyn Fn(Sample) + Sync),
 ) -> Result<Sample, String> {
@@ -583,10 +604,9 @@ async fn sample(
     }
     pool.prewarm(connections).await;
     let in_flight = connections * depth;
-    let mut ids = ids.iter().cycle();
     let mut fetches = FuturesUnordered::new();
     // Nothing is requested before the first poll below, so `opened` holds no article bytes.
-    fetches.extend(ids.by_ref().take(in_flight).map(|id| pool.body(id)));
+    fetches.extend((0..in_flight).map(|_| pool.body(&cursor.next_body().article.id)));
     let opened = Reading::of(&meter);
     let warm = tokio::time::sleep_until((opened.at + warmup).into());
     let deadline = tokio::time::sleep_until((opened.at + warmup + window).into());
@@ -637,9 +657,7 @@ async fn sample(
                 if pool.exhausted() {
                     return used_up();
                 }
-                if let Some(id) = ids.next() {
-                    fetches.push(pool.body(id));
-                }
+                fetches.push(pool.body(&cursor.next_body().article.id));
                 Reading::of(&meter)
             }
         };
@@ -744,6 +762,32 @@ mod tests {
         )
     }
 
+    /// A cursor over the loopback articles, and the two in the order it hands them out.
+    fn cursor(
+        articles: &[infinidysk_testkit::Article],
+    ) -> (Cursor, [&infinidysk_testkit::Article; 2]) {
+        let corpus = Arc::new(
+            workload::Corpus::from_segments(articles.iter().map(|a| workload::Article {
+                id: a.message_id.clone(),
+                bytes: u32::try_from(a.wire.len()).expect("a test article is small"),
+            }))
+            .expect("the loopback articles are test articles"),
+        );
+        let order = |workload: Workload| {
+            let cursor = Arc::new(workload).cursor();
+            [(); 2].map(|()| cursor.next_body().article.id.clone())
+        };
+        // The same seed walks the same order, so a second workload shows it.
+        let ids = order(Workload::new(Arc::clone(&corpus), 1025));
+        let ordered = ids.map(|id| {
+            articles
+                .iter()
+                .find(|a| a.message_id == id)
+                .expect("the cursor hands out loopback articles")
+        });
+        (Arc::new(Workload::new(corpus, 1025)).cursor(), ordered)
+    }
+
     fn status_line(id: &str) -> u64 {
         format!("222 0 <{id}> body follows\r\n").len() as u64
     }
@@ -753,7 +797,7 @@ mod tests {
     #[tokio::test]
     async fn the_window_counts_wire_bytes_and_the_article_it_cuts_off() {
         let (server, articles, quota, endpoint) = loopback().await;
-        let [a, b] = [&articles[0], &articles[1]];
+        let (cursor, [a, b]) = cursor(&articles);
         // a is held until well after the warm-up, so every byte arrives in the window.
         let (asked, release) = server.hold_article(&a.message_id);
         let held = WARM_UP * 5;
@@ -764,7 +808,6 @@ mod tests {
         });
         // b's data lines arrive; its `=yend` trailer is held past the window.
         let (_arrived, _release) = server.hold_trailer(&b.message_id);
-        let ids = [a.message_id.clone(), b.message_id.clone()];
         // Production traffic on the same provider while the test runs.
         let shown = Mutex::new(None);
         let production = |update: Sample| {
@@ -773,9 +816,17 @@ mod tests {
         };
         // Long enough for a loaded machine to read both articles' data.
         let window = Duration::from_secs(2);
-        let sample = sample(endpoint, &quota, 1, 1, &ids, (WARM_UP, window), &production)
-            .await
-            .expect("the sample succeeds");
+        let sample = sample(
+            endpoint,
+            &quota,
+            1,
+            1,
+            &cursor,
+            (WARM_UP, window),
+            &production,
+        )
+        .await
+        .expect("the sample succeeds");
 
         let cut = b
             .wire
@@ -818,12 +869,11 @@ mod tests {
     #[tokio::test]
     async fn bytes_from_the_warm_up_do_not_raise_the_rate() {
         let (server, articles, quota, endpoint) = loopback().await;
-        let [a, b] = [&articles[0], &articles[1]];
+        let (cursor, [a, b]) = cursor(&articles);
         // Nothing of b arrives, so all bytes are a's, read during the warm-up.
         let (_arrived, _release) = server.hold_article(&b.message_id);
-        let ids = [a.message_id.clone(), b.message_id.clone()];
         let timing = (Duration::from_secs(2), Duration::from_millis(300));
-        let sample = sample(endpoint, &quota, 1, 1, &ids, timing, &|_| {})
+        let sample = sample(endpoint, &quota, 1, 1, &cursor, timing, &|_| {})
             .await
             .expect("the sample succeeds");
         assert_eq!(
