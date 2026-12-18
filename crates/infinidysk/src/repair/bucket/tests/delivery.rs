@@ -1,5 +1,5 @@
 //! A bucket-only repair through the real delivery stack: the stream reader that FUSE
-//! uses, WebDAV ranges, a STRM URL and the strict analysis read.
+//! uses, `WebDAV` ranges, a STRM URL and the strict analysis read.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -36,7 +36,8 @@ async fn get(app: &axum::Router, uri: &str, range: &str) -> (StatusCode, Result<
     let body = response.into_body().collect().await;
     (
         status,
-        body.map(|b| b.to_bytes()).map_err(|e| e.to_string()),
+        body.map(http_body_util::Collected::to_bytes)
+            .map_err(|e| e.to_string()),
     )
 }
 
