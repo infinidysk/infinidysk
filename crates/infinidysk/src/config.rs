@@ -24,6 +24,7 @@ mod metrics;
 mod mount;
 mod network;
 mod notifications;
+mod par2_bucket;
 mod performance;
 mod providers;
 mod queue;
@@ -46,6 +47,11 @@ pub use self::mount::Mount;
 use self::network::PROXY_DEFAULT_PORT;
 pub use self::network::{Network, ProviderProxy};
 pub use self::notifications::{NotificationDestination, NotificationEvent};
+pub(crate) use self::par2_bucket::Destination;
+pub use self::par2_bucket::Par2Bucket;
+use self::par2_bucket::{
+    DESTINATION as BUCKET_DESTINATION, KEY_ID as BUCKET_KEY_ID, SECRET as BUCKET_SECRET,
+};
 pub use self::performance::{Performance, Preset, Tuning};
 use self::providers::first_day;
 pub use self::providers::{Provider, Quota, QuotaPeriod};
@@ -220,6 +226,8 @@ pub struct Settings {
     pub network: Network,
     pub maintenance: Maintenance,
     pub update: UpdateSettings,
+    /// S3-compatible storage for PAR2 repairs and recovery data.
+    pub par2_bucket: Par2Bucket,
     /// Experiments switched on, by name; they apply after a restart.
     #[serde(deserialize_with = "known_experiments")]
     pub experiments: Vec<String>,
@@ -240,6 +248,7 @@ impl Settings {
         out.rclone_rc.password = out.rclone_rc.password.masked();
         out.network.provider_proxy.password = out.network.provider_proxy.password.masked();
         out.imports.strm_key = out.imports.strm_key.masked();
+        out.par2_bucket.mask();
         for p in &mut out.providers {
             p.password = p.password.masked();
         }
@@ -275,6 +284,7 @@ impl Settings {
             .password
             .restore(&current.network.provider_proxy.password);
         self.imports.strm_key.restore(&current.imports.strm_key);
+        self.par2_bucket.restore(&current.par2_bucket);
         for p in &mut self.providers {
             if let Some(c) = current.providers.iter().find(|c| c.id == p.id) {
                 p.password.restore(&c.password);
@@ -410,6 +420,7 @@ impl Settings {
         }
         self.rclone_rc.validate()?;
         self.network.provider_proxy.validate()?;
+        self.par2_bucket.validate()?;
         self.performance
             .validate(&self.mount.dir, default_cache_dir)?;
         if self.maintenance.window.minutes().is_none() {
@@ -474,6 +485,7 @@ impl Settings {
         self.auth.oidc.check_values()?;
         self.rclone_rc.check_values()?;
         self.network.provider_proxy.check_values()?;
+        self.par2_bucket.check_values()?;
         if let Some(dir) = &self.performance.disk_cache_dir
             && !std::path::Path::new(dir).is_absolute()
         {
@@ -1167,6 +1179,7 @@ impl ConfigStore {
             if !next.network.provider_proxy.password.0.is_empty() {
                 next.network.provider_proxy.password = Secret(MASK.to_owned());
             }
+            next.par2_bucket.mask();
             self.save(next).await?;
         }
         Ok(())
@@ -1179,6 +1192,65 @@ impl ConfigStore {
 
     fn env_sets<const N: usize>(&self, path: [&str; N]) -> bool {
         env_sets(&self.env, path)
+    }
+
+    /// Whether a variable sets `path` or an object above it.
+    fn env_owns<const N: usize>(&self, path: [&str; N]) -> bool {
+        overrides_path(&self.env, &path)
+    }
+
+    /// A bucket key entered while variables set part of its destination is stored with
+    /// the destination it was entered for, so a later startup sends it only there.
+    fn bind_entered_bucket_keys(&self, tree: &mut Value, new: &Par2Bucket, entered: [bool; 2]) {
+        let [key_id, secret] = [BUCKET_KEY_ID, BUCKET_SECRET];
+        let key_id = entered[0] && !self.env_owns(key_id);
+        let secret = entered[1] && !self.env_owns(secret);
+        if !(key_id || secret) {
+            return;
+        }
+        let effective = serde_json::to_value(new).unwrap_or(Value::Null);
+        let mut binding = BUCKET_DESTINATION.to_vec();
+        if secret {
+            binding.push(BUCKET_KEY_ID);
+        }
+        for path in binding {
+            if self.env_owns(path)
+                && let Some(value) = effective.get(path[1])
+            {
+                set(tree, &path.map(str::to_owned), value.clone());
+            }
+        }
+    }
+
+    /// The bucket keys about to be stored stay with the destination they were stored
+    /// for, also when environment variables hide part of either.
+    fn check_stored_bucket(&self, tree: &Value, entered: [bool; 2]) -> Result<(), Error> {
+        let stored = Par2Bucket::from_tree(&Value::Object(self.stored.clone()));
+        let next = Par2Bucket::from_tree(tree);
+        let key_id_kept = !entered[0] || self.env_owns(BUCKET_KEY_ID);
+        if key_id_kept
+            && !next.access_key_id.0.is_empty()
+            && next.access_key_id == stored.access_key_id
+            && next.key_destination() != stored.key_destination()
+        {
+            return Err(bucket_binding_error(
+                BUCKET_KEY_ID,
+                "par2_bucket.access_key_id",
+            ));
+        }
+        let secret_kept = !entered[1] || self.env_owns(BUCKET_SECRET);
+        if secret_kept
+            && !next.secret_access_key.0.is_empty()
+            && next.secret_access_key == stored.secret_access_key
+            && (next.key_destination() != stored.key_destination()
+                || next.access_key_id != stored.access_key_id)
+        {
+            return Err(bucket_binding_error(
+                BUCKET_SECRET,
+                "par2_bucket.secret_access_key",
+            ));
+        }
+        Ok(())
     }
 
     /// The proxy password about to be stored stays with the proxy it was stored for,
@@ -1303,6 +1375,14 @@ impl ConfigStore {
                 )
             });
         }
+        let bucket = &new.par2_bucket;
+        bucket.check_kept_keys(
+            &self.settings.par2_bucket,
+            self.env_owns(BUCKET_KEY_ID),
+            self.env_owns(BUCKET_SECRET),
+        )?;
+        let bucket_entered = [&bucket.access_key_id, &bucket.secret_access_key]
+            .map(|key| key.0 != MASK && !key.0.is_empty());
         new.restore_secrets(&self.settings)?;
         new.validate_in(&self.default_cache_dir)?;
         if new.mount.dir != self.settings.mount.dir
@@ -1347,6 +1427,8 @@ impl ConfigStore {
             );
         }
         self.check_stored_proxy(&tree, proxy_password_entered)?;
+        self.bind_entered_bucket_keys(&mut tree, &new.par2_bucket, bucket_entered);
+        self.check_stored_bucket(&tree, bucket_entered)?;
 
         let defaults = serde_json::to_value(Settings::default())?;
         let mut next = Map::new();
@@ -1530,6 +1612,7 @@ fn effective(
     settings.validate_in(default_cache_dir)?;
     check_rc_url_override(stored, env, &settings.rclone_rc)?;
     check_proxy_override(stored, env, &settings.network.provider_proxy)?;
+    check_bucket_override(stored, env, &settings.par2_bucket)?;
     Ok(settings)
 }
 
@@ -1542,6 +1625,47 @@ const PROXY_PASSWORD: [&str; 3] = ["network", "provider_proxy", "password"];
 
 fn env_sets<const N: usize>(env: &[Override], path: [&str; N]) -> bool {
     env.iter().any(|o| o.path == path)
+}
+
+/// A saved bucket key whose saved destination differs from the one in effect.
+fn bucket_binding_error(key: [&str; 2], path: &'static str) -> Error {
+    let variable = format!("INFINIDYSK__{}", key.join("__").to_ascii_uppercase());
+    invalid(
+        path,
+        format!(
+            "Variables point the bucket somewhere other than where its saved key was \
+             entered for, so the saved key is not sent there. Set {variable} too, or remove \
+             the variables and enter the key again"
+        ),
+    )
+}
+
+/// The saved bucket keys belong to the saved destination; variables that point the
+/// bucket elsewhere stop startup instead of sending a saved key there.
+fn check_bucket_override(
+    stored: &Map<String, Value>,
+    env: &[Override],
+    bucket: &Par2Bucket,
+) -> Result<(), Error> {
+    let owns = |path: [&str; 2]| overrides_path(env, &path);
+    if !BUCKET_DESTINATION.into_iter().any(owns) && !owns(BUCKET_KEY_ID) {
+        return Ok(());
+    }
+    let saved = Par2Bucket::from_tree(&Value::Object(stored.clone()));
+    if !owns(BUCKET_KEY_ID)
+        && !bucket.access_key_id.0.is_empty()
+        && saved.key_destination() != bucket.key_destination()
+    {
+        return Err(bucket_binding_error(BUCKET_KEY_ID, "par2_bucket.endpoint"));
+    }
+    if !owns(BUCKET_SECRET)
+        && !bucket.secret_access_key.0.is_empty()
+        && (saved.key_destination() != bucket.key_destination()
+            || saved.access_key_id != bucket.access_key_id)
+    {
+        return Err(bucket_binding_error(BUCKET_SECRET, "par2_bucket.endpoint"));
+    }
+    Ok(())
 }
 
 /// The proxy host and port in a settings tree, as saved: an absent value is the default.
@@ -1714,6 +1838,103 @@ mod tests {
             .await
             .unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    async fn temp_db() -> (Db, PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("infinidysk-bucket-{}.sqlite", Uuid::now_v7()));
+        let db = Db::connect(&format!("sqlite:{}", path.display()))
+            .await
+            .unwrap();
+        (db, path)
+    }
+
+    const OTHER: &str = "https://other.example.invalid";
+
+    fn bucket_on() -> Par2Bucket {
+        Par2Bucket {
+            enabled: true,
+            endpoint: "https://s3.example.invalid".into(),
+            bucket: "repairs".into(),
+            access_key_id: Secret("key-id".into()),
+            secret_access_key: Secret("key-secret".into()),
+            ..Par2Bucket::default()
+        }
+    }
+
+    fn bucket_env(key: &str, value: &str) -> (String, String) {
+        (format!("INFINIDYSK__PAR2_BUCKET__{key}"), value.to_owned())
+    }
+
+    #[tokio::test]
+    async fn saved_bucket_keys_never_go_to_another_destination() {
+        let (db, path) = temp_db().await;
+        let mut store = ConfigStore::load(db.clone(), []).await.unwrap();
+        let mut settings = store.settings().clone();
+        settings.par2_bucket = bucket_on();
+        store.save(settings).await.unwrap();
+        let masked = store.settings().masked();
+        assert_eq!(masked.par2_bucket.access_key_id.0, MASK);
+        store.save(masked.clone()).await.unwrap();
+        assert_eq!(store.settings().par2_bucket, bucket_on());
+
+        let mut moved = masked.clone();
+        moved.par2_bucket.endpoint = OTHER.into();
+        let error = store.save(moved).await.unwrap_err();
+        assert_eq!(error.path(), Some("par2_bucket.access_key_id"));
+        let mut rotated = masked;
+        rotated.par2_bucket.access_key_id = Secret("other-id".into());
+        let error = store.save(rotated).await.unwrap_err();
+        assert_eq!(error.path(), Some("par2_bucket.secret_access_key"));
+
+        // A variable that points the saved keys elsewhere stops startup.
+        for env in [
+            vec![bucket_env("ENDPOINT", OTHER)],
+            vec![bucket_env("REGION", "eu-central-1")],
+            vec![bucket_env("ACCESS_KEY_ID", "env-id")],
+        ] {
+            let error = ConfigStore::load(db.clone(), env).await.err().unwrap();
+            assert_eq!(error.path(), Some("par2_bucket.endpoint"));
+            assert!(!error.to_string().contains("key-secret"));
+        }
+        ConfigStore::load(
+            db.clone(),
+            [bucket_env("ENDPOINT", "https://S3.example.invalid/")],
+        )
+        .await
+        .expect("the same endpoint");
+        ConfigStore::load(
+            db.clone(),
+            [
+                bucket_env("ENDPOINT", OTHER),
+                bucket_env("ACCESS_KEY_ID", "env-id"),
+                bucket_env("SECRET_ACCESS_KEY", "env-secret"),
+            ],
+        )
+        .await
+        .expect("variables supply the keys for their endpoint");
+
+        // Keys entered under a variable's endpoint are stored with that endpoint.
+        db.write_config(&[], &["par2_bucket"]).await.unwrap();
+        let mut store = ConfigStore::load(db.clone(), [bucket_env("ENDPOINT", OTHER)])
+            .await
+            .unwrap();
+        let mut entered = store.settings().masked();
+        entered.par2_bucket = Par2Bucket {
+            endpoint: OTHER.into(),
+            ..bucket_on()
+        };
+        store.save(entered).await.unwrap();
+        let without_env = ConfigStore::load(db.clone(), []).await.unwrap();
+        let saved = &without_env.settings().par2_bucket;
+        assert_eq!(
+            (saved.endpoint.as_str(), &saved.secret_access_key.0[..]),
+            (OTHER, "key-secret")
+        );
+        db.close().await;
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     fn supplied(vars: &[(&str, &str)]) -> Result<Settings, Error> {

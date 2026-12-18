@@ -441,7 +441,26 @@ fn masked_copy(settings: &Settings) -> Settings {
     for value in [&mut proxy.host, &mut proxy.username] {
         mask(value);
     }
+    let bucket = &mut settings.par2_bucket;
+    for value in [&mut bucket.endpoint, &mut bucket.bucket, &mut bucket.prefix] {
+        mask(value);
+    }
     settings
+}
+
+/// The bucket keys and what names the bucket in logs: the endpoint host and the bucket.
+/// The prefix is masked in the settings only; the default would match the app's name.
+fn bucket_identifiers(bucket: &crate::config::Par2Bucket) -> [String; 4] {
+    let host = reqwest::Url::parse(&bucket.endpoint)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .unwrap_or_default();
+    [
+        bucket.access_key_id.0.clone(),
+        bucket.secret_access_key.0.clone(),
+        host,
+        bucket.bucket.clone(),
+    ]
 }
 
 fn mask(value: &mut String) {
@@ -717,6 +736,7 @@ impl Redactor {
             settings.rclone_rc.user.clone(),
             settings.network.provider_proxy.username.clone(),
         ])
+        .chain(bucket_identifiers(&settings.par2_bucket))
         .filter(|s| s.chars().count() >= 4)
         .flat_map(|s| {
             // As it appears inside JSON strings too.
@@ -997,6 +1017,38 @@ mod tests {
             r#"login [REDACTED] pw {"p":"[REDACTED]"} rc [REDACTED] [REDACTED] url http://[REDACTED]@h/x?apikey=[REDACTED]&a=1 https://h/api?t=search&api-key=[REDACTED]&Client_Secret=[REDACTED]&sig=[REDACTED] Bearer [REDACTED] from [IP-1] and [IP-1], 192.168.1.2, [IP-2], ::1 ua Chrome/120.0.0.0 at infinidysk::admin 12:03:04"#
         );
         assert_eq!((r.secrets_found, r.credentials_found), (4, 6));
+    }
+
+    #[test]
+    fn bucket_keys_endpoint_and_name_stay_out_of_support_packs() {
+        let settings = Settings {
+            par2_bucket: crate::config::Par2Bucket {
+                endpoint: "https://s3.storage.example.invalid".into(),
+                bucket: "private-repairs".into(),
+                prefix: "host-7/".into(),
+                access_key_id: Secret("AKIAEXAMPLEKEYID".into()),
+                secret_access_key: Secret("bucket/secret+key".into()),
+                ..crate::config::Par2Bucket::default()
+            },
+            ..Settings::default()
+        };
+        let safe = serde_json::to_string(&masked_copy(&settings)).unwrap();
+        for leak in [
+            "storage.example",
+            "private-repairs",
+            "host-7",
+            "AKIAEXAMPLE",
+            "secret+key",
+        ] {
+            assert!(!safe.contains(leak), "{leak} in {safe}");
+        }
+        let mut r = Redactor::new(&settings);
+        assert_eq!(
+            r.redact(
+                "PUT https://private-repairs.s3.storage.example.invalid/x Credential=AKIAEXAMPLEKEYID/ k=bucket/secret+key"
+            ),
+            "PUT https://[REDACTED].[REDACTED]/x Credential=[REDACTED]/ k=[REDACTED]"
+        );
     }
 
     /// An API key header value the config does not know is redacted whole, even when it
