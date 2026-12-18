@@ -20,7 +20,7 @@ import { Empty, Failure, IconButton, InfoTip, Loading, PAGE, PageHeader, Pager, 
 
 const RING = 2 * Math.PI * 6;
 const DAY_MS = 24 * 60 * 60 * 1000;
-const SEEN = "infinidysk.queue.completed-seen-through";
+const SEEN = "infinidysk.queue.seen-through";
 
 function readSeenThrough() {
   try {
@@ -457,7 +457,7 @@ export function Queue() {
     status: status === "any" ? undefined : status,
     // Search and status filters include the full history.
     failed_max_age_ms: filtered ? undefined : DAY_MS,
-    completed_after_ms: filtered ? undefined : seenThrough,
+    finished_after_ms: filtered ? undefined : seenThrough,
   };
   const history = useQuery({
     queryKey: ["history", historyQuery],
@@ -483,37 +483,16 @@ export function Queue() {
   const finished = history.data?.slice(0, historyLimit) ?? [];
   const more = queued.length > offset + PAGE || (history.data?.length ?? 0) > historyLimit;
   const blank = offset === 0 && active.length === 0 && finished.length === 0 && !filtered;
-  const pageHasCompleted = finished.some((job) => job.status === "completed");
-  const checkOtherPages = !filtered && history.isSuccess && !history.isPlaceholderData && !pageHasCompleted && (more || historyOffset > 0);
-  // Check other pages when this page has only active or failed jobs (e.g. 50+ recent failures on page 1).
-  const unseenCompletedQuery = {
-    limit: 1,
-    status: "completed" as const,
-    completed_after_ms: seenThrough,
-  };
-  const unseenCompleted = useQuery({
-    queryKey: ["history", unseenCompletedQuery],
-    queryFn: () => body(api.GET("/api/v1/history", { params: { query: unseenCompletedQuery } })),
-    enabled: checkOtherPages,
-  });
-  const canMarkSeen =
-    !filtered &&
-    !history.isPlaceholderData &&
-    (pageHasCompleted || (checkOtherPages && (unseenCompleted.data?.length ?? 0) > 0));
-  // Check for hidden history when blank. On later pages with visible completions, get the newest finish time across all pages.
+  const canMarkSeen = !filtered && !history.isPlaceholderData && (history.data?.length ?? 0) > 0;
+  // Check for hidden history when blank. On later pages, get the newest finish time across all pages.
   const anyHistory = useQuery({
     queryKey: ["history", { limit: 1 }],
     queryFn: () => body(api.GET("/api/v1/history", { params: { query: { limit: 1 } } })),
-    enabled: history.isSuccess && (blank || (!filtered && !history.isPlaceholderData && pageHasCompleted && historyOffset > 0)),
+    enabled: history.isSuccess && (blank || (canMarkSeen && historyOffset > 0)),
   });
   // Use the server's timestamps so a fast browser clock can't hide future imports.
-  const newest = pageHasCompleted
-    ? (historyOffset === 0 ? finished : anyHistory.data)?.[0]?.created_at
-    : unseenCompleted.data?.[0]?.created_at;
-  const markSeenUnavailable = pageHasCompleted
-    ? historyOffset > 0 && (anyHistory.isFetching || anyHistory.isError)
-    : unseenCompleted.isFetching || unseenCompleted.isError;
-  const auxError = (anyHistory.isEnabled ? anyHistory.error : null) ?? (unseenCompleted.isEnabled ? unseenCompleted.error : null);
+  const newest = (historyOffset === 0 ? history.data : anyHistory.data)?.[0]?.created_at;
+  const markSeenUnavailable = historyOffset > 0 && (anyHistory.isFetching || anyHistory.isError);
   const markSeen = (at: number) => {
     // Another tab may already have marked newer imports.
     const through = Math.max(at, readSeenThrough() ?? at);
@@ -522,10 +501,10 @@ export function Queue() {
     try {
       localStorage.setItem(SEEN, String(through));
     } catch {
-      toast.warning(t("queue.toast.seen_not_saved"));
+      toast.warning(t("queue.toast.finished_seen_not_saved"));
       return;
     }
-    toast.success(t("queue.toast.marked_seen"));
+    toast.success(t("queue.toast.marked_finished_seen"));
   };
   const error = queue.error ?? history.error;
   const clearFilters = () => {
@@ -624,15 +603,15 @@ export function Queue() {
                     {t("queue.action.mark_seen")}
                   </Button>
                 </TooltipTrigger>
-                <TooltipContent>{t("queue.action.mark_seen_hint")}</TooltipContent>
+                <TooltipContent>{t("queue.action.mark_finished_seen_hint")}</TooltipContent>
               </Tooltip>
             )}
           </div>
-          {auxError && <Failure error={auxError} className="mb-3 break-all" />}
+          {anyHistory.isEnabled && anyHistory.error && <Failure error={anyHistory.error} className="mb-3 break-all" />}
           {blank ? (
             <div className="rounded-lg border border-dashed px-6 py-10 text-center">
               <p className="font-medium">{t("queue.quiet.no_new_imports")}</p>
-              <p className="text-muted-foreground mt-1">{t("queue.quiet.hidden_history")}</p>
+              <p className="text-muted-foreground mt-1">{t("queue.quiet.hidden_finished")}</p>
               <div className="mt-4 flex flex-wrap justify-center gap-2">
                 {seenThrough !== undefined && (
                   <Button variant="outline" size="sm" onClick={() => setStatus("completed")}>

@@ -99,8 +99,8 @@ pub struct HistoryQuery<'a> {
     pub status: Option<JobStatus>,
     /// Leaves out jobs stored as failed that were created before this (Unix ms).
     pub failed_since: Option<i64>,
-    /// Only show stored completions newer than this finish time (Unix ms).
-    pub completed_after: Option<i64>,
+    /// Only show finished jobs newer than this finish time (Unix ms).
+    pub finished_after: Option<i64>,
     pub offset: usize,
     /// `None` means all.
     pub limit: Option<usize>,
@@ -117,7 +117,7 @@ macro_rules! history_filter {
              AND ($3 IS NULL \
                   OR (CASE WHEN h.status = 1 AND i.id IS NOT NULL THEN 1 ELSE 2 END) = $3) \
              AND ($4 IS NULL OR h.created_at >= $4 OR h.status <> 2) \
-             AND ($5 IS NULL OR h.created_at > $5 OR h.status <> 1)",
+             AND ($5 IS NULL OR h.created_at > $5)",
             $extra
         )
     };
@@ -270,7 +270,7 @@ impl Db {
                         .bind(search.as_deref())
                         .bind(status)
                         .bind(q.failed_since)
-                        .bind(q.completed_after)
+                        .bind(q.finished_after)
                         .bind(id.0)
                         .fetch_optional(pool)
                         .await?,
@@ -291,7 +291,7 @@ impl Db {
                     .bind(search.as_deref())
                     .bind(status)
                     .bind(q.failed_since)
-                    .bind(q.completed_after)
+                    .bind(q.finished_after)
                     .bind(i64::try_from(limit).unwrap_or(i64::MAX))
                     .bind(i64::try_from(q.offset).unwrap_or(i64::MAX))
                     .fetch_all(pool)
@@ -301,7 +301,7 @@ impl Db {
                     .bind(search.as_deref())
                     .bind(status)
                     .bind(q.failed_since)
-                    .bind(q.completed_after)
+                    .bind(q.finished_after)
                     .fetch_one(pool)
                     .await?;
                 (rows, total)
