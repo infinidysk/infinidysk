@@ -377,12 +377,13 @@ fn push(releases: &mut [Release], change: Option<String>) {
     }
 }
 
-/// `**scope:** text ([#41](url)) ([abc1234](url))`.
+/// `**scope:** text ([#41](url)) ([abc1234](url)), closes [#40](url) [#39](url)`.
 fn parse_change(line: &str) -> ReleaseChange {
-    let (scope, mut rest) = match line.strip_prefix("**").and_then(|l| l.split_once(":**")) {
+    let (scope, rest) = match line.strip_prefix("**").and_then(|l| l.split_once(":**")) {
         Some((scope, rest)) => (Some(scope.to_owned()), rest),
         None => (None, line),
     };
+    let (mut rest, closes) = split_closes(rest);
     let mut links = Vec::new();
     while let Some(head) = rest.strip_suffix("))")
         && let Some((head, link)) = head.rsplit_once(" ([")
@@ -396,11 +397,36 @@ fn parse_change(line: &str) -> ReleaseChange {
         rest = head;
     }
     links.reverse();
+    links.extend(closes);
     ReleaseChange {
         scope,
         text: rest.trim().to_owned(),
         links,
     }
+}
+
+/// Splits release-please's `, closes [#40](url) [#39](url)` tail off a change. The tail stays
+/// in the text when any part of it is not an `https` link.
+fn split_closes(line: &str) -> (&str, Vec<ReleaseLink>) {
+    line.rsplit_once(", closes ")
+        .and_then(|(head, tail)| Some((head, closes_links(tail)?)))
+        .unwrap_or((line, Vec::new()))
+}
+
+/// `[#40](url) [#39](url)`; `None` when anything else is in the list.
+fn closes_links(mut tail: &str) -> Option<Vec<ReleaseLink>> {
+    let mut links = Vec::new();
+    tail = tail.trim();
+    while !tail.is_empty() {
+        let (label, after) = tail.strip_prefix('[')?.split_once("](")?;
+        let (url, after) = after.split_once(')')?;
+        links.push(ReleaseLink {
+            label: label.to_owned(),
+            url: https(url)?,
+        });
+        tail = after.trim_start_matches([' ', ',']);
+    }
+    (!links.is_empty()).then_some(links)
 }
 
 /// Only web links reach the UI's `href`s.
@@ -429,6 +455,8 @@ directory first.
 * **queue:** keep paused jobs paused ([#41](https://example.com/issues/41)) ([abc1234](https://example.com/commit/abc1234))
 * unscoped fix ([def5678](https://example.com/commit/def5678))
 * not a link ([x](javascript:alert(1)))
+* **mount:** retry busy unmounts ([#43](https://example.com/issues/43)) ([0123abc](https://example.com/commit/0123abc)), closes [#40](https://example.com/issues/40) [#39](https://example.com/issues/39)
+* keeps a plain closes, closes the gap
 
 ## 1.0.0 (2026-10-01)
 
@@ -485,6 +513,21 @@ directory first.
                                     text: "not a link ([x](javascript:alert(1)))".to_owned(),
                                     links: vec![],
                                 },
+                                ReleaseChange {
+                                    scope: Some("mount".to_owned()),
+                                    text: "retry busy unmounts".to_owned(),
+                                    links: vec![
+                                        link("#43", "https://example.com/issues/43"),
+                                        link("0123abc", "https://example.com/commit/0123abc"),
+                                        link("#40", "https://example.com/issues/40"),
+                                        link("#39", "https://example.com/issues/39"),
+                                    ],
+                                },
+                                ReleaseChange {
+                                    scope: None,
+                                    text: "keeps a plain closes, closes the gap".to_owned(),
+                                    links: vec![],
+                                },
                             ],
                         },
                     ],
@@ -523,6 +566,10 @@ directory first.
             .collect();
         assert_eq!(changes.len(), bullets);
         assert!(changes.iter().all(|c| !c.text.is_empty()));
+        assert!(
+            changes.iter().all(|c| !c.text.contains("](")),
+            "a change text keeps a Markdown link"
+        );
         assert!(
             releases
                 .iter()
