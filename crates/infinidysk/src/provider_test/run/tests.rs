@@ -1,8 +1,8 @@
 use std::time::Instant;
 
 use infinidysk_nntp::{
-    Client, Downloads, Endpoint, LimitEvidence as Evidence, Pool, PoolConfig, Provider, TlsMode,
-    Usage, Workload as Traffic,
+    Bandwidth, Client, Downloads, Endpoint, LimitEvidence as Evidence, Pool, PoolConfig, Provider,
+    TlsMode, Usage, Workload as Traffic,
 };
 use infinidysk_testkit::{Corpus as Generated, Impairment, LoopbackServer};
 
@@ -635,4 +635,170 @@ async fn the_guard_reports_each_stop() {
     assert_eq!(guard.check(), Some(Stop::Cancelled));
     shutdown.cancel();
     assert_eq!(guard.check(), Some(Stop::Shutdown));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::significant_drop_tightening,
+    reason = "false positive: `finish` consumes the lease inside the timeout block"
+)]
+async fn sustained_capped_playback_reconciles_ledger_and_ends_measure_promptly() {
+    const SIZE: usize = 700 * 1024;
+    let generated = Generated::generate(1025, 48, SIZE);
+    let server = LoopbackServer::start_impaired(
+        generated.articles.clone(),
+        Impairment {
+            response_delay: Duration::from_millis(20),
+            ..Impairment::default()
+        },
+    )
+    .await
+    .expect("the loopback server starts");
+    let quota = Arc::new(Usage::default());
+    let limit = Arc::new(Bandwidth::new(Some(10_000_000)));
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(10),
+    )
+    .expect("valid endpoint")
+    .with_usage(Arc::clone(&quota))
+    .with_bandwidth(limit);
+    let downloads = Downloads::new(64);
+    let pool = Pool::new(
+        endpoint,
+        PoolConfig {
+            max_connections: 10,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        },
+        Arc::clone(&downloads),
+    )
+    .expect("valid pool");
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: "p".to_owned(),
+        name: "p".to_owned(),
+        priority: 0,
+        backbone: None,
+    }]));
+    client.prewarm(10).await;
+    while server.open_connections() < 10 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let corpus = Arc::new(
+        Corpus::from_segments(generated.articles.iter().map(|a| Article {
+            id: a.message_id.clone(),
+            bytes: u32::try_from(a.wire.len()).expect("fits u32"),
+        }))
+        .expect("corpus"),
+    );
+    let workload = Arc::new(Workload::new(corpus, 1025));
+    let ledger = ledger(&quota);
+    let playback_ids: Vec<String> = generated.articles[..8]
+        .iter()
+        .map(|a| a.message_id.clone())
+        .collect();
+    let mut playback = tokio::task::JoinSet::new();
+    let play_client = Arc::clone(&client);
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let notify_ready = Arc::clone(&ready);
+    let launcher = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(5), notify_ready.notified())
+            .await
+            .expect("measure started sending diagnostic replies");
+        for id in playback_ids {
+            let c = Arc::clone(&play_client);
+            playback.spawn(async move {
+                loop {
+                    let body = c.body(&id, Traffic::Stream, None).await.expect("playback");
+                    assert_eq!(body.data.len(), SIZE);
+                }
+            });
+        }
+        playback
+    });
+
+    let cursor = workload.cursor();
+    let mut last = None;
+    let mut triggered = false;
+    let mut progress = |phase, sample: Sample| {
+        if !triggered && sample.articles >= 1 {
+            triggered = true;
+            ready.notify_one();
+        }
+        last = Some((phase, sample));
+    };
+
+    let started = Instant::now();
+    let (measurement, cleanup) = {
+        let mut diagnostic = client
+            .diagnose(DiagnosticRequest {
+                target: DiagnosticTarget::Enabled {
+                    key: "p".to_owned(),
+                    reserve: Reserve::Primary,
+                },
+                siblings: Vec::new(),
+                depth: 4,
+                meter: Arc::clone(ledger.meter()),
+                uncapped: false,
+                wait: Duration::from_secs(5),
+                cancel: CancellationToken::new(),
+            })
+            .await
+            .expect("lease granted");
+        let opening = diagnostic
+            .open(OpenPlan {
+                connections: 10,
+                parallel: 8,
+                starts_per_second: 1000,
+            })
+            .await;
+        assert_eq!((opening.reserved, opening.tested), (2, 8));
+        tokio::time::timeout(Duration::from_secs(9), async {
+            let measurement = measure(
+                &mut diagnostic,
+                &opening,
+                &ledger,
+                &cursor,
+                far(),
+                &mut progress,
+            )
+            .await;
+            let cleanup = diagnostic.finish().await;
+            (measurement, cleanup)
+        })
+        .await
+        .expect("sustained capped playback cleanup finishes well before HARD_LIMIT")
+    };
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "cleanup took {:?}",
+        started.elapsed()
+    );
+    assert!(cleanup.preempted && cleanup.handed_over);
+    assert!(matches!(measurement.halt, Some(Halt::Ended)));
+    let (phase, sample) = last.expect("progress shown");
+    assert_eq!(phase, Phase::CleaningUp);
+    assert_eq!(sample.mb_per_s, None);
+    let spend = ledger.spend();
+    assert_eq!((spend.owed, spend.open), (0, 0), "every ticket reconciled");
+    assert_eq!(spend.reconciled.abandoned, 0);
+    assert_eq!(spend.reconciled.overruns, 0);
+    assert!(
+        client.admit_check().is_some(),
+        "background gate unblocks while sustained playback continues"
+    );
+
+    let mut playback = launcher.await.expect("launcher finished");
+    playback.shutdown().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while downloads.available_permits() < 64 {
+        assert!(tokio::time::Instant::now() < deadline, "permits leaked");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

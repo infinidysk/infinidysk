@@ -22,7 +22,8 @@ use super::{Client, Entry};
 use crate::connection::{READ_BUFFER_LEN, Silence, validate_message_id};
 use crate::framing::MAX_LINE_LEN;
 use crate::pool::{
-    Command, Completion, Diag, DialFailure, DialProblem, Goodbye, Member, Pool, PoolHandle,
+    Command, Completion, Diag, DialFailure, DialProblem, Goodbye, Member, Ownership, Pool,
+    PoolHandle, RecoveryHandle, begin_recovery_all,
 };
 use crate::{Endpoint, Usage};
 
@@ -52,16 +53,31 @@ pub(crate) struct LeaseShared {
     /// Cancelled when the lease ends, by playback, the job, or the owner.
     pub(crate) token: CancellationToken,
     handles: Mutex<Vec<PoolHandle>>,
+    /// Enabled pools on this account (target if enabled, plus enabled siblings) placed in
+    /// recovery whenever target sockets close.
+    recovery: Arc<[RecoveryHandle]>,
+    /// Present only for a detached target so [`end`](Self::end) can arm sibling recovery
+    /// synchronously before lifting `dial_hold`.
+    detached: Option<Ownership>,
+    /// Guards against double-counting recovery slots on a detached target.
+    detached_armed: Arc<AtomicBool>,
     preempted: AtomicBool,
 }
 
 impl LeaseShared {
-    pub(crate) fn new(token: CancellationToken) -> Arc<Self> {
+    pub(crate) fn new(
+        token: CancellationToken,
+        recovery: Arc<[RecoveryHandle]>,
+        detached: Option<Ownership>,
+    ) -> Arc<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Arc::new(Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             token,
             handles: Mutex::default(),
+            recovery,
+            detached,
+            detached_armed: Arc::new(AtomicBool::new(false)),
             preempted: AtomicBool::new(false),
         })
     }
@@ -79,6 +95,12 @@ impl LeaseShared {
 
     /// Ends the lease everywhere now. Idempotent.
     pub(crate) fn end(&self) {
+        if let Some(detached) = &self.detached
+            && !self.detached_armed.swap(true, Ordering::AcqRel)
+        {
+            let (slots, _, _) = detached.sockets();
+            begin_recovery_all(&self.recovery, slots);
+        }
         self.token.cancel();
         let handles =
             std::mem::take(&mut *self.handles.lock().unwrap_or_else(PoisonError::into_inner));
@@ -470,15 +492,6 @@ impl Client {
         if target.pool().is_closing() {
             return Err(Busy::Closing);
         }
-        let shared = LeaseShared::new(cancel.child_token());
-        let registration = self.register(&shared).ok_or(Busy::Active)?;
-        let gate = tokio::select! {
-            biased;
-            () = shared.token.cancelled() => return Err(self.why_ended(&shared)),
-            gate = tokio::time::timeout_at(deadline, Arc::clone(&self.gate).write_owned()) => {
-                gate.map_err(|_| Busy::Deadline("background work"))?
-            }
-        };
         let sibling_pools: Vec<(&Pool, Reserve)> = siblings
             .iter()
             .filter(|s| s.key != key)
@@ -489,6 +502,26 @@ impl Client {
                     .map(|e| (&e.provider.pool, s.reserve))
             })
             .collect();
+        let mut recovery = Vec::with_capacity(sibling_pools.len() + 1);
+        if matches!(target, TargetPool::Enabled { .. }) {
+            recovery.push(target.pool().recovery_handle());
+        }
+        for (pool, _) in &sibling_pools {
+            recovery.push(pool.recovery_handle());
+        }
+        let detached = match &target {
+            TargetPool::Detached(pool) => Some(pool.ownership()),
+            TargetPool::Enabled { .. } => None,
+        };
+        let shared = LeaseShared::new(cancel.child_token(), recovery.into(), detached);
+        let registration = self.register(&shared).ok_or(Busy::Active)?;
+        let gate = tokio::select! {
+            biased;
+            () = shared.token.cancelled() => return Err(self.why_ended(&shared)),
+            gate = tokio::time::timeout_at(deadline, Arc::clone(&self.gate).write_owned()) => {
+                gate.map_err(|_| Busy::Deadline("background work"))?
+            }
+        };
         let mut keys: Vec<&str> = siblings.iter().map(|s| s.key.as_str()).collect();
         keys.push(&key);
         loop {
@@ -876,6 +909,8 @@ impl Diagnostic {
             self.uncapped,
             self.done_tx.clone(),
             self.shared.token.clone(),
+            Arc::clone(&self.shared.recovery),
+            Arc::clone(&self.shared.detached_armed),
         );
         pool.send_diag(member, command, message_id, permits, diag)
             .map_err(|closed| if closed { Refused::Lost } else { Refused::Full })?;
@@ -966,8 +1001,10 @@ impl Diagnostic {
         }
         // The cohort's senders keep the closing workers' queues open.
         self.cohort.clear();
-        if matches!(self.target, TargetPool::Enabled { .. }) {
-            pool.begin_recovery(farewells.len());
+        if matches!(self.target, TargetPool::Enabled { .. })
+            || !self.shared.detached_armed.swap(true, Ordering::AcqRel)
+        {
+            begin_recovery_all(&self.shared.recovery, farewells.len());
         }
         let tally = goodbyes(farewells, tokio::time::Instant::now() + GOODBYE_WAIT).await;
         cleanup.verified = tally.verified;

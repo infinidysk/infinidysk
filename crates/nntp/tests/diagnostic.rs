@@ -11,7 +11,7 @@ use infinidysk_nntp::{
     DialProblem, Downloads, Endpoint, LimitEvidence, OpenPlan, Pool, PoolConfig, Provider, Refused,
     Reserve, SETUP_ATTEMPT_MAX_BYTES, Sibling, TlsMode, Usage, Workload,
 };
-use infinidysk_testkit::{Corpus, Impairment, LoopbackServer, Refusal, post};
+use infinidysk_testkit::{Corpus, Impairment, LoopbackServer, QuitReply, Refusal, post};
 use tokio_util::sync::CancellationToken;
 
 const ARTICLE_SIZE: usize = 64 * 1024;
@@ -497,7 +497,7 @@ async fn a_detached_target_never_serves_other_requests_and_closes_with_quit() {
     assert_eq!(disabled.quit_commands(), 4);
     assert_eq!(enabled.open_connections(), 0);
 
-    // Dropping the lease must not hide a detached socket with an outstanding reply.
+    // Dropping a detached lease with a held reply closes it at once instead of draining.
     let mut cancelled = client.diagnose(detached()).await.unwrap();
     cancelled.open(PLAN).await;
     let id = &corpus.articles[0].message_id;
@@ -508,6 +508,24 @@ async fn a_detached_target_never_serves_other_requests_and_closes_with_quit() {
         .unwrap()
         .unwrap();
     drop(cancelled);
+    // The client releases the detached slot immediately without waiting for `release`.
+    let mut reopened = client
+        .diagnose(DiagnosticRequest {
+            wait: Duration::from_millis(200),
+            ..detached()
+        })
+        .await
+        .expect("dropped detached lease releases its slot without waiting for the reply");
+    drop(release);
+    eventually("cancelled detached sockets closed on server", || {
+        disabled.open_connections() == 0
+    })
+    .await;
+
+    // A detached socket still closing on QUIT must not be hidden from the next lease.
+    disabled.answer_quit(QuitReply::Hang);
+    reopened.open(PLAN).await;
+    drop(reopened);
     let retry = DiagnosticRequest {
         wait: Duration::from_millis(50),
         ..detached()
@@ -516,8 +534,7 @@ async fn a_detached_target_never_serves_other_requests_and_closes_with_quit() {
         client.diagnose(retry).await,
         Err(Busy::Deadline(_))
     ));
-    release.send(()).unwrap();
-    eventually("cancelled sockets closed", || {
+    eventually("hanging QUIT sockets closed", || {
         disabled.open_connections() == 0
     })
     .await;
@@ -1683,5 +1700,611 @@ async fn wire_silence_leaves_out_the_download_limit() {
         "pacing is not body time: {:?}",
         completion.body_time
     );
+    assert!(diagnostic.finish().await.is_clean());
+}
+
+#[tokio::test]
+async fn sustained_capped_playback_bounds_cleanup_and_releases_permits_and_gate() {
+    // Same shape as the sustained capped playback repro: 10 sockets at depth 4 under a
+    // 10 MB/s cap, 2 reserved + 8 tested (32 replies of ~730 kB owed at handover), and
+    // 11 continuous playback readers that outlast the handover drain deadline.
+    const SIZE: usize = 700 * 1024;
+    const SEEK: usize = 11;
+    const TESTED: usize = 8;
+    const DEPTH: usize = 4;
+    let corpus = Corpus::generate(1025, SEEK + TESTED * DEPTH, SIZE);
+    let server = LoopbackServer::start_impaired(
+        corpus.articles.clone(),
+        Impairment {
+            response_delay: Duration::from_millis(20),
+            ..Impairment::default()
+        },
+    )
+    .await
+    .unwrap();
+    let ids: Vec<String> = corpus
+        .articles
+        .iter()
+        .map(|a| a.message_id.clone())
+        .collect();
+    let (seek, test) = ids.split_at(SEEK);
+    let limit = Arc::new(Bandwidth::new(Some(10_000_000)));
+    let quota = Arc::new(Usage::default());
+    let mut s = setup(&server, 10, DEPTH);
+    s.endpoint = s
+        .endpoint
+        .with_bandwidth(Arc::clone(&limit))
+        .with_usage(Arc::clone(&quota));
+    let downloads = Downloads::new(64);
+    let client = Arc::new(Client::new([provider("p", s, &downloads)]));
+    client.prewarm(10).await;
+    eventually("ten warm sockets", || server.open_connections() == 10).await;
+    let warm = quota.used();
+
+    let meter = Arc::new(Usage::within(Arc::clone(&quota)));
+    let mut diagnostic = client.diagnose(request("p", DEPTH, &meter)).await.unwrap();
+    let opening = diagnostic.open(PLAN).await;
+    assert_eq!((opening.reserved, opening.tested), (2, TESTED));
+    for (i, id) in test.iter().enumerate() {
+        diagnostic.send(i % TESTED, id, None).unwrap();
+    }
+    let early = next(&mut diagnostic).await;
+    assert!(early.result.is_ok() && !early.after_handover);
+
+    // Start continuous playback that runs past HANDOVER_DRAIN (5 s).
+    let start = Instant::now();
+    let until = diagnostic.token().clone();
+    let playback_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut playback = tokio::task::JoinSet::new();
+    for id in seek {
+        let (client, id, counter) = (Arc::clone(&client), id.clone(), Arc::clone(&playback_bytes));
+        playback.spawn(async move {
+            loop {
+                let body = client.body(&id, Workload::Stream, None).await.unwrap();
+                assert_eq!(body.data.len(), SIZE);
+                counter.fetch_add(body.data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+    }
+    tokio::time::timeout(Duration::from_secs(1), until.cancelled())
+        .await
+        .expect("playback preempts immediately");
+    assert!(diagnostic.preempted());
+
+    // Cleanup completes shortly after HANDOVER_DRAIN while playback keeps saturating
+    // the 10 MB/s cap, instead of starving to the 90 s application deadline.
+    let cleanup = tokio::time::timeout(Duration::from_secs(9), diagnostic.finish())
+        .await
+        .expect("cleanup bounded under sustained capped playback");
+    let cleanup_time = start.elapsed();
+    assert!(cleanup.preempted && cleanup.handed_over);
+    assert_eq!(
+        cleanup.completions.len(),
+        TESTED * DEPTH - 1,
+        "every owed request completed exactly once"
+    );
+    assert!(
+        cleanup_time < Duration::from_secs(8),
+        "cleanup took {cleanup_time:?}"
+    );
+    // Manual checks and background work are admitted immediately while playback still runs.
+    let check = client
+        .admit_check()
+        .expect("background gate opens once bounded cleanup finishes");
+    drop(check);
+    // Playback kept moving near the cap with zero failures (>= 6 MB/s).
+    let delivered = playback_bytes.load(std::sync::atomic::Ordering::Relaxed);
+    let elapsed_ms = cleanup_time.as_millis().max(1);
+    let bytes_per_s = u128::from(delivered) * 1_000 / elapsed_ms;
+    assert!(
+        bytes_per_s >= 6_000_000,
+        "playback stayed productive near the 10 MB/s cap: {bytes_per_s} B/s over {cleanup_time:?}"
+    );
+    assert!(
+        client.stats()[0].paused.is_none(),
+        "no pause or breaker trip during bounded handover close"
+    );
+
+    playback.shutdown().await;
+    eventually("all global permits return", || {
+        downloads.available_permits() == 64
+    })
+    .await;
+    assert!(quota.used() >= warm + meter.used());
+}
+
+#[tokio::test]
+async fn detached_target_closes_immediately_on_sustained_capped_playback() {
+    const SIZE: usize = 700 * 1024;
+    const SEEK: usize = 6;
+    const DETACHED: usize = 6;
+    const DEPTH: usize = 4;
+    let corpus = Corpus::generate(1025, SEEK + DETACHED * DEPTH, SIZE);
+    let enabled = LoopbackServer::start_impaired(
+        corpus.articles.clone(),
+        Impairment {
+            response_delay: Duration::from_millis(20),
+            ..Impairment::default()
+        },
+    )
+    .await
+    .unwrap();
+    let disabled = LoopbackServer::start_impaired(
+        corpus.articles.clone(),
+        Impairment {
+            response_delay: Duration::from_millis(20),
+            ..Impairment::default()
+        },
+    )
+    .await
+    .unwrap();
+    let ids: Vec<String> = corpus
+        .articles
+        .iter()
+        .map(|a| a.message_id.clone())
+        .collect();
+    let (seek, test) = ids.split_at(SEEK);
+    let limit = Arc::new(Bandwidth::new(Some(10_000_000)));
+    let enabled_quota = Arc::new(Usage::default());
+    let detached_quota = Arc::new(Usage::default());
+    let mut enabled_setup = setup(&enabled, 4, 2);
+    enabled_setup.endpoint = enabled_setup
+        .endpoint
+        .with_bandwidth(Arc::clone(&limit))
+        .with_usage(Arc::clone(&enabled_quota));
+    let mut detached_endpoint = setup(&disabled, DETACHED, DEPTH).endpoint;
+    detached_endpoint = detached_endpoint
+        .with_bandwidth(Arc::clone(&limit))
+        .with_usage(Arc::clone(&detached_quota));
+    let downloads = Downloads::new(64);
+    let client = Arc::new(Client::new([provider("p", enabled_setup, &downloads)]));
+    client.prewarm(4).await;
+    eventually("four warm sockets", || enabled.open_connections() == 4).await;
+
+    let meter = Arc::new(Usage::within(Arc::clone(&detached_quota)));
+    let mut diagnostic = client
+        .diagnose(DiagnosticRequest {
+            target: DiagnosticTarget::Detached {
+                key: "off".to_owned(),
+                endpoint: detached_endpoint,
+                max_connections: DETACHED,
+                weight_large: false,
+            },
+            ..request("off", DEPTH, &meter)
+        })
+        .await
+        .unwrap();
+    let opening = diagnostic.open(PLAN).await;
+    assert_eq!((opening.reserved, opening.tested), (0, DETACHED));
+    for (i, id) in test.iter().enumerate() {
+        diagnostic.send(i % DETACHED, id, None).unwrap();
+    }
+    let early = next(&mut diagnostic).await;
+    assert!(early.result.is_ok() && !early.after_handover);
+
+    // Continuous playback on the enabled provider preempts the detached test.
+    let start = Instant::now();
+    let until = diagnostic.token().clone();
+    let mut playback = tokio::task::JoinSet::new();
+    for id in seek {
+        let (client, id) = (Arc::clone(&client), id.clone());
+        playback.spawn(async move {
+            loop {
+                let body = client.body(&id, Workload::Stream, None).await.unwrap();
+                assert_eq!(body.data.len(), SIZE);
+            }
+        });
+    }
+    tokio::time::timeout(Duration::from_secs(1), until.cancelled())
+        .await
+        .expect("playback preempts detached test");
+    assert!(diagnostic.preempted());
+
+    // Detached sockets cut immediately without draining through the shared limiter.
+    let cleanup = tokio::time::timeout(Duration::from_secs(2), diagnostic.finish())
+        .await
+        .expect("detached cleanup finishes immediately");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "detached cleanup took {:?}",
+        start.elapsed()
+    );
+    assert!(cleanup.preempted && cleanup.handed_over);
+    assert_eq!(cleanup.completions.len(), DETACHED * DEPTH - 1);
+    assert!(
+        client.admit_check().is_some(),
+        "gate opens immediately while playback continues"
+    );
+    eventually("all detached sockets closed", || {
+        disabled.open_connections() == 0
+    })
+    .await;
+    assert_eq!(
+        detached_quota.used(),
+        meter.used(),
+        "detached quota matches the diagnostic meter"
+    );
+
+    playback.shutdown().await;
+    eventually("all global permits return", || {
+        downloads.available_permits() == 64
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn closing_target_sockets_arms_recovery_on_enabled_siblings() {
+    let corpus = Corpus::generate(1025, 6, ARTICLE_SIZE);
+    let primary = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let fallback = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    primary.limit_slots(1, Refusal::Login(LOGIN_LIMIT.to_owned()));
+    let downloads = Downloads::new(32);
+    let client = Arc::new(Client::new([
+        provider("p", login_setup(&primary, 1, 2), &downloads),
+        Provider {
+            priority: 1,
+            ..provider("f", setup(&fallback, 2, 2), &downloads)
+        },
+    ]));
+    let stats = |key: &str| client.stats().into_iter().find(|s| s.key == key).unwrap();
+
+    // 1. Normal detached finish: disabled target closes its 1 slot with verified QUIT,
+    //    and the server keeps counting it briefly. Enabled sibling "p" must enter paced
+    //    recovery instead of LIMIT_PAUSE.
+    let meter = Arc::new(Usage::default());
+    let mut diagnostic = client
+        .diagnose(DiagnosticRequest {
+            target: DiagnosticTarget::Detached {
+                key: "off".to_owned(),
+                endpoint: login_setup(&primary, 1, 2).endpoint,
+                max_connections: 1,
+                weight_large: false,
+            },
+            siblings: vec![Sibling {
+                key: "p".to_owned(),
+                reserve: Reserve::Primary,
+            }],
+            ..request("off", 2, &meter)
+        })
+        .await
+        .unwrap();
+    let opening = diagnostic.open(PLAN).await;
+    assert_eq!((opening.reserved, opening.tested, opening.depth), (0, 1, 2));
+    diagnostic
+        .send(0, &corpus.articles[0].message_id, None)
+        .unwrap();
+    assert!(next(&mut diagnostic).await.result.is_ok());
+
+    primary.delay_slot_release(Duration::from_secs(60));
+    let cleanup = diagnostic.finish().await;
+    assert_eq!((cleanup.closed, cleanup.verified), (1, 1), "{cleanup:?}");
+    eventually("the socket closed", || primary.open_connections() == 0).await;
+    assert_eq!(primary.held_slots(), 1);
+
+    let logins = primary.logins();
+    client
+        .body(&corpus.articles[1].message_id, Workload::Stream, None)
+        .await
+        .unwrap();
+    assert_eq!(primary.logins(), logins + 1);
+    assert_eq!(fallback.body_commands(), 1);
+    assert!(
+        stats("p").paused.is_none(),
+        "sibling enters recovery grace, not a 5 s limit pause"
+    );
+
+    primary.release_slots();
+    eventually("slot released", || primary.held_slots() == 0).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client
+        .body(&corpus.articles[2].message_id, Workload::Stream, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        fallback.body_commands(),
+        1,
+        "sibling recovered on primary without falling back"
+    );
+
+    // 2. Preempted detached target: playback starts on sibling "p" while "off" holds the
+    //    account's 1 slot mid-body with delayed slot release. "off" cuts immediately and
+    //    sibling "p" gets recovery grace synchronously before lifting dial_hold.
+    // Close "p"'s socket first by retiring via a fresh client on the same servers.
+    let client2 = Arc::new(Client::new([
+        provider("p", login_setup(&primary, 1, 2), &downloads),
+        Provider {
+            priority: 1,
+            ..provider("f", setup(&fallback, 2, 2), &downloads)
+        },
+    ]));
+    drop(client);
+    eventually("old client closed", || primary.open_connections() == 0).await;
+    primary.release_slots();
+    eventually("no held slots", || primary.held_slots() == 0).await;
+
+    let meter2 = Arc::new(Usage::default());
+    let mut diag2 = client2
+        .diagnose(DiagnosticRequest {
+            target: DiagnosticTarget::Detached {
+                key: "off".to_owned(),
+                endpoint: login_setup(&primary, 1, 2).endpoint,
+                max_connections: 1,
+                weight_large: false,
+            },
+            siblings: vec![Sibling {
+                key: "p".to_owned(),
+                reserve: Reserve::Primary,
+            }],
+            ..request("off", 2, &meter2)
+        })
+        .await
+        .unwrap();
+    assert_eq!(diag2.open(PLAN).await.tested, 1);
+    let (arrived, release) = primary.hold_article(&corpus.articles[3].message_id);
+    diag2.send(0, &corpus.articles[3].message_id, None).unwrap();
+    arrived.await.unwrap();
+    primary.delay_slot_release(Duration::from_secs(60));
+
+    let fb_before = fallback.body_commands();
+    client2
+        .body(&corpus.articles[4].message_id, Workload::Stream, None)
+        .await
+        .unwrap();
+    assert!(diag2.preempted());
+    assert_eq!(fallback.body_commands(), fb_before + 1);
+    assert!(
+        client2
+            .stats()
+            .into_iter()
+            .find(|s| s.key == "p")
+            .unwrap()
+            .paused
+            .is_none(),
+        "sibling entered recovery grace on preempted detached close"
+    );
+    let cleanup2 = tokio::time::timeout(Duration::from_secs(2), diag2.finish())
+        .await
+        .expect("preempted detached finish completes immediately");
+    assert!(cleanup2.preempted);
+    drop(release);
+    eventually("detached socket closed on server", || {
+        primary.open_connections() == 0
+    })
+    .await;
+    primary.release_slots();
+    eventually("slot released after preempted close", || {
+        primary.held_slots() == 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client2
+        .body(&corpus.articles[5].message_id, Workload::Stream, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        fallback.body_commands(),
+        fb_before + 1,
+        "sibling recovered on primary after preempted detached close"
+    );
+
+    // 3. Normal enabled target finish: closing an enabled target's sockets also arms
+    //    recovery grace on an enabled sibling sharing the account.
+    let client3 = Arc::new(Client::new([
+        provider("s", login_setup(&primary, 1, 2), &downloads),
+        Provider {
+            priority: 1,
+            ..provider("t", login_setup(&primary, 1, 2), &downloads)
+        },
+        Provider {
+            priority: 2,
+            ..provider("f", setup(&fallback, 2, 2), &downloads)
+        },
+    ]));
+    drop(client2);
+    eventually("client2 closed", || primary.open_connections() == 0).await;
+    primary.release_slots();
+    eventually("no held slots before enabled sibling check", || {
+        primary.held_slots() == 0
+    })
+    .await;
+
+    let meter3 = Arc::new(Usage::default());
+    let mut diag3 = client3
+        .diagnose(DiagnosticRequest {
+            target: DiagnosticTarget::Enabled {
+                key: "t".to_owned(),
+                reserve: Reserve::Fallback,
+            },
+            siblings: vec![Sibling {
+                key: "s".to_owned(),
+                reserve: Reserve::Primary,
+            }],
+            ..request("t", 2, &meter3)
+        })
+        .await
+        .unwrap();
+    assert_eq!(diag3.open(PLAN).await.tested, 1);
+    diag3.send(0, &corpus.articles[0].message_id, None).unwrap();
+    assert!(next(&mut diag3).await.result.is_ok());
+    primary.delay_slot_release(Duration::from_secs(60));
+    let cleanup3 = diag3.finish().await;
+    assert_eq!((cleanup3.closed, cleanup3.verified), (1, 1), "{cleanup3:?}");
+    eventually("enabled target socket closed", || {
+        primary.open_connections() == 0
+    })
+    .await;
+
+    let fb_before = fallback.body_commands();
+    client3
+        .body(&corpus.articles[1].message_id, Workload::Stream, None)
+        .await
+        .unwrap();
+    assert_eq!(fallback.body_commands(), fb_before + 1);
+    assert!(
+        client3
+            .stats()
+            .into_iter()
+            .find(|s| s.key == "s")
+            .unwrap()
+            .paused
+            .is_none(),
+        "enabled sibling entered recovery grace after enabled target closed its socket"
+    );
+    primary.release_slots();
+    eventually("slot released after enabled close", || {
+        primary.held_slots() == 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client3
+        .body(&corpus.articles[2].message_id, Workload::Stream, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        fallback.body_commands(),
+        fb_before + 1,
+        "enabled sibling recovered on primary after enabled target closed"
+    );
+}
+
+#[tokio::test]
+async fn playback_spreads_to_lightly_loaded_draining_workers_once_reserved_sockets_fill() {
+    let corpus = Corpus::generate(1025, 16, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let downloads = Downloads::new(32);
+    let client = Arc::new(Client::new([provider(
+        "p",
+        setup(&server, 4, 4),
+        &downloads,
+    )]));
+    let meter = Arc::new(Usage::default());
+    let mut diagnostic = client.diagnose(request("p", 4, &meter)).await.unwrap();
+    let opening = diagnostic.open(PLAN).await;
+    assert_eq!((opening.reserved, opening.tested), (1, 3));
+
+    // Each tested worker owes exactly 1 held diagnostic reply (`load == 1`, indebted).
+    let ids: Vec<_> = corpus.articles.iter().map(|a| &a.message_id).collect();
+    let mut diag_releases = Vec::new();
+    for (worker, id) in ids.iter().take(3).enumerate() {
+        let (arrived, release) = server.hold_article(id);
+        diagnostic.send(worker, id, None).unwrap();
+        arrived.await.unwrap();
+        diag_releases.push(release);
+    }
+
+    // Hold the first playback read on the reserved socket, then send 2 more ordinary reads
+    // (total 3 on reserve: load 0->1->2->3; at load 2 vs indebted load 1, reserve still wins
+    // on tie-break).
+    let read = |id: &String| {
+        let (client, id) = (Arc::clone(&client), id.clone());
+        async move { client.body(&id, Workload::Stream, None).await }
+    };
+    let (head_arrived, head_release) = server.hold_article(ids[3]);
+    let mut reads = tokio::task::JoinSet::new();
+    reads.spawn(read(ids[3]));
+    head_arrived.await.unwrap();
+    assert!(diagnostic.preempted());
+    reads.spawn(read(ids[4]));
+    reads.spawn(read(ids[5]));
+    eventually("reserve holds first three ordinary reads", || {
+        client.stats()[0]
+            .connections
+            .iter()
+            .any(|c| c.requests == 3)
+    })
+    .await;
+
+    // A 4th ordinary read sees reserve at load 3 vs draining sockets at load 1 (effective 2),
+    // so it spreads to a draining worker instead of piling a 4th request onto the reserve.
+    reads.spawn(read(ids[6]));
+    eventually(
+        "fourth ordinary read spreads onto a draining worker",
+        || {
+            let loads: Vec<usize> = client.stats()[0]
+                .connections
+                .iter()
+                .map(|c| c.requests)
+                .collect();
+            loads.contains(&3) && loads.contains(&2)
+        },
+    )
+    .await;
+
+    // Meanwhile a fresh hedge still skips indebted workers and picks the reserved socket.
+    let hedge = ids[7].clone();
+    reads.spawn({
+        let client = Arc::clone(&client);
+        async move {
+            client
+                .provider_hedge_with(&hedge, None, None, None, None)
+                .await
+        }
+    });
+    eventually(
+        "fresh hedge skips indebted workers and pipelines on reserve",
+        || {
+            client.stats()[0]
+                .connections
+                .iter()
+                .any(|c| c.requests == 4)
+        },
+    )
+    .await;
+
+    head_release.send(()).unwrap();
+    for release in diag_releases {
+        release.send(()).unwrap();
+    }
+    while let Some(result) = tokio::time::timeout(Duration::from_secs(2), reads.join_next())
+        .await
+        .expect("all playback reads complete")
+    {
+        result.unwrap().unwrap();
+    }
+    let cleanup = diagnostic.finish().await;
+    assert!(cleanup.preempted);
+    assert_eq!(downloads.available_permits(), 32);
+}
+
+#[tokio::test]
+async fn rebalance_keeps_prewarmed_sockets_as_the_playback_reserve() {
+    let corpus = Corpus::generate(1025, 4, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let downloads = Downloads::new(64);
+    let client = Arc::new(Client::new([provider(
+        "p",
+        setup(&server, 8, 2),
+        &downloads,
+    )]));
+    client.prewarm(2).await;
+    eventually("two prewarmed sockets", || server.open_connections() == 2).await;
+    let warm_ids: Vec<u32> = client.stats()[0].connections.iter().map(|c| c.id).collect();
+    assert_eq!(warm_ids.len(), 2);
+
+    let meter = Arc::new(Usage::default());
+    let mut diagnostic = client.diagnose(request("p", 2, &meter)).await.unwrap();
+    let opening = diagnostic.open(PLAN).await;
+    assert_eq!(
+        (opening.reused, opening.reserved, opening.tested),
+        (2, 2, 6)
+    );
+    let cohort_ids = diagnostic.connections();
+    let reserve_ids: Vec<u32> = client.stats()[0].connections.iter().map(|c| c.id).collect();
+    assert_eq!(reserve_ids.len(), 2);
+    for id in &warm_ids {
+        assert!(
+            reserve_ids.contains(id),
+            "prewarmed socket {id} should stay in playback reserve {reserve_ids:?}, not cohort {cohort_ids:?}"
+        );
+        assert!(!cohort_ids.contains(id));
+    }
     assert!(diagnostic.finish().await.is_clean());
 }

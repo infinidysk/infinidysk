@@ -485,6 +485,8 @@ pub(crate) struct Link {
     /// Production work waits behind those replies, so they pay the download limit in
     /// turn instead of yielding to other readers.
     wanted: AtomicBool,
+    /// Wakes a yielding reader waiting in [`Bandwidth::take`] when `wanted` is set.
+    promoted: Notify,
     /// Wire silence of diagnostic reads, from [`watch`](Self::watch) on.
     quiet: Mutex<Quiet>,
 }
@@ -529,6 +531,7 @@ impl Link {
             leaving: Notify::new(),
             diagnostic: AtomicBool::new(false),
             wanted: AtomicBool::new(false),
+            promoted: Notify::new(),
             quiet: Mutex::default(),
         }
     }
@@ -585,6 +588,7 @@ impl Link {
     /// download limit to other readers. Until the connection counts for another owner.
     pub(crate) fn want(&self) {
         self.wanted.store(true, Ordering::Relaxed);
+        self.promoted.notify_waiters();
     }
 
     /// Bytes of an abandoned diagnostic reply that no production work waits behind
@@ -905,6 +909,11 @@ impl Endpoint {
     pub fn with_bandwidth(mut self, bandwidth: Arc<Bandwidth>) -> Self {
         self.bandwidth = Some(bandwidth);
         self
+    }
+
+    /// Whether this endpoint currently enforces a download speed limit.
+    pub(crate) fn is_bandwidth_limited(&self) -> bool {
+        self.bandwidth.as_deref().is_some_and(Bandwidth::is_limited)
     }
 
     /// `timeout` bounds the whole connect and login, and every later single read or
@@ -1615,7 +1624,7 @@ impl Connection {
                     Lane::Normal
                 }
             };
-            bandwidth.take(unpaid, lane).await;
+            bandwidth.take(unpaid, lane, Some(&link.promoted)).await;
             let now = now_ns();
             if let Some(wait) = &wait {
                 wait.progressed(now);

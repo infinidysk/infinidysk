@@ -190,6 +190,9 @@ struct Recovery {
 
 /// Grace after a diagnostic closes sockets, while the provider may still count them.
 pub(crate) const RECOVERY_GRACE: Duration = Duration::from_secs(5);
+/// Longest time an enabled production worker drains abandoned diagnostic replies after
+/// handover before closing its socket so permits and background work stay bounded.
+const HANDOVER_DRAIN: Duration = Duration::from_secs(5);
 /// Delays between recovery connects after a refusal; the last repeats.
 const RECOVERY_STEPS: [Duration; 3] = [
     Duration::from_millis(250),
@@ -294,6 +297,26 @@ impl State {
     fn recovery_blocks(&self, now: Instant) -> bool {
         self.recovery
             .is_some_and(|r| now < r.until && r.slots > 0 && r.blocks(now))
+    }
+
+    fn begin_recovery(&mut self, slots: usize, now: Instant) {
+        if slots == 0 {
+            return;
+        }
+        if let Some(recovery) = self.recovery(now) {
+            recovery.until = recovery.until.max(now + RECOVERY_GRACE);
+            recovery.slots = recovery.slots.saturating_add(slots);
+        } else {
+            self.recovery = Some(Recovery {
+                until: now + RECOVERY_GRACE,
+                slots,
+                refused: false,
+                refused_at: now,
+                next_at: now,
+                attempts: 0,
+                probing: None,
+            });
+        }
     }
 
     /// A pause ended and its probe is not yet sent.
@@ -661,6 +684,10 @@ pub(crate) struct Diag {
     pub(crate) done: mpsc::UnboundedSender<Completion>,
     /// Cancelled when the lease ends: the reply is then drained like an abandoned one.
     pub(crate) left: CancellationToken,
+    /// Enabled pools on this account to place in recovery if this worker cuts its socket.
+    pub(crate) recovery: Arc<[RecoveryHandle]>,
+    /// Set once a detached lease's end path has armed recovery for its open sockets.
+    pub(crate) detached_armed: Arc<AtomicBool>,
     /// The command reached the connection's write buffer.
     sent: bool,
     head: Option<Instant>,
@@ -671,6 +698,7 @@ pub(crate) struct Diag {
 }
 
 impl Diag {
+    #[allow(clippy::too_many_arguments)] // Diagnostic context, constructed in one place.
     pub(crate) fn new(
         worker: usize,
         sequence: u64,
@@ -679,6 +707,8 @@ impl Diag {
         uncapped: bool,
         done: mpsc::UnboundedSender<Completion>,
         left: CancellationToken,
+        recovery: Arc<[RecoveryHandle]>,
+        detached_armed: Arc<AtomicBool>,
     ) -> Self {
         Self {
             worker,
@@ -688,6 +718,8 @@ impl Diag {
             uncapped,
             done,
             left,
+            recovery,
+            detached_armed,
             sent: false,
             head: None,
             status_wait: None,
@@ -1280,7 +1312,7 @@ impl Pool {
     /// Opens connections concurrently until `connections` (capped at the limit) are open
     /// or connecting. Best effort: failures are left to the next request.
     pub async fn prewarm(&self, connections: usize) {
-        let reserved = {
+        let slots = {
             let mut state = self.lock();
             if state.closing || state.dial_hold {
                 return;
@@ -1297,13 +1329,12 @@ impl Pool {
                 let want = connections.min(self.limit(&state)).saturating_sub(open);
                 state.take_dials(want, Instant::now())
             };
-            state.reserve(reserved);
+            let slots = self.reserve_slots(&mut state, reserved, probe);
             drop(state);
-            (reserved, probe)
+            slots
         };
-        let (reserved, probe) = reserved;
         // Dropping a new connection's load leaves it idle in the pool.
-        join_all((0..reserved).map(|i| self.open(self.slot(probe.filter(|_| i == 0)), None))).await;
+        join_all(slots.into_iter().map(|slot| self.open(slot, None))).await;
     }
 
     /// Ends every connection now, abandoning the requests on them.
@@ -1372,11 +1403,15 @@ impl Pool {
     /// pause when it works. Joins a probe or retry already running rather than send
     /// another. `Ok` once a connection is open; else why none could be.
     pub async fn retry(&self) -> Result<(), Arc<str>> {
+        enum Action {
+            Dial(Slot),
+            Wait(Option<tokio::time::Instant>),
+        }
         let mut joined = false;
         loop {
             let mut changed = pin!(self.changed.notified());
             changed.as_mut().enable();
-            let probe = {
+            let action = {
                 let mut state = self.lock();
                 if state.closing || self.retired.is_cancelled() {
                     return Err("The provider settings changed; try again.".into());
@@ -1385,40 +1420,69 @@ impl Pool {
                 if !state.workers.is_empty() {
                     return Ok(());
                 }
-                let probing = state.pause.as_ref().is_some_and(|p| p.probing.is_some());
+                let now = Instant::now();
+                let recovery = state.recovery(now).copied();
+                let probing = state.pause.as_ref().is_some_and(|p| p.probing.is_some())
+                    || recovery.is_some_and(|r| r.probing.is_some());
                 let busy =
                     probing || state.retrying > 0 || state.slots >= self.config.max_connections;
                 if joined && !busy {
                     // The probe this joined ended without opening a connection.
-                    return Err(state
-                        .connect_error
-                        .clone()
-                        .unwrap_or_else(|| "The provider could not be reached.".into()));
+                    return Err(state.connect_error.clone().unwrap_or_else(|| {
+                        if recovery.is_some_and(|r| r.refused) {
+                            "The provider is still releasing a closed connection; try again shortly."
+                                .into()
+                        } else {
+                            "The provider could not be reached.".into()
+                        }
+                    }));
                 }
                 if busy {
                     joined = true;
-                    None
+                    Action::Wait(None)
+                } else if state.dial_hold {
+                    Action::Wait(None)
+                } else if let Some(wait_until) = recovery
+                    .filter(|r| r.refused && now < r.next_at)
+                    .map(|r| r.next_at.min(r.until))
+                {
+                    let left = wait_until.saturating_duration_since(now);
+                    Action::Wait(Some(tokio::time::Instant::now() + left))
                 } else {
-                    let now = Instant::now();
                     if let Some(pause) = &mut state.pause {
                         pause.until = pause.until.min(now);
                     }
                     let (reserved, probe) = state.take_dials(1, now);
-                    state.reserve(reserved);
-                    state.retrying += 1;
-                    drop(state);
-                    Some(probe)
+                    if reserved == 0 {
+                        Action::Wait(None)
+                    } else {
+                        let slot = self.reserve_slot(&mut state, probe);
+                        state.retrying += 1;
+                        drop(state);
+                        Action::Dial(slot)
+                    }
                 }
             };
-            let Some(probe) = probe else {
-                tokio::select! {
-                    () = changed => {},
-                    () = self.retired.cancelled() => {},
+            let slot = match action {
+                Action::Dial(slot) => slot,
+                Action::Wait(Some(until)) => {
+                    tokio::select! {
+                        () = changed => {},
+                        () = self.retired.cancelled() => {},
+                        () = tokio::time::sleep_until(until) => {},
+                    }
+                    continue;
                 }
-                continue;
+                Action::Wait(None) => {
+                    tokio::select! {
+                        () = changed => {},
+                        () = self.retired.cancelled() => {},
+                    }
+                    continue;
+                }
             };
             let _retrying = Retrying(self);
-            return match self.open(self.slot(probe), None).await {
+            return match self.open(slot, None).await {
                 Ok(Some(_)) => Ok(()),
                 Ok(None) => Err(self
                     .connect_error()
@@ -2225,7 +2289,8 @@ impl Pool {
                 let open = state.slots;
                 let limit = self.limit(&state);
                 let held = state.held(open);
-                let dial = state.may_dial(Instant::now());
+                let dial_now = Instant::now();
+                let dial = state.may_dial(dial_now);
                 let idle_count = state
                     .workers
                     .iter()
@@ -2262,6 +2327,10 @@ impl Pool {
                         });
                 let start = state.next_pick;
                 let pick_now = infinidysk_core::wait::now_ns();
+                // Fresh hedges and download-limited playback never pick an indebted socket
+                // ahead of a clean one: promoting an indebted socket under a cap would
+                // spend shared download bandwidth draining abandoned diagnostic replies.
+                let avoid_indebted = is_fresh || self.endpoint.is_bandwidth_limited();
                 let best = state
                     .workers
                     .iter()
@@ -2272,8 +2341,12 @@ impl Pool {
                         let avoided = avoid_connection == Some(w.link.id);
                         let stalled = w.link.is_suspected_stalled_at(pick_now, stall_age);
                         // Still reading replies of an ended diagnostic: production work
-                        // would wait unsent until they are read. Last among healthy ones.
+                        // would wait unsent behind those replies until the owner switch
+                        // flushes. Uncapped ordinary requests add one extra queued reply
+                        // for that barrier and break ties against indebted sockets so
+                        // work spreads once reserved sockets fill up.
                         let indebted = owes_diagnostic(w);
+                        let effective_load = load.saturating_add(usize::from(indebted));
                         let yield_idle = reserve_for_fresh && load == 0;
                         // Prefer the lowest-index healthy idle socket (matching v2.1.0) so
                         // low-concurrency bursts reuse warm TCP congestion windows under
@@ -2284,7 +2357,15 @@ impl Pool {
                         } else {
                             (i + n - (start % n)) % n
                         };
-                        (avoided, stalled, indebted, yield_idle, load, tie)
+                        (
+                            avoided,
+                            stalled,
+                            avoid_indebted && indebted,
+                            yield_idle,
+                            effective_load,
+                            indebted,
+                            tie,
+                        )
                     });
                 let reserved = match best {
                     // Spread before pipelining: providers cap bandwidth per connection,
@@ -2335,9 +2416,8 @@ impl Pool {
                         });
                     }
                     _ if spare => {
-                        let (reserved, probe) = state.take_dials(1, Instant::now());
-                        state.reserve(reserved);
-                        Some(probe)
+                        let (reserved, probe) = state.take_dials(1, dial_now);
+                        (reserved > 0).then(|| self.reserve_slot(&mut state, probe))
                     }
                     // A fresh hedge with no healthy fallback socket fails over to the
                     // next provider instead of holding a permit here: once its fallback
@@ -2377,7 +2457,7 @@ impl Pool {
             if rerun {
                 continue;
             }
-            if let Some(probe) = reserved {
+            if let Some(slot) = reserved {
                 if let Some(demand) = budget.demand {
                     demand.mark_connected();
                 }
@@ -2390,7 +2470,7 @@ impl Pool {
                 // Always keep the endpoint's own timeout on the handshake itself so a
                 // superseded reader deadline can never expire a healthy cold connect and
                 // trip the provider's circuit breaker.
-                let mut open = Box::pin(self.open(self.slot(probe), None));
+                let mut open = Box::pin(self.open(slot, None));
                 let opened = if patient {
                     let patience = now + STREAM_CONNECT_WAIT.min(self.endpoint.timeout() / 2);
                     // Each timer re-reads the deadline of the current blocking interval,
@@ -2835,8 +2915,21 @@ impl Pool {
         }
     }
 
-    /// Reserves nothing itself: the caller already counted the slot in `connecting`.
-    /// A `probe` slot was taken by [`State::take_dials`] after a pause.
+    /// Reserves one connecting slot and returns its [`Slot`] guard, so a connecting
+    /// slot cannot be created without matching `slots` and `connecting` counts.
+    fn reserve_slot(&self, state: &mut State, probe: Option<u64>) -> Slot {
+        state.reserve(1);
+        self.slot(probe)
+    }
+
+    /// Reserves `count` connecting slots, giving `probe` to the first one.
+    fn reserve_slots(&self, state: &mut State, count: usize, probe: Option<u64>) -> Vec<Slot> {
+        (0..count)
+            .map(|i| self.reserve_slot(state, probe.filter(|_| i == 0)))
+            .collect()
+    }
+
+    /// Reserves nothing itself: callers must go through [`reserve_slot`](Self::reserve_slot).
     fn slot(&self, probe: Option<u64>) -> Slot {
         Slot {
             state: Arc::clone(&self.state),
@@ -2947,7 +3040,7 @@ impl Pool {
         uncapped: bool,
     ) -> Result<Option<impl Future<Output = Result<u32, DialFailure>> + Send + 'static>, DialFailure>
     {
-        {
+        let mut slot = {
             let mut state = self.lock();
             if state.closing || dials.is_cancelled() {
                 return Err(DialFailure {
@@ -2971,10 +3064,11 @@ impl Pool {
             if state.slots >= self.config.max_connections {
                 return Ok(None);
             }
-            state.reserve(1);
-        }
+            let slot = self.reserve_slot(&mut state, None);
+            drop(state);
+            slot
+        };
         let (report, failed) = oneshot::channel();
-        let mut slot = self.slot(None);
         slot.lease = Some((lease, dials.clone()));
         slot.meter = Some((Arc::clone(meter), uncapped));
         slot.report = Some(report);
@@ -3011,7 +3105,7 @@ impl Pool {
             let Some(index) = state
                 .lent
                 .iter()
-                .rposition(|w| w.lease == lease && w.load.load(Ordering::Relaxed) == 0)
+                .position(|w| w.lease == lease && w.load.load(Ordering::Relaxed) == 0)
             else {
                 break;
             };
@@ -3093,21 +3187,15 @@ impl Pool {
     /// The provider may still count `slots` sockets just closed for a diagnostic; see
     /// [`Recovery`].
     pub(crate) fn begin_recovery(&self, slots: usize) {
-        if slots == 0 {
-            return;
+        self.lock().begin_recovery(slots, Instant::now());
+    }
+
+    /// A lightweight handle for arming [`Recovery`] on this pool from a diagnostic lease.
+    pub(crate) fn recovery_handle(&self) -> RecoveryHandle {
+        RecoveryHandle {
+            state: Arc::clone(&self.state),
+            retired: self.retired.clone(),
         }
-        let now = Instant::now();
-        let mut state = self.lock();
-        let slots = state.recovery(now).map_or(0, |r| r.slots) + slots;
-        state.recovery = Some(Recovery {
-            until: now + RECOVERY_GRACE,
-            slots,
-            refused: false,
-            refused_at: now,
-            next_at: now,
-            attempts: 0,
-            probing: None,
-        });
     }
 
     /// Permits for one diagnostic request of `size`, never queueing behind or
@@ -3262,6 +3350,36 @@ impl PoolHandle {
     }
 }
 
+/// Arms [`Recovery`] grace on one enabled pool when a diagnostic closes sockets on
+/// its account.
+#[derive(Clone)]
+pub(crate) struct RecoveryHandle {
+    state: Arc<Mutex<State>>,
+    retired: CancellationToken,
+}
+
+impl RecoveryHandle {
+    pub(crate) fn begin(&self, slots: usize) {
+        if slots == 0 || self.retired.is_cancelled() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !state.closing {
+            state.begin_recovery(slots, Instant::now());
+        }
+    }
+}
+
+/// Arms [`Recovery`] grace on every enabled pool in `handles`.
+pub(crate) fn begin_recovery_all(handles: &[RecoveryHandle], slots: usize) {
+    if slots == 0 {
+        return;
+    }
+    for handle in handles {
+        handle.begin(slots);
+    }
+}
+
 /// The slots of one pool, seen after the pool is dropped. Every handshake and worker
 /// task holds the pool's state, so it lives exactly as long as some socket does.
 #[derive(Clone)]
@@ -3368,6 +3486,9 @@ impl Slot {
             recovery.refused = false;
             recovery.probing = None;
             recovery.attempts = 0;
+            if recovery.slots == 0 {
+                state.recovery = None;
+            }
         }
         let (tx, rx) = mpsc::channel(config.pipeline_depth);
         let load = Arc::new(AtomicUsize::new(0));
@@ -3393,7 +3514,10 @@ impl Slot {
             None
         };
         let (placed, placement) = watch::channel(placement);
-        let task = tokio::spawn(run(self, conn, rx, config, usage, host, owner, placement));
+        let detached = state.detached;
+        let task = tokio::spawn(run(
+            self, conn, rx, config, usage, host, owner, placement, detached,
+        ));
         state.failed_at = None;
         state.connect_error = None;
         state.connected = true;
@@ -3637,17 +3761,23 @@ async fn run(
     host: String,
     mut owner: Owner,
     mut placed: watch::Receiver<Attribution>,
+    detached: bool,
 ) {
     let mut in_flight = VecDeque::with_capacity(config.pipeline_depth);
     let mut parked: Option<Request> = None;
     // Until the pool drops the worker, and with it the placement's sender.
     let mut placing = true;
+    // Shared cutoff for all abandoned diagnostic replies on this worker after handover.
+    let mut handover_deadline: Option<tokio::time::Instant> = None;
     loop {
         if in_flight.is_empty() {
             let request = if let Some(request) = parked.take() {
                 request
             } else {
                 settle(&mut conn, &mut owner, &mut placed).await;
+                if owner.is_none() {
+                    handover_deadline = None;
+                }
                 conn.link().set(Phase::Idle);
                 let mut received = None;
                 let idle = tokio::select! {
@@ -3715,6 +3845,7 @@ async fn run(
                 )
                 .await;
                 owner = next;
+                handover_deadline = None;
             }
             enqueue(&mut conn, &mut in_flight, request);
         }
@@ -3753,7 +3884,7 @@ async fn run(
         let before = conn.consumed();
         let head = diag.then(Instant::now);
         let mut reply_wait = None;
-        let result = {
+        let (result, cut) = {
             let (command, tag) = (&request.command, &request.tag);
             let read = async {
                 match command {
@@ -3769,29 +3900,54 @@ async fn run(
             };
             let mut read = pin!(read);
             // A caller that leaves mid-read shortens the wait for a silent provider.
+            // Abandoned diagnostic replies on a detached pool close immediately so they
+            // never hold account slots or bandwidth; on an enabled pool they drain up to
+            // `HANDOVER_DRAIN` before closing so permits and background work stay bounded.
             match (request.reply.as_mut(), request.diag.as_ref()) {
-                _ if abandoned => read.await,
-                (Some(reply), _) => tokio::select! {
-                    biased;
-                    result = &mut read => result,
-                    () = reply.closed() => {
-                        link.leave();
-                        read.await
+                (_, Some(_)) if abandoned && detached => (Err(Error::Closed), true),
+                (_, Some(_)) if abandoned => {
+                    let deadline = *handover_deadline
+                        .get_or_insert_with(|| tokio::time::Instant::now() + HANDOVER_DRAIN);
+                    match tokio::time::timeout_at(deadline, &mut read).await {
+                        Ok(result) => (result, false),
+                        Err(_) => (Err(Error::Closed), true),
                     }
-                },
-                (None, Some(diag)) => tokio::select! {
-                    biased;
-                    result = &mut read => result,
-                    () = diag.left.cancelled() => {
-                        link.leave();
-                        read.await
+                }
+                _ if abandoned => (read.await, false),
+                (Some(reply), _) => (
+                    tokio::select! {
+                        biased;
+                        result = &mut read => result,
+                        () = reply.closed() => {
+                            link.leave();
+                            read.await
+                        }
+                    },
+                    false,
+                ),
+                (None, Some(diag)) => {
+                    let left = tokio::select! {
+                        biased;
+                        result = &mut read => Ok(result),
+                        () = diag.left.cancelled() => Err(()),
+                        () = diag.done.closed() => Err(()),
+                    };
+                    match left {
+                        Ok(result) => (result, false),
+                        Err(()) if detached => (Err(Error::Closed), true),
+                        Err(()) => {
+                            link.leave();
+                            let deadline = *handover_deadline.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + HANDOVER_DRAIN
+                            });
+                            match tokio::time::timeout_at(deadline, &mut read).await {
+                                Ok(result) => (result, false),
+                                Err(_) => (Err(Error::Closed), true),
+                            }
+                        }
                     }
-                    () = diag.done.closed() => {
-                        link.leave();
-                        read.await
-                    }
-                },
-                (None, None) => read.await,
+                }
+                (None, None) => (read.await, false),
             }
         };
         let drain_cut = conn.served();
@@ -3803,6 +3959,19 @@ async fn run(
             diag.head = head;
             diag.body_wait = timing.body_wait;
             diag.wire_bytes = conn.consumed() - before;
+        }
+        if cut {
+            if let Some(diag) = request.diag.as_ref()
+                && (!detached || !diag.detached_armed.load(Ordering::Acquire))
+            {
+                begin_recovery_all(&diag.recovery, 1);
+            }
+            // Close the socket, finish TLS buffer accounting and free the slot before
+            // delivering completions so the meter and occupied counts are settled.
+            drop(conn);
+            drop(slot);
+            request.answer(Err(Error::Closed), timing.decode, reply_wait, false);
+            return;
         }
         let reusable = result
             .as_ref()
@@ -6024,5 +6193,164 @@ mod tests {
         assert!(state.may_dial(expired));
         assert_eq!(state.take_dials(4, expired), (4, None));
         assert!(state.recovery.is_none());
+    }
+
+    #[tokio::test]
+    async fn retry_during_recovery_backoff_handles_refusal_cancellation_and_success() {
+        let corpus = infinidysk_testkit::Corpus::generate(1025, 1, 4096);
+        let id = corpus.articles[0].message_id.clone();
+        let server = infinidysk_testkit::LoopbackServer::start_limited(corpus.articles, 1)
+            .await
+            .unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let lingering = Connection::connect(&endpoint).await.unwrap();
+        let pool = plain_pool(server.addr().port(), 2);
+        pool.begin_recovery(1);
+
+        // First replacement hits the lingering slot and enters recovery backoff.
+        assert!(matches!(
+            pool.body(&id).await,
+            Err(Error::ConnectionLimit { .. })
+        ));
+        assert!(pool.paused().is_none());
+        assert!(pool.blocked());
+
+        // 1. Refusal during backoff: respects recovery deadline, never underflows counters.
+        let started = Instant::now();
+        let refused = tokio::time::timeout(Duration::from_secs(2), pool.retry())
+            .await
+            .expect("retry completes after the recovery delay");
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(
+            started.elapsed() >= RECOVERY_STEPS[0].saturating_sub(Duration::from_millis(25)),
+            "respected the recovery backoff: {:?}",
+            started.elapsed()
+        );
+        {
+            let state = pool.lock();
+            let counts = (state.slots, state.connecting, state.retrying);
+            let probing = state.recovery.and_then(|r| r.probing);
+            drop(state);
+            assert_eq!(counts, (0, 0, 0));
+            assert!(probing.is_none());
+        }
+
+        // 2. Cancellation during backoff leaves counters intact and unblocks the next login.
+        let cancelled = tokio::time::timeout(Duration::from_millis(50), pool.retry()).await;
+        assert!(cancelled.is_err(), "still waiting on the second step");
+        {
+            let state = pool.lock();
+            let counts = (state.slots, state.connecting, state.retrying);
+            let probing = state.recovery.and_then(|r| r.probing);
+            drop(state);
+            assert_eq!(counts, (0, 0, 0));
+            assert!(probing.is_none());
+        }
+
+        // 3. Success once the lingering slot is released before the backoff expires.
+        lingering.quit_verified().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), pool.retry())
+            .await
+            .expect("retry succeeds once the slot frees")
+            .unwrap();
+        {
+            let state = pool.lock();
+            let counts = (state.slots, state.connecting, state.retrying);
+            let live = state.live();
+            let recovery = state.recovery;
+            drop(state);
+            assert_eq!(counts, (1, 0, 0));
+            assert_eq!(live, 1);
+            assert!(recovery.is_none(), "recovery cleared on replacement");
+        }
+        pool.body(&id).await.unwrap();
+        pool.abort();
+    }
+
+    #[tokio::test]
+    async fn retry_joins_an_in_flight_recovery_probe_and_cancels_cleanly_mid_dial() {
+        let corpus = infinidysk_testkit::Corpus::generate(1025, 1, 4096);
+        let id = corpus.articles[0].message_id.clone();
+        let server = infinidysk_testkit::LoopbackServer::start_limited(corpus.articles, 1)
+            .await
+            .unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            crate::TlsMode::Plain,
+            Some(crate::Credentials {
+                username: "user".into(),
+                password: "secret".into(),
+            }),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let lingering = Connection::connect(&endpoint).await.unwrap();
+        let pool = Arc::new(login_pool(server.addr().port(), 2));
+        pool.begin_recovery(1);
+        assert!(matches!(
+            pool.body(&id).await,
+            Err(Error::ConnectionLimit { .. })
+        ));
+        lingering.quit_verified().await.unwrap();
+
+        // Hold the recovery probe mid-login, then cancel it; counters and probe flag clear.
+        let (arrived, release) = server.hold_login();
+        let probe_pool = Arc::clone(&pool);
+        let mut probe_task = tokio::spawn(async move { probe_pool.retry().await });
+        tokio::time::timeout(Duration::from_secs(2), arrived)
+            .await
+            .unwrap()
+            .unwrap();
+        // A second retry joins the in-flight probe instead of dialing another slot.
+        let join_pool = Arc::clone(&pool);
+        let mut joiner = tokio::spawn(async move { join_pool.retry().await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut joiner)
+                .await
+                .is_err(),
+            "joiner waits for the in-flight recovery probe"
+        );
+        {
+            let state = pool.lock();
+            let counts = (state.slots, state.connecting, state.retrying);
+            let probing = state.recovery.and_then(|r| r.probing);
+            drop(state);
+            assert_eq!(counts, (1, 1, 1));
+            assert!(probing.is_some());
+        }
+        // Cancel the first retry while the login is held; joiner sees it end and takes over
+        // or returns once the slot drops. Drop the held server login so the next try works.
+        probe_task.abort();
+        let _ = (&mut probe_task).await;
+        drop(release);
+        let joined = tokio::time::timeout(Duration::from_secs(2), joiner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(joined.is_err(), "the aborted probe opened no connection");
+        {
+            let state = pool.lock();
+            let counts = (state.slots, state.connecting, state.retrying);
+            let probing = state.recovery.and_then(|r| r.probing);
+            drop(state);
+            assert_eq!(counts, (0, 0, 0));
+            assert!(probing.is_none());
+        }
+
+        // Next permitted login succeeds cleanly.
+        tokio::time::timeout(Duration::from_secs(2), pool.retry())
+            .await
+            .unwrap()
+            .unwrap();
+        pool.body(&id).await.unwrap();
+        pool.abort();
     }
 }
