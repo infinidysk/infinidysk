@@ -2986,7 +2986,7 @@ async fn replacements_of_one_episode_stop_at_the_cap_even_after_a_good_successor
     );
     assert_eq!(
         check.message.as_deref(),
-        Some("The replacement /content/tv/next/next.mkv passed its sampled health check")
+        Some("Replacement passed its sampled health check: /content/tv/next/next.mkv")
     );
     // A retried webhook delivery writes nothing twice.
     let rows = db.item_checks(broken.id, 50).await.unwrap().len();
@@ -4159,7 +4159,7 @@ async fn outlasted_wait(late: bool) {
         !calls.iter().any(|c| c.starts_with("DELETE ")),
         "a file the Arr replaced asks for nothing: {calls:?}"
     );
-    let passed = "The replacement /content/new.mkv passed its sampled health check";
+    let passed = "Replacement passed its sampled health check: /content/new.mkv";
     if !late {
         assert!(db.replacement_linked(item.id).await.unwrap(), "{calls:?}");
         let latest = db.item_checks(item.id, 1).await.unwrap().remove(0);
@@ -4376,7 +4376,7 @@ async fn a_linked_replacement_reports_before_the_replaced_file_is_deleted() {
         messages,
         [
             "sonarr imported a replacement",
-            "The replacement /content/new.mkv passed its sampled health check"
+            "Replacement passed its sampled health check: /content/new.mkv"
         ]
     );
 }
