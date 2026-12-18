@@ -550,7 +550,10 @@ async fn discovery_uses_the_index_before_downloading_recovery_volumes() {
     )
     .await
     .unwrap();
-    assert!(!reader.sets().is_empty());
+    assert_eq!(
+        reader.sets(),
+        [infinidysk_par2::read(INDEX).set_id.unwrap()]
+    );
     assert!(parity.stopped_early());
 }
 
