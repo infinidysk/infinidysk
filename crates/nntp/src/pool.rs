@@ -527,6 +527,9 @@ impl State {
     /// decides.
     fn take_dials(&mut self, want: usize, now: Instant) -> (usize, Option<u64>) {
         let id = self.probes + 1;
+        // An ordinary pause set in the same burst also holds recovery connects; once
+        // both allow one, the pause's probe goes alone and decides.
+        let paused = self.pause.is_some();
         if want > 0
             && let Some(recovery) = self.recovery(now)
             && recovery.refused
@@ -534,9 +537,11 @@ impl State {
             if recovery.blocks(now) {
                 return (0, None);
             }
-            recovery.probing = Some(id);
-            self.probes = id;
-            return (1, Some(id));
+            if !paused {
+                recovery.probing = Some(id);
+                self.probes = id;
+                return (1, Some(id));
+            }
         }
         match &mut self.pause {
             _ if want == 0 => (0, None),
@@ -6661,6 +6666,38 @@ mod tests {
         assert!(state.may_dial(expired));
         assert_eq!(state.take_dials(4, expired), (4, None));
         assert!(state.recovery.is_none());
+    }
+
+    #[test]
+    fn a_recovery_connect_waits_for_a_login_pause_of_the_same_burst() {
+        let now = Instant::now();
+        let mut state = State {
+            recovery: Some(Recovery {
+                until: now + RECOVERY_GRACE,
+                slots: 2,
+                refused: true,
+                refused_at: now,
+                next_at: now + RECOVERY_STEPS[0],
+                attempts: 1,
+                probing: None,
+            }),
+            ..State::default()
+        };
+        // The last connect of the burst was refused its login.
+        state.pause(PauseKind::Login, "no", now, now);
+        let later = now + RECOVERY_STEPS[0];
+        assert!(!state.may_dial(later));
+        assert_eq!(
+            state.take_dials(4, later),
+            (0, None),
+            "the login pause holds"
+        );
+
+        // Once the pause ends, its probe goes alone.
+        let due = now + LOGIN_PAUSE;
+        assert_eq!(state.take_dials(4, due), (1, Some(1)));
+        assert!(state.pause.as_ref().is_some_and(|p| p.probing == Some(1)));
+        assert_eq!(state.take_dials(4, due), (0, None));
     }
 
     #[tokio::test]
