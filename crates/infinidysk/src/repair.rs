@@ -86,6 +86,8 @@ pub struct Repairs {
     poll_gate: tokio::sync::Mutex<()>,
     /// The bucket connection; does nothing without the `par2-bucket` experiment.
     bucket: Arc<bucket::Runtime>,
+    /// One optional batch at a time, including the one being assembled.
+    capture_slot: Arc<Semaphore>,
 }
 
 /// Install once per client; publishers must retain this same service/store owner.
@@ -138,6 +140,7 @@ fn install_with(
         #[cfg(test)]
         poll_gate: tokio::sync::Mutex::new(()),
         bucket,
+        capture_slot: Arc::new(Semaphore::new(1)),
     });
     client.set_repairs(Box::new({
         let repairs = Arc::clone(&repairs);

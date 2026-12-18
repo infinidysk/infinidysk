@@ -32,7 +32,7 @@ pub(super) const MEMORY_BYTES: usize = 256_000_000;
 /// Fixed framing reserve covering worker tasks, DB handles, and small per-job structures
 /// beyond the measured parsed NZB and stored `FileMeta` heap bytes.
 const WORKER_RESERVE_BYTES: usize = 8_000_000;
-const TRANSFER_BYTES: u64 = 100_000_000_000;
+pub(super) const TRANSFER_BYTES: u64 = 100_000_000_000;
 const TIMEOUT: Duration = Duration::from_hours(1);
 /// A job blocked by storage waits 1, 2, 4, 8 and 16 minutes, then every 30.
 const BLOCKED_MS: i64 = 60_000;
@@ -760,57 +760,52 @@ impl Repairs {
         let retained_bytes = progress.store_bytes;
         progress.phase("Checking original NZB");
         let phase = Arc::clone(&progress.phase);
-        let (nzb, reader, parity, nzb_bytes, mut limits) =
-            tokio::task::spawn_blocking(move || -> Result<_> {
-                let decoded = blob::decode_nzb_limited(&raw, 16_000_000).context(unavailable(
-                    "original NZB exceeds its allowance or is unreadable",
-                ))?;
-                let nzb =
-                    Arc::new(nzb::parse(&decoded).context(unavailable("original NZB is invalid"))?);
-                drop((raw, decoded));
-                // An oversized release fails before discovery reads any PAR2 article.
-                repair::check_release_size(&nzb).map_err(classify)?;
-                // Charge the live parsed NZB, stored `FileMeta`, and worker framing reserve.
-                let nzb_bytes = nzb_heap_bytes(&nzb);
-                let overhead = WORKER_RESERVE_BYTES
-                    .saturating_add(nzb_bytes)
-                    .saturating_add(meta_bytes);
-                let memory_bytes = total_memory.checked_sub(overhead).ok_or_else(|| {
-                    classify(repair::Error::Memory {
-                        required: overhead,
-                        available: total_memory,
-                    })
-                })?;
-                let limits = Limits {
-                    requests: 100_000,
-                    decoded_bytes,
-                    memory_bytes,
-                    comparisons: 10_000_000,
-                    retained_bytes,
-                };
-                // The current phase also appears in the saved stop reason.
-                *phase.lock().unwrap_or_else(PoisonError::into_inner) = "Discovering PAR2 files";
-                let (reader, parity, limits, _) = runtime
-                    .block_on(repair::discover_with_parity(
-                        &client_for_discovery,
-                        &nzb,
-                        limits,
-                        discovery_context,
-                        &stopped,
-                    ))
-                    .map_err(classify)?;
-                Ok((nzb, Arc::new(reader), Arc::new(parity), nzb_bytes, limits))
-            })
-            .await??;
+        let session = self.bucket_session();
+        let storage = self.db.clone();
+        let snapshot = source.clone();
+        let (nzb, found, nzb_bytes, archive) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let (nzb, nzb_bytes, limits) =
+                parse_release(raw, meta_bytes, total_memory, decoded_bytes, retained_bytes)?;
+            *phase.lock().unwrap_or_else(PoisonError::into_inner) = "Discovering PAR2 files";
+            let (found, archive) = runtime
+                .block_on(super::bucket::kept::discover(
+                    &storage,
+                    &client_for_discovery,
+                    session.as_deref(),
+                    &snapshot,
+                    &nzb,
+                    limits,
+                    discovery_context,
+                    &stopped,
+                ))
+                .map_err(classify)?;
+            Ok((nzb, found, nzb_bytes, archive))
+        })
+        .await??;
+        let reader = Arc::new(found.reader);
+        let parity = Arc::new(found.parity);
+        let mut limits = found.limits;
         let parity_bytes = parity.retained_bytes();
         context.parity = Some(parity);
         let mut hash_only = false;
         let mut pending = Vec::new();
         let mut article_hashes = std::collections::HashMap::new();
         let mut verified_sets = Vec::new();
-        for set in reader.sets() {
+        let sets = reader.sets();
+        let mut copies = context
+            .parity
+            .as_ref()
+            .filter(|p| !p.stopped_early())
+            .and_then(|_| archive.batch(&self.capture_slot, &sets));
+        for set in sets {
             progress.phase("Verifying source files and reconstructing damage");
-            let result = repair::execute(
+            let supplement = repair::Supplement {
+                recovery: archive.recovery(set),
+                capture: copies
+                    .as_ref()
+                    .and_then(|batch| batch.capture(archive.known(set))),
+            };
+            let result = repair::execute_with(
                 client,
                 Arc::clone(&nzb),
                 Arc::clone(&reader),
@@ -818,11 +813,19 @@ impl Repairs {
                 limits,
                 false,
                 context.clone(),
+                supplement,
                 cancel,
             )
             .await
             .map_err(classify)?;
             limits = result.remaining;
+            if let Some(captured) = result.captured
+                && let Some(batch) = copies.as_mut()
+            {
+                // The separately bounded writer owns the buffers from here. Optional
+                // copies cannot consume the next set's reconstruction allowance.
+                limits.memory_bytes += batch.push(captured);
+            }
             hash_only |= result
                 .sources
                 .iter()
@@ -991,6 +994,9 @@ impl Repairs {
             anyhow::ensure!(published, unavailable("source changed before publication"));
             progress.stored.fetch_add(stored_bytes, Ordering::Relaxed);
         }
+        // Only offer packets after every sibling checked out and publication succeeded.
+        // The writer checks ownership again, and never holds up the import.
+        super::bucket::kept::Batch::offer(copies, &self.db, &source, cancel);
         // The repair stands either way; Health then runs its next check at its scheduled
         // time. Waiting imports wake when the result is saved.
         if let Err(error) = self.db.wake_par2(source.nzb(), now_ms()).await {
@@ -1203,6 +1209,43 @@ impl Repairs {
     }
 }
 
+/// Parse and bound a release before either repair or optional collection spends
+/// provider quota. Called on a blocking thread.
+pub(super) fn parse_release(
+    raw: Vec<u8>,
+    meta_bytes: usize,
+    total_memory: usize,
+    decoded_bytes: u64,
+    retained_bytes: u64,
+) -> Result<(Arc<nzb::Nzb>, usize, Limits)> {
+    let decoded = blob::decode_nzb_limited(&raw, 16_000_000).context(unavailable(
+        "original NZB exceeds its allowance or is unreadable",
+    ))?;
+    let nzb = Arc::new(nzb::parse(&decoded).context(unavailable("original NZB is invalid"))?);
+    drop((raw, decoded));
+    // An oversized release fails before discovery reads any PAR2 article.
+    repair::check_release_size(&nzb).map_err(classify)?;
+    // Charge the live parsed NZB, stored `FileMeta`, and worker framing reserve.
+    let nzb_bytes = nzb_heap_bytes(&nzb);
+    let overhead = WORKER_RESERVE_BYTES
+        .saturating_add(nzb_bytes)
+        .saturating_add(meta_bytes);
+    let memory_bytes = total_memory.checked_sub(overhead).ok_or_else(|| {
+        classify(repair::Error::Memory {
+            required: overhead,
+            available: total_memory,
+        })
+    })?;
+    let limits = Limits {
+        requests: 100_000,
+        decoded_bytes,
+        memory_bytes,
+        comparisons: 10_000_000,
+        retained_bytes,
+    };
+    Ok((nzb, nzb_bytes, limits))
+}
+
 fn nzb_heap_bytes(nzb: &nzb::Nzb) -> usize {
     let mut total = nzb.files.capacity().saturating_mul(size_of::<nzb::File>());
     for file in &nzb.files {
@@ -1323,6 +1366,7 @@ pub(super) fn blocked(error: &anyhow::Error) -> Option<Blocked> {
 
 fn classify(error: repair::Error) -> anyhow::Error {
     match error {
+        repair::Error::Archive(_) => Blocked::Storage.into(),
         repair::Error::Source(_)
         | repair::Error::Changed(_)
         | repair::Error::Worker(_)

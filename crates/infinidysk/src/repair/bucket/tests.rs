@@ -26,6 +26,7 @@ mod archive;
 mod backup;
 mod copy;
 mod delivery;
+mod parity;
 mod read;
 
 const BUCKET: &str = "repairs";

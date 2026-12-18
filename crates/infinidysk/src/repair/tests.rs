@@ -14,6 +14,18 @@ use super::*;
 
 pub(super) const DATA: &[u8] = b"repaired article";
 
+/// The deterministic source bytes `tests/fixtures/repair.par2` and its volume protect:
+/// `a.bin` is 100,000 bytes, `b.bin` 8192.
+pub(super) fn posted(length: usize) -> Vec<u8> {
+    let mut data = (0..length)
+        .map(|i| ((i * 31 + i / 251) % 256).to_le_bytes()[0])
+        .collect::<Vec<_>>();
+    if length == 100_000 {
+        data[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
+    }
+    data
+}
+
 #[tokio::test]
 async fn invalid_descriptor_schedules_a_recheck_without_stopping_startup() {
     use sqlx::Connection as _;
@@ -269,15 +281,7 @@ async fn durable_worker_recovers_a_missing_article_and_upgrades_existing_proofs(
     use std::time::Duration;
     use tokio::sync::watch;
     let f = Fixture::new().await;
-    let data = |length: usize| {
-        let mut data = (0..length)
-            .map(|i| ((i * 31 + i / 251) % 256).to_le_bytes()[0])
-            .collect::<Vec<_>>();
-        if length == 100_000 {
-            data[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
-        }
-        data
-    };
+    let data = posted;
     let a = post("worker-a", "a.bin", &data(100_000), 7000);
     let b = post("worker-b", "b.bin", &data(8192), 3000);
     // Independent par2cmdline packets protect these deterministic source bytes.

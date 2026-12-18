@@ -346,6 +346,14 @@ impl Settings {
             );
             self.maintenance.window = d.maintenance.window;
         }
+        if self.maintenance.insufficient_budget() {
+            reset_warning(
+                "maintenance.recovery_download_mb",
+                &self.maintenance.recovery_download_mb,
+                &0,
+            );
+            self.maintenance.recovery_download_mb = 0;
+        }
         reset(
             "maintenance.backup.keep",
             &mut self.maintenance.backup.keep,
@@ -552,6 +560,15 @@ impl Settings {
             .collect();
         self.maintenance.scheduled.sort_unstable();
         self.maintenance.scheduled.dedup();
+        if self.maintenance.insufficient_budget() {
+            return Err(invalid(
+                "maintenance.recovery_download_mb",
+                format!(
+                    "Set a budget of at least {} MB or use 0 to turn off downloads.",
+                    maintenance::MIN_RECOVERY_MB
+                ),
+            ));
+        }
         check(
             "maintenance.backup.keep",
             "Copies to keep",
@@ -1822,6 +1839,29 @@ fn diff(value: Value, default: Option<&Value>) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_downloads_require_opt_in_and_room_for_one_provider_transfer() {
+        let mut settings = Settings::default();
+        assert!(
+            !settings
+                .maintenance
+                .scheduled
+                .contains(&MaintenanceJob::FetchRecoveryData)
+        );
+        assert_eq!(settings.maintenance.recovery_download_mb, 0);
+        settings.check_values().unwrap();
+        settings.maintenance.recovery_download_mb = 35;
+        assert!(matches!(
+            settings.check_values(),
+            Err(Error::Invalid {
+                path: "maintenance.recovery_download_mb",
+                ..
+            })
+        ));
+        settings.maintenance.recovery_download_mb = 36;
+        settings.check_values().unwrap();
+    }
 
     #[tokio::test]
     async fn mixed_mount_rejects_aliases_even_before_the_destination_exists() {

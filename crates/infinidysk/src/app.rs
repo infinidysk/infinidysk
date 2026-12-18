@@ -765,6 +765,9 @@ pub async fn serve_with(
         .await,
     );
     let maintenance = crate::maintenance::Maintenance::load(crate::maintenance::Parts {
+        repairs: Arc::clone(&repairs),
+        client: Arc::clone(&client),
+        health: Arc::clone(&health),
         db: db.clone(),
         vfs: Arc::clone(&vfs),
         handoff,
