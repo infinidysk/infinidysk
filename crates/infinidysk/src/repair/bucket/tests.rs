@@ -22,6 +22,7 @@ use super::*;
 use crate::config::{Par2Bucket, Secret};
 
 mod activation;
+mod archive;
 mod backup;
 mod copy;
 mod delivery;

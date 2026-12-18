@@ -27,6 +27,7 @@
 //! may be logged and shown as it is.
 
 pub mod api;
+pub(crate) mod archive;
 pub(crate) mod copy;
 pub mod detach;
 pub mod estimate;
