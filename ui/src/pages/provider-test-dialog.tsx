@@ -17,6 +17,7 @@ import {
   shownEstimate,
   shownRate,
   stopOnClose,
+  submittedBudget,
   timedPercent,
   type Track,
   type View,
@@ -362,7 +363,7 @@ function Draft({
     setChecked(true);
     if (!budgetValid || consentMissing || usedUp || starting) return;
     onStart({
-      budget_bytes: budgetBytes,
+      budget_bytes: submittedBudget(budgetBytes, remaining),
       allow_block: preview.block_consent_required && allowBlock,
       ignore_download_limit: limited && ignoreLimit,
       revision: preview.revision,

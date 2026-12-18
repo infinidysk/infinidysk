@@ -65,6 +65,14 @@ export function shownEstimate(preview: Preview, ignoreLimit: boolean): number | 
   return preview.estimate_bytes ?? null;
 }
 
+/**
+ * The budget to submit: the typed one, held to the remaining quota the dialog shows, so a quota that grew since then
+ * never raises it. The server holds it to the remaining quota at the start as well.
+ */
+export function submittedBudget(typed: number, remaining: number | null | undefined): number {
+  return remaining != null && remaining > 0 ? Math.min(typed, remaining) : typed;
+}
+
 /** The progress of the timed part in percent, or `undefined` before it starts. */
 export function timedPercent(sample: Schemas["Sample"] | null | undefined): number | undefined {
   if (!sample) return undefined;

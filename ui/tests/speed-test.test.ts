@@ -141,3 +141,10 @@ test("a stored speed shows counts only when it has them and they differ", () => 
     configured: 10,
   });
 });
+
+test("a start submits the typed budget, held to the remaining quota shown", () => {
+  assert.equal(s.submittedBudget(5e9, 2e9), 2e9);
+  assert.equal(s.submittedBudget(1e9, 2e9), 1e9);
+  assert.equal(s.submittedBudget(5e9, null), 5e9);
+  assert.equal(s.submittedBudget(5e9, undefined), 5e9);
+});
