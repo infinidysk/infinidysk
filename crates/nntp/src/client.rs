@@ -816,7 +816,7 @@ impl Client {
         let entry = providers.iter().find(|e| e.provider.key == key)?;
         let Ok(_open) = self.gate.try_read() else {
             return Some(Err(
-                "A speed test or tuning run is using the providers; try again when it ends.".into(),
+                "A speed test is using the providers. Try again when it ends.".into(),
             ));
         };
         let result = entry.provider.pool.retry().await;

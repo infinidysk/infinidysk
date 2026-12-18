@@ -20,7 +20,7 @@ use crate::config;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Why a check did not run: a speed test holds the providers. Same text as a refused retry.
-const BUSY: &str = "A speed test or tuning run is using the providers; try again when it ends.";
+const BUSY: &str = "A speed test is using the providers. Try again when it ends.";
 
 #[derive(Serialize, ToSchema)]
 pub struct ProviderCheck {
