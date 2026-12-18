@@ -75,6 +75,10 @@ Open `http://<host>:3000`, create the admin account, then add your providers. Do
 
 For headless installs, every setting can be configured with environment variables or secret files; see [Unattended deployment](https://www.infinidysk.com/v2/install/unattended/) and [Environment variables](https://www.infinidysk.com/v2/reference/environment/). Scripts can also use the [admin API](https://www.infinidysk.com/v2/reference/api/) (`/api/v1/openapi.json`, or set `INFINIDYSK_API_DOCS=true` for an API browser at `/api/v1/docs`).
 
+If you set notification destinations through the environment, use HTTPS for Gotify and authenticated ntfy. Plain HTTP requires private addresses and sends tokens in clear text. Anyone on the network path can read and reuse them.
+
+Before rolling back to a version without notifications, remove `INFINIDYSK__NOTIFICATION_DESTINATIONS` or its `_FILE` override from the deployment and restart with the older version. The older version rejects unknown settings at startup. Restoring a database backup leaves environment overrides in place.
+
 | | |
 |---|---|
 | **Port** | `3000`, shared by the UI, the SABnzbd API and WebDAV |

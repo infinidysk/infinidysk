@@ -1106,6 +1106,175 @@ async fn healthz_answers_without_sign_in_and_the_probe_reads_it() {
     assert!(infinidysk::healthcheck::probe(addr).await.is_err());
 }
 
+#[tokio::test]
+async fn notification_tests_respect_environment_locked_destinations() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    let destinations = json!([{
+        "id": uuid::Uuid::new_v4(), "name": "managed", "enabled": false,
+        "events": [], "allow_private": true,
+        "service": {"kind": "webhook", "url": url, "secret": uuid::Uuid::new_v4().to_string()}
+    }]);
+    let (addr, cancel, server, _) = start_with(
+        None,
+        [
+            ("INFINIDYSK__UPDATE__CHECK", "false".into()),
+            (
+                "INFINIDYSK__NOTIFICATION_DESTINATIONS",
+                destinations.to_string(),
+            ),
+        ],
+    )
+    .await;
+    let (_, raw) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+    let view: Value = serde_json::from_str(&raw).unwrap();
+    let mut draft = json!({"revision":view["revision"],"destination":view["settings"]["notification_destinations"][0]});
+    let test = async |draft: &Value| {
+        send(
+            addr,
+            &admin_request("POST", "/api/v1/notifications/test", &draft.to_string()),
+        )
+        .await
+    };
+    assert_eq!(draft["destination"]["service"]["secret"], "********");
+    draft["destination"]["allow_private"] = json!(false);
+    assert_eq!(test(&draft).await.0, "HTTP/1.1 400 Bad Request");
+    draft["destination"]["allow_private"] = json!(true);
+    draft["destination"]["service"]["secret"] = json!("");
+    assert_eq!(test(&draft).await.0, "HTTP/1.1 400 Bad Request");
+    draft["destination"]["service"]["secret"] = json!("********");
+    let hook = axum::Router::new().route(
+        "/hook",
+        axum::routing::post(|| async { axum::http::StatusCode::NO_CONTENT }),
+    );
+    let receiver = tokio::spawn(async move { axum::serve(listener, hook).await });
+    let (code, result) = test(&draft).await;
+    assert_eq!(code, "HTTP/1.1 200 OK");
+    assert_eq!(serde_json::from_str::<Value>(&result).unwrap()["ok"], true);
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    receiver.abort();
+}
+
+/// Exercise the same settings, test and status requests as the notification editor.
+#[tokio::test]
+async fn notification_test_restores_a_saved_signature_only_for_the_original_receiver() {
+    use axum::http::{HeaderMap, StatusCode};
+    use infinidysk::notifications::adapters::sign;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    let received = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&received);
+    let key = uuid::Uuid::new_v4().to_string();
+    let receiver_key = key.clone();
+    let hook = axum::Router::new().route(
+        "/hook",
+        axum::routing::post(move |headers: HeaderMap, body: String| async move {
+            count.fetch_add(1, Ordering::Relaxed);
+            let event: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(event["event"], "notification.test");
+            assert_eq!(event["version"], 1);
+            assert_eq!(event["id"], headers["x-notification-id"].to_str().unwrap());
+            let stamp = headers["x-notification-timestamp"].to_str().unwrap();
+            assert_eq!(event["timestamp"], stamp);
+            let signature = sign(&receiver_key, stamp, body.as_bytes());
+            assert_eq!(
+                headers["x-notification-signature"],
+                format!("sha256={signature}")
+            );
+            StatusCode::NO_CONTENT
+        }),
+    );
+    let receiver = tokio::spawn(async move { axum::serve(listener, hook).await });
+    let (addr, cancel, server, database_url) =
+        start_with(None, [("INFINIDYSK__UPDATE__CHECK", "false".into())]).await;
+    let stored = async || -> Value {
+        let db = infinidysk_db::Db::connect(&database_url).await.unwrap();
+        let config = db.config().await.unwrap();
+        db.close().await;
+        config
+            .into_iter()
+            .find(|(k, _)| k == "notification_destinations")
+            .map_or(Value::Null, |(_, v)| serde_json::from_str(&v).unwrap())
+    };
+    let call = async |method: &str, path: &str, data: &Value, expected: &str| -> Value {
+        let request = admin_request(method, path, &data.to_string());
+        let (status, raw) = tokio::time::timeout(Duration::from_secs(15), send(addr, &request))
+            .await
+            .unwrap();
+        assert_eq!(status, expected, "{raw}");
+        assert!(!raw.contains(&key));
+        assert!(!raw.contains(&url));
+        serde_json::from_str(&raw).unwrap()
+    };
+    let ok = "HTTP/1.1 200 OK";
+    let settings = "/api/v1/settings";
+    let test = "/api/v1/notifications/test";
+    let view = call("GET", settings, &Value::Null, ok).await;
+    let patch = json!({"revision": view["revision"], "changes": {"notification_destinations": [{
+        "id": uuid::Uuid::new_v4(), "name": "loopback", "enabled": true,
+        "events": ["queue.import.failed"], "allow_private": true,
+        "service": {"kind": "webhook", "url": url, "secret": key}
+    }]}});
+    let saved = call("PATCH", settings, &patch, ok).await;
+    let d = &saved["settings"]["notification_destinations"][0];
+    assert_eq!(d["service"]["secret"], "********");
+    assert_eq!(d["service"]["url"], "********");
+    let mut draft = json!({"revision": view["revision"], "destination": d});
+    call("POST", test, &draft, "HTTP/1.1 409 Conflict").await;
+    draft["revision"] = saved["revision"].clone();
+    draft["destination"]["service"]["url"] = json!(format!("{url}/other"));
+    call("POST", test, &draft, "HTTP/1.1 400 Bad Request").await;
+    draft["destination"] = d.clone();
+    draft["destination"]["enabled"] = json!(false);
+    assert_eq!(call("POST", test, &draft, ok).await["ok"], true);
+    assert_eq!(received.load(Ordering::Relaxed), 1);
+    let report = call("GET", "/api/v1/notifications", &Value::Null, ok).await;
+    assert_eq!(report["destinations"][0]["id"], d["id"]);
+    assert!(report["destinations"][0]["last_attempt_ms"].is_null());
+
+    // A full PUT of a document saved before notifications existed keeps them, with
+    // their stored secrets.
+    let before = stored().await;
+    assert_eq!(before[0]["service"]["secret"], key);
+    let mut old = call("GET", settings, &Value::Null, ok).await["settings"].clone();
+    old.as_object_mut()
+        .unwrap()
+        .remove("notification_destinations");
+    let kept = call("PUT", settings, &old, ok).await;
+    assert_eq!(
+        kept["settings"]["notification_destinations"][0]["id"],
+        d["id"]
+    );
+    assert_eq!(stored().await, before);
+
+    // Moving the webhook is safe when the editor explicitly clears the signing key.
+    let mut moved = d.clone();
+    moved["service"]["url"] = json!(format!("{url}/other"));
+    moved["service"]["secret"] = json!("");
+    let patch =
+        json!({"revision": kept["revision"], "changes": {"notification_destinations": [moved]}});
+    call("PATCH", settings, &patch, ok).await;
+    assert_eq!(stored().await[0]["service"], moved["service"]);
+
+    // An explicit empty list still removes them.
+    old["notification_destinations"] = json!([]);
+    let cleared = call("PUT", settings, &old, ok).await;
+    assert_eq!(cleared["settings"]["notification_destinations"], json!([]));
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    receiver.abort();
+}
+
 /// A conditional partial write changes only what it names, keeps the secrets of list
 /// entries that stay, and refuses to land on settings it did not read.
 #[tokio::test]

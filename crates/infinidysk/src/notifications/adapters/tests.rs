@@ -806,7 +806,7 @@ fn prepare_rejects_messages_that_cannot_be_sent_safely() {
 }
 
 #[test]
-fn interpret_classifies_service_answers() {
+fn discord_requires_a_created_message_receipt() {
     let none = HeaderMap::new();
     let accepted = discord().interpret(StatusCode::OK, &none, br#"{"id":"1"}"#);
     assert_eq!(accepted, Outcome::Accepted);
@@ -824,7 +824,8 @@ fn interpret_classifies_service_answers() {
     ] {
         assert_eq!(
             discord().interpret(status, &none, body),
-            Outcome::Rejected {
+            Outcome::Unconfirmed {
+                after: None,
                 reason: "discord did not confirm the message",
             },
             "{status} {}",
@@ -833,16 +834,33 @@ fn interpret_classifies_service_answers() {
     }
     assert_eq!(
         discord().interpret_unread(StatusCode::ACCEPTED, &none),
-        Outcome::Rejected {
+        Outcome::Unconfirmed {
+            after: None,
             reason: "discord did not confirm the message",
         }
     );
+}
 
-    // Discord bucket pacing on 2xx when remaining reaches 0.
+#[test]
+fn discord_paces_successes_even_without_a_valid_receipt() {
     let exhausted = headers(&[
         ("x-ratelimit-remaining", "0"),
         ("x-ratelimit-reset-after", "1.5"),
     ]);
+    for (status, body) in [
+        (StatusCode::OK, b"".as_slice()),
+        (StatusCode::OK, b"{"),
+        (StatusCode::OK, b"{}"),
+        (StatusCode::NO_CONTENT, b""),
+    ] {
+        assert_eq!(
+            discord().interpret(status, &exhausted, body),
+            Outcome::Unconfirmed {
+                after: Some(Duration::from_millis(1500)),
+                reason: "discord did not confirm the message",
+            }
+        );
+    }
     assert_eq!(
         discord().interpret(StatusCode::OK, &exhausted, br#"{"id":"1"}"#),
         Outcome::AcceptedWait {
@@ -865,7 +883,11 @@ fn interpret_classifies_service_answers() {
         discord().interpret(StatusCode::OK, &zero_reset, br#"{"id":"1"}"#),
         Outcome::Accepted
     );
+}
 
+#[test]
+fn discord_rejections_distinguish_invalid_credentials_from_thread_errors() {
+    let none = HeaderMap::new();
     // Discord 404/401 pause delivery until settings change; forum 220001 explains ?thread_id=.
     assert_eq!(
         discord().interpret(StatusCode::NOT_FOUND, &none, br#"{"code":10015}"#),
@@ -1230,9 +1252,9 @@ fn pushover_slack_and_redirect_answers_are_classified() {
     let unreadable: &[u8] = b"";
     for body in [
         credential.as_slice(),
-        br#"{"token":"invalid","errors":["application token is invalid"],"status":0}"#,
         unreadable,
         br#"{"status":0}"#,
+        br#"{"status":0,"token":null,"user":"invalid","errors":["user identifier is invalid"]}"#,
     ] {
         assert_eq!(
             pushover().interpret(StatusCode::BAD_REQUEST, &none, body),
@@ -1242,6 +1264,19 @@ fn pushover_slack_and_redirect_answers_are_classified() {
             },
             "{}",
             String::from_utf8_lossy(body)
+        );
+    }
+    for body in [
+        br#"{"token":"invalid","errors":["application token is invalid"],"status":0}"#.as_slice(),
+        br#"{"status":0,"token":"invalid"}"#,
+        br#"{"status":0,"errors":["application token is invalid"]}"#,
+    ] {
+        assert_eq!(
+            pushover().interpret(StatusCode::BAD_REQUEST, &none, body),
+            Outcome::Paused {
+                resume: Resume::OnApplicationChange,
+                reason: "pushover rejected the application token",
+            }
         );
     }
     // A problem with this notice alone does not pause later notifications.
@@ -1402,7 +1437,8 @@ fn pushover_slack_and_redirect_answers_are_classified() {
 #[test]
 fn an_unread_reply_is_classified_without_guessing() {
     let none = HeaderMap::new();
-    let unconfirmed = Outcome::Unconfirmed {
+    let unconfirmed = |after| Outcome::Unconfirmed {
+        after,
         reason: "the service accepted the request, but its reply could not be read; \
                  the notification may have been delivered",
     };
@@ -1415,13 +1451,35 @@ fn an_unread_reply_is_classified_without_guessing() {
         topic: "t".into(),
         token: String::new(),
     };
-    for destination in [discord(), slack, telegram(None), gotify(), ntfy, pushover()] {
+    let telegram = telegram(None);
+    let Destination::Telegram { chat_id, .. } = &telegram else {
+        unreachable!()
+    };
+    let interval = telegram_pace(chat_id);
+    for (destination, after) in [
+        (discord(), None),
+        (slack, Some(SLACK_MIN_INTERVAL)),
+        (telegram, Some(interval)),
+        (gotify(), None),
+        (ntfy, None),
+        (pushover(), None),
+    ] {
         assert_eq!(
             destination.interpret_unread(StatusCode::OK, &none),
-            unconfirmed,
+            unconfirmed(after),
             "{destination:?}"
         );
     }
+    assert_eq!(
+        discord().interpret_unread(
+            StatusCode::OK,
+            &headers(&[
+                ("x-ratelimit-remaining", "0"),
+                ("x-ratelimit-reset-after", "1.5"),
+            ])
+        ),
+        unconfirmed(Some(Duration::from_millis(1500)))
+    );
     // A webhook's status is its receipt.
     assert_eq!(
         webhook("").interpret_unread(StatusCode::OK, &none),

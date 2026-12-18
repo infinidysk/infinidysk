@@ -203,6 +203,8 @@ pub struct Message<'a> {
 pub enum Resume {
     /// Do not send again until the destination's settings change.
     OnChange,
+    /// The application token itself was rejected, across all of its recipients.
+    OnApplicationChange,
     /// Do not send again until this timestamp (or until settings change).
     At(jiff::Timestamp),
     /// Do not send again for this duration (or until settings change).
@@ -224,10 +226,12 @@ pub enum Outcome {
     },
     /// A permanent failure for this notification. Retrying the same request will not help.
     Rejected { reason: &'static str },
-    /// The service answered with success, but its receipt could not be read, so the
-    /// notification may or may not have been delivered. Do not retry: a retry could
-    /// deliver it twice.
-    Unconfirmed { reason: &'static str },
+    /// The service answered with success but supplied no usable receipt.
+    /// Retrying could deliver the notification twice.
+    Unconfirmed {
+        after: Option<Duration>,
+        reason: &'static str,
+    },
     /// A permanent failure that also applies to further notifications for this destination.
     Paused {
         resume: Resume,
@@ -449,10 +453,13 @@ impl Destination {
 
     fn classify(&self, status: StatusCode, headers: &HeaderMap, body: Option<&[u8]>) -> Outcome {
         if status.is_success() {
-            // `wait=true` makes Discord answer 200 with the created message. No
-            // other success status carries that receipt.
-            if matches!(self, Self::Discord { .. }) && status != StatusCode::OK {
-                return Outcome::Rejected {
+            // With `wait=true` only a 200 with the created message confirms delivery.
+            // Even an invalid receipt can consume the last request in the bucket.
+            if matches!(self, Self::Discord { .. })
+                && (status != StatusCode::OK || body.is_some_and(|b| !discord_acknowledged(b)))
+            {
+                return Outcome::Unconfirmed {
+                    after: discord_pace(headers),
                     reason: "discord did not confirm the message",
                 };
             }
@@ -461,14 +468,17 @@ impl Destination {
             let Some(body) = body.or_else(|| matches!(self, Self::Webhook { .. }).then_some(&[]))
             else {
                 return Outcome::Unconfirmed {
+                    after: match self {
+                        Self::Discord { .. } => discord_pace(headers),
+                        Self::Slack { .. } => Some(SLACK_MIN_INTERVAL),
+                        Self::Telegram { chat_id, .. } => Some(telegram_pace(chat_id)),
+                        _ => None,
+                    },
                     reason: "the service accepted the request, but its reply could not be read; \
                              the notification may have been delivered",
                 };
             };
             return match self {
-                Self::Discord { .. } if !discord_acknowledged(body) => Outcome::Rejected {
-                    reason: "discord did not confirm the message",
-                },
                 Self::Discord { .. } => match discord_pace(headers) {
                     Some(after) => Outcome::AcceptedWait { after },
                     None => Outcome::Accepted,
@@ -532,16 +542,7 @@ impl Destination {
                         .map_or(Resume::After(PUSHOVER_QUOTA_FALLBACK_PAUSE), Resume::At),
                     reason: "pushover monthly message limit reached",
                 },
-                // Pushover names each invalid parameter. Only a bad token or user key
-                // applies to later notifications. A 400 without a readable body is
-                // treated as one, so a broken credential is not repeated per notice.
-                400 if pushover_names_only_message_fields(body) => Outcome::Rejected {
-                    reason: "pushover rejected the notification",
-                },
-                400 => Outcome::Paused {
-                    resume: Resume::OnChange,
-                    reason: "pushover rejected the application token or user key",
-                },
+                400 => pushover_bad_request(body),
                 401 | 403 => Outcome::Paused {
                     resume: Resume::OnChange,
                     reason: "the service rejected the credentials",
@@ -632,7 +633,7 @@ impl Destination {
     }
 
     /// Validates every field and returns the URL the request goes to.
-    fn endpoint(&self) -> Result<Url, ValidationError> {
+    pub(super) fn endpoint(&self) -> Result<Url, ValidationError> {
         match self {
             Self::Discord { url } => discord_url(url),
             Self::Slack { url } => slack_url(url),
@@ -1048,24 +1049,51 @@ fn discord_acknowledged(body: &[u8]) -> bool {
         .is_some_and(|id| !id.is_empty())
 }
 
-/// Pushover's 4xx body is `{"status":0,"errors":[…]}` plus a key per invalid
-/// parameter, such as `"user":"invalid"`. True when the body is readable and
-/// neither a key nor an error mentions the application token or user key.
-fn pushover_names_only_message_fields(body: &[u8]) -> bool {
+/// Pushover names invalid parameters in its 400 response. Only an explicit
+/// application token rejection should stop sends to other users of the app.
+fn pushover_bad_request(body: &[u8]) -> Outcome {
+    let local = Outcome::Paused {
+        resume: Resume::OnChange,
+        reason: "pushover rejected the application token or user key",
+    };
     let Ok(Value::Object(fields)) = serde_json::from_slice::<Value>(body) else {
-        return false;
+        return local;
     };
-    let Some(Value::Array(errors)) = fields.get("errors") else {
-        return false;
-    };
-    let credential = |text: &str| {
-        let text = text.to_ascii_lowercase();
-        text.contains("token") || text.contains("user")
-    };
-    !fields.contains_key("token")
-        && !fields.contains_key("user")
-        && !errors.is_empty()
-        && !errors.iter().any(|e| e.as_str().is_none_or(credential))
+    let errors = fields.get("errors").and_then(Value::as_array);
+    if fields
+        .get("token")
+        .and_then(Value::as_str)
+        .is_some_and(|value| value.eq_ignore_ascii_case("invalid"))
+        || errors.is_some_and(|errors| {
+            errors.iter().filter_map(Value::as_str).any(|error| {
+                let text = error.to_ascii_lowercase();
+                text.contains("application token is invalid")
+                    || text.starts_with("token is invalid")
+            })
+        })
+    {
+        return Outcome::Paused {
+            resume: Resume::OnApplicationChange,
+            reason: "pushover rejected the application token",
+        };
+    }
+    // An unreadable or ambiguous refusal stays local to the token/user pair.
+    let Some(errors) = errors else { return local };
+    if fields.contains_key("user")
+        || fields.contains_key("token")
+        || errors.is_empty()
+        || errors.iter().any(|e| {
+            e.as_str().is_none_or(|text| {
+                let text = text.to_ascii_lowercase();
+                text.contains("token") || text.contains("user")
+            })
+        })
+    {
+        return local;
+    }
+    Outcome::Rejected {
+        reason: "pushover rejected the notification",
+    }
 }
 
 /// Gotify answers `POST /message` with the stored message. Its API spec
