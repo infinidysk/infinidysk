@@ -848,7 +848,7 @@ async fn buffered_fuse_reads_never_cache_a_failed_copy_before_crc() {
         let read_buffered = || {
             let mut f = std::fs::File::open(&path).unwrap();
             let mut out = Vec::with_capacity(expected.len());
-            let mut buf = [0u8; 32 * 1024];
+            let mut buf = vec![0u8; 32 * 1024];
             loop {
                 let n = f.read(&mut buf).unwrap();
                 if n == 0 {

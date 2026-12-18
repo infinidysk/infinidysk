@@ -500,7 +500,8 @@ impl Partial {
     }
 }
 
-/// Whether a segment's bytes may stream to the reader before its CRC check passes.
+/// Whether a segment's bytes may stream to the reader before decoding finishes and any
+/// posted CRC is validated.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ArticleDelivery {
     Streamed,
@@ -516,7 +517,8 @@ pub struct SegmentReader {
     prewarm: bool,
     /// Background-priority reads that fail instead of filling, padding or cutting.
     strict: bool,
-    /// Whether segments wait for full CRC verification before any bytes are served.
+    /// Whether segments wait for decoding to finish and any posted CRC to validate before
+    /// any bytes are served.
     delivery: ArticleDelivery,
     budget: Option<Budget>,
     cache: Option<Arc<Cache>>,
@@ -640,11 +642,21 @@ impl SegmentReader {
         self
     }
 
-    /// Waits for each article to finish and pass its CRC check before serving any of its
-    /// bytes, while keeping streaming priority, prewarm, hedging and gap handling.
+    /// Waits for each article to finish decoding and validate any posted CRC before
+    /// serving any of its bytes, while keeping streaming priority, prewarm, hedging and
+    /// gap handling. Stops any in-flight partial streams while keeping served ranges for
+    /// the divergence check.
     #[must_use]
-    pub const fn with_whole_articles(mut self) -> Self {
+    pub fn with_whole_articles(mut self) -> Self {
         self.delivery = ArticleDelivery::Whole;
+        for partial in self
+            .pending
+            .iter_mut()
+            .filter_map(|fetch| fetch.partial.as_mut())
+        {
+            partial.stopped = true;
+            partial.wanted.store(false, Ordering::Relaxed);
+        }
         self
     }
 

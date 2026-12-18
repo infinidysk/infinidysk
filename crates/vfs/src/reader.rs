@@ -305,7 +305,8 @@ impl Reader {
         }
     }
 
-    /// Waits for each article to finish and pass its CRC check before serving any bytes.
+    /// Waits for each article to finish decoding and validate any posted CRC before serving
+    /// any bytes.
     #[must_use]
     pub(crate) fn with_whole_articles(self) -> Self {
         match self {
