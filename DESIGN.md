@@ -520,7 +520,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 | Confirmation | `AlertDialog`, `ConfirmationModal` | `ConfirmButton`, `ConfirmDialog` (controlled; `variant="default"` for a confirmation that deletes nothing); `Dialog` for richer confirmations |
 | Typed confirmation | `TextConfirmDialog` | `TextConfirmDialog` (`ui/src/ui.tsx`) |
 | Table row actions | Row action buttons + overflow menu | `RowActions` (`ui/src/ui.tsx`): up to two inline icon buttons, the rest in a "More actions" menu with destructive items last; `confirm` asks with a `ConfirmDialog`, `destructive` marks an action that opens its own confirmation dialog |
-| Side panel | `Sheet` | `EditorSheet` (`ui/src/ui.tsx`): the provider and Arr editors; a plain `Sheet` for read-only detail views (Explorer file details). An action that opens its own dialog (Play) closes the sheet first |
+| Side panel | `Sheet` | `EditorSheet` (`ui/src/ui.tsx`): the provider, Arr and notification destination editors; a plain `Sheet` for read-only detail views (Explorer file details). An action that opens its own dialog (Play) closes the sheet first |
 | Toast | Sonner | `toast` from `sonner`; `<Toaster position="bottom-right">` |
 | Pagination | `Pagination` | `Pager` (`PAGE` = 50 rows); `pageWithin` moves to the last page when the current one empties |
 | Row selection | Data table row selection | `SelectionBar`, `PageCheckbox` (`ui/src/ui.tsx`), `Checkbox` per row; the page keeps the selected ids in a `Set` (Health › Needs action) |

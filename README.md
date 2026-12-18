@@ -108,6 +108,7 @@ Next steps in the docs:
 - Providers picked from a built-in catalog with backbones, priority levels, a download speed limit and per-provider quotas, optionally all through one SOCKS5 proxy
 - Health checks with media analysis, replacement through the Arr, and [PAR2 repair](https://www.infinidysk.com/v2/how-it-works/health/#par2-repair) as an experiment
 - Arr queue management, webhooks and a daily library reconciliation
+- [Notifications](#notifications) for imports, file health and provider outages
 - SQLite and PostgreSQL, with a move from SQLite to PostgreSQL in the UI
 - Accounts, single sign-on (OIDC) and optional sign-in bypass for local networks
 - Backup and restore for SQLite, [scheduled maintenance jobs](https://www.infinidysk.com/v2/operate/maintenance/) (including unread download cleanup) and Prometheus metrics
@@ -120,6 +121,28 @@ Next steps in the docs:
 Addon routes, search, indexers, Prowlarr, Watchtower, Preflight and Warden are not in 2.x yet. The [feature comparison](https://www.infinidysk.com/v2/whats-new/#feature-comparison) has the full list.
 
 Compressed archives cannot be streamed. infinidysk detects them and fails the import with a clear reason.
+
+## Notifications
+
+Open **Settings → Automation → Notifications** to add Discord, Slack, Telegram, Gotify, ntfy, Pushover or a JSON webhook. Each destination has its own event list. **Send test message** sends one test using the current form, even if the destination is disabled. A successful result means the service accepted the message. If the service answers but its reply cannot be read, the result says the message may have been delivered, and it is not sent again.
+
+New destinations report failed imports, files that need action and provider outages and recoveries. Failed imports are grouped for 30 seconds. Consecutive file alerts, file recoveries or completed imports of the same kind already in the queue are sent together. An outage must last five minutes. A stored connection error alone cannot trigger an alert. The provider must still be blocked or a new connection attempt must fail. Import completion and file recovery are opt-in. A recovery requires a scheduled check to move the file directly from *Needs action* to healthy or degraded. Messages omit media names, paths and raw errors.
+
+Use HTTPS. For a self-hosted Gotify, ntfy or webhook endpoint, **Allow private addresses** also permits LAN and loopback addresses. Plain HTTP works only on those addresses and sends the request in clear text, including a Gotify or ntfy token. Anyone on that network path can read and reuse the token, so use HTTPS on any network you do not fully trust. Redirects are refused.
+
+Delivery is best effort. You can configure up to 32 destinations. Each active destination can queue 256 events. Settings shows the last result and counts dropped notifications. Editing, disabling or removing a destination discards queued work and stops retries. A message already being sent may still arrive. An edited destination keeps its dropped count. Changing the service, address or credentials clears the previous delivery result. Renaming a destination keeps its pending work. Restarting clears all queues and results.
+
+Tests and queued messages share service limits. Telegram topics in one chat share a limit for the same bot. Discord threads on one webhook also share a limit. A Pushover quota pause applies to all destinations with the same application token. Separate tokens can belong to the same account, so each token may have to reach the limit before it pauses.
+
+Settings shows **Paused** and a reason when Discord or Pushover rejects credentials, a Discord webhook is gone or a Pushover quota runs out. Events received during a pause count as dropped. Update invalid credentials or replace a deleted webhook to resume delivery. If you fixed access in Pushover, a successful test with the same keys also resumes delivery. A service wait longer than five minutes pauses delivery and discards pending events. Quota and other timed pauses end automatically. Renaming or toggling a destination keeps its service limits.
+
+### Webhook receivers
+
+The request is a JSON POST (`Content-Type: application/json`) with `version` (`1`), `id` (UUIDv7), `timestamp` (RFC 3339 UTC ending in `Z`, with 0–9 fractional digits, set when the notification is built), `event`, `severity` (`info`, `success`, `warning` or `error`), `title`, `message` and `data.count` (`1`, or the number of events grouped together, up to 256). Events are `queue.import.failed`, `queue.import.completed`, `health.action_needed`, `health.recovered`, `provider.unavailable`, `provider.recovered` and `notification.test`. Check `version` and ignore unknown fields or events.
+
+`X-Notification-Id` and `X-Notification-Timestamp` are always sent and match the body `id` and `timestamp`. With a signing secret, verify `X-Notification-Signature` against `sha256=` followed by the lowercase hex HMAC-SHA256 of the exact `X-Notification-Timestamp` header value, a literal dot and the raw request body bytes (do not re-serialize parsed JSON). Use the configured secret's exact UTF-8 bytes as the key (no base64 decoding; whitespace is preserved). Compare in constant time and reject stale timestamps.
+
+Return any 2xx response within the timeout (5 s to connect, 10 s total; response bodies over 64 KB are ignored). Temporary failures can trigger up to two retries. The first waits about two seconds and the second waits another minute. A service can require a longer wait. Retries stop five minutes after the notification was built. Retries keep the original body, `id` and `timestamp`, so accept timestamps at least five minutes old (plus clock skew) and deduplicate on the verified body `id` rather than trusting `X-Notification-Id` alone.
 
 ## Migrate a Decypharr Usenet library
 

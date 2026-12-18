@@ -1239,6 +1239,183 @@
       "to": "to"
     }
   },
+  "notifications": {
+    "add": "Add destination",
+    "delivery": {
+      "accepted": "Accepted",
+      "dropped_one": "{{count, number}} dropped since the last restart",
+      "dropped_other": "{{count, number}} dropped since the last restart",
+      "failed": "Failed",
+      "last_accepted": "Last accepted {{when}}",
+      "no_result": "No delivery result for these settings",
+      "paused": "Paused",
+      "retry": "Next try {{when}}",
+      "retry_now": "Trying again now",
+      "saved_paused": "Saved destination paused",
+      "sending": "Sending",
+      "since_restart": "Kept in memory since the last restart.",
+      "status_failed": "Delivery status did not load: <server>{{error}}</server>. It loads again in a few seconds."
+    },
+    "dropped_one": "{{count, number}} notification was dropped since the last restart. Dropped notifications are not sent.",
+    "dropped_other": "{{count, number}} notifications were dropped since the last restart. Dropped notifications are not sent.",
+    "edit": "Edit {{name}}",
+    "empty": {
+      "description": "Add Discord, ntfy or another service to hear about failed imports, files that need action and provider problems.",
+      "title": "No notification destinations"
+    },
+    "enable": "Enable {{name}}",
+    "event": {
+      "health_action_needed": {
+        "hint": "A file enters the Needs action list on the Health page.",
+        "label": "File needs action"
+      },
+      "health_recovered": {
+        "hint": "A scheduled check finds that a file needing action is usable again.",
+        "label": "File recovered"
+      },
+      "provider_recovered": {
+        "hint": "A provider that was unavailable works again.",
+        "label": "Provider recovered"
+      },
+      "provider_unavailable": {
+        "hint": "A provider has been unavailable for five minutes.",
+        "label": "Provider unavailable"
+      },
+      "queue_import_completed": {
+        "hint": "An NZB finished importing. Busy servers send many of these.",
+        "label": "Import completed"
+      },
+      "queue_import_failed": {
+        "hint": "An NZB was refused or failed to import. Failures are grouped for 30 seconds.",
+        "label": "Import failed"
+      }
+    },
+    "events_one": "{{count, number}} event",
+    "events_other": "{{count, number}} events",
+    "events_none": "No events",
+    "field": {
+      "discord_url": {
+        "hint": "In Discord: channel settings › Integrations › Webhooks › Copy Webhook URL. Add ?thread_id=<id> to post in a thread or forum post.",
+        "label": "Webhook URL"
+      },
+      "gotify_token": {
+        "hint": "Create an application in Gotify (not a client) and copy its token. Gotify 3 shows it once.",
+        "label": "App token"
+      },
+      "gotify_url": {
+        "hint": "The address of your Gotify server, without /message.",
+        "label": "Server URL"
+      },
+      "ntfy_token": {
+        "hint": "Optional. Needed when the topic is protected.",
+        "label": "Access token"
+      },
+      "ntfy_topic": {
+        "hint": "Anyone who knows a topic on a public server can read it, so pick a name that is hard to guess.",
+        "label": "Topic"
+      },
+      "ntfy_url": {
+        "hint": "https://ntfy.sh or the address of your own server, without the topic.",
+        "label": "Server URL"
+      },
+      "pushover_token": {
+        "hint": "Create an application on the Pushover website and copy its API token.",
+        "label": "API token"
+      },
+      "pushover_user_key": {
+        "hint": "Shown on your Pushover dashboard. A group key works too.",
+        "label": "User key"
+      },
+      "slack_url": {
+        "hint": "Add an incoming webhook to your Slack app and copy its URL.",
+        "label": "Webhook URL"
+      },
+      "telegram_chat_id": {
+        "hint": "Message the bot or add it to the chat first. Supergroup and channel IDs start with -100; other group IDs start with -. Public channels and supergroups also accept @username.",
+        "label": "Chat ID"
+      },
+      "telegram_token": {
+        "hint": "Sent by BotFather when you create the bot.",
+        "label": "Bot token"
+      },
+      "telegram_topic_id": {
+        "hint": "Optional. Posts into one topic of a group with topics. Leave empty for the General topic.",
+        "label": "Topic ID"
+      },
+      "webhook_secret": {
+        "hint": "Optional. Signs the timestamp and message body with HMAC-SHA256 so your endpoint can verify each request. Use at least 32 random characters.",
+        "label": "Secret"
+      },
+      "webhook_url": {
+        "hint": "Receives a POST request with a JSON body.",
+        "label": "URL"
+      }
+    },
+    "locked": "Notification destinations are set by environment variables and cannot be changed here.",
+    "remove": {
+      "label": "Remove {{name}}",
+      "pending": "Queued notifications and retries will stop. A message already being sent may still arrive.",
+      "title": "Remove {{name}}?"
+    },
+    "service": {
+      "discord": {
+        "help": "Posts to a Discord channel through a channel webhook.",
+        "name": "Discord"
+      },
+      "gotify": {
+        "help": "Pushes to your own Gotify server.",
+        "name": "Gotify"
+      },
+      "ntfy": {
+        "help": "Publishes to a topic on ntfy.sh or your own ntfy server.",
+        "name": "ntfy"
+      },
+      "pushover": {
+        "help": "Sends push notifications through Pushover.",
+        "name": "Pushover"
+      },
+      "slack": {
+        "help": "Posts to a Slack channel through an incoming webhook.",
+        "name": "Slack"
+      },
+      "telegram": {
+        "help": "Your Telegram bot posts to a chat, group or channel.",
+        "name": "Telegram"
+      },
+      "webhook": {
+        "help": "Sends each notification as JSON in a POST request to your own endpoint.",
+        "name": "Webhook"
+      }
+    },
+    "sheet": {
+      "clear_secret": "Remove saved secret",
+      "clear_token": "Remove saved token",
+      "delivery": "Last delivery",
+      "description": "Sends a message to this service when the events you pick happen.",
+      "description_locked": "Set by environment variables.",
+      "events": "Events",
+      "events_none": "Nothing is sent until you pick an event.",
+      "name": "Name",
+      "private": {
+        "hint": "Allow delivery to LAN and loopback addresses. Only these addresses can use plain HTTP.",
+        "label": "Allow private addresses"
+      },
+      "reenter": "Enter this again. A saved value is never sent to a new URL.",
+      "removed": "The saved value is removed when you save.",
+      "service": "Service",
+      "stale": "Settings changed while this editor was open. Close it and reopen the destination to use the latest settings.",
+      "submit_add": "Add destination",
+      "title_add": "Add destination",
+      "title_edit": "Edit {{name}}"
+    },
+    "test": {
+      "hint": "Sends one test message with the values above, saved or not. It changes no settings.",
+      "rejected": "The service did not accept the test message.",
+      "send": "Send test message",
+      "sent": "Test message sent"
+    },
+    "view": "View {{name}}"
+  },
   "overview": {
     "activity": {
       "aloud_one": "{{time}}: {{rates}}, {{count, number}} error",
@@ -2155,6 +2332,11 @@
         "description": "How Arrs and browsers reach infinidysk, how it identifies clients behind a reverse proxy, and whether it looks for new versions",
         "discard": "Your unsaved changes to Network will be lost.",
         "title": "Network"
+      },
+      "notifications": {
+        "description": "Messages to chat and push services when imports fail, files need action or providers go down",
+        "discard": "Your unsaved changes to Notifications will be lost.",
+        "title": "Notifications"
       },
       "performance": {
         "description": "Read-ahead, caching and download speed",
