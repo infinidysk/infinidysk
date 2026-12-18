@@ -190,6 +190,12 @@
       "title": "Delete this backup?"
     },
     "dismiss": "Dismiss",
+    "expand": {
+      "confirm": "Expand and continue",
+      "message_one": "This backup holds {{count, number}} repair files ({{size}}), {{over}} more than the normal {{quota}} of repair storage. The restore writes all of them, so repair storage grows past its normal size. infinidysk checks that the disk has room before it restarts.",
+      "message_other": "This backup holds {{count, number}} repair files ({{size}}), {{over}} more than the normal {{quota}} of repair storage. The restore writes all of them, so repair storage grows past its normal size. infinidysk checks that the disk has room before it restarts.",
+      "title": "Expand repair storage for this restore?"
+    },
     "kind": {
       "added": "Added",
       "manual": "Manual",
@@ -221,6 +227,10 @@
       "items": "Items",
       "kind": "Kind",
       "pinned": "Pinned",
+      "repairs_one": "{{count, number}} repair files · {{size}}",
+      "repairs_other": "{{count, number}} repair files · {{size}}",
+      "repairs_over_one": "{{count, number}} repair files · {{size}}, more than the normal {{quota}}",
+      "repairs_over_other": "{{count, number}} repair files · {{size}}, more than the normal {{quota}}",
       "size": "Size",
       "title": "Saved backups"
     },
@@ -233,7 +243,14 @@
     "restore": {
       "confirm": "Restore",
       "message": "Restore {{name}} from {{date}}? infinidysk restarts into this backup. Settings, logins, downloads and history go back to how they were then; anything added since is gone, and imports queued then start again. You sign in with the password you had then. The current database is kept as an undo copy and replaces any earlier undo copy. Afterwards, run Remove dead links to clean up library links to downloads added since the backup.",
+      "repairs_one": "It also restores {{count, number}} repair files ({{size}}).",
+      "repairs_other": "It also restores {{count, number}} repair files ({{size}}).",
+      "repairs_expand_one": "It restores {{count, number}} repair files ({{size}}), more than the normal {{quota}} of repair storage, as you confirmed.",
+      "repairs_expand_other": "It restores {{count, number}} repair files ({{size}}), more than the normal {{quota}} of repair storage, as you confirmed.",
+      "repairs_unknown": "This version has not checked this backup, so the size of its repair files is unknown. If they are more than the normal {{quota}} of repair storage, the restore stops before anything changes. Verify the backup first to see the size.",
       "title": "Restore this backup?",
+      "unmeasured_failed": "If {{name}} holds more than the normal {{quota}} of repair files, verify it to measure them, then restore it again and confirm the larger repair storage.",
+      "verify_first": "Verify backup",
       "word": "restore"
     },
     "storage": {
@@ -1050,9 +1067,9 @@
         "about": "About Back up database",
         "blurb": "Writes a copy of the library database to the backup folder and keeps the newest copies.",
         "confirm": "Writes a copy about the size of the database’s used space plus any stored repair bytes. Imports and playback keep running.",
+        "details": "Copies the SQLite library database (settings, logins, downloads, history and file details) and verified repair bytes while infinidysk keeps running. Each copy is checked and gets a SHA-256 checksum. After a good copy, the oldest scheduled and manual backups beyond Copies to keep are deleted; pinned, uploaded and added backups stay. It stops without deleting anything if the backup folder lacks room for the copy plus a reserve. It runs first in the window, before the jobs that delete. Built-in backup and restore supports SQLite only. For PostgreSQL, stop infinidysk, take a database dump with pg_dump and copy the repair directory in your config folder (/config/repairs by default) as a matched pair. To restore, load the dump into a new, empty database, check that the import finished without errors, then put that database and the matching repair directory back in place before restarting infinidysk. When repairs use a storage bucket, also keep the bucket objects the dump references and access to that bucket. A dump alone cannot recover the repair bytes. Startup flags missing repairs for recheck.",
         "run_now": "Back up database now?",
         "schedule": "Run daily: Back up the database",
-        "tip": "Copies the SQLite library database (settings, logins, downloads, history and file details) and verified repair bytes while infinidysk keeps running. Each copy is checked and gets a SHA-256 checksum. After a good copy, the oldest scheduled and manual backups beyond Copies to keep are deleted; pinned, uploaded and added backups stay. It stops without deleting anything if the backup folder lacks room for the copy plus a reserve. It runs first in the window, before the jobs that delete. Built-in backup and restore supports SQLite only. For PostgreSQL, stop infinidysk, take a database dump with pg_dump and copy the repair directory in your config folder (/config/repairs by default) as a matched pair. To restore, load the dump into a new, empty database, check that the import finished without errors, then put that database and the matching repair directory back in place before restarting infinidysk. A dump alone cannot recover the repair bytes. Startup flags missing repairs for recheck.",
         "title": "Back up database"
       },
       "compact_database": {

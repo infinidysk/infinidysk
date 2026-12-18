@@ -17,6 +17,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Textarea } from "@/components/ui/textarea";
 import {
   ConfirmButton,
+  ConfirmDialog,
   Empty,
   Failure,
   Field,
@@ -88,6 +89,8 @@ export function BackupsPanel({
   const [wait, setWait] = useState<Wait | null>(null);
   const [applied, setApplied] = useState<Wait | null>(null);
   const [failure, setFailure] = useState<Error | null>(null);
+  /** The backup whose restore failed, for the hint when its repair size was unknown. */
+  const [failedRestore, setFailedRestore] = useState<string | null>(null);
   const view = useBackups(!!running || !!wait);
   const v = view.data;
   const busy = !!running || !!wait;
@@ -96,8 +99,9 @@ export function BackupsPanel({
   // A job that starts or ends changes the list: a new backup, a check result, a failed task.
   const active = !!running;
   useEffect(() => void client.invalidateQueries({ queryKey: ["backups"] }), [active, client]);
-  const restart = async (action: Wait["action"], request: () => Promise<{ attempt: string }>) => {
+  const restart = async (action: Wait["action"], request: () => Promise<{ attempt: string }>, name?: string) => {
     setFailure(null);
+    setFailedRestore(null);
     setApplied(null);
     try {
       const before = (await body(api.GET("/api/v1/status"))).started_ms;
@@ -116,13 +120,29 @@ export function BackupsPanel({
       await client.invalidateQueries();
     } catch (e) {
       setFailure(e instanceof Error ? e : new Error(String(e)));
+      setFailedRestore(name ?? null);
       done();
     } finally {
       setWait(null);
     }
   };
-  const restore = (name: string) =>
-    void restart("restore", () => body(api.POST("/api/v1/backups/{name}/restore", { params: { path: { name } } })));
+  // `expand_repairs` only after the user confirmed restoring more repairs than the normal storage.
+  const restore = (name: string, expand: boolean) =>
+    void restart(
+      "restore",
+      () =>
+        body(
+          api.POST("/api/v1/backups/{name}/restore", {
+            params: { path: { name }, query: expand ? { expand_repairs: true } : undefined },
+          }),
+        ),
+      name,
+    );
+  const verify = useMutation({
+    mutationFn: (name: string) => body(api.POST("/api/v1/backups/{name}/verify", { params: { path: { name } } })),
+    onSettled: done,
+  });
+  const unmeasured = failedRestore ? v?.backups.find((b) => b.name === failedRestore && b.repair_bytes == null) : undefined;
   const undo = () => void restart("undo", () => body(api.POST("/api/v1/backups/undo")));
   const dropUndo = useMutation({
     mutationFn: () => body(api.DELETE("/api/v1/backups/undo")),
@@ -175,6 +195,24 @@ export function BackupsPanel({
             </Alert>
           )}
           {failure && <Failure error={failure} />}
+          {failure && unmeasured && v && (
+            <div className="space-y-2">
+              <p className="text-muted-foreground text-xs">
+                {t("backups.restore.unmeasured_failed", { name: unmeasured.name, quota: bytes(v.repair_quota_bytes) })}
+              </p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={busy || verify.isPending}
+                onClick={() => verify.mutate(unmeasured.name)}
+              >
+                <ShieldCheck />
+                {t("backups.restore.verify_first")}
+              </Button>
+              {verify.isError && <Failure error={verify.error} />}
+            </div>
+          )}
           {applied?.action === "restore" && v && last?.attempt !== applied.attempt && (
             <Alert variant="destructive">
               <CircleAlert />
@@ -306,7 +344,7 @@ export function BackupsPanel({
             ) : !v ? (
               <p className="text-muted-foreground text-xs">{t("common.loading")}</p>
             ) : v.backups.length > 0 ? (
-              <BackupList backups={v.backups} busy={busy} onRestore={restore} onChanged={done} />
+              <BackupList backups={v.backups} quota={v.repair_quota_bytes} busy={busy} onRestore={restore} onChanged={done} />
             ) : (
               <Empty title={t("backups.list.empty_title")}>{t("backups.list.empty")}</Empty>
             )}
@@ -354,19 +392,47 @@ export function BackupsPanel({
   );
 }
 
+/** Repair files a backup restores, when a check of this build measured them. */
+function RepairSize({ backup, quota }: { backup: Backup; quota: number }) {
+  const { t } = useTranslation();
+  if (backup.repair_bytes == null || !backup.repair_files) return null;
+  const over = backup.repair_bytes > quota;
+  return (
+    <div className={over ? "text-warning-text text-xs" : "text-muted-foreground text-xs"}>
+      {over
+        ? t("backups.list.repairs_over", { count: backup.repair_files, size: bytes(backup.repair_bytes), quota: bytes(quota) })
+        : t("backups.list.repairs", { count: backup.repair_files, size: bytes(backup.repair_bytes) })}
+    </div>
+  );
+}
+
+/** What a restore does with the backup's repair files, for the restore dialog. */
+function restoreRepairs(t: TFunction, b: Backup, quota: number, expand: boolean): string | null {
+  if (b.repair_bytes == null) return t("backups.restore.repairs_unknown", { quota: bytes(quota) });
+  if (!b.repair_files) return null;
+  const values = { count: b.repair_files, size: bytes(b.repair_bytes), quota: bytes(quota) };
+  return expand ? t("backups.restore.repairs_expand", values) : t("backups.restore.repairs", values);
+}
+
 function BackupList({
   backups,
+  quota,
   busy,
   onRestore,
   onChanged,
 }: {
   backups: Backup[];
+  quota: number;
   busy: boolean;
-  onRestore: (name: string) => void;
+  onRestore: (name: string, expand: boolean) => void;
   onChanged: () => void;
 }) {
   const { t } = useTranslation();
-  const [restoring, setRestoring] = useState<Backup | null>(null);
+  /** Above the quota a restore first asks to expand repair storage, then for the typed word. */
+  const [expanding, setExpanding] = useState<Backup | null>(null);
+  const [restoring, setRestoring] = useState<{ backup: Backup; expand: boolean } | null>(null);
+  const over = (b: Backup) => b.repair_bytes != null && b.repair_bytes > quota;
+  const repairs = restoring && restoreRepairs(t, restoring.backup, quota, restoring.expand);
   const [noting, setNoting] = useState<Backup | null>(null);
   const [error, setError] = useState<Error | null>(null);
   const run = (request: Promise<unknown>) => {
@@ -406,6 +472,7 @@ function BackupList({
                       {b.name}
                     </div>
                     {b.note && <div className="text-muted-foreground text-xs break-words">{b.note}</div>}
+                    <RepairSize backup={b} quota={quota} />
                     <div className="text-muted-foreground mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs xl:hidden">
                       <Badge variant="outline">{t(kinds[b.kind])}</Badge>
                       <span>{bytes(b.size_bytes)}</span>
@@ -439,7 +506,7 @@ function BackupList({
                           label: t("backups.action.restore"),
                           icon: <RotateCcw />,
                           disabled: busy || b.incomplete || b.newer,
-                          onSelect: () => setRestoring(b),
+                          onSelect: () => (over(b) ? setExpanding(b) : setRestoring({ backup: b, expand: false })),
                         },
                         {
                           label: b.pinned ? t("backups.action.unpin") : t("backups.action.pin"),
@@ -468,15 +535,42 @@ function BackupList({
         </Table>
       </Panel>
       {error && <Failure error={error} />}
+      <ConfirmDialog
+        open={!!expanding}
+        onOpenChange={(open) => !open && setExpanding(null)}
+        variant="default"
+        title={t("backups.expand.title")}
+        message={
+          expanding?.repair_bytes != null &&
+          t("backups.expand.message", {
+            count: expanding.repair_files ?? 0,
+            size: bytes(expanding.repair_bytes),
+            over: bytes(expanding.repair_bytes - quota),
+            quota: bytes(quota),
+          })
+        }
+        confirm={t("backups.expand.confirm")}
+        onConfirm={() => {
+          if (expanding) setRestoring({ backup: expanding, expand: true });
+          setExpanding(null);
+        }}
+      />
       <TextConfirmDialog
         open={!!restoring}
         onOpenChange={(open) => !open && setRestoring(null)}
         title={t("backups.restore.title")}
-        message={restoring && t("backups.restore.message", { name: restoring.name, date: stamp(restoring.created_ms) })}
+        message={
+          restoring && (
+            <>
+              {t("backups.restore.message", { name: restoring.backup.name, date: stamp(restoring.backup.created_ms) })}
+              {repairs && <span className="mt-2 block">{repairs}</span>}
+            </>
+          )
+        }
         expected={t("backups.restore.word")}
         confirm={t("backups.restore.confirm")}
         onConfirm={() => {
-          if (restoring) onRestore(restoring.name);
+          if (restoring) onRestore(restoring.backup.name, restoring.expand);
           setRestoring(null);
         }}
       />

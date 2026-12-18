@@ -45,7 +45,7 @@ export const jobTitles: Record<Job, MessageKey> = {
 };
 
 export const jobTips: Record<Job, MessageKey> = {
-  "backup-database": "maintenance.jobs.backup_database.tip",
+  "backup-database": "maintenance.jobs.backup_database.details",
   "remove-unlinked": "maintenance.jobs.remove_unlinked.tip",
   "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.tip",
   "remove-dead-links": "maintenance.jobs.remove_dead_links.tip",
