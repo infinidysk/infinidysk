@@ -7,7 +7,7 @@ use std::time::Duration;
 use infinidysk_core::trace::{Probe, SlotTracker};
 use infinidysk_nntp::{
     Client, Credentials, Downloads, Endpoint, Error, Expect, HedgeHint, Phase, Pool, PoolConfig,
-    Progress, Provider, TlsMode, Usage, Workload,
+    Progress, Provider, ProviderRoute, TlsMode, Usage, Workload,
 };
 use infinidysk_testkit::{Article, Corpus, Impairment, LoopbackServer, placed, post};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1121,6 +1121,45 @@ async fn a_zero_drain_takes_an_idle_client_at_once() {
 
     let lease = client.exclusive(&port.to_string(), Duration::ZERO).await;
     assert!(lease.is_some());
+}
+
+#[tokio::test]
+async fn a_route_retired_on_its_own_still_falls_back_to_other_providers() {
+    let corpus = Corpus::generate(1025, 1, ARTICLE_SIZE);
+    let primary = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let backup = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let downloads = Downloads::new(16);
+    let route = ProviderRoute::default();
+    // The primary dials on its own route, so retiring it leaves the snapshot in place.
+    let mut first = provider(primary.addr().port(), 0, None, &downloads);
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        primary.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap()
+    .with_route(route.clone());
+    let config = PoolConfig {
+        max_connections: 2,
+        pipeline_depth: 2,
+        idle_timeout: Duration::from_secs(5),
+        min_connections: 0,
+    };
+    first.pool = Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap();
+    let client = Client::new([first, provider(backup.addr().port(), 1, None, &downloads)]);
+    route.retire();
+
+    let id = &corpus.articles[0].message_id;
+    let body = body(&client, id).await.unwrap();
+    assert_eq!(body.data, corpus.data[..ARTICLE_SIZE]);
+    assert_eq!(primary.body_commands(), 0);
+    assert_eq!(backup.body_commands(), 1);
 }
 
 #[tokio::test]

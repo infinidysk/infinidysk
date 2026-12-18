@@ -1440,10 +1440,14 @@ impl Client {
                         EntryStep::Continue => {}
                         EntryStep::Attempted => attempted = true,
                         EntryStep::Retired => {
-                            // Stop walking the retired snapshot at once so a backup whose
-                            // `retire()` is next in line cannot answer and bypass migration.
                             retired = true;
-                            break 'pass;
+                            // After `Client::retire`, stop walking the old snapshot at once
+                            // so a backup whose `retire()` is next in line cannot answer and
+                            // bypass migration. A route retired on its own leaves the
+                            // snapshot in place, so the other providers still serve.
+                            if self.superseded(providers) {
+                                break 'pass;
+                            }
                         }
                     }
                 }
@@ -1460,7 +1464,9 @@ impl Client {
                         EntryStep::Attempted => attempted = true,
                         EntryStep::Retired => {
                             retired = true;
-                            break 'pass;
+                            if self.superseded(providers) {
+                                break 'pass;
+                            }
                         }
                     }
                 }
@@ -1498,6 +1504,13 @@ impl Client {
             failed_stats,
             retired,
         }
+    }
+
+    /// Whether [`swap`](Self::swap) has published a newer snapshot than `providers`.
+    /// `swap` retires the old pools under the write lock, so a request that sees a
+    /// retired pool from a swap waits here until the new snapshot is visible.
+    fn superseded(&self, providers: &Arc<[Entry]>) -> bool {
+        !Arc::ptr_eq(providers, &self.snapshot())
     }
 
     fn has_same_priority_peer(
