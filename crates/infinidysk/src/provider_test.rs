@@ -28,6 +28,7 @@ use crate::config;
 use crate::metrics::unix_ms;
 
 mod budget;
+mod policy;
 mod workload;
 
 use workload::{Corpus, Cursor, MANIFEST, MANIFEST_MAX, Workload};
@@ -61,6 +62,16 @@ pub enum Route {
     Direct,
     /// Through the provider proxy, which can change the throughput measured.
     Socks5,
+}
+
+impl Route {
+    fn of(route: &ProviderRoute) -> Self {
+        if route.proxied() {
+            Self::Socks5
+        } else {
+            Self::Direct
+        }
+    }
 }
 
 #[derive(Clone, Serialize, ToSchema)]
@@ -123,6 +134,9 @@ pub struct TestStatus {
     job: Option<Job>,
     /// Latest speed test result by provider id.
     speeds: HashMap<Uuid, Speed>,
+    /// What a speed test of each saved provider, enabled or not, would run under, by
+    /// provider id. Computed for each request from the settings and usage counters.
+    previews: HashMap<Uuid, policy::SpeedTestPreview>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -235,6 +249,7 @@ impl Tests {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
+            previews: HashMap::new(),
         }
     }
 }
@@ -266,11 +281,23 @@ pub async fn post_speed_test(
     start(&admin, vec![provider])
 }
 
-/// The running or last test job and the latest speed of each provider.
+/// The running or last test job, the latest speed of each provider, and what a speed
+/// test of each provider would run under.
 #[utoipa::path(get, path = "/api/v1/provider-tests", tag = "settings",
     responses((status = 200, body = TestStatus)))]
 pub async fn get_provider_tests(State(admin): State<Arc<Admin>>) -> Json<TestStatus> {
-    Json(admin.tests.status())
+    let mut status = admin.tests.status();
+    let store = admin.config.read().await;
+    status.previews = policy::previews(
+        store.settings(),
+        store.revision(),
+        Route::of(&admin.live.route().1),
+        &status.speeds,
+        unix_ms(std::time::SystemTime::now()),
+        |id| admin.live.quotas().usage(id),
+    );
+    drop(store);
+    Json(status)
 }
 
 /// Stops the running test job.
@@ -310,11 +337,7 @@ fn start(
     let job = Arc::new(Mutex::new(Job {
         id,
         state: RunState::Running,
-        route: if route.1.proxied() {
-            Route::Socks5
-        } else {
-            Route::Direct
-        },
+        route: Route::of(&route.1),
         providers: providers
             .iter()
             .map(|p| Run {

@@ -1546,6 +1546,54 @@ async fn an_old_auto_tune_request_changes_no_saved_depth() {
     server.await.unwrap().unwrap();
 }
 
+/// The test status previews every saved provider at the current settings revision, with
+/// block consent and the tightest quota of entries that likely share an account. It
+/// dials nothing: the providers point at a port that refuses.
+#[tokio::test]
+async fn provider_test_previews_follow_the_settings_and_sibling_accounts() {
+    const TARGET: &str = "0190f6c4-0000-7000-8000-0000000000f1";
+    const BLOCK: &str = "0190f6c4-0000-7000-8000-0000000000f2";
+    const OTHER: &str = "0190f6c4-0000-7000-8000-0000000000f3";
+    let (addr, cancel, server, _) = start().await;
+    let (_, body) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+    let first: Value = serde_json::from_str(&body).unwrap();
+    let entry = |id, username, quota: Value, enabled| {
+        json!({"id": id, "name": id, "hostname": "127.0.0.1", "port": 1, "username": username,
+            "password": "secret-password", "quota": quota, "enabled": enabled})
+    };
+    let changes = json!({
+        "providers": [
+            entry(TARGET, "user", json!({"gb": 100, "period": "monthly"}), true),
+            // Disabled, and still a sibling: same username and hostname.
+            entry(BLOCK, "user", json!({"gb": 5, "period": "block"}), false),
+            entry(OTHER, "other", Value::Null, true),
+        ],
+        "network": {"download_limit_mb_per_s": 50},
+    });
+    let body = json!({"revision": first["revision"], "changes": changes});
+    let (code, body) = send(
+        addr,
+        &admin_request("PATCH", "/api/v1/settings", &body.to_string()),
+    )
+    .await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let revision = serde_json::from_str::<Value>(&body).unwrap()["revision"].clone();
+
+    let (code, body) = send(addr, &admin_request("GET", "/api/v1/provider-tests", "")).await;
+    assert_eq!(code, "HTTP/1.1 200 OK");
+    assert!(!body.contains("secret-password"));
+    let previews = &serde_json::from_str::<Value>(&body).unwrap()["previews"];
+    let preview = |block: bool, remaining: Value| {
+        json!({"revision": revision, "route": "direct", "block_consent_required": block,
+            "remaining_quota_bytes": remaining, "estimate_bytes": null, "limit_mb_per_s": 50})
+    };
+    assert_eq!(previews[TARGET], preview(true, json!(5_000_000_000_u64)));
+    assert_eq!(previews[BLOCK], preview(true, json!(5_000_000_000_u64)));
+    assert_eq!(previews[OTHER], preview(false, Value::Null));
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn serves_every_api_on_one_port_and_applies_settings_live() {
     let (addr, cancel, server, database_url) = start().await;

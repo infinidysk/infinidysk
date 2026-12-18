@@ -1363,7 +1363,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The running or last test job and the latest speed of each provider. */
+        /**
+         * The running or last test job, the latest speed of each provider, and what a speed
+         *     test of each provider would run under.
+         */
         get: operations["get_provider_tests"];
         put?: never;
         post?: never;
@@ -5390,6 +5393,36 @@ export interface components {
             mb_per_s: number;
             route?: components["schemas"]["Route"] | null;
         };
+        /** @description What a speed test of one saved provider would run under, computed when asked. */
+        SpeedTestPreview: {
+            /** @description This entry or a likely sibling has a block quota, so a start needs `allow_block`. */
+            block_consent_required: boolean;
+            /**
+             * Format: int64
+             * @description Likely bytes a speed test uses, from the latest speed on the same route; `null`
+             *     when no comparable speed exists.
+             */
+            estimate_bytes?: number | null;
+            /**
+             * Format: int32
+             * @description The download limit a test runs under unless the start ignores it; `null` for no
+             *     limit.
+             */
+            limit_mb_per_s?: number | null;
+            /**
+             * Format: int64
+             * @description Bytes left before the tightest quota of this entry and its likely siblings; `null`
+             *     when none has a quota. Other clients' use of the account is unknown.
+             */
+            remaining_quota_bytes?: number | null;
+            /**
+             * Format: uuid
+             * @description The settings `revision` this preview was computed from. A start sends it back.
+             */
+            revision: string;
+            /** @description How a test would reach the provider now. */
+            route: components["schemas"]["Route"];
+        };
         SqliteRollback: {
             revision: string;
             /** Format: int64 */
@@ -5454,6 +5487,13 @@ export interface components {
         };
         TestStatus: {
             job?: components["schemas"]["Job"] | null;
+            /**
+             * @description What a speed test of each saved provider, enabled or not, would run under, by
+             *     provider id. Computed for each request from the settings and usage counters.
+             */
+            previews: {
+                [key: string]: components["schemas"]["SpeedTestPreview"];
+            };
             /** @description Latest speed test result by provider id. */
             speeds: {
                 [key: string]: components["schemas"]["Speed"];
