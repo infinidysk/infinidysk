@@ -1106,6 +1106,56 @@ async fn healthz_answers_without_sign_in_and_the_probe_reads_it() {
     assert!(infinidysk::healthcheck::probe(addr).await.is_err());
 }
 
+#[tokio::test]
+async fn notification_tests_respect_environment_locked_destinations() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    let destinations = json!([{
+        "id": uuid::Uuid::new_v4(), "name": "managed", "enabled": false,
+        "events": [], "allow_private": true,
+        "service": {"kind": "webhook", "url": url, "secret": uuid::Uuid::new_v4().to_string()}
+    }]);
+    let (addr, cancel, server, _) = start_with(
+        None,
+        [
+            ("INFINIDYSK__UPDATE__CHECK", "false".into()),
+            (
+                "INFINIDYSK__NOTIFICATION_DESTINATIONS",
+                destinations.to_string(),
+            ),
+        ],
+    )
+    .await;
+    let (_, raw) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+    let view: Value = serde_json::from_str(&raw).unwrap();
+    let mut draft = json!({"revision":view["revision"],"destination":view["settings"]["notification_destinations"][0]});
+    let test = async |draft: &Value| {
+        send(
+            addr,
+            &admin_request("POST", "/api/v1/notifications/test", &draft.to_string()),
+        )
+        .await
+    };
+    assert_eq!(draft["destination"]["service"]["secret"], "********");
+    draft["destination"]["allow_private"] = json!(false);
+    assert_eq!(test(&draft).await.0, "HTTP/1.1 400 Bad Request");
+    draft["destination"]["allow_private"] = json!(true);
+    draft["destination"]["service"]["secret"] = json!("");
+    assert_eq!(test(&draft).await.0, "HTTP/1.1 400 Bad Request");
+    draft["destination"]["service"]["secret"] = json!("********");
+    let hook = axum::Router::new().route(
+        "/hook",
+        axum::routing::post(|| async { axum::http::StatusCode::NO_CONTENT }),
+    );
+    let receiver = tokio::spawn(async move { axum::serve(listener, hook).await });
+    let (code, result) = test(&draft).await;
+    assert_eq!(code, "HTTP/1.1 200 OK");
+    assert_eq!(serde_json::from_str::<Value>(&result).unwrap()["ok"], true);
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+    receiver.abort();
+}
+
 /// Exercise the same settings, test and status requests as the notification editor.
 #[tokio::test]
 async fn notification_test_restores_a_saved_signature_only_for_the_original_receiver() {
@@ -1116,6 +1166,8 @@ async fn notification_test_restores_a_saved_signature_only_for_the_original_rece
     let url = format!("http://{}/hook", listener.local_addr().unwrap());
     let received = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&received);
+    let key = uuid::Uuid::new_v4().to_string();
+    let receiver_key = key.clone();
     let hook = axum::Router::new().route(
         "/hook",
         axum::routing::post(move |headers: HeaderMap, body: String| async move {
@@ -1126,7 +1178,7 @@ async fn notification_test_restores_a_saved_signature_only_for_the_original_rece
             assert_eq!(event["id"], headers["x-notification-id"].to_str().unwrap());
             let stamp = headers["x-notification-timestamp"].to_str().unwrap();
             assert_eq!(event["timestamp"], stamp);
-            let signature = sign("test-signing-key", stamp, body.as_bytes());
+            let signature = sign(&receiver_key, stamp, body.as_bytes());
             assert_eq!(
                 headers["x-notification-signature"],
                 format!("sha256={signature}")
@@ -1152,7 +1204,7 @@ async fn notification_test_restores_a_saved_signature_only_for_the_original_rece
             .await
             .unwrap();
         assert_eq!(status, expected, "{raw}");
-        assert!(!raw.contains("test-signing-key"));
+        assert!(!raw.contains(&key));
         assert!(!raw.contains(&url));
         serde_json::from_str(&raw).unwrap()
     };
@@ -1163,7 +1215,7 @@ async fn notification_test_restores_a_saved_signature_only_for_the_original_rece
     let patch = json!({"revision": view["revision"], "changes": {"notification_destinations": [{
         "id": uuid::Uuid::new_v4(), "name": "loopback", "enabled": true,
         "events": ["queue.import.failed"], "allow_private": true,
-        "service": {"kind": "webhook", "url": url, "secret": "test-signing-key"}
+        "service": {"kind": "webhook", "url": url, "secret": key}
     }]}});
     let saved = call("PATCH", settings, &patch, ok).await;
     let d = &saved["settings"]["notification_destinations"][0];
@@ -1185,7 +1237,7 @@ async fn notification_test_restores_a_saved_signature_only_for_the_original_rece
     // A full PUT of a document saved before notifications existed keeps them, with
     // their stored secrets.
     let before = stored().await;
-    assert_eq!(before[0]["service"]["secret"], "test-signing-key");
+    assert_eq!(before[0]["service"]["secret"], key);
     let mut old = call("GET", settings, &Value::Null, ok).await["settings"].clone();
     old.as_object_mut()
         .unwrap()
