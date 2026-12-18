@@ -152,7 +152,10 @@ fn patch(start: u64, message_id: &str) -> Patch {
 
 fn object(kind: &str, seed: u8) -> Object {
     let sha256 = [seed; 32];
-    let mut key = format!("{kind}0123/{seed}.");
+    let mut key = format!("{kind}0123/");
+    if kind != "v1/index/" {
+        let _ = write!(key, "{seed}.");
+    }
     for byte in sha256 {
         let _ = write!(key, "{byte:02x}");
     }
@@ -573,19 +576,12 @@ async fn indexes_and_recovery_need_a_live_source_and_stay_bounded() {
                 .unwrap(),
             RecoverySaved::Stale
         );
-        for n in 0..16 {
+        let exponents: Vec<u32> = (0..15).map(|n| n * 3).chain([u32::MAX]).collect();
+        for (n, &exponent) in (0u8..).zip(&exponents) {
             assert_eq!(
-                db.save_bucket_recovery(
-                    &active,
-                    &source,
-                    SET,
-                    SLICE,
-                    u16::from(n) * 3,
-                    &recovery(n),
-                    3
-                )
-                .await
-                .unwrap(),
+                db.save_bucket_recovery(&active, &source, SET, SLICE, exponent, &recovery(n), 3)
+                    .await
+                    .unwrap(),
                 RecoverySaved::Saved
             );
         }
@@ -621,8 +617,7 @@ async fn indexes_and_recovery_need_a_live_source_and_stay_bounded() {
             ),
             (SET, SLICE, &index, 2)
         );
-        let exponents: Vec<u16> = sets[0].recovery.iter().map(|r| r.exponent).collect();
-        assert_eq!(exponents, (0..16).map(|n| n * 3).collect::<Vec<_>>());
+        assert!(sets[0].recovery.iter().map(|r| r.exponent).eq(exponents));
         assert_eq!(sets[0].recovery[1].verified_at, 4);
 
         // A new destination replaces the index; older packets stay where they are.
@@ -637,6 +632,12 @@ async fn indexes_and_recovery_need_a_live_source_and_stay_bounded() {
         );
         let moved = bind(db, B).await;
         let index_b = object("v1/index/", 5);
+        assert_eq!(
+            db.save_bucket_recovery(&moved, &source, SET, SLICE, 0, &recovery(30), 9)
+                .await
+                .unwrap(),
+            RecoverySaved::NoIndex
+        );
         assert!(
             db.save_bucket_index(&moved, &source, SET, SLICE, &index_b, 9)
                 .await

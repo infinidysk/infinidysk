@@ -224,7 +224,11 @@ async fn seed(s: &Sqlite) -> Seeded {
         .expect("bind")
         .expect("unbound");
     let stored = |kind: &str| Object {
-        key: format!("{kind}x.{}", "05".repeat(32)),
+        key: format!(
+            "{kind}x{}{}",
+            if kind == "v1/index/" { '/' } else { '.' },
+            "05".repeat(32)
+        ),
         sha256: [5; 32],
         encoded_bytes: 9,
     };

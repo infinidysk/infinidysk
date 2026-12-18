@@ -81,7 +81,7 @@ impl Object {
     /// Checks the key's kind prefix, its digest suffix and its path components.
     fn check(&self, kind: &str) -> Result<i64, Error> {
         let mut suffix = String::with_capacity(65);
-        suffix.push('.');
+        suffix.push(if kind == INDEX { '/' } else { '.' });
         for byte in self.sha256 {
             let _ = write!(suffix, "{byte:02x}");
         }
@@ -167,7 +167,7 @@ pub struct SavedSet {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavedRecovery {
-    pub exponent: u16,
+    pub exponent: u32,
     pub destination: [u8; 32],
     pub object: Object,
     pub verified_at: i64,
@@ -749,7 +749,8 @@ impl Db {
         let postgres = matches!(self.pool, Pool::Postgres(_));
         on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            let lock = if postgres { concat!(hold!(), " FOR SHARE") } else { hold!() };
+            // Capture and maintenance can finish the same index at once.
+            let lock = if postgres { concat!(hold!(), " FOR UPDATE") } else { hold!() };
             let held: Option<i16> = sqlx::query_scalar(lock)
                 .bind(&binding.destination[..]).bind(binding.revision).fetch_optional(&mut *tx).await?;
             let owned: Option<i64> = sqlx::query_scalar(owned_source(source.owner))
@@ -801,7 +802,7 @@ impl Db {
         source: &Source,
         set: [u8; 16],
         slice_size: u64,
-        exponent: u16,
+        exponent: u32,
         object: &Object,
         verified_at: i64,
     ) -> Result<RecoverySaved, Error> {
@@ -809,7 +810,8 @@ impl Db {
         let postgres = matches!(self.pool, Pool::Postgres(_));
         on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            let lock = if postgres { concat!(hold!(), " FOR SHARE") } else { hold!() };
+            // Serialize the count and insert across capture and maintenance.
+            let lock = if postgres { concat!(hold!(), " FOR UPDATE") } else { hold!() };
             let held: Option<i16> = sqlx::query_scalar(lock)
                 .bind(&binding.destination[..]).bind(binding.revision).fetch_optional(&mut *tx).await?;
             let owned: Option<i64> = sqlx::query_scalar(owned_source(source.owner))
@@ -820,8 +822,10 @@ impl Db {
                 return Ok(RecoverySaved::Stale);
             }
             let indexed: Option<(Uuid, i64)> = sqlx::query_as(
-                "SELECT id, slice_size FROM repair_bucket_sets WHERE nzb_blob = $1 AND generation = $2 AND set_id = $3")
-                .bind(source.nzb.0).bind(source.generation).bind(&set[..]).fetch_optional(&mut *tx).await?;
+                "SELECT id, slice_size FROM repair_bucket_sets WHERE nzb_blob = $1 \
+                 AND generation = $2 AND set_id = $3 AND destination = $4")
+                .bind(source.nzb.0).bind(source.generation).bind(&set[..])
+                .bind(&binding.destination[..]).fetch_optional(&mut *tx).await?;
             let Some((set_ref, stored_slice)) = indexed else {
                 tx.rollback().await?;
                 return Ok(RecoverySaved::NoIndex);
@@ -833,7 +837,7 @@ impl Db {
             let existing: Option<(Vec<u8>, String, Vec<u8>, i64)> = sqlx::query_as(
                 "SELECT destination, object_key, sha256, encoded_bytes FROM repair_bucket_recovery \
                  WHERE set_ref = $1 AND exponent = $2")
-                .bind(set_ref).bind(i32::from(exponent)).fetch_optional(&mut *tx).await?;
+                .bind(set_ref).bind(i64::from(exponent)).fetch_optional(&mut *tx).await?;
             match existing {
                 Some((destination, key, sha256, stored)) if destination == binding.destination => {
                     if key != object.key || sha256 != object.sha256 || stored != size {
@@ -841,7 +845,7 @@ impl Db {
                         return Err(Error::RepairConflict);
                     }
                     sqlx::query("UPDATE repair_bucket_recovery SET verified_at = $3 WHERE set_ref = $1 AND exponent = $2")
-                        .bind(set_ref).bind(i32::from(exponent)).bind(verified_at).execute(&mut *tx).await?;
+                        .bind(set_ref).bind(i64::from(exponent)).bind(verified_at).execute(&mut *tx).await?;
                 }
                 existing => {
                     let kept: i64 = sqlx::query_scalar(
@@ -858,7 +862,7 @@ impl Db {
                         "INSERT INTO repair_bucket_recovery (set_ref, exponent, destination, object_key, sha256, \
                          encoded_bytes, verified_at) VALUES ($1, $2, $3, $4, $5, $6, $7)"
                     };
-                    sqlx::query(sql).bind(set_ref).bind(i32::from(exponent)).bind(&binding.destination[..])
+                    sqlx::query(sql).bind(set_ref).bind(i64::from(exponent)).bind(&binding.destination[..])
                         .bind(&object.key).bind(&object.sha256[..]).bind(size).bind(verified_at)
                         .execute(&mut *tx).await?;
                 }
@@ -871,7 +875,7 @@ impl Db {
     /// Saved indexes and recovery packets of an unchanged NZB generation, by set ID.
     pub async fn bucket_sets(&self, nzb: BlobId, generation: i64) -> Result<Vec<SavedSet>, Error> {
         type SetRow = (Uuid, Vec<u8>, i64, Vec<u8>, String, Vec<u8>, i64, i64);
-        type RecoveryRow = (Uuid, i32, Vec<u8>, String, Vec<u8>, i64, i64);
+        type RecoveryRow = (Uuid, i64, Vec<u8>, String, Vec<u8>, i64, i64);
         let limit = i64::try_from(MAX_SETS + 1).expect("1025 fits i64");
         let (sets, packets): (Vec<SetRow>, Vec<RecoveryRow>) = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_read()).await?;
@@ -914,7 +918,7 @@ impl Db {
                 .position(|id| *id == set_ref)
                 .ok_or(Error::Corrupt("recovery packet without its set"))?;
             saved[at].recovery.push(SavedRecovery {
-                exponent: u16::try_from(exponent)
+                exponent: u32::try_from(exponent)
                     .map_err(|_| Error::Corrupt("recovery exponent out of range"))?,
                 destination: digest(destination)?,
                 object: object(key, sha256, size)?,

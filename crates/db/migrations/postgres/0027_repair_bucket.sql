@@ -52,7 +52,7 @@ CREATE TABLE repair_bucket_sets (
 -- Verified recovery packets of an indexed set, one row per exponent.
 CREATE TABLE repair_bucket_recovery (
     set_ref UUID NOT NULL REFERENCES repair_bucket_sets (id) ON DELETE CASCADE,
-    exponent INTEGER NOT NULL CHECK (exponent BETWEEN 0 AND 65535),
+    exponent BIGINT NOT NULL CHECK (exponent BETWEEN 0 AND 4294967295),
     destination BYTEA NOT NULL CHECK (length(destination) = 32),
     object_key TEXT NOT NULL CHECK (length(object_key) BETWEEN 1 AND 1024),
     sha256 BYTEA NOT NULL CHECK (length(sha256) = 32),
