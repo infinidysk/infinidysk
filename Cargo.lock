@@ -1461,6 +1461,7 @@ dependencies = [
  "futures-util",
  "hmac 0.13.0",
  "http-body-util",
+ "httpdate",
  "infinidysk-allocator",
  "infinidysk-arr",
  "infinidysk-core",
