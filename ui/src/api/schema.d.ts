@@ -8398,6 +8398,8 @@ export interface operations {
                 failed_max_age_ms?: number;
                 /** @description Hide finished jobs at or before this finish time (Unix milliseconds). */
                 finished_after_ms?: number;
+                /** @description Hide completed jobs that finished at or before this time (Unix milliseconds). Failed jobs stay; `failed_max_age_ms` hides old ones. */
+                completed_after_ms?: number;
             };
             header?: never;
             path?: never;
