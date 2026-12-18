@@ -271,6 +271,14 @@ async fn copies_follow_the_binding_and_refuse_stale_writes() {
         assert_eq!(due(1000).await, [other.id]);
         let verified = db.verified_patch_copies(&active, None, 10).await.unwrap();
         assert_eq!(verified.len(), 1);
+        assert_eq!(
+            db.verified_patch_copy(&active, repair.id).await.unwrap(),
+            verified.first().cloned()
+        );
+        assert_eq!(
+            db.verified_patch_copy(&active, other.id).await.unwrap(),
+            None
+        );
 
         // Pausing and turning off stop uploads and eviction; replies from before cannot commit.
         let paused = db
@@ -333,6 +341,10 @@ async fn copies_follow_the_binding_and_refuse_stale_writes() {
                 .await
                 .unwrap(),
             "already released"
+        );
+        assert_eq!(
+            db.verified_patch_copy(&active, repair.id).await.unwrap(),
+            None
         );
         assert_eq!(
             db.health(f.file.id).await.unwrap(),

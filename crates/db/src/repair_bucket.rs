@@ -525,6 +525,19 @@ impl Db {
         rows.into_iter().map(CopyRow::work).collect()
     }
 
+    /// One repair as [`Db::verified_patch_copies`] lists it, for a candidate the local
+    /// store picked by age. `None` when it is not such a candidate now.
+    pub async fn verified_patch_copy(
+        &self,
+        binding: &Binding,
+        id: PatchId,
+    ) -> Result<Option<CopyWork>, Error> {
+        let row: Option<CopyRow> = on!(self, pool => sqlx::query_as(concat!(copy_rows!(),
+            "p.id = $1 AND ", live!(), " AND c.on_disk AND c.verified_at IS NOT NULL AND c.destination = $2"))
+            .bind(id.0).bind(&binding.destination[..]).fetch_optional(pool).await?);
+        row.map(CopyRow::work).transpose()
+    }
+
     /// Every repair whose only copy is in the bucket, eligible or not: for restart
     /// reconciliation, backups and restoring before a detach.
     pub async fn bucket_only_patches(
