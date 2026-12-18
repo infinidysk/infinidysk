@@ -40,6 +40,8 @@ const ACQUIRE: Duration = Duration::from_secs(10);
 /// From the first hold to the end of cleanup.
 const HARD_LIMIT: Duration = Duration::from_secs(90);
 const SECOND: Duration = Duration::from_secs(1);
+/// The first pause between queue hold attempts, and the time the last attempt keeps.
+const FIRST_HOLD_PAUSE: Duration = Duration::from_millis(100);
 const OPEN_PLAN_PARALLEL: usize = 8;
 const OPEN_PLAN_STARTS_PER_SECOND: u32 = 20;
 /// Progress shows at most this often while articles complete.
@@ -622,7 +624,7 @@ async fn hold_queue<'q>(
     stops: &Stops,
 ) -> Result<DiagnosticHold<'q>, Problem> {
     let busy = || Problem::new(Reason::Busy, "the import queue did not become idle in time");
-    let mut pause = Duration::from_millis(100);
+    let mut pause = FIRST_HOLD_PAUSE;
     loop {
         // The claim lock and the database query share the acquisition deadline.
         let hold = tokio::select! {
@@ -637,15 +639,26 @@ async fn hold_queue<'q>(
         if let Some(hold) = hold {
             return Ok(hold);
         }
-        if tokio::time::Instant::now() + pause > until {
+        let Some(wait) = hold_pause(
+            pause,
+            until.saturating_duration_since(tokio::time::Instant::now()),
+        ) else {
             return Err(busy());
-        }
+        };
         tokio::select! {
             () = stops.token.cancelled() => {}
-            () = tokio::time::sleep(pause) => {}
+            () = tokio::time::sleep(wait) => {}
         }
         pause = (pause * 2).min(SECOND);
     }
+}
+
+/// The pause before the next queue hold attempt with `left` until the deadline:
+/// shortened so the last attempt still starts in time, or `None` when none can.
+fn hold_pause(pause: Duration, left: Duration) -> Option<Duration> {
+    left.checked_sub(FIRST_HOLD_PAUSE)
+        .filter(|kept| !kept.is_zero())
+        .map(|kept| pause.min(kept))
 }
 
 fn limit_evidence(opening: &Opening) -> LimitEvidence {

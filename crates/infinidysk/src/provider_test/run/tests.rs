@@ -304,6 +304,19 @@ async fn a_used_up_budget_stops_sending_and_every_request_still_ends() {
     assert!(diagnostic.finish().await.is_clean());
 }
 
+#[test]
+fn the_queue_hold_keeps_trying_until_its_deadline() {
+    let second = Duration::from_secs(1);
+    assert_eq!(hold_pause(second, Duration::from_secs(10)), Some(second));
+    // Shorter than the pause: one more attempt, with time left to finish it.
+    assert_eq!(
+        hold_pause(second, Duration::from_millis(500)),
+        Some(Duration::from_millis(400))
+    );
+    assert_eq!(hold_pause(second, FIRST_HOLD_PAUSE), None);
+    assert_eq!(hold_pause(second, Duration::ZERO), None);
+}
+
 fn opening(configured: usize, peak_open: usize, depth: usize, limit: Evidence) -> Opening {
     let reserved = Reserve::Primary.protected(peak_open);
     let tested = peak_open - reserved;
