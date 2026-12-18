@@ -437,14 +437,12 @@ async fn a_stopped_measurement_shows_no_speed_and_no_drained_bytes() {
 #[test]
 fn the_queue_hold_keeps_trying_until_its_deadline() {
     let second = Duration::from_secs(1);
-    assert_eq!(hold_pause(second, Duration::from_secs(10)), Some(second));
-    // Shorter than the pause: one more attempt, with time left to finish it.
-    assert_eq!(
-        hold_pause(second, Duration::from_millis(500)),
-        Some(Duration::from_millis(400))
-    );
-    assert_eq!(hold_pause(second, FIRST_HOLD_PAUSE), None);
-    assert_eq!(hold_pause(second, Duration::ZERO), None);
+    let ms = Duration::from_millis;
+    assert_eq!(hold_pause(second, Duration::from_secs(10)), second);
+    assert_eq!(hold_pause(second, ms(500)), ms(250));
+    assert_eq!(hold_pause(second, FIRST_HOLD_PAUSE), ms(50));
+    assert_eq!(hold_pause(second, ms(1)), ms(1));
+    assert_eq!(hold_pause(second, Duration::ZERO), Duration::ZERO);
 }
 
 fn opening(configured: usize, peak_open: usize, depth: usize, limit: Evidence) -> Opening {

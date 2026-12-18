@@ -40,7 +40,7 @@ const ACQUIRE: Duration = Duration::from_secs(10);
 /// From the first hold to the end of cleanup.
 const HARD_LIMIT: Duration = Duration::from_secs(90);
 const SECOND: Duration = Duration::from_secs(1);
-/// The first pause between queue hold attempts, and the time the last attempt keeps.
+/// The first pause between queue hold attempts.
 const FIRST_HOLD_PAUSE: Duration = Duration::from_millis(100);
 const OPEN_PLAN_PARALLEL: usize = 8;
 const OPEN_PLAN_STARTS_PER_SECOND: u32 = 20;
@@ -652,12 +652,10 @@ async fn hold_queue<'q>(
         if let Some(hold) = hold {
             return Ok(hold);
         }
-        let Some(wait) = hold_pause(
+        let wait = hold_pause(
             pause,
             until.saturating_duration_since(tokio::time::Instant::now()),
-        ) else {
-            return Err(busy());
-        };
+        );
         tokio::select! {
             () = stops.token.cancelled() => {}
             () = tokio::time::sleep(wait) => {}
@@ -666,12 +664,12 @@ async fn hold_queue<'q>(
     }
 }
 
-/// The pause before the next queue hold attempt with `left` until the deadline:
-/// shortened so the last attempt still starts in time, or `None` when none can.
-fn hold_pause(pause: Duration, left: Duration) -> Option<Duration> {
-    left.checked_sub(FIRST_HOLD_PAUSE)
-        .filter(|kept| !kept.is_zero())
-        .map(|kept| pause.min(kept))
+/// Near the deadline, leave half the remaining time for another attempt.
+/// Bound the final retries to one per millisecond.
+fn hold_pause(pause: Duration, left: Duration) -> Duration {
+    pause
+        .min((left / 2).max(Duration::from_millis(1)))
+        .min(left)
 }
 
 fn limit_evidence(opening: &Opening) -> LimitEvidence {
