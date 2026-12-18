@@ -348,7 +348,7 @@ async fn a_budget_that_would_hold_back_a_measured_request_fails_the_window() {
         if in_flight {
             flight
                 .tickets
-                .extend(reply.take().map(|t| (u64::MAX, (t, 0))));
+                .extend(reply.take().map(|t| (u64::MAX, (t, 0, false))));
         }
         let filled = flight.fill(&mut diagnostic);
         if waits {
@@ -367,7 +367,7 @@ async fn a_budget_that_would_hold_back_a_measured_request_fails_the_window() {
         }
         assert_eq!(s.server.body_commands(), 0, "nothing was sent");
         let reply = reply
-            .or_else(|| flight.tickets.remove(&u64::MAX).map(|(t, _)| t))
+            .or_else(|| flight.tickets.remove(&u64::MAX).map(|(t, _, _)| t))
             .expect("one reply");
         drop(flight);
         reply.finish(Outcome::Unsent).expect("nothing arrived");
@@ -850,4 +850,41 @@ fn an_oversized_missing_reply_is_an_invalid_reply() {
         assert_eq!(settled, Some(reason), "{wire} of {reserved} bytes");
     }
     assert_eq!(ledger.spend().open, 0, "both tickets are reconciled");
+}
+
+#[tokio::test]
+async fn only_a_repeat_the_provider_was_sent_counts() {
+    let s = setup(1, 1, None).await;
+    let ledger = ledger(&s.quota);
+    let cursor = s.workload.cursor();
+    let article = cursor.next_body().article;
+    let mut flight = Flight {
+        ledger: &ledger,
+        cursor: &cursor,
+        tickets: HashMap::new(),
+        owed: vec![2],
+        held: None,
+        depth: 1,
+        permits_limited: false,
+        articles: 0,
+        measuring: false,
+    };
+    for sequence in [1, 2] {
+        let ticket = ledger.admit_now(Command::Body(article)).expect("fits");
+        flight.tickets.insert(sequence, (ticket, 0, true));
+    }
+    let unsent = completion(1, false, Err(NntpError::Closed), 0);
+    flight
+        .complete(&unsent, None)
+        .expect("an unsent request costs nothing");
+    assert_eq!(
+        cursor.exposure().repeats,
+        0,
+        "it never reached the provider"
+    );
+    let size = usize::try_from(article.bytes).expect("fits");
+    flight
+        .complete(&completion(2, true, Ok(size), 0), None)
+        .expect("a valid reply");
+    assert_eq!(cursor.exposure().repeats, 1);
 }

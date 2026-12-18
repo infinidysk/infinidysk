@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 use super::budget::{Command, Ledger, Outcome, Refused, Ticket};
 use super::policy::Admission;
 use super::window::{MEASURED, Reply, Report, STALL, Tick, WARMUP, Window};
-use super::workload::{Article, Cursor, Workload};
+use super::workload::{Cursor, Draw, Workload};
 use super::{
     Job, LimitEvidence, LimitKind, Percentiles, Phase, Problem, Reason, Run, RunState, Sample,
     Speed, Warning, lock,
@@ -707,10 +707,11 @@ pub(super) struct Measurement {
 struct Flight<'a> {
     ledger: &'a Arc<Ledger>,
     cursor: &'a Cursor,
-    tickets: HashMap<u64, (Ticket, usize)>,
+    /// Each request's ticket, worker, and whether its article is a repeat.
+    tickets: HashMap<u64, (Ticket, usize, bool)>,
     owed: Vec<usize>,
     /// Drawn but not sent; sent next, so no article is skipped.
-    held: Option<&'a Article>,
+    held: Option<Draw<'a>>,
     depth: usize,
     permits_limited: bool,
     articles: usize,
@@ -832,10 +833,8 @@ impl Flight<'_> {
                 if self.owed[worker] >= level {
                     continue;
                 }
-                let article = self
-                    .held
-                    .take()
-                    .unwrap_or_else(|| self.cursor.next_body().article);
+                let draw = self.held.take().unwrap_or_else(|| self.cursor.next_body());
+                let article = draw.article;
                 let command = Command::Body(article);
                 // Nothing reports progress when no request is in flight: never wait then.
                 let ticket = if self.measuring || self.tickets.is_empty() {
@@ -847,7 +846,7 @@ impl Flight<'_> {
                     Ok(ticket) => ticket,
                     Err(Refused::Pending) => {
                         // Retried after the next completion or the window start.
-                        self.held = Some(article);
+                        self.held = Some(draw);
                         return Ok(());
                     }
                     Err(Refused::Budget) => {
@@ -865,12 +864,12 @@ impl Flight<'_> {
                 };
                 match diagnostic.send(worker, &article.id, Some(article.bytes)) {
                     Ok(sequence) => {
-                        self.tickets.insert(sequence, (ticket, worker));
+                        self.tickets.insert(sequence, (ticket, worker, draw.repeat));
                         self.owed[worker] += 1;
                     }
                     Err(refused) => {
                         let _ = ticket.finish(Outcome::Unsent);
-                        self.held = Some(article);
+                        self.held = Some(draw);
                         match refused {
                             // Busy with replies of its own; try the next worker.
                             SendRefused::Full => {}
@@ -905,13 +904,16 @@ impl Flight<'_> {
         completion: &Completion,
         window: Option<&mut Window>,
     ) -> Result<(), Halt> {
-        let Some((ticket, worker)) = self.tickets.remove(&completion.sequence) else {
+        let Some((ticket, worker, repeat)) = self.tickets.remove(&completion.sequence) else {
             return Err(fail(
                 Reason::Internal,
                 "an article reply has no matching request",
             ));
         };
         self.owed[worker] -= 1;
+        if repeat && completion.sent {
+            self.cursor.sent_repeat();
+        }
         settle_reply(ticket, completion)?;
         match completion.result {
             Ok(decoded) => {

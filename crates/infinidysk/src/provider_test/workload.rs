@@ -194,14 +194,11 @@ pub struct Draw<'a> {
     pub article: &'a Article,
     /// The job already handed this article out, to this provider or an earlier one. The
     /// provider may answer it from a cache.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the comparison stops on a repeat once it lands")
-    )]
     pub repeat: bool,
 }
 
-/// How many BODY articles a provider drew, and how many of them were repeats.
+/// How many BODY articles a provider drew, and how many repeats it was sent; see
+/// [`Cursor::sent_repeat`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Exposure {
     pub drawn: u64,
@@ -222,17 +219,22 @@ impl Cursor {
     }
 
     /// The next article to download. After the BODY order runs out it starts over, and
-    /// every later draw counts as a repeat.
+    /// every later draw is a repeat.
     pub fn next_body(&self) -> Draw<'_> {
         let workload = &*self.workload;
         let n = workload.next_body.fetch_add(1, Ordering::Relaxed);
         let (article, laps) = workload.at(&workload.body, n);
-        let repeat = laps > 0;
         self.drawn.fetch_add(1, Ordering::Relaxed);
-        if repeat {
-            self.repeats.fetch_add(1, Ordering::Relaxed);
+        Draw {
+            article,
+            repeat: laps > 0,
         }
-        Draw { article, repeat }
+    }
+
+    /// Counts a repeat [`Draw`] the provider was sent. A repeat drawn but never sent
+    /// does not count.
+    pub fn sent_repeat(&self) {
+        self.repeats.fetch_add(1, Ordering::Relaxed);
     }
 
     #[must_use]
@@ -436,9 +438,12 @@ mod tests {
             cursor.exposure(),
             Exposure {
                 drawn: 7,
-                repeats: 1
-            }
+                repeats: 0
+            },
+            "a repeat counts once it is sent"
         );
+        cursor.sent_repeat();
+        assert_eq!(cursor.exposure().repeats, 1);
     }
 
     #[test]
