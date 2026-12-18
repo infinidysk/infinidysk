@@ -20,7 +20,7 @@ use infinidysk_queue::{
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 
-use super::{Publisher, READERS, Repairs};
+use super::{Blocked, Publisher, READERS, Repairs};
 
 /// Health policy §7.2: three attempts, six hours apart.
 const ATTEMPTS: i32 = 3;
@@ -34,6 +34,9 @@ const MEMORY_BYTES: usize = 256_000_000;
 const WORKER_RESERVE_BYTES: usize = 8_000_000;
 const TRANSFER_BYTES: u64 = 100_000_000_000;
 const TIMEOUT: Duration = Duration::from_hours(1);
+/// A job blocked by storage waits 1, 2, 4, 8 and 16 minutes, then every 30.
+const BLOCKED_MS: i64 = 60_000;
+const BLOCKED_MAX_MS: i64 = 30 * 60_000;
 
 const AVAILABLE: &str =
     "Articles are available. Body spot checks passed; full byte integrity was not checked.";
@@ -72,6 +75,8 @@ pub(super) enum Outcome {
     Restarted,
     /// A previous publication still holds an item or the last refresh slot.
     RefreshBusy,
+    /// Repair storage blocks the attempt; it does not count and retries after the wait.
+    Blocked(Blocked, i64),
     Cancelled,
     Unavailable(String),
     /// Provider, storage or time-limit failure, retried after the cooldown.
@@ -92,7 +97,11 @@ impl Outcome {
     pub(super) fn finish(self, attempts: i32, now: i64) -> Option<Finish> {
         let yielded = matches!(
             self,
-            Self::Yielded | Self::Interrupted | Self::Restarted | Self::RefreshBusy
+            Self::Yielded
+                | Self::Interrupted
+                | Self::Restarted
+                | Self::RefreshBusy
+                | Self::Blocked(..)
         );
         let hashes = |hash_only| if hash_only { HASH_ONLY } else { "" }.to_owned();
         let (state, reason, retry, outcome) = match self {
@@ -123,6 +132,16 @@ impl Outcome {
                 4,
                 "Waiting for a previous FUSE refresh.".to_owned(),
                 Some(now + 60_000),
+                0,
+            ),
+            Self::Blocked(blocked, wait) => (
+                4,
+                match blocked {
+                    Blocked::Storage => "Waiting for repair storage; retrying later.",
+                    Blocked::Uploads => "Waiting for repair uploads to free local space.",
+                }
+                .to_owned(),
+                Some(now.saturating_add(wait)),
                 0,
             ),
             Self::Cancelled => (6, "cancelled".to_owned(), None, 0),
@@ -367,12 +386,13 @@ impl Repairs {
             _ if expired => Outcome::Failed("repair time limit reached".to_owned()),
             _ if stopped.is_cancelled() => Outcome::Cancelled,
             Err(error) if error.is::<super::publish::RefreshBusy>() => Outcome::RefreshBusy,
-            Err(error) => match error.downcast_ref::<Unavailable>() {
-                Some(Unavailable(detail)) => match progress.current_phase() {
+            Err(error) => match (blocked(&error), error.downcast_ref::<Unavailable>()) {
+                (Some(blocked), _) => Outcome::Blocked(blocked, 0),
+                (None, Some(Unavailable(detail))) => match progress.current_phase() {
                     "" => Outcome::Unavailable(format!("repair unavailable: {detail}")),
                     phase => Outcome::Unavailable(format!("repair unavailable: {phase}: {detail}")),
                 },
-                None => Outcome::Failed(format!("{error:#}")),
+                (None, None) => Outcome::Failed(format!("{error:#}")),
             },
             // A late result that published nothing is taken by `_ if expired` above.
             Ok(_) => Outcome::Failed("repair time limit reached".to_owned()),
@@ -386,6 +406,16 @@ impl Repairs {
         let observed = match outcome {
             Outcome::Available(epoch) | Outcome::Damaged(epoch) => Some(epoch),
             _ => None,
+        };
+        let outcome = match outcome {
+            Outcome::Blocked(blocked, _) => Outcome::Blocked(blocked, self.backoff(job, blocked)),
+            outcome => {
+                self.blocked
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&job.id);
+                outcome
+            }
         };
         let Some(finish) = outcome.finish(job.attempts, now_ms()) else {
             return;
@@ -453,6 +483,31 @@ impl Repairs {
             }
             tokio::select! { () = cancel.cancelled() => return, () = tokio::time::sleep(Duration::from_secs(5)) => {} }
         }
+    }
+
+    /// The wait before a job blocked by storage runs again. Warns once per blocked job.
+    fn backoff(&self, job: &Job, blocked: Blocked) -> i64 {
+        let step = {
+            let mut waits = self.blocked.lock().unwrap_or_else(PoisonError::into_inner);
+            // ponytail: forgets every backoff past 1,024 blocked jobs (cancelled while
+            // deferred); keep the count in `repair_jobs` if that ever matters.
+            if waits.len() >= 1_024 && !waits.contains_key(&job.id) {
+                waits.clear();
+            }
+            let step = waits.entry(job.id).or_default();
+            let current = *step;
+            *step = step.saturating_add(1);
+            drop(waits);
+            current
+        };
+        if step == 0 {
+            tracing::warn!(job = %job.id, reason = %blocked, "repair waits for storage");
+        } else {
+            tracing::debug!(job = %job.id, reason = %blocked, "repair still waits for storage");
+        }
+        BLOCKED_MS
+            .saturating_mul(1 << step.min(5))
+            .min(BLOCKED_MAX_MS)
     }
 
     async fn check(
@@ -1160,6 +1215,20 @@ pub(super) fn file_meta_heap_bytes(meta: &infinidysk_core::FileMeta) -> usize {
                     }))
             })),
     }
+}
+
+/// The storage deferral `error` carries: a [`Blocked`] signal, or a repair read that
+/// storage could not serve, at any depth of the chain.
+fn blocked(error: &anyhow::Error) -> Option<Blocked> {
+    error.chain().find_map(|cause| {
+        cause.downcast_ref::<Blocked>().copied().or_else(|| {
+            matches!(
+                cause.downcast_ref::<infinidysk_nntp::Error>(),
+                Some(infinidysk_nntp::Error::RepairUnavailable)
+            )
+            .then_some(Blocked::Storage)
+        })
+    })
 }
 
 fn classify(error: repair::Error) -> anyhow::Error {

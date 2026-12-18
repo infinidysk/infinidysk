@@ -7,7 +7,7 @@ mod storage;
 mod worker;
 pub use publish::Publisher;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -21,6 +21,18 @@ const READERS: usize = 32;
 
 /// Message IDs with a stored repair, as of one repair epoch.
 type Known = Option<(u64, Arc<HashSet<String>>)>;
+
+/// Repair storage blocks a job for now. Never a verdict: the worker defers the claim,
+/// refunds its attempt and retries with backoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Blocked {
+    /// Storage that holds a committed repair cannot be read now.
+    #[error("repair storage is unavailable")]
+    Storage,
+    /// The local repair store has no room until pending uploads let it free space.
+    #[error("the repair store is full until pending uploads finish")]
+    Uploads,
+}
 
 pub struct Repairs {
     db: Db,
@@ -37,6 +49,8 @@ pub struct Repairs {
     /// Set when an operator retires a rollback database so cleanup runs promptly.
     cleanup_due: AtomicBool,
     cleanup_wake: Arc<Notify>,
+    /// Consecutive storage deferrals per job, for their backoff. Lost on restart.
+    blocked: Mutex<HashMap<uuid::Uuid, u32>>,
     /// Held by tests to stop the worker before its next cancellation poll.
     #[cfg(test)]
     poll_gate: tokio::sync::Mutex<()>,
@@ -55,6 +69,7 @@ pub fn install(client: &Client, db: Db, path: PathBuf) -> Arc<Repairs> {
         cleanup_pause: Mutex::new(None),
         cleanup_due: AtomicBool::new(false),
         cleanup_wake: Arc::new(Notify::new()),
+        blocked: Mutex::new(HashMap::new()),
         #[cfg(test)]
         poll_gate: tokio::sync::Mutex::new(()),
     });

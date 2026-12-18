@@ -1383,6 +1383,77 @@ async fn publication_conflict_defers_and_refunds_even_the_last_attempt() {
 }
 
 #[tokio::test]
+async fn a_repair_storage_outage_defers_both_lanes_with_a_refund_and_backoff() {
+    use tokio::sync::watch;
+    let f = Fixture::new().await;
+    let (repairs, vfs, _reader) = delivery(&f).await;
+    // Every stored repair sits behind unreadable storage, and no provider has a copy.
+    let client = Arc::new(Client::new([]));
+    client.set_repairs(Box::new(|_| {
+        Some(Box::pin(async {
+            Err(infinidysk_nntp::Error::RepairUnavailable)
+        }))
+    }));
+    let (_arr_tx, arr) = watch::channel(vec![]);
+    let (_health_tx, settings) = watch::channel(infinidysk_health::Settings::default());
+    let health = Arc::new(
+        infinidysk_health::Health::new(f.db.clone(), client.clone(), arr, settings).unwrap(),
+    );
+    let publisher = Publisher::new(repairs.clone(), vfs).unwrap();
+    let item =
+        f.db.item_by_path("/content/source.bin")
+            .await
+            .unwrap()
+            .unwrap();
+    // Discovery reads the PAR2 index first, through the same outage.
+    let xml = "<nzb>\
+        <file subject=\"source.bin\"><segments>\
+        <segment bytes=\"10\" number=\"1\">repair@loopback</segment>\
+        </segments></file>\
+        <file subject=\"set.par2\"><segments>\
+        <segment bytes=\"10\" number=\"1\">index@loopback</segment>\
+        </segments></file></nzb>";
+    f.db.update_blob(
+        item.nzb_blob.unwrap(),
+        &blob::encode_nzb(xml.as_bytes()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let owner = Owner::Item(item.id);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    for verify in [true, false] {
+        f.db.request_par2(owner, verify, 1).await.unwrap().unwrap();
+        let mut due = 1;
+        let mut waits = Vec::new();
+        for _ in 0..2 {
+            let job =
+                f.db.claim_par2_lane(due, verify, false)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(job.attempts, 1);
+            repairs
+                .attempt(&client, &publisher, &health, &job, &cancel)
+                .await;
+            let saved = f.db.par2_result(owner, verify).await.unwrap().unwrap();
+            assert_eq!(
+                (saved.state, saved.attempts, saved.outcome),
+                (4, 0, 0),
+                "deferred with the attempt refunded and no verdict: {saved:?}"
+            );
+            assert_eq!(saved.reason, "Waiting for repair storage; retrying later.");
+            waits.push(saved.next_at - saved.updated_at);
+            due = saved.next_at;
+        }
+        assert!(
+            (55_000..=60_000).contains(&waits[0]) && (115_000..=120_000).contains(&waits[1]),
+            "the wait doubles: {waits:?}"
+        );
+    }
+    f.close().await;
+}
+
+#[tokio::test]
 async fn publication_retires_readers_when_commit_returns_an_error() {
     use sqlx::Connection as _;
     let f = Fixture::new().await;
@@ -2104,6 +2175,19 @@ fn failed_attempts_retry_after_the_cooldown_then_stop() {
             "playback, shutdown and other repairs do not use a retry"
         );
     }
+    // Local room blocked by pending uploads waits like a storage outage.
+    let blocked = Outcome::Blocked(super::Blocked::Uploads, 60_000)
+        .finish(3, now)
+        .unwrap();
+    assert_eq!(
+        (
+            blocked.state,
+            blocked.retry,
+            blocked.outcome,
+            blocked.yielded
+        ),
+        (4, Some(now + 60_000), 0, true)
+    );
     assert!(Outcome::Escalated.finish(1, now).is_none());
 }
 
