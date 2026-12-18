@@ -57,7 +57,7 @@ pub(crate) const OBJECT_MAX: u64 = 64_000_000;
 /// How long a request may take, by who waits for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lane {
-    /// A reader is waiting: 2 s to the response headers, 5 s in total, at most one
+    /// A reader is waiting: 2 s to the first body byte, 5 s in total, at most one
     /// quick retry. Initial limits to validate against real storage.
     Playback,
     /// Uploads, checks and repair: patient, with a few retries.
@@ -65,7 +65,7 @@ pub(crate) enum Lane {
 }
 
 impl Lane {
-    /// Time to the response headers.
+    /// Time to the first byte of the response body.
     pub(crate) const fn first_byte(self) -> Duration {
         match self {
             Self::Playback => Duration::from_secs(2),

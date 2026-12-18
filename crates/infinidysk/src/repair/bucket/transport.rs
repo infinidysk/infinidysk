@@ -6,8 +6,12 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt as _;
+use http_body_util::{BodyExt as _, Limited};
 use object_store::aws::{AmazonS3, AmazonS3Builder, AwsCredential, S3ConditionalPut};
-use object_store::client::{HttpClient, HttpConnector, HttpError, HttpErrorKind};
+use object_store::client::{
+    HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse,
+    HttpResponseBody, HttpService,
+};
 use object_store::path::Path;
 use object_store::{
     BackoffConfig, ClientOptions, GetOptions, ObjectStore, PutMode, PutOptions, RetryConfig,
@@ -35,16 +39,34 @@ struct Inner {
     destination: Destination,
     playback: AmazonS3,
     background: AmazonS3,
+    writer: AmazonS3,
 }
 
 /// Hands our reqwest client to `object_store`, which then ignores its own
 /// [`ClientOptions`]: TLS, proxy and timeouts are what [`Bucket::connect`] sets.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Direct(reqwest::Client);
 
 impl HttpConnector for Direct {
     fn connect(&self, _: &ClientOptions) -> object_store::Result<HttpClient> {
-        Ok(HttpClient::new(self.0.clone()))
+        Ok(HttpClient::new(self.clone()))
+    }
+}
+
+#[async_trait::async_trait]
+impl HttpService for Direct {
+    async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let response = self.0.call(req).await?;
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        // object_store collects service errors as text before returning to us.
+        // Bound both the size hint and the stream, including chunked errors.
+        Ok(response.map(|body| {
+            let limited = Limited::new(body, 64 * 1024)
+                .map_err(|error| HttpError::new_boxed(HttpErrorKind::Decode, error));
+            HttpResponseBody::new(limited)
+        }))
     }
 }
 
@@ -127,6 +149,11 @@ impl Bucket {
                 max_retries: 3,
                 retry_timeout: Duration::from_secs(60),
             })?,
+            // Settle an uncertain PUT by GET before a caller can try another write.
+            writer: store(RetryConfig {
+                max_retries: 0,
+                ..RetryConfig::default()
+            })?,
             destination,
         })))
     }
@@ -153,23 +180,23 @@ impl Bucket {
     ) -> Result<Option<Bytes>, Problem> {
         let start = Instant::now();
         let end = deadline.map_or_else(|| start + lane.total(), |d| d.min(start + lane.total()));
-        let headers_by = end.min(start + lane.first_byte());
+        let first_by = end.min(start + lane.first_byte());
         let store = match lane {
             Lane::Playback => &self.0.playback,
             Lane::Background => &self.0.background,
         };
         let path = self.path(key)?;
-        let result =
-            match timeout_at(headers_by, store.get_opts(&path, GetOptions::default())).await {
-                Err(_) => return Err(Problem::Timeout),
-                Ok(Err(error)) => {
-                    return match classify(&error) {
-                        Problem::Missing => Ok(None),
-                        problem => Err(problem),
-                    };
-                }
-                Ok(Ok(result)) => result,
-            };
+        let result = match timeout_at(first_by, store.get_opts(&path, GetOptions::default())).await
+        {
+            Err(_) => return Err(Problem::Timeout),
+            Ok(Err(error)) => {
+                return match classify(&error) {
+                    Problem::Missing => Ok(None),
+                    problem => Err(problem),
+                };
+            }
+            Ok(Ok(result)) => result,
+        };
         let size = result.meta.size;
         if size > limit.min(OBJECT_MAX) {
             return Err(Problem::TooLarge);
@@ -177,20 +204,20 @@ impl Bucket {
         let size = usize::try_from(size).map_err(|_| Problem::TooLarge)?;
         let mut body = BytesMut::with_capacity(size);
         let mut stream = result.into_stream();
-        let read = async {
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|error| classify(&error))?;
-                // The announced length may be wrong: never buffer past it.
-                if chunk.len() > size - body.len() {
-                    return Err(Problem::TooLarge);
-                }
-                body.extend_from_slice(&chunk);
+        loop {
+            let by = if body.is_empty() { first_by } else { end };
+            let Some(chunk) = timeout_at(by, stream.next())
+                .await
+                .map_err(|_| Problem::Timeout)?
+            else {
+                break;
+            };
+            let chunk = chunk.map_err(|error| classify(&error))?;
+            if chunk.len() > size - body.len() {
+                return Err(Problem::TooLarge);
             }
-            Ok(())
-        };
-        timeout_at(end, read)
-            .await
-            .map_err(|_| Problem::Timeout)??;
+            body.extend_from_slice(&chunk);
+        }
         if body.len() != size {
             return Err(Problem::Network);
         }
@@ -207,7 +234,7 @@ impl Bucket {
         };
         match timeout(
             Lane::Background.total(),
-            self.0.background.put_opts(&path, body.into(), options),
+            self.0.writer.put_opts(&path, body.into(), options),
         )
         .await
         {
@@ -229,19 +256,8 @@ impl Bucket {
     ) -> Result<Stored, Problem> {
         let expected: [u8; 32] = Sha256::digest(&body).into();
         let length = body.len() as u64;
-        let stored = match mode {
-            WriteMode::Conditional => match self.put(key, body, PutMode::Create).await {
-                Ok(Put::Written) => Stored::Created,
-                Ok(Put::Exists) => Stored::AlreadyPresent,
-                // The write may have landed: read the exact key before any retry.
-                Err(problem) if lost_reply(problem) => {
-                    return match self.read_back(key, length).await {
-                        Ok(found) => same(&found, &expected).map(|()| Stored::AlreadyPresent),
-                        Err(_) => Err(problem),
-                    };
-                }
-                Err(problem) => return Err(problem),
-            },
+        let put = match mode {
+            WriteMode::Conditional => PutMode::Create,
             WriteMode::CheckThenWrite => {
                 match self.get(Lane::Background, key, length, None).await {
                     Ok(Some(found)) => {
@@ -251,9 +267,20 @@ impl Bucket {
                     Err(Problem::TooLarge) => return Err(Problem::Mismatch),
                     Err(problem) => return Err(problem),
                 }
-                self.put(key, body, PutMode::Overwrite).await?;
-                Stored::Created
+                PutMode::Overwrite
             }
+        };
+        let stored = match self.put(key, body, put).await {
+            Ok(Put::Written) => Stored::Created,
+            Ok(Put::Exists) => Stored::AlreadyPresent,
+            Err(problem) if lost_reply(problem) => {
+                return match self.read_back(key, length).await {
+                    Ok(found) => same(&found, &expected).map(|()| Stored::AlreadyPresent),
+                    Err(Problem::Mismatch) => Err(Problem::Mismatch),
+                    Err(_) => Err(problem),
+                };
+            }
+            Err(problem) => return Err(problem),
         };
         same(&self.read_back(key, length).await?, &expected)?;
         Ok(stored)
@@ -321,6 +348,8 @@ pub(super) fn classify(error: &object_store::Error) -> Problem {
         .and_then(RetryError::body)
         .and_then(s3_code)
         .and_then(by_code)
+        && (problem != Problem::Missing || status == Some(404))
+        && (problem != Problem::Unsupported || matches!(status, Some(400 | 501)))
     {
         return problem;
     }
@@ -340,6 +369,7 @@ pub(super) fn classify(error: &object_store::Error) -> Problem {
         Some(401) => Problem::Credentials,
         Some(403) => Problem::Permission,
         Some(408) => Problem::Timeout,
+        Some(409) => Problem::Ambiguous,
         Some(429) => Problem::Throttled,
         Some(501) => Problem::Unsupported,
         Some(507) => Problem::Capacity,

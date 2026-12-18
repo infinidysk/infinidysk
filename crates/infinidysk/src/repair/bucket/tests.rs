@@ -89,6 +89,13 @@ impl Fake {
 
 fn error(status: u16, code: &str) -> Response {
     let status = StatusCode::from_u16(status).unwrap();
+    if code == "OversizedError" {
+        let body = format!(
+            "<Error><Code>NoSuchKey</Code><Message>{}</Message></Error>",
+            "x".repeat(70_000)
+        );
+        return (status, body).into_response();
+    }
     let body =
         format!("<?xml version=\"1.0\"?><Error><Code>{code}</Code><Message>m</Message></Error>");
     let mut response = (status, body).into_response();
@@ -387,22 +394,33 @@ async fn a_store_is_accepted_only_after_a_matching_read_back() {
 async fn a_lost_reply_is_settled_by_reading_the_exact_key() {
     let server = server().await;
     let bucket = server.connect();
-    // Every attempt, retries included, stores and then fails.
-    for _ in 0..4 {
+    for mode in [WriteMode::Conditional, WriteMode::CheckThenWrite] {
+        if mode == WriteMode::CheckThenWrite {
+            server.fake.fault(404, "NoSuchKey");
+        }
+        // The server persisted the bytes but the client lost the success response.
         lock(&server.fake.faults).push_back(Fault {
             status: 500,
             code: "InternalError",
             commit: true,
         });
+        let k = key(&format!("v1/patch/lost-{mode:?}"));
+        let stored = bucket.store(mode, &k, Bytes::from_static(b"article")).await;
+        assert_eq!(stored, Ok(Stored::AlreadyPresent));
+        let seen = server.fake.seen();
+        let last = &seen[seen.len() - 2..];
+        assert_eq!(last[0].method, Method::PUT);
+        assert_eq!(last[1].method, Method::GET);
+        assert_eq!(last[0].path, last[1].path);
+        assert_eq!(
+            seen.iter()
+                .filter(|r| r.method == Method::PUT && r.path == last[0].path)
+                .count(),
+            1
+        );
     }
-    let k = key("v1/patch/lost");
-    let body = Bytes::from_static(b"article");
-    let stored = bucket.store(WriteMode::Conditional, &k, body).await;
-    assert_eq!(stored, Ok(Stored::AlreadyPresent));
     // Nothing was stored this time: the failure stays.
-    for _ in 0..4 {
-        server.fake.fault(503, "SlowDown");
-    }
+    server.fake.fault(503, "SlowDown");
     let other = key("v1/patch/other");
     let put = bucket
         .put(&other, Bytes::new(), object_store::PutMode::Create)
@@ -445,6 +463,8 @@ async fn reads_are_bounded_and_only_no_such_key_is_missing() {
         (404, "", Problem::Ambiguous),
         (404, "NoSuchBucket", Problem::NoBucket),
         (403, "AccessDenied", Problem::Permission),
+        (403, "NoSuchKey", Problem::Permission),
+        (404, "OversizedError", Problem::Network),
         (403, "RequestTimeTooSkewed", Problem::Clock),
         (400, "AuthorizationHeaderMalformed", Problem::Region),
         // Reported, never followed: the location points elsewhere.

@@ -10,11 +10,13 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 argon2.workspace = true
+async-trait.workspace = true
 axum = { workspace = true, features = ["form", "http1", "json", "multipart", "query", "tokio"] }
 base64.workspace = true
 bytes.workspace = true
 flate2.workspace = true
 hmac.workspace = true
+http-body-util.workspace = true
 httpdate.workspace = true
 infinidysk-allocator.workspace = true
 infinidysk-arr.workspace = true
@@ -63,7 +65,6 @@ blake2.workspace = true
 bzip2.workspace = true
 ed25519-dalek.workspace = true
 infinidysk-par2.workspace = true
-http-body-util.workspace = true
 infinidysk-testkit.workspace = true
 proptest.workspace = true
 rcgen.workspace = true
