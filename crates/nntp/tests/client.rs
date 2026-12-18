@@ -1113,6 +1113,17 @@ async fn lease_holds_background_work_and_playback_preempts_it() {
 }
 
 #[tokio::test]
+async fn a_zero_drain_takes_an_idle_client_at_once() {
+    let server = LoopbackServer::start([]).await.unwrap();
+    let port = server.addr().port();
+    let downloads = Downloads::new(16);
+    let client = Client::new([provider(port, 0, None, &downloads)]);
+
+    let lease = client.exclusive(&port.to_string(), Duration::ZERO).await;
+    assert!(lease.is_some());
+}
+
+#[tokio::test]
 #[allow(clippy::significant_drop_tightening)] // The client must outlive the drained reply.
 async fn bodies_drained_after_the_caller_left_reach_the_sink() {
     let corpus = Corpus::generate(1025, 1, ARTICLE_SIZE);

@@ -1262,9 +1262,10 @@ impl Client {
             }
             tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
         }
+        // Deadline checks run only before a wait, so a zero `drain` still takes an idle
+        // client at once.
         loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if lease.token.is_cancelled() || remaining.is_zero() {
+            if lease.token.is_cancelled() {
                 return None;
             }
             let providers = self.snapshot();
@@ -1289,7 +1290,7 @@ impl Client {
             }
             tokio::time::sleep(Duration::from_millis(10).min(remaining)).await;
         }
-        (!lease.token.is_cancelled() && tokio::time::Instant::now() < deadline).then_some(lease)
+        (!lease.token.is_cancelled()).then_some(lease)
     }
 
     fn cancel_lease(&self) {
