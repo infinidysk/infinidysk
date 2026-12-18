@@ -86,10 +86,10 @@ impl Setup {
             }
         });
         Copying {
+            slot,
             cancel,
             wake,
             task,
-            slot,
         }
     }
 

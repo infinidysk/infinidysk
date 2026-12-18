@@ -1368,7 +1368,7 @@
         "label": "Provider unavailable"
       },
       "queue_import_completed": {
-        "hint": "An NZB finished importing. Busy servers send many of these.",
+        "grouping_hint": "Successful imports are grouped for 30 seconds.",
         "label": "Import completed"
       },
       "queue_import_failed": {

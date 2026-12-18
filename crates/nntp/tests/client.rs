@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use infinidysk_core::trace::{Probe, SlotTracker};
 use infinidysk_nntp::{
-    Client, Downloads, Endpoint, Error, Expect, HedgeHint, Phase, Pool, PoolConfig, Progress,
-    Provider, TlsMode, Usage, Workload,
+    Client, Credentials, Downloads, Endpoint, Error, Expect, HedgeHint, Phase, Pool, PoolConfig,
+    Progress, Provider, ProviderRoute, TlsMode, Usage, Workload,
 };
 use infinidysk_testkit::{Article, Corpus, Impairment, LoopbackServer, placed, post};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1158,6 +1158,60 @@ async fn lease_holds_background_work_and_playback_preempts_it() {
     assert!(lease.token().is_cancelled());
     drop(lease);
     queued.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_zero_drain_takes_an_idle_client_at_once() {
+    let server = LoopbackServer::start([]).await.unwrap();
+    let port = server.addr().port();
+    let downloads = Downloads::new(16);
+    let client = Client::new([provider(port, 0, None, &downloads)]);
+
+    assert!(
+        client
+            .exclusive(&port.to_string(), Duration::ZERO)
+            .await
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn a_route_retired_on_its_own_still_falls_back_to_other_providers() {
+    let corpus = Corpus::generate(1025, 1, ARTICLE_SIZE);
+    let primary = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let backup = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let downloads = Downloads::new(16);
+    let route = ProviderRoute::default();
+    // The primary dials on its own route, so retiring it leaves the snapshot in place.
+    let mut first = provider(primary.addr().port(), 0, None, &downloads);
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        primary.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap()
+    .with_route(route.clone());
+    let config = PoolConfig {
+        max_connections: 2,
+        pipeline_depth: 2,
+        idle_timeout: Duration::from_secs(5),
+        min_connections: 0,
+    };
+    first.pool = Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap();
+    let client = Client::new([first, provider(backup.addr().port(), 1, None, &downloads)]);
+    route.retire();
+
+    let id = &corpus.articles[0].message_id;
+    let body = body(&client, id).await.unwrap();
+    assert_eq!(body.data, corpus.data[..ARTICLE_SIZE]);
+    assert_eq!(primary.body_commands(), 0);
+    assert_eq!(backup.body_commands(), 1);
 }
 
 #[tokio::test]
@@ -3267,4 +3321,757 @@ async fn playback_avoids_background_saturated_peer_when_same_priority_peer_is_re
         .await
         .unwrap();
     assert_eq!(a.body_commands(), 1);
+}
+
+#[tokio::test]
+async fn retire_keeps_shared_connection_limit_across_warm_and_lowering_limit() {
+    let corpus = Corpus::generate(1025, 6, ARTICLE_SIZE);
+    let server = LoopbackServer::start_limited(corpus.articles.clone(), 2)
+        .await
+        .unwrap();
+    let make = |max_connections, min_connections| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            Some(Credentials {
+                username: "u".to_owned(),
+                password: "p".to_owned(),
+            }),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_secs(5),
+            min_connections,
+        };
+        Provider {
+            pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+            key: "primary".to_owned(),
+            name: "primary".to_owned(),
+            priority: 0,
+            backbone: None,
+        }
+    };
+    let client = Arc::new(Client::new([make(2, 2)]));
+
+    // Phase 1: keep limit at 2 with warm floor 2; warm() opens nothing and a 3rd request
+    // waits on the new pool instead of hitting 502 or failing with Unavailable.
+    let (a0, r0) = server.hold_article(&corpus.articles[0].message_id);
+    let (a1, r1) = server.hold_article(&corpus.articles[1].message_id);
+    let f0 = tokio::spawn({
+        let (client, id) = (Arc::clone(&client), corpus.articles[0].message_id.clone());
+        async move { body(&client, &id).await.map(drop) }
+    });
+    let f1 = tokio::spawn({
+        let (client, id) = (Arc::clone(&client), corpus.articles[1].message_id.clone());
+        async move { body(&client, &id).await.map(drop) }
+    });
+    tokio::time::timeout(Duration::from_secs(2), a0)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), a1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(server.open_connections(), 2);
+
+    client.retire([make(2, 2)]);
+    client.warm().await;
+    assert_eq!(server.peak_connections(), 2);
+    assert_eq!(client.stats()[0].connect_failures, 0);
+    assert!(client.stats()[0].paused.is_none());
+
+    let f2 = tokio::spawn({
+        let (client, id) = (Arc::clone(&client), corpus.articles[2].message_id.clone());
+        async move { body(&client, &id).await.map(drop) }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.free_permits() != Some(1) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("third request entered the new pool and is waiting for a slot");
+    assert!(!f2.is_finished(), "waiting for old slot, not Unavailable");
+    assert_eq!(server.peak_connections(), 2);
+
+    r0.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), f0)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), f2)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    r1.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), f1)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    // Wait for Phase-1 retired sockets to finish QUIT and release their client-side slots
+    // by driving warm_after_retire() until the new pool reaches its full warm floor (2).
+    tokio::time::timeout(Duration::from_secs(2), client.warm_after_retire())
+        .await
+        .expect("new pool warmed to full floor after retired sockets closed");
+    assert_eq!(client.stats()[0].live, 2);
+    assert_eq!(server.peak_connections(), 2);
+    assert_eq!(client.stats()[0].connect_failures, 0);
+    assert!(client.stats()[0].paused.is_none());
+
+    // Phase 2: lower max_connections from 2 to 1 while both connections are held.
+    // Releasing only one old BODY leaves 1 old socket open, so the new pool (cap 1)
+    // must still not open a socket until the second old BODY finishes too.
+    let (a3, r3) = server.hold_article(&corpus.articles[3].message_id);
+    let (a4, r4) = server.hold_article(&corpus.articles[4].message_id);
+    let f3 = tokio::spawn({
+        let (client, id) = (Arc::clone(&client), corpus.articles[3].message_id.clone());
+        async move { body(&client, &id).await.map(drop) }
+    });
+    let f4 = tokio::spawn({
+        let (client, id) = (Arc::clone(&client), corpus.articles[4].message_id.clone());
+        async move { body(&client, &id).await.map(drop) }
+    });
+    tokio::time::timeout(Duration::from_secs(2), a3)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), a4)
+        .await
+        .unwrap()
+        .unwrap();
+
+    client.retire([make(1, 1)]);
+    client.warm().await;
+    let f5 = tokio::spawn({
+        let (client, id) = (Arc::clone(&client), corpus.articles[5].message_id.clone());
+        async move { body(&client, &id).await.map(drop) }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.free_permits() != Some(0) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("f5 claimed the single permit of the lowered pool");
+
+    let logins_before = server.logins();
+    assert!(logins_before >= 4, "credentials must record logins");
+    r3.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), f3)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while server.open_connections() != 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first retired socket closed");
+    // Actively invoke warm() (cap 1, warm floor 1) while 1 old socket still holds the
+    // provider's lone slot: it must synchronously decline to dial, and f5 must stay parked.
+    client.warm().await;
+    assert!(
+        !f5.is_finished(),
+        "new pool (cap 1) must stay blocked while 1 old socket is still open"
+    );
+    assert_eq!(server.open_connections(), 1);
+    assert_eq!(server.logins(), logins_before);
+
+    r4.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), f4)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), f5)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(server.logins(), logins_before + 1);
+    assert_eq!(server.peak_connections(), 2);
+    assert_eq!(client.stats()[0].connect_failures, 0);
+    assert!(client.stats()[0].paused.is_none());
+}
+
+#[tokio::test]
+async fn queued_request_follows_multiple_rapid_retires_without_exceeding_limit() {
+    let corpus = Corpus::generate(1025, 3, ARTICLE_SIZE);
+    let server = LoopbackServer::start_limited(corpus.articles.clone(), 2)
+        .await
+        .unwrap();
+    let make = || {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 2,
+        };
+        Provider {
+            pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+            key: "primary".to_owned(),
+            name: "primary".to_owned(),
+            priority: 0,
+            backbone: None,
+        }
+    };
+    let client = Arc::new(Client::new([make()]));
+    let (a0, r0) = server.hold_article(&corpus.articles[0].message_id);
+    let (a1, r1) = server.hold_article(&corpus.articles[1].message_id);
+    let f0 = tokio::spawn({
+        let (client, id) = (Arc::clone(&client), corpus.articles[0].message_id.clone());
+        async move { body(&client, &id).await.map(drop) }
+    });
+    let f1 = tokio::spawn({
+        let (client, id) = (Arc::clone(&client), corpus.articles[1].message_id.clone());
+        async move { body(&client, &id).await.map(drop) }
+    });
+    tokio::time::timeout(Duration::from_secs(2), a0)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), a1)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Queue a 3rd request on generation 0 (admission is full at 2/2).
+    let tracker = Arc::new(SlotTracker::default());
+    let f2 = tokio::spawn({
+        let (client, id, tracker) = (
+            Arc::clone(&client),
+            corpus.articles[2].message_id.clone(),
+            Arc::clone(&tracker),
+        );
+        async move {
+            let probe = Probe {
+                trace: None,
+                wait: None,
+                watch: None,
+                segment: 0,
+                hedge: false,
+                size: 0,
+                held: Some(tracker),
+            };
+            client
+                .body(&id, Workload::Queue, Some(&probe))
+                .await
+                .map(drop)
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while tracker.active_providers() != [0] {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("f2 queued in generation 0 admission");
+    assert_eq!(tracker.total_held(), 0);
+
+    // Synchronize f2 into each of 3 successive generations before retiring it again, so
+    // the request truly traverses 3 retires (failing any single-move limit).
+    for _ in 0..3 {
+        client.retire([make()]);
+        client.warm().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while client.free_permits() != Some(1) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("f2 moved into the new generation and claimed a permit");
+        assert_eq!(server.peak_connections(), 2);
+        assert_eq!(client.stats()[0].connect_failures, 0);
+    }
+
+    r0.send(()).unwrap();
+    r1.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), f0)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), f1)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), f2)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(server.peak_connections(), 2);
+    assert_eq!(client.stats()[0].connect_failures, 0);
+}
+
+#[tokio::test]
+async fn retire_preserves_priority_routing_defers_failed_stats_and_holds_slot_until_quit() {
+    let corpus = Corpus::generate(1025, 3, ARTICLE_SIZE);
+    let primary = LoopbackServer::start_limited(corpus.articles.clone(), 2)
+        .await
+        .unwrap();
+    let backup = LoopbackServer::start_limited(corpus.articles.clone(), 2)
+        .await
+        .unwrap();
+    let make = |port, priority, key: &str, max_connections| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+            key: key.to_owned(),
+            name: key.to_owned(),
+            priority,
+            backbone: None,
+        }
+    };
+
+    // 1. Saturated retiring primary must not spill ordinary reads to priority-1 backup.
+    let client = Arc::new(Client::new([
+        make(primary.addr().port(), 0, "p0", 2),
+        make(backup.addr().port(), 1, "p1", 2),
+    ]));
+    let (a0, r0) = primary.hold_article(&corpus.articles[0].message_id);
+    let (a1, r1) = primary.hold_article(&corpus.articles[1].message_id);
+    let f0 = tokio::spawn({
+        let (client, id) = (Arc::clone(&client), corpus.articles[0].message_id.clone());
+        async move { body(&client, &id).await.map(drop) }
+    });
+    let f1 = tokio::spawn({
+        let (client, id) = (Arc::clone(&client), corpus.articles[1].message_id.clone());
+        async move { body(&client, &id).await.map(drop) }
+    });
+    tokio::time::timeout(Duration::from_secs(2), a0)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), a1)
+        .await
+        .unwrap()
+        .unwrap();
+    client.retire([
+        make(primary.addr().port(), 0, "p0", 2),
+        make(backup.addr().port(), 1, "p1", 2),
+    ]);
+    let f2 = tokio::spawn({
+        let (client, id) = (Arc::clone(&client), corpus.articles[2].message_id.clone());
+        async move { body(&client, &id).await.map(drop) }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.free_permits() != Some(1) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(backup.body_commands(), 0);
+    r0.send(()).unwrap();
+    r1.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), f0)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), f1)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), f2)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(backup.body_commands(), 0);
+    assert_eq!(primary.peak_connections(), 2);
+
+    // 2. Corrupt copy on sole old A while a save retires old A and adds healthy backup B:
+    //    no entry in the old snapshot returned `Retired`, yet `request` must still migrate
+    //    to the new snapshot, succeed on B, and leave A's WorkloadStats::failed at 0.
+    let mut corrupt_article = corpus.articles[0].clone();
+    let at = corrupt_article
+        .wire
+        .windows(7)
+        .position(|w| w == b"pcrc32=")
+        .unwrap()
+        + 7;
+    corrupt_article.wire[at] = if corrupt_article.wire[at] == b'0' {
+        b'1'
+    } else {
+        b'0'
+    };
+    let corrupt_primary = LoopbackServer::start([corrupt_article]).await.unwrap();
+    let (ca, cr) = corrupt_primary.hold_article(&corpus.articles[0].message_id);
+    let client = Arc::new(Client::new([make(
+        corrupt_primary.addr().port(),
+        0,
+        "corrupt",
+        2,
+    )]));
+    let migrated = tokio::spawn({
+        let (client, id) = (Arc::clone(&client), corpus.articles[0].message_id.clone());
+        async move { body(&client, &id).await.map(drop) }
+    });
+    tokio::time::timeout(Duration::from_secs(2), ca)
+        .await
+        .unwrap()
+        .unwrap();
+    client.retire([
+        make(corrupt_primary.addr().port(), 0, "corrupt", 2),
+        make(backup.addr().port(), 1, "backup", 2),
+    ]);
+    cr.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), migrated)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        client.stats()[0].workloads[0].failed,
+        0,
+        "migrated cascade that succeeded on new backup must not record a caller-visible failure"
+    );
+
+    // 3. A retired socket holding its slot until QUIT finishes blocks the new generation
+    //    for the same provider key from opening a second connection past cap 1.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let quit_client = Arc::new(Client::new([make(port, 0, "scripted", 1)]));
+    let warm_task = tokio::spawn({
+        let client = Arc::clone(&quit_client);
+        async move { client.prewarm(1).await }
+    });
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut first = BufReader::new(stream);
+    first.get_mut().write_all(b"200 ready\r\n").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), warm_task)
+        .await
+        .unwrap()
+        .unwrap();
+
+    quit_client.retire([make(port, 0, "scripted", 1)]);
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(2), first.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(line.trim_end(), "QUIT");
+
+    let mut stat = Box::pin(quit_client.stat("a@test", Workload::Health, None));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(matches!(
+        stat.as_mut().poll(&mut cx),
+        std::task::Poll::Pending
+    ));
+    assert_eq!(
+        quit_client.free_permits(),
+        Some(0),
+        "stat entered the new pool and reached the slot wait"
+    );
+    assert_eq!(quit_client.stats()[0].connecting, 0);
+    tokio::select! {
+        res = &mut stat => panic!("stat finished while retired socket held QUIT: {res:?}"),
+        accepted = listener.accept() => {
+            panic!("new pool connected before retired socket finished QUIT: {accepted:?}")
+        }
+        () = tokio::time::sleep(Duration::from_millis(50)) => {}
+    }
+    assert_eq!(quit_client.stats()[0].connecting, 0);
+    first.get_mut().write_all(b"205 closing\r\n").await.unwrap();
+    drop(first);
+
+    let accept_and_answer = async {
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut second = BufReader::new(stream);
+        second.get_mut().write_all(b"200 ready\r\n").await.unwrap();
+        let mut cmd = String::new();
+        tokio::time::timeout(Duration::from_secs(2), second.read_line(&mut cmd))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cmd.trim_end(), "STAT <a@test>");
+        second
+            .get_mut()
+            .write_all(b"223 0 <a@test>\r\n")
+            .await
+            .unwrap();
+    };
+    let (stat_res, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(stat, accept_and_answer)
+    })
+    .await
+    .unwrap();
+    stat_res.unwrap();
+}
+
+#[tokio::test]
+async fn manual_retry_waits_for_retired_slots_and_aborted_dials_release_capacity() {
+    let corpus = Corpus::generate(1025, 2, ARTICLE_SIZE);
+    let server = LoopbackServer::start_limited(corpus.articles.clone(), 1)
+        .await
+        .unwrap();
+    let make = || {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 1,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+            key: "only".to_owned(),
+            name: "only".to_owned(),
+            priority: 0,
+            backbone: None,
+        }
+    };
+    // Retire while the sole slot is held on a scripted listener, then invoke manual retry.
+    // Actively observe the listener while the retired socket stays open: retry must wait
+    // without dialing a second socket and without falsely failing via `joined`.
+    let retry_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let retry_port = retry_listener.local_addr().unwrap().port();
+    let make_retry = || {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            retry_port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 1,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+            key: "retry-only".to_owned(),
+            name: "retry-only".to_owned(),
+            priority: 0,
+            backbone: None,
+        }
+    };
+    let retry_client = Arc::new(Client::new([make_retry()]));
+    let prewarm_first = tokio::spawn({
+        let client = Arc::clone(&retry_client);
+        async move { client.prewarm(1).await }
+    });
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(2), retry_listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut first_conn = BufReader::new(stream);
+    first_conn
+        .get_mut()
+        .write_all(b"200 ready\r\n")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), prewarm_first)
+        .await
+        .unwrap()
+        .unwrap();
+
+    retry_client.retire([make_retry()]);
+    let mut quit_line = String::new();
+    tokio::time::timeout(Duration::from_secs(2), first_conn.read_line(&mut quit_line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(quit_line.trim_end(), "QUIT");
+
+    let mut retry = Box::pin(retry_client.retry("retry-only"));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(matches!(
+        retry.as_mut().poll(&mut cx),
+        std::task::Poll::Pending
+    ));
+    assert_eq!(retry_client.stats()[0].connecting, 0);
+    tokio::select! {
+        res = &mut retry => panic!("manual retry finished while retired socket held QUIT: {res:?}"),
+        accepted = retry_listener.accept() => {
+            panic!("manual retry connected before retired socket finished QUIT: {accepted:?}")
+        }
+        () = tokio::time::sleep(Duration::from_millis(50)) => {}
+    }
+    assert_eq!(retry_client.stats()[0].connecting, 0);
+
+    first_conn
+        .get_mut()
+        .write_all(b"205 closing\r\n")
+        .await
+        .unwrap();
+    drop(first_conn);
+
+    let accept_retry = async {
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(2), retry_listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut second_conn = BufReader::new(stream);
+        second_conn
+            .get_mut()
+            .write_all(b"200 ready\r\n")
+            .await
+            .unwrap();
+        second_conn
+    };
+    let (retry_res, second_conn) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(retry, accept_retry)
+    })
+    .await
+    .unwrap();
+    assert_eq!(retry_res, Some(Ok(())));
+    assert_eq!(retry_client.stats()[0].connect_failures, 0);
+    drop(second_conn);
+
+    // Cancelled prewarm and interrupted handshake must release shared slots cleanly.
+    let hanging = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hanging_port = hanging.local_addr().unwrap().port();
+    let make_hanging = |port| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 1,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+            key: "only".to_owned(),
+            name: "only".to_owned(),
+            priority: 0,
+            backbone: None,
+        }
+    };
+    let client = Arc::new(Client::new([make_hanging(hanging_port)]));
+    let prewarm = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { client.prewarm(1).await }
+    });
+    let (_accepted, _) = tokio::time::timeout(Duration::from_secs(2), hanging.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    prewarm.abort();
+    let _ = prewarm.await;
+
+    // Retiring back to the working server must find full capacity (1) free.
+    client.retire([make()]);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        body(&client, &corpus.articles[1].message_id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(server.peak_connections(), 1);
+}
+
+#[tokio::test]
+async fn custom_provider_endpoint_change_does_not_inherit_retired_miss() {
+    let corpus = Corpus::generate(1025, 1, ARTICLE_SIZE);
+    let id = corpus.articles[0].message_id.clone();
+    let old_server = LoopbackServer::start([]).await.unwrap();
+    let new_server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (arrived, release) = old_server.hold_article(&id);
+    let make = |port| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 1,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+            key: "custom-id".to_owned(),
+            name: "custom".to_owned(),
+            priority: 0,
+            backbone: None,
+        }
+    };
+    let client = Arc::new(Client::new([make(old_server.addr().port())]));
+    let fetch = tokio::spawn({
+        let (client, id) = (Arc::clone(&client), id.clone());
+        async move { body(&client, &id).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), arrived)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Point the same custom provider id at a different server while the old one is
+    // still serving 430; the migrated request must query the new endpoint instead of
+    // skipping it via the old endpoint's miss-cache entry.
+    client.retire([make(new_server.addr().port())]);
+    release.send(()).unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), fetch)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.data, corpus.data);
+    assert_eq!(new_server.body_commands(), 1);
 }
