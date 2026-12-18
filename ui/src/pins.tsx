@@ -11,7 +11,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { api, body, type Schemas } from "./api/client";
 import { bytes, fixed, stamp } from "./format";
 import type { MessageKey } from "./i18n";
-import { Failure, Field, Loading, PAGE, Pager, Panel, Status, pageWithin } from "./ui";
+import { Failure, Loading, PAGE, Pager, Panel, Status, pageWithin } from "./ui";
 
 const labels: Record<Schemas["PinState"], MessageKey> = {
   unpinned: "pins.unpinned",
@@ -94,30 +94,37 @@ export function FilePin({ id }: { id: string }) {
             </div>
           ))}
           {!manual && (
-            <div className="flex flex-wrap items-center gap-2">
-              <Select disabled={busy} value={period} onValueChange={(p) => { change.reset(); setPeriod(p); }}>
-                <SelectTrigger aria-label={t("pins.duration")}><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="forever">{t("pins.forever")}</SelectItem>
-                  <SelectItem value="1">{t("pins.days", { count: 1 })}</SelectItem>
-                  <SelectItem value="7">{t("pins.days", { count: 7 })}</SelectItem>
-                  <SelectItem value="30">{t("pins.days", { count: 30 })}</SelectItem>
-                  <SelectItem value="custom">{t("pins.custom")}</SelectItem>
-                </SelectContent>
-              </Select>
-              <Button size="sm" variant="outline" disabled={!valid || busy} onClick={() => change.mutate({ source: "manual", seconds: forever ? undefined : days * DAY })}>
-                <Pin />{value.sources.length ? t("pins.keep") : t("pins.pin")}
-              </Button>
+            <div className="grid gap-1.5">
+              {/* The days field sits between the duration and the button, so Tab reaches the value before the action. */}
+              <div className="flex flex-wrap items-center gap-2">
+                <Select disabled={busy} value={period} onValueChange={(p) => { change.reset(); setPeriod(p); }}>
+                  <SelectTrigger aria-label={t("pins.duration")}><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="forever">{t("pins.forever")}</SelectItem>
+                    <SelectItem value="1">{t("pins.days", { count: 1 })}</SelectItem>
+                    <SelectItem value="7">{t("pins.days", { count: 7 })}</SelectItem>
+                    <SelectItem value="30">{t("pins.days", { count: 30 })}</SelectItem>
+                    <SelectItem value="custom">{t("pins.custom")}</SelectItem>
+                  </SelectContent>
+                </Select>
+                {period === "custom" && (
+                  <span className="flex items-center gap-2">
+                    <Input id={`pin-days-${id}`} type="number" className="w-24" min={1} max={36500} value={custom} disabled={busy}
+                      aria-label={t("pins.custom_days")}
+                      aria-invalid={valid ? undefined : true}
+                      aria-describedby={valid ? undefined : `pin-days-${id}-error`}
+                      onChange={(e) => { change.reset(); setCustom(e.target.value); }} />
+                    <span aria-hidden>{t("pins.unit")}</span>
+                  </span>
+                )}
+                <Button size="sm" variant="outline" disabled={!valid || busy} onClick={() => change.mutate({ source: "manual", seconds: forever ? undefined : days * DAY })}>
+                  <Pin />{value.sources.length ? t("pins.keep") : t("pins.pin")}
+                </Button>
+              </div>
+              {period === "custom" && !valid && (
+                <p id={`pin-days-${id}-error`} className="text-destructive text-xs">{t("pins.invalid")}</p>
+              )}
             </div>
-          )}
-          {!manual && period === "custom" && (
-            <Field id={`pin-days-${id}`} label={t("pins.custom")} error={valid ? undefined : t("pins.invalid")}>
-              <span className="flex items-center gap-2">
-                <Input id={`pin-days-${id}`} type="number" className="w-24" min={1} max={36500} value={custom} disabled={busy}
-                  onChange={(e) => { change.reset(); setCustom(e.target.value); }} />
-                {t("pins.unit")}
-              </span>
-            </Field>
           )}
         </>
       )}

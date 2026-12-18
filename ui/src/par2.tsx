@@ -123,7 +123,11 @@ const cleanupResolve: Record<Schemas["CleanupResolution"], MessageKey> = {
 
 const code = { code: <code className="break-all" /> };
 
-function CleanupPaused({ pause }: { pause: Schemas["RepairCleanupPause"] }) {
+/**
+ * Why repair cleanup is paused and how to resolve it. `here` hides the button to the settings page the user is
+ * already on (Settings › Database and Settings › Backups repeat this alert).
+ */
+export function CleanupPaused({ pause, here }: { pause: Schemas["RepairCleanupPause"]; here?: boolean }) {
   const { t } = useTranslation();
   const summary = pause.resolution === "directory_sync" ? cleanupSync[pause.database] : cleanupRead[pause.database];
   return (
@@ -138,12 +142,12 @@ function CleanupPaused({ pause }: { pause: Schemas["RepairCleanupPause"] }) {
           {pause.reason}
         </p>
         <p>{t(cleanupResolve[pause.resolution])}</p>
-        {pause.resolution === "database_settings" && (
+        {!here && pause.resolution === "database_settings" && (
           <Button asChild variant="outline" size="sm">
             <Link to="/settings/database">{t("par2.cleanup_paused.open_database")}</Link>
           </Button>
         )}
-        {pause.resolution === "backup_settings" && (
+        {!here && pause.resolution === "backup_settings" && (
           <Button asChild variant="outline" size="sm">
             <Link to="/settings/backups">{t("par2.cleanup_paused.open_backups")}</Link>
           </Button>
@@ -711,6 +715,15 @@ function useJobAnnouncement(jobs?: Schemas["Par2Job"][]) {
 /** The PAR2 overview: jobs, repair storage and referenced bucket storage. Reads the catalog. */
 export const par2Jobs = () => body(api.GET("/api/v1/health/par2"));
 
+/**
+ * The repair cleanup pause when it is resolved on the settings page `resolution` names. Shares the `par2-jobs`
+ * query with Health; `live.ts`, the reconnect handler and the rollback and undo deletes refetch it.
+ */
+export function useCleanupPause(resolution: Schemas["CleanupResolution"]) {
+  const pause = useQuery({ queryKey: ["par2-jobs"], queryFn: par2Jobs }).data?.cleanup_pause;
+  return pause?.resolution === resolution ? pause : undefined;
+}
+
 export function Par2Jobs() {
   const { t } = useTranslation();
   const client = useQueryClient();
@@ -745,7 +758,14 @@ export function Par2Jobs() {
     onError: (error) => toast.error(error.message),
   });
   if (query.isPending) return <Loading />;
-  if (query.isError) return <Failure error={query.error} />;
+  // Under its own heading, so the error says which part of the page failed.
+  if (query.isError)
+    return (
+      <section className="mb-6 space-y-3" aria-label={t("par2.jobs.label")}>
+        <h2 className="font-medium">{t("par2.jobs.title")}</h2>
+        <Failure error={query.error} />
+      </section>
+    );
   const { bucket, cleanup_pause, enabled, jobs, pending_jobs, storage_used_bytes } = query.data;
   if (!enabled && jobs.length === 0 && !cleanup_pause && !bucket) return null;
   return (

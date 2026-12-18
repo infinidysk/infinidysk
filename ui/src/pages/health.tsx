@@ -17,7 +17,6 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   CheckStatus,
   checkResults,
@@ -45,7 +44,10 @@ function parts(path: string) {
   return { name: path.slice(path.lastIndexOf("/") + 1), category: path.split("/")[2] };
 }
 
-/** The file's name, linked to it in the explorer when `id` is set, over its category. */
+/**
+ * The file's name, linked to it in the explorer when `id` is set, over its category.
+ * Without a link the name is the only place to read it, so it wraps instead of truncating: a `title` needs a hover.
+ */
 function Item({ name, category, id, children }: { name: string; category?: string | null; id?: string; children?: ReactNode }) {
   return (
     <TableCell className="w-full max-w-0">
@@ -58,7 +60,7 @@ function Item({ name, category, id, children }: { name: string; category?: strin
           <ReleaseName name={name} />
         </Link>
       ) : (
-        <div className="truncate" title={name}>
+        <div className="break-words whitespace-normal">
           <ReleaseName name={name} />
         </div>
       )}
@@ -580,17 +582,14 @@ function Attention() {
               {t("health.attention.replace")}
             </Button>
           ) : (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button variant="outline" size="sm" aria-disabled="true" className="aria-disabled:opacity-50">
-                  <Wrench />
-                  {t("health.attention.replace")}
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent className="max-w-xs text-pretty">
-                {t("health.attention.replace_off")}
-              </TooltipContent>
-            </Tooltip>
+            // A tooltip on the button would not open on tap; the info button opens on hover, focus and tap.
+            <span className="inline-flex items-center gap-2">
+              <Button variant="outline" size="sm" disabled>
+                <Wrench />
+                {t("health.attention.replace")}
+              </Button>
+              <InfoTip label={t("health.attention.replace_off_about")}>{t("health.attention.replace_off")}</InfoTip>
+            </span>
           )}
           <Button variant="outline" size="sm" disabled={!selected.size || busy} onClick={() => start("remove", chosen)}>
             {pending("remove") ? <Loader2 className="animate-spin" /> : <Trash2 />}
@@ -734,7 +733,7 @@ function Rejected() {
   return (
     <section className="mb-6">
       <h2 className="mb-1 font-medium">{t("health.rejected.title")}</h2>
-      <p className="text-muted-foreground mb-3">{t("health.rejected.description")}</p>
+      <p className="text-muted-foreground mb-3 text-pretty">{t("health.rejected.description")}</p>
       <Panel>
         <Table>
           <TableHeader>
@@ -927,11 +926,12 @@ export function Health() {
       ) : (
         <>
           <Panel>
-            <Table>
+            {/* Fixed, so a long result cannot take the file names' width; the result wraps instead. */}
+            <Table className="table-fixed">
               <TableHeader className={cn(health.data.length === 0 && "opacity-50")}>
                 <TableRow>
                   <TableHead>{t("health.column.item")}</TableHead>
-                  <TableHead className="w-48">{t("health.history.result")}</TableHead>
+                  <TableHead className="w-36 sm:w-48">{t("health.history.result")}</TableHead>
                   <TableHead className="hidden w-32 sm:table-cell">{t("health.history.checked")}</TableHead>
                 </TableRow>
               </TableHeader>
@@ -950,7 +950,7 @@ export function Health() {
                   <TableRow key={`${check.item_id}-${check.created_at}`}>
                     <Item {...parts(check.path)} id={check.in_library ? check.item_id : undefined}>
                       {check.message && (
-                        <div lang="en" className="text-muted-foreground truncate text-xs">
+                        <div lang="en" className="text-muted-foreground text-xs break-words whitespace-normal">
                           {check.message}
                         </div>
                       )}
