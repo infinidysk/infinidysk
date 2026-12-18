@@ -2,6 +2,7 @@
 //! `INFINIDYSK__<SECTION>__<KEY>` environment variables. The environment layer is
 //! authoritative and never written back; only differences from the defaults are stored.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 use std::fmt::Write as _;
@@ -76,8 +77,8 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("{message}")]
     Invalid {
-        /// The dotted setting path, like `mount.dir`.
-        path: &'static str,
+        /// The dotted setting path, like `mount.dir` or `notification_destinations.2.name`.
+        path: Cow<'static, str>,
         message: String,
     },
     #[error("{0} is set by an environment variable and cannot be changed here")]
@@ -97,15 +98,18 @@ impl Error {
     #[must_use]
     pub fn path(&self) -> Option<&str> {
         match self {
-            Self::Invalid { path, .. } => Some(path),
+            Self::Invalid { path, .. } => Some(path.as_ref()),
             Self::Locked(path) | Self::Input { path, .. } => Some(path),
             Self::Db(_) | Self::Json(_) => None,
         }
     }
 }
 
-fn invalid(path: &'static str, message: String) -> Error {
-    Error::Invalid { path, message }
+fn invalid(path: impl Into<Cow<'static, str>>, message: String) -> Error {
+    Error::Invalid {
+        path: path.into(),
+        message,
+    }
 }
 
 const CHECK_PERCENT: RangeInclusive<u8> = 5..=100;
@@ -263,8 +267,8 @@ impl Settings {
 
     /// Replaces [`MASK`] placeholders with the secrets in `current`.
     fn restore_secrets(&mut self, current: &Self) -> Result<(), Error> {
-        for d in &mut self.notification_destinations {
-            d.restore(current)?;
+        for (i, d) in self.notification_destinations.iter_mut().enumerate() {
+            d.restore_at(current, Some(i))?;
         }
         self.sab.unread_api_key.restore(&current.sab.unread_api_key);
         self.sab.api_key.restore(&current.sab.api_key);
@@ -686,14 +690,14 @@ impl Settings {
                 "Configure at most 32 notification destinations".into(),
             ));
         }
-        for d in &self.notification_destinations {
+        for (i, d) in self.notification_destinations.iter().enumerate() {
             if !ids.insert(d.id) {
                 return Err(invalid(
                     "notification_destinations",
                     "Duplicate destination id".into(),
                 ));
             }
-            d.validate()?;
+            d.validate_at(Some(i))?;
         }
         ids.clear();
         for (i, a) in self.arr_instances.iter().enumerate() {
@@ -1854,10 +1858,7 @@ mod tests {
         settings.maintenance.recovery_download_mb = 35;
         assert!(matches!(
             settings.check_values(),
-            Err(Error::Invalid {
-                path: "maintenance.recovery_download_mb",
-                ..
-            })
+            Err(Error::Invalid { path, .. }) if path == "maintenance.recovery_download_mb"
         ));
         settings.maintenance.recovery_download_mb = 36;
         settings.check_values().unwrap();
@@ -1874,10 +1875,7 @@ mod tests {
         for dest in [alias.clone(), alias.join("missing/new")] {
             assert!(matches!(
                 check_mixed_mount(old, dest.to_str().unwrap()).await,
-                Err(Error::Invalid {
-                    path: "mount.dir",
-                    ..
-                })
+                Err(Error::Invalid { path, .. }) if path == "mount.dir"
             ));
         }
         check_mixed_mount(old, root.join("separate/new").to_str().unwrap())
@@ -2038,11 +2036,8 @@ mod tests {
             let error = supplied(vars).expect_err("both ends are supplied");
             assert!(
                 matches!(
-                    error,
-                    Error::Invalid {
-                        path: "maintenance.window",
-                        ..
-                    }
+                    &error,
+                    Error::Invalid { path, .. } if path == "maintenance.window"
                 ),
                 "{error}"
             );

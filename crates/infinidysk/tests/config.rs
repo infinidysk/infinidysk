@@ -1186,10 +1186,7 @@ fn validation_rejects_unknown_catalog_entries_and_bad_arr_urls() {
     unread.maintenance.unread_days = 6;
     assert!(matches!(
         unread.validate(),
-        Err(Error::Invalid {
-            path: "maintenance.unread_days",
-            ..
-        })
+        Err(Error::Invalid { path, .. }) if path == "maintenance.unread_days"
     ));
 }
 
@@ -1500,10 +1497,7 @@ fn the_unread_cleanup_key_must_differ_from_the_sab_key() {
     s.sab.unread_api_key = Secret("same".into());
     assert!(matches!(
         s.validate(),
-        Err(Error::Invalid {
-            path: "sab.unread_api_key",
-            ..
-        })
+        Err(Error::Invalid { path, .. }) if path == "sab.unread_api_key"
     ));
     s.sab.unread_api_key = Secret("other".into());
     assert!(s.validate().is_ok());
