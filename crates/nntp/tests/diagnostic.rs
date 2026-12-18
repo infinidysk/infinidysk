@@ -181,14 +181,95 @@ async fn a_diagnostic_measures_on_production_workers_and_keeps_the_playback_rese
 
     let cleanup = diagnostic.finish().await;
     assert!(cleanup.is_clean(), "{cleanup:?}");
-    assert_eq!(cleanup.returned, 2, "what production had goes back");
-    assert_eq!((cleanup.closed, cleanup.verified), (1, 1));
-    eventually("the extra socket said QUIT", || server.quit_commands() == 1).await;
+    assert_eq!(
+        cleanup.returned, 1,
+        "the kept reserve and one more make the two production had"
+    );
+    assert_eq!((cleanup.closed, cleanup.verified), (2, 2));
+    eventually("the extra sockets said QUIT", || {
+        server.quit_commands() == 2
+    })
+    .await;
     assert_eq!(downloads.available_permits(), 5, "no permit leaked");
 
     // Production works as before, on the sockets it had.
     client.body(&ids[5], Workload::Stream, None).await.unwrap();
-    assert_eq!(server.open_connections(), 3);
+    assert_eq!(server.open_connections(), 2);
+}
+
+#[tokio::test]
+async fn repeated_tests_restore_a_warm_pool_and_quit_every_extra_socket() {
+    let corpus = Corpus::generate(1025, 32, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let mut s = setup(&server, 10, 2);
+    s.config.min_connections = 2;
+    let downloads = Downloads::new(64);
+    let client = Arc::new(Client::new([provider("p", s, &downloads)]));
+    client.prewarm(2).await;
+    assert_eq!(server.open_connections(), 2);
+
+    let mut runs = corpus.articles.chunks(8);
+    for run in 1..=3 {
+        let articles = runs.next().unwrap();
+        let meter = Arc::new(Usage::default());
+        let mut diagnostic = client.diagnose(request("p", 2, &meter)).await.unwrap();
+        let opening = diagnostic.open(PLAN).await;
+        assert_eq!(
+            (
+                opening.reused,
+                opening.dialed,
+                opening.reserved,
+                opening.tested
+            ),
+            (2, 8, 2, 8),
+            "run {run}"
+        );
+        for (worker, article) in articles.iter().enumerate() {
+            diagnostic.send(worker, &article.message_id, None).unwrap();
+        }
+        for _ in articles {
+            assert!(next(&mut diagnostic).await.result.is_ok());
+        }
+        let cleanup = diagnostic.finish().await;
+        assert!(cleanup.is_clean() && !cleanup.preempted, "{cleanup:?}");
+        assert_eq!(
+            (cleanup.returned, cleanup.closed, cleanup.verified),
+            (0, 8, 8),
+            "run {run}: the reserve already restores the warm pair"
+        );
+        assert_eq!(client.stats()[0].connections.len(), 2, "run {run}");
+        eventually("extra sockets closed", || server.open_connections() == 2).await;
+        assert_eq!(server.quit_commands(), 8 * run);
+    }
+
+    // The job cancels: workers go back at once, and that is not playback.
+    let articles = runs.next().unwrap();
+    let meter = Arc::new(Usage::default());
+    let cancel = CancellationToken::new();
+    let mut diagnostic = client
+        .diagnose(DiagnosticRequest {
+            cancel: cancel.clone(),
+            ..request("p", 2, &meter)
+        })
+        .await
+        .unwrap();
+    diagnostic.open(PLAN).await;
+    let (arrived, release) = server.hold_article(&articles[0].message_id);
+    diagnostic.send(0, &articles[0].message_id, None).unwrap();
+    arrived.await.unwrap();
+    cancel.cancel();
+    let finish = tokio::spawn(diagnostic.finish());
+    release.send(()).unwrap();
+    let cleanup = tokio::time::timeout(Duration::from_secs(5), finish)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(cleanup.handed_over && !cleanup.preempted, "{cleanup:?}");
+    assert!(!cleanup.is_clean(), "a handover is never a clean cleanup");
+    assert_eq!(cleanup.owed_at_handover, 1);
+    assert_eq!(cleanup.closed, 0);
 }
 
 #[tokio::test]
@@ -240,7 +321,8 @@ async fn playback_preempts_at_once_and_owed_test_replies_drain_in_production() {
         "drained bytes stay the test's; playback's never were"
     );
     let cleanup = diagnostic.finish().await;
-    assert!(cleanup.preempted);
+    assert!(cleanup.preempted && cleanup.handed_over);
+    assert!(!cleanup.is_clean());
     eventually("permits are back", || downloads.available_permits() == 32).await;
     // All three workers serve production again.
     let stats = &client.stats()[0];
@@ -390,6 +472,7 @@ async fn a_detached_target_never_serves_other_requests_and_closes_with_quit() {
             key: "off".to_owned(),
             endpoint: setup(&disabled, 5, 2).endpoint,
             max_connections: 5,
+            weight_large: false,
         },
         ..request("p", 2, &meter)
     };
@@ -438,6 +521,47 @@ async fn a_detached_target_never_serves_other_requests_and_closes_with_quit() {
         disabled.open_connections() == 0
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_detached_target_applies_large_article_weighting_without_enabled_providers() {
+    let corpus = Corpus::generate(1025, 2, ARTICLE_SIZE);
+    let disabled = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    // Above the 2,097,152-byte `weight-large` threshold: three permits by size, the
+    // whole depth of four under the experiment.
+    let large = Some(3_000_000);
+    for weight_large in [false, true] {
+        let client = Client::new([]);
+        let meter = Arc::new(Usage::default());
+        let mut diagnostic = client
+            .diagnose(DiagnosticRequest {
+                target: DiagnosticTarget::Detached {
+                    key: "off".to_owned(),
+                    endpoint: setup(&disabled, 1, 4).endpoint,
+                    max_connections: 1,
+                    weight_large,
+                },
+                ..request("p", 4, &meter)
+            })
+            .await
+            .unwrap();
+        let opening = diagnostic.open(PLAN).await;
+        assert_eq!((opening.tested, opening.depth), (1, 4));
+        let ids: Vec<_> = corpus.articles.iter().map(|a| &a.message_id).collect();
+        diagnostic.send(0, ids[0], large).unwrap();
+        let small = diagnostic.send(0, ids[1], Some(1_000));
+        if weight_large {
+            assert_eq!(small, Err(Refused::Permits), "the large one took the depth");
+        } else {
+            small.unwrap();
+        }
+        while let Some(completion) = diagnostic.next().await {
+            assert!(completion.result.is_ok());
+        }
+        assert_eq!(diagnostic.finish().await.closed, 1);
+    }
 }
 
 #[tokio::test]
@@ -667,13 +791,14 @@ async fn setup_and_teardown_count_for_the_meter_once_and_playback_never_does() {
     assert!(cleanup.is_clean(), "{cleanup:?}");
     assert_eq!(
         (cleanup.returned, cleanup.closed, cleanup.verified),
-        (1, 1, 1)
+        (0, 2, 2),
+        "the kept reserve is the one socket production had"
     );
-    let total = setup_bytes + wire + GOODBYE_LEN;
+    let total = setup_bytes + wire + 2 * GOODBYE_LEN;
     assert_eq!(
         meter.used(),
         total,
-        "the QUIT of a socket it closed is its own"
+        "the QUITs of sockets it closed are its own"
     );
     assert_eq!(quota.used(), production + total);
 

@@ -147,6 +147,8 @@ pub enum DiagnosticTarget {
         key: String,
         endpoint: Endpoint,
         max_connections: usize,
+        /// Use the same large-article weighting as an enabled provider.
+        weight_large: bool,
     },
 }
 
@@ -298,8 +300,11 @@ pub enum Refused {
 /// out (`unverified` or `lost`): its last bytes may still be counted.
 #[derive(Debug, Default)]
 pub struct Cleanup {
-    /// Playback or the job ended the lease first; workers went back with replies owed.
+    /// Playback ended the lease, as [`Diagnostic::preempted`].
     pub preempted: bool,
+    /// Playback or the job ended the lease before `finish` could clean up: workers
+    /// went back to production at once, with any replies they still owed.
+    pub handed_over: bool,
     /// Requests still outstanding when `finish` found the lease ended; they completed
     /// as `after_handover` before it returned, and are in `completions`.
     pub owed_at_handover: usize,
@@ -316,10 +321,10 @@ pub struct Cleanup {
 }
 
 impl Cleanup {
-    /// Every closed socket confirmed its QUIT and nothing was owed at handover.
+    /// `finish` cleaned up itself and every closed socket confirmed its QUIT.
     #[must_use]
     pub const fn is_clean(&self) -> bool {
-        !self.preempted && self.unverified == 0 && self.lost == 0
+        !self.handed_over && self.unverified == 0 && self.lost == 0
     }
 }
 
@@ -451,12 +456,14 @@ impl Client {
                 key,
                 endpoint,
                 max_connections,
+                weight_large,
             } => {
                 if max_connections == 0 {
                     return Err(Busy::Invalid("max_connections"));
                 }
                 let pool = Pool::detached(endpoint, max_connections, depth)
-                    .map_err(|_| Busy::Invalid("endpoint"))?;
+                    .map_err(|_| Busy::Invalid("endpoint"))?
+                    .with_weight_large(weight_large);
                 (key, Reserve::None, TargetPool::Detached(Box::new(pool)))
             }
         };
@@ -891,9 +898,9 @@ impl Diagnostic {
     ///
     /// When nothing preempted it, waits for every outstanding reply (a silent socket is
     /// given up on by its own read guards, so no total timer cuts a healthy slow one),
-    /// returns the workers production had plus any needed for its warm floor, and
-    /// closes the rest with QUIT at a clean boundary, confirming each 205. A detached
-    /// pool closes everything.
+    /// tops production up to the workers it had before the lease (or its warm floor,
+    /// if higher), counting the reserve it kept, and closes the rest with QUIT at a
+    /// clean boundary, confirming each 205. A detached pool closes everything.
     ///
     /// After preemption, or when the job's token is already cancelled, the workers are
     /// production's again at once; this still waits until each outstanding request
@@ -911,7 +918,9 @@ impl Diagnostic {
             }
         }
         let keep = if ended.is_cancelled() {
-            cleanup.preempted = true;
+            cleanup.handed_over = true;
+            // Playback, not the job; playback arriving after this changes nothing here.
+            cleanup.preempted = self.preempted();
             cleanup.owed_at_handover = usize::try_from(self.outstanding()).unwrap_or(usize::MAX);
             // Hands an enabled pool's workers back now; playback must not wait for this.
             self.shared.end();
@@ -923,8 +932,9 @@ impl Diagnostic {
             let pool = self.target.pool();
             match &self.target {
                 TargetPool::Enabled { .. } => {
+                    // Production already holds the reserve handed back at `open`.
                     let (open, _) = pool.production();
-                    self.reused.max(pool.min_connections().saturating_sub(open))
+                    self.reused.max(pool.min_connections()).saturating_sub(open)
                 }
                 TargetPool::Detached(_) => 0,
             }
@@ -934,7 +944,7 @@ impl Diagnostic {
         let (returned, farewells) = pool.release_lent(self.shared.id, keep);
         cleanup.closed = farewells.len();
         cleanup.returned = returned;
-        if !cleanup.preempted {
+        if !cleanup.handed_over {
             cleanup.lost = self.cohort.len().saturating_sub(returned + cleanup.closed);
         }
         // The cohort's senders keep the closing workers' queues open.

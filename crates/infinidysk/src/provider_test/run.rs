@@ -616,6 +616,7 @@ fn target(cx: &Cx<'_>, start: &Start) -> Result<DiagnosticTarget, Problem> {
         key,
         endpoint,
         max_connections: provider.max_connections.into(),
+        weight_large: infinidysk_core::experiment("weight-large"),
     })
 }
 
@@ -1086,7 +1087,7 @@ fn verdict(
     if repeats > 0 {
         warnings.push(Warning::RepeatedArticles);
     }
-    if cleanup.unverified > 0 || cleanup.lost > 0 || cleanup.preempted {
+    if !cleanup.is_clean() {
         warnings.push(Warning::CleanupUnverified);
     }
     Ok((mb_per_s, warnings))
