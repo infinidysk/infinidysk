@@ -49,8 +49,8 @@ pub enum Blocked {
     /// Storage that holds a committed repair cannot be read now.
     #[error("repair storage is unavailable")]
     Storage,
-    /// The local repair store has no room until pending uploads let it free space.
-    #[error("the repair store is full until pending uploads finish")]
+    /// Staging must wait for cleanup or verified copies to free local space.
+    #[error("the local repair store is full")]
     Uploads,
 }
 

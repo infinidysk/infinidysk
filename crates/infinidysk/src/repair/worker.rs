@@ -158,7 +158,7 @@ impl Outcome {
                 4,
                 match blocked {
                     Blocked::Storage => "Waiting for repair storage; retrying later.",
-                    Blocked::Uploads => "Waiting for repair uploads to free local space.",
+                    Blocked::Uploads => "Waiting for space in the local repair store.",
                 }
                 .to_owned(),
                 Some(now.saturating_add(wait)),
@@ -509,10 +509,10 @@ impl Repairs {
     fn backoff(&self, job: &Job, blocked: Blocked) -> i64 {
         let step = {
             let mut waits = self.blocked.lock().unwrap_or_else(PoisonError::into_inner);
-            // ponytail: forgets every backoff past 1,024 blocked jobs (cancelled while
-            // deferred); keep the count in `repair_jobs` if that ever matters.
-            if waits.len() >= 1_024 && !waits.contains_key(&job.id) {
-                waits.clear();
+            // ponytail: at 1,024 entries discard older waits left by cancellations.
+            // Keep this job's newly recorded shortfall. Persist waits if needed later.
+            if waits.len() >= 1_024 {
+                waits.retain(|id, _| *id == job.id);
             }
             let deferral = waits.entry(job.id).or_default();
             let current = deferral.step;
