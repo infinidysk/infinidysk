@@ -152,7 +152,11 @@ pub struct Queue {
     par2: AtomicBool,
     /// An inspection is running; one at a time.
     inspecting: AtomicBool,
+    observer: Option<ImportObserver>,
 }
+
+/// Told when a job lands in history; see [`Queue::with_import_observer`].
+type ImportObserver = Box<dyn Fn(JobId, JobStatus) + Send + Sync>;
 
 /// The one inspection that may run; dropping it admits the next.
 pub struct InspectionSlot<'a>(&'a Queue);
@@ -335,6 +339,26 @@ impl Queue {
             verifier: OnceLock::new(),
             par2: AtomicBool::new(false),
             inspecting: AtomicBool::new(false),
+            observer: None,
+        }
+    }
+
+    /// Calls `observer` once a job's final result is committed to history: a submission
+    /// refused on arrival, or an import that failed or completed. Duplicates, retries,
+    /// requeued stalls and removed jobs call nothing. It runs on the queue's task, so it
+    /// must return at once and never block.
+    #[must_use]
+    pub fn with_import_observer(
+        mut self,
+        observer: impl Fn(JobId, JobStatus) + Send + Sync + 'static,
+    ) -> Self {
+        self.observer = Some(Box::new(observer));
+        self
+    }
+
+    fn observe(&self, id: JobId, status: JobStatus) {
+        if let Some(observer) = &self.observer {
+            observer(id, status);
         }
     }
 
@@ -605,6 +629,7 @@ impl Queue {
         };
         self.db.add_history(&history, &[], &[]).await?;
         self.count(FAILED, 1);
+        self.observe(id, JobStatus::Failed);
         Ok(id)
     }
 
@@ -834,6 +859,7 @@ impl Queue {
         if self.db.finish_job(&history, &[], &[], &[], &[]).await? {
             self.count(FAILED, 1);
             self.count(IMPORT_MS, elapsed_ms(started));
+            self.observe(job.id, JobStatus::Failed);
         }
         Ok(())
     }
@@ -916,6 +942,7 @@ impl Queue {
             self.count(COMPLETED, 1);
             self.count(BYTES, history.total_bytes);
             self.count(IMPORT_MS, elapsed_ms(started));
+            self.observe(job.id, JobStatus::Completed);
         } else {
             tracing::info!(job = %job.id, "job removed while importing; result discarded");
         }
@@ -1395,6 +1422,7 @@ fn history(
 mod tests {
     use std::fmt::Write as _;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use infinidysk_db::{Db, now_ms};
@@ -1447,7 +1475,13 @@ mod tests {
         let db = Db::connect(&format!("sqlite:{}", path.display()))
             .await
             .unwrap();
-        let queue = Arc::new(Queue::new(db, Arc::new(client)));
+        let observed = Arc::new(AtomicUsize::new(0));
+        let queue = Arc::new(Queue::new(db, Arc::new(client)).with_import_observer({
+            let observed = Arc::clone(&observed);
+            move |_, _| {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
         let job = Submission {
             file_name: "job.nzb",
             category: "tv",
@@ -1476,6 +1510,7 @@ mod tests {
         assert_eq!(server.body_commands(), 0, "no article fetched");
         assert_eq!(queue.db.queue().await.unwrap().len(), 0, "not queued");
         assert_eq!(queue.db.history().await.unwrap().len(), 0, "no history");
+        assert_eq!(observed.load(Ordering::Relaxed), 0, "nothing to tell");
         assert!(
             queue
                 .db
