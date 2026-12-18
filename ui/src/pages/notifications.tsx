@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Trans, useTranslation } from "react-i18next";
 import { CircleAlert, Info, Loader2, Pencil, PlugZap, Plus, Trash2, TriangleAlert } from "lucide-react";
@@ -16,6 +16,7 @@ import {
   events,
   fields,
   fieldsOf,
+  forSubmission,
   type Kind,
   keepsStored,
   kinds,
@@ -409,6 +410,8 @@ function DestinationSheet({
   const { t } = useTranslation();
   const [draft, setDraft] = useState<Destination | null>(destination);
   useEffect(() => setDraft(destination), [destination]);
+  // Test and Save match responses to the submitted object while the draft is unchanged.
+  const payload = useMemo(() => draft && forSubmission(draft), [draft]);
   // Until the effect above loads the draft of a newly opened destination, the draft is null or the last one's.
   const dirty = !!draft && draft.id === destination?.id && JSON.stringify(draft) !== JSON.stringify(destination);
   // Settings' page guard covers browser Back, reload and tab close; closing, saving or unmounting clears it.
@@ -434,11 +437,11 @@ function DestinationSheet({
       description={locked ? t("notifications.sheet.description_locked") : t("notifications.sheet.description")}
       dirty={dirty}
       saving={saving}
-      error={!stale && draft === submitted ? error : null}
+      error={!stale && payload === submitted ? error : null}
       notice={stale && <p role="alert" className="text-destructive text-sm">{t("notifications.sheet.stale")}</p>}
       submit={isNew ? t("notifications.sheet.submit_add") : t("common.save_changes")}
       readOnly={locked || stale}
-      onSubmit={() => draft && !locked && !stale && !saving && onSave(draft)}
+      onSubmit={() => payload && !locked && !stale && !saving && onSave(payload)}
       onClose={onClose}
     >
       {draft && kind && (
@@ -540,7 +543,7 @@ function DestinationSheet({
             </ul>
             {draft.events.length === 0 && <p className="text-muted-foreground text-xs">{t("notifications.sheet.events_none")}</p>}
           </FieldGroup>
-          {!stale && <DestinationTest key={revision} destination={draft} revision={revision} />}
+          {!stale && payload && <DestinationTest key={revision} destination={payload} revision={revision} />}
           {delivery?.paused_reason && (
             <p className="flex flex-wrap items-center gap-x-2">
               <Paused reason={delivery.paused_reason} saved />

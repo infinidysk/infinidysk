@@ -50,6 +50,27 @@ test("a new URL clears every stored ntfy value, optional ones too", () => {
   assert.equal(n.complete(n.setText(moved.service, "topic", "alerts")), true);
 });
 
+test("a new URL sends an explicit empty credential unless the user supplied a replacement", () => {
+  for (const service of [
+    { kind: "ntfy", url: MASK, topic: MASK, token: MASK },
+    { kind: "webhook", url: MASK, secret: MASK },
+  ] as const) {
+    const field = service.kind === "ntfy" ? "token" : "secret";
+    const saved: n.Destination = { ...savedGotify, service };
+    const moved = n.withUrl(saved, saved, "https://new.example");
+    if (service.kind === "ntfy") moved.service = n.setText(moved.service, "topic", "alerts");
+    const payload = JSON.parse(JSON.stringify(n.forSubmission(moved)));
+    assert.equal(payload.service[field], "");
+    assert.equal(payload.service.url, "https://new.example");
+    // A test send must leave the draft able to restore the original credential.
+    assert.equal(n.text(n.withUrl(moved, saved, MASK).service, field), MASK);
+    const value = service.kind === "ntfy" ? "new-token" : " two words ";
+    const replaced = { ...moved, service: n.setText(moved.service, field, value) };
+    assert.equal(n.text(n.forSubmission(replaced).service, field), value);
+    assert.equal(n.text(n.forSubmission(saved).service, field), MASK);
+  }
+});
+
 test("restoring the saved URL restores only automatically cleared credentials", () => {
   for (const service of [
     { kind: "ntfy", url: MASK, topic: MASK, token: MASK },

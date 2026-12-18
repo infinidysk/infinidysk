@@ -137,6 +137,16 @@ export function withUrl(draft: Destination, saved: Destination | undefined, url:
   return { ...draft, service };
 }
 
+/** PATCH keeps omitted credentials. Send an explicit removal to a new URL, leaving the draft reversible. */
+export function forSubmission(draft: Destination): Destination {
+  const { service } = draft;
+  if (service.kind === "ntfy" && service.url !== MASK && service.token === undefined)
+    return { ...draft, service: { ...service, token: "" } };
+  if (service.kind === "webhook" && service.url !== MASK && service.secret === undefined)
+    return { ...draft, service: { ...service, secret: "" } };
+  return draft;
+}
+
 /** Whether every required field holds a value, so a test can run. A stored value counts. */
 export function complete(service: Service): boolean {
   return fieldsOf(service.kind).every((f) => optional(service.kind, f) || text(service, f).trim() !== "");
