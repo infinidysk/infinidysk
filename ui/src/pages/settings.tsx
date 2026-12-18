@@ -1281,6 +1281,7 @@ export function Settings() {
                     gate={bucket}
                     check={bucketCheck}
                     locked={locked}
+                    dirty={dirty}
                     saveError={(path) => fieldError(path)}
                     testRef={bucketTest}
                     onChange={(value) => patch("par2_bucket", value)}

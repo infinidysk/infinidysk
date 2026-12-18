@@ -448,7 +448,9 @@ function BucketAccess({ status }: { status: UseQueryResult<BucketStatus> }) {
   const reason = data && problem(data);
   const known = reason != null && Object.hasOwn(problems, reason) ? reason : undefined;
   const detail = a != null && Object.hasOwn(accessDetails, a) ? (a as keyof typeof accessDetails) : undefined;
-  const action = a === "uploading" ? false : a === "paused" ? true : null;
+  // The server refuses to resume uploads while a detach brings repairs back to disk.
+  const detaching = data?.detach?.state === "restoring";
+  const action = detaching ? null : a === "uploading" ? false : a === "paused" ? true : null;
   // While a request runs, its label follows what was sent, not a state that changed since.
   const sent = uploads.isPending ? uploads.variables : action;
   // A failed pause or resume stays visible only while that is still the action on offer.
@@ -456,7 +458,7 @@ function BucketAccess({ status }: { status: UseQueryResult<BucketStatus> }) {
   return (
     <>
       {status.isError && <Failure error={status.error} />}
-      {(a === "experiment_off" || detail || reason || (data?.connection.state === "off" && data.connection.bound)) && (
+      {(a === "experiment_off" || detail || reason || detaching || (data?.connection.state === "off" && data.connection.bound)) && (
         <div className="text-muted-foreground space-y-1 text-xs">
           {reason && (
             <p className="break-words">
@@ -476,7 +478,7 @@ function BucketAccess({ status }: { status: UseQueryResult<BucketStatus> }) {
             </p>
           )}
           {data?.connection.state === "off" && data.connection.bound && <p>{t("par2.bucket.detail.off")}</p>}
-          {detail && <p>{t(accessDetails[detail])}</p>}
+          {detaching ? <p>{t("par2.bucket.detail.detaching")}</p> : detail && <p>{t(accessDetails[detail])}</p>}
         </div>
       )}
       {sent != null && (

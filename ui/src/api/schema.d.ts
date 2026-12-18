@@ -836,6 +836,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/health/par2/bucket/detach": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Brings every repair kept only in the bucket back to disk, then clears the binding.
+         *     Never deletes bucket objects. Saved PAR2 indexes and recovery packets stay at the
+         *     bucket. Uploads, eviction and collection pause first and stay paused if the detach
+         *     fails; a new request resumes it. After a detach the bucket settings stay saved: turn
+         *     the bucket off in settings to stop using them, or test and save to bind again. Needs
+         *     the `par2-bucket` experiment.
+         */
+        post: operations["post_bucket_detach"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/health/par2/bucket/estimate": {
         parameters: {
             query?: never;
@@ -2626,6 +2650,7 @@ export interface components {
         BucketProblem: "settings" | "unreachable" | "timeout" | "network" | "tls_untrusted" | "tls_name" | "tls_expired" | "tls" | "redirect" | "region" | "clock" | "credentials" | "permission" | "no_bucket" | "capacity" | "throttled" | "server" | "unsupported" | "rejected" | "missing" | "too_large" | "mismatch" | "absence_unclear" | "ambiguous";
         BucketStatus: {
             connection: components["schemas"]["RepairBucketState"];
+            detach?: components["schemas"]["RepairBucketDetach"] | null;
             /** @description A marker read succeeded, but this connection has no tested write mode. */
             needs_write_test: boolean;
             read_problem?: components["schemas"]["BucketProblem"] | null;
@@ -5254,6 +5279,43 @@ export interface components {
             links: string[];
             path: string;
         };
+        /** @description A detach in this server run. Decimal bytes. */
+        RepairBucketDetach: {
+            /**
+             * Format: int64
+             * @description Repairs kept only in the bucket when the detach started.
+             */
+            articles: number;
+            /**
+             * Format: int64
+             * @description Bytes the object reads downloaded (GET).
+             */
+            get_bytes: number;
+            /**
+             * Format: int64
+             * @description Saved PAR2 set indexes and recovery packets at the bucket. They stay there and
+             *     repairs cannot use them once detached.
+             */
+            left_indexes: number;
+            /** Format: int64 */
+            left_recovery_packets: number;
+            /** @description Why the detach stopped; set when `state` is `failed`. */
+            reason?: string | null;
+            /**
+             * Format: int64
+             * @description Back on disk and verified.
+             */
+            restored: number;
+            state: components["schemas"]["RepairBucketDetachState"];
+            /**
+             * Format: int64
+             * @description Repairs whose object was missing or did not match. They keep their bucket
+             *     reference; with any, the bucket stays bound.
+             */
+            unreadable: number;
+        };
+        /** @enum {string} */
+        RepairBucketDetachState: "restoring" | "detached" | "failed";
         /** @description Where the bucket stands, for status displays. */
         RepairBucketState: {
             /** @enum {string} */
@@ -8083,6 +8145,58 @@ export interface operations {
                 };
             };
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    post_bucket_detach: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Let local repair storage grow past its normal size (`repair_quota_bytes` of
+                 *     `GET /api/v1/backups`). Without it such a detach fails with 409.
+                 */
+                expand_repairs?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description detached at once: no repair was kept only in the bucket */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BucketStatus"];
+                };
+            };
+            /** @description bringing repairs back in the background; `detach` reports progress */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BucketStatus"];
+                };
+            };
+            /** @description no bucket bound, a detach running, the bucket not connected, not enough space, or more repairs than the normal storage without `expand_repairs` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -1,17 +1,21 @@
-import { type ReactNode, type Ref } from "react";
+import { type ReactNode, type Ref, useEffect, useId, useRef, useState } from "react";
 import type { TFunction } from "i18next";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
-import { CircleAlert, Info, Loader2, PlugZap, TriangleAlert } from "lucide-react";
+import { CircleAlert, Info, Loader2, PlugZap, TriangleAlert, Unplug } from "lucide-react";
 import { toast } from "sonner";
 import { api, body, HttpError, type Schemas } from "../api/client";
 import { bytes, millis } from "../format";
 import type { MessageKey } from "../i18n";
+import { par2Jobs, useBucketStatus } from "../par2";
 import { type BucketGate, keyProblem, sameConnection } from "../par2-bucket";
-import { MASK, notAPassword, usePatchSettings } from "../settings";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { type BucketStatus, bound, bucketKey, detachShown, detachSpace } from "../repair-bucket";
+import { MASK, notAPassword, type Settings, usePatchSettings } from "../settings";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Failure, Field, Locked, SettingsPanel, Status, type Tone, Toggle } from "../ui";
 
@@ -21,20 +25,12 @@ type Estimate = Schemas["BucketEstimate"];
 
 const PATH = "par2_bucket";
 
-/** The bucket's live state. Health shares this query. */
-export function useBucketStatus(enabled: boolean) {
-  return useQuery({
-    queryKey: ["par2", "bucket"],
-    queryFn: () => body(api.GET("/api/v1/health/par2/bucket")),
-    enabled,
-    refetchInterval: (q) => (q.state.data?.connection.state === "connecting" ? 2000 : 30_000),
-  });
-}
+const estimateKey = ["par2", "bucket", "estimate"] as const;
 
 /** What turning the bucket on or off, or a SQLite backup, would move. Read from the local catalog only. */
 export function useBucketEstimate(enabled: boolean) {
   return useQuery({
-    queryKey: ["par2", "bucket", "estimate"],
+    queryKey: estimateKey,
     queryFn: () => body(api.GET("/api/v1/health/par2/bucket/estimate")),
     enabled,
     staleTime: 10_000,
@@ -158,6 +154,7 @@ export function BucketSettings({
   gate,
   check,
   locked,
+  dirty,
   saveError,
   testRef,
   onChange,
@@ -167,6 +164,8 @@ export function BucketSettings({
   gate: BucketGate;
   check: Check;
   locked: (path: string) => boolean;
+  /** The page has unsaved changes: a detach then leaves turning the bucket off to the user. */
+  dirty: boolean;
   /** The last save's error on this field, while the field is as it was saved. */
   saveError: (path: string) => ReactNode;
   testRef: Ref<HTMLButtonElement>;
@@ -175,7 +174,7 @@ export function BucketSettings({
   const { t } = useTranslation();
   const client = useQueryClient();
   const saved = view.settings.par2_bucket;
-  const statusQuery = useBucketStatus(true);
+  const statusQuery = useBucketStatus();
   const status = statusQuery.data;
   const estimate = useBucketEstimate(true);
   const reconnect = usePatchSettings();
@@ -354,7 +353,10 @@ export function BucketSettings({
           </div>
         )}
         {statusQuery.isError && <Failure error={statusQuery.error} />}
-        {/* Detaching the bucket goes here, below its state; fetching recovery data is a Maintenance job. */}
+        {/* Fetching recovery data is a Maintenance job, not part of these settings. */}
+        {status && running && (
+          <BucketDetach view={view} status={status} offLocked={fieldLocked("enabled")} dirty={dirty} />
+        )}
       </SettingsPanel>
 
       <SettingsPanel title={t("settings.par2_bucket.connection")}>
@@ -584,5 +586,293 @@ function CheckResult({ result }: { result: Schemas["BucketCheck"] }) {
         </p>
       )}
     </div>
+  );
+}
+
+type Started = { status: BucketStatus; restoring: boolean };
+
+/** Starts a detach. 200 cleared the binding at once; 202 brings repairs back in the background. */
+function useBucketDetach() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (expand: boolean): Promise<Started> => {
+      const reply = await api.POST("/api/v1/health/par2/bucket/detach", {
+        params: { query: expand ? { expand_repairs: true } : undefined },
+      });
+      return { status: await body(Promise.resolve(reply)), restoring: reply.response.status === 202 };
+    },
+    onSuccess: ({ status }) => client.setQueryData(bucketKey, status),
+    // A refusal may follow a change made elsewhere, so every outcome rereads the bucket and its counts.
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: bucketKey, exact: true });
+      void client.invalidateQueries({ queryKey: estimateKey });
+      void client.invalidateQueries({ queryKey: ["par2-jobs"] });
+    },
+  });
+}
+
+/**
+ * Detaching the bound bucket: the action, the running detach, a stop with its reason, and the end. Progress comes from
+ * the server, so it survives a reload. Turning the bucket off afterwards saves only when this tab started the detach,
+ * the page has no unsaved changes and no environment variable sets it; otherwise the user turns it off here.
+ */
+function BucketDetach({ view, status, offLocked, dirty }: { view: View; status: BucketStatus; offLocked: boolean; dirty: boolean }) {
+  const { t } = useTranslation();
+  const client = useQueryClient();
+  const [open, setOpen] = useState(false);
+  const turnOff = usePatchSettings();
+  // Only a detach this tab started turns the bucket off by itself; a visit never writes.
+  const startedHere = useRef(false);
+  const shown = detachShown(status);
+  const detach = status.detach;
+  const savedOn = view.settings.par2_bucket.enabled;
+  const canTurnOff = shown === "detached" && savedOn && !offLocked && !dirty;
+  const doTurnOff = () =>
+    turnOff.mutate(
+      // Only this field, on the revision this page read; a change saved elsewhere since makes the server refuse it.
+      { revision: view.revision, changes: { par2_bucket: { enabled: false } } as Partial<Settings> },
+      { onSuccess: () => toast.success(t("settings.par2_bucket.detach.turned_off")) },
+    );
+  // Decided once, when the detach ends: a page that has unsaved changes then never saves later by itself.
+  useEffect(() => {
+    if (shown !== "detached" && shown !== "failed") return;
+    const mine = startedHere.current;
+    startedHere.current = false;
+    if (mine && shown === "detached" && canTurnOff) doTurnOff();
+    // Only the end of the detach runs this; it reads the view of that render.
+  }, [shown]);
+
+  const openDialog = () => {
+    // The dialog shows a fresh count, local size and quota before it can start.
+    void client.invalidateQueries({ queryKey: estimateKey });
+    void client.invalidateQueries({ queryKey: ["par2-jobs"] });
+    void client.invalidateQueries({ queryKey: ["backups"] });
+    setOpen(true);
+  };
+  const progress =
+    detach &&
+    t("settings.par2_bucket.detach.progress", { restored: detach.restored, count: detach.articles, size: bytes(detach.get_bytes) });
+  const left = detach ? detach.left_indexes + detach.left_recovery_packets : 0;
+  // Every child of a settings panel is a padded row, so nothing to show is no row at all.
+  if (!shown && !bound(status)) return null;
+
+  return (
+    <div className="space-y-3">
+      <div aria-live="polite" className="space-y-3">
+        {shown === "restoring" && detach && (
+          <div className="space-y-1.5 text-sm">
+            <div
+              role="progressbar"
+              aria-label={t("settings.par2_bucket.detach.progress_label")}
+              aria-valuemin={0}
+              aria-valuemax={Math.max(detach.articles, 1)}
+              aria-valuenow={detach.restored + detach.unreadable}
+              className="bg-muted h-1.5 overflow-hidden rounded-full"
+            >
+              <div
+                className="bg-primary h-full rounded-full transition-[width]"
+                style={{ width: `${detach.articles > 0 ? ((detach.restored + detach.unreadable) / detach.articles) * 100 : 0}%` }}
+              />
+            </div>
+            <p className="tabular-nums">{progress}</p>
+            {detach.unreadable > 0 && (
+              <p className="text-warning-text text-xs">{t("settings.par2_bucket.detach.unreadable", { count: detach.unreadable })}</p>
+            )}
+            <p className="text-muted-foreground text-xs">{t("settings.par2_bucket.detach.paused")}</p>
+          </div>
+        )}
+        {shown === "failed" && detach && (
+          <Alert>
+            <TriangleAlert className="text-warning-text" />
+            <AlertTitle>{t("settings.par2_bucket.detach.failed")}</AlertTitle>
+            <AlertDescription className="space-y-2">
+              {detach.reason && (
+                <p lang="en" className="break-words">
+                  {detach.reason}
+                </p>
+              )}
+              {detach.articles > 0 && <p className="tabular-nums">{progress}</p>}
+              <p>{t("settings.par2_bucket.detach.failed_hint")}</p>
+              <Button type="button" variant="outline" size="sm" onClick={openDialog}>
+                <Unplug />
+                {t("settings.par2_bucket.detach.retry")}
+              </Button>
+            </AlertDescription>
+          </Alert>
+        )}
+        {shown === "detached" && (
+          <div className="space-y-2 text-sm">
+            <Status tone="success" className="whitespace-normal">
+              {t("settings.par2_bucket.detach.done")}
+            </Status>
+            {left > 0 && <p className="text-muted-foreground text-xs">{t("settings.par2_bucket.detach.left", { count: left })}</p>}
+            {savedOn && (
+              <div className="space-y-2">
+                <p className="text-muted-foreground text-xs">
+                  {offLocked
+                    ? t("settings.par2_bucket.detach.turn_off_locked")
+                    : dirty
+                      ? t("settings.par2_bucket.detach.turn_off_dirty")
+                      : t("settings.par2_bucket.detach.turn_off_hint")}
+                </p>
+                {!offLocked && (
+                  <Button type="button" variant="outline" size="sm" disabled={!canTurnOff || turnOff.isPending} onClick={doTurnOff}>
+                    {turnOff.isPending && <Loader2 className="animate-spin" />}
+                    {t("settings.par2_bucket.detach.turn_off")}
+                  </Button>
+                )}
+                {turnOff.isError && <Failure error={turnOff.error} />}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+      {bound(status) && shown !== "restoring" && shown !== "failed" && (
+        <div className="space-y-1.5">
+          <Button type="button" variant="outline" size="sm" onClick={openDialog}>
+            <Unplug />
+            {t("settings.par2_bucket.detach.button")}
+          </Button>
+          <p className="text-muted-foreground text-xs">{t("settings.par2_bucket.detach.hint")}</p>
+        </div>
+      )}
+      <DetachDialog
+        open={open}
+        onOpenChange={setOpen}
+        willTurnOff={savedOn && !offLocked && !dirty}
+        onStart={(mine) => {
+          startedHere.current = mine;
+        }}
+      />
+    </div>
+  );
+}
+
+/**
+ * Confirms a detach with a fresh estimate: what comes back, what it downloads and what local repair storage grows to.
+ * Past the normal repair storage the user must agree to grow it. A refusal stays in the dialog, which can retry.
+ */
+function DetachDialog({
+  open,
+  onOpenChange,
+  willTurnOff,
+  onStart,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  /** Whether the end of this detach turns the bucket off in settings. */
+  willTurnOff: boolean;
+  /** Called with `true` before the request and `false` if it fails, so the end of the detach knows this tab began it. */
+  onStart: (mine: boolean) => void;
+}) {
+  const { t } = useTranslation();
+  const id = useId();
+  const [expand, setExpand] = useState(false);
+  const detach = useBucketDetach();
+  const estimate = useBucketEstimate(open);
+  const jobs = useQuery({ queryKey: ["par2-jobs"], queryFn: par2Jobs, enabled: open });
+  const quota = useQuery({
+    queryKey: ["backups"],
+    queryFn: () => body(api.GET("/api/v1/backups")),
+    enabled: open,
+    select: (v) => v.repair_quota_bytes,
+  });
+  const close = () => {
+    setExpand(false);
+    detach.reset();
+    onOpenChange(false);
+  };
+  const fetching = estimate.isFetching || jobs.isFetching || quota.isFetching;
+  const only = estimate.data?.bucket_only;
+  // An unreadable repair storage size leaves `total` unknown; the server still checks before it starts.
+  const space = only && quota.data != null ? detachSpace(only.local_bytes, jobs.data?.storage_used_bytes, quota.data) : undefined;
+  const offerExpand = !!only && only.articles > 0 && space?.over !== false;
+  const left = jobs.data?.bucket ? jobs.data.bucket.indexes.objects + jobs.data.bucket.recovery.objects : 0;
+  // A failed reread blocks even with older numbers cached: the confirmation shows only a fresh cost.
+  const failure = estimate.error ?? quota.error;
+  const blocked = fetching || !!failure || !only || quota.data == null || (space?.over === true && !expand) || detach.isPending;
+  const normal = quota.data != null ? bytes(quota.data) : "";
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => !next && !detach.isPending && close()}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>{t("settings.par2_bucket.detach.title")}</DialogTitle>
+          <DialogDescription>{t("settings.par2_bucket.detach.description")}</DialogDescription>
+        </DialogHeader>
+        <div className="space-y-3 text-sm">
+          {failure ? (
+            <Failure error={failure} />
+          ) : !only || !space || fetching ? (
+            <p className="text-muted-foreground flex items-center gap-2">
+              <Loader2 className="size-4 animate-spin" />
+              {t("settings.par2_bucket.detach.checking")}
+            </p>
+          ) : only.articles === 0 ? (
+            <p>{t("settings.par2_bucket.detach.none")}</p>
+          ) : (
+            <>
+              <p>
+                {t("settings.par2_bucket.detach.restore", {
+                  count: only.articles,
+                  download: bytes(only.get_bytes),
+                  size: bytes(only.local_bytes),
+                })}
+              </p>
+              {space.total != null && (
+                <p>{t("settings.par2_bucket.detach.grows", { size: bytes(space.total), quota: normal })}</p>
+              )}
+              <p>{t("settings.par2_bucket.detach.pause")}</p>
+            </>
+          )}
+          {!failure && only && space && !fetching && (
+            <>
+              {left > 0 && <p className="text-muted-foreground">{t("settings.par2_bucket.detach.left", { count: left })}</p>}
+              <p className="text-muted-foreground">
+                {willTurnOff ? t("settings.par2_bucket.detach.then_off") : t("settings.par2_bucket.detach.then_choose")}
+              </p>
+              {offerExpand && (
+                <label htmlFor={id} className="flex items-start gap-2">
+                  <Checkbox
+                    id={id}
+                    className="mt-0.5"
+                    disabled={detach.isPending}
+                    checked={expand}
+                    onCheckedChange={(v) => setExpand(v === true)}
+                  />
+                  <span>
+                    {space.total != null
+                      ? t("settings.par2_bucket.detach.expand", { size: bytes(space.total), quota: normal })
+                      : t("settings.par2_bucket.detach.expand_unknown", { quota: normal })}
+                  </span>
+                </label>
+              )}
+            </>
+          )}
+          {detach.isError && <Failure error={detach.error} />}
+        </div>
+        <DialogFooter>
+          <Button variant="outline" disabled={detach.isPending} onClick={close}>
+            {t("common.cancel")}
+          </Button>
+          <Button
+            disabled={blocked}
+            onClick={() => {
+              onStart(true);
+              detach.mutate(offerExpand && expand, {
+                onSuccess: ({ restoring }) => {
+                  toast.success(restoring ? t("settings.par2_bucket.detach.started") : t("settings.par2_bucket.detach.done_toast"));
+                  close();
+                },
+                onError: () => onStart(false),
+              });
+            }}
+          >
+            {detach.isPending ? <Loader2 className="animate-spin" /> : <Unplug />}
+            {detach.isPending ? t("settings.par2_bucket.detach.detaching") : t("settings.par2_bucket.detach.confirm")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
