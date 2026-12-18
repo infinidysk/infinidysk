@@ -64,6 +64,8 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const MAX_PROC: u64 = 16 * 1024;
 /// Characters of a process name kept in read history.
 const MAX_NAME: usize = 64;
+/// Bytes the kernel keeps of a process name (`TASK_COMM_LEN` minus its NUL).
+const COMM_MAX: usize = 15;
 /// Tools that read for another app; read history also names the app that started them.
 const HELPERS: [&str; 3] = ["ffmpeg", "ffprobe", "mediainfo"];
 /// Shells a helper may run under; the parent walk looks past them.
@@ -1076,13 +1078,17 @@ fn process(tid: u32) -> Option<Process> {
             .filter(|comm| !comm.is_empty())
             .unwrap_or(name)
     };
+    let name = untruncated(pid, name);
     // Threads share their process's parent.
     let parent = HELPERS
         .contains(&name.as_str())
         .then(|| {
             parent_app(pid, parse_ppid(&status), |p| {
                 let status = read_proc(&format!("/proc/{p}/status"))?;
-                Some((parse_status(&status)?.0, parse_ppid(&status)))
+                Some((
+                    untruncated(p, parse_status(&status)?.0),
+                    parse_ppid(&status),
+                ))
             })
         })
         .flatten();
@@ -1112,6 +1118,28 @@ fn parent_app(
         next = ppid;
     }
     None
+}
+
+/// `comm` for `pid`, or the full name when the kernel may have cut it short.
+fn untruncated(pid: u32, comm: String) -> String {
+    if comm.len() < COMM_MAX {
+        return comm;
+    }
+    let cmdline = read_proc(&format!("/proc/{pid}/cmdline"));
+    full_name(comm, cmdline.as_deref())
+}
+
+/// The file name of `argv[0]` when `comm` fills the kernel's limit and that file name
+/// starts with it; `comm` otherwise, so a process that rewrote its arguments keeps it.
+fn full_name(comm: String, cmdline: Option<&str>) -> String {
+    if comm.len() < COMM_MAX {
+        return comm;
+    }
+    cmdline
+        .and_then(|cmdline| cmdline.split('\0').next())
+        .and_then(|argv0| argv0.rsplit('/').next())
+        .filter(|name| name.len() > comm.len() && name.starts_with(comm.as_str()))
+        .map_or(comm, str::to_owned)
 }
 
 fn read_proc(path: &str) -> Option<String> {
@@ -2454,6 +2482,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mine = parse_status(&read_proc(&format!("/proc/{me}/status")).unwrap()).unwrap();
         assert_eq!(found.parent, Some(mine.0));
+    }
+
+    #[test]
+    fn cut_names_take_the_file_name_of_argv0() {
+        let cmdline = Some("/usr/lib/mediaserver/Media Server Main\0--flag\0");
+        assert_eq!(
+            full_name("Media Server Ma".into(), cmdline),
+            "Media Server Main"
+        );
+        assert_eq!(
+            full_name("Media Server Ma".into(), Some("Media Server Main")),
+            "Media Server Main",
+            "argv[0] without a directory"
+        );
+        assert_eq!(
+            full_name("short".into(), Some("/bin/shortened\0")),
+            "short",
+            "a name under the limit is whole"
+        );
+        assert_eq!(
+            full_name("worker-process-".into(), Some("/usr/bin/supervisor\0")),
+            "worker-process-",
+            "argv[0] of another program keeps comm"
+        );
+        assert_eq!(full_name("worker-process-".into(), None), "worker-process-");
+        assert_eq!(
+            full_name("worker-process-".into(), Some("")),
+            "worker-process-"
+        );
+        assert_eq!(
+            full_name("worker-process-".into(), Some("/bin/worker-process-\0")),
+            "worker-process-"
+        );
     }
 
     #[test]
