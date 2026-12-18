@@ -807,7 +807,7 @@ impl Repairs {
                 recovery: archive.recovery(&self.db, &source, set),
                 capture: copies
                     .as_ref()
-                    .and_then(|batch| batch.capture(archive.known(set))),
+                    .and_then(|batch| batch.capture(set, archive.known(set))),
             };
             let result = repair::execute_with(
                 client,

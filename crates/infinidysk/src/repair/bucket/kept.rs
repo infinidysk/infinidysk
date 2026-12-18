@@ -18,13 +18,14 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 impl Session {
-    pub(super) fn archive(&self) -> Archive {
+    fn archive(&self) -> Archive {
         Archive {
             bucket: self.client.clone(),
             binding: self.binding.clone(),
             mode: self.write_mode.filter(|_| self.save_recovery),
             slot: Arc::clone(&self.background),
             cancel: self.cancel.clone(),
+            retry_indexes: Arc::default(),
         }
     }
 }
@@ -35,7 +36,7 @@ const BATCH_BYTES: usize = 48_000_000;
 
 #[derive(Default)]
 pub(crate) struct Kept {
-    archive: Option<Archive>,
+    pub(super) archive: Option<Archive>,
     sets: Vec<SavedSet>,
 }
 
@@ -107,13 +108,14 @@ pub(crate) async fn discover(
             Kept::default(),
         ));
     };
-    let archive = session.archive();
+    let mut archive = session.archive();
     let Seeding {
         seed,
         held_bytes: held,
         sets,
         unavailable,
-        ..
+        missing,
+        mut rejected,
     } = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(repair::Error::Cancelled),
@@ -131,6 +133,9 @@ pub(crate) async fn discover(
             }
         })?;
     drop(seed);
+    rejected.extend(missing);
+    rejected.extend_from_slice(&found.rejected);
+    archive.retry_indexes = rejected.into();
     found.limits.memory_bytes = found.limits.memory_bytes.saturating_add(held);
     Ok((
         found,
@@ -150,10 +155,10 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
-    pub(crate) fn capture(&self, known: Vec<u32>) -> Option<Capture> {
+    pub(crate) fn capture(&self, set: Id, known: Vec<u32>) -> Option<Capture> {
         if self.remaining == 0
             || self.archive.cancel.is_cancelled()
-            || known.len() >= MAX_RECOVERY_PACKETS
+            || (known.len() >= MAX_RECOVERY_PACKETS && !self.archive.retry_indexes.contains(&set))
         {
             return None;
         }

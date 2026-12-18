@@ -110,13 +110,17 @@ pub(crate) async fn source(
     context.parity = Some(Arc::new(found.parity));
     let mut limits = found.limits;
     let mut saved = Saved::default();
-    let archive = session.archive();
+    let archive = kept
+        .archive
+        .as_ref()
+        .expect("collection always supplies a session");
     for set in sets {
         if cancel.is_cancelled() {
             return Err(Stop::Cancelled);
         }
         let known = kept.known(set);
-        if known.len() >= MAX_RECOVERY_PACKETS {
+        let retry = archive.retry_indexes.contains(&set);
+        if known.len() >= MAX_RECOVERY_PACKETS && !retry {
             continue;
         }
         let memory = limits.memory_bytes;
@@ -159,7 +163,7 @@ pub(crate) async fn source(
             recovery: rows.packets,
         };
         let progress = archive.offer(db, source, set, slice_size, packets).await;
-        saved.indexes += u64::from(progress.index && kept.saved(set).is_none());
+        saved.indexes += u64::from(progress.index && (retry || kept.saved(set).is_none()));
         saved.packets += progress.packets as u64;
         match progress.stopped {
             None => {}

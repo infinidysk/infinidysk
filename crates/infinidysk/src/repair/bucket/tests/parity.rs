@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::super::collect;
 use super::activation::{ON, activate, connector, off, save};
-use super::server;
+use super::{lock, server};
 use crate::config::Par2Bucket;
 use crate::repair::tests::{Fixture, posted};
 use crate::repair::{Publisher, install_with, worker};
@@ -180,6 +180,27 @@ async fn repair(provider_parity: bool) {
         .unwrap_or_else(|_| panic!("collection failed"));
         assert_eq!((saved.indexes, saved.packets), (1, 3));
         assert!(allowance.spent() > 0 && allowance.spent() < 100_000_000);
+        // A catalog entry cannot stand in for the missing index. Collection
+        // can restore it while the provider still has the original posting.
+        let key = bucket
+            .fake
+            .keys()
+            .into_iter()
+            .find(|k| k.contains("/v1/index/"))
+            .unwrap();
+        let bytes = lock(&bucket.fake.objects).remove(&key).unwrap();
+        let restored = collect::source(
+            &f.db,
+            &connect(&original),
+            &session,
+            &source,
+            &allowance,
+            &shutdown,
+        )
+        .await
+        .unwrap_or_else(|_| panic!("index recovery failed"));
+        assert_eq!((restored.indexes, restored.packets), (1, 0));
+        assert_eq!(lock(&bucket.fake.objects)[&key], bytes);
         assert!(f.db.par2_jobs().await.unwrap().is_empty());
     }
 

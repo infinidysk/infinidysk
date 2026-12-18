@@ -77,6 +77,7 @@ async fn setup() -> Setup {
         mode: Some(WriteMode::Conditional),
         slot: Arc::new(Semaphore::new(1)),
         cancel: CancellationToken::new(),
+        retry_indexes: Arc::default(),
     };
     Setup {
         f,

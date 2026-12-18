@@ -48,6 +48,9 @@ pub(crate) struct Archive {
     pub slot: Arc<Semaphore>,
     /// Cancelled when the binding's revision ends or the server stops.
     pub cancel: CancellationToken,
+    /// Lost or rejected during this source's discovery. A provider can supply the
+    /// original canonical bytes again. A conflicting object must stay untouched.
+    pub retry_indexes: Arc<[Id]>,
 }
 
 /// What [`Archive::seed`] read.
@@ -397,13 +400,20 @@ impl Archive {
             return Err(Stop::Conflict);
         }
         let Captured { critical, recovery } = captured;
-        if saved.is_none() {
+        if saved.is_none() || self.retry_indexes.contains(&set) {
             let critical = critical.ok_or(Stop::NoIndex)?;
             if critical.set() != set || critical.slice_size() != slice_size {
                 return Err(Stop::Conflict);
             }
             let envelope =
                 Envelope::index(set, slice, critical.as_bytes()).map_err(|_| Stop::Conflict)?;
+            if saved.as_ref().is_some_and(|prior| {
+                prior.index.sha256 != *envelope.digest()
+                    || prior.index.encoded_bytes != envelope.object_len()
+                    || prior.index.key != envelope.key()
+            }) {
+                return Err(Stop::Conflict);
+            }
             let object = self
                 .store(mode, &envelope, critical.into_bytes())
                 .await?
