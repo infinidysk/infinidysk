@@ -48,9 +48,16 @@ pub async fn post_bucket_check(
         let store = admin.config.read().await;
         (store.settings().par2_bucket.clone(), store.revision())
     };
-    check(draft, &saved, revision, Bucket::connect)
-        .await
-        .map(Json)
+    let check = check(draft, &saved, revision, Bucket::connect).await?;
+    if let Some(write_mode) = check.probe.write_mode.filter(|_| check.probe.ok) {
+        // Only a save of exactly these settings, while the settings revision is still
+        // this one, may then turn the bucket on or reconnect it.
+        admin
+            .repairs
+            .bucket()
+            .record_test(revision, check.fingerprint.clone(), write_mode);
+    }
+    Ok(Json(check))
 }
 
 /// [`post_bucket_check`] after the experiment gate.

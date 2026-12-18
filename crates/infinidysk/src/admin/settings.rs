@@ -248,7 +248,14 @@ pub(super) async fn write_settings(
             .then(|| dir.to_owned())
     };
     check_candidate_endpoints(&settings)?;
-    let probed = wanted(&admin.config.read().await.settings().imports);
+    let (probed, saved_bucket, revision) = {
+        let store = admin.config.read().await;
+        (
+            wanted(&store.settings().imports),
+            store.settings().par2_bucket.clone(),
+            store.revision(),
+        )
+    };
     if let Some(dir) = &probed
         && let Err(reason) = admin.live.probe_strm_dir(dir).await
     {
@@ -257,8 +264,22 @@ pub(super) async fn write_settings(
             format!("Cannot write STRM files in {dir:?}: {reason}"),
         ));
     }
+    // A bucket change does its network I/O here, before any lock, and then commits only
+    // if no other save came between.
+    let bucket = admin.repairs.bucket();
+    let planned = bucket
+        .prepare(&saved_bucket, &settings.par2_bucket, revision)
+        .await?;
+    let transition = match &planned {
+        Some(_) => Some(bucket.lock().await),
+        None => None,
+    };
     let mut store = admin.config.write().await;
-    if expected.is_some_and(|revision| revision != store.revision()) {
+    if expected.is_some_and(|revision| revision != store.revision())
+        || planned
+            .as_ref()
+            .is_some_and(|planned| planned.revision() != store.revision())
+    {
         return Err(Fail::Conflict(STALE.to_owned()));
     }
     if let Some(dir) = wanted(&store.settings().imports)
@@ -279,16 +300,23 @@ pub(super) async fn write_settings(
         )
         .await?;
     store.save(settings).await?;
+    let saved_bucket = store.settings().par2_bucket.clone();
     // The save is committed: apply it even if a missing key cannot be generated, so
     // running services (notification workers among them) match what is stored.
     let generated = store.generate_missing_secrets().await;
-    if let Err(error) = admin.live.apply(store.settings()).await {
-        return Err(Fail::Bad(format!("saved, but could not apply: {error:#}")));
-    }
-    generated?;
+    let applied = admin.live.apply(store.settings()).await;
     drop(pins);
     let view = view(admin, &store);
     drop(store);
+    // Outside the settings lock: the commit waits for staging.
+    if let Some(planned) = planned {
+        bucket.commit(planned, &saved_bucket).await?;
+    }
+    drop(transition);
+    if let Err(error) = applied {
+        return Err(Fail::Bad(format!("saved, but could not apply: {error:#}")));
+    }
+    generated?;
     Ok(Json(view))
 }
 
