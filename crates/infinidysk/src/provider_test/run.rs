@@ -1062,6 +1062,10 @@ pub(super) async fn measure(
     let mut frozen = sample(now, used, start, flight.articles);
     if end.is_none() {
         frozen.mb_per_s = None;
+        if let Some((w, _, _)) = &mut window {
+            // Preserve bytes and completions since the last whole second.
+            w.tick(now, used, &flight.pending());
+        }
     }
     progress(Phase::CleaningUp, frozen.clone());
     // Every sent request completes once, also after the lease ended.
@@ -1086,7 +1090,18 @@ pub(super) async fn measure(
     }
     Measurement {
         halt,
-        report: window.map(|(w, _, _)| w.finish()),
+        report: window.map(|(w, _, _)| {
+            let mut report = w.finish();
+            if end.is_none() {
+                // The stop snapshot closes the interval for accounting only. It
+                // cannot verify a speed or supply a whole second to the chart.
+                report
+                    .rejection
+                    .get_or_insert(super::window::Rejection::Incomplete);
+                report.buckets.pop();
+            }
+            report
+        }),
         permits_limited: flight.permits_limited,
     }
 }

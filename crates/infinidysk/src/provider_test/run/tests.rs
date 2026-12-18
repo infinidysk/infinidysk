@@ -377,7 +377,7 @@ async fn a_budget_that_would_hold_back_a_measured_request_fails_the_window() {
 
 #[tokio::test]
 async fn a_stopped_measurement_shows_no_speed_and_no_drained_bytes() {
-    let s = setup(3, 2, None).await;
+    let s = setup(3, 2, Some(2_000_000)).await;
     let ledger = ledger(&s.quota);
     let (mut diagnostic, opening) = s.lease(&ledger, 2).await;
     let (asked, release) = s.server.hold_article(&s.first_article());
@@ -422,7 +422,12 @@ async fn a_stopped_measurement_shows_no_speed_and_no_drained_bytes() {
         report.speed().err(),
         Some(super::super::window::Rejection::Incomplete)
     );
+    let frozen_bytes = sample.window_bytes;
+    assert!(frozen_bytes > 0, "the second worker transferred data");
     finish_sample(&mut sample, Some(report), 0);
+    assert_eq!(sample.window_bytes, frozen_bytes, "keep the partial second");
+    assert!(sample.window_articles > 0);
+    assert!(sample.seconds_mb_per_s.is_empty(), "no full second elapsed");
     assert_eq!(sample.mb_per_s, None);
     assert_eq!(sample.window_bytes, report.wire_bytes);
     assert_eq!(ledger.spend().owed, 0);
