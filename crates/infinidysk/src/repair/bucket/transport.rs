@@ -1,7 +1,7 @@
 //! The `object_store` S3 client on our own reqwest client: one direct HTTPS connection
 //! pool, a fast store for playback reads and a patient one for everything else.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -37,9 +37,21 @@ pub(crate) struct Bucket(Arc<Inner>);
 #[derive(Debug)]
 struct Inner {
     destination: Destination,
+    transfers: Mutex<Transfers>,
     playback: AmazonS3,
     background: AmazonS3,
     writer: AmazonS3,
+}
+
+/// Complete object bodies on this connection, including verification and marker reads.
+/// A lost PUT reply cannot confirm an upload. These counts exclude partial transfers,
+/// service errors and HTTP overhead, and never enter provider statistics.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, utoipa::ToSchema)]
+pub struct Transfers {
+    pub downloaded_bytes: u64,
+    pub uploaded_bytes: u64,
+    /// Unix milliseconds of the last complete GET or acknowledged PUT.
+    pub last_success_at: Option<i64>,
 }
 
 /// Hands our reqwest client to `object_store`, which then ignores its own
@@ -135,6 +147,7 @@ impl Bucket {
                 .map_err(|_| Problem::Settings)
         };
         Ok(Self(Arc::new(Inner {
+            transfers: Mutex::default(),
             playback: store(RetryConfig {
                 backoff: BackoffConfig {
                     init_backoff: Duration::from_millis(50),
@@ -161,6 +174,25 @@ impl Bucket {
     /// Endpoint, bucket, region, prefix and addressing; no keys.
     pub(crate) fn destination(&self) -> &Destination {
         &self.0.destination
+    }
+
+    pub(crate) fn transfers(&self) -> Transfers {
+        *self
+            .0
+            .transfers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn transferred(&self, downloaded: usize, uploaded: usize) {
+        let mut totals = self
+            .0
+            .transfers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        totals.downloaded_bytes = totals.downloaded_bytes.saturating_add(downloaded as u64);
+        totals.uploaded_bytes = totals.uploaded_bytes.saturating_add(uploaded as u64);
+        totals.last_success_at = Some(infinidysk_db::now_ms());
     }
 
     fn path(&self, key: &Key) -> Result<Path, Problem> {
@@ -221,11 +253,13 @@ impl Bucket {
         if body.len() != size {
             return Err(Problem::Network);
         }
+        self.transferred(size, 0);
         Ok(Some(body.freeze()))
     }
 
     /// One background `PUT`.
     pub(super) async fn put(&self, key: &Key, body: Bytes, mode: PutMode) -> Result<Put, Problem> {
+        let size = body.len();
         let create = matches!(mode, PutMode::Create);
         let path = self.path(key)?;
         let options = PutOptions {
@@ -239,7 +273,10 @@ impl Bucket {
         .await
         {
             Err(_) => Err(Problem::Timeout),
-            Ok(Ok(_)) => Ok(Put::Written),
+            Ok(Ok(_)) => {
+                self.transferred(0, size);
+                Ok(Put::Written)
+            }
             Ok(Err(object_store::Error::AlreadyExists { .. })) if create => Ok(Put::Exists),
             Ok(Err(error)) => Err(classify(&error)),
         }
@@ -254,8 +291,13 @@ impl Bucket {
         key: &Key,
         body: Bytes,
     ) -> Result<Stored, Problem> {
-        let expected: [u8; 32] = Sha256::digest(&body).into();
         let length = body.len() as u64;
+        // Never upload an object we cannot read back, even when its payload fits
+        // the format limit and only the envelope puts it over the transport limit.
+        if length > OBJECT_MAX {
+            return Err(Problem::TooLarge);
+        }
+        let expected: [u8; 32] = Sha256::digest(&body).into();
         let put = match mode {
             WriteMode::Conditional => PutMode::Create,
             WriteMode::CheckThenWrite => {

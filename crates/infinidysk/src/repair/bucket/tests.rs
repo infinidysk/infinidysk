@@ -371,6 +371,7 @@ async fn the_test_never_falls_back_after_a_refused_login() {
 async fn a_store_is_accepted_only_after_a_matching_read_back() {
     let server = server().await;
     let bucket = server.connect();
+    assert_eq!(bucket.transfers().last_success_at, None);
     let body = Bytes::from_static(b"repaired article");
     for mode in [WriteMode::Conditional, WriteMode::CheckThenWrite] {
         let k = key(&format!("v1/patch/{mode:?}"));
@@ -388,6 +389,12 @@ async fn a_store_is_accepted_only_after_a_matching_read_back() {
         let stored = bucket.get(Lane::Background, &k, 1024, None).await;
         assert_eq!(stored, Ok(Some(body.clone())));
     }
+    // Each mode uploads once and reads four times, including the two duplicate
+    // checks. Rejected conditional writes do not count as accepted uploads.
+    let totals = bucket.clone().transfers();
+    assert_eq!(totals.uploaded_bytes, 2 * body.len() as u64);
+    assert_eq!(totals.downloaded_bytes, 8 * body.len() as u64);
+    assert!(totals.last_success_at.is_some());
 }
 
 #[tokio::test]
