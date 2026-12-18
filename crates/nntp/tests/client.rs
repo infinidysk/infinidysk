@@ -1119,8 +1119,12 @@ async fn a_zero_drain_takes_an_idle_client_at_once() {
     let downloads = Downloads::new(16);
     let client = Client::new([provider(port, 0, None, &downloads)]);
 
-    let lease = client.exclusive(&port.to_string(), Duration::ZERO).await;
-    assert!(lease.is_some());
+    assert!(
+        client
+            .exclusive(&port.to_string(), Duration::ZERO)
+            .await
+            .is_some()
+    );
 }
 
 #[tokio::test]
