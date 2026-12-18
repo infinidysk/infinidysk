@@ -215,6 +215,24 @@ async fn activation_needs_a_test_of_the_saved_settings_and_a_restart_only_reread
     let session = restarted.session().unwrap();
     assert_eq!(session.binding, binding);
     assert_eq!(session.write_mode, Some(WriteMode::Conditional));
+
+    // An environment override may permit the marker GET without having passed
+    // the write test. Neither restart nor Resume can grant it upload access.
+    let changed = super::activation::runtime(&server, &db);
+    changed.start(&other_keys, CancellationToken::new());
+    let mut events = changed.changes();
+    events.wait_for(Option::is_some).await.unwrap();
+    assert_eq!(changed.session().unwrap().write_mode, None);
+    conflict(changed.set_uploads(true).await);
+    let revision = Uuid::new_v4();
+    test(&server, &changed, &other_keys, revision).await;
+    save(&changed, &other_keys, &other_keys, revision)
+        .await
+        .unwrap_or_else(|_| panic!("retest"));
+    assert_eq!(
+        changed.session().unwrap().write_mode,
+        Some(WriteMode::Conditional)
+    );
     db.close().await;
 }
 

@@ -29,7 +29,10 @@ use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{Bucket, Key, Lane, Marker, Problem, WriteMode, api::fingerprint, hex};
+use super::{
+    Bucket, Key, Lane, Marker, Problem, WriteMode,
+    api::{connection_tag, fingerprint},
+};
 use crate::admin::Fail;
 use crate::config::{Destination, Par2Bucket};
 
@@ -57,6 +60,8 @@ pub(crate) struct Session {
     /// `None` while uploads are paused or no test has found a safe write mode. Reads
     /// work either way.
     pub(crate) write_mode: Option<WriteMode>,
+    /// Resume may restore only a mode tested with this session's actual settings.
+    tested_mode: Option<WriteMode>,
     /// Cancelled when this session is replaced, the bucket is turned off, or at shutdown.
     pub(crate) cancel: CancellationToken,
     /// Keep PAR2 recovery data: the bucket and the `par2-repair` experiment are both on.
@@ -193,7 +198,7 @@ pub(crate) fn destination_id(destination: &Destination) -> [u8; 32] {
 
 #[derive(Serialize, Deserialize)]
 struct SavedMode {
-    destination: String,
+    connection: String,
     write_mode: WriteMode,
 }
 
@@ -291,6 +296,7 @@ impl Runtime {
         shared.epoch += 1;
         let next = binding.map(|(binding, client, write_mode)| {
             Arc::new(Session {
+                tested_mode: write_mode,
                 write_mode: write_mode.filter(|_| binding.mode == Mode::Active),
                 binding,
                 client,
@@ -323,7 +329,7 @@ impl Runtime {
             .map(|t| t.write_mode)
     }
 
-    async fn saved_mode(&self, destination: &[u8; 32]) -> Option<WriteMode> {
+    async fn saved_mode(&self, settings: &Par2Bucket, binding: &Binding) -> Option<WriteMode> {
         let rows = match self.db.config().await {
             Ok(rows) => rows,
             Err(error) => {
@@ -334,17 +340,18 @@ impl Runtime {
         let (_, value) = rows.into_iter().find(|(key, _)| key == WRITE_MODE_KEY)?;
         serde_json::from_str::<SavedMode>(&value)
             .ok()
-            .filter(|saved| saved.destination == hex(destination))
+            .filter(|saved| saved.connection == connection_tag(settings, &binding.marker_sha256))
             .map(|saved| saved.write_mode)
     }
 
     async fn save_mode(
         &self,
-        destination: &[u8; 32],
+        settings: &Par2Bucket,
+        binding: &Binding,
         write_mode: WriteMode,
     ) -> Result<(), infinidysk_db::Error> {
         let value = serde_json::to_string(&SavedMode {
-            destination: hex(destination),
+            connection: connection_tag(settings, &binding.marker_sha256),
             write_mode,
         })
         .map_err(|_| infinidysk_db::Error::Corrupt("repair bucket write mode"))?;
@@ -444,7 +451,7 @@ impl Runtime {
                 }
             }
         };
-        let write_mode = self.saved_mode(&binding.destination).await;
+        let write_mode = self.saved_mode(settings, &binding).await;
         let _transition = self.transition.lock().await;
         let _lifecycle = self.lifecycle.lock().await;
         if self.shared().epoch != epoch {
@@ -582,9 +589,9 @@ impl Runtime {
                 if let Some(token) = self.shared().reconnect.take() {
                     token.cancel();
                 }
-                let _lifecycle = self.lifecycle.lock().await;
-                // Stop I/O first; the database write below makes late replies stale.
+                // Cancel I/O before waiting for staging or a local backup.
                 self.publish(None);
+                let _lifecycle = self.lifecycle.lock().await;
                 let bound = self.db.repair_bucket().await.map_err(|e| not_saved(&e))?;
                 if let Some(binding) = bound.as_ref().filter(|b| b.mode != Mode::Off) {
                     self.db
@@ -608,7 +615,7 @@ impl Runtime {
                         self.publish(Some((
                             session.binding.clone(),
                             session.client.clone(),
-                            session.write_mode,
+                            session.tested_mode,
                         )));
                     }
                 }
@@ -635,9 +642,6 @@ impl Runtime {
         }
         self.shared().save_recovery = saved.saves_recovery() && self.experiments.repair;
         let _lifecycle = self.lifecycle.lock().await;
-        self.save_mode(&prepared.destination, prepared.write_mode)
-            .await
-            .map_err(|e| not_saved(&e))?;
         let now = infinidysk_db::now_ms();
         let binding = match prepared.step {
             Step::Bind(marker) => self
@@ -670,11 +674,15 @@ impl Runtime {
                     .into(),
             ));
         };
-        let uploads = binding.mode == Mode::Active;
-        self.publish(Some((binding, prepared.client, Some(prepared.write_mode))));
+        let persisted = self
+            .save_mode(&checked, &binding, prepared.write_mode)
+            .await;
+        let mode = persisted.as_ref().ok().map(|()| prepared.write_mode);
+        let uploads = binding.mode == Mode::Active && mode.is_some();
+        self.publish(Some((binding, prepared.client, mode)));
         self.shared().tested = None;
         self.set_state(State::Ready { uploads });
-        Ok(())
+        persisted.map_err(|e| not_saved(&e))
     }
 
     /// Pauses or resumes uploads, eviction and collection. Reads go on either way. The
@@ -683,22 +691,13 @@ impl Runtime {
         let not_ready = || Fail::Conflict("The bucket is not connected.".into());
         let _transition = self.transition.lock().await;
         let session = self.session().ok_or_else(not_ready)?;
-        let write_mode = if on {
-            Some(
-                self.saved_mode(&session.binding.destination)
-                    .await
-                    .ok_or_else(|| {
-                        Fail::Conflict(
-                            "Test the connection and save the bucket settings to resume uploads."
-                                .into(),
-                        )
-                    })?,
-            )
-        } else {
-            None
-        };
+        if on && session.tested_mode.is_none() {
+            return Err(Fail::Conflict(
+                "Test the connection and save the bucket settings to resume uploads.".into(),
+            ));
+        }
         let mode = if on { Mode::Active } else { Mode::Paused };
-        if session.binding.mode == mode && session.write_mode == write_mode {
+        if session.binding.mode == mode {
             return Ok(());
         }
         let _lifecycle = self.lifecycle.lock().await;
@@ -712,7 +711,7 @@ impl Runtime {
             .await
             .map_err(|e| not_saved(&e))?
             .ok_or_else(|| Fail::Conflict("The bucket changed; try again.".into()))?;
-        self.publish(Some((binding, session.client.clone(), write_mode)));
+        self.publish(Some((binding, session.client.clone(), session.tested_mode)));
         self.set_state(State::Ready { uploads: on });
         Ok(())
     }

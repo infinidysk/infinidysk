@@ -90,7 +90,13 @@ pub(crate) fn fingerprint(settings: &Par2Bucket) -> String {
         key[16..].copy_from_slice(Uuid::new_v4().as_bytes());
         key
     });
-    let mut mac = Hmac::<Sha256>::new_from_slice(&*KEY).expect("HMAC accepts keys of any length");
+    connection_tag(settings, &KEY)
+}
+
+/// The public fingerprint uses a random, process-local key. The private write
+/// mode record uses the random marker digest to bind the test to this installation.
+pub(super) fn connection_tag(settings: &Par2Bucket, key: &[u8; 32]) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts keys of any length");
     let destination = settings.destination();
     for part in [
         destination.endpoint.as_str(),
