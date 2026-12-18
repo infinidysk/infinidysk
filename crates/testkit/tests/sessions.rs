@@ -185,6 +185,37 @@ async fn held_login_answers_after_release() {
 }
 
 #[tokio::test]
+async fn a_held_login_gives_its_slot_back_when_the_client_hangs_up() {
+    let server = LoopbackServer::start_limited([], 1).await.unwrap();
+    let (arrived, _release) = server.hold_login();
+
+    let (mut held, _) = Session::open(&server).await;
+    held.send("AUTHINFO USER u").await;
+    timeout(WAIT, arrived).await.unwrap().unwrap();
+    drop(held);
+    until("the held client close", || server.open_connections() == 0).await;
+
+    let (_, greeting) = Session::open(&server).await;
+    assert_eq!(greeting, "200 loopback ready", "the slot is free again");
+}
+
+#[tokio::test]
+async fn hang_up_closes_a_connection_after_a_hung_quit() {
+    let server = LoopbackServer::start([]).await.unwrap();
+    server.answer_quit(QuitReply::Hang);
+    let (mut hung, _) = Session::open(&server).await;
+    hung.send("QUIT").await;
+    until("the QUIT", || server.quit_commands() == 1).await;
+
+    server.hang_up();
+    assert_eq!(
+        timeout(WAIT, hung.reply()).await.unwrap().as_deref(),
+        Some("400 idle timeout")
+    );
+    assert_eq!(timeout(WAIT, hung.reply()).await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn quit_can_hang_or_answer_with_another_status() {
     let server = LoopbackServer::start([]).await.unwrap();
 

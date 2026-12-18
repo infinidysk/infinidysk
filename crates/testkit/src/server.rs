@@ -834,7 +834,20 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                     let hold = lock(&limit.sessions.login_holds).pop_front();
                     if let Some(hold) = hold {
                         let _ = hold.arrived.send(());
-                        let _ = hold.release.await;
+                        let mut release = hold.release;
+                        // A client that hangs up while held gives its slot back at once.
+                        tokio::select! {
+                            _ = &mut release => {}
+                            gone = async {
+                                lines.get_mut().fill_buf().await.map_or(true, <[u8]>::is_empty)
+                            } => {
+                                if gone {
+                                    return Ok(());
+                                }
+                                // Pipelined input stays buffered until the release.
+                                let _ = release.await;
+                            }
+                        }
                     }
                     if let Some(reply) = refusal {
                         write.write_all(format!("{reply}\r\n").as_bytes()).await?;
@@ -985,8 +998,18 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                     }
                     QuitReply::Hang => {
                         write.flush().await?;
-                        while lines.next_line().await?.is_some() {}
-                        return Ok(());
+                        // Silent until the client closes, or until `hang_up`.
+                        loop {
+                            tokio::select! {
+                                line = lines.next_line() => if line?.is_none() {
+                                    return Ok(());
+                                },
+                                _ = limit.hang_up.changed() => {
+                                    write.write_all(b"400 idle timeout\r\n").await?;
+                                    return write.flush().await;
+                                }
+                            }
+                        }
                     }
                 }
                 break;
