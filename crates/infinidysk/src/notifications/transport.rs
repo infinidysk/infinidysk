@@ -841,6 +841,7 @@ mod tests {
         assert_eq!(
             outcome(&pushover, status, &headers, body),
             Outcome::Unconfirmed {
+                after: None,
                 reason: "the service accepted the request, but its reply could not be read; \
                          the notification may have been delivered",
             }

@@ -59,6 +59,17 @@ pub(super) async fn test_notification(
             destination.name = "Test".into();
         }
         destination.restore(store.settings())?;
+        // A test may use a deployment-managed credential only with its configured
+        // recipient and address policy. Compare effective values after unmasking.
+        if store.locked().any(|path| {
+            path == "notification_destinations" || path.starts_with("notification_destinations.")
+        }) && !store
+            .settings()
+            .notification_destinations
+            .contains(&destination)
+        {
+            return Err(Fail::Bad("Only saved notification destinations can be tested when the environment sets them.".into()));
+        }
     }
     destination.validate()?;
     let result = admin.live.notifications.test(&destination).await;

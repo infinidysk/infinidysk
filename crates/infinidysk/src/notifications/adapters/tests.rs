@@ -1402,7 +1402,8 @@ fn pushover_slack_and_redirect_answers_are_classified() {
 #[test]
 fn an_unread_reply_is_classified_without_guessing() {
     let none = HeaderMap::new();
-    let unconfirmed = Outcome::Unconfirmed {
+    let unconfirmed = |after| Outcome::Unconfirmed {
+        after,
         reason: "the service accepted the request, but its reply could not be read; \
                  the notification may have been delivered",
     };
@@ -1415,13 +1416,35 @@ fn an_unread_reply_is_classified_without_guessing() {
         topic: "t".into(),
         token: String::new(),
     };
-    for destination in [discord(), slack, telegram(None), gotify(), ntfy, pushover()] {
+    let telegram = telegram(None);
+    let Destination::Telegram { chat_id, .. } = &telegram else {
+        unreachable!()
+    };
+    let interval = telegram_pace(chat_id);
+    for (destination, after) in [
+        (discord(), None),
+        (slack, Some(SLACK_MIN_INTERVAL)),
+        (telegram, Some(interval)),
+        (gotify(), None),
+        (ntfy, None),
+        (pushover(), None),
+    ] {
         assert_eq!(
             destination.interpret_unread(StatusCode::OK, &none),
-            unconfirmed,
+            unconfirmed(after),
             "{destination:?}"
         );
     }
+    assert_eq!(
+        discord().interpret_unread(
+            StatusCode::OK,
+            &headers(&[
+                ("x-ratelimit-remaining", "0"),
+                ("x-ratelimit-reset-after", "1.5"),
+            ])
+        ),
+        unconfirmed(Some(Duration::from_millis(1500)))
+    );
     // A webhook's status is its receipt.
     assert_eq!(
         webhook("").interpret_unread(StatusCode::OK, &none),

@@ -46,7 +46,15 @@ impl Delivery {
             }
             *last = Some(Instant::now());
         }
-        let _permit = self.acquire_slot(&destination.service).await;
+        let _permit = if matches!(destination.service, Destination::Pushover { .. }) {
+            Some(
+                self.pushover_slots
+                    .try_acquire()
+                    .map_err(|_| "Pushover is busy. Try again in a moment.")?,
+            )
+        } else {
+            None
+        };
         Ok(self.attempt(destination, &Notice::new(None, 1)).await)
     }
 
@@ -130,17 +138,29 @@ impl Notice {
             ),
             Some(E::ImportCompleted) => (
                 "Import completed",
-                "An import finished. Open History for details.".into(),
+                if count == 1 {
+                    "An import finished. Open History for details.".into()
+                } else {
+                    format!("{count} imports finished. Open History for details.")
+                },
                 Severity::Success,
             ),
             Some(E::ActionNeeded) => (
                 "Manual intervention required",
-                "A file needs attention. Open Health for details.".into(),
+                if count == 1 {
+                    "A file needs attention. Open Health for details.".into()
+                } else {
+                    format!("{count} files need attention. Open Health for details.")
+                },
                 Severity::Warning,
             ),
             Some(E::HealthRecovered) => (
                 "File recovered",
-                "A file that needed attention passed its health check.".into(),
+                if count == 1 {
+                    "A file that needed attention passed its health check.".into()
+                } else {
+                    format!("{count} files that needed attention passed their health checks.")
+                },
                 Severity::Success,
             ),
             Some(E::ProviderUnavailable) => (
@@ -213,6 +233,21 @@ mod tests {
         let second = delivery.acquire_slot(&pushover()).await;
         assert!(first.is_some());
         assert!(second.is_some());
+        let draft = NotificationDestination {
+            id: Uuid::new_v4(),
+            name: "test".into(),
+            enabled: false,
+            allow_private: false,
+            events: vec![],
+            service: pushover(),
+        };
+        assert_eq!(
+            timeout(Duration::from_secs(1), delivery.test(&draft))
+                .await
+                .unwrap(),
+            Err("Pushover is busy. Try again in a moment.")
+        );
+        assert!(delivery.transport.get().is_none());
 
         // Non-Pushover destinations do not wait on the Pushover limiter.
         let webhook = Destination::Webhook {

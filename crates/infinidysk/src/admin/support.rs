@@ -1,7 +1,7 @@
 //! Support packs: a ZIP of recent logs, settings and status to attach to a bug report,
 //! with secrets removed.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, LazyLock};
@@ -585,7 +585,7 @@ fn write(
             .extension()
             .is_some_and(|e| ["json", "jsonl", "ndjson"].iter().any(|j| e == *j));
         let body = if json {
-            redactor.redact_json(&body)
+            redactor.redact_json(&body, name == "settings.json")
         } else {
             redactor.redact(&body)
         };
@@ -683,9 +683,6 @@ struct Redactor {
     secrets: Vec<String>,
     /// The proxy host name, replaced only where it stands alone as a name.
     host: Option<String>,
-    /// Field names in `settings.json`. A JSON key that is one of them stays, so a secret
-    /// that happens to equal a field name (an ntfy topic `network`) cannot rename it.
-    keys: HashSet<String>,
     ips: HashMap<IpAddr, usize>,
     secrets_found: usize,
     credentials_found: usize,
@@ -739,14 +736,9 @@ impl Redactor {
         // and a single-label name (`proxy`, `localhost`) is local and too common to replace.
         let host = Some(settings.network.provider_proxy.host.to_ascii_lowercase())
             .filter(|host| host.contains('.') && host.parse::<IpAddr>().is_err());
-        let mut keys = HashSet::new();
-        if let Ok(value) = serde_json::to_value(settings) {
-            object_keys(&value, &mut keys);
-        }
         Self {
             secrets,
             host,
-            keys,
             ips: HashMap::new(),
             secrets_found: 0,
             credentials_found: 0,
@@ -812,7 +804,7 @@ impl Redactor {
     /// to the end of a line stops at the end of the string, so the JSON stays valid. A
     /// quoted `X-Api-Key` key and value in the JSON itself are two strings, so they are
     /// matched in the encoded body first.
-    fn redact_json(&mut self, body: &str) -> String {
+    fn redact_json(&mut self, body: &str, settings: bool) -> String {
         let body = self.credentials(&*JSON_API_KEY, body.to_owned());
         let mut out = String::with_capacity(body.len());
         let mut last = 0;
@@ -825,7 +817,9 @@ impl Redactor {
                 continue;
             };
             let is_key = body[last..].trim_start().starts_with(':');
-            if is_key && self.keys.contains(&text) {
+            // Only settings.json has entirely schema-defined keys (including
+            // the outer settings and locked fields). Other files may use user data.
+            if settings && is_key {
                 out.push_str(literal.as_str());
                 continue;
             }
@@ -893,24 +887,6 @@ const fn public_v4(ip: Ipv4Addr) -> bool {
         || ip.is_documentation())
 }
 
-/// Every object key in `value`, at any depth.
-fn object_keys(value: &Value, keys: &mut HashSet<String>) {
-    match value {
-        Value::Object(map) => {
-            for (key, value) in map {
-                keys.insert(key.clone());
-                object_keys(value, keys);
-            }
-        }
-        Value::Array(items) => {
-            for value in items {
-                object_keys(value, keys);
-            }
-        }
-        _ => {}
-    }
-}
-
 const fn public_v6(ip: Ipv6Addr) -> bool {
     let first = ip.segments()[0];
     !(ip.is_loopback()
@@ -963,20 +939,26 @@ mod tests {
                 events: Vec::new(),
                 service: crate::notifications::adapters::Destination::Ntfy {
                     url: "https://ntfy.example.invalid".into(),
-                    topic: "network".into(),
-                    token: String::new(),
+                    topic: "locked".into(),
+                    token: "network".into(),
                 },
             });
-        let body =
-            serde_json::to_string_pretty(&json!({ "settings": masked_copy(&settings) })).unwrap();
+        let body = serde_json::to_string_pretty(
+            &json!({ "settings": masked_copy(&settings), "locked": [] }),
+        )
+        .unwrap();
         let mut r = Redactor::new(&settings);
-        let out = r.redact_json(&body);
+        let out = r.redact_json(&body, true);
+        assert!(out.contains("\"locked\": []"));
         assert!(out.contains("\"network\": {"), "{out}");
         assert_eq!(r.secrets_found, 0);
-        // The same word as a value, or as a key the settings do not have, is still masked.
+        // Values and keys in other files are still masked.
         assert_eq!(
-            r.redact_json(r#"{"message":"topic network","network-x":1,"x":{"network":2}}"#),
-            r#"{"message":"topic [REDACTED]","[REDACTED]-x":1,"x":{"network":2}}"#
+            r.redact_json(
+                r#"{"message":"topic network","network-x":1,"x":{"network":2}}"#,
+                false
+            ),
+            r#"{"message":"topic [REDACTED]","[REDACTED]-x":1,"x":{"[REDACTED]":2}}"#
         );
     }
 
