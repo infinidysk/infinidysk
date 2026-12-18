@@ -48,24 +48,32 @@ impl ProviderAlerts {
             let Ok(id) = Uuid::try_parse(&p.key) else {
                 continue;
             };
-            let sample = if p.open_for.is_some_and(|time| !time.is_zero())
-                || (p.live == 0
-                    && p.paused
-                        .as_ref()
-                        .is_some_and(|pause| !pause.retry_in.is_zero()))
-            {
-                Sample::Blocked(p.connect_failures)
-            } else if p.live > 0 {
-                Sample::Connected
-            } else if p.connect_error.is_some() {
-                Sample::Failed(p.connect_failures)
-            } else {
-                Sample::Idle
-            };
-            if let Some(event) = self.observe(id, sample, now) {
+            if let Some(event) = self.observe_provider(id, p, now) {
                 notifications.emit(event, id);
             }
         }
+    }
+
+    fn observe_provider(&mut self, id: Uuid, p: &ProviderStats, now: Instant) -> Option<Event> {
+        let sample = if p.open_for.is_some_and(|time| !time.is_zero())
+            || (p.live == 0
+                && p.paused
+                    .as_ref()
+                    .is_some_and(|pause| !pause.retry_in.is_zero()))
+        {
+            Sample::Blocked(p.connect_failures)
+        } else if p.open_for.is_some() {
+            // Zero means a probe is due or running. An existing socket cannot
+            // confirm recovery until the breaker closes.
+            return None;
+        } else if p.live > 0 {
+            Sample::Connected
+        } else if p.connect_error.is_some() {
+            Sample::Failed(p.connect_failures)
+        } else {
+            Sample::Idle
+        };
+        self.observe(id, sample, now)
     }
 
     fn observe(&mut self, id: Uuid, sample: Sample, now: Instant) -> Option<Event> {
@@ -109,6 +117,48 @@ impl ProviderAlerts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_existing_connection_does_not_prove_recovery_while_a_probe_is_due() {
+        let mut alerts = ProviderAlerts::default();
+        let id = Uuid::new_v4();
+        let start = Instant::now();
+        let mut provider = ProviderStats {
+            id: 1,
+            key: id.to_string(),
+            name: "primary".into(),
+            priority: 0,
+            live: 1,
+            busy: 0,
+            active: 0,
+            max_connections: 1,
+            pipeline_depth: 1,
+            connections: vec![],
+            connecting: 0,
+            connect_failures: 0,
+            trips: 1,
+            open_for: Some(Duration::from_secs(30)),
+            connected: true,
+            connect_error: None,
+            paused: None,
+            workloads: Default::default(),
+        };
+        for minute in 0..=5 {
+            assert_eq!(
+                alerts.observe_provider(id, &provider, start + Duration::from_mins(minute)),
+                (minute == 5).then_some(Event::ProviderUnavailable)
+            );
+        }
+        let due = start + GRACE + Duration::from_secs(30);
+        provider.open_for = Some(Duration::ZERO);
+        assert_eq!(alerts.observe_provider(id, &provider, due), None);
+        provider.open_for = None;
+        assert_eq!(
+            alerts.observe_provider(id, &provider, due),
+            Some(Event::ProviderRecovered)
+        );
+        assert_eq!(alerts.observe_provider(id, &provider, due), None);
+    }
 
     #[test]
     fn an_idle_backup_starts_a_new_window_when_failures_resume() {
