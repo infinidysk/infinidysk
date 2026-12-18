@@ -18,6 +18,7 @@ use crate::repair::tests::{DATA, Fixture};
 use crate::repair::{Repairs, install};
 
 struct Copying {
+    slot: Arc<Semaphore>,
     cancel: CancellationToken,
     wake: Arc<Notify>,
     task: JoinHandle<()>,
@@ -67,10 +68,11 @@ impl Setup {
             self.binding.clone(),
             self.server.connect(),
         );
+        let slot = Arc::new(Semaphore::new(1));
         let task = tokio::spawn({
+            let slot = Arc::clone(&slot);
             let (cancel, wake) = (cancel.clone(), Arc::clone(&wake));
             async move {
-                let slot = Semaphore::new(1);
                 run(
                     &repairs,
                     &binding,
@@ -83,7 +85,12 @@ impl Setup {
                 .await;
             }
         });
-        Copying { cancel, wake, task }
+        Copying {
+            cancel,
+            wake,
+            task,
+            slot,
+        }
     }
 
     async fn copy(&self, patch: &Patch) -> Option<PatchCopy> {
@@ -286,31 +293,36 @@ async fn another_object_at_the_key_is_never_confirmed_or_replaced() {
 async fn a_cancelled_loop_or_a_changed_source_confirms_nothing() {
     let s = setup().await;
     s.f.publish().await;
-    *lock(&s.server.fake.delay) = Duration::from_secs(3);
+    let request = s.server.fake.hold_next();
     let copying = s.start();
-    until("the upload starts", || async { puts(&s.server) == 1 }).await;
-    // Stops during the upload, long before the reply.
+    let reply = request.await;
+    assert_eq!(puts(&s.server), 1);
     copying.stop().await;
+    drop(reply);
     let copy = s.copy(&s.f.patch).await.unwrap();
     assert!(copy.verified_at.is_none() && copy.error.is_none());
 
-    *lock(&s.server.fake.delay) = Duration::from_millis(300);
+    let request = s.server.fake.hold_next();
     let copying = s.start();
-    until("the upload starts again", || async { puts(&s.server) == 2 }).await;
+    let reply = request.await;
+    assert_eq!(puts(&s.server), 2);
     s.f.db
         .update_blob(s.f.source.nzb(), b"changed source")
         .await
         .unwrap();
-    let reads = || {
+    drop(reply);
+    // The worker holds the slot through readback and the guarded catalog write.
+    until("the copy finishes", || async {
+        copying.slot.available_permits() == 1
+    })
+    .await;
+    assert!(
         s.server
             .fake
             .seen()
             .iter()
-            .filter(|r| r.method == axum::http::Method::GET)
-            .count()
-    };
-    until("the upload is read back", || async { reads() >= 1 }).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+            .any(|r| r.method == axum::http::Method::GET)
+    );
     copying.stop().await;
     let copy = s.copy(&s.f.patch).await.unwrap();
     assert!(copy.verified_at.is_none());

@@ -259,9 +259,9 @@ async fn a_bucket_copy_that_cannot_be_read_is_unavailable_never_missing() {
 #[tokio::test]
 async fn bucket_bytes_reach_only_a_current_owner_and_revision() {
     let r = Remote::new(false, false).await;
-    *lock(&r.server.fake.delay) = Duration::from_millis(300);
+    let request = r.server.fake.hold_next();
     let changed = async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _reply = request.await;
         r.f.db
             .revise_repair_bucket(&r.binding, Mode::Paused)
             .await
@@ -272,8 +272,9 @@ async fn bucket_bytes_reach_only_a_current_owner_and_revision() {
     assert!(matches!(read, Err(Error::RepairUnavailable)));
     // Reads of the paused revision still serve the bucket.
     r.attach(paused);
+    let request = r.server.fake.hold_next();
     let changed = async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _reply = request.await;
         r.f.db
             .update_blob(r.f.source.nzb(), b"changed source")
             .await
@@ -364,18 +365,20 @@ async fn checking_the_marker_shares_the_articles_first_byte_deadline() {
 #[tokio::test]
 async fn abandoned_and_cancelled_reads_stop_their_transfer() {
     let r = Remote::new(false, false).await;
-    *lock(&r.server.fake.delay) = Duration::from_secs(3);
     let reads = r.attach(r.binding.clone());
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), r.read())
-            .await
-            .is_err()
-    );
+    {
+        let request = r.server.fake.hold_next();
+        tokio::select! {
+            reply = request => drop(reply),
+            _ = r.read() => panic!("read ended before the reply"),
+        }
+    }
     assert!(reads.idle(), "the last reader to leave stops the transfer");
 
     let started = Instant::now();
+    let request = r.server.fake.hold_next();
     let cancel = async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _reply = request.await;
         r.repairs.bucket().publish(None);
     };
     let (read, ()) = tokio::join!(r.read(), cancel);

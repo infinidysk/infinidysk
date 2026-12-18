@@ -12,6 +12,7 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
@@ -69,6 +70,7 @@ pub(super) struct Fake {
     faults: Mutex<VecDeque<Fault>>,
     pub(super) delay: Mutex<Duration>,
     seen: Mutex<Vec<Seen>>,
+    hold: Mutex<Option<oneshot::Sender<oneshot::Sender<()>>>>,
 }
 
 pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -76,6 +78,18 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Fake {
+    /// Wait for the next request. Dropping the returned sender releases the reply.
+    fn hold_next(&self) -> impl Future<Output = oneshot::Sender<()>> + use<> {
+        let (arrived, wait) = oneshot::channel();
+        assert!(lock(&self.hold).replace(arrived).is_none());
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), wait)
+                .await
+                .expect("the request reaches the server")
+                .unwrap()
+        }
+    }
+
     pub(super) fn fault(&self, status: u16, code: &'static str) {
         lock(&self.faults).push_back(Fault {
             status,
@@ -139,6 +153,12 @@ async fn handle(
         path: path.clone(),
         signed,
     });
+    let held = lock(&fake.hold).take();
+    if let Some(arrived) = held {
+        let (release, wait) = oneshot::channel();
+        let _ = arrived.send(release);
+        let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
+    }
     let delay = *lock(&fake.delay);
     tokio::time::sleep(delay).await;
     let key = if host.starts_with(&format!("{BUCKET}.")) {
@@ -250,6 +270,7 @@ pub(super) async fn server() -> Server {
         faults: Mutex::default(),
         delay: Mutex::default(),
         seen: Mutex::default(),
+        hold: Mutex::default(),
     });
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = tcp.local_addr().unwrap();
