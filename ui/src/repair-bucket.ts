@@ -41,15 +41,10 @@ const UNREADABLE: readonly string[] = ["experiment_off", "off", "unbound", "reco
  */
 export const unreadable = (a: Access) => UNREADABLE.includes(a);
 
-/**
- * Why the bound bucket cannot be read, as the server names it. The generated schema types this
- * field as another `Problem`, so it is read as unknown and only a string counts.
- */
-export function problem(status: BucketStatus): string | undefined {
+/** A read failure can coexist with a ready connection and working upload controls. */
+export function problem(status: BucketStatus): Schemas["BucketProblem"] | undefined {
   const connection = status.connection;
-  if (connection.state !== "unavailable") return undefined;
-  const code: unknown = connection.problem;
-  return typeof code === "string" ? code : undefined;
+  return connection.state === "unavailable" ? connection.problem : status.read_problem ?? undefined;
 }
 
 /** Connecting settles in seconds; an unavailable bucket retries with backoff on the server. */
@@ -70,7 +65,7 @@ export function bucketPoll(status: BucketStatus | undefined, pendingUploads: num
   if (!status) return false;
   const a = access(status);
   if (a === "connecting") return CONNECTING_POLL_MS;
-  if (a === "unavailable") return UNAVAILABLE_POLL_MS;
+  if (a === "unavailable" || status.read_problem) return UNAVAILABLE_POLL_MS;
   if (uploading(status, pendingUploads)) return UPLOADS_POLL_MS;
   return status.connection.state === "ready" ? READS_POLL_MS : false;
 }

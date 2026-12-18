@@ -23,10 +23,12 @@ test("bucket-only repairs are unreadable only when the state says so", () => {
   for (const a of ["experiment_off", "off", "unbound", "reconnect", "unavailable", "mismatch"] as const) assert.equal(b.unreadable(a), true, a);
 });
 
-test("only a string problem code counts", () => {
-  const unavailable = (problem: unknown) => status({ state: "unavailable", problem } as unknown as b.BucketStatus["connection"]);
-  assert.equal(b.problem(unavailable("timeout")), "timeout");
-  assert.equal(b.problem(unavailable({ path: "x", reason: "y" })), undefined);
+test("a read failure leaves the upload controls available", () => {
+  const reading = { ...status({ state: "ready", uploads: false }), read_problem: "timeout" as const };
+  assert.equal(b.problem(reading), "timeout");
+  assert.equal(b.access(reading), "paused");
+  assert.equal(b.bucketPoll(reading, 0), b.UNAVAILABLE_POLL_MS);
+  assert.equal(b.problem(status({ state: "unavailable", problem: "credentials" })), "credentials");
   assert.equal(b.problem(status({ state: "connecting" })), undefined);
 });
 
@@ -36,7 +38,7 @@ test("readable connections refresh counters even without active uploads", () => 
   assert.equal(b.bucketPoll(status({ state: "off", bound: true }), 5), false);
   assert.equal(b.bucketPoll(status({ state: "mismatch" }), 5), false);
   assert.equal(b.bucketPoll(status({ state: "connecting" }), 0), b.CONNECTING_POLL_MS);
-  assert.equal(b.bucketPoll(status({ state: "unavailable", problem: "timeout" } as unknown as b.BucketStatus["connection"]), 0), b.UNAVAILABLE_POLL_MS);
+  assert.equal(b.bucketPoll(status({ state: "unavailable", problem: "timeout" }), 0), b.UNAVAILABLE_POLL_MS);
   assert.equal(b.bucketPoll(status({ state: "ready", uploads: true }), 0), b.READS_POLL_MS);
   assert.equal(b.bucketPoll(status({ state: "ready", uploads: true }), 3), b.UPLOADS_POLL_MS);
   // Paused or untested uploads do not move, however many wait.

@@ -390,7 +390,7 @@ const problems = {
   mismatch: "par2.bucket.problem.mismatch",
   absence_unclear: "par2.bucket.problem.absence_unclear",
   ambiguous: "par2.bucket.problem.ambiguous",
-} as const satisfies Record<string, MessageKey>;
+} as const satisfies Record<Schemas["BucketProblem"], MessageKey>;
 
 /** Pending uploads from the cached PAR2 overview, which the bucket status does not carry. */
 const cachedPendingUploads = (client: QueryClient) =>
@@ -446,7 +446,7 @@ function BucketAccess({ status }: { status: UseQueryResult<BucketStatus> }) {
   const data = status.data;
   const a = data && access(data);
   const reason = data && problem(data);
-  const known = reason != null && Object.hasOwn(problems, reason) ? (reason as keyof typeof problems) : undefined;
+  const known = reason != null && Object.hasOwn(problems, reason) ? reason : undefined;
   const detail = a != null && Object.hasOwn(accessDetails, a) ? (a as keyof typeof accessDetails) : undefined;
   const action = a === "uploading" ? false : a === "paused" ? true : null;
   // While a request runs, its label follows what was sent, not a state that changed since.
@@ -508,7 +508,7 @@ function BucketAccess({ status }: { status: UseQueryResult<BucketStatus> }) {
 export function BucketUnreadable({ bucket, status }: { bucket: Schemas["BucketStorage"]; status?: BucketStatus }) {
   const { t } = useTranslation();
   // Unknown access is not "cannot read": say nothing until the status arrives.
-  if (!status || bucket.bucket_only_articles === 0 || !unreadable(access(status))) return null;
+  if (!status || bucket.bucket_only_articles === 0 || (!status.read_problem && !unreadable(access(status)))) return null;
   return (
     <div className="text-xs">
       <Warning>{t("par2.bucket.unreadable", { count: bucket.bucket_only_articles })}</Warning>

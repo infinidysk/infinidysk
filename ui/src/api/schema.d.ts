@@ -836,6 +836,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/health/par2/bucket/estimate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Estimates bucket uploads, bucket-only repairs and the next SQLite backup from the local
+         *     catalog. Never contacts the bucket or Usenet and works without the `par2-bucket`
+         *     experiment, so it answers before a bucket is set up, while access is off and before a
+         *     manual backup.
+         */
+        get: operations["get_bucket_estimate"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/health/par2/bucket/uploads": {
         parameters: {
             query?: never;
@@ -2410,6 +2432,31 @@ export interface components {
         };
         /** @enum {string} */
         Backend: "sqlite" | "postgres";
+        /**
+         * @description A manual or scheduled SQLite backup embeds every repair the catalog references. The
+         *     estimate counts bucket-only repairs as fetched from the bucket into the copy.
+         */
+        BackupEstimate: {
+            /** Format: int64 */
+            articles: number;
+            /**
+             * Format: int64
+             * @description Bytes fetching the bucket-only repairs would download (GET).
+             */
+            get_bytes: number;
+            /**
+             * Format: int64
+             * @description Repaired bytes embedded in the copy, bucket-only repairs included.
+             */
+            repair_payload_bytes: number;
+            /**
+             * Format: int64
+             * @description Free space the backup folder needs, as the check before a backup computes it: the
+             *     database's used pages plus the embedded repairs. `null` on PostgreSQL, which backs
+             *     up with its own tools.
+             */
+            sqlite_file_bytes?: number | null;
+        };
         /** @enum {string} */
         BackupKind: "scheduled" | "manual" | "uploaded" | "added";
         BackupPatch: {
@@ -2540,14 +2587,48 @@ export interface components {
             revision: string;
         };
         /**
+         * @description What enabling, switching off or backing up bucket storage would move. Counts
+         *     references in the local catalog only; the bucket may hold, and bill for, more.
+         *     Decimal bytes.
+         */
+        BucketEstimate: {
+            backup: components["schemas"]["BackupEstimate"];
+            bucket_only: components["schemas"]["BucketOnlyEstimate"];
+            upload: components["schemas"]["UploadEstimate"];
+        };
+        /**
          * @description Bucket access as the catalog records it.
          * @enum {string}
          */
         BucketMode: "off" | "paused" | "active";
+        /**
+         * @description Repairs whose only copy is in a bucket, bound or not. Turning bucket access off makes
+         *     them unreadable; detaching or switching buckets first brings them back to disk.
+         */
+        BucketOnlyEstimate: {
+            /** Format: int64 */
+            articles: number;
+            /**
+             * Format: int64
+             * @description Bytes one complete GET of each object downloads.
+             */
+            get_bytes: number;
+            /**
+             * Format: int64
+             * @description Local repair storage they take back on disk, local headers included.
+             */
+            local_bytes: number;
+        };
+        /**
+         * @description Why a bucket request failed, without any text from the service.
+         * @enum {string}
+         */
+        BucketProblem: "settings" | "unreachable" | "timeout" | "network" | "tls_untrusted" | "tls_name" | "tls_expired" | "tls" | "redirect" | "region" | "clock" | "credentials" | "permission" | "no_bucket" | "capacity" | "throttled" | "server" | "unsupported" | "rejected" | "missing" | "too_large" | "mismatch" | "absence_unclear" | "ambiguous";
         BucketStatus: {
             connection: components["schemas"]["RepairBucketState"];
             /** @description A marker read succeeded, but this connection has no tested write mode. */
             needs_write_test: boolean;
+            read_problem?: components["schemas"]["BucketProblem"] | null;
             transfers?: components["schemas"]["Transfers"] | null;
         };
         /**
@@ -4608,7 +4689,7 @@ export interface components {
             objects_left: number;
             /** @description Reads and writes work and a safe write mode exists. */
             ok: boolean;
-            problem?: components["schemas"]["Problem"] | null;
+            problem?: components["schemas"]["BucketProblem"] | null;
             steps: components["schemas"]["Step"][];
             write_mode?: components["schemas"]["WriteMode"] | null;
         };
@@ -5195,7 +5276,7 @@ export interface components {
             state: "ready";
             uploads: boolean;
         } | {
-            problem: components["schemas"]["Problem"];
+            problem: components["schemas"]["BucketProblem"];
             /** @enum {string} */
             state: "unavailable";
         } | {
@@ -6130,6 +6211,30 @@ export interface components {
              */
             nzb: string;
         };
+        /**
+         * @description Uploads a bucket would still need for the repairs in use. An upper bound: an object
+         *     that is already present is read, not written again.
+         */
+        UploadEstimate: {
+            /** Format: int64 */
+            articles: number;
+            /**
+             * Format: int64
+             * @description Encoded object bytes the uploads send (PUT request bodies), headers included.
+             */
+            put_bytes: number;
+            scope: components["schemas"]["UploadScope"];
+            /**
+             * Format: int64
+             * @description Bytes the complete read-back that verifies each upload downloads (GET).
+             */
+            verify_get_bytes: number;
+        };
+        /**
+         * @description Which repairs the upload estimate covers.
+         * @enum {string}
+         */
+        UploadScope: "bound_bucket" | "all_local";
         UsageStatus: {
             /** @description By provider id. */
             providers: {
@@ -7978,6 +8083,33 @@ export interface operations {
                 };
             };
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_bucket_estimate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BucketEstimate"];
+                };
+            };
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
