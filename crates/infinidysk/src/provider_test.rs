@@ -373,7 +373,7 @@ fn start(
 
 /// What a job tests, on which route, and what stops it.
 struct Test {
-    /// [`Live::route`](crate::app::Live::route) generation when the job started.
+    /// [`Live::route`](crate::app::Live::route) provider generation when the job started.
     generation: u64,
     proxy: ProviderRoute,
     cancel: CancellationToken,
@@ -390,12 +390,12 @@ async fn run(
         ref proxy,
         ref cancel,
     } = test;
-    let mut routes = admin.live.route_changes();
+    let mut changes = admin.live.provider_changes();
     let edit = |index: usize, f: &dyn Fn(&mut Run)| f(&mut lock(&job).providers[index]);
     edit(0, &|r| "downloading the test NZB".clone_into(&mut r.phase));
     let corpus = tokio::select! {
         biased;
-        reason = test_cancelled(cancel, &mut routes, generation) => {
+        reason = test_cancelled(cancel, &mut changes, generation) => {
             let mut job = lock(&job);
             job.state = RunState::Cancelled;
             for run in &mut job.providers {
@@ -434,7 +434,7 @@ async fn run(
 
     let mut state = RunState::Done;
     for (index, provider) in providers.iter().enumerate() {
-        if cancel.is_cancelled() || *routes.borrow() != generation {
+        if cancel.is_cancelled() || *changes.borrow() != generation {
             state = RunState::Cancelled;
         }
         if state == RunState::Cancelled {
@@ -448,7 +448,7 @@ async fn run(
         let key = provider.id.to_string();
         let result = match tokio::select! {
             biased;
-            reason = test_cancelled(cancel, &mut routes, generation) => Err(Stop::Cancelled(reason)),
+            reason = test_cancelled(cancel, &mut changes, generation) => Err(Stop::Cancelled(reason)),
             lease = admin.client.exclusive(&key, DRAIN) => lease.ok_or_else(|| Stop::Failed(
                 "the providers are busy; try again when nothing is playing or importing".to_owned(),
             )),
@@ -464,7 +464,7 @@ async fn run(
                 let measured = measure(provider, proxy, &quota, &cursor, &progress);
                 let result = tokio::select! {
                     biased;
-                    reason = test_cancelled(cancel, &mut routes, generation) => Err(Stop::Cancelled(reason)),
+                    reason = test_cancelled(cancel, &mut changes, generation) => Err(Stop::Cancelled(reason)),
                     () = lease.token().cancelled() => Err(Stop::Cancelled("playback started")),
                     result = measured => result.map_err(Stop::Failed),
                 };
@@ -479,6 +479,14 @@ async fn run(
                 result
             }
         };
+        // A change during the sample, even one undone since, keeps it from being saved.
+        let result = result.and_then(|sample| {
+            if *changes.borrow() == generation {
+                Ok(sample)
+            } else {
+                Err(Stop::Cancelled(CHANGED))
+            }
+        });
         let outcome = match result {
             Ok(sample) => {
                 let route = lock(&job).route;
@@ -521,20 +529,25 @@ enum Stop {
     Cancelled(&'static str),
 }
 
+/// Why a test stopped when a provider, proxy, download limit or quota edit, or a usage
+/// reset, counted a new provider generation.
+const CHANGED: &str = "the provider settings or quota usage changed";
+
 async fn test_cancelled(
     cancel: &CancellationToken,
-    routes: &mut watch::Receiver<u64>,
+    changes: &mut watch::Receiver<u64>,
     generation: u64,
 ) -> &'static str {
     tokio::select! {
         () = cancel.cancelled() => "cancelled",
-        () = route_changed(routes, generation) => "the provider proxy changed",
+        () = provider_changed(changes, generation) => CHANGED,
     }
 }
 
-/// Ends once the route is no longer the one of `generation`, also when it changed back.
-async fn route_changed(routes: &mut watch::Receiver<u64>, generation: u64) {
-    if routes.wait_for(|now| *now != generation).await.is_err() {
+/// Ends once the provider generation is no longer `generation`, also when an edit was
+/// undone since.
+async fn provider_changed(changes: &mut watch::Receiver<u64>, generation: u64) {
+    if changes.wait_for(|now| *now != generation).await.is_err() {
         std::future::pending::<()>().await;
     }
 }
@@ -729,9 +742,9 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn a_route_changed_away_and_back_still_stops_the_test() {
+    async fn a_change_undone_since_still_stops_the_test() {
         let (tx, mut rx) = watch::channel(3);
-        let mut waiting = Box::pin(route_changed(&mut rx, 3));
+        let mut waiting = Box::pin(provider_changed(&mut rx, 3));
         assert!(futures_util::poll!(&mut waiting).is_pending());
         // Off and on again: the same proxy settings, but a new route generation.
         tx.send_modify(|generation| *generation += 2);

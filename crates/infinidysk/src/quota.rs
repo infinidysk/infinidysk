@@ -10,6 +10,7 @@ use axum::extract::{Path, State};
 use infinidysk_db::Db;
 use infinidysk_nntp::Usage;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -70,6 +71,11 @@ impl Tracked {
 
 pub struct Quotas {
     providers: Mutex<HashMap<Uuid, Tracked>>,
+    /// Counts changes to what provider connections may download: usage resets here, and
+    /// the provider, route and download limit edits
+    /// [`Live::apply`](crate::app::Live::apply) makes. Each change counts before it takes
+    /// effect, under the lock that guards it. Counting bytes never changes it.
+    generation: watch::Sender<u64>,
     /// Last written, to skip unchanged writes.
     stored: tokio::sync::Mutex<String>,
     db: Db,
@@ -121,6 +127,7 @@ impl Quotas {
             .collect();
         Ok(Self {
             providers: Mutex::new(providers),
+            generation: watch::Sender::new(0),
             stored: tokio::sync::Mutex::default(),
             db,
         })
@@ -130,6 +137,22 @@ impl Quotas {
         self.providers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Starts a new generation. Call it before the change it stands for takes effect,
+    /// while holding the lock that guards that change.
+    pub(crate) fn invalidate(&self) {
+        self.generation.send_modify(|generation| *generation += 1);
+    }
+
+    /// The current generation; see [`Self::invalidate`].
+    pub(crate) fn generation(&self) -> u64 {
+        *self.generation.borrow()
+    }
+
+    /// Follows the generation; see [`Self::invalidate`].
+    pub(crate) fn changes(&self) -> watch::Receiver<u64> {
+        self.generation.subscribe()
     }
 
     /// The counter connections to provider `id` add to; it outlives pool rebuilds.
@@ -167,21 +190,48 @@ impl Quotas {
     /// Starts each listed provider's period now at the bytes already used, and stores it.
     pub async fn seed(&self, used: &[(Uuid, u64)]) {
         let now = now();
-        for (id, bytes) in used {
-            if let Some(t) = self.lock().get_mut(id) {
-                t.usage.set_used(*bytes);
-                t.since = now;
+        {
+            let mut tracked = self.lock();
+            if used.iter().any(|(id, _)| tracked.contains_key(id)) {
+                self.invalidate();
+            }
+            for (id, bytes) in used {
+                if let Some(t) = tracked.get_mut(id) {
+                    t.usage.set_used(*bytes);
+                    t.since = now;
+                }
             }
         }
         self.flush().await;
     }
 
+    /// Starts provider `id`'s period at `now` with `used` bytes; false when it is not
+    /// tracked. The caller stores it.
+    fn reset(&self, id: Uuid, used: u64, now: i64) -> bool {
+        let mut tracked = self.lock();
+        let Some(t) = tracked.get_mut(&id) else {
+            return false;
+        };
+        self.invalidate();
+        t.usage.set_used(used);
+        t.since = now;
+        t.warned = false;
+        drop(tracked);
+        true
+    }
+
     /// Starts a new period for providers whose reset passed, and logs newly used-up ones.
     fn roll(&self, now: i64) {
-        for t in self.lock().values_mut() {
+        let mut tracked = self.lock();
+        let mut rolled = false;
+        for t in tracked.values_mut() {
             if let Some(start) = t.period_start(now)
                 && t.since < start
             {
+                if !rolled {
+                    self.invalidate();
+                    rolled = true;
+                }
                 t.usage.set_used(0);
                 t.since = start;
                 t.warned = false;
@@ -195,6 +245,7 @@ impl Quotas {
                 );
             }
         }
+        drop(tracked);
     }
 
     fn view(&self) -> HashMap<Uuid, ProviderUsage> {
@@ -283,13 +334,14 @@ pub async fn get_provider_usage(State(admin): State<Arc<Admin>>) -> Json<UsageSt
 #[utoipa::path(post, path = "/api/v1/providers/{id}/usage/reset", tag = "settings",
     params(("id" = Uuid, Path)), request_body = ResetUsage,
     responses((status = 200, body = ProviderUsage), (status = 404, body = ApiError)))]
-#[allow(clippy::significant_drop_tightening)] // The settings lock spans save and apply.
+#[allow(clippy::significant_drop_tightening)] // The settings lock spans save, apply and reset.
 pub async fn post_reset_usage(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<Uuid>,
     Json(reset): Json<ResetUsage>,
 ) -> Result<Json<ProviderUsage>, Fail> {
     let now = now();
+    let quotas = admin.live.quotas();
     {
         let mut store = admin.config.write().await;
         let mut next = store.settings().clone();
@@ -316,12 +368,9 @@ pub async fn post_reset_usage(
                     .map_err(|e| Fail::Bad(format!("saved, but could not apply: {e:#}")))?;
             }
         }
-    }
-    let quotas = admin.live.quotas();
-    if let Some(t) = quotas.lock().get_mut(&id) {
-        t.usage.set_used(reset.used_bytes);
-        t.since = now;
-        t.warned = false;
+        // Still under the settings lock, so a provider test starts or a save lands
+        // wholly before or after the reset. Storing it waits until the lock is free.
+        quotas.reset(id, reset.used_bytes, now);
     }
     quotas.flush().await;
     quotas.view().remove(&id).map(Json).ok_or(Fail::NotFound)
@@ -396,6 +445,54 @@ fn next_reset(now: i64, day: u8) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn usage_resets_count_a_generation_and_reading_usage_does_not() {
+        let db = Db::connect("sqlite::memory:").await.expect("connect");
+        let quotas = Quotas::load(db).await.expect("load");
+        let id = Uuid::now_v7();
+        let provider = config::Provider {
+            id,
+            quota: Some(config::Quota {
+                gb: 1,
+                period: QuotaPeriod::Monthly,
+                reset_day: 1,
+            }),
+            ..config::Provider::default()
+        };
+        quotas.configure(std::slice::from_ref(&provider));
+        let changes = quotas.changes();
+        let start = *changes.borrow();
+
+        // The same settings again, a period not yet over, storing and reading count nothing.
+        quotas.configure(std::slice::from_ref(&provider));
+        quotas.roll(now());
+        quotas.flush().await;
+        assert!(quotas.view().contains_key(&id));
+        assert_eq!(*changes.borrow(), start);
+
+        // A period roll.
+        quotas.usage(id).set_used(GB);
+        quotas.lock().get_mut(&id).expect("tracked").since = 0;
+        quotas.roll(now());
+        assert_eq!(quotas.usage(id).used(), 0);
+        assert_eq!(*changes.borrow(), start + 1);
+
+        // A reset from the API counts each time, also to the same usage again.
+        assert!(quotas.reset(id, 7, now()));
+        assert!(quotas.reset(id, 7, now()));
+        assert_eq!(quotas.usage(id).used(), 7);
+        assert_eq!(*changes.borrow(), start + 3);
+        assert!(!quotas.reset(Uuid::nil(), 0, now()));
+        assert_eq!(*changes.borrow(), start + 3);
+
+        // A seed from an import.
+        quotas.seed(&[(id, 9)]).await;
+        assert_eq!(quotas.usage(id).used(), 9);
+        assert_eq!(*changes.borrow(), start + 4);
+        quotas.seed(&[(Uuid::nil(), 9)]).await;
+        assert_eq!(*changes.borrow(), start + 4);
+    }
 
     #[test]
     fn resets_fall_on_the_day_or_the_last_day_of_short_months() {

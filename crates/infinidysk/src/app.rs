@@ -669,7 +669,7 @@ pub async fn serve_with(
             providers: settings.providers.clone(),
             route: settings.network.provider_proxy.route().cloned(),
             proxy,
-            generation: watch::Sender::new(0),
+            limit: download_limit(&settings),
             performance: settings.performance.clone(),
         })),
         quotas,
@@ -1510,10 +1510,70 @@ struct Applied {
     /// The proxy settings while the proxy is on.
     route: Option<config::ProviderProxy>,
     proxy: ProviderRoute,
-    /// Counts route changes, so a measurement taken on an older route is never saved,
-    /// even when the route changed back since.
-    generation: watch::Sender<u64>,
+    /// The download limit in bytes per second.
+    limit: Option<u64>,
     performance: config::Performance,
+}
+
+impl Applied {
+    /// Applies provider, route, quota and download limit edits; returns whether the pools
+    /// changed. Any of these edits first counts a new [`Quotas::invalidate`] generation,
+    /// while `self` is locked, so a provider test sees it before the edit takes effect.
+    /// Quota and limit edits keep the pools and their warm connections. Other provider
+    /// edits replace the pools; a new route also closes the old ones.
+    fn apply(
+        &mut self,
+        settings: &Settings,
+        client: &Client,
+        quotas: &Quotas,
+        bandwidth: &Arc<Bandwidth>,
+    ) -> anyhow::Result<bool> {
+        let route = settings.network.provider_proxy.route();
+        let new_route = self.route.as_ref() != route;
+        let limit = download_limit(settings);
+        if new_route || self.providers != settings.providers || self.limit != limit {
+            quotas.invalidate();
+        }
+        quotas.configure(&settings.providers);
+        bandwidth.set_limit(limit);
+        self.limit = limit;
+        // Quota edits apply through the shared usage counters, without new pools.
+        let pools = |providers: &[config::Provider]| -> Vec<config::Provider> {
+            providers
+                .iter()
+                .map(|p| config::Provider {
+                    quota: None,
+                    ..p.clone()
+                })
+                .collect()
+        };
+        if !new_route && pools(&self.providers) == pools(&settings.providers) {
+            self.providers.clone_from(&settings.providers);
+            return Ok(false);
+        }
+        let proxy = if new_route {
+            provider_proxy(&settings.network.provider_proxy)
+                .context("configuring the provider proxy")?
+        } else {
+            self.proxy.clone()
+        };
+        let next = providers(&settings.providers, &proxy, quotas, bandwidth)?;
+        if new_route {
+            // Nothing connects the old way after this.
+            client.retire(next);
+            self.proxy.retire();
+            info!(
+                proxy = route.is_some(),
+                "provider connections take the new route"
+            );
+        } else {
+            client.replace(next);
+        }
+        self.providers.clone_from(&settings.providers);
+        self.route = route.cloned();
+        self.proxy = proxy;
+        Ok(true)
+    }
 }
 
 impl Live {
@@ -1521,51 +1581,14 @@ impl Live {
         self.notifications
             .configure(&settings.notification_destinations);
         self.updates.set_check(settings.update.check);
-        self.quotas.configure(&settings.providers);
-        self.bandwidth.set_limit(download_limit(settings));
-        {
-            // Quota edits apply through the shared usage counters, without new pools.
-            let pools = |providers: &[config::Provider]| -> Vec<config::Provider> {
-                providers
-                    .iter()
-                    .map(|p| config::Provider {
-                        quota: None,
-                        ..p.clone()
-                    })
-                    .collect()
-            };
-            let mut applied = self.applied.lock().unwrap_or_else(PoisonError::into_inner);
-            let route = settings.network.provider_proxy.route();
-            let new_route = applied.route.as_ref() != route;
-            if new_route || pools(&applied.providers) != pools(&settings.providers) {
-                let proxy = if new_route {
-                    provider_proxy(&settings.network.provider_proxy)
-                        .context("configuring the provider proxy")?
-                } else {
-                    applied.proxy.clone()
-                };
-                let next = providers(&settings.providers, &proxy, &self.quotas, &self.bandwidth)?;
-                if new_route {
-                    // Nothing connects the old way after this.
-                    self.client.retire(next);
-                    applied.proxy.retire();
-                    applied
-                        .generation
-                        .send_modify(|generation| *generation += 1);
-                    info!(
-                        proxy = route.is_some(),
-                        "provider connections take the new route"
-                    );
-                } else {
-                    self.client.replace(next);
-                }
-                applied.providers.clone_from(&settings.providers);
-                applied.route = route.cloned();
-                applied.proxy = proxy;
-                drop(applied);
-                let client = Arc::clone(&self.client);
-                tokio::spawn(async move { client.warm().await });
-            }
+        let rebuilt = self
+            .applied
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .apply(settings, &self.client, &self.quotas, &self.bandwidth)?;
+        if rebuilt {
+            let client = Arc::clone(&self.client);
+            tokio::spawn(async move { client.warm().await });
         }
         {
             // Replaced STRM keys and C#'s earlier form are the library converter's.
@@ -1640,19 +1663,18 @@ impl Live {
         &self.cache
     }
 
-    /// The route provider connections take now, and its generation.
+    /// The route provider connections take now, and the provider generation. Read
+    /// together under the lock every provider, route, quota and limit edit holds, so
+    /// the route is the one of that generation. The generation also counts usage
+    /// resets; see [`Quotas::invalidate`].
     pub(crate) fn route(&self) -> (u64, ProviderRoute) {
         let applied = self.applied.lock().unwrap_or_else(PoisonError::into_inner);
-        (*applied.generation.borrow(), applied.proxy.clone())
+        (self.quotas.generation(), applied.proxy.clone())
     }
 
-    /// Follows the route generation; see [`Self::route`].
-    pub(crate) fn route_changes(&self) -> watch::Receiver<u64> {
-        self.applied
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .generation
-            .subscribe()
+    /// Follows the provider generation; see [`Self::route`].
+    pub(crate) fn provider_changes(&self) -> watch::Receiver<u64> {
+        self.quotas.changes()
     }
 
     pub fn quotas(&self) -> &Quotas {
@@ -1883,6 +1905,112 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    #[tokio::test]
+    async fn provider_edits_count_a_generation_and_only_real_edits_replace_pools() {
+        let corpus = infinidysk_testkit::Corpus::generate(1025, 1, 100_000);
+        let server = infinidysk_testkit::LoopbackServer::start(corpus.articles.clone())
+            .await
+            .expect("the loopback server starts");
+        let db = Db::connect("sqlite::memory:").await.expect("connect");
+        let quotas = Quotas::load(db).await.expect("load");
+        let bandwidth = Arc::new(Bandwidth::new(None));
+        let id = uuid::Uuid::now_v7();
+        let mut settings = Settings {
+            providers: vec![config::Provider {
+                id,
+                hostname: "127.0.0.1".to_owned(),
+                port: server.addr().port(),
+                tls: false,
+                username: "user".to_owned(),
+                password: config::Secret("pass".to_owned()),
+                max_connections: 2,
+                pipeline_depth: 1,
+                enabled: true,
+                ..config::Provider::default()
+            }],
+            ..Settings::default()
+        };
+        quotas.configure(&settings.providers);
+        let client = Client::new(
+            providers(
+                &settings.providers,
+                &ProviderRoute::default(),
+                &quotas,
+                &bandwidth,
+            )
+            .expect("loopback providers"),
+        );
+        let mut applied = Applied {
+            providers: settings.providers.clone(),
+            route: None,
+            proxy: ProviderRoute::default(),
+            limit: None,
+            performance: settings.performance.clone(),
+        };
+        let mut apply = |settings: &Settings| {
+            applied
+                .apply(settings, &client, &quotas, &bandwidth)
+                .expect("applies")
+        };
+        let changes = quotas.changes();
+        let start = *changes.borrow();
+        client.warm().await;
+        let logins = server.logins();
+        assert!(logins > 0, "the warm floor logged in");
+
+        // Downloading, the same settings again and an unrelated edit count nothing.
+        client
+            .body(
+                &corpus.articles[0].message_id,
+                infinidysk_nntp::Workload::Stream,
+                None,
+            )
+            .await
+            .expect("the article downloads");
+        assert!(quotas.usage(id).used() > 0);
+        assert!(!apply(&settings));
+        settings.webdav.user = "someone-else".to_owned();
+        assert!(!apply(&settings));
+        assert_eq!(*changes.borrow(), start);
+
+        // Quota and download limit edits count, and keep the warm pool.
+        settings.providers[0].quota = Some(config::Quota {
+            gb: 1,
+            period: config::QuotaPeriod::Block,
+            reset_day: 1,
+        });
+        assert!(!apply(&settings));
+        assert_eq!(quotas.usage(id).cap(), Some(1_000_000_000));
+        assert_eq!(*changes.borrow(), start + 1);
+        settings.network.download_limit_mb_per_s = Some(50);
+        assert!(!apply(&settings));
+        assert_eq!(*changes.borrow(), start + 2);
+        assert!(!apply(&settings));
+        assert_eq!(*changes.borrow(), start + 2);
+        client.warm().await;
+        assert_eq!(server.logins(), logins, "the same pool stays warm");
+
+        // A real provider edit replaces the pool, which logs in anew.
+        settings.providers[0].max_connections = 3;
+        assert!(apply(&settings));
+        assert_eq!(*changes.borrow(), start + 3);
+        client.warm().await;
+        assert!(server.logins() > logins, "the new pool logs in");
+
+        // A proxy turned on and off again leaves a newer generation than before either.
+        let before = *changes.borrow();
+        settings.network.provider_proxy = config::ProviderProxy {
+            enabled: true,
+            host: "127.0.0.1".to_owned(),
+            port: 9,
+            ..config::ProviderProxy::default()
+        };
+        assert!(apply(&settings));
+        settings.network.provider_proxy.enabled = false;
+        assert!(apply(&settings));
+        assert_eq!(*changes.borrow(), before + 2);
     }
 
     #[test]
