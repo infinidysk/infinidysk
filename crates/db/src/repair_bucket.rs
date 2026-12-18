@@ -24,6 +24,12 @@ pub const MAX_RECOVERY_PACKETS: usize = 16;
 pub const MAX_MESSAGE_ID_PAGE: usize = 4096;
 /// Indexed sets one NZB generation may list.
 const MAX_SETS: usize = 1024;
+/// Repair candidates one delivered file's coverage may read.
+pub const MAX_FILE_REPAIRS: usize = 65_536;
+/// Message IDs per `IN` list, well under SQLite's 32,766 bound parameters.
+// ponytail: one indexed query per 4,000 of a file's articles on every status read.
+// Upgrade: skip IDs the repair reader's message-ID set already rules out.
+const ID_BATCH: usize = 4000;
 
 /// What the bucket may be used for. Every change bumps the binding's revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,18 +233,21 @@ macro_rules! live {
     };
 }
 
+/// A patch `p` with its NZB blob `b` and its copy `c`, if any, as a [`CopyRow`].
+macro_rules! copy_rows {
+    () => {
+        "SELECT p.id, p.set_id, p.file_id, p.start_byte, p.end_byte, p.message_id, p.descriptor, \
+         p.nzb_blob, p.generation, c.destination AS c_destination, c.object_key AS c_object_key, \
+         c.sha256 AS c_sha256, c.encoded_bytes AS c_encoded_bytes, c.verified_at AS c_verified_at, \
+         c.on_disk AS c_on_disk, c.attempts AS c_attempts, c.retry_at AS c_retry_at, c.error AS c_error \
+         FROM repair_patches p JOIN blobs b ON b.id = p.nzb_blob \
+         LEFT JOIN repair_patch_copies c ON c.patch_id = p.id WHERE "
+    };
+}
+
 macro_rules! copy_page {
     ($($filter:tt)+) => {
-        concat!(
-            "SELECT p.id, p.set_id, p.file_id, p.start_byte, p.end_byte, p.message_id, p.descriptor, \
-             p.nzb_blob, p.generation, c.destination AS c_destination, c.object_key AS c_object_key, \
-             c.sha256 AS c_sha256, c.encoded_bytes AS c_encoded_bytes, c.verified_at AS c_verified_at, \
-             c.on_disk AS c_on_disk, c.attempts AS c_attempts, c.retry_at AS c_retry_at, c.error AS c_error \
-             FROM repair_patches p JOIN blobs b ON b.id = p.nzb_blob \
-             LEFT JOIN repair_patch_copies c ON c.patch_id = p.id WHERE p.id > $1 AND ",
-            $($filter)+,
-            " ORDER BY p.id LIMIT $2"
-        )
+        concat!(copy_rows!(), "p.id > $1 AND ", $($filter)+, " ORDER BY p.id LIMIT $2")
     };
 }
 
@@ -971,7 +980,65 @@ impl Db {
             .collect()
     }
 
+    /// Committed repairs that reads of these message IDs may select, across live owners
+    /// as [`Db::article_repairs`] finds them, with their copies. At most
+    /// [`MAX_FILE_REPAIRS`] rows, else [`Error::RepairBounds`].
+    pub async fn article_copies(&self, message_ids: &[&str]) -> Result<Vec<CopyWork>, Error> {
+        let mut ids: Vec<&str> = message_ids
+            .iter()
+            .copied()
+            .filter(|id| !id.is_empty())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut found = Vec::new();
+        for chunk in ids.chunks(ID_BATCH) {
+            let mut sql = String::from(concat!(copy_rows!(), live!(), " AND p.message_id IN ("));
+            for i in 1..=chunk.len() {
+                if i > 1 {
+                    sql.push_str(", ");
+                }
+                let _ = write!(sql, "${i}");
+            }
+            let limit = MAX_FILE_REPAIRS - found.len() + 1;
+            let _ = write!(sql, ") ORDER BY p.id LIMIT {limit}");
+            let rows: Vec<CopyRow> = on!(self, pool => {
+                let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql)).persistent(false);
+                for id in chunk {
+                    query = query.bind(*id);
+                }
+                query.fetch_all(pool).await?
+            });
+            if found.len() + rows.len() > MAX_FILE_REPAIRS {
+                return Err(Error::RepairBounds("file coverage"));
+            }
+            for row in rows {
+                found.push(row.work()?);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Committed omitted-article repairs of an unchanged, owned NZB generation, with
+    /// their copies. At most [`MAX_FILE_REPAIRS`] rows, else [`Error::RepairBounds`].
+    pub async fn omitted_copies(
+        &self,
+        nzb: BlobId,
+        generation: i64,
+    ) -> Result<Vec<CopyWork>, Error> {
+        let limit = i64::try_from(MAX_FILE_REPAIRS + 1).expect("65537 fits i64");
+        let rows: Vec<CopyRow> = on!(self, pool => sqlx::query_as(concat!(copy_rows!(), live!(),
+            " AND p.nzb_blob = $1 AND p.generation = $2 AND p.message_id IS NULL ORDER BY p.id LIMIT $3"))
+            .bind(nzb.0).bind(generation).bind(limit).fetch_all(pool).await?);
+        if rows.len() > MAX_FILE_REPAIRS {
+            return Err(Error::RepairBounds("file coverage"));
+        }
+        rows.into_iter().map(CopyRow::work).collect()
+    }
+
     /// Referenced storage and work at the current destination, read in one snapshot.
+    /// Without a binding and without references it reads only the binding row and two
+    /// one-row probes.
     pub async fn bucket_summary(&self) -> Result<Summary, Error> {
         const STORED: [&str; 3] = [
             "SELECT COUNT(*), CAST(COALESCE(SUM(encoded_bytes), 0) AS BIGINT) FROM (SELECT DISTINCT \
@@ -986,38 +1053,55 @@ impl Db {
             let mut tx = pool.begin_with(self.begin_read()).await?;
             let row: Option<BindingRow> = sqlx::query_as(BINDING).fetch_optional(&mut *tx).await?;
             summary.binding = row.map(binding).transpose()?.flatten();
-            // An empty destination matches no reference.
-            let destination = summary.binding.as_ref().map_or_else(Vec::new, |b| b.destination.to_vec());
-            let mut stored = [Stored::default(); 3];
-            for (sql, slot) in STORED.into_iter().zip(&mut stored) {
-                let (objects, bytes): (i64, i64) = sqlx::query_as(sql).bind(&destination).fetch_one(&mut *tx).await?;
-                *slot = Stored { objects: unsigned(objects)?, encoded_bytes: unsigned(bytes)? };
+            if summary.binding.is_none() {
+                // A recovery packet needs its set, so two probes cover every reference.
+                let referenced: i64 = sqlx::query_scalar(
+                    "SELECT (SELECT COUNT(*) FROM (SELECT 1 FROM repair_patch_copies LIMIT 1) c) \
+                     + (SELECT COUNT(*) FROM (SELECT 1 FROM repair_bucket_sets LIMIT 1) s)")
+                    .fetch_one(&mut *tx).await?;
+                if referenced == 0 {
+                    tx.commit().await?;
+                    return Ok(summary);
+                }
             }
-            [summary.patches, summary.indexes, summary.recovery] = stored;
-            if summary.binding.is_some() {
+            // Without a binding nothing is stored, failed or verified at a destination.
+            let elsewhere: i64 = if let Some(bound) = &summary.binding {
+                let destination = bound.destination.to_vec();
+                let mut stored = [Stored::default(); 3];
+                for (sql, slot) in STORED.into_iter().zip(&mut stored) {
+                    let (objects, bytes): (i64, i64) = sqlx::query_as(sql).bind(&destination).fetch_one(&mut *tx).await?;
+                    *slot = Stored { objects: unsigned(objects)?, encoded_bytes: unsigned(bytes)? };
+                }
+                [summary.patches, summary.indexes, summary.recovery] = stored;
                 let pending: i64 = sqlx::query_scalar(concat!(
                     "SELECT COUNT(*) FROM repair_patches p JOIN blobs b ON b.id = p.nzb_blob \
                      LEFT JOIN repair_patch_copies c ON c.patch_id = p.id WHERE ", live!(),
                     " AND (c.patch_id IS NULL OR (c.on_disk AND (c.destination <> $1 OR c.verified_at IS NULL)))"))
                     .bind(&destination).fetch_one(&mut *tx).await?;
                 summary.pending = unsigned(pending)?;
-            }
-            let (failed, elsewhere, last): (i64, i64, Option<i64>) = sqlx::query_as(
-                "SELECT (SELECT COUNT(*) FROM repair_patch_copies WHERE destination = $1 AND error IS NOT NULL), \
-                 (SELECT COUNT(*) FROM repair_bucket_sets WHERE destination <> $1) \
-                   + (SELECT COUNT(*) FROM repair_bucket_recovery WHERE destination <> $1), \
-                 (SELECT MAX(v) FROM (SELECT MAX(verified_at) AS v FROM repair_patch_copies WHERE destination = $1 \
-                   UNION ALL SELECT MAX(verified_at) FROM repair_bucket_sets WHERE destination = $1 \
-                   UNION ALL SELECT MAX(verified_at) FROM repair_bucket_recovery WHERE destination = $1) m)")
-                .bind(&destination).fetch_one(&mut *tx).await?;
+                let (failed, elsewhere, last): (i64, i64, Option<i64>) = sqlx::query_as(
+                    "SELECT (SELECT COUNT(*) FROM repair_patch_copies WHERE destination = $1 AND error IS NOT NULL), \
+                     (SELECT COUNT(*) FROM repair_bucket_sets WHERE destination <> $1) \
+                       + (SELECT COUNT(*) FROM repair_bucket_recovery WHERE destination <> $1), \
+                     (SELECT MAX(v) FROM (SELECT MAX(verified_at) AS v FROM repair_patch_copies WHERE destination = $1 \
+                       UNION ALL SELECT MAX(verified_at) FROM repair_bucket_sets WHERE destination = $1 \
+                       UNION ALL SELECT MAX(verified_at) FROM repair_bucket_recovery WHERE destination = $1) m)")
+                    .bind(&destination).fetch_one(&mut *tx).await?;
+                summary.failed = unsigned(failed)?;
+                summary.last_verified_at = last;
+                elsewhere
+            } else {
+                // Every saved index and packet was written at an earlier destination.
+                sqlx::query_scalar("SELECT (SELECT COUNT(*) FROM repair_bucket_sets) \
+                     + (SELECT COUNT(*) FROM repair_bucket_recovery)")
+                    .fetch_one(&mut *tx).await?
+            };
             let (remote, sources): (i64, i64) = sqlx::query_as(
                 "SELECT COUNT(*), COUNT(DISTINCT p.nzb_blob) FROM repair_patch_copies c \
                  JOIN repair_patches p ON p.id = c.patch_id WHERE NOT c.on_disk")
                 .fetch_one(&mut *tx).await?;
             tx.commit().await?;
-            summary.failed = unsigned(failed)?;
             summary.elsewhere = unsigned(elsewhere)?;
-            summary.last_verified_at = last;
             summary.bucket_only = unsigned(remote)?;
             summary.bucket_only_sources = unsigned(sources)?;
         });

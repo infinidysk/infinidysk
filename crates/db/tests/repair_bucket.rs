@@ -10,7 +10,7 @@ use infinidysk_core::{
 use infinidysk_db::{
     Db, Error, Item,
     repair::{Owner, Source},
-    repair_bucket::{Binding, Detach, Mode, Object, RecoverySaved},
+    repair_bucket::{Binding, Detach, Mode, Object, RecoverySaved, Summary},
 };
 use sqlx::{AssertSqlSafe, Connection as _, PgConnection, PgPool, SqliteConnection};
 
@@ -438,6 +438,109 @@ async fn copies_follow_the_binding_and_refuse_stale_writes() {
                 copy.attempts
             ),
             (B, moved, None, 0)
+        );
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn file_coverage_reads_only_eligible_candidates_and_skips_an_unused_bucket() {
+    for f in fixtures().await {
+        let db = &f.db;
+        assert_eq!(
+            db.bucket_summary().await.unwrap(),
+            Summary::default(),
+            "an unbound empty catalog has nothing to count"
+        );
+        let named = patch(0, "a@test");
+        let mut omitted = patch(3, "unused");
+        omitted.source.message_id = None;
+        omitted.source.part = None;
+        let source = f.publish(&[named.clone(), omitted.clone()]).await;
+
+        // Batches of message IDs, duplicates and absent IDs find each candidate once.
+        let mut ids: Vec<String> = (0..1200).map(|i| format!("absent-{i}@test")).collect();
+        ids.extend(["a@test".into(), "a@test".into(), String::new()]);
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let found = db.article_copies(&ids).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!((&found[0].patch, &found[0].copy), (&named, &None));
+        let found = db
+            .omitted_copies(source.nzb(), source.generation())
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].patch, omitted);
+        assert_eq!(
+            db.omitted_copies(source.nzb(), source.generation() + 1)
+                .await
+                .unwrap(),
+            [] as [infinidysk_db::repair_bucket::CopyWork; 0],
+            "another NZB generation has other placeholders"
+        );
+
+        let active = bind(db, A).await;
+        let work = db
+            .pending_patch_copies(&active, None, 0, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|w| w.patch.id == named.id)
+            .unwrap();
+        let planned = object("v1/patch/", 1);
+        assert!(db.plan_patch_copy(&active, &work, &planned).await.unwrap());
+        assert!(
+            db.confirm_patch_copy(&active, &work, &planned, 5)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.release_patch_copy(&active, &work, &planned, 6)
+                .await
+                .unwrap()
+        );
+        let found = db.article_copies(&["a@test"]).await.unwrap();
+        let copy = found[0].copy.as_ref().unwrap();
+        assert_eq!((copy.on_disk, copy.verified_at), (false, Some(6)));
+
+        // Unbound with a bucket-only repair: only what depends on the old bucket counts.
+        assert!(db.mark_patch_local(named.id).await.unwrap());
+        assert!(
+            db.save_bucket_index(&active, &source, SET, SLICE, &object("v1/index/", 3), 5)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.release_patch_copy(&active, &work, &planned, 7)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            db.detach_repair_bucket(&active).await.unwrap(),
+            Detach::BucketOnly(1)
+        );
+        // As a forced detach would leave it; the API refuses this while repairs depend on it.
+        f.execute(
+            "UPDATE repair_bucket SET destination = NULL, marker_key = NULL, \
+             marker_sha256 = NULL, bound_at = NULL, mode = 0, revision = revision + 1",
+        )
+        .await;
+        let summary = db.bucket_summary().await.unwrap();
+        assert_eq!(
+            summary,
+            Summary {
+                bucket_only: 1,
+                bucket_only_sources: 1,
+                elsewhere: 1,
+                ..Summary::default()
+            }
+        );
+
+        // The owner leaves: its repairs are no longer candidates.
+        db.delete_item(f.file.id).await.unwrap();
+        assert_eq!(
+            db.article_copies(&["a@test"]).await.unwrap(),
+            [] as [infinidysk_db::repair_bucket::CopyWork; 0]
         );
         f.close().await;
     }
