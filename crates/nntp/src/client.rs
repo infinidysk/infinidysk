@@ -402,6 +402,19 @@ impl Client {
                     }
                 }
             }
+            // Registered before the new snapshot shows, so a lease that sees it also
+            // sees the old sockets still closing. Weak handles: no socket lives longer.
+            let mut pools = self
+                .retired_pools
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            pools.retain(|(_, owner)| owner.alive());
+            pools.extend(
+                current
+                    .iter()
+                    .map(|e| (e.provider.key.clone(), e.provider.pool.ownership())),
+            );
+            drop(pools);
             let previous = std::mem::replace(&mut *current, Arc::clone(&next));
             drop(current);
             drop(known);
@@ -423,17 +436,6 @@ impl Client {
             retire_budget(entry.provider.pool.admission());
         }
         drop(retired);
-        let mut pools = self
-            .retired_pools
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        pools.retain(|(_, owner)| owner.alive());
-        pools.extend(
-            previous
-                .iter()
-                .map(|e| (e.provider.key.clone(), e.provider.pool.ownership())),
-        );
-        drop(pools);
         self.refresh_checks();
         previous
     }
