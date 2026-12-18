@@ -375,6 +375,60 @@ async fn a_budget_that_would_hold_back_a_measured_request_fails_the_window() {
     }
 }
 
+#[tokio::test]
+async fn a_stopped_measurement_shows_no_speed_and_no_drained_bytes() {
+    let s = setup(3, 2, None).await;
+    let ledger = ledger(&s.quota);
+    let (mut diagnostic, opening) = s.lease(&ledger, 2).await;
+    let (asked, release) = s.server.hold_article(&s.first_article());
+    let lease = diagnostic.token().clone();
+    let cursor = s.workload.cursor();
+    let base = ledger.meter().used();
+    let mut last = None;
+    let mut progress = |phase, sample| last = Some((phase, sample));
+    let stop = async {
+        asked.await.expect("the held request reached the provider");
+        tokio::time::sleep(WARMUP + Duration::from_millis(500)).await;
+        lease.cancel();
+        // The held reply arrives only after the measurement stopped.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        release.send(()).expect("the server waits");
+    };
+    let (measurement, ()) = tokio::join!(
+        measure(
+            &mut diagnostic,
+            &opening,
+            &ledger,
+            &cursor,
+            far(),
+            &mut progress
+        ),
+        stop
+    );
+    assert!(matches!(measurement.halt, Some(Halt::Ended)));
+    let (phase, mut sample) = last.expect("progress was shown");
+    assert_eq!(phase, Phase::CleaningUp);
+    assert!(!sample.warming, "the window had started");
+    assert_eq!(sample.mb_per_s, None, "a stopped window has no speed");
+    let drained = ledger.meter().used() - base;
+    assert!(
+        sample.bytes + ARTICLE_SIZE as u64 <= drained,
+        "the held reply drained after the sample ended: {} of {drained}",
+        sample.bytes
+    );
+    assert!(sample.window_bytes <= sample.bytes);
+    let report = measurement.report.as_ref().expect("the window started");
+    assert_eq!(
+        report.speed().err(),
+        Some(super::super::window::Rejection::Incomplete)
+    );
+    finish_sample(&mut sample, Some(report), 0);
+    assert_eq!(sample.mb_per_s, None);
+    assert_eq!(sample.window_bytes, report.wire_bytes);
+    assert_eq!(ledger.spend().owed, 0);
+    diagnostic.finish().await;
+}
+
 #[test]
 fn the_queue_hold_keeps_trying_until_its_deadline() {
     let second = Duration::from_secs(1);

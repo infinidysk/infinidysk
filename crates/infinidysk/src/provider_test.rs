@@ -212,19 +212,21 @@ pub struct Sample {
     depth: usize,
     warmup_ms: u64,
     window_ms: u64,
-    /// Since the first request.
+    /// From the first request to now, or to the end of the measurement once it ended.
+    /// The drain of replies still owed after it is not included.
     elapsed_ms: u64,
     warming: bool,
-    /// NNTP bytes since the first request, warm-up included.
+    /// NNTP bytes from the first request, warm-up included, to the end of the
+    /// measurement. The run's `received_bytes` counts setup, the drain and cleanup too.
     bytes: u64,
-    /// NNTP bytes of the measured window so far.
+    /// NNTP bytes of the measured window so far; never the drain after it.
     window_bytes: u64,
     /// Decimal MB per second of NNTP data in the measured window; `null` while warming
-    /// up.
+    /// up, and after the run ends unless it is `done`.
     mb_per_s: Option<f64>,
     /// MB/s of each one-second interval of the measured window.
     seconds_mb_per_s: Vec<f64>,
-    /// Valid article replies, warm-up included.
+    /// Valid article replies, warm-up included, to the end of the measurement.
     articles: usize,
     /// Valid article replies in the measured window.
     window_articles: usize,

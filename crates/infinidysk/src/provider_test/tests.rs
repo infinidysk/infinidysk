@@ -384,6 +384,10 @@ async fn the_user_settings_changes_and_playback_stop_a_test_and_keep_the_last_sp
     assert_eq!(job["state"], "cancelled", "{job}");
     assert_eq!(job["providers"][0]["error"]["reason"], "cancelled");
     assert_eq!(job["providers"][0]["saved"], false);
+    // The window that ran shows its bytes, but no speed.
+    let sample = &job["providers"][0]["sample"];
+    assert_eq!(sample["warming"], false, "{sample}");
+    assert_eq!(sample["mb_per_s"], Value::Null, "{sample}");
     assert_eq!(
         app.send("DELETE", &path, "").await.0,
         "HTTP/1.1 204 No Content"
@@ -423,6 +427,11 @@ async fn the_user_settings_changes_and_playback_stop_a_test_and_keep_the_last_sp
     let job = app.ended().await;
     assert_eq!(job["state"], "cancelled");
     assert_eq!(job["providers"][0]["error"]["reason"], "playback", "{job}");
+    assert_eq!(
+        job["providers"][0]["sample"]["mb_per_s"],
+        Value::Null,
+        "{job}"
+    );
 
     // A disabled entry gets a pool of its own without a playback reserve, which closes
     // with the job.

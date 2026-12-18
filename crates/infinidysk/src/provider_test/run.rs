@@ -263,6 +263,12 @@ pub(super) async fn run(admin: Arc<Admin>, job: Arc<Mutex<Job>>, start: Start) {
     };
     let mut job = lock(&job);
     let run = &mut job.providers[0];
+    if state != RunState::Done
+        && let Some(sample) = &mut run.sample
+    {
+        // Only a run that ends with a verdict shows its window's speed.
+        sample.mb_per_s = None;
+    }
     run.state = state;
     run.phase = None;
     run.error = outcome.err();
@@ -485,7 +491,15 @@ async fn provider(
         bytes: ledger.meter().used().saturating_sub(before_close),
     });
     let spend = ledger.spend();
-    cx.edit(|run| run.received_bytes = spend.received);
+    let repeats = cursor.exposure().repeats;
+    // The window's evidence, also when the run gives no speed; see `run` for the rate.
+    let report = measured.as_ref().ok().and_then(|m| m.report.as_ref());
+    cx.edit(|run| {
+        run.received_bytes = spend.received;
+        if let Some(sample) = &mut run.sample {
+            finish_sample(sample, report, repeats);
+        }
+    });
     if stops.why().is_some() {
         return Err(stops.problem());
     }
@@ -509,7 +523,6 @@ async fn provider(
             Halt::Fail(problem) => problem,
         });
     }
-    let repeats = cursor.exposure().repeats;
     let verdict =
         verdict(&opening, depth, &measurement, &cleanup, repeats).map(|(speed, mut warnings)| {
             // A reply whose end was never seen may still be counted by the provider.
@@ -523,9 +536,6 @@ async fn provider(
             (speed, warnings)
         });
     cx.edit(|run| {
-        if let Some(sample) = &mut run.sample {
-            finish_sample(sample, measurement.report.as_ref(), repeats);
-        }
         run.sustained_connections = measurement.report.as_ref().map(|r| r.sustained);
         if let Ok((_, warnings)) = &verdict {
             run.warnings.clone_from(warnings);
@@ -973,27 +983,29 @@ pub(super) async fn measure(
     // One-second snapshots from the actual window start.
     let mut ticks = tokio::time::interval(SECOND);
     let mut window: Option<(Window, Instant, u64)> = None;
+    // The window's last snapshot, once it ran its full length.
+    let mut end = None;
     let mut shown = first;
+    // The test so far at `now`, with `used` bytes on the meter.
+    let sample = |now: Instant, used: u64, window: Option<(Instant, u64)>, articles| Sample {
+        depth: opening.depth,
+        warmup_ms: millis(WARMUP),
+        window_ms: millis(MEASURED),
+        elapsed_ms: millis(now - first),
+        warming: window.is_none(),
+        bytes: used - base,
+        window_bytes: window.map_or(0, |(_, wire)| used - wire),
+        mb_per_s: window.map(|(at, wire)| rate(used - wire, now - at)),
+        articles,
+        ..Sample::default()
+    };
     let show = |phase,
                 window: Option<(Instant, u64)>,
                 articles,
                 progress: &mut (dyn FnMut(Phase, Sample) + Send)| {
-        let now = Instant::now();
-        let used = meter.used();
         progress(
             phase,
-            Sample {
-                depth: opening.depth,
-                warmup_ms: millis(WARMUP),
-                window_ms: millis(MEASURED),
-                elapsed_ms: millis(now - first),
-                warming: window.is_none(),
-                bytes: used - base,
-                window_bytes: window.map_or(0, |(_, at)| used - at),
-                mb_per_s: window.map(|(at, wire)| rate(used - wire, now - at)),
-                articles,
-                ..Sample::default()
-            },
+            sample(Instant::now(), meter.used(), window, articles),
         );
     };
     show(Phase::WarmingUp, None, 0, progress);
@@ -1021,7 +1033,9 @@ pub(super) async fn measure(
             }
             _ = ticks.tick(), if window.is_some() => {
                 let Some((w, at, wire)) = &mut window else { continue };
-                if w.tick(Instant::now(), meter.used(), &flight.pending()) == Tick::Done {
+                let (now, used) = (Instant::now(), meter.used());
+                if w.tick(now, used, &flight.pending()) == Tick::Done {
+                    end = Some((now, used));
                     break;
                 }
                 let start = (*at, *wire);
@@ -1042,7 +1056,14 @@ pub(super) async fn measure(
         }
     }
     let start = window.as_ref().map(|(_, at, wire)| (*at, *wire));
-    show(Phase::CleaningUp, start, flight.articles, progress);
+    // The sample ends with the measurement: the drain reads bytes outside the window,
+    // and a window that did not run its full length has no speed.
+    let (now, used) = end.unwrap_or_else(|| (Instant::now(), meter.used()));
+    let mut frozen = sample(now, used, start, flight.articles);
+    if end.is_none() {
+        frozen.mb_per_s = None;
+    }
+    progress(Phase::CleaningUp, frozen.clone());
     // Every sent request completes once, also after the lease ended.
     while diagnostic.outstanding() > 0 {
         tokio::select! {
@@ -1055,7 +1076,8 @@ pub(super) async fn measure(
             }
         }
     }
-    show(Phase::CleaningUp, start, flight.articles, progress);
+    // Only the job's received bytes count the drain.
+    progress(Phase::CleaningUp, frozen);
     // The reserve must survive the last interval and the drain too.
     if !flight.tickets.is_empty() {
         halt.get_or_insert_with(|| Halt::Fail(Stop::Deadline.problem()));
