@@ -712,29 +712,6 @@ async fn exercise(db: &Db) {
         ..recent
     };
     assert_eq!(history_ids(db, unseen_recent).await, (both.clone(), 2));
-    // The seen marker hides completed jobs only, by stored status: a failure at or before it
-    // stays until `failed_since` ages it out, and a completed job whose folder is gone hides.
-    let seen_completed = HistoryQuery {
-        completed_after: Some(history.created_at),
-        ..at_cutoff
-    };
-    assert_eq!(
-        history_ids(db, seen_completed).await,
-        (vec![stored_failure], 1)
-    );
-    let seen_completed_ids = HistoryQuery {
-        ids: Some(&[job.id, gone, stored_failure]),
-        ..seen_completed
-    };
-    assert_eq!(
-        history_ids(db, seen_completed_ids).await,
-        (vec![stored_failure], 1)
-    );
-    let completed_unseen = HistoryQuery {
-        completed_after: Some(history.created_at - 1),
-        ..at_cutoff
-    };
-    assert_eq!(history_ids(db, completed_unseen).await.1, 3);
     let at_cutoff_ids = HistoryQuery {
         ids: Some(&[stored_failure]),
         ..at_cutoff

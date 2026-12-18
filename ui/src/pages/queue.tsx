@@ -492,8 +492,7 @@ export function Queue() {
     status: status === "any" ? undefined : status,
     // Search and status filters include the full history.
     failed_max_age_ms: filtered ? undefined : DAY_MS,
-    // The seen marker hides completed jobs only; failures from the last 24 h stay until the user reads them.
-    completed_after_ms: filtered ? undefined : seenThrough,
+    finished_after_ms: filtered ? undefined : seenThrough,
   };
   const history = useQuery({
     queryKey: ["history", historyQuery],
@@ -637,7 +636,7 @@ export function Queue() {
             {canMarkSeen && newest !== undefined && (seenThrough === undefined || newest > seenThrough) && (
               // InfoTip, not a hover tooltip: the explanation must open on tap and keyboard before the action runs.
               <span className="ml-auto inline-flex items-center gap-2">
-                <InfoTip label={t("queue.action.mark_seen_about")}>{t("queue.action.mark_seen_hint")}</InfoTip>
+                <InfoTip label={t("queue.action.mark_seen_about")}>{t("queue.action.mark_finished_seen_hint")}</InfoTip>
                 <Button
                   variant="outline"
                   size="sm"

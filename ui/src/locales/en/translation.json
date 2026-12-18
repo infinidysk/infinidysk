@@ -2464,9 +2464,9 @@
   "queue": {
     "action": {
       "download_nzb": "Download NZB",
+      "mark_finished_seen_hint": "Hide finished imports on all pages in this browser. Search or filter by status to find them again.",
       "mark_seen": "Mark all as seen",
       "mark_seen_about": "About marking as seen",
-      "mark_seen_hint": "Hide every finished import up to now, in this browser only. Failures from the last 24 hours stay until they are a day old. Search or filter by status to find hidden imports.",
       "pause": "Pause",
       "remove": "Remove",
       "remove_history_message": "The imported files stay in place; only the history entry goes.",

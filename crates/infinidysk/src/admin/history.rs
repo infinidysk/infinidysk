@@ -34,8 +34,6 @@ pub(super) struct HistoryFilter {
     failed_max_age_ms: Option<u64>,
     /// Hide finished jobs at or before this finish time (Unix milliseconds).
     finished_after_ms: Option<i64>,
-    /// Hide completed jobs that finished at or before this time (Unix milliseconds). Failed jobs stay; `failed_max_age_ms` hides old ones.
-    completed_after_ms: Option<i64>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -72,7 +70,6 @@ pub(super) async fn get_history(
             infinidysk_db::now_ms().saturating_sub(i64::try_from(age).unwrap_or(i64::MAX))
         }),
         finished_after: filter.finished_after_ms,
-        completed_after: filter.completed_after_ms,
         offset: page.offset.unwrap_or(0),
         limit: Some(page.limit.unwrap_or(DEFAULT_PAGE).min(MAX_PAGE)),
         ..HistoryQuery::default()

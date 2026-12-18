@@ -808,7 +808,6 @@ async fn list_history(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail>
             status,
             failed_since: None,
             finished_after: None,
-            completed_after: None,
             offset: start,
             limit: Some(limit),
         })
