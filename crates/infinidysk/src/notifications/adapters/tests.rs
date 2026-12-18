@@ -1230,9 +1230,9 @@ fn pushover_slack_and_redirect_answers_are_classified() {
     let unreadable: &[u8] = b"";
     for body in [
         credential.as_slice(),
-        br#"{"token":"invalid","errors":["application token is invalid"],"status":0}"#,
         unreadable,
         br#"{"status":0}"#,
+        br#"{"status":0,"token":null,"user":"invalid","errors":["user identifier is invalid"]}"#,
     ] {
         assert_eq!(
             pushover().interpret(StatusCode::BAD_REQUEST, &none, body),
@@ -1242,6 +1242,19 @@ fn pushover_slack_and_redirect_answers_are_classified() {
             },
             "{}",
             String::from_utf8_lossy(body)
+        );
+    }
+    for body in [
+        br#"{"token":"invalid","errors":["application token is invalid"],"status":0}"#.as_slice(),
+        br#"{"status":0,"token":"invalid"}"#,
+        br#"{"status":0,"errors":["application token is invalid"]}"#,
+    ] {
+        assert_eq!(
+            pushover().interpret(StatusCode::BAD_REQUEST, &none, body),
+            Outcome::Paused {
+                resume: Resume::OnApplicationChange,
+                reason: "pushover rejected the application token",
+            }
         );
     }
     // A problem with this notice alone does not pause later notifications.

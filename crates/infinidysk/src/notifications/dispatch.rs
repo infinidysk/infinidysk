@@ -58,7 +58,7 @@ impl Pause {
 
 fn pause_duration(resume: Resume, now: jiff::Timestamp) -> Option<Duration> {
     match resume {
-        Resume::OnChange => None,
+        Resume::OnChange | Resume::OnApplicationChange => None,
         Resume::After(duration) => Some(duration.min(MAX_QUOTA_PAUSE)),
         Resume::At(until) => {
             let remaining = until.as_millisecond().saturating_sub(now.as_millisecond());
@@ -131,7 +131,7 @@ impl Gate {
 }
 
 /// The gates one destination's sends pass. `service` holds the turn, the pacing and
-/// timed pauses, which the service applies to everything that shares its limits.
+/// timed pauses and application rejections shared by all recipients.
 /// `credentials` holds pauses until reconfigured, which bind only the credentials
 /// the service rejected. Both are one gate unless the two identities differ.
 #[derive(Clone, Default)]
@@ -257,6 +257,24 @@ pub(crate) struct DestinationStatus {
 pub(crate) struct NotificationStatus {
     dropped: u64,
     destinations: Vec<DestinationStatus>,
+}
+
+/// The normalized POST endpoint plus any credential or topic outside the URL.
+/// Telegram and Pushover have no configurable URL and compare their full settings.
+fn receiver(service: &Destination) -> Option<(Url, &str, &str)> {
+    let (credential, topic) = match service {
+        Destination::Discord { .. } | Destination::Slack { .. } => ("", ""),
+        Destination::Gotify { token, .. } => (token.as_str(), ""),
+        Destination::Ntfy { token, topic, .. } => (token.as_str(), topic.as_str()),
+        Destination::Webhook { secret, .. } => (secret.as_str(), ""),
+        Destination::Telegram { .. } | Destination::Pushover { .. } => return None,
+    };
+    Some((service.endpoint().ok()?, credential, topic))
+}
+
+fn same_receiver(a: &Destination, b: &Destination) -> bool {
+    a == b
+        || (a.kind() == b.kind() && receiver(a).is_some_and(|target| Some(target) == receiver(b)))
 }
 
 /// Whether `a` and `b` deliver the same way. The name is only a label, so a rename keeps
@@ -438,12 +456,6 @@ impl Notifications {
     /// whatever URL form or thread reaches it. Pushover counts its quota per
     /// application, but rejecting one user key leaves the others working.
     fn keys(&self, service: &Destination) -> (u64, u64) {
-        let fallback = || {
-            let key = self
-                .keys
-                .hash_one(("service", serde_json::to_vec(service).unwrap_or_default()));
-            (key, key)
-        };
         match service {
             Destination::Telegram { token, chat_id, .. } => {
                 let key = self.keys.hash_one(("telegram", token, chat_id));
@@ -453,27 +465,21 @@ impl Notifications {
                 self.keys.hash_one(("pushover", token)),
                 self.keys.hash_one(("pushover-user", token, user_key)),
             ),
-            Destination::Slack { url } => super::adapters::slack_url(url).map_or_else(
-                |_| fallback(),
-                |endpoint| {
-                    let key = self.keys.hash_one(("slack", endpoint));
-                    (key, key)
-                },
-            ),
-            Destination::Discord { url } => {
-                // Validation rejects anything but `…/webhooks/<id>/<token>` on a Discord host.
-                let url = Url::parse(url.trim()).ok();
-                let webhook = url.as_ref().and_then(|url| {
-                    let mut segments = url.path_segments()?;
-                    segments.find(|&segment| segment == "webhooks")?;
-                    Some((segments.next()?, segments.next()?))
-                });
-                webhook.map_or_else(fallback, |(id, token)| {
-                    let key = self.keys.hash_one(("discord", id, token));
-                    (key, key)
-                })
+            _ => {
+                let key = if let Some((mut endpoint, credential, topic)) = receiver(service) {
+                    // Discord threads are distinct receivers but share one limit.
+                    if matches!(service, Destination::Discord { .. }) {
+                        endpoint.set_query(None);
+                    }
+                    self.keys
+                        .hash_one((service.kind(), endpoint, credential, topic))
+                } else {
+                    // Unvalidated drafts have no usable endpoint.
+                    self.keys
+                        .hash_one(("service", serde_json::to_vec(service).unwrap_or_default()))
+                };
+                (key, key)
             }
-            _ => fallback(),
         }
     }
 
@@ -524,9 +530,10 @@ impl Notifications {
             let gates = self.gates(&destination.service);
             let status = Arc::new(
                 match retired.iter().find(|r| r.settings.id == destination.id) {
-                    Some(old) => old
-                        .status
-                        .replacement(gates, old.settings.service == destination.service),
+                    Some(old) => old.status.replacement(
+                        gates,
+                        same_receiver(&old.settings.service, &destination.service),
+                    ),
                     None => Progress::new(destination.id, gates, Arc::clone(&self.dropped)),
                 },
             );
@@ -1129,6 +1136,29 @@ mod tests {
         old.last().last_success_ms = Some(456);
         assert_eq!(app.status().destinations[0].last_success_ms, Some(456));
         d.service = hook("http://127.0.0.1:2".into()).service;
+        app.configure(&[d]);
+        assert_eq!(app.status().destinations[0].last_success_ms, None);
+    }
+
+    #[tokio::test]
+    async fn discord_aliases_keep_late_results_only_for_the_same_thread() {
+        let app = Notifications::new(CancellationToken::new());
+        let discord = |url: &str| Destination::Discord { url: url.into() };
+        let mut d = NotificationDestination {
+            service: discord("https://discord.com/api/webhooks/1/tok?thread_id=9"),
+            allow_private: false,
+            ..hook(String::new())
+        };
+        app.configure(std::slice::from_ref(&d));
+        let old = Arc::clone(&app.routes.read().unwrap()[0].status);
+        old.last().sending = true;
+        d.service = discord("https://discordapp.com/api/v10/webhooks/1/tok/?thread_id=9");
+        app.configure(std::slice::from_ref(&d));
+        assert!(app.status().destinations[0].sending);
+        old.last().sending = false;
+        old.last().last_success_ms = Some(456);
+        assert_eq!(app.status().destinations[0].last_success_ms, Some(456));
+        d.service = discord("https://discord.com/api/webhooks/1/tok?thread_id=10");
         app.configure(&[d]);
         assert_eq!(app.status().destinations[0].last_success_ms, None);
     }
@@ -1846,6 +1876,59 @@ mod tests {
         assert_eq!(times[0].duration_since(origin), Duration::ZERO);
         assert_eq!(times[1].duration_since(times[0]), Duration::from_secs(3));
         assert_eq!(times[2].duration_since(times[1]), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn self_hosted_limits_follow_the_post_endpoint_and_credentials() {
+        let app = Notifications::new(CancellationToken::new());
+        let gotify = |url: &str, token: &str| Destination::Gotify {
+            url: url.into(),
+            token: token.into(),
+        };
+        let ntfy = |url: &str, token: &str, topic: &str| Destination::Ntfy {
+            url: url.into(),
+            token: token.into(),
+            topic: topic.into(),
+        };
+        let base = "https://example.invalid/notify";
+        let alias = "https://EXAMPLE.invalid:443/notify/";
+        for (saved, other) in [
+            (gotify(base, "a"), gotify(alias, "a")),
+            (ntfy(base, "a", "alerts"), ntfy(alias, "a", "alerts")),
+        ] {
+            assert!(app.gates(&saved).admits());
+            app.gates(&saved).record(
+                Outcome::Retry {
+                    after: Some(Duration::from_secs(30)),
+                    reason: LIMITED,
+                },
+                Duration::ZERO,
+            );
+            assert_eq!(app.gates(&other).test_refusal(), Some(LIMITED));
+        }
+        assert!(app.gates(&gotify(base, "b")).admits());
+        assert!(app.gates(&ntfy(base, "b", "alerts")).admits());
+        assert!(app.gates(&ntfy(base, "a", "different")).admits());
+    }
+
+    #[test]
+    fn a_rejected_application_token_stops_every_pushover_recipient() {
+        let app = Notifications::new(CancellationToken::new());
+        let destination = |token: &str, user: &str| Destination::Pushover {
+            token: token.repeat(30),
+            user_key: user.repeat(30),
+        };
+        let sender = destination("a", "u");
+        let other = app.gates(&destination("a", "v"));
+        let rejected = sender.interpret(
+            StatusCode::BAD_REQUEST,
+            &reqwest::header::HeaderMap::new(),
+            br#"{"status":0,"token":"invalid","errors":["application token is invalid"]}"#,
+        );
+        app.gates(&sender).record(rejected, sender.min_retry());
+        assert!(!other.admits());
+        assert_eq!(other.test_refusal(), Some(REJECTED));
+        assert!(app.gates(&destination("b", "v")).admits());
     }
 
     #[tokio::test(start_paused = true)]
