@@ -1391,23 +1391,31 @@ impl Connection {
 
         loop {
             let wait_kind = framer.wait_kind();
-            let buf = match wait_kind {
+            let filled = match wait_kind {
                 WaitKind::Reply { mid_line } => {
                     if !mid_line {
                         line_remaining = reply_limit;
                     }
-                    self.fill_budget_opt(&mut line_remaining).await?
+                    self.fill_budget_opt(&mut line_remaining).await
                 }
-                WaitKind::Preamble => self.fill_budget_opt(&mut preamble_remaining).await?,
+                WaitKind::Preamble => self.fill_budget_opt(&mut preamble_remaining).await,
                 WaitKind::Peek => {
                     let mut peek_remaining = reply_limit;
-                    self.fill_budget_opt(&mut peek_remaining).await?
+                    self.fill_budget_opt(&mut peek_remaining).await
                 }
-                WaitKind::Body => self.fill_timed_opt(&mut window_wait).await?,
+                WaitKind::Body => self.fill_timed_opt(&mut window_wait).await,
             };
-            if buf.is_empty() {
-                return Err(framer.eof());
-            }
+            let buf = match filled {
+                Ok(buf) if !buf.is_empty() => buf,
+                ended => {
+                    let error = ended.err().unwrap_or_else(|| framer.eof());
+                    // A timed-out or closed fill waited on the socket too.
+                    if replied.is_none() {
+                        self.timing.body_wait += self.waited;
+                    }
+                    return Err(error);
+                }
+            };
             let started = (wait_kind == WaitKind::Body).then(Instant::now);
             let outcome = framer.advance(buf);
             if let Some(started) = started {
@@ -1539,6 +1547,7 @@ impl Connection {
     async fn fill_budget_opt(&mut self, remaining: &mut Duration) -> Result<&[u8], Error> {
         self.pay().await;
         if remaining.is_zero() {
+            self.waited = Duration::ZERO;
             return Err(Error::Timeout);
         }
         let empty = self.stream.is_buffer_empty();
@@ -3091,6 +3100,40 @@ mod tests {
             );
         }
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_body_that_times_out_counts_its_last_socket_wait() {
+        let corpus = infinidysk_testkit::Corpus::generate(1025, 1, 64 * 1024);
+        let id = corpus.articles[0].message_id.clone();
+        let server = infinidysk_testkit::LoopbackServer::start_stalling_midway(
+            corpus.articles,
+            0,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let timeout = Duration::from_millis(200);
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            timeout,
+        )
+        .unwrap();
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        conn.send_body(&id).unwrap();
+        conn.flush().await.unwrap();
+        let read = conn
+            .read_body_for(Workload::Stream, None, None, |_| {})
+            .await;
+        assert!(matches!(read, Err(Error::Timeout)), "{read:?}");
+        let body_wait = conn.timing().body_wait;
+        assert!(
+            body_wait >= timeout - Duration::from_millis(20),
+            "the stalled half of the body counts: {body_wait:?}"
+        );
     }
 
     #[tokio::test]
