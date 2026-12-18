@@ -46,6 +46,9 @@ const STREAM_WAIT: Duration = Duration::from_secs(30);
 /// How long a blocking playback read waits for a download slot on a saturated pool before
 /// deferring to an untried, non-demoted same-priority peer.
 const PEER_PERMIT_WAIT: Duration = Duration::from_millis(400);
+/// How often a background request parked behind retired sockets rechecks whether a busy
+/// same-priority peer has freed capacity.
+const BG_PEER_RECHECK: Duration = Duration::from_millis(50);
 /// Playback waits at most this long (or half the endpoint timeout) for a new connection
 /// while another is live, then pipelines on that one.
 const STREAM_CONNECT_WAIT: Duration = Duration::from_secs(3);
@@ -812,6 +815,8 @@ impl Drop for Load {
 }
 
 /// Coordination passed into [`Pool::fetch_guarded`].
+pub(crate) type BgPeerReady<'a> = &'a (dyn Fn(Option<(&Arc<Downloads>, usize)>) -> bool + Sync);
+
 #[derive(Clone, Copy)]
 pub(crate) struct FetchGuard<'a> {
     pub(crate) breaker: &'a Arc<Breaker>,
@@ -823,8 +828,8 @@ pub(crate) struct FetchGuard<'a> {
     /// non-demoted same-priority peer that can admit the read right now.
     pub(crate) peer_ready: Option<&'a (dyn Fn() -> bool + Sync)>,
     /// Live readiness probe for deferring a background worker wait behind retired sockets
-    /// onto an untried same-priority peer that is not blocked by retired sockets.
-    pub(crate) bg_peer_ready: Option<&'a (dyn Fn() -> bool + Sync)>,
+    /// onto an untried same-priority peer that can admit the read right now.
+    pub(crate) bg_peer_ready: Option<BgPeerReady<'a>>,
 }
 
 enum WorkerStep {
@@ -1306,15 +1311,31 @@ impl Pool {
     /// Whether a background request of `size` bytes can acquire a permit right now on
     /// both budgets and is not blocked behind retired generations' sockets.
     pub(crate) fn background_ready(&self, size: Option<u32>) -> bool {
+        self.background_ready_for(size, None)
+    }
+
+    /// Like [`background_ready`](Self::background_ready), counting a caller's own held
+    /// permit on `held_shared` as available when this pool shares that same budget.
+    pub(crate) fn background_ready_for(
+        &self,
+        size: Option<u32>,
+        held_shared: Option<(&Arc<Downloads>, usize)>,
+    ) -> bool {
         self.sync_admission();
         let weight = self.weight(size);
         if !self.admission.can_acquire(Lane::Background, weight) {
             return false;
         }
-        if !Arc::ptr_eq(&self.admission, &self.downloads)
-            && !self.downloads.can_acquire(Lane::Background, weight)
-        {
-            return false;
+        if !Arc::ptr_eq(&self.admission, &self.downloads) {
+            let released = held_shared
+                .filter(|(budget, _)| Arc::ptr_eq(&self.downloads, budget))
+                .map_or(0, |(_, slots)| slots);
+            if !self
+                .downloads
+                .can_acquire_with_held(Lane::Background, weight, released)
+            {
+                return false;
+            }
         }
         !self.waiting_on_retired()
     }
@@ -1932,6 +1953,10 @@ impl Pool {
             tag.step(Step::Permitted { provider });
             let stream_busy = stream.then(|| Load::acquire(&self.stream_busy));
             let bg_peer_ready = guard.and_then(|g| g.bg_peer_ready);
+            let held_shared = shared_download
+                .as_ref()
+                .unwrap_or(&download)
+                .budget_and_slots();
             let (tx, load, ahead, connection) = match self
                 .worker_with_budget(
                     stream,
@@ -1940,6 +1965,7 @@ impl Pool {
                     attempt.as_ref(),
                     tag.stats.as_ref(),
                     bg_peer_ready,
+                    held_shared,
                 )
                 .await
             {
@@ -2138,7 +2164,7 @@ impl Pool {
             None => AdmissionBudget::new(false, None, Duration::ZERO),
         };
         match self
-            .worker_with_budget(stream, fresh, &mut budget, None, None, None)
+            .worker_with_budget(stream, fresh, &mut budget, None, None, None, None)
             .await?
         {
             WorkerStep::Worker(worker) => Ok(worker),
@@ -2148,6 +2174,7 @@ impl Pool {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // Private helper threading per-attempt state without allocating a wrapper struct.
     async fn worker_with_budget(
         &self,
         stream: bool,
@@ -2155,7 +2182,8 @@ impl Pool {
         budget: &mut AdmissionBudget<'_>,
         attempt: Option<&Attempt>,
         stats: Option<&Arc<Stats>>,
-        bg_peer_ready: Option<&(dyn Fn() -> bool + Sync)>,
+        bg_peer_ready: Option<BgPeerReady<'_>>,
+        held_shared: Option<(&Arc<Downloads>, usize)>,
     ) -> Result<WorkerStep, Failure> {
         let (mut impatient, mut first) = (false, true);
         let mut peer_wait_since: Option<tokio::time::Instant> = None;
@@ -2348,7 +2376,7 @@ impl Pool {
             if rerun {
                 continue;
             }
-            if defer_bg && bg_peer_ready.is_some_and(|ready| ready()) {
+            if defer_bg && bg_peer_ready.is_some_and(|ready| ready(held_shared)) {
                 return Ok(WorkerStep::Deferred);
             }
             if let Some(probe) = reserved {
@@ -2463,11 +2491,13 @@ impl Pool {
                 continue;
             }
             let fallback_wake = fresh.map(|f| f.fallback_at).filter(|&at| now < at);
+            let bg_peer_wake = (defer_bg && bg_peer_ready.is_some()).then(|| now + BG_PEER_RECHECK);
             let wake = [
                 held.map(tokio::time::Instant::from),
                 deadline,
                 peer_wake,
                 fallback_wake,
+                bg_peer_wake,
             ]
             .into_iter()
             .flatten()
