@@ -3905,7 +3905,7 @@ mod kept {
         let mut corrupt = packets[&0].clone();
         corrupt[100] ^= 1;
         let truncated = packets[&1][..100].to_vec();
-        // A verified packet filed under another exponent.
+        // A verified packet filed under a different but rank-equivalent exponent.
         let misfiled = packets[&3].clone();
         let good = packets.remove(&2).expect("row 2 was kept");
         let run = |recovery: ArchivedRecovery| {
@@ -3943,11 +3943,11 @@ mod kept {
             }
         };
         let (recovery, report) = kept(
-            vec![0, 1, 7, 4, 65_535, 2],
+            vec![0, 1, 7, 65_538, 65_535, 2],
             HashMap::from([
                 (0, Fetched::Packet(corrupt)),
                 (1, Fetched::Packet(truncated)),
-                (4, Fetched::Packet(misfiled)),
+                (65_538, Fetched::Packet(misfiled)),
                 (2, Fetched::Packet(good.clone())),
             ]),
         );
@@ -3958,7 +3958,7 @@ mod kept {
             report.outcomes(),
             ArchiveOutcomes {
                 used: vec![2],
-                rejected: vec![0, 1, 4],
+                rejected: vec![0, 1, 65_538],
                 missing: vec![7],
                 unavailable: Vec::new(),
             },
@@ -4119,7 +4119,7 @@ mod kept {
 
     #[tokio::test]
     async fn collection_probes_a_source_posting_but_never_reads_it_whole() {
-        let posting = posting(8);
+        let mut posting = posting(8);
         let server = LoopbackServer::start(posting.source.iter().chain(&posting.parity).cloned())
             .await
             .expect("loopback server starts");
@@ -4131,6 +4131,8 @@ mod kept {
         let critical = reader
             .critical_set(posting.set, usize::MAX)
             .expect("discovery read the whole index");
+        // A misleading extension must not turn the source into a parity download.
+        Arc::get_mut(&mut posting.nzb).unwrap().files[0].subject = "source.par2".into();
         let before = server.body_counts();
         let collection = collect_recovery(
             &nntp,

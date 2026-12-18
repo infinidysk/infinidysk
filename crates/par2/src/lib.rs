@@ -664,6 +664,18 @@ impl Reader {
         self.kept.target.as_ref().map_or(0, |target| target.kept)
     }
 
+    /// Take the verified rows of a collecting reader, including partial progress
+    /// when the next packet did not fit. Keep the original packet allocations.
+    pub fn into_collected(self) -> Result<Vec<Vec<u8>>, Error> {
+        let Some(target) = &self.kept.target else {
+            return Err(Error::Invalid("expected a collecting reader"));
+        };
+        if self.recovery_conflict(target.set, target.slice_size) {
+            return Err(Error::Invalid("conflicting recovery slices"));
+        }
+        Ok(self.kept.recovery_packets)
+    }
+
     /// Admits input while the bytes pushed so far stay within `byte_limit`. The reader
     /// keeps no more than it was given, so its packets and records stay within it too.
     pub fn push_bounded(&mut self, data: &[u8], byte_limit: usize) -> bool {
@@ -855,7 +867,7 @@ impl Reader {
 
     /// Two verified recovery packets of `(set, slice_size)` shared an exponent but not
     /// their payload.
-    pub fn recovery_conflict(&self, set: Id, slice_size: usize) -> bool {
+    fn recovery_conflict(&self, set: Id, slice_size: usize) -> bool {
         self.kept.recovery_conflicts.contains(&(set, slice_size))
     }
 

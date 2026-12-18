@@ -208,6 +208,11 @@ fn a_collecting_reader_keeps_only_new_rows_of_its_set_up_to_its_limit() {
     );
     // Metadata is still read, so the collector can name the set it found.
     assert!(collecting.critical_set(set(), usize::MAX).is_ok());
+    let buffer = kept[0].as_ptr();
+    // Even if the next volume will not fit, return the original allocation.
+    let limit = collecting.retained_bytes();
+    assert!(collecting.push_retained(VOLUME, limit).is_err());
+    assert_eq!(collecting.into_collected().unwrap()[0].as_ptr(), buffer);
     let mut other = Reader::collecting([3; 16], 4096, 16, &[]);
     other.push(VOLUME);
     other.end_volume();

@@ -224,10 +224,7 @@ pub(super) async fn add_kept_rows(
         budget.metadata(held - length)?;
         let row = OwnedRecovery::from_packet(packet, set.id(), size)
             .ok()
-            .filter(|row| {
-                row.exponent() % 65_535 == exponent % 65_535
-                    && !reader.contradicts(&row.as_recovery())
-            });
+            .filter(|row| row.exponent() == exponent && !reader.contradicts(&row.as_recovery()));
         let Some(row) = row else {
             budget.refund(held);
             kept.report.record(|o| &mut o.rejected, exponent);
@@ -446,7 +443,6 @@ pub async fn collect_recovery(
     feed(&mut reader, critical.as_bytes(), &mut budget, &mut charged)?;
     end_volume(&mut reader, &mut budget, &mut charged)?;
     let mut order = Vec::new();
-    let mut names = 0;
     for (index, file) in nzb.files.iter().enumerate() {
         budget.comparison()?;
         if parity
@@ -457,7 +453,6 @@ pub async fn collect_recovery(
         }
         let name = file.name().to_ascii_lowercase();
         budget.metadata(name.len() + 64)?;
-        names += name.len() + 64;
         let declared: u64 = file.segments.iter().map(|s| u64::from(s.bytes)).sum();
         order.push((index, file, name, declared));
     }
@@ -480,9 +475,7 @@ pub async fn collect_recovery(
     });
     budget.scratch(MAX_DECODED_LEN)?;
     let mut stopped = None;
-    let files = order
-        .iter()
-        .map(|(_, file, name, _)| (*file, name.as_str()));
+    let files = order.iter().map(|(_, file, _, _)| *file);
     if let Err(error) = collect(
         client,
         files,
@@ -499,11 +492,6 @@ pub async fn collect_recovery(
         stopped = Some(error);
     }
     budget.scratch(0)?;
-    if reader.recovery_conflict(set, size) {
-        return Err(Error::Content(infinidysk_par2::Error::Invalid(
-            "conflicting recovery slices",
-        )));
-    }
     if reader
         .critical_set(set, critical.as_bytes().len())
         .ok()
@@ -514,22 +502,8 @@ pub async fn collect_recovery(
             "posted PAR2 metadata disagrees with the kept index",
         ));
     }
-    let kept = reader.recovery_packets(set, size)?;
-    let mut packets = Vec::new();
-    let mut held = 0usize;
-    for packet in kept.into_iter().take(target) {
-        let length = packet.len();
-        budget.metadata(length)?;
-        let mut copy = Vec::new();
-        copy.try_reserve_exact(length)
-            .map_err(|_| Error::Allocation)?;
-        copy.extend_from_slice(packet);
-        held += length;
-        packets.push(copy);
-    }
-    drop(reader);
-    budget.refund(charged);
-    budget.refund(names);
+    let packets = reader.into_collected()?;
+    let held = packets.iter().map(Vec::capacity).sum();
     let mut remaining = budget.limits;
     remaining.memory_bytes = limits.memory_bytes.saturating_sub(held);
     Ok(Collection {
@@ -542,19 +516,19 @@ pub async fn collect_recovery(
 
 async fn collect(
     client: &Client,
-    files: impl Iterator<Item = (&nzb::File, &str)>,
+    files: impl Iterator<Item = &nzb::File>,
     reader: &mut Reader,
     target: usize,
     budget: &mut Budget,
     charged: &mut usize,
 ) -> Result<(), Error> {
-    for (file, name) in files {
+    for file in files {
         if reader.collected() >= target {
             break;
         }
-        let mut parity = std::path::Path::new(name)
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("par2"));
+        // The subject only orders candidates. Require packet magic before
+        // spending the run budget on the rest of a posting.
+        let mut parity = false;
         let mut classified = false;
         let mut head = Vec::new();
         let mut previous = None;
