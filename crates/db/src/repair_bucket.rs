@@ -253,6 +253,9 @@ macro_rules! live_patch {
     };
 }
 
+// After the macros it uses.
+mod inventory;
+
 #[derive(sqlx::FromRow)]
 struct CopyRow {
     #[sqlx(flatten)]

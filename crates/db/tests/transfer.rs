@@ -17,13 +17,14 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// Every table, as the copy lists them.
-const ALL: [&str; 30] = [
+const ALL: [&str; 31] = [
     "blobs",
     "repair_patches",
     "repair_patch_copies",
     "repair_bucket",
     "repair_bucket_sets",
     "repair_bucket_recovery",
+    "repair_bucket_inventory",
     "items",
     "queue",
     "repair_jobs",
@@ -256,6 +257,11 @@ async fn seed(s: &Sqlite) -> Seeded {
             .await
             .expect("recovery"),
         RecoverySaved::Saved
+    );
+    assert!(
+        db.record_set_inventory(&bucket, &source, &[[1; 16], [9; 16]])
+            .await
+            .expect("inventory")
     );
     let queued = JobId::new();
     db.enqueue(
