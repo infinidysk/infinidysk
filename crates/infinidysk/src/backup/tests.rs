@@ -141,6 +141,48 @@ fn room_needs_the_reserve() {
 }
 
 #[test]
+fn restore_room_needs_consent_and_space_on_each_volume() {
+    let on = |device, free| Volume {
+        free: Some(free),
+        device: Some(device),
+    };
+    // 2 GB of repairs in 1000 files: 2 GB plus up to 4.1 MB of block slack.
+    let need = RestoreNeed {
+        staged: 3 * GB,
+        repair_files: 1000,
+        repair_bytes: 2 * GB,
+    };
+    let quota = GB;
+    let error = restore_room(on(1, 100 * GB), on(1, 100 * GB), need, quota, false).unwrap_err();
+    assert!(error.contains("2.0 GB of repair files"), "{error}");
+    assert!(restore_room(on(1, 100 * GB), on(1, 100 * GB), need, quota, true).is_ok());
+    let quota = 4 * GB;
+    // One volume: the staged copy and the repairs share it, with one reserve.
+    let error = restore_room(on(1, 6 * GB), on(1, 6 * GB), need, quota, false).unwrap_err();
+    assert!(error.starts_with("The database folder"), "{error}");
+    assert!(restore_room(on(1, 7 * GB), on(1, 7 * GB), need, quota, false).is_ok());
+    // Two volumes: each holds its part plus its own reserve.
+    assert!(restore_room(on(1, 4 * GB), on(2, 4 * GB), need, quota, false).is_ok());
+    let error = restore_room(on(1, 4 * GB), on(2, 3 * GB), need, quota, false).unwrap_err();
+    assert!(error.starts_with("The repair folder"), "{error}");
+    // An unknown device may be shared, so both folders must hold everything.
+    let unknown = Volume {
+        free: Some(4 * GB),
+        device: None,
+    };
+    assert!(restore_room(on(1, 7 * GB), unknown, need, quota, false).is_err());
+    // After staging only the repairs remain; a backup without them needs nothing more.
+    let staged = RestoreNeed { staged: 0, ..need };
+    assert!(restore_room(on(1, 4 * GB), on(1, 4 * GB), staged, quota, false).is_ok());
+    let none = Volume::default();
+    assert!(restore_room(none, none, RestoreNeed::default(), quota, false).is_ok());
+    // An older manifest without repair fields still reads.
+    let old: Manifest =
+        serde_json::from_str(r#"{"format":1,"kind":"manual","created_ms":1}"#).unwrap();
+    assert_eq!((old.repair_files, old.repair_bytes), (None, None));
+}
+
+#[test]
 fn legacy_scan_matches_only_1x_folders() {
     let config = scratch();
     let backups = config.join("backups");

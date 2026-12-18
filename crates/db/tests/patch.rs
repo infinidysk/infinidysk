@@ -296,12 +296,12 @@ async fn backup_inspection_rejects_catalog_mismatches_even_with_valid_payloads()
             .await
             .unwrap();
         fixture.db.backup_into(&path, || false).await.unwrap();
+        let check = infinidysk_db::check_file(&path, || false).await.unwrap();
+        assert_eq!(check.problems, Vec::<String>::new());
+        // The restored file: the header the store writes, then the article.
         assert_eq!(
-            infinidysk_db::check_file(&path, || false)
-                .await
-                .unwrap()
-                .problems,
-            Vec::<String>::new()
+            (check.repair_files, check.repair_bytes),
+            (1, patch.encode().unwrap().len() as u64 + 3)
         );
         let mut conn = SqliteConnection::connect(&format!("sqlite://{}", path.display()))
             .await
