@@ -2,19 +2,19 @@
 //! reply before it is sent, so the test stays inside its budget and the provider's
 //! quota even when every reply in flight arrives in full.
 //!
-//! Received bytes come from the job's meter, a [`Usage`] within the provider's quota,
-//! so setup and other unreserved traffic count too. Bytes owed are the reserved bytes
-//! that have not arrived yet. A byte that arrives moves from owed to received, so it is
-//! never charged twice. A new command needs both:
+//! Received bytes come from the job's meter, a [`Usage`] within the target entry's
+//! quota, so setup and other unreserved traffic count too. Bytes owed are the reserved
+//! bytes that have not arrived yet. A byte that arrives moves from owed to received, so
+//! it is never charged twice. A new command needs both:
 //!
 //! - received + owed + reservation ≤ budget
-//! - owed + reservation ≤ quota cap − quota used, when the provider has a quota. The
-//!   quota's count already holds the bytes received.
+//! - owed + reservation ≤ the tightest quota left of the target and its likely
+//!   siblings, enabled or not, when one has a quota; see
+//!   [`Account::remaining_quota_bytes`]. It already takes off the bytes received.
 //!
-//! This bounds the work the test asks for. Declared sizes and the provider's billing
-//! can differ, so it cannot guarantee the provider's final count.
-// ponytail: one provider entry only. Entries that likely share an account need the job's
-// spend checked against each sibling's quota too; add that with account coordination.
+//! Only the target's quota counts the job's bytes; a sibling's counter is never written.
+//! This bounds the work the test asks for. Declared sizes, the provider's billing and
+//! other clients of the account can differ, so it cannot guarantee the final count.
 #![cfg_attr(
     not(test),
     expect(
@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use infinidysk_nntp::Usage;
 
+use super::policy::Account;
 use super::workload::Article;
 
 /// Greeting, CAPABILITIES and AUTHINFO replies of one new connection.
@@ -37,6 +38,8 @@ const SETUP_BYTES: u64 = 4_096;
 const STATUS_LINE_BYTES: u64 = 64;
 /// The `.\r\n` that ends a multi-line reply.
 const TERMINATOR_BYTES: u64 = 3;
+/// The reply to QUIT: RFC 3977's longest response line, CRLF included.
+const QUIT_BYTES: u64 = 512;
 
 /// Why the budget did not admit a command. Only `Pending` permits another try.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -60,6 +63,8 @@ pub enum Command<'a> {
     Setup,
     Stat(&'a Article),
     Body(&'a Article),
+    /// Closing one connection. Admitted after a refusal too, when it still fits.
+    Quit,
 }
 
 impl Command<'_> {
@@ -71,6 +76,7 @@ impl Command<'_> {
         let status = |article: &Article| STATUS_LINE_BYTES + article.id.len() as u64;
         match self {
             Self::Setup => SETUP_BYTES,
+            Self::Quit => QUIT_BYTES,
             Self::Stat(article) => status(article),
             Self::Body(article) => {
                 let declared = u64::from(article.bytes);
@@ -123,12 +129,11 @@ pub struct Reconciled {
     pub abandoned: u64,
 }
 
-/// Admits a provider test's commands within its byte budget and the provider's quota.
-#[derive(Debug)]
+/// Admits a provider test's commands within its byte budget and the account's quotas.
 pub struct Ledger {
-    /// Counts the test's own connections, and adds every byte to `quota` too.
+    /// Counts the test's own connections, and adds every byte to the target's quota too.
     meter: Arc<Usage>,
-    quota: Arc<Usage>,
+    account: Account,
     budget: u64,
     /// The one admission lock.
     state: Mutex<State>,
@@ -145,20 +150,18 @@ struct State {
 }
 
 impl Ledger {
-    /// A ledger for a test of the provider whose usage is `quota`, capped at what is left
-    /// of the quota now. The budget never grows after this. Refused when the quota is
-    /// used up.
-    pub fn new(quota: Arc<Usage>, budget: NonZeroU64) -> Result<Arc<Self>, Refused> {
-        let budget = match quota.cap() {
-            Some(cap) => match cap.saturating_sub(quota.used()) {
-                0 => return Err(Refused::Quota),
-                left => budget.get().min(left),
-            },
+    /// A ledger for a test of `account`'s target, as [`admit`](super::policy::admit)
+    /// returned it, capped again at the tightest quota left now. The budget never grows
+    /// after this. Refused when a quota is used up.
+    pub fn new(account: Account, budget: NonZeroU64) -> Result<Arc<Self>, Refused> {
+        let budget = match account.remaining_quota_bytes(0) {
+            Some(0) => return Err(Refused::Quota),
+            Some(left) => budget.get().min(left),
             None => budget.get(),
         };
         Ok(Arc::new(Self {
-            meter: Arc::new(Usage::within(Arc::clone(&quota))),
-            quota,
+            meter: Arc::new(Usage::within(Arc::clone(&account.target.usage))),
+            account,
             budget,
             state: Mutex::default(),
         }))
@@ -175,19 +178,27 @@ impl Ledger {
         self.budget
     }
 
-    /// Reserves `command`'s reply before it is sent. Reads both counters again for every
+    /// Reserves `command`'s reply before it is sent. Reads every counter again for every
     /// command. Report the reply on the returned ticket.
     pub fn admit(self: &Arc<Self>, command: Command<'_>) -> Result<Ticket, Refused> {
         let reserved = command.reservation();
         let mut state = self.lock();
-        if let Some(reason) = state.refused {
+        if let Some(reason) = state.refused.filter(|_| !matches!(command, Command::Quit)) {
             return Err(reason);
         }
-        let quota = self
-            .quota
-            .cap()
-            .map(|cap| cap.saturating_sub(self.quota.used()));
-        let received = self.meter.used();
+        self.reserve(&mut state, reserved, self.meter.used())?;
+        drop(state);
+        Ok(Ticket {
+            ledger: Arc::clone(self),
+            reserved,
+            arrived: 0,
+            ended: false,
+        })
+    }
+
+    /// Check the job reading against live quota counters under the admission lock.
+    fn reserve(&self, state: &mut State, reserved: u64, received: u64) -> Result<(), Refused> {
+        let quota = self.account.remaining_quota_bytes(received);
         let owed_after = |owed: u64| {
             let owed = owed.checked_add(reserved).ok_or(Refused::Budget)?;
             if quota.is_some_and(|left| owed > left) {
@@ -198,27 +209,24 @@ impl Ledger {
             }
             Ok(owed)
         };
-        let pending = received.saturating_sub(state.reported);
-        let owed = owed_after(state.owed);
-        match owed {
+        match owed_after(state.owed) {
             Ok(owed) => {
                 state.owed = owed;
                 state.open += 1;
+                Ok(())
             }
-            // A socket can advance the meter before its ticket reduces `owed`.
-            // Keep the full charge, but do not latch a refusal during that gap.
-            Err(_) if state.open > 0 && owed_after(state.owed.saturating_sub(pending)).is_ok() => {
-                return Err(Refused::Pending);
+            Err(refused) => {
+                // The socket may have charged the target between the meter and quota
+                // reads above. Recheck only to decide whether to retry, never to admit.
+                let pending = self.meter.used().saturating_sub(state.reported);
+                if state.open > 0 && owed_after(state.owed.saturating_sub(pending)).is_ok() {
+                    return Err(Refused::Pending);
+                }
+                // A QUIT after a refusal keeps the first reason.
+                state.refused.get_or_insert(refused);
+                Err(refused)
             }
-            Err(refused) => state.refused = Some(refused),
         }
-        drop(state);
-        owed.map(|_| Ticket {
-            ledger: Arc::clone(self),
-            reserved,
-            arrived: 0,
-            ended: false,
-        })
     }
 
     #[must_use]
@@ -241,7 +249,6 @@ impl Ledger {
 
 /// One admitted command's reservation. End it with [`finish`](Self::finish); dropping
 /// it unended keeps its owed bytes charged.
-#[derive(Debug)]
 #[must_use = "a dropped ticket keeps its bytes charged"]
 pub struct Ticket {
     ledger: Arc<Ledger>,
@@ -324,9 +331,46 @@ impl Drop for Ticket {
 
 #[cfg(test)]
 mod tests {
+    use uuid::Uuid;
+
     use super::*;
+    use crate::config::Provider;
 
     const MB: u64 = 1_000_000;
+
+    /// Entries of one account as `(enabled, quota cap)`, the target first, and their live
+    /// quota counters.
+    fn account(entries: &[(bool, Option<u64>)]) -> (Account, Vec<Arc<Usage>>) {
+        let providers: Vec<_> = (1..)
+            .zip(entries)
+            .map(|(n, &(enabled, _))| Provider {
+                id: Uuid::from_u128(n),
+                username: "user".to_owned(),
+                hostname: "news.example.com".to_owned(),
+                enabled,
+                ..Provider::default()
+            })
+            .collect();
+        let counters: Vec<_> = entries
+            .iter()
+            .map(|&(_, cap)| {
+                let usage = Arc::new(Usage::default());
+                usage.set_cap(cap);
+                usage
+            })
+            .collect();
+        let counter = |id| {
+            let at = providers.iter().position(|p| p.id == id);
+            Arc::clone(&counters[at.expect("a saved entry")])
+        };
+        let account = Account::of(&providers, Uuid::from_u128(1), counter).expect("saved");
+        (account, counters)
+    }
+
+    /// One entry without a quota.
+    fn solo() -> Account {
+        account(&[(true, None)]).0
+    }
 
     fn article(bytes: u32) -> Article {
         Article {
@@ -340,11 +384,12 @@ mod tests {
         NonZeroU64::new(bytes).expect("a test budget is positive")
     }
 
-    /// Bytes read from the job's connections; the quota counts them too.
+    /// Bytes read from the job's connections; the target's quota counts them too.
     fn receive(ledger: &Ledger, bytes: u64) {
         // `Usage::add` is the transport's; this is what it leaves behind.
         ledger.meter().set_used(ledger.meter().used() + bytes);
-        ledger.quota.set_used(ledger.quota.used() + bytes);
+        let quota = &ledger.account.target.usage;
+        quota.set_used(quota.used() + bytes);
     }
 
     #[test]
@@ -355,17 +400,27 @@ mod tests {
         );
         assert_eq!(Command::Stat(&article(640_000)).reservation(), 74);
         assert_eq!(Command::Setup.reservation(), 4_096);
+        assert_eq!(Command::Quit.reservation(), 512);
     }
 
     #[test]
     fn bytes_of_a_pending_reply_are_charged_once() {
         let available = 1_500_000;
-        let ledger = Ledger::new(Arc::new(Usage::default()), budget(available)).expect("no quota");
+        let (account, _) = account(&[(true, Some(available))]);
+        let ledger = Ledger::new(account, budget(available)).expect("quota left");
         let mut first = ledger
             .admit(Command::Body(&article(640_000)))
             .expect("fits");
         let reserved = first.reserved();
+        // Bytes arrive between the job meter snapshot and the target quota read.
+        let mut state = ledger.lock();
+        let before = ledger.meter().used();
         receive(&ledger, 400_000);
+        assert_eq!(
+            ledger.reserve(&mut state, reserved, before),
+            Err(Refused::Pending)
+        );
+        drop(state);
         // Received but not yet reported: charged twice for a moment, never zero times.
         assert_eq!(
             ledger.spend().received + ledger.spend().owed,
@@ -406,8 +461,7 @@ mod tests {
     #[test]
     fn the_budget_counts_received_and_owed_bytes() {
         let body = Command::Body(&article(640_000)).reservation();
-        let ledger = Ledger::new(Arc::new(Usage::default()), budget(SETUP_BYTES + 2 * body))
-            .expect("no quota");
+        let ledger = Ledger::new(solo(), budget(SETUP_BYTES + 2 * body)).expect("no quota");
         let setup = ledger.admit(Command::Setup).expect("fits");
         receive(&ledger, 1_000);
         setup.finish(Outcome::Closed).expect("ended");
@@ -435,10 +489,10 @@ mod tests {
 
     #[test]
     fn the_quota_left_bounds_owed_bytes_and_caps_the_budget() {
-        let quota = Arc::new(Usage::default());
-        quota.set_cap(Some(10 * MB));
+        let (account, counters) = account(&[(true, Some(10 * MB))]);
+        let quota = &counters[0];
         quota.set_used(9 * MB);
-        let ledger = Ledger::new(Arc::clone(&quota), budget(5 * MB)).expect("1 MB left");
+        let ledger = Ledger::new(account, budget(5 * MB)).expect("1 MB left");
         assert_eq!(ledger.budget(), MB, "capped at the quota left");
         let mut first = ledger
             .admit(Command::Body(&article(640_000)))
@@ -458,16 +512,57 @@ mod tests {
     }
 
     #[test]
+    fn a_sibling_spending_mid_test_stops_admission_before_its_quota() {
+        // A disabled entry of the same account has the only quota: 3 MB.
+        let (account, counters) = account(&[(true, None), (false, Some(3 * MB))]);
+        let sibling = &counters[1];
+        let ledger = Ledger::new(account, budget(10 * MB)).expect("3 MB left");
+        assert_eq!(
+            ledger.budget(),
+            3 * MB,
+            "capped at the sibling's quota left"
+        );
+        let body = Command::Body(&article(640_000));
+        let first = ledger.admit(body).expect("fits");
+        receive(&ledger, 640_000);
+        first
+            .finish(Outcome::Complete { bytes: 640_000 })
+            .expect("within the reservation");
+        assert_eq!(
+            sibling.used(),
+            0,
+            "the job never writes a sibling's counter"
+        );
+
+        // Another client spends 1.5 MB through the sibling: 860,000 bytes left once the
+        // job's 640,000 are taken off too.
+        sibling.set_used(1_500_000);
+        let second = ledger.admit(body).expect("660,077 fit");
+        // 199,923 left, though the budget alone would admit this body.
+        assert_eq!(ledger.admit(body).err(), Some(Refused::Quota));
+        assert_eq!(
+            ledger.admit(Command::Stat(&article(1))).err(),
+            Some(Refused::Quota),
+            "stays refused"
+        );
+        // A connection still closes cleanly when its QUIT fits.
+        let quit = ledger.admit(Command::Quit).expect("512 bytes fit");
+        quit.finish(Outcome::Complete { bytes: 30 })
+            .expect("within the reservation");
+        second.finish(Outcome::Closed).expect("ended");
+        assert_eq!(sibling.used(), 1_500_000);
+    }
+
+    #[test]
     fn a_used_up_quota_starts_no_test() {
-        let quota = Arc::new(Usage::default());
-        quota.set_cap(Some(MB));
-        quota.set_used(MB);
-        assert_eq!(Ledger::new(quota, budget(MB)).err(), Some(Refused::Quota));
+        let (account, counters) = account(&[(true, Some(MB))]);
+        counters[0].set_used(MB);
+        assert_eq!(Ledger::new(account, budget(MB)).err(), Some(Refused::Quota));
     }
 
     #[test]
     fn a_reply_larger_than_reserved_stops_the_test() {
-        let ledger = Ledger::new(Arc::new(Usage::default()), budget(10 * MB)).expect("no quota");
+        let ledger = Ledger::new(solo(), budget(10 * MB)).expect("no quota");
         let mut ticket = ledger
             .admit(Command::Body(&article(640_000)))
             .expect("fits");
@@ -488,7 +583,7 @@ mod tests {
 
     #[test]
     fn every_outcome_releases_what_did_not_arrive_once() {
-        let ledger = Ledger::new(Arc::new(Usage::default()), budget(10 * MB)).expect("no quota");
+        let ledger = Ledger::new(solo(), budget(10 * MB)).expect("no quota");
         for outcome in [Outcome::Missing, Outcome::Closed, Outcome::Unsent] {
             let mut ticket = ledger
                 .admit(Command::Body(&article(640_000)))
@@ -512,7 +607,7 @@ mod tests {
 
     #[test]
     fn a_dropped_ticket_keeps_its_bytes_charged() {
-        let ledger = Ledger::new(Arc::new(Usage::default()), budget(10 * MB)).expect("no quota");
+        let ledger = Ledger::new(solo(), budget(10 * MB)).expect("no quota");
         let mut ticket = ledger
             .admit(Command::Body(&article(640_000)))
             .expect("fits");
@@ -526,8 +621,7 @@ mod tests {
 
     #[test]
     fn overflowing_sums_are_refused() {
-        let quota = Arc::new(Usage::default());
-        let ledger = Ledger::new(Arc::clone(&quota), budget(u64::MAX)).expect("no quota");
+        let ledger = Ledger::new(solo(), budget(u64::MAX)).expect("no quota");
         receive(&ledger, u64::MAX - 10);
         assert_eq!(
             ledger.admit(Command::Body(&article(640_000))).err(),
