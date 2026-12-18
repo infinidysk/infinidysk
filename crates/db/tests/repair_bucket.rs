@@ -10,7 +10,9 @@ use infinidysk_core::{
 use infinidysk_db::{
     Db, Error, Item,
     repair::{Owner, Source},
-    repair_bucket::{Articles, Binding, Detach, Estimate, Mode, Object, RecoverySaved, Summary},
+    repair_bucket::{
+        Articles, Binding, Detach, Estimate, Mode, Object, RecoverySaved, SavedSet, Summary,
+    },
 };
 use sqlx::{AssertSqlSafe, Connection as _, PgConnection, PgPool, SqliteConnection};
 
@@ -935,6 +937,98 @@ async fn indexes_and_recovery_need_a_live_source_and_stay_bounded() {
             (1, 16, 15)
         );
         assert_eq!(summary.last_verified_at, Some(9));
+
+        // Quarantine drops one confirmed unusable packet and nothing else.
+        assert!(
+            db.record_set_inventory(&moved, &source, &[SET])
+                .await
+                .unwrap()
+        );
+        let saved = sets.into_iter().next().unwrap();
+        let quarantine = async |binding: &Binding, saved: &SavedSet, exponent: u32| {
+            db.quarantine_recovery(binding, &source, saved, exponent)
+                .await
+                .unwrap()
+        };
+        let stale_moved = Binding {
+            revision: moved.revision + 1,
+            ..moved.clone()
+        };
+        assert!(
+            !quarantine(&stale_moved, &saved, 100).await,
+            "stale binding"
+        );
+        assert!(
+            !quarantine(&moved, &saved, 3).await,
+            "a packet left at the earlier destination was never in this set"
+        );
+        let mut reverified = saved.clone();
+        reverified.recovery[1].verified_at += 1;
+        assert!(!quarantine(&moved, &reverified, 100).await, "stale packet");
+        let mut other = saved.clone();
+        other.index = object("v1/index/", 6);
+        assert!(!quarantine(&moved, &other, 100).await, "stale index");
+        let mut other = saved.clone();
+        other.slice_size *= 2;
+        assert!(!quarantine(&moved, &other, 100).await, "stale slice size");
+        let paused = db
+            .revise_repair_bucket(&moved, Mode::Paused)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!quarantine(&moved, &saved, 100).await, "revised binding");
+        assert!(quarantine(&paused, &saved, 100).await);
+        assert!(!quarantine(&paused, &saved, 100).await, "idempotent");
+        let sets = db
+            .bucket_sets(source.nzb(), source.generation())
+            .await
+            .unwrap();
+        assert_eq!(
+            (sets[0].destination, &sets[0].index, sets[0].verified_at),
+            (B, &index_b, 9)
+        );
+        assert!(
+            sets[0]
+                .recovery
+                .iter()
+                .map(|r| r.exponent)
+                .eq((0..16).map(|n| n * 100).filter(|e| *e != 100)),
+            "sibling packets stay"
+        );
+        assert_eq!(
+            db.set_inventory(source.nzb(), source.generation())
+                .await
+                .unwrap(),
+            [SET]
+        );
+        let summary = db.bucket_summary().await.unwrap();
+        assert_eq!(
+            (
+                summary.indexes.objects,
+                summary.recovery.objects,
+                summary.elsewhere
+            ),
+            (1, 15, 15),
+            "packets at the earlier destination stay"
+        );
+        let off = db
+            .revise_repair_bucket(&paused, Mode::Off)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!quarantine(&off, &saved, 200).await, "bucket off");
+        let paused = db
+            .revise_repair_bucket(&off, Mode::Paused)
+            .await
+            .unwrap()
+            .unwrap();
+        // The rows stay with the old generation; only the owner check can refuse.
+        f.execute("UPDATE blobs SET generation = generation + 1")
+            .await;
+        assert!(
+            !quarantine(&paused, &saved, 200).await,
+            "new NZB generation"
+        );
         f.close().await;
     }
 }

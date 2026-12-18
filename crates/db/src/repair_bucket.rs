@@ -996,6 +996,65 @@ impl Db {
         Ok(RecoverySaved::Saved)
     }
 
+    /// Drops one recovery packet reference the caller confirmed unusable: repeated
+    /// missing or corrupt reads with a verified destination marker. The object stays in
+    /// the bucket. The binding may be paused. False unless the binding, owner, `saved`'s
+    /// index and the packet as `saved` lists it are all still current, so a stale result
+    /// or a packet `saved` never listed changes nothing. Leaves every other row alone.
+    pub async fn quarantine_recovery(
+        &self,
+        binding: &Binding,
+        source: &Source,
+        saved: &SavedSet,
+        exponent: u32,
+    ) -> Result<bool, Error> {
+        let Some(packet) = saved.recovery.iter().find(|r| r.exponent == exponent) else {
+            return Ok(false);
+        };
+        if binding.mode == Mode::Off
+            || saved.destination != binding.destination
+            || packet.destination != saved.destination
+        {
+            return Ok(false);
+        }
+        let Ok(slice) = i64::try_from(saved.slice_size) else {
+            return Ok(false);
+        };
+        let index_size = saved.index.check(INDEX)?;
+        let size = packet.object.check(RECOVERY)?;
+        let postgres = matches!(self.pool, Pool::Postgres(_));
+        let changed = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let held: Option<i16> = sqlx::query_scalar(if postgres {
+                "SELECT id FROM repair_bucket WHERE id = 1 AND destination = $1 AND revision = $2 AND mode <> 0 FOR SHARE"
+            } else {
+                "SELECT id FROM repair_bucket WHERE id = 1 AND destination = $1 AND revision = $2 AND mode <> 0"
+            })
+                .bind(&binding.destination[..]).bind(binding.revision).fetch_optional(&mut *tx).await?;
+            let owned: Option<i64> = sqlx::query_scalar(owned_source(source.owner))
+                .bind(source.nzb.0).bind(source.generation).bind(owner_id(source.owner))
+                .fetch_optional(&mut *tx).await?;
+            if held.is_none() || owned.is_none() {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            let changed = sqlx::query(
+                "DELETE FROM repair_bucket_recovery WHERE exponent = $1 AND destination = $2 \
+                 AND object_key = $3 AND sha256 = $4 AND encoded_bytes = $5 AND verified_at = $6 \
+                 AND set_ref = (SELECT id FROM repair_bucket_sets WHERE nzb_blob = $7 \
+                 AND generation = $8 AND set_id = $9 AND slice_size = $10 AND destination = $2 \
+                 AND object_key = $11 AND sha256 = $12 AND encoded_bytes = $13)")
+                .bind(i64::from(exponent)).bind(&binding.destination[..]).bind(&packet.object.key)
+                .bind(&packet.object.sha256[..]).bind(size).bind(packet.verified_at)
+                .bind(source.nzb.0).bind(source.generation).bind(&saved.set[..]).bind(slice)
+                .bind(&saved.index.key).bind(&saved.index.sha256[..]).bind(index_size)
+                .execute(&mut *tx).await?.rows_affected();
+            tx.commit().await?;
+            changed
+        });
+        Ok(changed > 0)
+    }
+
     /// Saved indexes and recovery packets of an unchanged NZB generation, by set ID.
     pub async fn bucket_sets(&self, nzb: BlobId, generation: i64) -> Result<Vec<SavedSet>, Error> {
         type SetRow = (Uuid, Vec<u8>, i64, Vec<u8>, String, Vec<u8>, i64, i64);
