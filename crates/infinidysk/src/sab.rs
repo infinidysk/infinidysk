@@ -807,7 +807,7 @@ async fn list_history(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail>
             search: search.as_deref(),
             status,
             failed_since: None,
-            completed_after: None,
+            finished_after: None,
             offset: start,
             limit: Some(limit),
         })

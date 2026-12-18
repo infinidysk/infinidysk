@@ -2094,8 +2094,8 @@
   "queue": {
     "action": {
       "download_nzb": "Download NZB",
+      "mark_finished_seen_hint": "Hide finished imports on all pages in this browser. Search or filter by status to find them again.",
       "mark_seen": "Mark all as seen",
-      "mark_seen_hint": "Hide completed imports on all pages in this browser. Search or filter by status to find them again.",
       "pause": "Pause",
       "remove": "Remove",
       "remove_history_message": "The imported files stay in place; only the history entry goes.",
@@ -2178,7 +2178,7 @@
       "title": "The queue is paused"
     },
     "quiet": {
-      "hidden_history": "This view hides completed imports marked as seen and failures older than a day.",
+      "hidden_finished": "This view hides finished imports marked as seen and failures older than a day.",
       "no_new_imports": "No new imports",
       "show_completed": "Show completed imports",
       "show_failed": "Show failed imports"
@@ -2197,9 +2197,9 @@
     },
     "title": "Queue",
     "toast": {
-      "marked_seen": "Completed imports marked as seen",
-      "queued_again": "Queued again",
-      "seen_not_saved": "Completed imports are hidden until you leave Queue. Allow this site to store data or free up browser storage to keep them hidden."
+      "finished_seen_not_saved": "Finished imports are hidden until you leave Queue. Allow this site to store data or free up browser storage to keep them hidden.",
+      "marked_finished_seen": "Finished imports marked as seen",
+      "queued_again": "Queued again"
     }
   },
   "settings": {
