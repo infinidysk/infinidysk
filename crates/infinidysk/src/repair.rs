@@ -1,6 +1,7 @@
 //! Read and publish durable repairs. Installing the reader does not start repair jobs.
 
 pub mod api;
+pub mod bucket;
 mod publish;
 mod storage;
 mod worker;
