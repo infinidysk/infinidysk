@@ -369,8 +369,25 @@ impl Bucket {
 
     /// Reads `marker` and compares it with its saved digest.
     pub(crate) async fn check_marker(&self, lane: Lane, marker: &Marker) -> Result<(), Problem> {
+        let start = Instant::now();
+        self.check_marker_before(
+            lane,
+            marker,
+            start + lane.first_byte(),
+            start + lane.total(),
+        )
+        .await
+    }
+
+    pub(super) async fn check_marker_before(
+        &self,
+        lane: Lane,
+        marker: &Marker,
+        first_by: Instant,
+        end: Instant,
+    ) -> Result<(), Problem> {
         let found = self
-            .get(lane, &marker.key, MARKER_MAX, None)
+            .get_before(lane, &marker.key, MARKER_MAX, first_by, end)
             .await?
             .ok_or(Problem::Missing)?;
         same(&found, &marker.sha256)

@@ -471,9 +471,11 @@ impl Reads {
             sha256: self.binding.marker_sha256,
         });
         let checked = match marker {
-            Some(marker) => timeout_at(deadline, self.bucket.check_marker(Lane::Playback, &marker))
-                .await
-                .unwrap_or(Err(Problem::Timeout)),
+            Some(marker) => {
+                self.bucket
+                    .check_marker_before(Lane::Playback, &marker, admit_by, deadline)
+                    .await
+            }
             None => Err(Problem::Settings),
         };
         match checked {

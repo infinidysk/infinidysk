@@ -342,6 +342,26 @@ async fn a_copy_is_lost_only_after_a_repeat_and_a_good_marker() {
 }
 
 #[tokio::test]
+async fn checking_the_marker_shares_the_articles_first_byte_deadline() {
+    let r = Remote::new(false, false).await;
+    lock(&r.server.fake.objects).remove(&r.stored());
+    // Two missing responses fit in two seconds. A third response does not.
+    *lock(&r.server.fake.delay) = Duration::from_millis(750);
+    assert!(matches!(r.read().await, Err(Error::RepairUnavailable)));
+    assert_eq!(r.gets(), 2);
+    assert_eq!(
+        r.f.db
+            .patch_copy(r.f.patch.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .error,
+        None
+    );
+    r.close().await;
+}
+
+#[tokio::test]
 async fn abandoned_and_cancelled_reads_stop_their_transfer() {
     let r = Remote::new(false, false).await;
     *lock(&r.server.fake.delay) = Duration::from_secs(3);
