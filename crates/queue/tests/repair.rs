@@ -535,6 +535,23 @@ async fn discovery_uses_the_index_before_downloading_recovery_volumes() {
             .recovery()
             .is_empty()
     );
+
+    // A repair can proceed from this index, but a future repair must not
+    // skip discovery on the strength of an interrupted inventory.
+    let (reader, parity, _, _) = infinidysk_queue::repair::discover_with_parity(
+        &client(&server),
+        &nzb,
+        infinidysk_queue::repair::Limits {
+            requests: 1,
+            ..limits()
+        },
+        infinidysk_queue::repair::Context::default(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(!reader.sets().is_empty());
+    assert!(parity.stopped_early());
 }
 
 /// A checksum-valid recovery packet of `set` with `length` payload bytes.

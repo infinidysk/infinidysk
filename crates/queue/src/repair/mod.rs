@@ -17,11 +17,19 @@ pub use metadata::{VerifiedSource, refresh_metadata, refresh_metadata_bounded};
 /// positively non-PAR2 postings and tries target-set volumes before unknown or other sets.
 #[derive(Default)]
 pub struct ParityFiles {
+    stopped_early: bool,
     non_parity: HashSet<usize>,
     sets: std::collections::HashMap<usize, Id>,
 }
 
 impl ParityFiles {
+    /// A work limit stopped a volume probe. Its known sets can still repair a
+    /// file, but they cannot stand in for a full discovery on the next run.
+    #[must_use]
+    pub const fn stopped_early(&self) -> bool {
+        self.stopped_early
+    }
+
     /// Estimated heap bytes held by the discovery classification maps.
     #[must_use]
     pub fn retained_bytes(&self) -> usize {
@@ -255,7 +263,10 @@ async fn read_volumes(
             }
             let body = match budget.body(client, &segment.id).await {
                 Ok(body) => body,
-                Err(Error::Limit(_)) if probe => return Ok((reader, found_files)),
+                Err(Error::Limit(_)) if probe => {
+                    found_files.stopped_early = true;
+                    return Ok((reader, found_files));
+                }
                 Err(Error::Source(
                     infinidysk_nntp::Error::NotFound
                     | infinidysk_nntp::Error::Yenc(_)
