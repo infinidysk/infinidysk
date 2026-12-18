@@ -1247,7 +1247,7 @@
       "dropped_other": "{{count, number}} dropped since the last restart",
       "failed": "Failed",
       "last_accepted": "Last accepted {{when}}",
-      "none": "Nothing sent since the last restart",
+      "no_result": "No delivery result for these settings",
       "paused": "Paused",
       "retry": "Next try {{when}}",
       "retry_now": "Trying again now",
@@ -1354,7 +1354,7 @@
     "locked": "Notification destinations are set by environment variables and cannot be changed here.",
     "remove": {
       "label": "Remove {{name}}",
-      "message": "It stops receiving notifications right away.",
+      "pending": "Queued notifications and retries will stop. A message already being sent may still arrive.",
       "title": "Remove {{name}}?"
     },
     "service": {

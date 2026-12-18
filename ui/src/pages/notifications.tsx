@@ -182,7 +182,10 @@ export function Notifications({
   const [editing, setEditing] = useState<{ initial: Destination; saved?: Destination; revision: string } | null>(null);
   // Kept in memory by the server since its last restart; nothing pushes changes, so the page polls.
   const deliveries = useQuery({
-    queryKey: ["notifications"],
+    // A receiver can change without changing its ID. Never show a result
+    // cached for the previous settings revision beside the new receiver.
+    queryKey: ["notifications", settings.data?.revision],
+    enabled: !!settings.data,
     queryFn: () => body(api.GET("/api/v1/notifications")),
     refetchInterval: 5000,
   });
@@ -288,7 +291,7 @@ export function Notifications({
                       disabled={save.isPending}
                       label={t("notifications.remove.label", { name: d.name })}
                       title={t("notifications.remove.title", { name: d.name })}
-                      message={t("notifications.remove.message")}
+                      message={t("notifications.remove.pending")}
                       confirm={t("common.remove")}
                       onConfirm={() => store(list.filter((x) => x.id !== d.id))}
                     />
@@ -358,7 +361,7 @@ function Summary({ delivery }: { delivery?: Delivery }) {
           {delivery?.retry_at_ms != null && <Retry at={delivery.retry_at_ms} />}
         </>
       ) : (
-        <Status tone="muted">{t("notifications.delivery.none")}</Status>
+        <Status tone="muted">{t("notifications.delivery.no_result")}</Status>
       )}
       {!!delivery?.dropped && <span className="text-warning-text">{t("notifications.delivery.dropped", { count: delivery.dropped })}</span>}
     </div>
@@ -660,7 +663,7 @@ function DeliveryDetails({ delivery }: { delivery?: Delivery }) {
           )}
         </p>
       ) : (
-        <p className="text-muted-foreground">{t("notifications.delivery.none")}</p>
+        <p className="text-muted-foreground">{t("notifications.delivery.no_result")}</p>
       )}
       {!delivery?.sending && delivery?.error && delivery.error !== delivery.paused_reason && (
         <p lang="en" className="text-destructive flex items-start gap-2 break-words">

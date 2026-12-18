@@ -44,10 +44,29 @@ test("a new URL clears the stored token, and the saved URL brings it back", () =
 test("a new URL clears every stored ntfy value, optional ones too", () => {
   const saved: n.Destination = { ...savedGotify, service: { kind: "ntfy", url: MASK, topic: MASK, token: MASK } };
   const moved = n.withUrl(saved, saved, "https://ntfy.example");
-  assert.deepEqual(moved.service, { kind: "ntfy", url: "https://ntfy.example", topic: "", token: "" });
+  assert.deepEqual(moved.service, { kind: "ntfy", url: "https://ntfy.example", topic: "" });
   assert.equal(n.needsReentry(moved, saved, "token"), true);
   // The token is optional; the topic is not.
   assert.equal(n.complete(n.setText(moved.service, "topic", "alerts")), true);
+});
+
+test("restoring the saved URL restores only automatically cleared credentials", () => {
+  for (const service of [
+    { kind: "ntfy", url: MASK, topic: MASK, token: MASK },
+    { kind: "webhook", url: MASK, secret: MASK },
+  ] as const) {
+    const field = service.kind === "ntfy" ? "token" : "secret";
+    const saved: n.Destination = { ...savedGotify, service };
+    const moved = n.withUrl(saved, saved, "https://new.example");
+    assert.deepEqual(n.withUrl(moved, saved, MASK), saved);
+    const removed = { ...saved, service: n.setText(service, field, "") };
+    const changed = n.withUrl(removed, saved, "https://new.example");
+    assert.equal(n.needsReentry(changed, saved, field), false);
+    assert.deepEqual(n.withUrl(changed, saved, MASK), removed);
+    const cleared = { ...moved, service: n.setText(moved.service, field, "") };
+    assert.deepEqual(n.withUrl(cleared, saved, MASK), removed);
+    assert.equal(n.text(saved.service, field), MASK);
+  }
 });
 
 test("services without a URL keep their stored values", () => {

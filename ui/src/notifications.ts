@@ -101,6 +101,7 @@ export function keepsStored(draft: Destination, saved: Destination | undefined, 
 
 /** Whether `field` had a stored value that a new URL cleared, so the user must enter it again. */
 export function needsReentry(draft: Destination, saved: Destination | undefined, field: TextField): boolean {
+  if (optional(draft.service.kind, field) && field in draft.service) return false;
   return text(savedService(draft, saved), field) === MASK && !keepsStored(draft, saved, field) && text(draft.service, field) === "";
 }
 
@@ -123,8 +124,15 @@ export function withUrl(draft: Destination, saved: Destination | undefined, url:
   for (const field of fieldsOf(draft.service.kind)) {
     if (field === "url" || text(stored, field) !== MASK) continue;
     const now = text(service, field);
-    if (url === MASK && now === "") service = setText(service, field, MASK);
-    else if (url !== MASK && now === MASK) service = setText(service, field, "");
+    // An omitted optional field was cleared by the URL change. An explicit
+    // empty string means the user removed it, even if the URL changes back.
+    if (url === MASK && now === "" && (!optional(service.kind, field) || !(field in service))) {
+      service = setText(service, field, MASK);
+    } else if (url !== MASK && now === MASK) {
+      if (service.kind === "ntfy" && field === "token") delete service.token;
+      else if (service.kind === "webhook" && field === "secret") delete service.secret;
+      else service = setText(service, field, "");
+    }
   }
   return { ...draft, service };
 }
