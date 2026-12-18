@@ -2792,9 +2792,8 @@ impl Pool {
                 }
             };
             {
+                // A separate handle, so the guard outlives the move of `slot` into `start`.
                 let shared = Arc::clone(&slot.state);
-                let changed = Arc::clone(&slot.changed);
-                let admission = Arc::clone(&slot.admission);
                 let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
                 if !state.closing && !cancel.is_cancelled() {
                     state.route_failed = false;
@@ -2813,14 +2812,9 @@ impl Pool {
                             "provider accepts new connections again"
                         );
                     }
-                    let (worker, grew) =
-                        slot.start(&mut state, conn, config, usage, endpoint.host().to_owned());
-                    drop(state);
-                    if grew {
-                        admission.wake_waiters();
-                    }
-                    changed.notify_waiters();
-                    return Ok(Some(worker));
+                    return slot
+                        .start(state, conn, config, usage, endpoint.host().to_owned())
+                        .map(Some);
                 }
             }
             // Shutdown won the race with the handshake. Never publish its sender.
@@ -2892,14 +2886,16 @@ impl Slot {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Registers the new connection's worker under `state` and hands this slot to it.
+    /// [`Error::Closed`] when the runtime is shutting down and the worker cannot run.
     fn start(
         mut self,
-        state: &mut State,
+        mut state: MutexGuard<'_, State>,
         conn: Connection,
         config: PoolConfig,
         usage: Option<Arc<Usage>>,
         host: String,
-    ) -> ((mpsc::Sender<Request>, Load, u32), bool) {
+    ) -> Result<(mpsc::Sender<Request>, Load, u32), Failure> {
         state.connecting -= 1;
         self.connecting = false;
         if let Some(id) = self.probe.take() {
@@ -2910,9 +2906,15 @@ impl Slot {
         let acquired = Load::watched(&load, &self.changed);
         let link = Arc::clone(conn.link());
         let id = link.id;
-        let admission = Arc::clone(&self.admission);
-        let throttled = Arc::clone(&self.throttled);
-        let task = tokio::spawn(run(self, conn, rx, config, usage, host));
+        // A runtime that is shutting down drops the new task inside `spawn`, while
+        // `state` is still locked. The task holds no slot yet, so that drop never locks.
+        // The slot follows through `give` once the lock is released.
+        let (give, take) = oneshot::channel::<Self>();
+        let task = tokio::spawn(async move {
+            if let Ok(slot) = take.await {
+                run(slot, conn, rx, config, usage, host).await;
+            }
+        });
         state.failed_at = None;
         state.connect_error = None;
         state.connected = true;
@@ -2930,15 +2932,27 @@ impl Slot {
             let open = state.workers.iter().filter(|w| !w.tx.is_closed()).count();
             let limit = open.max(regrown).min(config.max_connections);
             let (cap, reserve) = effective_admission(limit, config.pipeline_depth);
-            grew = admission.update_limits(cap, reserve);
+            grew = self.admission.update_limits(cap, reserve);
             if limit >= config.max_connections {
                 state.throttle = None;
-                throttled.store(false, Ordering::Release);
+                self.throttled.store(false, Ordering::Release);
             } else if open > regrown {
                 state.throttle = Some((limit, Instant::now()));
             }
         }
-        ((tx, acquired, id), grew)
+        let (admission, changed) = (Arc::clone(&self.admission), Arc::clone(&self.changed));
+        // Unlock before the handoff: a slot that comes back, or one the task drops, takes
+        // the lock again to release itself.
+        drop(state);
+        let handed = give.send(self);
+        if grew {
+            admission.wake_waiters();
+        }
+        changed.notify_waiters();
+        // A refused slot and the load drop here, unlocked; the closed sender is pruned.
+        handed
+            .map(|()| (tx, acquired, id))
+            .map_err(|_| Failure::Request(Error::Closed))
     }
 
     fn retire(&self, rx: &mut mpsc::Receiver<Request>, floor: usize) -> bool {
@@ -5092,5 +5106,120 @@ mod tests {
         assert!(woke.is_some());
         drop(woke);
         drop(held);
+    }
+
+    /// Every count a connecting slot holds is released, and its worker is closed.
+    fn assert_released(pool: &Pool) {
+        let state = pool.lock();
+        assert_eq!(state.slots, 0);
+        assert_eq!(state.own_slots.load(Ordering::Acquire), 0);
+        assert_eq!(state.connecting, 0);
+        assert_eq!(state.retired_occupied(), 0);
+        assert!(state.workers.iter().all(|w| w.tx.is_closed()));
+        assert!(
+            state
+                .workers
+                .iter()
+                .all(|w| w.load.load(Ordering::Relaxed) == 0)
+        );
+        drop(state);
+    }
+
+    /// Starts a worker on a runtime that already shut down, which drops the new task
+    /// inside `spawn`, while the pool state is still locked.
+    fn start_on_a_closed_runtime() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_server, pool, conn) = runtime.block_on(async {
+            let server = infinidysk_testkit::LoopbackServer::start(Vec::new())
+                .await
+                .unwrap();
+            let pool = login_pool(server.addr().port(), 2);
+            let conn = Connection::connect(&pool.endpoint).await.unwrap();
+            (server, pool, conn)
+        });
+        let now = Instant::now();
+        pool.lock().pause(PauseKind::Login, "refused", now, now);
+        pool.lapse_pause();
+        let (reserved, probe) = pool.lock().reserve_dials(1, 2, Instant::now());
+        assert_eq!(reserved, 1);
+        assert!(probe.is_some(), "the slot is the probe after the pause");
+        let slot = pool.slot(probe);
+
+        let handle = runtime.handle().clone();
+        drop(runtime);
+        let _entered = handle.enter();
+        let started = slot.start(pool.lock(), conn, pool.config, None, "127.0.0.1".into());
+        assert!(matches!(started, Err(Failure::Request(Error::Closed))));
+        assert_released(&pool);
+        assert_eq!(pool.live(), 0);
+        assert!(
+            pool.lock()
+                .pause
+                .as_ref()
+                .is_some_and(|p| p.probing.is_none()),
+            "the next connect may probe"
+        );
+    }
+
+    #[test]
+    fn a_worker_started_during_runtime_shutdown_releases_its_slot() {
+        let (done, finished) = std::sync::mpsc::channel();
+        let helper = std::thread::spawn(move || {
+            start_on_a_closed_runtime();
+            let _ = done.send(());
+        });
+        match finished.recv_timeout(Duration::from_secs(10)) {
+            Ok(()) => helper.join().unwrap(),
+            // The helper panicked: its sender dropped while unwinding.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if let Err(panic) = helper.join() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+            // Never join a deadlocked thread.
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("starting a worker on a closed runtime deadlocked on the pool state")
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worker_aborted_before_it_runs_releases_its_retired_slot() {
+        let server = infinidysk_testkit::LoopbackServer::start(Vec::new())
+            .await
+            .unwrap();
+        let mut pool = login_pool(server.addr().port(), 2);
+        let retired = Arc::new(ProviderSlots::default());
+        pool.set_slots(Arc::clone(&retired));
+        let conn = Connection::connect(&pool.endpoint).await.unwrap();
+        let (reserved, probe) = pool.lock().reserve_dials(1, 2, Instant::now());
+        assert_eq!(reserved, 1);
+        let slot = pool.slot(probe);
+        let Ok((_tx, load, _)) =
+            slot.start(pool.lock(), conn, pool.config, None, "127.0.0.1".into())
+        else {
+            panic!("a live runtime runs the worker");
+        };
+
+        // The worker task has not run yet, so the slot still waits in its channel.
+        pool.abort();
+        pool.retire();
+        assert_eq!(
+            retired.occupied(),
+            1,
+            "retire moved the slot to the provider"
+        );
+        let released = pool.changed.notified();
+        let mut released = pin!(released);
+        released.as_mut().enable();
+        tokio::time::timeout(Duration::from_secs(10), released)
+            .await
+            .expect("the cancelled worker drops its slot");
+        drop(load);
+        assert_released(&pool);
+        assert_eq!(retired.occupied(), 0);
     }
 }
