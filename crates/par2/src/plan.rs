@@ -96,7 +96,7 @@ impl RepairSet<'_> {
     }
 }
 
-fn metadata(reader: &Reader, set: Id, verify: bool) -> Result<(usize, Index), Error> {
+pub(crate) fn metadata(reader: &Reader, set: Id, verify: bool) -> Result<(usize, Index), Error> {
     let packets = || {
         reader
             .kept
@@ -180,7 +180,7 @@ fn metadata(reader: &Reader, set: Id, verify: bool) -> Result<(usize, Index), Er
     Ok((slice_size, index))
 }
 
-fn membership(body: &[u8]) -> Result<(usize, HashMap<Id, usize>), Error> {
+pub(crate) fn membership(body: &[u8]) -> Result<(usize, HashMap<Id, usize>), Error> {
     if body.len() < 12 || !(body.len() - 12).is_multiple_of(16) {
         return Err(Error::Invalid("Main packet layout"));
     }
