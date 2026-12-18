@@ -694,6 +694,17 @@ async fn exercise(db: &Db) {
     let (rows, total) = history_ids(db, at_cutoff).await;
     assert_eq!(total, 3);
     assert!(rows.contains(&stored_failure));
+    // Marking completions as seen includes ties and leaves recent failures visible.
+    let seen = HistoryQuery {
+        completed_after: Some(history.created_at),
+        ..at_cutoff
+    };
+    assert_eq!(history_ids(db, seen).await, (vec![stored_failure], 1));
+    let unseen = HistoryQuery {
+        completed_after: Some(history.created_at - 1),
+        ..recent
+    };
+    assert_eq!(history_ids(db, unseen).await, (both.clone(), 2));
     let at_cutoff_ids = HistoryQuery {
         ids: Some(&[stored_failure]),
         ..at_cutoff

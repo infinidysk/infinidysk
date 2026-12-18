@@ -1,5 +1,5 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronRight, Download, Info, Loader2, Pause, Play, RotateCcw, Search, Trash2, TriangleAlert, Upload } from "lucide-react";
+import { CheckCheck, ChevronRight, Download, Info, Loader2, Pause, Play, RotateCcw, Search, Trash2, TriangleAlert, Upload } from "lucide-react";
 import { type ReactNode, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
@@ -20,6 +20,16 @@ import { Empty, Failure, IconButton, InfoTip, Loading, PAGE, PageHeader, Pager, 
 
 const RING = 2 * Math.PI * 6;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const SEEN = "infinidysk.queue.completed-seen-through";
+
+function readSeenThrough() {
+  try {
+    const value = localStorage.getItem(SEEN);
+    return value !== null && Number.isSafeInteger(Number(value)) ? Number(value) : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 function Importing({ id }: { id: string }) {
   const { t } = useTranslation();
@@ -420,6 +430,7 @@ export function Queue() {
   const [offset, setOffset] = useState(0);
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState<"any" | Schemas["HistoryStatus"]>("any");
+  const [seenThrough, setSeenThrough] = useState(readSeenThrough);
   const term = search.trim();
   const filtered = term !== "" || status !== "any";
   const queue = useQuery({ queryKey: ["queue"], queryFn: () => body(api.GET("/api/v1/queue")) });
@@ -444,8 +455,9 @@ export function Queue() {
     offset: historyOffset,
     search: term || undefined,
     status: status === "any" ? undefined : status,
-    // Old failures stay in history; only the unfiltered view leaves them out.
+    // Search and status filters include the full history.
     failed_max_age_ms: filtered ? undefined : DAY_MS,
+    completed_after_ms: filtered ? undefined : seenThrough,
   };
   const history = useQuery({
     queryKey: ["history", historyQuery],
@@ -471,12 +483,28 @@ export function Queue() {
   const finished = history.data?.slice(0, historyLimit) ?? [];
   const more = queued.length > offset + PAGE || (history.data?.length ?? 0) > historyLimit;
   const blank = offset === 0 && active.length === 0 && finished.length === 0 && !filtered;
-  // An empty default view can still hide old failures; the filters must stay reachable then.
+  const canMarkSeen = !filtered && !history.isPlaceholderData && finished.some((job) => job.status === "completed");
+  // Check for hidden history when blank. On later pages, get the newest finish time across all pages.
   const anyHistory = useQuery({
     queryKey: ["history", { limit: 1 }],
     queryFn: () => body(api.GET("/api/v1/history", { params: { query: { limit: 1 } } })),
-    enabled: blank && history.isSuccess,
+    enabled: history.isSuccess && (blank || (canMarkSeen && historyOffset > 0)),
   });
+  // Use the server's timestamps so a fast browser clock can't hide future imports.
+  const newest = (historyOffset === 0 ? finished : anyHistory.data)?.[0]?.created_at;
+  const markSeen = (at: number) => {
+    // Another tab may already have marked newer imports.
+    const through = Math.max(at, readSeenThrough() ?? at);
+    setSeenThrough(through);
+    setOffset(0);
+    try {
+      localStorage.setItem(SEEN, String(through));
+    } catch {
+      toast.warning(t("queue.toast.seen_not_saved"));
+      return;
+    }
+    toast.success(t("queue.toast.marked_seen"));
+  };
   const error = queue.error ?? history.error;
   const clearFilters = () => {
     setSearch("");
@@ -558,15 +586,39 @@ export function Queue() {
                 <SelectItem value="failed">{t("queue.status.failed")}</SelectItem>
               </SelectContent>
             </Select>
+            {canMarkSeen && newest !== undefined && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="ml-auto"
+                    disabled={historyOffset > 0 && (anyHistory.isFetching || anyHistory.isError)}
+                    onClick={() => markSeen(newest)}
+                  >
+                    <CheckCheck aria-hidden />
+                    {t("queue.action.mark_seen")}
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>{t("queue.action.mark_seen_hint")}</TooltipContent>
+              </Tooltip>
+            )}
           </div>
-          {blank && anyHistory.error && <Failure error={anyHistory.error} className="mb-3 break-all" />}
+          {anyHistory.isEnabled && anyHistory.error && <Failure error={anyHistory.error} className="mb-3 break-all" />}
           {blank ? (
             <div className="rounded-lg border border-dashed px-6 py-10 text-center">
-              <p className="font-medium">{t("queue.quiet.title")}</p>
-              <p className="text-muted-foreground mt-1">{t("queue.quiet.description")}</p>
-              <Button variant="outline" size="sm" className="mt-4" onClick={() => setStatus("failed")}>
-                {t("queue.quiet.show_failed")}
-              </Button>
+              <p className="font-medium">{t("queue.quiet.no_new_imports")}</p>
+              <p className="text-muted-foreground mt-1">{t("queue.quiet.hidden_history")}</p>
+              <div className="mt-4 flex flex-wrap justify-center gap-2">
+                {seenThrough !== undefined && (
+                  <Button variant="outline" size="sm" onClick={() => setStatus("completed")}>
+                    {t("queue.quiet.show_completed")}
+                  </Button>
+                )}
+                <Button variant="outline" size="sm" onClick={() => setStatus("failed")}>
+                  {t("queue.quiet.show_failed")}
+                </Button>
+              </div>
             </div>
           ) : offset === 0 && active.length === 0 && finished.length === 0 ? (
             <div className="rounded-lg border border-dashed px-6 py-10 text-center">
