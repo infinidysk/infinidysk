@@ -46,7 +46,15 @@ impl Delivery {
             }
             *last = Some(Instant::now());
         }
-        let _permit = self.acquire_slot(&destination.service).await;
+        let _permit = if matches!(destination.service, Destination::Pushover { .. }) {
+            Some(
+                self.pushover_slots
+                    .try_acquire()
+                    .map_err(|_| "Pushover is busy. Try again in a moment.")?,
+            )
+        } else {
+            None
+        };
         Ok(self.attempt(destination, &Notice::new(None, 1)).await)
     }
 
@@ -213,6 +221,21 @@ mod tests {
         let second = delivery.acquire_slot(&pushover()).await;
         assert!(first.is_some());
         assert!(second.is_some());
+        let draft = NotificationDestination {
+            id: Uuid::new_v4(),
+            name: "test".into(),
+            enabled: false,
+            allow_private: false,
+            events: vec![],
+            service: pushover(),
+        };
+        assert_eq!(
+            timeout(Duration::from_secs(1), delivery.test(&draft))
+                .await
+                .unwrap(),
+            Err("Pushover is busy. Try again in a moment.")
+        );
+        assert!(delivery.transport.get().is_none());
 
         // Non-Pushover destinations do not wait on the Pushover limiter.
         let webhook = Destination::Webhook {

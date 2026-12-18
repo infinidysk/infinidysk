@@ -227,7 +227,10 @@ pub enum Outcome {
     /// The service answered with success, but its receipt could not be read, so the
     /// notification may or may not have been delivered. Do not retry: a retry could
     /// deliver it twice.
-    Unconfirmed { reason: &'static str },
+    Unconfirmed {
+        after: Option<Duration>,
+        reason: &'static str,
+    },
     /// A permanent failure that also applies to further notifications for this destination.
     Paused {
         resume: Resume,
@@ -461,6 +464,12 @@ impl Destination {
             let Some(body) = body.or_else(|| matches!(self, Self::Webhook { .. }).then_some(&[]))
             else {
                 return Outcome::Unconfirmed {
+                    after: match self {
+                        Self::Discord { .. } => discord_pace(headers),
+                        Self::Slack { .. } => Some(SLACK_MIN_INTERVAL),
+                        Self::Telegram { chat_id, .. } => Some(telegram_pace(chat_id)),
+                        _ => None,
+                    },
                     reason: "the service accepted the request, but its reply could not be read; \
                              the notification may have been delivered",
                 };
@@ -895,7 +904,7 @@ fn discord_url(raw: &str) -> Result<Url, ValidationError> {
     Ok(endpoint)
 }
 
-fn slack_url(raw: &str) -> Result<Url, ValidationError> {
+pub(super) fn slack_url(raw: &str) -> Result<Url, ValidationError> {
     const FIELD: &str = "slack.url";
     let url = service_url(raw, FIELD, &[SLACK_HOST])?;
     let shape_ok = matches!(

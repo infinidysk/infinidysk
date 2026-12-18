@@ -185,7 +185,10 @@ impl Gates {
     fn record(&self, outcome: Outcome, min_retry: Duration) {
         let now = Instant::now();
         let wait = match outcome {
-            Outcome::AcceptedWait { after } => after,
+            Outcome::AcceptedWait { after }
+            | Outcome::Unconfirmed {
+                after: Some(after), ..
+            } => after,
             Outcome::Retry { after, .. } => after.unwrap_or_default().max(min_retry),
             Outcome::Paused {
                 resume: Resume::OnChange,
@@ -254,7 +257,10 @@ struct Route {
 }
 
 struct Progress {
-    last: Mutex<DestinationStatus>,
+    // An in-flight send can finish after a subscription edit. Its result belongs
+    // to the same receiver, while a pending retry belongs only to this worker.
+    last: Arc<Mutex<DestinationStatus>>,
+    retry: Mutex<Option<i64>>,
     // Producers must not contend with the worker or a status request, even on overflow.
     // Shared with earlier workers for the same destination, which may still count the
     // work they retire after a replacement started.
@@ -270,10 +276,11 @@ struct Progress {
 impl Progress {
     fn new(id: Uuid, gates: Gates, total: Arc<AtomicU64>) -> Self {
         Self {
-            last: Mutex::new(DestinationStatus {
+            last: Arc::new(Mutex::new(DestinationStatus {
                 id,
                 ..DestinationStatus::default()
-            }),
+            })),
+            retry: Mutex::default(),
             dropped: Arc::default(),
             overflow: AtomicU64::new(0),
             total,
@@ -281,22 +288,17 @@ impl Progress {
         }
     }
 
-    /// Status for a replacement worker: the same loss count and delivery history.
-    /// Errors and retries belonged to the old settings.
-    fn succeed(&self, gates: Gates) -> Self {
-        let last = self.last();
-        Self {
-            last: Mutex::new(DestinationStatus {
-                id: last.id,
-                last_attempt_ms: last.last_attempt_ms,
-                last_success_ms: last.last_success_ms,
-                ..DestinationStatus::default()
-            }),
-            dropped: Arc::clone(&self.dropped),
-            overflow: AtomicU64::new(0),
-            total: Arc::clone(&self.total),
-            gates,
+    fn replacement(&self, gates: Gates, same_receiver: bool) -> Self {
+        let mut next = Self::new(self.last().id, gates, Arc::clone(&self.total));
+        next.dropped = Arc::clone(&self.dropped);
+        if same_receiver {
+            next.last = Arc::clone(&self.last);
         }
+        next
+    }
+
+    fn set_retry(&self, at: Option<i64>) {
+        *self.retry.lock().unwrap_or_else(PoisonError::into_inner) = at;
     }
 
     fn last(&self) -> MutexGuard<'_, DestinationStatus> {
@@ -305,6 +307,7 @@ impl Progress {
 
     fn snapshot(&self) -> DestinationStatus {
         let mut status = self.last().clone();
+        status.retry_at_ms = *self.retry.lock().unwrap_or_else(PoisonError::into_inner);
         status.dropped = self.dropped.load(Ordering::Relaxed);
         status.paused_reason = self.gates.paused();
         status
@@ -422,9 +425,16 @@ impl Notifications {
                 self.keys.hash_one(("pushover", token)),
                 self.keys.hash_one(("pushover-user", token, user_key)),
             ),
+            Destination::Slack { url } => super::adapters::slack_url(url).map_or_else(
+                |_| fallback(),
+                |endpoint| {
+                    let key = self.keys.hash_one(("slack", endpoint));
+                    (key, key)
+                },
+            ),
             Destination::Discord { url } => {
                 // Validation rejects anything but `…/webhooks/<id>/<token>` on a Discord host.
-                let url = Url::parse(url).ok();
+                let url = Url::parse(url.trim()).ok();
                 let webhook = url.as_ref().and_then(|url| {
                     let mut segments = url.path_segments()?;
                     segments.find(|&segment| segment == "webhooks")?;
@@ -457,9 +467,7 @@ impl Notifications {
         {
             let routes = self.routes.read().unwrap_or_else(PoisonError::into_inner);
             if active().count() == routes.len()
-                && active()
-                    .zip(routes.iter())
-                    .all(|(d, r)| delivers_like(d, &r.settings))
+                && active().all(|d| routes.iter().any(|r| delivers_like(d, &r.settings)))
             {
                 return;
             }
@@ -488,7 +496,9 @@ impl Notifications {
             let gates = self.gates(&destination.service);
             let status = Arc::new(
                 match retired.iter().find(|r| r.settings.id == destination.id) {
-                    Some(old) => old.status.succeed(gates),
+                    Some(old) => old
+                        .status
+                        .replacement(gates, old.settings.service == destination.service),
                     None => Progress::new(destination.id, gates, Arc::clone(&self.dropped)),
                 },
             );
@@ -514,8 +524,9 @@ impl Notifications {
                 retire,
             });
         }
-        drop(routes);
+        // Cancel earlier workers before producers can see their replacements.
         drop(retired);
+        drop(routes);
     }
 
     pub(super) fn tracks_providers(&self) -> bool {
@@ -578,7 +589,7 @@ impl Notifications {
             Outcome::Accepted | Outcome::AcceptedWait { .. } => Ok(()),
             Outcome::Retry { reason, .. }
             | Outcome::Rejected { reason }
-            | Outcome::Unconfirmed { reason }
+            | Outcome::Unconfirmed { reason, .. }
             | Outcome::Paused { reason, .. } => Err(reason),
         }
     }
@@ -692,7 +703,7 @@ impl Worker {
                 // Retired settings, a pause, or a later limit that would outlast the
                 // retry budget. A first attempt that never started is counted as
                 // dropped by the caller.
-                self.status.last().retry_at_ms = None;
+                self.status.set_retry(None);
                 return first.is_some();
             };
             // Only mark a send once a slot is available. A retry can expire in
@@ -709,11 +720,11 @@ impl Worker {
                 match tokio::time::timeout_at(by, slot).await {
                     Ok(Some(permit)) if Instant::now() <= by => permit,
                     Ok(None) => {
-                        self.status.last().retry_at_ms = None;
+                        self.status.set_retry(None);
                         return true;
                     }
                     _ => {
-                        self.status.last().retry_at_ms = None;
+                        self.status.set_retry(None);
                         tracing::warn!(destination = %self.settings.id, reason = "the retry window ended while waiting for a free connection", "notification delivery failed");
                         return true;
                     }
@@ -724,6 +735,10 @@ impl Worker {
                 };
                 permit
             };
+            if self.retire.is_cancelled() {
+                self.status.set_retry(None);
+                return first.is_some();
+            }
             // Build the notice once the first turn and pacing are over, so its signed
             // timestamp and the retry budget start together. Retries reuse both.
             let (deadline, notice) = first.get_or_insert_with(|| {
@@ -735,12 +750,11 @@ impl Worker {
                 let mut status = self.status.last();
                 status.last_attempt_ms = Some(now_ms());
                 status.sending = true;
-                status.retry_at_ms = None;
+                self.status.set_retry(None);
             }
             let result = attempt(Arc::clone(notice)).await;
             drop(permit);
             gates.record(result, min_retry);
-            drop(turn);
             let (reason, retry, paused) = {
                 let mut status = self.status.last();
                 status.sending = false;
@@ -752,7 +766,7 @@ impl Worker {
                     }
                     // An unread receipt is never retried: the service may already
                     // have the notification.
-                    Outcome::Rejected { reason } | Outcome::Unconfirmed { reason } => {
+                    Outcome::Rejected { reason } | Outcome::Unconfirmed { reason, .. } => {
                         (reason, None, false)
                     }
                     Outcome::Paused { reason, .. } => (reason, None, true),
@@ -767,14 +781,16 @@ impl Worker {
                 };
                 status.error = Some(reason);
                 if let Some(delay) = retry {
-                    status.retry_at_ms = Some(
+                    self.status.set_retry(Some(
                         now_ms()
                             + i64::try_from(delay.as_millis()).expect("bounded to five minutes"),
-                    );
+                    ));
                 }
                 drop(status);
                 (reason, retry, paused)
             };
+            // Publish the result before another worker can take the turn.
+            drop(turn);
             if paused {
                 tracing::warn!(destination = %self.settings.id, reason, "notification delivery paused");
                 return true;
@@ -786,7 +802,7 @@ impl Worker {
             tokio::select! {
                 biased;
                 () = self.retire.cancelled() => {
-                    self.status.last().retry_at_ms = None;
+                    self.status.set_retry(None);
                     return true;
                 }
                 () = sleep(delay) => {}
@@ -1014,6 +1030,7 @@ mod tests {
         // The same service, other subscriptions: the worker is replaced mid-send.
         d.events.push(Event::ImportCompleted);
         app.configure(std::slice::from_ref(&d));
+        assert!(app.status().destinations[0].sending);
         release.notify_one();
         assert!(
             wait_for(Duration::from_secs(5), || app.gates(&d.service).refusal()
@@ -1022,6 +1039,26 @@ mod tests {
             "the retired worker recorded the service's cooldown"
         );
         app.configure(&[]);
+    }
+
+    #[tokio::test]
+    async fn late_success_follows_subscriptions_but_not_a_new_receiver() {
+        let app = Notifications::new(CancellationToken::new());
+        let mut d = hook("http://127.0.0.1:1".into());
+        app.configure(std::slice::from_ref(&d));
+        let old = Arc::clone(&app.routes.read().unwrap()[0].status);
+        old.last().sending = true;
+        old.set_retry(Some(123));
+        d.events.push(Event::ImportCompleted);
+        app.configure(std::slice::from_ref(&d));
+        assert!(app.status().destinations[0].sending);
+        assert_eq!(app.status().destinations[0].retry_at_ms, None);
+        old.last().sending = false;
+        old.last().last_success_ms = Some(456);
+        assert_eq!(app.status().destinations[0].last_success_ms, Some(456));
+        d.service = hook("http://127.0.0.1:2".into()).service;
+        app.configure(&[d]);
+        assert_eq!(app.status().destinations[0].last_success_ms, None);
     }
 
     #[tokio::test]
@@ -1146,7 +1183,10 @@ mod tests {
             worker
                 .run_with(rx, move |_notice| {
                     attempt_calls.fetch_add(1, Ordering::SeqCst);
-                    std::future::ready(Outcome::Unconfirmed { reason: REASON })
+                    std::future::ready(Outcome::Unconfirmed {
+                        reason: REASON,
+                        after: Some(Duration::from_secs(7)),
+                    })
                 })
                 .await;
         });
@@ -1164,6 +1204,7 @@ mod tests {
         );
         let snapshot = status.snapshot();
         assert_eq!(snapshot.error, Some(REASON));
+        assert_eq!(status.gates.refusal(), Some(LIMITED));
         assert_eq!(snapshot.retry_at_ms, None);
         assert_eq!(snapshot.last_success_ms, None);
         assert_eq!(snapshot.paused_reason, None);
@@ -1699,6 +1740,15 @@ mod tests {
         assert!(!shared(
             &telegram("-100123", None),
             &telegram("-100456", None)
+        ));
+        let slack = |url: &str| Destination::Slack { url: url.into() };
+        assert!(shared(
+            &slack("https://hooks.slack.com/services/A/B/C"),
+            &slack("  https://HOOKS.SLACK.COM:443/services/A/B/C ")
+        ));
+        assert!(!shared(
+            &slack("https://hooks.slack.com/services/A/B/C"),
+            &slack("https://hooks.slack.com/services/A/B/D")
         ));
         let discord = |url: &str| Destination::Discord { url: url.into() };
         let webhook = discord("https://discord.com/api/webhooks/1/tok");
