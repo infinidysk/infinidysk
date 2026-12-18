@@ -15,6 +15,7 @@
 //!   the exact key before the caller retries.
 //! - [`Bucket::write_marker`] and [`Bucket::check_marker`] keep the destination marker.
 //! - [`Bucket::probe`] is the connection test.
+//! - [`Runtime`] decides when the bucket may be used and publishes a [`Session`] for it.
 //!
 //! [`Lane::Playback`] fails fast for reads under a player; [`Lane::Background`] waits
 //! longer and retries more for uploads and checks. Both share one connection pool.
@@ -33,6 +34,7 @@ pub mod api;
 pub(crate) mod copy;
 pub mod format;
 mod probe;
+mod runtime;
 mod transport;
 
 #[cfg(test)]
@@ -40,12 +42,13 @@ mod tests;
 
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::config::Par2Bucket;
 
 pub(crate) use probe::Probe;
+pub(crate) use runtime::{Experiments, Runtime, Session};
 pub(crate) use transport::Bucket;
 
 /// The experiment that shows the bucket settings and allows bucket traffic; its entry is
@@ -84,7 +87,7 @@ impl Lane {
 }
 
 /// How [`Bucket::store`] avoids replacing an object; the connection test picks it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WriteMode {
     /// One `PUT` with `If-None-Match: *`.

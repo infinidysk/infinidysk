@@ -78,16 +78,25 @@ pub struct Repairs {
     /// Held by tests to stop the worker before its next cancellation poll.
     #[cfg(test)]
     poll_gate: tokio::sync::Mutex<()>,
+    /// The bucket connection; does nothing without the `par2-bucket` experiment.
+    bucket: Arc<bucket::Runtime>,
 }
 
 /// Install once per client; publishers must retain this same service/store owner.
 pub fn install(client: &Client, db: Db, path: PathBuf) -> Arc<Repairs> {
+    let lifecycle = Arc::new(tokio::sync::Mutex::new(None));
+    let bucket = Arc::new(bucket::Runtime::new(
+        db.clone(),
+        Arc::clone(&lifecycle),
+        Arc::new(bucket::Bucket::connect),
+        bucket::Experiments::current(),
+    ));
     let repairs = Arc::new(Repairs {
         db,
         path,
         store: Mutex::new(None),
         readers: Arc::new(Semaphore::new(READERS)),
-        lifecycle: Arc::new(tokio::sync::Mutex::new(None)),
+        lifecycle,
         known: Mutex::new(Known {
             filter: None,
             bits: known::MIN_BITS,
@@ -102,6 +111,7 @@ pub fn install(client: &Client, db: Db, path: PathBuf) -> Arc<Repairs> {
         blocked: Mutex::new(HashMap::new()),
         #[cfg(test)]
         poll_gate: tokio::sync::Mutex::new(()),
+        bucket,
     });
     client.set_repairs(Box::new({
         let repairs = Arc::clone(&repairs);
@@ -128,6 +138,25 @@ fn same_body(a: &Patch, b: &Patch) -> bool {
 }
 
 impl Repairs {
+    /// The current bucket session; `None` while the bucket may not be used.
+    #[expect(dead_code, reason = "bucket workers of #2236 land later")]
+    pub(crate) fn bucket_session(&self) -> Option<Arc<bucket::Session>> {
+        self.bucket.session()
+    }
+
+    /// Wakes when [`Self::bucket_session`] changes.
+    #[expect(dead_code, reason = "bucket workers of #2236 land later")]
+    pub(crate) fn bucket_changes(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<Arc<bucket::Session>>> {
+        self.bucket.changes()
+    }
+
+    /// Activation, pause and status of the bucket.
+    pub(crate) const fn bucket(&self) -> &Arc<bucket::Runtime> {
+        &self.bucket
+    }
+
     pub async fn used_bytes(self: &Arc<Self>) -> anyhow::Result<u64> {
         let repairs = Arc::clone(self);
         tokio::task::spawn_blocking(move || {

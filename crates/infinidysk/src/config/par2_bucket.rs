@@ -81,11 +81,8 @@ pub(crate) struct Destination {
 }
 
 impl Par2Bucket {
-    /// Whether recovery data is saved: only while the bucket is on.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "recovery collection of #2236 lands later")
-    )]
+    /// Whether recovery data is saved: only while the bucket is on. Collection also needs
+    /// the `par2-repair` experiment; the bucket session combines both.
     pub(crate) const fn saves_recovery(&self) -> bool {
         self.enabled && self.save_recovery
     }

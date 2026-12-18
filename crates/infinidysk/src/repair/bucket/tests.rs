@@ -21,6 +21,7 @@ use super::transport::Put;
 use super::*;
 use crate::config::{Par2Bucket, Secret};
 
+mod activation;
 mod copy;
 
 const BUCKET: &str = "repairs";

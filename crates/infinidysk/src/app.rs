@@ -390,8 +390,9 @@ pub struct DatabaseUnreachable(String);
 /// 11. The task that saves read times, then metrics.
 /// 12. The counter of C# STRM key uses, `WebDAV`, the live settings, the admin account,
 ///     the SAB API, the Arr client.
-/// 13. Cleanup, the library, repairs (an experiment), backups, maintenance, Arr
-///     discovery, the update check, the PostgreSQL migration worker.
+/// 13. Cleanup, the library, repairs (an experiment), the repair bucket connection (an
+///     experiment; it does not wait for the bucket), backups, maintenance, Arr discovery,
+///     the update check, the PostgreSQL migration worker.
 /// 14. The admin API and the routes, then the HTTP server.
 ///
 /// # Stop order
@@ -724,6 +725,10 @@ pub async fn serve_with(
     } else {
         None
     };
+    // Rereads the bound bucket marker in the background; independent of `par2-repair`.
+    repairs
+        .bucket()
+        .start(&settings.par2_bucket, cancel.clone());
     let restart = Arc::new(AtomicBool::new(false));
     let backups = Arc::new(
         crate::backup::Backups::new(crate::backup::Parts {
