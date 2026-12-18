@@ -671,6 +671,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 | Generate key | `KeyRound` | Error | `CircleAlert` |
 | Test connection | `PlugZap` | Pending | `Loader2` (spinning) |
 | Speed test | `Gauge` | Drag handle | `GripVertical` |
+| Mark all as seen | `CheckCheck` | | |
 
 ### Provider priority editor
 

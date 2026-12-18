@@ -99,12 +99,14 @@ pub struct HistoryQuery<'a> {
     pub status: Option<JobStatus>,
     /// Leaves out jobs stored as failed that were created before this (Unix ms).
     pub failed_since: Option<i64>,
+    /// Only show stored completions newer than this finish time (Unix ms).
+    pub completed_after: Option<i64>,
     pub offset: usize,
     /// `None` means all.
     pub limit: Option<usize>,
 }
 
-/// `FROM … WHERE …` of [`Db::history_page`], then `$extra`; binds `$1`-`$4`.
+/// `FROM … WHERE …` of [`Db::history_page`], then `$extra`; binds `$1`-`$5`.
 macro_rules! history_filter {
     ($extra:literal) => {
         concat!(
@@ -114,7 +116,8 @@ macro_rules! history_filter {
                   OR h.file_name_folded LIKE $2 ESCAPE '\\') \
              AND ($3 IS NULL \
                   OR (CASE WHEN h.status = 1 AND i.id IS NOT NULL THEN 1 ELSE 2 END) = $3) \
-             AND ($4 IS NULL OR h.created_at >= $4 OR h.status <> 2)",
+             AND ($4 IS NULL OR h.created_at >= $4 OR h.status <> 2) \
+             AND ($5 IS NULL OR h.created_at > $5 OR h.status <> 1)",
             $extra
         )
     };
@@ -262,11 +265,12 @@ impl Db {
             let mut rows: Vec<HistoryListRow> = Vec::with_capacity(ids.len());
             on!(self, pool => for id in ids {
                 rows.extend(
-                    sqlx::query_as(select!(" AND h.id = $5"))
+                    sqlx::query_as(select!(" AND h.id = $6"))
                         .bind(q.category)
                         .bind(search.as_deref())
                         .bind(status)
                         .bind(q.failed_since)
+                        .bind(q.completed_after)
                         .bind(id.0)
                         .fetch_optional(pool)
                         .await?,
@@ -279,7 +283,7 @@ impl Db {
             let rows = rows.into_iter().skip(q.offset).take(limit).collect();
             (rows, total)
         } else {
-            let page = select!(" ORDER BY h.created_at DESC, h.id LIMIT $5 OFFSET $6");
+            let page = select!(" ORDER BY h.created_at DESC, h.id LIMIT $6 OFFSET $7");
             let count = concat!("SELECT COUNT(*) ", history_filter!(""));
             let (rows, total): (Vec<HistoryListRow>, i64) = on!(self, pool => {
                 let rows = sqlx::query_as(page)
@@ -287,6 +291,7 @@ impl Db {
                     .bind(search.as_deref())
                     .bind(status)
                     .bind(q.failed_since)
+                    .bind(q.completed_after)
                     .bind(i64::try_from(limit).unwrap_or(i64::MAX))
                     .bind(i64::try_from(q.offset).unwrap_or(i64::MAX))
                     .fetch_all(pool)
@@ -296,6 +301,7 @@ impl Db {
                     .bind(search.as_deref())
                     .bind(status)
                     .bind(q.failed_since)
+                    .bind(q.completed_after)
                     .fetch_one(pool)
                     .await?;
                 (rows, total)

@@ -32,6 +32,8 @@ pub(super) struct HistoryFilter {
     status: Option<HistoryStatus>,
     /// Hides old stored failures without deleting them; missing-folder completed jobs still match `status=failed` at any age but return `completed`.
     failed_max_age_ms: Option<u64>,
+    /// Hide stored completions at or before this finish time (Unix milliseconds).
+    completed_after_ms: Option<i64>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -67,6 +69,7 @@ pub(super) async fn get_history(
         failed_since: filter.failed_max_age_ms.map(|age| {
             infinidysk_db::now_ms().saturating_sub(i64::try_from(age).unwrap_or(i64::MAX))
         }),
+        completed_after: filter.completed_after_ms,
         offset: page.offset.unwrap_or(0),
         limit: Some(page.limit.unwrap_or(DEFAULT_PAGE).min(MAX_PAGE)),
         ..HistoryQuery::default()
