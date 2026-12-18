@@ -2,15 +2,17 @@
 
 pub mod api;
 pub mod bucket;
+mod known;
 mod publish;
 mod storage;
 mod worker;
 pub use publish::Publisher;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use infinidysk_core::repair::Patch;
 use infinidysk_db::Db;
@@ -18,9 +20,27 @@ use infinidysk_nntp::{Body, Client, Error, RepairKey, patch::Store};
 use tokio::sync::{Notify, Semaphore};
 
 const READERS: usize = 32;
+/// Message IDs per catalog page while the negative lookup is rebuilt.
+const PAGE: usize = if cfg!(test) {
+    2
+} else {
+    infinidysk_db::repair_bucket::MAX_MESSAGE_ID_PAGE
+};
+/// Shortest wait between the end of one rebuild and the start of the next. A rebuild also
+/// waits as long as the last one took, so catalog scans use at most half the time.
+const REBUILD_GAP: Duration = Duration::from_secs(1);
 
-/// Message IDs with a stored repair, as of one repair epoch.
-type Known = Option<(u64, Arc<HashSet<String>>)>;
+/// The negative lookup for message IDs with a stored repair. At most one filter lives
+/// here, at most `known::MAX_BITS` bits, plus one page of IDs while a rebuild runs.
+struct Known {
+    /// Every stored message ID as of this repair epoch, inserted while it was current.
+    filter: Option<(u64, Arc<known::Filter>)>,
+    /// Size the next rebuild starts with, so it does not grow from scratch again.
+    bits: usize,
+    /// No rebuild starts before this time, so failing or stale rebuilds cannot scan
+    /// the catalog on every read.
+    retry_at: Option<Instant>,
+}
 
 /// Repair storage blocks a job for now. Never a verdict: the worker defers the claim,
 /// refunds its attempt and retries with backoff.
@@ -44,6 +64,9 @@ pub struct Repairs {
     lifecycle: Arc<tokio::sync::Mutex<Option<infinidysk_db::repair_jobs::Claim>>>,
     known: Mutex<Known>,
     refresh: Arc<tokio::sync::Mutex<()>>,
+    /// Catalog scans started, so tests can prove reads do not rescan.
+    #[cfg(test)]
+    scans: std::sync::atomic::AtomicUsize,
     /// Set when repair cleanup or eviction paused to protect an unreadable rollback database.
     cleanup_pause: Mutex<Option<storage::CleanupPause>>,
     /// Set when an operator retires a rollback database so cleanup runs promptly.
@@ -64,8 +87,14 @@ pub fn install(client: &Client, db: Db, path: PathBuf) -> Arc<Repairs> {
         store: Mutex::new(None),
         readers: Arc::new(Semaphore::new(READERS)),
         lifecycle: Arc::new(tokio::sync::Mutex::new(None)),
-        known: Mutex::new(None),
+        known: Mutex::new(Known {
+            filter: None,
+            bits: known::MIN_BITS,
+            retry_at: None,
+        }),
         refresh: Arc::new(tokio::sync::Mutex::new(())),
+        #[cfg(test)]
+        scans: std::sync::atomic::AtomicUsize::new(0),
         cleanup_pause: Mutex::new(None),
         cleanup_due: AtomicBool::new(false),
         cleanup_wake: Arc::new(Notify::new()),
@@ -165,24 +194,32 @@ impl Repairs {
 
     /// `Some(false)` is a known miss: no stored repair names `id` in the current epoch.
     fn cached(&self, id: &str) -> Option<bool> {
-        let (epoch, ids) = self
+        let (epoch, filter) = self
             .known
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .filter
             .clone()?;
         let _stable = self.db.repair_observation(epoch)?;
-        Some(ids.contains(id))
+        Some(filter.may_contain(id))
     }
 
     /// A missing article must not wait for a reader permit or a full catalog read.
     async fn stored(self: &Arc<Self>, id: &str) -> Result<bool, Error> {
         match self.cached(id) {
             Some(false) => return Ok(false),
-            // The set can name a repair that is no longer eligible; ask SQL before a permit.
+            // The filter can name a repair that is no longer eligible, or match by chance;
+            // ask SQL before a permit.
             Some(true) => {}
-            // One background task rebuilds the set; this read asks for its own ID only.
+            // One background task rebuilds the filter; this read asks for its own ID only.
             None => {
-                if let Ok(refresh) = Arc::clone(&self.refresh).try_lock_owned() {
+                let due = self
+                    .known
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .retry_at
+                    .is_none_or(|at| Instant::now() >= at);
+                if due && let Ok(refresh) = Arc::clone(&self.refresh).try_lock_owned() {
                     let repairs = Arc::clone(self);
                     tokio::spawn(async move {
                         let _refresh = refresh;
@@ -195,25 +232,68 @@ impl Repairs {
     }
 
     async fn refresh_known(&self) {
-        // Read the epoch first: a later publication or eviction makes this set stale.
+        // Read the epoch first: a later publication or eviction makes this filter stale.
         let epoch = self.db.repair_epoch();
-        let current = self
-            .known
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(|(known, _)| *known == epoch);
-        if current {
-            return;
-        }
-        match self.db.repair_message_ids().await {
-            Ok(ids) => {
-                let ids: HashSet<String> = ids.into_iter().collect();
-                *self.known.lock().unwrap_or_else(PoisonError::into_inner) =
-                    Some((epoch, Arc::new(ids)));
+        let bits = {
+            let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+            if known.filter.as_ref().is_some_and(|(at, _)| *at == epoch) {
+                return;
             }
-            // Reads keep asking per ID until a later refresh succeeds.
-            Err(error) => tracing::debug!(reason = %error, "repair catalog could not be cached"),
+            // A stale filter answers nothing; free it before the next one is allocated.
+            known.filter = None;
+            known.bits
+        };
+        #[cfg(test)]
+        self.scans.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
+        // `None` after a publication or eviction during the scan: reads ask SQL until the
+        // next rebuild.
+        let filter = self.scan_known(epoch, bits).await.unwrap_or_else(|error| {
+            // Reads keep asking per ID until a later rebuild succeeds.
+            tracing::debug!(reason = %error, "repair catalog could not be cached");
+            None
+        });
+        let retry_at = Instant::now() + started.elapsed().max(REBUILD_GAP);
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        known.retry_at = Some(retry_at);
+        // `cached` still compares the epoch, so a publication after the last page only
+        // makes this filter unused.
+        if let Some(filter) = filter {
+            known.bits = filter.bits();
+            known.filter = Some((epoch, Arc::new(filter)));
+        }
+    }
+
+    /// Pages through every stored message ID. `None` when the epoch moved on, so the
+    /// pages could have missed a published ID.
+    async fn scan_known(
+        &self,
+        epoch: u64,
+        bits: usize,
+    ) -> Result<Option<known::Filter>, infinidysk_db::Error> {
+        let mut filter = known::Filter::new(bits);
+        let mut after: Option<String> = None;
+        loop {
+            let mut page = self
+                .db
+                .repair_message_id_page(after.as_deref(), PAGE)
+                .await?;
+            if self.db.repair_epoch() != epoch {
+                return Ok(None);
+            }
+            let Some(last) = page.pop() else {
+                return Ok(Some(filter));
+            };
+            for id in page.iter().chain([&last]) {
+                filter.insert(id);
+            }
+            if filter.overfull() {
+                // Hashes depend on the size, so a larger filter starts over.
+                filter.grow();
+                after = None;
+            } else {
+                after = Some(last);
+            }
         }
     }
 

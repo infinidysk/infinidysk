@@ -3900,3 +3900,122 @@ fn file_meta_heap_bytes_includes_multipart_and_sliced_container_capacities() {
         16 * size_of::<Slice>() + 32 * size_of::<FilePart>() + part_inner
     );
 }
+
+/// Publishes a repair for each of `ids` beside the fixture's, at distinct offsets from `base`.
+async fn publish_ids(f: &Fixture, base: u64, ids: &[&str]) {
+    let patches: Vec<Patch> = (0u64..)
+        .zip(ids)
+        .map(|(n, id)| {
+            let mut patch = f.patch.clone();
+            patch.id = PatchId::new();
+            patch.source.message_id = Some((*id).into());
+            let start = base + n * 1000;
+            patch.source.range = ByteRange {
+                start,
+                end: start + DATA.len() as u64,
+            };
+            patch
+        })
+        .collect();
+    assert!(
+        f.db.publish_patches((), &f.source, &patches)
+            .await
+            .expect("publish")
+    );
+}
+
+/// Waits until the background rebuild a read started has made `id` known.
+async fn known_after_rebuild(repairs: &Repairs, id: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while repairs.cached(id).is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the negative lookup is rebuilt");
+}
+
+fn set_retry_at(repairs: &Repairs, at: Option<Instant>) {
+    repairs.known.lock().unwrap().retry_at = at;
+}
+
+#[tokio::test]
+async fn the_negative_lookup_pages_and_grows_without_missing_a_stored_repair() {
+    let f = Fixture::new().await;
+    f.publish().await;
+    let ids = [
+        "0@loopback",
+        "1@loopback",
+        "2@loopback",
+        "3@loopback",
+        "4@loopback",
+    ];
+    publish_ids(&f, 100_000, &ids).await;
+    let client = Client::new([]);
+    let repairs = install(&client, f.db.clone(), f.root.join("repairs"));
+    assert!(!repairs.stored("unrelated@loopback").await.unwrap());
+    known_after_rebuild(&repairs, "repair@loopback").await;
+    // Six IDs span three pages and overfill the first filter, so the scan restarts larger.
+    const { assert!(PAGE < 6 && 6 * 16 > known::MIN_BITS) };
+    for id in ids.iter().chain(&["repair@loopback"]) {
+        assert_eq!(repairs.cached(id), Some(true), "{id}");
+    }
+    assert!(repairs.known.lock().unwrap().bits > known::MIN_BITS);
+    assert_eq!(repairs.scans.load(Ordering::Relaxed), 1);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn stale_and_failed_rebuilds_ask_sql_and_never_rescan_on_every_read() {
+    let f = Fixture::new().await;
+    f.publish().await;
+    let client = Client::new([]);
+    let repairs = install(&client, f.db.clone(), f.root.join("repairs"));
+    assert!(!repairs.stored("unrelated@loopback").await.unwrap());
+    known_after_rebuild(&repairs, "repair@loopback").await;
+    let scans = || repairs.scans.load(Ordering::Relaxed);
+    assert_eq!(scans(), 1);
+
+    // A publication retires the filter, and a scan that began before it is discarded.
+    let epoch = f.db.repair_epoch();
+    publish_ids(&f, 100_000, &["late@loopback"]).await;
+    assert_eq!(repairs.cached("late@loopback"), None);
+    assert!(
+        repairs
+            .scan_known(epoch, known::MIN_BITS)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Until the next rebuild is due, reads ask SQL for their own ID and start no scan.
+    set_retry_at(&repairs, Some(Instant::now() + Duration::from_secs(3600)));
+    for _ in 0..10 {
+        assert!(repairs.stored("late@loopback").await.unwrap());
+        assert!(!repairs.stored("unrelated@loopback").await.unwrap());
+    }
+    tokio::task::yield_now().await;
+    assert_eq!(scans(), 1);
+    set_retry_at(&repairs, None);
+    assert!(repairs.stored("late@loopback").await.unwrap());
+    known_after_rebuild(&repairs, "late@loopback").await;
+    assert_eq!(repairs.cached("late@loopback"), Some(true));
+    assert_eq!(scans(), 2);
+
+    // A failed rebuild leaves no filter, so no read can see a false miss, and the
+    // reads that fail with it start no further scan.
+    publish_ids(&f, 200_000, &["last@loopback"]).await;
+    set_retry_at(&repairs, None);
+    f.db.close().await;
+    assert!(repairs.stored("last@loopback").await.is_err());
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while repairs.known.lock().unwrap().retry_at.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the rebuild fails");
+    assert_eq!(repairs.cached("last@loopback"), None);
+    assert!(repairs.stored("last@loopback").await.is_err());
+    assert_eq!(scans(), 3);
+    f.close().await;
+}
