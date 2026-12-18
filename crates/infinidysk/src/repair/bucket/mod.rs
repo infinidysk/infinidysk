@@ -16,6 +16,8 @@
 //! - [`Bucket::write_marker`] and [`Bucket::check_marker`] keep the destination marker.
 //! - [`Bucket::probe`] is the connection test.
 //! - [`Runtime`] decides when the bucket may be used and publishes a [`Session`] for it.
+//! - [`read::Reads`] reads confirmed repair copies back for readers, below the shared
+//!   repair lookup; [`read::fetch_patch`] is the same verified read for background work.
 //!
 //! [`Lane::Playback`] fails fast for reads under a player; [`Lane::Background`] waits
 //! longer and retries more for uploads and checks. Both share one connection pool.
@@ -27,6 +29,7 @@ pub mod api;
 pub(crate) mod copy;
 pub mod format;
 mod probe;
+pub(crate) mod read;
 mod runtime;
 mod transport;
 

@@ -21,7 +21,7 @@ httpdate.workspace = true
 infinidysk-allocator.workspace = true
 infinidysk-arr.workspace = true
 infinidysk-core.workspace = true
-futures-util.workspace = true
+futures-util = { workspace = true, features = ["std"] }
 infinidysk-db.workspace = true
 infinidysk-health.workspace = true
 infinidysk-import.workspace = true

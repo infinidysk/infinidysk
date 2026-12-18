@@ -1114,7 +1114,7 @@ impl Fixture {
         Self::seed(false).await
     }
 
-    async fn seed(omitted: bool) -> Self {
+    pub(super) async fn seed(omitted: bool) -> Self {
         let root = std::env::temp_dir().join(format!("infinidysk-repair-read-{}", ItemId::new()));
         std::fs::create_dir(&root).expect("parent");
         let scratch = Scratch(root.clone());

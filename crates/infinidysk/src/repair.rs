@@ -82,6 +82,8 @@ pub struct Repairs {
     poll_gate: tokio::sync::Mutex<()>,
     /// The bucket connection; does nothing without the `par2-bucket` experiment.
     bucket: Arc<bucket::Runtime>,
+    /// Bucket reads of the current binding revision; none while the bucket cannot be read.
+    bucket_reads: Mutex<Option<Arc<bucket::read::Reads>>>,
 }
 
 /// Install once per client; publishers must retain this same service/store owner.
@@ -115,6 +117,7 @@ pub fn install(client: &Client, db: Db, path: PathBuf) -> Arc<Repairs> {
         #[cfg(test)]
         poll_gate: tokio::sync::Mutex::new(()),
         bucket,
+        bucket_reads: Mutex::new(None),
     });
     client.set_repairs(Box::new({
         let repairs = Arc::clone(&repairs);
@@ -221,6 +224,73 @@ impl Repairs {
             *opened = Some(Store::open(&self.path, u64::MAX)?);
         }
         opened.as_ref().expect("opened above").limited(capacity)
+    }
+
+    /// Attaches the bucket reads of the current binding revision, or `None` while the
+    /// bucket cannot be read. Cancelling a replaced value's token is the caller's job.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "bucket activation of #2236 lands later")
+    )]
+    pub(crate) fn set_bucket_reads(&self, reads: Option<Arc<bucket::read::Reads>>) {
+        *self
+            .bucket_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = reads;
+    }
+
+    /// After every local copy failed: the bucket copies of the same candidates. A copy
+    /// the bucket cannot answer for now gives [`Error::RepairUnavailable`], never the local
+    /// failure, so no caller takes an outage for a missing repair. Holds no local permit.
+    async fn read_bucket(
+        &self,
+        patches: Vec<Patch>,
+        local: Error,
+    ) -> Result<(Body, Patch, Arc<bucket::read::Reads>), Error> {
+        use bucket::read::Failure;
+        let deadline = tokio::time::Instant::now() + bucket::Lane::Playback.total();
+        let reads = self
+            .bucket_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut unavailable = false;
+        // Equivalent copies often name the same object: one answer serves them all.
+        let mut tried: Vec<(String, Failure)> = Vec::new();
+        for patch in patches {
+            let copy = self
+                .db
+                .patch_copy(patch.id)
+                .await
+                .map_err(|_| Error::Repair("repair catalog cannot be read"))?;
+            // A copy still on disk and not yet confirmed in the bucket is local only.
+            let Some(copy) = copy.filter(|copy| !copy.on_disk || copy.verified_at.is_some()) else {
+                continue;
+            };
+            let Some(reads) = &reads else {
+                unavailable = true;
+                continue;
+            };
+            let failure = match tried.iter().find(|(key, _)| *key == copy.object.key) {
+                Some((_, failure)) => {
+                    reads.record_loss(&self.db, &patch, *failure).await;
+                    *failure
+                }
+                None => match reads.read(&self.db, &patch, &copy, deadline).await {
+                    Ok(body) => return Ok((body, patch, Arc::clone(reads))),
+                    Err(failure) => {
+                        tried.push((copy.object.key, failure));
+                        failure
+                    }
+                },
+            };
+            unavailable |= !matches!(failure, Failure::Missing | Failure::Corrupt);
+        }
+        Err(if unavailable {
+            Error::RepairUnavailable
+        } else {
+            local
+        })
     }
 
     /// `Some(false)` is a known miss: no stored repair names `id` in the current epoch.
@@ -358,7 +428,8 @@ impl Repairs {
             return Err(Error::Repair("committed article identities conflict"));
         }
         let repairs = Arc::clone(self);
-        let (body, selected, _permit) = tokio::task::spawn_blocking(move || {
+        let equivalent = patches.clone();
+        let local = tokio::task::spawn_blocking(move || {
             // Keep admission inside the blocking task if its async caller is cancelled.
             let store = {
                 let mut opened = repairs
@@ -395,14 +466,29 @@ impl Repairs {
                     Err(_) => failure = Some(Error::Repair("stored article cannot be read")),
                 }
             }
+            // The reader permit is released here, before any bucket request.
             Err(failure.unwrap_or(Error::DamagedRepair(consumed)))
         })
         .await
-        .map_err(|_| Error::Repair("local reader stopped unexpectedly"))??;
+        .map_err(|_| Error::Repair("local reader stopped unexpectedly"))
+        .flatten();
+        let (body, selected, _permit, remote) = match local {
+            Ok((body, selected, permit)) => (body, selected, Some(permit), None),
+            Err(local) => {
+                let (body, selected, reads) = self.read_bucket(equivalent, local).await?;
+                (body, selected, None, Some(reads))
+            }
+        };
         // Ownership or NZB bytes may have changed while the file was read and hashed.
         let current = self.candidates(key).await?;
         if current.iter().any(|patch| !same_body(patch, &selected)) {
             return Err(Error::Repair("committed article identities changed"));
+        }
+        // Bucket bytes are delivered only while the revision that read them is current.
+        if let Some(reads) = remote
+            && !reads.current(&self.db).await
+        {
+            return Err(Error::RepairUnavailable);
         }
         // Every current copy has the selected body, so a replaced copy still serves it.
         // Revocation of every copy still reports a miss.

@@ -23,6 +23,7 @@ use crate::config::{Par2Bucket, Secret};
 
 mod activation;
 mod copy;
+mod read;
 
 const BUCKET: &str = "repairs";
 
