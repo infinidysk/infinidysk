@@ -1493,6 +1493,59 @@ async fn settings_patch_preserves_omissions_and_rejects_stale_writes() {
     server.await.unwrap().unwrap();
 }
 
+/// The pipeline auto-tune is retired: a request from an old client finds no route, so it
+/// cannot start a sweep or save a depth. Stopping tests and a restart keep a saved depth.
+#[tokio::test]
+async fn an_old_auto_tune_request_changes_no_saved_depth() {
+    const P1: &str = "0190f6c4-0000-7000-8000-0000000000f1";
+    let path = std::env::temp_dir().join(format!("infinidysk-app-{}.sqlite", ItemId::new()));
+    let (addr, cancel, server, _) = launch_at(path.clone(), None, [], false).await;
+    let get = async |addr| -> Value {
+        let (code, body) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+        assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let first = get(addr).await;
+    // Enabled, so the old tuner would have picked it. Port 1 refuses on loopback.
+    let provider = json!({"id": P1, "name": "p1", "hostname": "127.0.0.1", "port": 1,
+        "enabled": true, "pipeline_depth": 7});
+    let body = json!({"revision": first["revision"], "changes": {"providers": [provider]}});
+    let (code, body) = send(
+        addr,
+        &admin_request("PATCH", "/api/v1/settings", &body.to_string()),
+    )
+    .await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let saved = get(addr).await;
+    assert_eq!(saved["settings"]["providers"][0]["pipeline_depth"], 7);
+
+    // No admin route matches, so it falls through like any unknown path; nothing starts.
+    let tune = admin_request("POST", "/api/v1/providers/tune-pipeline", "");
+    let code = status(addr, &tune).await;
+    assert!(code.contains(" 4"), "{code}");
+    let (code, body) = send(addr, &admin_request("GET", "/api/v1/provider-tests", "")).await;
+    assert_eq!(code, "HTTP/1.1 200 OK");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["job"],
+        Value::Null
+    );
+    let stop = admin_request("DELETE", "/api/v1/provider-tests", "");
+    assert_eq!(status(addr, &stop).await, "HTTP/1.1 204 No Content");
+    let spec = "GET /api/v1/openapi.json HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let spec: Value = serde_json::from_str(&send(addr, spec).await.1).unwrap();
+    assert!(spec["paths"]["/api/v1/providers/{id}/speed-test"].is_object());
+    assert!(spec["paths"]["/api/v1/providers/tune-pipeline"].is_null());
+    assert_eq!(get(addr).await["revision"], saved["revision"]);
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+
+    let (addr, cancel, server, _) = launch_at(path, None, [], false).await;
+    let restarted = get(addr).await;
+    assert_eq!(restarted["settings"]["providers"][0]["pipeline_depth"], 7);
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn serves_every_api_on_one_port_and_applies_settings_live() {
     let (addr, cancel, server, database_url) = start().await;

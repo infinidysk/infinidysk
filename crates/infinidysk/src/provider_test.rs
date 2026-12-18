@@ -1,5 +1,6 @@
-//! Provider speed tests and pipeline auto-tuning. Both download a public test NZB from
-//! one provider while nothing else uses the providers, and stop when playback starts.
+//! Provider speed tests. A test downloads a public test NZB from one provider while
+//! nothing else uses the providers, and stops when playback starts. It records the speed
+//! it measured and never changes the settings.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -35,23 +36,10 @@ const DRAIN: Duration = Duration::from_secs(10);
 /// slow ones.
 const SPEED_WARMUP: Duration = Duration::from_secs(5);
 const SPEED_WINDOW: Duration = Duration::from_secs(20);
-const DEPTHS: [usize; 4] = [1, 4, 8, 16];
-const TUNE_CONNECTIONS: usize = 4;
-const TUNE_WARMUP: Duration = Duration::from_secs(3);
-const TUNE_WINDOW: Duration = Duration::from_secs(10);
-/// A deeper pipeline must beat depth 1 by this much to be picked.
-const TUNE_GAIN: f64 = 1.10;
 /// Config key of the latest speed per provider; not part of [`config::Settings`], so
 /// recording one never rebuilds the provider pools.
 const SPEEDS_KEY: &str = "provider_speeds";
 const MB: f64 = 1_000_000.0;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Kind {
-    Speed,
-    Tune,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -75,7 +63,6 @@ pub enum Route {
 #[derive(Clone, Serialize, ToSchema)]
 pub struct Job {
     id: Uuid,
-    kind: Kind,
     state: RunState,
     /// The route every provider in the job is tested on: the one in effect at the start.
     route: Route,
@@ -94,12 +81,6 @@ pub struct Run {
     connections: usize,
     /// Speed test progress and result.
     sample: Option<Sample>,
-    /// Auto-tune: one sample per pipeline depth tried, in order.
-    depths: Vec<Sample>,
-    current_depth: u8,
-    recommended_depth: Option<u8>,
-    /// Whether `recommended_depth` was saved.
-    applied: bool,
     error: Option<String>,
 }
 
@@ -264,7 +245,8 @@ fn lock(job: &Mutex<Job>) -> std::sync::MutexGuard<'_, Job> {
     job.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Starts a speed test of one saved provider, enabled or not, at its saved settings.
+/// Starts a speed test of one saved provider, enabled or not, at its saved settings. The
+/// test records the speed and changes no setting.
 #[utoipa::path(post, path = "/api/v1/providers/{id}/speed-test", tag = "settings",
     params(("id" = Uuid, Path)),
     responses((status = 202, body = Started), (status = 404, body = ApiError),
@@ -283,39 +265,7 @@ pub async fn post_speed_test(
         .find(|p| p.id == id)
         .cloned()
         .ok_or(Fail::NotFound)?;
-    start(&admin, Kind::Speed, vec![provider])
-}
-
-/// Measures pipeline depths 1, 4, 8 and 16 on every enabled provider in turn and saves
-/// each provider's best depth.
-#[utoipa::path(post, path = "/api/v1/providers/tune-pipeline", tag = "settings",
-    responses((status = 202, body = Started), (status = 400, body = ApiError),
-        (status = 409, body = ApiError, description = "A test is already running")))]
-pub async fn post_tune_pipeline(
-    State(admin): State<Arc<Admin>>,
-) -> Result<(StatusCode, Json<Started>), Fail> {
-    let providers: Vec<_> = admin
-        .config
-        .read()
-        .await
-        .settings()
-        .providers
-        .iter()
-        .filter(|p| p.enabled)
-        .cloned()
-        .collect();
-    if providers.is_empty() {
-        return Err(Fail::Bad("no provider is enabled".to_owned()));
-    }
-    if infinidysk_core::experiments()
-        .iter()
-        .any(|e| e.starts_with("pipe"))
-    {
-        return Err(Fail::Bad(
-            "a pipeline experiment overrides the depth; turn it off first".to_owned(),
-        ));
-    }
-    start(&admin, Kind::Tune, providers)
+    start(&admin, vec![provider])
 }
 
 /// The running or last test job and the latest speed of each provider.
@@ -325,7 +275,7 @@ pub async fn get_provider_tests(State(admin): State<Arc<Admin>>) -> Json<TestSta
     Json(admin.tests.status())
 }
 
-/// Stops the running test job; depths already saved stay.
+/// Stops the running test job.
 #[utoipa::path(delete, path = "/api/v1/provider-tests", tag = "settings",
     responses((status = 204)))]
 pub async fn delete_provider_tests(State(admin): State<Arc<Admin>>) -> StatusCode {
@@ -342,7 +292,6 @@ pub async fn delete_provider_tests(State(admin): State<Arc<Admin>>) -> StatusCod
 
 fn start(
     admin: &Arc<Admin>,
-    kind: Kind,
     providers: Vec<config::Provider>,
 ) -> Result<(StatusCode, Json<Started>), Fail> {
     let mut current = admin
@@ -362,7 +311,6 @@ fn start(
     let route = admin.live.route();
     let job = Arc::new(Mutex::new(Job {
         id,
-        kind,
         state: RunState::Running,
         route: if route.1.proxied() {
             Route::Socks5
@@ -380,15 +328,8 @@ fn start(
                 },
                 state: RunState::Pending,
                 phase: String::new(),
-                connections: match kind {
-                    Kind::Speed => p.max_connections.into(),
-                    Kind::Tune => TUNE_CONNECTIONS.min(p.max_connections.into()),
-                },
+                connections: p.max_connections.into(),
                 sample: None,
-                depths: Vec::new(),
-                current_depth: p.pipeline_depth,
-                recommended_depth: None,
-                applied: false,
                 error: None,
             })
             .collect(),
@@ -400,7 +341,6 @@ fn start(
     });
     drop(current);
     let test = Test {
-        kind,
         generation: route.0,
         proxy: route.1,
         cancel,
@@ -411,7 +351,6 @@ fn start(
 
 /// What a job tests, on which route, and what stops it.
 struct Test {
-    kind: Kind,
     /// [`Live::route`](crate::app::Live::route) generation when the job started.
     generation: u64,
     proxy: ProviderRoute,
@@ -425,7 +364,6 @@ async fn run(
     providers: Vec<config::Provider>,
 ) {
     let Test {
-        kind,
         generation,
         ref proxy,
         ref cancel,
@@ -491,18 +429,12 @@ async fn run(
         } {
             Err(stop) => Err(stop),
             Ok(lease) => {
-                let progress = |sample: Sample| {
-                    edit(index, &|r| match kind {
-                        Kind::Speed => r.sample = Some(sample),
-                        Kind::Tune => match r.depths.last_mut() {
-                            Some(last) if last.depth == sample.depth => *last = sample,
-                            _ => r.depths.push(sample),
-                        },
-                    });
-                };
-                let phase = |text: String| edit(index, &|r| r.phase.clone_from(&text));
+                let progress = |sample: Sample| edit(index, &|r| r.sample = Some(sample));
+                edit(index, &|r| {
+                    "measuring download speed".clone_into(&mut r.phase);
+                });
                 let quota = admin.live.quotas().usage(provider.id);
-                let measured = measure(kind, provider, proxy, &quota, &ids, &progress, &phase);
+                let measured = measure(provider, proxy, &quota, &ids, &progress);
                 tokio::select! {
                     biased;
                     reason = test_cancelled(cancel, &mut routes, generation) => Err(Stop::Cancelled(reason)),
@@ -512,7 +444,7 @@ async fn run(
             }
         };
         let outcome = match result {
-            Ok(Measured::Speed(sample)) => {
+            Ok(sample) => {
                 let route = lock(&job).route;
                 admin
                     .tests
@@ -520,19 +452,6 @@ async fn run(
                     .await;
                 Ok(())
             }
-            Ok(Measured::Depth(depth)) => {
-                edit(index, &|r| r.recommended_depth = Some(depth));
-                match save_depth(&admin, provider, depth, generation).await {
-                    Ok(()) => {
-                        edit(index, &|r| r.applied = true);
-                        Ok(())
-                    }
-                    Err(stop) => Err(stop),
-                }
-            }
-            Ok(Measured::Inconclusive) => Err(Stop::Failed(
-                "no depth could be measured; nothing was saved".to_owned(),
-            )),
             Err(stop) => Err(stop),
         };
         let name = lock(&job).providers[index].name.clone();
@@ -566,12 +485,6 @@ enum Stop {
     Cancelled(&'static str),
 }
 
-enum Measured {
-    Speed(Sample),
-    Depth(u8),
-    Inconclusive,
-}
-
 async fn test_cancelled(
     cancel: &CancellationToken,
     routes: &mut watch::Receiver<u64>,
@@ -590,50 +503,19 @@ async fn route_changed(routes: &mut watch::Receiver<u64>, generation: u64) {
     }
 }
 
+/// Measures `provider` at its saved connections and pipeline depth.
 async fn measure(
-    kind: Kind,
     provider: &config::Provider,
     proxy: &ProviderRoute,
     quota: &Arc<Usage>,
     ids: &[String],
     progress: &(dyn Fn(Sample) + Sync),
-    phase: &(dyn Fn(String) + Sync),
-) -> Result<Measured, String> {
+) -> Result<Sample, String> {
     let endpoint = app::endpoint(provider, proxy).map_err(|e| e.to_string())?;
     let connections = usize::from(provider.max_connections);
-    match kind {
-        Kind::Speed => {
-            phase("measuring download speed".to_owned());
-            let depth = provider.pipeline_depth.into();
-            let timing = (0, SPEED_WARMUP, SPEED_WINDOW);
-            sample(endpoint, quota, connections, depth, ids, timing, progress)
-                .await
-                .map(Measured::Speed)
-        }
-        Kind::Tune => {
-            let mut samples = Vec::with_capacity(DEPTHS.len());
-            for (i, depth) in DEPTHS.into_iter().enumerate() {
-                phase(format!("testing pipeline depth {depth}"));
-                let connections = TUNE_CONNECTIONS.min(connections);
-                // Each depth starts on other articles than the last.
-                let timing = (i * ids.len() / DEPTHS.len(), TUNE_WARMUP, TUNE_WINDOW);
-                let sample = sample(
-                    endpoint.clone(),
-                    quota,
-                    connections,
-                    depth,
-                    ids,
-                    timing,
-                    progress,
-                )
-                .await?;
-                samples.push(sample);
-            }
-            Ok(best_depth(&samples)
-                .and_then(|d| u8::try_from(d).ok())
-                .map_or(Measured::Inconclusive, Measured::Depth))
-        }
-    }
+    let depth = provider.pipeline_depth.into();
+    let timing = (SPEED_WARMUP, SPEED_WINDOW);
+    sample(endpoint, quota, connections, depth, ids, timing, progress).await
 }
 
 /// Ends every test connection when the sample stops, finished or not.
@@ -666,7 +548,7 @@ impl Reading {
     }
 }
 
-/// Downloads `ids` round and round from `offset` through a pool of its own, with
+/// Downloads `ids` round and round through a pool of its own, with
 /// `connections × depth` requests in flight, for `warmup` then `window`. Rates the NNTP
 /// bytes its own connections read between two readings, so yEnc framing and the article
 /// the window cuts off count, and TLS overhead does not. Those bytes count against
@@ -679,7 +561,7 @@ async fn sample(
     connections: usize,
     depth: usize,
     ids: &[String],
-    (offset, warmup, window): (usize, Duration, Duration),
+    (warmup, window): (Duration, Duration),
     progress: &(dyn Fn(Sample) + Sync),
 ) -> Result<Sample, String> {
     let config = PoolConfig {
@@ -701,7 +583,7 @@ async fn sample(
     }
     pool.prewarm(connections).await;
     let in_flight = connections * depth;
-    let mut ids = ids.iter().cycle().skip(offset);
+    let mut ids = ids.iter().cycle();
     let mut fetches = FuturesUnordered::new();
     // Nothing is requested before the first poll below, so `opened` holds no article bytes.
     fetches.extend(ids.by_ref().take(in_flight).map(|id| pool.body(id)));
@@ -797,109 +679,12 @@ fn rate(bytes: u64, elapsed: Duration) -> f64 {
     }
 }
 
-/// The fastest depth at least [`TUNE_GAIN`] times faster than depth 1, else 1; lower
-/// depths win ties. `None` without a depth 1 measurement.
-fn best_depth(samples: &[Sample]) -> Option<usize> {
-    let base = samples
-        .iter()
-        .find(|s| s.depth == 1)
-        .map(|s| s.mb_per_s)
-        .filter(|&r| r > 0.0)?;
-    let mut sorted = samples.to_vec();
-    sorted.sort_by_key(|s| s.depth);
-    Some(
-        sorted
-            .iter()
-            .filter(|s| s.mb_per_s >= base * TUNE_GAIN)
-            .fold((1, base), |best, s| {
-                if s.mb_per_s > best.1 {
-                    (s.depth, s.mb_per_s)
-                } else {
-                    best
-                }
-            })
-            .0,
-    )
-}
-
-/// Saves `depth` for `provider` unless its connection settings or the route to it
-/// changed meanwhile. `generation` is the route's when the test started. A route
-/// change cancels the test, as it does while measuring.
-async fn save_depth(
-    admin: &Admin,
-    provider: &config::Provider,
-    depth: u8,
-    generation: u64,
-) -> Result<(), Stop> {
-    let mut store = admin.config.write().await;
-    // Saves apply under this lock, so a route change since the start has counted.
-    if admin.live.route().0 != generation {
-        return Err(Stop::Cancelled("the provider proxy changed"));
-    }
-    let mut next = store.settings().clone();
-    let Some(target) = next.providers.iter_mut().find(|p| p.id == provider.id) else {
-        return Err(Stop::Failed(
-            "the provider was removed during the test".to_owned(),
-        ));
-    };
-    if (
-        &target.hostname,
-        target.port,
-        target.tls,
-        &target.username,
-        target.max_connections,
-    ) != (
-        &provider.hostname,
-        provider.port,
-        provider.tls,
-        &provider.username,
-        provider.max_connections,
-    ) {
-        return Err(Stop::Failed(
-            "the provider was edited during the test; nothing was saved".to_owned(),
-        ));
-    }
-    if target.pipeline_depth == depth {
-        return Ok(());
-    }
-    target.pipeline_depth = depth;
-    store
-        .save(next)
-        .await
-        .map_err(|e| Stop::Failed(e.to_string()))?;
-    admin
-        .live
-        .apply(store.settings())
-        .await
-        .map_err(|e| Stop::Failed(format!("saved, but could not apply: {e:#}")))
-}
-
 #[cfg(test)]
 mod tests {
     use infinidysk_nntp::TlsMode;
     use infinidysk_testkit::{Corpus, LoopbackServer};
 
     use super::*;
-
-    #[test]
-    fn best_depth_needs_a_ten_percent_gain_and_prefers_lower_depths() {
-        let samples = |rates: &[f64]| -> Vec<Sample> {
-            DEPTHS
-                .iter()
-                .zip(rates)
-                .map(|(&depth, &mb_per_s)| Sample {
-                    depth,
-                    mb_per_s,
-                    ..Sample::default()
-                })
-                .collect()
-        };
-        assert_eq!(best_depth(&samples(&[10.0, 10.9, 10.5, 10.0])), Some(1));
-        assert_eq!(best_depth(&samples(&[10.0, 11.0, 12.0, 12.0])), Some(8));
-        assert_eq!(best_depth(&samples(&[10.0, 30.0, 20.0, 25.0])), Some(4));
-        assert_eq!(best_depth(&samples(&[0.0, 30.0, 20.0, 25.0])), None);
-        assert_eq!(best_depth(&samples(&[])), None);
-    }
 
     #[tokio::test]
     async fn a_route_changed_away_and_back_still_stops_the_test() {
@@ -988,17 +773,9 @@ mod tests {
         };
         // Long enough for a loaded machine to read both articles' data.
         let window = Duration::from_secs(2);
-        let sample = sample(
-            endpoint,
-            &quota,
-            1,
-            1,
-            &ids,
-            (0, WARM_UP, window),
-            &production,
-        )
-        .await
-        .expect("the sample succeeds");
+        let sample = sample(endpoint, &quota, 1, 1, &ids, (WARM_UP, window), &production)
+            .await
+            .expect("the sample succeeds");
 
         let cut = b
             .wire
@@ -1045,7 +822,7 @@ mod tests {
         // Nothing of b arrives, so all bytes are a's, read during the warm-up.
         let (_arrived, _release) = server.hold_article(&b.message_id);
         let ids = [a.message_id.clone(), b.message_id.clone()];
-        let timing = (0, Duration::from_secs(2), Duration::from_millis(300));
+        let timing = (Duration::from_secs(2), Duration::from_millis(300));
         let sample = sample(endpoint, &quota, 1, 1, &ids, timing, &|_| {})
             .await
             .expect("the sample succeeds");

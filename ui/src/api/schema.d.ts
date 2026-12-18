@@ -1367,7 +1367,7 @@ export interface paths {
         get: operations["get_provider_tests"];
         put?: never;
         post?: never;
-        /** Stops the running test job; depths already saved stay. */
+        /** Stops the running test job. */
         delete: operations["delete_provider_tests"];
         options?: never;
         head?: never;
@@ -1450,26 +1450,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/providers/tune-pipeline": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Measures pipeline depths 1, 4, 8 and 16 on every enabled provider in turn and saves
-         *     each provider's best depth.
-         */
-        post: operations["post_tune_pipeline"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/providers/{id}/retry": {
         parameters: {
             query?: never;
@@ -1499,7 +1479,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Starts a speed test of one saved provider, enabled or not, at its saved settings. */
+        /**
+         * Starts a speed test of one saved provider, enabled or not, at its saved settings. The
+         *     test records the speed and changes no setting.
+         */
         post: operations["post_speed_test"];
         delete?: never;
         options?: never;
@@ -3091,7 +3074,6 @@ export interface components {
         Job: {
             /** Format: uuid */
             id: string;
-            kind: components["schemas"]["Kind"];
             providers: components["schemas"]["Run"][];
             /** @description The route every provider in the job is tested on: the one in effect at the start. */
             route: components["schemas"]["Route"];
@@ -3130,8 +3112,6 @@ export interface components {
             /** Format: int64 */
             uses: number;
         };
-        /** @enum {string} */
-        Kind: "speed" | "tune";
         /** @description The last restore, from config key `backup.last_restore`. */
         LastRestore: {
             /** Format: int64 */
@@ -4482,7 +4462,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a26501-c9d3-772c-8ff8-7c78f14a93a3
+             * @default 01a28a26-a246-7387-8334-59a9401aa4f8
              */
             id: string;
             /**
@@ -4496,7 +4476,7 @@ export interface components {
             password: components["schemas"]["Secret"];
             /**
              * Format: int32
-             * @description BODY requests in flight per connection, `1..=16`; Auto-Tune Pipeline sets it.
+             * @description BODY requests in flight per connection, `1..=16`; only a settings save changes it.
              * @default 4
              */
             pipeline_depth: number;
@@ -5074,22 +5054,14 @@ export interface components {
         Route: "direct" | "socks5";
         /** @description One provider's part of a job. */
         Run: {
-            /** @description Whether `recommended_depth` was saved. */
-            applied: boolean;
             /** @description Connections the test opens. */
             connections: number;
-            /** Format: int32 */
-            current_depth: number;
-            /** @description Auto-tune: one sample per pipeline depth tried, in order. */
-            depths: components["schemas"]["Sample"][];
             error?: string | null;
             name: string;
             /** @description What the test is doing now. */
             phase: string;
             /** Format: uuid */
             provider_id: string;
-            /** Format: int32 */
-            recommended_depth?: number | null;
             sample?: components["schemas"]["Sample"] | null;
             state: components["schemas"]["RunState"];
         };
@@ -8555,42 +8527,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProviderStatus"][];
-                };
-            };
-        };
-    };
-    post_tune_pipeline: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Started"];
-                };
-            };
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
-            /** @description A test is already running */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
                 };
             };
         };

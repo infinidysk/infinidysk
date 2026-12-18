@@ -1913,7 +1913,6 @@
   },
   "providers": {
     "add": "Add provider",
-    "auto_tune": "Auto-tune pipeline",
     "backbones": {
       "label": "About backbones",
       "tip": "Providers on the same backbone store the same articles, so a miss on one counts for all."
@@ -2029,7 +2028,7 @@
       "period_block": "Never (block)",
       "period_monthly": "Monthly",
       "pipeline": "Pipeline depth",
-      "pipeline_hint": "Requests per connection; Auto-tune sets it.",
+      "pipeline_per_connection": "Requests in flight on each connection.",
       "port": "Port",
       "profile": "Provider",
       "profile_placeholder": "Pick your provider",
@@ -2052,22 +2051,14 @@
       "username": "Username"
     },
     "test": {
-      "already_fastest": "Depth {{depth, number}} is already the fastest.",
-      "connections_testing_one": "{{count, number}} connection while testing",
-      "connections_testing_other": "{{count, number}} connections while testing",
-      "depth": "Depth {{depth, number}}",
       "description_speed": "Downloads test articles at the provider’s saved settings: 5 seconds to warm up, then 20 measured. Stops if playback starts. The data counts against a provider’s quota; a fast line can use several GB.",
-      "description_tune": "Measures pipeline depths 1, 4, 8 and 16 on 4 connections per enabled provider for 13 seconds each and saves the fastest. Stops if playback starts. The data counts against a provider’s quota; a fast line can use several GB.",
       "direct": "Direct",
       "downloaded": "{{size}} in {{time}}",
       "failed_one": "{{count, number}} failed",
       "failed_other": "{{count, number}} failed",
       "left": "{{time}} left",
-      "not_saved": "Best depth {{depth, number}}; not saved.",
       "proxied": "This test uses your SOCKS5 proxy. The proxy may affect the measured throughput.",
-      "saved": "Saved depth {{depth, number}} (was {{was, number}}).",
       "start_speed": "Start speed test",
-      "start_tune": "Start auto-tune",
       "starting": "Starting…",
       "state": {
         "cancelled": "Stopped",
@@ -2079,7 +2070,6 @@
       "stop": "Stop",
       "title_speed": "Speed test",
       "title_speed_named": "Speed test {{name}}",
-      "title_tune": "Auto-tune pipeline",
       "via_socks5": "Via SOCKS5",
       "warming": "warming up"
     },

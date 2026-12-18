@@ -127,7 +127,6 @@ pub struct Admin {
         provider_status::get_provider_status,
         provider_status::post_provider_retry,
         provider_test::post_speed_test,
-        provider_test::post_tune_pipeline,
         provider_test::get_provider_tests,
         provider_test::delete_provider_tests,
         quota::get_provider_usage,
@@ -317,10 +316,6 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
         .route(
             "/api/v1/providers/{id}/speed-test",
             post(provider_test::post_speed_test),
-        )
-        .route(
-            "/api/v1/providers/tune-pipeline",
-            post(provider_test::post_tune_pipeline),
         )
         .route(
             "/api/v1/provider-tests",

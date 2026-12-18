@@ -682,7 +682,7 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 - Row actions are Speed test and Edit plus an overflow menu (Reset usage when the provider has a quota, then Remove with confirmation); backbone lanes on the right show providers that share a backbone. A disabled provider shows an outline `Disabled` badge on a muted row.
 - Each enabled row shows its connection `Status` after the name (Connected, Not connected yet, Paused, Can't connect, Login rejected), with the time to the next try after a middle dot, and the reason in `text-destructive text-xs` under the address when it can't connect or the login was rejected. Under the reason, an outline `xs` "Retry login" button tries a login now; it changes no settings. The backbone badge marks its lane color with a short vertical bar, never a dot, so it does not read as status.
 - The provider sheet has Test connection under the password. Adding a provider or changing its login checks the login first; a failure stays in the sheet with "Add anyway" / "Save anyway".
-- Auto-tune and Speed test open a dialog that explains what runs and the quota it uses before anything starts.
+- Speed test opens a dialog that explains what runs and the quota it uses before anything starts. It records a speed and changes no settings; the user sets pipeline depth in the provider sheet.
 
 ## UI Patterns
 

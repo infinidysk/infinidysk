@@ -1,4 +1,3 @@
-import { useEffect, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Info, Loader2 } from "lucide-react";
@@ -14,7 +13,6 @@ import { Failure, Status, type Tone } from "../ui";
 
 type Job = Schemas["Job"];
 type Run = Schemas["Run"];
-type Sample = Schemas["Sample"];
 
 const KEY = ["provider-tests"];
 
@@ -26,19 +24,14 @@ export function useProviderTests() {
   });
 }
 
-/** A speed test of one provider, or auto-tune of every enabled one when `id` is null; `view` shows the running test. */
-export type TestTarget = { id: string | null; name?: string; view?: boolean };
+/** A speed test of one provider to start, or `view` to show the running test. */
+export type TestTarget = { view: false; id: string; name: string } | { view: true };
 
-/** Starts a speed test of one provider, or auto-tune of every enabled one when `id` is null. */
+/** Starts a speed test of one provider. It changes no settings. */
 function useStartTest() {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (id: string | null) =>
-      body(
-        id === null
-          ? api.POST("/api/v1/providers/tune-pipeline")
-          : api.POST("/api/v1/providers/{id}/speed-test", { params: { path: { id } } }),
-      ),
+    mutationFn: (id: string) => body(api.POST("/api/v1/providers/{id}/speed-test", { params: { path: { id } } })),
     onSuccess: () => client.invalidateQueries({ queryKey: KEY }),
   });
 }
@@ -69,20 +62,13 @@ export function ProviderTestDialog({ target, onClose }: { target: TestTarget | n
     mutationFn: () => body(api.DELETE("/api/v1/provider-tests")),
     onSuccess: () => client.invalidateQueries({ queryKey: KEY }),
   });
-  const ready = target !== null && !target.view && !start.isSuccess;
-  const job = ready ? null : (tests.data?.job ?? null);
+  // The test to start, until it has started.
+  const draft = target !== null && !target.view && !start.isSuccess ? target : null;
+  const job = draft ? null : (tests.data?.job ?? null);
   const running = job?.state === "running";
-  const tune = ready ? target.id === null : job?.kind === "tune";
   // Before the start, the saved route; then the one the job runs on.
   const settings = useSettings();
-  const proxied = ready ? !!settings.data?.settings.network.provider_proxy.enabled : job?.route === "socks5";
-
-  // Saved depths change the settings; refresh them once the job ends.
-  const wasRunning = useRef(false);
-  useEffect(() => {
-    if (wasRunning.current && !running) void client.invalidateQueries({ queryKey: ["settings"] });
-    wasRunning.current = running;
-  }, [running, client]);
+  const proxied = draft ? !!settings.data?.settings.network.provider_proxy.enabled : job?.route === "socks5";
 
   const close = () => {
     if (running) cancel.mutate();
@@ -95,13 +81,9 @@ export function ProviderTestDialog({ target, onClose }: { target: TestTarget | n
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>
-            {tune
-              ? t("providers.test.title_tune")
-              : ready && target.name
-                ? t("providers.test.title_speed_named", { name: target.name })
-                : t("providers.test.title_speed")}
+            {draft?.name ? t("providers.test.title_speed_named", { name: draft.name }) : t("providers.test.title_speed")}
           </DialogTitle>
-          <DialogDescription>{tune ? t("providers.test.description_tune") : t("providers.test.description_speed")}</DialogDescription>
+          <DialogDescription>{t("providers.test.description_speed")}</DialogDescription>
         </DialogHeader>
         {proxied && (
           <Alert>
@@ -110,7 +92,7 @@ export function ProviderTestDialog({ target, onClose }: { target: TestTarget | n
           </Alert>
         )}
         {tests.isError && <Failure error={tests.error} />}
-        {ready ? null : !job ? (
+        {draft ? null : !job ? (
           <div className="text-muted-foreground flex items-center gap-2">
             <Loader2 className="size-4 animate-spin" />
             {t("providers.test.starting")}
@@ -125,14 +107,14 @@ export function ProviderTestDialog({ target, onClose }: { target: TestTarget | n
         {start.isError && <Failure error={start.error} />}
         {cancel.isError && <Failure error={cancel.error} />}
         <DialogFooter>
-          {ready ? (
+          {draft ? (
             <>
               <Button variant="outline" onClick={close}>
                 {t("common.cancel")}
               </Button>
-              <Button disabled={start.isPending} onClick={() => start.mutate(target.id)}>
+              <Button disabled={start.isPending} onClick={() => start.mutate(draft.id)}>
                 {start.isPending && <Loader2 className="animate-spin" />}
-                {tune ? t("providers.test.start_tune") : t("providers.test.start_speed")}
+                {t("providers.test.start_speed")}
               </Button>
             </>
           ) : running ? (
@@ -159,7 +141,7 @@ function RunView({ job, run }: { job: Job; run: Run }) {
       <p lang="en" className="text-muted-foreground min-h-4 text-xs" aria-live="polite">
         {run.phase}
       </p>
-      {job.kind === "speed" ? <SpeedResult run={run} route={job.route} /> : <DepthChart run={run} route={job.route} />}
+      <SpeedResult run={run} route={job.route} />
       {run.error && (
         <p lang="en" className="text-destructive text-sm">
           {run.error}
@@ -189,47 +171,6 @@ function SpeedResult({ run, route }: { run: Run; route: Job["route"] }) {
           .filter(Boolean)
           .join(" · ")}
       </span>
-    </div>
-  );
-}
-
-const DEPTHS = [1, 4, 8, 16];
-
-function DepthChart({ run, route }: { run: Run; route: Job["route"] }) {
-  const { t } = useTranslation();
-  const samples = new Map<number, Sample>(run.depths.map((s) => [s.depth, s]));
-  const top = Math.max(1, ...run.depths.map((s) => s.mb_per_s));
-  return (
-    <div className="space-y-1.5">
-      {DEPTHS.map((depth) => {
-        const s = samples.get(depth);
-        const best = run.recommended_depth === depth;
-        return (
-          <div key={depth} className="grid grid-cols-[4.5rem_1fr_6rem] items-center gap-2 text-xs">
-            <span className="text-muted-foreground">{t("providers.test.depth", { depth })}</span>
-            <div className="bg-muted h-2 overflow-hidden rounded-full">
-              <div
-                className={cn("h-full rounded-full transition-[width]", best ? "bg-success" : "bg-primary/70")}
-                style={{ width: `${s ? (s.mb_per_s / top) * 100 : 0}%` }}
-              />
-            </div>
-            <span className={cn("text-right tabular-nums", best && "font-medium")}>{s ? mbps(s.mb_per_s) : "–"}</span>
-          </div>
-        );
-      })}
-      {run.recommended_depth != null && (
-        <p className="text-sm">
-          {run.applied
-            ? run.recommended_depth === run.current_depth
-              ? t("providers.test.already_fastest", { depth: run.current_depth })
-              : t("providers.test.saved", { depth: run.recommended_depth, was: run.current_depth })
-            : t("providers.test.not_saved", { depth: run.recommended_depth })}
-        </p>
-      )}
-      <p className="text-muted-foreground text-xs">
-        {route === "socks5" ? t("providers.test.via_socks5") : t("providers.test.direct")} ·{" "}
-        {t("providers.test.connections_testing", { count: run.connections })}
-      </p>
     </div>
   );
 }

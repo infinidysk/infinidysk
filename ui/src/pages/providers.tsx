@@ -13,7 +13,7 @@ import {
 } from "@dnd-kit/core";
 import { CSS } from "@dnd-kit/utilities";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, Ellipsis, Gauge, GripVertical, Info, Loader2, Pencil, Plus, RotateCcw, Trash2, Zap } from "lucide-react";
+import { ArrowDown, Ellipsis, Gauge, GripVertical, Info, Loader2, Pencil, Plus, RotateCcw, Trash2 } from "lucide-react";
 import {
   type CSSProperties,
   type FormEvent,
@@ -189,19 +189,10 @@ export function Providers({ title, description }: { title: string; description: 
       description={description}
       actions={
         <>
-          {busy ? (
-            <Button variant="outline" onClick={() => setTesting({ id: null, view: true })}>
+          {busy && (
+            <Button variant="outline" onClick={() => setTesting({ view: true })}>
               <Loader2 className="animate-spin" />
               {t("providers.test_running")}
-            </Button>
-          ) : (
-            <Button
-              variant="outline"
-              disabled={locked || !providers.some((p) => p.enabled)}
-              onClick={() => setTesting({ id: null })}
-            >
-              <Zap />
-              {t("providers.auto_tune")}
             </Button>
           )}
           <Button disabled={locked} onClick={add}>
@@ -278,7 +269,7 @@ export function Providers({ title, description }: { title: string; description: 
                         <IconButton
                           label={t("providers.row.speed_test", { name: p.name })}
                           disabled={busy}
-                          onClick={() => setTesting({ id: p.id, name: p.name })}
+                          onClick={() => setTesting({ view: false, id: p.id, name: p.name })}
                         >
                           <Gauge />
                         </IconButton>
