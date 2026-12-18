@@ -25,7 +25,7 @@ const SEEN = "infinidysk.queue.completed-seen-through";
 function readSeenThrough() {
   try {
     const value = localStorage.getItem(SEEN);
-    return value !== null && Number.isSafeInteger(Number(value)) ? Number(value) : undefined;
+    return value !== null && value.trim() !== "" && Number.isSafeInteger(Number(value)) ? Number(value) : undefined;
   } catch {
     return undefined;
   }
@@ -483,15 +483,37 @@ export function Queue() {
   const finished = history.data?.slice(0, historyLimit) ?? [];
   const more = queued.length > offset + PAGE || (history.data?.length ?? 0) > historyLimit;
   const blank = offset === 0 && active.length === 0 && finished.length === 0 && !filtered;
-  const canMarkSeen = !filtered && !history.isPlaceholderData && finished.some((job) => job.status === "completed");
-  // Check for hidden history when blank. On later pages, get the newest finish time across all pages.
+  const pageHasCompleted = finished.some((job) => job.status === "completed");
+  const checkOtherPages = !filtered && history.isSuccess && !history.isPlaceholderData && !pageHasCompleted && (more || historyOffset > 0);
+  // Check other pages when this page has only active or failed jobs (e.g. 50+ recent failures on page 1).
+  const unseenCompletedQuery = {
+    limit: 1,
+    status: "completed" as const,
+    completed_after_ms: seenThrough,
+  };
+  const unseenCompleted = useQuery({
+    queryKey: ["history", unseenCompletedQuery],
+    queryFn: () => body(api.GET("/api/v1/history", { params: { query: unseenCompletedQuery } })),
+    enabled: checkOtherPages,
+  });
+  const canMarkSeen =
+    !filtered &&
+    !history.isPlaceholderData &&
+    (pageHasCompleted || (checkOtherPages && (unseenCompleted.data?.length ?? 0) > 0));
+  // Check for hidden history when blank. On later pages with visible completions, get the newest finish time across all pages.
   const anyHistory = useQuery({
     queryKey: ["history", { limit: 1 }],
     queryFn: () => body(api.GET("/api/v1/history", { params: { query: { limit: 1 } } })),
-    enabled: history.isSuccess && (blank || (canMarkSeen && historyOffset > 0)),
+    enabled: history.isSuccess && (blank || (!filtered && !history.isPlaceholderData && pageHasCompleted && historyOffset > 0)),
   });
   // Use the server's timestamps so a fast browser clock can't hide future imports.
-  const newest = (historyOffset === 0 ? finished : anyHistory.data)?.[0]?.created_at;
+  const newest = pageHasCompleted
+    ? (historyOffset === 0 ? finished : anyHistory.data)?.[0]?.created_at
+    : unseenCompleted.data?.[0]?.created_at;
+  const markSeenUnavailable = pageHasCompleted
+    ? historyOffset > 0 && (anyHistory.isFetching || anyHistory.isError)
+    : unseenCompleted.isFetching || unseenCompleted.isError;
+  const auxError = (anyHistory.isEnabled ? anyHistory.error : null) ?? (unseenCompleted.isEnabled ? unseenCompleted.error : null);
   const markSeen = (at: number) => {
     // Another tab may already have marked newer imports.
     const through = Math.max(at, readSeenThrough() ?? at);
@@ -592,9 +614,11 @@ export function Queue() {
                   <Button
                     variant="outline"
                     size="sm"
-                    className="ml-auto"
-                    disabled={historyOffset > 0 && (anyHistory.isFetching || anyHistory.isError)}
-                    onClick={() => markSeen(newest)}
+                    aria-disabled={markSeenUnavailable || undefined}
+                    className="ml-auto aria-disabled:opacity-50"
+                    onClick={() => {
+                      if (!markSeenUnavailable) markSeen(newest);
+                    }}
                   >
                     <CheckCheck aria-hidden />
                     {t("queue.action.mark_seen")}
@@ -604,7 +628,7 @@ export function Queue() {
               </Tooltip>
             )}
           </div>
-          {anyHistory.isEnabled && anyHistory.error && <Failure error={anyHistory.error} className="mb-3 break-all" />}
+          {auxError && <Failure error={auxError} className="mb-3 break-all" />}
           {blank ? (
             <div className="rounded-lg border border-dashed px-6 py-10 text-center">
               <p className="font-medium">{t("queue.quiet.no_new_imports")}</p>
