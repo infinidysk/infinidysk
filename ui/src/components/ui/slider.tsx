@@ -15,7 +15,8 @@ function Slider({ className, "aria-label": label, ...props }: React.ComponentPro
       )}
       {...props}
     >
-      <SliderPrimitive.Track data-slot="slider-track" className="relative h-1.5 w-full grow overflow-hidden rounded-full bg-muted">
+      {/* The inset ring gives the track's extent 3:1 on cards in both themes; the range covers it where filled. */}
+      <SliderPrimitive.Track data-slot="slider-track" className="relative h-1.5 w-full grow overflow-hidden rounded-full bg-muted ring-1 ring-muted-foreground/80 ring-inset">
         <SliderPrimitive.Range data-slot="slider-range" className="absolute h-full bg-primary" />
       </SliderPrimitive.Track>
       {thumbs.map((_, i) => (
