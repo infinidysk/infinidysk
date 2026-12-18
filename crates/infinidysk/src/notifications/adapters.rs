@@ -226,9 +226,8 @@ pub enum Outcome {
     },
     /// A permanent failure for this notification. Retrying the same request will not help.
     Rejected { reason: &'static str },
-    /// The service answered with success, but its receipt could not be read, so the
-    /// notification may or may not have been delivered. Do not retry: a retry could
-    /// deliver it twice.
+    /// The service answered with success but supplied no usable receipt.
+    /// Retrying could deliver the notification twice.
     Unconfirmed {
         after: Option<Duration>,
         reason: &'static str,
@@ -454,10 +453,13 @@ impl Destination {
 
     fn classify(&self, status: StatusCode, headers: &HeaderMap, body: Option<&[u8]>) -> Outcome {
         if status.is_success() {
-            // `wait=true` makes Discord answer 200 with the created message. No
-            // other success status carries that receipt.
-            if matches!(self, Self::Discord { .. }) && status != StatusCode::OK {
-                return Outcome::Rejected {
+            // With `wait=true` only a 200 with the created message confirms delivery.
+            // Even an invalid receipt can consume the last request in the bucket.
+            if matches!(self, Self::Discord { .. })
+                && (status != StatusCode::OK || body.is_some_and(|b| !discord_acknowledged(b)))
+            {
+                return Outcome::Unconfirmed {
+                    after: discord_pace(headers),
                     reason: "discord did not confirm the message",
                 };
             }
@@ -477,9 +479,6 @@ impl Destination {
                 };
             };
             return match self {
-                Self::Discord { .. } if !discord_acknowledged(body) => Outcome::Rejected {
-                    reason: "discord did not confirm the message",
-                },
                 Self::Discord { .. } => match discord_pace(headers) {
                     Some(after) => Outcome::AcceptedWait { after },
                     None => Outcome::Accepted,
