@@ -1649,6 +1649,34 @@
       },
       "verify_unknown": "Availability for {{file}}: <state>{{state}}</state>"
     },
+    "bucket": {
+      "bucket_only": "Only in a bucket",
+      "bucket_only_articles_one": "{{count, number}} repaired articles {{from_sources}}",
+      "bucket_only_articles_other": "{{count, number}} repaired articles {{from_sources}}",
+      "elsewhere": "Left at an earlier bucket",
+      "elsewhere_count_one": "{{count, number}} set indexes and recovery packets",
+      "elsewhere_count_other": "{{count, number}} set indexes and recovery packets",
+      "failed_copies": "Failed copies",
+      "from_sources_one": "from {{count, number}} NZB sources",
+      "from_sources_other": "from {{count, number}} NZB sources",
+      "indexes": "PAR2 set indexes",
+      "last_verified": "Last checked",
+      "mode": {
+        "active": "Access on",
+        "none": "No bucket connected",
+        "off": "Access off",
+        "paused": "Uploads paused"
+      },
+      "patches": "Repaired articles",
+      "pending_uploads": "Waiting to upload",
+      "recovery": "Recovery packets",
+      "referenced": "Referenced storage, counted from this server’s catalog. The provider may bill for more, such as old object versions and objects nothing references.",
+      "stored_one": "{{count, number}} objects · {{size}}",
+      "stored_other": "{{count, number}} objects · {{size}}",
+      "title": "Repair bucket",
+      "unreadable_one": "{{count, number}} repaired articles are kept only in a bucket infinidysk cannot read now.",
+      "unreadable_other": "{{count, number}} repaired articles are kept only in a bucket infinidysk cannot read now."
+    },
     "cleanup_paused": {
       "open_backups": "Open backup settings",
       "open_database": "Open database settings",
@@ -1663,6 +1691,43 @@
       "sync_previous_sqlite": "infinidysk could not confirm on disk that the previous SQLite database at <code>{{path}}</code> is gone, so unused repair files are kept to protect rollback.",
       "sync_undo": "infinidysk could not confirm on disk that the restore undo database at <code>{{path}}</code> is gone, so unused repair files are kept to protect rollback.",
       "title": "Repair cleanup is paused"
+    },
+    "coverage": {
+      "both_one": "{{count, number}} repaired articles on disk and in the bucket",
+      "both_other": "{{count, number}} repaired articles on disk and in the bucket",
+      "bucket_only_one": "{{count, number}} repaired articles only in the bucket",
+      "bucket_only_other": "{{count, number}} repaired articles only in the bucket",
+      "depends_on_bucket": "Reading all of this file needs the repair bucket.",
+      "detached_one": "{{count, number}} repaired articles only in an earlier bucket",
+      "detached_other": "{{count, number}} repaired articles only in an earlier bucket",
+      "failed_one": "{{count, number}} bucket copies failed their last upload or check. infinidysk retries them.",
+      "failed_other": "{{count, number}} bucket copies failed their last upload or check. infinidysk retries them.",
+      "index": {
+        "elsewhere": "Index saved only at an earlier bucket",
+        "missing": "Index not saved",
+        "saved": "Index saved in the bucket"
+      },
+      "index_verified": "Index checked {{time}}",
+      "issue": {
+        "bucket_detached": "Some repaired articles are only in a bucket this install is not connected to now.",
+        "bucket_off": "Some repaired articles are only in the bucket, and bucket access is off.",
+        "conflicting_repairs": "Two saved repairs of one article differ, so reads of that article fail."
+      },
+      "last_verified": "Bucket copies last checked {{time}}",
+      "local_only_one": "{{count, number}} repaired articles on disk only",
+      "local_only_other": "{{count, number}} repaired articles on disk only",
+      "mapping_partial_one": "{{count, number}} articles have no known posted range, so their repair state is unknown.",
+      "mapping_partial_other": "{{count, number}} articles have no known posted range, so their repair state is unknown.",
+      "mapping_unknown": "Where this file’s saved repairs are kept cannot be read now.",
+      "none": "No article this file reads uses a saved repair now.",
+      "on_disk_one": "{{count, number}} repaired articles saved on disk",
+      "on_disk_other": "{{count, number}} repaired articles saved on disk",
+      "recovery_packets_one": "{{saved, number}} of {{count, number}} recovery packets saved",
+      "recovery_packets_other": "{{saved, number}} of {{count, number}} recovery packets saved",
+      "set": "PAR2 set {{number, number}}",
+      "title": "Saved repairs this file reads",
+      "without_set_one": "{{count, number}} posted files this file reads name no PAR2 set",
+      "without_set_other": "{{count, number}} posted files this file reads name no PAR2 set"
     },
     "enable_hint": "Enable PAR2 repair in <link>Settings → Experiments</link> and restart first.",
     "jobs": {

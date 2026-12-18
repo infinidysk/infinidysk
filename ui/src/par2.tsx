@@ -1,15 +1,15 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { TriangleAlert } from "lucide-react";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "./api/client";
-import { bytes, duration, stamp } from "./format";
+import { ago, bytes, duration, num, stamp } from "./format";
 import type { MessageKey } from "./i18n";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { ConfirmButton, Failure, Loading } from "./ui";
+import { ConfirmButton, Failure, Loading, Status, type Tone } from "./ui";
 
 /** Job states as the server names them. */
 export const Par2State = {
@@ -213,6 +213,181 @@ function JobProgress({ job }: { job: Schemas["Par2Job"] }) {
   );
 }
 
+/**
+ * Coverage problems with their own sentence. The mapping line tells `unknown_mapping`, and the
+ * failed copy count tells `copy_failed`.
+ */
+const coverageIssues = {
+  bucket_detached: "par2.coverage.issue.bucket_detached",
+  bucket_off: "par2.coverage.issue.bucket_off",
+  conflicting_repairs: "par2.coverage.issue.conflicting_repairs",
+} as const satisfies Partial<Record<Schemas["CoverageIssue"], MessageKey>>;
+
+type CoverageProblem = keyof typeof coverageIssues;
+
+const indexStates: Record<Schemas["IndexState"], MessageKey> = {
+  saved: "par2.coverage.index.saved",
+  elsewhere: "par2.coverage.index.elsewhere",
+  missing: "par2.coverage.index.missing",
+};
+
+/** A sentence with a warning icon that wraps on narrow screens. */
+function Warning({ children }: { children: ReactNode }) {
+  return (
+    <p className="flex gap-1.5">
+      <TriangleAlert className="text-warning-text mt-px size-3.5 shrink-0" aria-hidden />
+      <span className="min-w-0">{children}</span>
+    </p>
+  );
+}
+
+/**
+ * Where the saved repairs this file reads are kept now, from the local catalog. A past job is
+ * not coverage, and saved repairs promise neither a readable file nor a later repair.
+ */
+function Coverage({ coverage, hasRepairJob }: { coverage: Schemas["RepairCoverage"]; hasRepairJob: boolean }) {
+  const { t } = useTranslation();
+  const { mapping } = coverage;
+  const issues = coverage.issues.filter((issue): issue is CoverageProblem => Object.hasOwn(coverageIssues, issue));
+  // Sets with nothing saved stay quiet: without saved PAR2 data they say nothing about this file.
+  const sets = coverage.sets.some((set) => set.index !== "missing" || set.recovery_packets > 0) ? coverage.sets : [];
+  const articles = coverage.local_only + coverage.both + coverage.bucket_only + coverage.detached;
+  // Without any bucket copy, problem or saved set, the split by place is noise.
+  const bucket =
+    coverage.both + coverage.bucket_only + coverage.detached + coverage.failed > 0 ||
+    coverage.depends_on_bucket ||
+    coverage.last_verified_at != null ||
+    issues.some((issue) => issue !== "conflicting_repairs") ||
+    sets.length > 0;
+  if (mapping === "complete" && articles === 0 && issues.length === 0 && sets.length === 0 && !hasRepairJob) return null;
+  return (
+    <div className="text-muted-foreground space-y-1 text-xs">
+      <p className="text-foreground font-medium">{t("par2.coverage.title")}</p>
+      {mapping === "unknown" ? (
+        <Warning>{t("par2.coverage.mapping_unknown")}</Warning>
+      ) : (
+        <>
+          {articles === 0 ? (
+            mapping === "complete" && <p>{t("par2.coverage.none")}</p>
+          ) : (
+            <div className="flex flex-wrap gap-x-3 gap-y-1">
+              {bucket ? (
+                <>
+                  {coverage.local_only > 0 && <span>{t("par2.coverage.local_only", { count: coverage.local_only })}</span>}
+                  {coverage.both > 0 && <span>{t("par2.coverage.both", { count: coverage.both })}</span>}
+                  {coverage.bucket_only > 0 && <span>{t("par2.coverage.bucket_only", { count: coverage.bucket_only })}</span>}
+                  {coverage.detached > 0 && <span>{t("par2.coverage.detached", { count: coverage.detached })}</span>}
+                </>
+              ) : (
+                <span>{t("par2.coverage.on_disk", { count: coverage.local_only })}</span>
+              )}
+            </div>
+          )}
+          {mapping === "partial" && <Warning>{t("par2.coverage.mapping_partial", { count: coverage.unknown_articles })}</Warning>}
+          {coverage.failed > 0 && <Warning>{t("par2.coverage.failed", { count: coverage.failed })}</Warning>}
+          {coverage.depends_on_bucket && <p>{t("par2.coverage.depends_on_bucket")}</p>}
+          {coverage.last_verified_at != null && (
+            <p title={stamp(coverage.last_verified_at)}>{t("par2.coverage.last_verified", { time: ago(coverage.last_verified_at) })}</p>
+          )}
+        </>
+      )}
+      {issues.map((issue) => (
+        <Warning key={issue}>{t(coverageIssues[issue])}</Warning>
+      ))}
+      {sets.length > 0 && (
+        <ul className="space-y-1">
+          {sets.map((set, i) => (
+            // Sets carry no ID the UI may show; their order is the file's.
+            <li key={i} className="flex flex-wrap gap-x-3 gap-y-1">
+              <span className="text-foreground">{t("par2.coverage.set", { number: i + 1 })}</span>
+              <span>{t(indexStates[set.index])}</span>
+              {set.index_verified_at != null && (
+                <span title={stamp(set.index_verified_at)}>{t("par2.coverage.index_verified", { time: ago(set.index_verified_at) })}</span>
+              )}
+              <span>{t("par2.coverage.recovery_packets", { saved: set.recovery_packets, count: set.recovery_target })}</span>
+            </li>
+          ))}
+          {coverage.posted_files_without_set > 0 && (
+            <li>{t("par2.coverage.without_set", { count: coverage.posted_files_without_set })}</li>
+          )}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+const bucketModes: Record<Schemas["BucketMode"], MessageKey> = {
+  active: "par2.bucket.mode.active",
+  paused: "par2.bucket.mode.paused",
+  off: "par2.bucket.mode.off",
+};
+
+const bucketTones: Record<Schemas["BucketMode"], Tone> = {
+  active: "success",
+  paused: "warning",
+  off: "warning",
+};
+
+/** Referenced storage and copy work of the repair bucket, from the local catalog. */
+function BucketSummary({ bucket }: { bucket: Schemas["BucketStorage"] }) {
+  const { t } = useTranslation();
+  const stored = (objects: Schemas["StoredObjects"]) =>
+    t("par2.bucket.stored", { count: objects.objects, size: bytes(objects.encoded_bytes) });
+  // Reads of bucket-only repairs need access to the bucket they are in.
+  const unreadable = bucket.mode !== "active" && bucket.mode !== "paused" && bucket.bucket_only_articles > 0;
+  return (
+    <section aria-labelledby="par2-bucket" className="space-y-2 rounded-lg border px-3 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+        <h3 id="par2-bucket" className="text-sm font-medium">
+          {t("par2.bucket.title")}
+        </h3>
+        <span className="text-sm">
+          {bucket.mode ? (
+            <Status tone={bucketTones[bucket.mode]}>{t(bucketModes[bucket.mode])}</Status>
+          ) : (
+            <Status tone="muted">{t("par2.bucket.mode.none")}</Status>
+          )}
+        </span>
+      </div>
+      {unreadable && (
+        <div className="text-xs">
+          <Warning>{t("par2.bucket.unreadable", { count: bucket.bucket_only_articles })}</Warning>
+        </div>
+      )}
+      <p className="text-muted-foreground text-xs">{t("par2.bucket.referenced")}</p>
+      <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-xs">
+        <dt className="text-muted-foreground">{t("par2.bucket.patches")}</dt>
+        <dd className="tabular-nums">{stored(bucket.patches)}</dd>
+        <dt className="text-muted-foreground">{t("par2.bucket.indexes")}</dt>
+        <dd className="tabular-nums">{stored(bucket.indexes)}</dd>
+        <dt className="text-muted-foreground">{t("par2.bucket.recovery")}</dt>
+        <dd className="tabular-nums">{stored(bucket.recovery)}</dd>
+        <dt className="text-muted-foreground">{t("par2.bucket.pending_uploads")}</dt>
+        <dd className="tabular-nums">{num(bucket.pending_uploads)}</dd>
+        <dt className="text-muted-foreground">{t("par2.bucket.failed_copies")}</dt>
+        <dd className={bucket.failed_copies > 0 ? "text-warning-text tabular-nums" : "tabular-nums"}>{num(bucket.failed_copies)}</dd>
+        <dt className="text-muted-foreground">{t("par2.bucket.bucket_only")}</dt>
+        <dd className="tabular-nums">
+          {t("par2.bucket.bucket_only_articles", {
+            count: bucket.bucket_only_articles,
+            from_sources: t("par2.bucket.from_sources", { count: bucket.bucket_only_sources }),
+          })}
+        </dd>
+        {bucket.references_elsewhere > 0 && (
+          <>
+            <dt className="text-muted-foreground">{t("par2.bucket.elsewhere")}</dt>
+            <dd className="tabular-nums">{t("par2.bucket.elsewhere_count", { count: bucket.references_elsewhere })}</dd>
+          </>
+        )}
+        <dt className="text-muted-foreground">{t("par2.bucket.last_verified")}</dt>
+        <dd title={bucket.last_verified_at != null ? stamp(bucket.last_verified_at) : undefined}>
+          {bucket.last_verified_at != null ? ago(bucket.last_verified_at) : "–"}
+        </dd>
+      </dl>
+    </section>
+  );
+}
+
 /** "Enable PAR2 repair in Settings → Experiments and restart first." */
 function EnableHint({ className }: { className: string }) {
   return (
@@ -300,6 +475,7 @@ export function Par2Actions({ id, hasNzb }: { id: string; hasNzb: boolean }) {
           );
         })}
       </div>
+      {status.data?.coverage && <Coverage coverage={status.data.coverage} hasRepairJob={!!status.data.repair} />}
     </section>
   );
 }
@@ -380,8 +556,8 @@ export function Par2Jobs() {
   });
   if (query.isPending) return <Loading />;
   if (query.isError) return <Failure error={query.error} />;
-  const { cleanup_pause, enabled, jobs, pending_jobs, storage_used_bytes } = query.data;
-  if (!enabled && jobs.length === 0 && !cleanup_pause) return null;
+  const { bucket, cleanup_pause, enabled, jobs, pending_jobs, storage_used_bytes } = query.data;
+  if (!enabled && jobs.length === 0 && !cleanup_pause && !bucket) return null;
   return (
     <section className="mb-6 space-y-3" aria-label={t("par2.jobs.label")}>
       <h2 className="font-medium">{t("par2.jobs.title")}</h2>
@@ -393,6 +569,7 @@ export function Par2Jobs() {
           : t("par2.jobs.pending_storage", { count: pending_jobs, size: bytes(storage_used_bytes) })}
       </p>
       {cleanup_pause && <CleanupPaused pause={cleanup_pause} />}
+      {bucket && <BucketSummary bucket={bucket} />}
       <p role="status" className="sr-only">
         {announcement && <JobAnnouncement job={announcement} />}
       </p>
