@@ -719,9 +719,14 @@ export const par2Jobs = () => body(api.GET("/api/v1/health/par2"));
  * The repair cleanup pause when it is resolved on the settings page `resolution` names. Shares the `par2-jobs`
  * query with Health; `live.ts`, the reconnect handler and the rollback and undo deletes refetch it.
  */
+/**
+ * The repair cleanup pause when `resolution` resolves it, and the read's error. A failed read must not look like
+ * "not paused", and a pause kept from an earlier read may be stale, so callers show the error beside it.
+ */
 export function useCleanupPause(resolution: Schemas["CleanupResolution"]) {
-  const pause = useQuery({ queryKey: ["par2-jobs"], queryFn: par2Jobs }).data?.cleanup_pause;
-  return pause?.resolution === resolution ? pause : undefined;
+  const query = useQuery({ queryKey: ["par2-jobs"], queryFn: par2Jobs });
+  const pause = query.data?.cleanup_pause;
+  return { pause: pause?.resolution === resolution ? pause : undefined, error: query.isError ? query.error : null };
 }
 
 export function Par2Jobs() {

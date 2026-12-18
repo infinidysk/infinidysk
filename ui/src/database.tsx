@@ -70,10 +70,11 @@ export function DatabasePanel({ title, description }: { title: string; descripti
   const { t } = useTranslation();
   const view = useDatabase();
   const data = view.data;
-  const pause = useCleanupPause("database_settings");
+  const { pause, error: pauseError } = useCleanupPause("database_settings");
   return (
     <SettingsSection title={title} description={description}>
       {pause && <CleanupPaused pause={pause} here />}
+      {pauseError && <Failure error={pauseError} />}
       {!data ? (
         view.isError ? (
           <Failure error={view.error} />

@@ -109,7 +109,7 @@ export function BackupsPanel({
   const [failedRestore, setFailedRestore] = useState<string | null>(null);
   const view = useBackups(!!running || !!wait);
   const database = useDatabase();
-  const pause = useCleanupPause("backup_settings");
+  const { pause, error: pauseError } = useCleanupPause("backup_settings");
   const v = view.data;
   const busy = !!running || !!wait;
 
@@ -217,6 +217,7 @@ export function BackupsPanel({
             </Alert>
           )}
           {pause && <CleanupPaused pause={pause} here />}
+          {pauseError && <Failure error={pauseError} />}
           {failure && <Failure error={failure} />}
           {failure && unmeasured && v && (
             <div className="space-y-2">
@@ -452,6 +453,7 @@ function PostgresBackups() {
               <Trans i18nKey="backups.postgres.backup.repairs" values={{ path: "/config/repairs" }} components={steps} />
             </li>
             <li>{t("backups.postgres.backup.bucket")}</li>
+            <li>{t("backups.postgres.backup.start")}</li>
           </ol>
         </div>
       </div>

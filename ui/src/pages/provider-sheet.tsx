@@ -203,7 +203,7 @@ export function ProviderSheet({
                     type="button"
                     variant="link"
                     size="sm"
-                    className="relative h-auto p-0 text-xs after:absolute after:-inset-y-1.5"
+                    className="relative h-auto p-0 text-xs after:absolute after:inset-x-0 after:-inset-y-1.5"
                     onClick={() => set({ profile: null, backbone: backbone ?? null })}
                   >
                     {t("providers.sheet.use_custom")}

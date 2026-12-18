@@ -252,6 +252,7 @@
         "bucket": "When repairs use a storage bucket, also keep the bucket objects the dump references and access to that bucket.",
         "dump": "Take a database dump with <code>{{tool}}</code>.",
         "repairs": "Copy the repair directory in your config folder (<code>{{path}}</code> by default).",
+        "start": "Start infinidysk again.",
         "stop": "Stop infinidysk."
       },
       "backup_title": "Back up",

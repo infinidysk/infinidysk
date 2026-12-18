@@ -121,7 +121,7 @@ export function SettingsSection({
     <section className={cn("max-w-3xl", className)}>
       <header className="mb-6 flex flex-wrap items-end justify-between gap-3 border-b pb-5">
         <div className="min-w-0">
-          <h2 data-slot="section-title" tabIndex={-1} className="text-lg font-medium tracking-tight outline-none">
+          <h2 data-slot="section-title" tabIndex={-1} className="text-lg font-medium tracking-tight">
             {title}
           </h2>
           <p className="text-muted-foreground mt-1 text-pretty">{description}</p>

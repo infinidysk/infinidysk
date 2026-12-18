@@ -35,7 +35,7 @@ test("altmount: notes under a Notes header, skipped files and queued jobs left b
   assert.equal(r.nothingLeftBehind, false);
 });
 
-test("Decypharr: bare note lines and the closing next steps are kept, so it never claims nothing was left behind", () => {
+test("Decypharr: survey and appended note lines and the closing next steps are kept, so it never claims nothing was left behind", () => {
   const steps = "Create a new admin account. The pending queue is not migrated.";
   const text =
     "Decypharr install\n  mount: /mnt/old (rclone)\n  notes:\n    - drain the Decypharr queue before cutover\n" +
@@ -45,7 +45,7 @@ test("Decypharr: bare note lines and the closing next steps are kept, so it neve
     "\n";
   const r = parseImportReport(text);
   assert.ok(r);
-  assert.deepEqual(r.notes, ["4 signed STRM identities imported."]);
+  assert.deepEqual(r.notes, ["drain the Decypharr queue before cutover", "4 signed STRM identities imported."]);
   assert.deepEqual(r.other, [steps]);
   assert.equal(r.nothingLeftBehind, false);
 });

@@ -178,7 +178,7 @@ export function Providers({ title, description }: { title: string; description: 
     setEditing(blankProvider(levels.length));
   };
 
-  const store = (next: Provider[], after?: () => void) => {
+  const store = (next: Provider[], after?: () => void, settled?: () => void) => {
     // Only the list, on the revision it was read at: a stale page must not revert the
     // proxy or any other setting saved elsewhere.
     save.mutate({ revision: view.revision, changes: { providers: compact(next) } }, {
@@ -186,8 +186,20 @@ export function Providers({ title, description }: { title: string; description: 
         void queryClient.invalidateQueries({ queryKey: STATUS });
         after?.();
       },
+      onSettled: settled,
     });
   };
+  /**
+   * After a menu move saves or fails, a failed save puts the row back in its old level and remounts it, which drops
+   * the focus its menu button had. Give focus to the row's menu button again, but only when focus was lost: the user
+   * may have moved on while the save ran.
+   */
+  const keepFocus = (id: UniqueIdentifier) => () =>
+    requestAnimationFrame(() => {
+      const active = document.activeElement;
+      if (active && active !== document.body && active.isConnected) return;
+      rows.current.get(String(id))?.querySelector<HTMLElement>("[data-row-menu]")?.focus();
+    });
   const nameOf = (id: UniqueIdentifier) => providers.find((p) => p.id === id)?.name ?? "";
   const levelOf = (id: UniqueIdentifier) => levels.findIndex((level) => level.some((p) => p.id === id));
   /** The level a drop on `over` moves provider `id` to, or null when it stays where it is. */
@@ -204,7 +216,8 @@ export function Providers({ title, description }: { title: string; description: 
     // On compacted priorities, so level index and priority agree. Compacting again closes any gap the move leaves.
     compact(compact(providers).map((p) => (p.id === id ? { ...p, priority: target } : p)));
   /** Moves a provider to level `target` and saves at once, like a drop. */
-  const move = (id: UniqueIdentifier, target: number) => store(moved(id, target));
+  const move = (id: UniqueIdentifier, target: number, settled?: () => void) =>
+    store(moved(id, target), undefined, settled);
   const onDragEnd = ({ active, over }: DragEndEvent) => {
     setDragging(false);
     const target = targetOf(active.id, over?.id);
@@ -391,7 +404,7 @@ export function Providers({ title, description }: { title: string; description: 
                                   disabled={save.isPending}
                                   onSelect={() => {
                                     moving.current = p.id;
-                                    move(p.id, i - 1);
+                                    move(p.id, i - 1, keepFocus(p.id));
                                   }}
                                 >
                                   <ArrowUp />
@@ -403,7 +416,7 @@ export function Providers({ title, description }: { title: string; description: 
                                   disabled={save.isPending}
                                   onSelect={() => {
                                     moving.current = p.id;
-                                    move(p.id, i + 1);
+                                    move(p.id, i + 1, keepFocus(p.id));
                                   }}
                                 >
                                   <ArrowDown />
@@ -415,7 +428,7 @@ export function Providers({ title, description }: { title: string; description: 
                                   disabled={save.isPending}
                                   onSelect={() => {
                                     moving.current = p.id;
-                                    move(p.id, levels.length);
+                                    move(p.id, levels.length, keepFocus(p.id));
                                   }}
                                 >
                                   <ArrowDownToLine />

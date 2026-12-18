@@ -2,7 +2,7 @@
 
 export type ImportReport = {
   counts: { directories: number; files: number; nzbs: number; history: number; queued: number };
-  /** `Note: …` lines (1.x) and `  - …` lines, with or without a `Notes:` header (altmount, Decypharr). */
+  /** `Note: …` lines (1.x), and `  - …` or `    - …` lines with or without a `Notes:` header (altmount, Decypharr). */
   notes: string[];
   /** `Files not carried over`, by reason, with the paths under each reason. */
   skipped: { reason: string; count: number; paths: string[] }[];
@@ -30,7 +30,8 @@ export function parseImportReport(text: string): ImportReport | null {
   const skipped: ImportReport["skipped"] = [];
   const omitted: string[] = [];
   const other: string[] = [];
-  const note = (line: string) => /^Note: (.+)$/.exec(line)?.[1] ?? /^ {2}- (.+)$/.exec(line)?.[1];
+  // Two spaces: altmount's and Decypharr's appended notes. Four: the notes in Decypharr's survey.
+  const note = (line: string) => /^Note: (.+)$/.exec(line)?.[1] ?? /^ {2}(?: {2})?- (.+)$/.exec(line)?.[1];
   for (const line of lines.slice(0, start)) {
     const found = note(line);
     if (found !== undefined) notes.push(found);

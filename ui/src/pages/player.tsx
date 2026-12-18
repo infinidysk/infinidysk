@@ -263,6 +263,8 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
       }
       if (!force) s.recoveries++;
       probing.current?.abort();
+      // A new attempt: a failure the last probe recorded no longer describes it.
+      setStreamFailure(null);
       note(`${force ? "reload" : "recovery"}: ${why}`);
       const resume = s.lastGoodTime;
       s.stallStartedAt = null;
@@ -289,6 +291,8 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
     const handlers: Record<string, () => void> = {
       canplay: () => {
         if (s.startupMs == null) s.startupMs = now() - s.startedAt;
+        // The stream answers now, so an earlier failed probe must not cover the player.
+        setStreamFailure(null);
       },
       loadedmetadata: () => {
         if (!audio && el.videoWidth === 0 && el.videoHeight === 0)
