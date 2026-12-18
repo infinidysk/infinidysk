@@ -2514,6 +2514,142 @@ async fn failed_staging_with_an_empty_undo_copy_keeps_live_repairs() {
 }
 
 #[tokio::test]
+async fn a_bound_bucket_lets_staging_reclaim_only_unused_files_and_defers_the_rest() {
+    use infinidysk_db::repair_bucket::Mode;
+    let f = Fixture::new().await;
+    let client = Client::new([]);
+    let repairs = install(&client, f.db.clone(), f.root.join("repairs"));
+    let (stale, _) = two_read_repairs(&f, &repairs).await;
+    // Even a bucket turned off may hold the only other copy. Live files stay.
+    f.db.bind_repair_bucket([7; 32], "v1/marker/1", [8; 32], Mode::Off, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let store = repairs.store(u64::MAX).unwrap();
+    let mut spare = f.patch.clone();
+    spare.id = PatchId::new();
+    drop(store.write(&spare, DATA, || false).unwrap());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut next = f.patch.clone();
+    next.id = PatchId::new();
+    // Another NZB's article. Unbound, the least recently read live repair would go.
+    let receipts = repairs
+        .stage(
+            vec![(next, DATA.to_vec())],
+            BlobId::new(),
+            store.used_bytes().unwrap(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(store.read(&spare).is_err(), "the unused file makes room");
+    // Live repairs and the pending receipt leave no candidate. Write nothing and wait.
+    let mut extra = f.patch.clone();
+    extra.id = PatchId::new();
+    // Half the usage is a restored store over its quota: it must not grow either.
+    let full = store.used_bytes().unwrap();
+    for capacity in [full, full / 2] {
+        assert!(!repairs.take_cleanup_wake());
+        let error = repairs
+            .stage(
+                vec![(extra.clone(), DATA.to_vec())],
+                BlobId::new(),
+                capacity,
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(worker::blocked(&error), Some(Blocked::Uploads), "{error:#}");
+        assert!(
+            repairs.take_cleanup_wake(),
+            "cleanup may find newly unused files"
+        );
+        assert_eq!(store.used_bytes().unwrap(), full);
+        assert!(store.read(&extra).is_err());
+    }
+    for patch in [&f.patch, &stale, receipts[0].patch()] {
+        assert_eq!(store.read(patch).unwrap().data.as_ref(), DATA);
+    }
+    assert_eq!(
+        f.db.article_repairs("stale@loopback").await.unwrap(),
+        [stale]
+    );
+    drop((receipts, store, repairs));
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_known_shortfall_defers_without_reading_the_source_until_something_changes() {
+    use infinidysk_db::repair_bucket::Mode;
+    use tokio::sync::watch;
+    let f = Fixture::new().await;
+    f.publish().await;
+    let (repairs, vfs, reader) = delivery(&f).await;
+    drop(reader);
+    let client = Arc::new(Client::new([]));
+    let (_arr_tx, arr) = watch::channel(vec![]);
+    let (_settings_tx, settings) = watch::channel(infinidysk_health::Settings::default());
+    let health =
+        infinidysk_health::Health::new(f.db.clone(), Arc::clone(&client), arr, settings).unwrap();
+    let publisher = Publisher::new(Arc::clone(&repairs), vfs).unwrap();
+    let paused =
+        f.db.bind_repair_bucket([7; 32], "v1/marker/1", [8; 32], Mode::Paused, 1)
+            .await
+            .unwrap()
+            .unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let full = repairs.used_bytes().await.unwrap();
+    let mut next = f.patch.clone();
+    next.id = PatchId::new();
+    let shortfall = repairs
+        .stage(vec![(next, DATA.to_vec())], BlobId::new(), full, &cancel)
+        .await
+        .unwrap_err();
+    let item =
+        f.db.item_by_path("/content/source.bin")
+            .await
+            .unwrap()
+            .unwrap();
+    f.db.request_par2(Owner::Item(item.id), false, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let job =
+        f.db.claim_par2_lane(1, false, false)
+            .await
+            .unwrap()
+            .unwrap();
+    repairs.remember_shortfall(&job, &shortfall);
+    let mut short = worker::Progress::default();
+    short.store_bytes = full;
+    macro_rules! perform {
+        ($progress:expr) => {
+            repairs
+                .perform(&client, &publisher, &health, &job, &cancel, $progress)
+                .await
+                .unwrap_err()
+        };
+    }
+    // This fixture's NZB is unreadable, so any read of the source fails on it.
+    let reread = |error: anyhow::Error| error.to_string().contains("original NZB");
+    let error = perform!(&short);
+    assert_eq!(worker::blocked(&error), Some(Blocked::Uploads), "{error:#}");
+    assert!(
+        reread(perform!(&worker::Progress::default())),
+        "room appeared"
+    );
+    let error = perform!(&short);
+    assert_eq!(worker::blocked(&error), Some(Blocked::Uploads), "{error:#}");
+    f.db.revise_repair_bucket(&paused, Mode::Active)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(reread(perform!(&short)), "the binding changed");
+    drop(repairs);
+    f.close().await;
+}
+
+#[tokio::test]
 async fn staging_and_cleanup_keep_the_union_of_cutover_and_undo_repairs() {
     let f = Fixture::new().await;
     let (repairs, vfs, reader) = delivery(&f).await;

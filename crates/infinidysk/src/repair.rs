@@ -60,7 +60,8 @@ pub struct Repairs {
     store: Mutex<Option<Store>>,
     readers: Arc<Semaphore>,
     /// The single reconstruction lane records its last possibly committed claim
-    /// so cancellation cannot override a result awaiting settlement.
+    /// so cancellation cannot override a result awaiting settlement. Staging reads the
+    /// bucket binding under this lock, so a binding change that alters eviction must hold it.
     lifecycle: Arc<tokio::sync::Mutex<Option<infinidysk_db::repair_jobs::Claim>>>,
     known: Mutex<Known>,
     refresh: Arc<tokio::sync::Mutex<()>>,
@@ -72,8 +73,8 @@ pub struct Repairs {
     /// Set when an operator retires a rollback database so cleanup runs promptly.
     cleanup_due: AtomicBool,
     cleanup_wake: Arc<Notify>,
-    /// Consecutive storage deferrals per job, for their backoff. Lost on restart.
-    blocked: Mutex<HashMap<uuid::Uuid, u32>>,
+    /// Storage deferrals per job: their backoff and any known space shortfall. Lost on restart.
+    blocked: Mutex<HashMap<uuid::Uuid, worker::Deferral>>,
     /// Held by tests to stop the worker before its next cancellation poll.
     #[cfg(test)]
     poll_gate: tokio::sync::Mutex<()>,

@@ -52,6 +52,26 @@ fn unavailable(reason: impl Into<String>) -> Unavailable {
     Unavailable(reason.into())
 }
 
+/// A job deferred by storage: its backoff step and, after a batch did not fit a bound
+/// store, what must change before the job reads its source again.
+#[derive(Default)]
+pub(super) struct Deferral {
+    step: u32,
+    /// The job generation the shortfall was found for.
+    space: Option<(i64, Shortfall)>,
+}
+
+/// With a bucket bound in any mode, staging removes only unused files, and they cannot
+/// make room for the batch. The store must shrink first: uploads and idle eviction free
+/// space, and a cleanup pass removes files that became unused.
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("{}", Blocked::Uploads)]
+pub(super) struct Shortfall {
+    /// What the whole batch charges, descriptor headers included.
+    needed: u64,
+    binding: infinidysk_db::repair_bucket::Binding,
+}
+
 /// One attempt's result. [`Outcome::finish`] alone decides state, retry and stored outcome.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Outcome {
@@ -494,9 +514,9 @@ impl Repairs {
             if waits.len() >= 1_024 && !waits.contains_key(&job.id) {
                 waits.clear();
             }
-            let step = waits.entry(job.id).or_default();
-            let current = *step;
-            *step = step.saturating_add(1);
+            let deferral = waits.entry(job.id).or_default();
+            let current = deferral.step;
+            deferral.step = current.saturating_add(1);
             drop(waits);
             current
         };
@@ -508,6 +528,45 @@ impl Repairs {
         BLOCKED_MS
             .saturating_mul(1 << step.min(5))
             .min(BLOCKED_MAX_MS)
+    }
+
+    /// Keeps a staging shortfall so the job's next attempt can skip the source read.
+    pub(super) fn remember_shortfall(&self, job: &Job, error: &anyhow::Error) {
+        if let Some(short) = error.downcast_ref::<Shortfall>() {
+            self.blocked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(job.id)
+                .or_default()
+                .space = Some((job.generation, short.clone()));
+        }
+    }
+
+    /// Whether `job` would meet its known shortfall again. Freed bytes, another binding
+    /// or revision, or a new source generation each allow a full attempt. So does any
+    /// failed lookup, so stale information cannot hold a job.
+    ///
+    /// ponytail: `used` misses files that became unused since the last cleanup pass.
+    /// The shortfall wakes one pass and the idle lane runs one each hour, so such room
+    /// waits at most that long. Plan from the directory if that ever matters.
+    async fn still_short(self: &Arc<Self>, job: &Job, capacity: u64) -> bool {
+        let known = self
+            .blocked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&job.id)
+            .and_then(|deferral| deferral.space.clone());
+        let Some((generation, short)) = known else {
+            return false;
+        };
+        if generation != job.generation
+            || !matches!(self.db.repair_bucket().await, Ok(Some(binding)) if binding == short.binding)
+        {
+            return false;
+        }
+        self.used_bytes()
+            .await
+            .is_ok_and(|used| short.needed > capacity.saturating_sub(used))
     }
 
     async fn check(
@@ -601,6 +660,10 @@ impl Repairs {
     ) -> Result<Outcome> {
         if job.verify_only {
             return self.check(health, job, cancel, progress).await;
+        }
+        // Reading the whole source again cannot help while its batch still cannot fit.
+        if self.still_short(job, progress.store_bytes).await {
+            return Err(Blocked::Uploads.into());
         }
         let legacy = self
             .db
@@ -907,7 +970,8 @@ impl Repairs {
         let receipts = if repaired {
             progress.phase("Saving repaired articles");
             self.stage(pending, source.nzb(), progress.store_bytes, cancel)
-                .await?
+                .await
+                .inspect_err(|error| self.remember_shortfall(job, error))?
         } else {
             Vec::new()
         };
@@ -982,6 +1046,8 @@ impl Repairs {
     }
 
     /// Write one set's articles, evicting least recently read repairs of other NZBs for room.
+    /// With a rollback copy or a bucket binding in any mode, remove only unused files. A
+    /// bound store too full for the batch returns a [`Shortfall`] and wakes a cleanup pass.
     pub(super) async fn stage(
         self: &Arc<Self>,
         patches: Vec<(Patch, Vec<u8>)>,
@@ -1011,9 +1077,11 @@ impl Repairs {
                 }
                 needed = needed.saturating_add(patch::Store::charge(patch)?);
             }
-            // Staging and cleanup share the lifecycle lock. Only inspect
-            // rollback catalogs when this write actually needs eviction.
-            let retained = if needed <= capacity && store.used_bytes()? > capacity - needed {
+            // Staging and cleanup share the lifecycle lock. Only inspect rollback
+            // catalogs and the binding when this write actually needs eviction.
+            let (retained, binding) = if needed <= capacity
+                && store.used_bytes()? > capacity - needed
+            {
                 let saved = runtime.block_on(repairs.rollback_patches(&stopped)).map_err(|error| {
                     unavailable(format!("repair store full. Eviction paused to protect retained repairs: {error}"))
                 })?;
@@ -1021,16 +1089,27 @@ impl Repairs {
                 runtime
                     .block_on(stopped.run_until_cancelled(repairs.db.drain_repair_writes()))
                     .ok_or(patch::Error::Cancelled)??;
-                saved
+                (saved, runtime.block_on(repairs.db.repair_bucket())?)
             } else {
-                None
+                (None, None)
             };
             // A failed write or refused publication cannot undo an earlier live eviction.
-            // With a saved database, reclaim only files outside every catalog.
-            let eligible = |owner: Option<BlobId>| {
-                owner.is_none() || (retained.is_none() && owner != Some(nzb))
-            };
+            // With a saved database or a bound bucket, even off, paused or unreachable,
+            // reclaim only files outside every catalog. Idle eviction alone frees live
+            // copies, after checking the bucket copy.
+            let live = retained.is_none() && binding.is_none();
+            let eligible =
+                |owner: Option<BlobId>| owner.is_none() || (live && owner != Some(nzb));
             let full = || -> anyhow::Error {
+                if let Some(binding) = &binding {
+                    // Removing files that became unused may already make room.
+                    repairs.wake_cleanup();
+                    return Shortfall {
+                        needed,
+                        binding: binding.clone(),
+                    }
+                    .into();
+                }
                 unavailable(if retained.is_none() {
                     "repaired articles exceed the repair store"
                 } else {
@@ -1054,6 +1133,12 @@ impl Repairs {
                 Err(patch::Error::Capacity) => return Err(full()),
                 result => result?,
             };
+            // Eviction stops short when a planned file is in use by then. A write needs
+            // no room beyond its charge: `linkat` publishes the temporary file in place.
+            // Refuse the whole batch before writing any of it.
+            if needed > capacity.saturating_sub(store.used_bytes()?) {
+                return Err(full());
+            }
             patches
                 .into_iter()
                 .map(|(patch, bytes)| {
@@ -1219,15 +1304,19 @@ pub(super) fn file_meta_heap_bytes(meta: &infinidysk_core::FileMeta) -> usize {
 
 /// The storage deferral `error` carries: a [`Blocked`] signal, or a repair read that
 /// storage could not serve, at any depth of the chain.
-fn blocked(error: &anyhow::Error) -> Option<Blocked> {
+pub(super) fn blocked(error: &anyhow::Error) -> Option<Blocked> {
     error.chain().find_map(|cause| {
-        cause.downcast_ref::<Blocked>().copied().or_else(|| {
-            matches!(
-                cause.downcast_ref::<infinidysk_nntp::Error>(),
-                Some(infinidysk_nntp::Error::RepairUnavailable)
-            )
-            .then_some(Blocked::Storage)
-        })
+        cause
+            .downcast_ref::<Blocked>()
+            .copied()
+            .or_else(|| cause.is::<Shortfall>().then_some(Blocked::Uploads))
+            .or_else(|| {
+                matches!(
+                    cause.downcast_ref::<infinidysk_nntp::Error>(),
+                    Some(infinidysk_nntp::Error::RepairUnavailable)
+                )
+                .then_some(Blocked::Storage)
+            })
     })
 }
 
