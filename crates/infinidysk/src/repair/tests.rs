@@ -943,6 +943,56 @@ async fn database_backup_embeds_verified_patches_and_restores_without_the_origin
 }
 
 #[tokio::test]
+async fn a_restore_that_cannot_write_keeps_the_embedded_bytes_for_the_next_start() {
+    let f = Fixture::new().await;
+    f.publish().await;
+    let client = Client::new([]);
+    let repairs = install(&client, f.db.clone(), f.root.join("repairs"));
+    let backup = f.root.join("backup.sqlite");
+    repairs
+        .backup_into(&backup, &tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap();
+    drop((repairs, client));
+    let restored = Db::connect(&crate::app::sqlite_url(&backup)).await.unwrap();
+    let dir = f.root.join("restored");
+    // Another owner holds the new store, so the restore cannot write the file.
+    let held = Store::open(&dir, u64::MAX).unwrap();
+    let client = Client::new([]);
+    let repairs = install(&client, restored.clone(), dir.clone());
+    repairs.restore_embedded().await.unwrap();
+    assert_eq!(
+        restored
+            .repair_payload(f.patch.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(DATA),
+        "the backup's bytes stay until their file is durable"
+    );
+    drop((repairs, client, held));
+
+    // The next start restores the file and only then lets the embedded bytes go.
+    let client = Client::new([]);
+    let repairs = install(&client, restored.clone(), dir);
+    repairs.restore_embedded().await.unwrap();
+    assert!(restored.repair_payload(f.patch.id).await.unwrap().is_none());
+    assert_eq!(
+        client
+            .repaired("repair@loopback", None)
+            .await
+            .unwrap()
+            .unwrap()
+            .data
+            .as_ref(),
+        DATA
+    );
+    drop((repairs, client));
+    restored.close().await;
+    f.close().await;
+}
+
+#[tokio::test]
 async fn startup_reconciles_bucket_copies_offline_without_resetting_health() {
     use infinidysk_db::{
         HealthState, Recheck,
