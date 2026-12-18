@@ -212,11 +212,11 @@ pub(super) async fn run(admin: Arc<Admin>, job: Arc<Mutex<Job>>, start: Start) {
     let (deadline_tx, deadline_rx) = watch::channel(None);
     {
         let mut job = lock(&job);
-        job.providers[0].state = RunState::Running;
         // `DELETE` may have marked it stopping already.
         if job.state == RunState::Pending {
             job.state = RunState::Running;
         }
+        job.providers[0].state = job.state;
     }
     let watcher = watch_stops(
         start.guard.clone(),
@@ -295,10 +295,7 @@ async fn watch_stops(
         }
     };
     stops.stop(why);
-    let mut job = lock(&job);
-    if !job.state.ended() {
-        job.state = RunState::Stopping;
-    }
+    lock(&job).begin_stop();
 }
 
 async fn sleep_until(at: Option<tokio::time::Instant>) {

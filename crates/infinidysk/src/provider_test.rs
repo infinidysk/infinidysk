@@ -463,6 +463,22 @@ fn lock(job: &Mutex<Job>) -> MutexGuard<'_, Job> {
     job.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+impl Job {
+    /// Marks a job that has not ended, and its runs, as stopping, so no run of a
+    /// stopping job still shows as running.
+    fn begin_stop(&mut self) {
+        if self.state.ended() {
+            return;
+        }
+        self.state = RunState::Stopping;
+        for run in &mut self.providers {
+            if !run.state.ended() {
+                run.state = RunState::Stopping;
+            }
+        }
+    }
+}
+
 /// Starts a speed test of one saved provider, enabled or not, at its saved connection
 /// limit and effective depth. The body states the most bytes the test may download and the
 /// settings revision of the preview the user saw. The test stores a verified speed and
@@ -601,11 +617,7 @@ pub async fn delete_provider_test(
         .map(|c| (c.cancel.clone(), Arc::clone(&c.job)))
         .ok_or(Fail::NotFound)?;
     cancel.cancel();
-    let mut job = lock(&job);
-    if !job.state.ended() {
-        job.state = RunState::Stopping;
-    }
-    drop(job);
+    lock(&job).begin_stop();
     Ok(StatusCode::NO_CONTENT)
 }
 

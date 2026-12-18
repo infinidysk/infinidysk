@@ -380,6 +380,11 @@ async fn the_user_settings_changes_and_playback_stop_a_test_and_keep_the_last_sp
         app.send("DELETE", &path, "").await.0,
         "HTTP/1.1 204 No Content"
     );
+    // A stopping job shows no run still measuring.
+    let job = app.status().await["job"].clone();
+    if job["state"] == "stopping" {
+        assert_eq!(job["providers"][0]["state"], "stopping", "{job}");
+    }
     let job = app.ended().await;
     assert_eq!(job["state"], "cancelled", "{job}");
     assert_eq!(job["providers"][0]["error"]["reason"], "cancelled");
