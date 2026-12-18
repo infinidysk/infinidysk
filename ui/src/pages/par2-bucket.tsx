@@ -789,7 +789,7 @@ function DetachDialog({
   const offerExpand = !!only && only.articles > 0 && space?.over !== false;
   const left = jobs.data?.bucket ? jobs.data.bucket.indexes.objects + jobs.data.bucket.recovery.objects : 0;
   // A failed reread blocks even with older numbers cached: the confirmation shows only a fresh cost.
-  const failure = estimate.error ?? quota.error;
+  const failure = estimate.error ?? jobs.error ?? quota.error;
   const blocked = fetching || !!failure || !only || quota.data == null || (space?.over === true && !expand) || detach.isPending;
   const normal = quota.data != null ? bytes(quota.data) : "";
 
