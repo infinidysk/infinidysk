@@ -363,6 +363,9 @@ impl Repairs {
         let mut after = None;
         let mut missing_local = 0_u64;
         let mut failed_restores = 0_u64;
+        // A single unavailable store can affect every file in a large backup.
+        let mut rechecks = 0_u64;
+        let mut first_failure = None;
         loop {
             let patches = self.db.startup_repairs(after).await?;
             if patches.is_empty() {
@@ -374,7 +377,8 @@ impl Repairs {
                 let patch = match entry.patch {
                     Ok(patch) => patch,
                     Err(error) => {
-                        tracing::warn!(patch = %id, reason = %error, "saved repair descriptor is invalid; affected files need a check");
+                        first_failure.get_or_insert_with(|| error.to_string());
+                        rechecks += 1;
                         self.db.recheck_missing_repair(id).await?;
                         continue;
                     }
@@ -405,9 +409,12 @@ impl Repairs {
                             self.db.set_repair_payload(&patch, None).await?;
                         }
                     }
-                    Err(_) if entry.on_disk.is_some() => {
+                    Err(error) if entry.on_disk.is_some() => {
                         // Bucket-only rows normally have no file. No startup S3 scan,
                         // provider recheck or reset of a healthy file on that account.
+                        if entry.on_disk == Some(true) || entry.embedded {
+                            first_failure.get_or_insert_with(|| error.to_string());
+                        }
                         if entry.on_disk == Some(true) {
                             self.db.record_missing_local_patch(id).await?;
                             missing_local += 1;
@@ -415,18 +422,22 @@ impl Repairs {
                         failed_restores += u64::from(entry.embedded);
                     }
                     Err(error) => {
-                        tracing::warn!(reason = %error, "a saved repair is missing or corrupt; affected files need a check");
+                        first_failure.get_or_insert_with(|| error.to_string());
+                        failed_restores += u64::from(entry.embedded);
+                        missing_local += u64::from(!entry.embedded);
+                        rechecks += 1;
                         self.db.recheck_missing_repair(id).await?;
                     }
                 }
             }
         }
-        if missing_local > 0 || failed_restores > 0 {
+        if let Some(reason) = first_failure {
             tracing::warn!(
                 missing_local,
                 failed_restores,
-                reason = "some local repair files could not be read or restored",
-                "keeping the bucket references and any embedded repair data"
+                rechecks,
+                reason,
+                "some saved repairs could not be loaded. Embedded data will be retried on the next start"
             );
         }
         Ok(())
