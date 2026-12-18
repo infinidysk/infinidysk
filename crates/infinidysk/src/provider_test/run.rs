@@ -1075,6 +1075,9 @@ pub(super) async fn measure(
             Some(completion) = diagnostic.next() => {
                 if let Err(late) = flight.complete(&completion, window.as_mut().map(|(w, _, _)| w)) {
                     halt.get_or_insert(late);
+                } else if completion.at <= now && completion.result.is_ok() {
+                    // The final tick or cancellation can win over a queued reply.
+                    frozen.articles += 1;
                 }
             }
         }

@@ -376,6 +376,46 @@ async fn a_budget_that_would_hold_back_a_measured_request_fails_the_window() {
 }
 
 #[tokio::test]
+async fn a_reply_queued_before_the_stop_counts_toward_the_total() {
+    let s = setup(2, 1, None).await;
+    let ledger = ledger(&s.quota);
+    let (mut diagnostic, opening) = s.lease(&ledger, 1).await;
+    let (asked, release) = s.server.hold_article(&s.first_article());
+    let lease = diagnostic.token().clone();
+    let cursor = s.workload.cursor();
+    let mut last = None;
+    {
+        let mut progress = |_, sample| last = Some(sample);
+        let run = measure(
+            &mut diagnostic,
+            &opening,
+            &ledger,
+            &cursor,
+            far(),
+            &mut progress,
+        );
+        tokio::pin!(run);
+        tokio::select! {
+            _ = &mut run => panic!("the first reply is held"),
+            request = asked => request.unwrap(),
+        }
+        // Leave the sampler unpolled until the worker has completed the reply.
+        release.send(()).unwrap();
+        tokio::time::timeout(SECOND, async {
+            while s.downloads.available_permits() != 64 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        lease.cancel();
+        assert!(matches!(run.await.halt, Some(Halt::Ended)));
+    }
+    assert_eq!(last.unwrap().articles, 1);
+    diagnostic.finish().await;
+}
+
+#[tokio::test]
 async fn a_stopped_measurement_shows_no_speed_and_no_drained_bytes() {
     let s = setup(3, 2, Some(2_000_000)).await;
     let ledger = ledger(&s.quota);
