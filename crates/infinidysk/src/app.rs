@@ -729,6 +729,13 @@ pub async fn serve_with(
     repairs
         .bucket()
         .start(&settings.par2_bucket, cancel.clone());
+    let bucket_task = infinidysk_core::experiment(crate::repair::bucket::EXPERIMENT).then(|| {
+        tokio::spawn(crate::repair::bucket::copy::follow(
+            Arc::clone(&repairs),
+            repairs.bucket_changes(),
+            cancel.clone(),
+        ))
+    });
     let restart = Arc::new(AtomicBool::new(false));
     let backups = Arc::new(
         crate::backup::Backups::new(crate::backup::Parts {
@@ -867,6 +874,10 @@ pub async fn serve_with(
             reason = "repair finalization is still pending",
             "repair will reconcile after restart"
         );
+    }
+    if let Some(task) = bucket_task {
+        task.abort();
+        let _ = task.await;
     }
     pin_task.abort();
     worker.abort();

@@ -144,9 +144,19 @@ pub async fn get_par2_status(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Par2Status>, Fail> {
-    par2_status(admin.queue.db(), &admin.vfs, id)
-        .await
-        .map(Json)
+    let mut status = par2_status(admin.queue.db(), &admin.vfs, id).await?;
+    if let Some(coverage) = &mut status.coverage
+        && coverage.bucket_only > 0
+        && !coverage
+            .issues
+            .contains(&coverage::CoverageIssue::BucketOff)
+        && admin.repairs.bucket_session().is_none()
+    {
+        coverage
+            .issues
+            .push(coverage::CoverageIssue::BucketUnavailable);
+    }
+    Ok(Json(status))
 }
 
 pub(super) async fn par2_status(

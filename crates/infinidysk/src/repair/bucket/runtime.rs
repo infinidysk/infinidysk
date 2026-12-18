@@ -61,7 +61,7 @@ pub(crate) struct Session {
     /// work either way.
     pub(crate) write_mode: Option<WriteMode>,
     /// Resume may restore only a mode tested with this session's actual settings.
-    tested_mode: Option<WriteMode>,
+    pub(super) tested_mode: Option<WriteMode>,
     /// Cancelled when this session is replaced, the bucket is turned off, or at shutdown.
     pub(crate) cancel: CancellationToken,
     /// Keep PAR2 recovery data: the bucket and the `par2-repair` experiment are both on.
@@ -73,6 +73,7 @@ pub(crate) struct Session {
 /// Where the bucket stands, for status displays.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
+#[schema(as = RepairBucketState)]
 pub enum State {
     /// The `par2-bucket` experiment is off: no bucket I/O.
     Disabled,

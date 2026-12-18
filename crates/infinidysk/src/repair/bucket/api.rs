@@ -1,11 +1,11 @@
-//! `POST /api/v1/health/par2/bucket/check`.
+//! Test and manage the private repair bucket. None of these responses include keys.
 
 use std::sync::{Arc, LazyLock};
 
 use axum::Json;
 use axum::extract::State;
 use hmac::{Hmac, KeyInit as _, Mac as _};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -13,6 +13,53 @@ use uuid::Uuid;
 use super::{Bucket, EXPERIMENT, Probe, Problem, hex};
 use crate::admin::{Admin, ApiError, Fail};
 use crate::config::Par2Bucket;
+
+#[derive(Serialize, ToSchema)]
+pub struct BucketStatus {
+    connection: super::runtime::State,
+    /// A marker read succeeded, but this connection has no tested write mode.
+    needs_write_test: bool,
+    /// Since this client connected. Independent of the provider statistics window.
+    transfers: Option<super::transport::Transfers>,
+}
+
+fn status(repairs: &crate::repair::Repairs) -> BucketStatus {
+    let session = repairs.bucket_session();
+    BucketStatus {
+        connection: repairs.bucket().state(),
+        needs_write_test: session.as_ref().is_some_and(|s| s.tested_mode.is_none()),
+        transfers: session.map(|s| s.client.transfers()),
+    }
+}
+
+/// Current access and completed transfers. Reads no objects or credentials.
+#[utoipa::path(get, path = "/api/v1/health/par2/bucket", tag = "health",
+    responses((status = 200, body = BucketStatus)))]
+pub async fn get_bucket(State(admin): State<Arc<Admin>>) -> Json<BucketStatus> {
+    Json(status(&admin.repairs))
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BucketUploads {
+    enabled: bool,
+}
+
+/// Pause or resume new uploads, recovery collection and live eviction. Reads continue.
+#[utoipa::path(put, path = "/api/v1/health/par2/bucket/uploads", tag = "health",
+    request_body = BucketUploads, responses((status = 200, body = BucketStatus),
+        (status = 409, body = ApiError), (status = 500, body = ApiError)))]
+pub async fn put_bucket_uploads(
+    State(admin): State<Arc<Admin>>,
+    Json(request): Json<BucketUploads>,
+) -> Result<Json<BucketStatus>, Fail> {
+    // Complete the session replacement even if the caller disconnects during COMMIT.
+    let bucket = Arc::clone(admin.repairs.bucket());
+    tokio::spawn(async move { bucket.set_uploads(request.enabled).await })
+        .await
+        .map_err(|_| Fail::Internal)??;
+    Ok(Json(status(&admin.repairs)))
+}
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct BucketCheck {

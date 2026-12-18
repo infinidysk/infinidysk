@@ -1,7 +1,7 @@
 //! The S3-compatible bucket for PAR2 repairs (`infinidysk-lab:plans/issue-2236.md`).
 //!
-//! This module talks to the bucket and nothing else. It holds no references, starts
-//! no work and never deletes objects. Callers own what to store and when.
+//! One session owns access to the bound destination. Background copies use the
+//! local repair catalog and never delete bucket objects.
 //!
 //! - [`Bucket::connect`] builds a client from checked [`Par2Bucket`] settings. Requests
 //!   go directly over HTTPS with normal certificate and host name checks: no proxy (not
@@ -22,13 +22,6 @@
 //!
 //! Errors never carry service text, URLs, keys or the bucket name, so a [`Problem`]
 //! may be logged and shown as it is.
-
-// ponytail: the copy worker, read-through and enable flow of #2236 call the rest of this
-// interface; they land in later changes. Remove this once they do.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by #2236 parts that land later")
-)]
 
 pub mod api;
 pub(crate) mod copy;

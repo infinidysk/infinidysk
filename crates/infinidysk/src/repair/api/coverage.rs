@@ -36,6 +36,8 @@ pub enum CoverageIssue {
     BucketDetached,
     /// Some articles exist only in the bucket, and bucket access is off.
     BucketOff,
+    /// The file needs the bound bucket and the server has no active connection.
+    BucketUnavailable,
     /// The last upload or check of some bucket copies failed. They are retried.
     CopyFailed,
     /// Two saved repairs of one article differ, so reads of that article fail.

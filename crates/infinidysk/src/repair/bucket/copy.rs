@@ -52,6 +52,36 @@ const PAUSE_MIN: Duration = if cfg!(test) {
 };
 const PAUSE_MAX: Duration = Duration::from_mins(30);
 
+/// A replaced session cancels its own pass. Read the newest revision before
+/// restarting so a pause, reconnect or credential change never starts two writers.
+pub(crate) async fn follow(
+    repairs: Arc<Repairs>,
+    mut changes: tokio::sync::watch::Receiver<Option<Arc<super::Session>>>,
+    shutdown: CancellationToken,
+) {
+    loop {
+        let current = changes.borrow_and_update().clone();
+        if let Some(session) = current
+            && let Some(mode) = session.write_mode
+        {
+            run(
+                &repairs,
+                &session.binding,
+                &session.client,
+                mode,
+                &session.background,
+                &repairs.copy_wake,
+                &session.cancel,
+            )
+            .await;
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            changed = changes.changed() => if changed.is_err() { return; }
+        }
+    }
+}
+
 /// Copies committed repairs to `bucket` until `cancel`. Call it for an active `binding`
 /// with the [`WriteMode`] its connection test chose, and cancel it when the binding's
 /// revision ends or the server stops; a cancelled loop confirms nothing.

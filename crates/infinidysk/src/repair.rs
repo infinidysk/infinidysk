@@ -73,6 +73,8 @@ pub struct Repairs {
     /// Set when an operator retires a rollback database so cleanup runs promptly.
     cleanup_due: AtomicBool,
     cleanup_wake: Arc<Notify>,
+    /// A publication while copying is busy leaves one wake for the next pass.
+    copy_wake: Notify,
     /// Storage deferrals per job: their backoff and any known space shortfall. Lost on restart.
     blocked: Mutex<HashMap<uuid::Uuid, worker::Deferral>>,
     /// Held by tests to stop the worker before its next cancellation poll.
@@ -108,6 +110,7 @@ pub fn install(client: &Client, db: Db, path: PathBuf) -> Arc<Repairs> {
         cleanup_pause: Mutex::new(None),
         cleanup_due: AtomicBool::new(false),
         cleanup_wake: Arc::new(Notify::new()),
+        copy_wake: Notify::new(),
         blocked: Mutex::new(HashMap::new()),
         #[cfg(test)]
         poll_gate: tokio::sync::Mutex::new(()),
@@ -139,13 +142,11 @@ fn same_body(a: &Patch, b: &Patch) -> bool {
 
 impl Repairs {
     /// The current bucket session; `None` while the bucket may not be used.
-    #[expect(dead_code, reason = "bucket workers of #2236 land later")]
     pub(crate) fn bucket_session(&self) -> Option<Arc<bucket::Session>> {
         self.bucket.session()
     }
 
     /// Wakes when [`Self::bucket_session`] changes.
-    #[expect(dead_code, reason = "bucket workers of #2236 land later")]
     pub(crate) fn bucket_changes(
         &self,
     ) -> tokio::sync::watch::Receiver<Option<Arc<bucket::Session>>> {

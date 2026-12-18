@@ -172,6 +172,7 @@ impl Bucket {
     }
 
     /// Endpoint, bucket, region, prefix and addressing; no keys.
+    #[cfg(test)]
     pub(crate) fn destination(&self) -> &Destination {
         &self.0.destination
     }
