@@ -23,7 +23,7 @@ mod diagnostic;
 pub use checks::ImportChecks;
 pub use diagnostic::{
     Busy, CheckAdmission, Cleanup, Diagnostic, DiagnosticRequest, DiagnosticTarget, LimitEvidence,
-    OpenPlan, Opening, Refused, Reserve, Sibling,
+    OpenPlan, Opening, QUIT_MAX_BYTES, Refused, Reserve, SETUP_ATTEMPT_MAX_BYTES, Sibling,
 };
 use diagnostic::{LeaseShared, Registration};
 

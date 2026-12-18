@@ -927,19 +927,25 @@ impl Connection {
     /// [`connect`](Self::connect), with the stage a failure happened in.
     pub(crate) async fn connect_staged(endpoint: &Endpoint) -> Result<Self, (Stage, Error)> {
         let deadline = tokio::time::Instant::now() + endpoint.timeout;
-        Self::connect_staged_until(endpoint, deadline, &endpoint.route.retired).await
+        Self::connect_staged_until(endpoint, deadline, &endpoint.route.retired, None).await
     }
 
     /// [`connect_staged`](Self::connect_staged), with all of it ending by `deadline`.
     /// `retired` stops it with [`Error::Closed`] until the provider is reached: through
     /// lookup, TCP connect and SOCKS5. A handshake with the provider runs on.
+    ///
+    /// `setup` counts the bytes of this connect, failed or not, into another meter
+    /// than the endpoint's (one that counts into it, as [`Usage::within`] does), and
+    /// whether they are read uncapped; the connection then stays attributed to it
+    /// until [`attribute`](Self::attribute) moves it.
     pub(crate) async fn connect_staged_until(
         endpoint: &Endpoint,
         deadline: tokio::time::Instant,
         retired: &CancellationToken,
+        setup: Option<(&Arc<Usage>, bool)>,
     ) -> Result<Self, (Stage, Error)> {
         let mut stage = Stage::Resolve;
-        let connect = Self::connect_at(endpoint, &mut stage, deadline, retired);
+        let connect = Self::connect_at(endpoint, &mut stage, deadline, retired, setup);
         let result = tokio::time::timeout_at(deadline, connect)
             .await
             .unwrap_or(Err(Error::Timeout));
@@ -954,6 +960,7 @@ impl Connection {
         stage: &mut Stage,
         deadline: tokio::time::Instant,
         retired: &CancellationToken,
+        setup: Option<(&Arc<Usage>, bool)>,
     ) -> Result<Self, Error> {
         let timeout_after = endpoint.timeout;
         let started = Instant::now();
@@ -993,7 +1000,10 @@ impl Connection {
         let mut conn = Self {
             stream: Metered {
                 inner: stream,
-                usage: endpoint.usage.clone(),
+                usage: setup.map_or_else(
+                    || endpoint.usage.clone(),
+                    |(meter, _)| Some(Arc::clone(meter)),
+                ),
                 unpaid: 0,
                 accounted: 0,
                 tls_error: None,
@@ -1009,7 +1019,8 @@ impl Connection {
             // Set after login, so the connect deadline never covers a local limit wait.
             bandwidth: None,
             base_usage: endpoint.usage.clone(),
-            uncapped: false,
+            // Uncapped setup bytes are forgiven, never billed to a later read.
+            uncapped: setup.is_some_and(|(_, uncapped)| uncapped),
         };
         *stage = Stage::Greeting;
         match conn.read_status().await? {

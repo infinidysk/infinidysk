@@ -9,12 +9,20 @@ use std::time::{Duration, Instant};
 use infinidysk_nntp::{
     Bandwidth, Busy, Client, Completion, Credentials, DiagnosticRequest, DiagnosticTarget,
     DialProblem, Downloads, Endpoint, LimitEvidence, OpenPlan, Pool, PoolConfig, Provider, Refused,
-    Reserve, Sibling, TlsMode, Usage, Workload,
+    Reserve, SETUP_ATTEMPT_MAX_BYTES, Sibling, TlsMode, Usage, Workload,
 };
 use infinidysk_testkit::{Corpus, LoopbackServer, Refusal, post};
 use tokio_util::sync::CancellationToken;
 
 const ARTICLE_SIZE: usize = 64 * 1024;
+/// `200 loopback ready\r\n`.
+const GREETING_LEN: u64 = 20;
+/// `281 authentication accepted\r\n`, the reply to `AUTHINFO USER`.
+const LOGIN_LEN: u64 = 29;
+/// `502 too many connections\r\n`.
+const REFUSAL_LEN: u64 = 26;
+/// `205 closing connection\r\n`.
+const GOODBYE_LEN: u64 = 24;
 
 struct Setup {
     endpoint: Endpoint,
@@ -124,6 +132,11 @@ async fn a_diagnostic_measures_on_production_workers_and_keeps_the_playback_rese
         "the shared budget keeps the reserve's slots"
     );
     assert_eq!(opening.limit, LimitEvidence::None);
+    assert_eq!(
+        opening.setup_bytes,
+        2 * GREETING_LEN,
+        "only the diagnostic's own connects"
+    );
     assert!(diagnostic.reserve_intact());
     assert_eq!(server.logins(), 0, "no credentials, no AUTHINFO");
     assert_eq!(server.open_connections(), 4);
@@ -157,7 +170,11 @@ async fn a_diagnostic_measures_on_production_workers_and_keeps_the_playback_rese
     }
     workers.sort_unstable();
     assert_eq!(workers, [0, 1, 2], "each request stays on its worker");
-    assert_eq!(meter.used(), wire, "the meter counts exactly the replies");
+    assert_eq!(
+        meter.used(),
+        opening.setup_bytes + wire,
+        "the meter counts exactly its connects and replies"
+    );
     assert!(quota.used() >= wire, "and the quota counts them too");
     let counts = server.body_counts();
     assert!(ids[..3].iter().all(|id| counts.get(id) == Some(&1)));
@@ -190,6 +207,7 @@ async fn playback_preempts_at_once_and_owed_test_replies_drain_in_production() {
     let mut diagnostic = client.diagnose(request("p", 2, &meter)).await.unwrap();
     let opening = diagnostic.open(PLAN).await;
     assert_eq!((opening.reserved, opening.tested), (1, 2));
+    assert_eq!(opening.setup_bytes, 3 * GREETING_LEN);
 
     let held = &corpus.articles[0].message_id;
     let (arrived, release) = server.hold_article(held);
@@ -218,8 +236,8 @@ async fn playback_preempts_at_once_and_owed_test_replies_drain_in_production() {
     assert_eq!(completion.result.as_ref().ok(), Some(&ARTICLE_SIZE));
     assert_eq!(
         meter.used(),
-        completion.wire_bytes,
-        "drained bytes stay the test's"
+        opening.setup_bytes + completion.wire_bytes,
+        "drained bytes stay the test's; playback's never were"
     );
     let cleanup = diagnostic.finish().await;
     assert!(cleanup.preempted);
@@ -627,6 +645,255 @@ fn login_setup(server: &LoopbackServer, max_connections: usize, depth: usize) ->
     s
 }
 
+#[tokio::test]
+async fn setup_and_teardown_count_for_the_meter_once_and_playback_never_does() {
+    let corpus = Corpus::generate(1025, 8, ARTICLE_SIZE);
+    let server = LoopbackServer::start_limited(corpus.articles.clone(), 3)
+        .await
+        .unwrap();
+    let quota = Arc::new(Usage::default());
+    let mut s = login_setup(&server, 4, 2);
+    s.endpoint = s.endpoint.with_usage(Arc::clone(&quota));
+    let downloads = Downloads::new(32);
+    let client = Client::new([provider("p", s, &downloads)]);
+    client.prewarm(1).await;
+    let production = quota.used();
+    assert_eq!(production, GREETING_LEN + LOGIN_LEN);
+
+    let meter = Arc::new(Usage::within(Arc::clone(&quota)));
+    let mut diagnostic = client.diagnose(request("p", 2, &meter)).await.unwrap();
+    let plan = OpenPlan {
+        connections: 4,
+        parallel: 4,
+        starts_per_second: 20,
+    };
+    let opening = diagnostic.open(plan).await;
+    assert_eq!(
+        (opening.reused, opening.dialed, opening.attempts),
+        (1, 2, 3)
+    );
+    assert!(opening.attempts <= plan.max_attempts());
+    assert!(matches!(opening.limit, LimitEvidence::Explicit(_)));
+    // Two logins and the refused greeting, which counts too.
+    let setup_bytes = 2 * (GREETING_LEN + LOGIN_LEN) + REFUSAL_LEN;
+    assert_eq!(opening.setup_bytes, setup_bytes);
+    assert!(setup_bytes <= opening.attempts as u64 * SETUP_ATTEMPT_MAX_BYTES);
+    assert_eq!(meter.used(), setup_bytes);
+    assert_eq!(quota.used(), production + setup_bytes, "each byte once");
+    // The reserve is one of the diagnostic's new sockets, never tested.
+    assert_eq!((opening.reserved, opening.tested), (1, 2));
+
+    let mut wire = 0;
+    for (worker, article) in corpus.articles.iter().take(2).enumerate() {
+        diagnostic.send(worker, &article.message_id, None).unwrap();
+    }
+    while let Some(completion) = diagnostic.next().await {
+        assert!(completion.result.is_ok());
+        wire += completion.wire_bytes;
+    }
+    assert_eq!(diagnostic.outstanding(), 0);
+    assert_eq!(meter.used(), setup_bytes + wire);
+
+    let cleanup = diagnostic.finish().await;
+    assert!(cleanup.is_clean(), "{cleanup:?}");
+    assert_eq!(
+        (cleanup.returned, cleanup.closed, cleanup.verified),
+        (1, 1, 1)
+    );
+    let total = setup_bytes + wire + GOODBYE_LEN;
+    assert_eq!(
+        meter.used(),
+        total,
+        "the QUIT of a socket it closed is its own"
+    );
+    assert_eq!(quota.used(), production + total);
+
+    // Later playback on every remaining socket, the untested reserve included, is
+    // production's alone.
+    let before = quota.used();
+    let body = |i: usize| client.body(&corpus.articles[i].message_id, Workload::Stream, None);
+    let reads = tokio::join!(body(2), body(3), body(4), body(5));
+    for read in [reads.0, reads.1, reads.2, reads.3] {
+        read.unwrap();
+    }
+    // Production may also redial the slot the closed socket freed; its login is
+    // production's too.
+    assert!(client.stats()[0].connections.len() >= 2);
+    assert!(quota.used() > before + 4 * ARTICLE_SIZE as u64);
+    assert_eq!(meter.used(), total, "nothing after the end is billed to it");
+}
+
+#[tokio::test]
+async fn finish_waits_for_replies_owed_at_handover_while_playback_runs() {
+    let corpus = Corpus::generate(1025, 8, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let quota = Arc::new(Usage::default());
+    let mut s = setup(&server, 3, 2);
+    s.endpoint = s.endpoint.with_usage(Arc::clone(&quota));
+    let downloads = Downloads::new(32);
+    let client = Arc::new(Client::new([provider("p", s, &downloads)]));
+    let meter = Arc::new(Usage::within(Arc::clone(&quota)));
+    let mut diagnostic = client.diagnose(request("p", 2, &meter)).await.unwrap();
+    let opening = diagnostic.open(PLAN).await;
+    assert_eq!((opening.reserved, opening.tested), (1, 2));
+    assert_eq!(opening.setup_bytes, 3 * GREETING_LEN);
+
+    let ids: Vec<_> = corpus.articles.iter().map(|a| &a.message_id).collect();
+    let (a_arrived, a_release) = server.hold_article(ids[0]);
+    let (b_arrived, b_release) = server.hold_article(ids[1]);
+    diagnostic.send(0, ids[0], None).unwrap();
+    // Queued behind the held reply on the same socket.
+    diagnostic.send(0, ids[2], None).unwrap();
+    diagnostic.send(1, ids[1], None).unwrap();
+    a_arrived.await.unwrap();
+    b_arrived.await.unwrap();
+
+    let before = quota.used();
+    let started = Instant::now();
+    client.body(ids[3], Workload::Stream, None).await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "the reserve serves playback at once"
+    );
+    let playback = quota.used() - before;
+    assert!(playback > ARTICLE_SIZE as u64);
+    assert!(diagnostic.preempted() && diagnostic.token().is_cancelled());
+    assert_eq!(
+        meter.used(),
+        opening.setup_bytes,
+        "playback is not the test's"
+    );
+
+    // The token is already set; finish still owns the three owed replies.
+    let mut finish = tokio::spawn(diagnostic.finish());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut finish)
+            .await
+            .is_err(),
+        "finish waits for the replies owed at handover"
+    );
+    a_release.send(()).unwrap();
+    b_release.send(()).unwrap();
+    let cleanup = tokio::time::timeout(Duration::from_secs(5), finish)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(cleanup.preempted);
+    assert_eq!(cleanup.owed_at_handover, 3);
+    assert_eq!(cleanup.completions.len(), 3);
+    let mut sequences: Vec<_> = cleanup.completions.iter().map(|c| c.sequence).collect();
+    sequences.sort_unstable();
+    assert_eq!(sequences, [1, 2, 3], "each exactly once");
+    assert!(
+        cleanup
+            .completions
+            .iter()
+            .all(|c| c.after_handover && c.sent && c.result.is_ok())
+    );
+    let wire: u64 = cleanup.completions.iter().map(|c| c.wire_bytes).sum();
+    let total = opening.setup_bytes + wire;
+    assert_eq!(meter.used(), total);
+    assert_eq!(quota.used(), total + playback);
+    assert_eq!(downloads.available_permits(), 32, "no permit leaked");
+
+    // The workers drained the test's replies and serve playback for production.
+    let body = |i: usize| client.body(ids[i], Workload::Stream, None);
+    let reads = tokio::join!(body(4), body(5), body(6));
+    for read in [reads.0, reads.1, reads.2] {
+        read.unwrap();
+    }
+    assert_eq!(server.open_connections(), 3);
+    assert_eq!(meter.used(), total, "nothing after the end is billed to it");
+}
+
+#[tokio::test]
+async fn a_pinned_stat_preflight_completes_on_its_worker_with_its_end_time() {
+    let corpus = Corpus::generate(1025, 2, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let downloads = Downloads::new(32);
+    let client = Client::new([provider("p", setup(&server, 2, 2), &downloads)]);
+    let meter = Arc::new(Usage::default());
+    let mut diagnostic = client.diagnose(request("p", 2, &meter)).await.unwrap();
+    let opening = diagnostic.open(PLAN).await;
+    assert_eq!((opening.reserved, opening.tested), (1, 1));
+    assert!(diagnostic.next().await.is_none(), "nothing outstanding");
+    assert_eq!(diagnostic.stat(0, "not a<id"), Err(Refused::Invalid));
+    assert_eq!(diagnostic.stat(4, "x@test"), Err(Refused::NoWorker));
+
+    let sent = Instant::now();
+    let present = diagnostic.stat(0, &corpus.articles[0].message_id).unwrap();
+    let missing = diagnostic.stat(0, "missing@test").unwrap();
+    assert_eq!(
+        diagnostic.stat(0, &corpus.articles[1].message_id),
+        Err(Refused::Full),
+        "STAT counts against the worker's depth"
+    );
+    let first = next(&mut diagnostic).await;
+    let second = next(&mut diagnostic).await;
+    let received = Instant::now();
+    assert_eq!(
+        (first.sequence, second.sequence),
+        (present, missing),
+        "in order on its one worker"
+    );
+    assert_eq!(first.result.as_ref().ok(), Some(&0));
+    assert!(matches!(
+        second.result,
+        Err(infinidysk_nntp::Error::NotFound)
+    ));
+    for completion in [&first, &second] {
+        assert!(completion.sent && !completion.after_handover);
+        assert_eq!(completion.worker, 0);
+        assert!(completion.status_wait.is_none() && completion.body_time.is_none());
+        assert!(completion.wire_bytes > 0);
+        assert!(sent <= completion.at && completion.at <= received);
+    }
+    assert!(first.at <= second.at);
+    assert_eq!(
+        meter.used(),
+        opening.setup_bytes + first.wire_bytes + second.wire_bytes
+    );
+    assert_eq!((server.stat_commands(), server.body_commands()), (2, 0));
+    // No missing-article memory, breaker or health statistics for test requests.
+    let stats = &client.stats()[0];
+    assert_eq!(stats.trips, 0);
+    assert!(
+        stats
+            .workloads
+            .iter()
+            .all(|w| w.attempts.iter().all(|&n| n == 0) && w.failed == 0)
+    );
+    let cleanup = diagnostic.finish().await;
+    assert!(cleanup.is_clean(), "{cleanup:?}");
+    client
+        .stat(&corpus.articles[0].message_id, Workload::Stream, None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn finish_joins_a_login_when_the_caller_stops_waiting_for_open() {
+    let server = LoopbackServer::start([]).await.unwrap();
+    let (arrived, _release) = server.hold_login();
+    let target = login_setup(&server, 1, 1);
+    let client = Client::new([provider("p", target, &Downloads::new(2))]);
+    let mut diagnostic = client
+        .diagnose(request("p", 1, &Arc::default()))
+        .await
+        .unwrap();
+    tokio::select! {
+        result = arrived => result.unwrap(),
+        _ = diagnostic.open(PLAN) => panic!("login still held"),
+    }
+    assert_eq!(client.stats()[0].connecting, 1);
+    diagnostic.finish().await;
+    assert_eq!(client.stats()[0].connecting, 0);
+}
+
 const LOGIN_LIMIT: &str = "481 too many connections for this account";
 
 #[tokio::test]
@@ -713,7 +980,7 @@ async fn a_login_limit_below_the_configured_count_measures_only_the_productive_c
     }
     assert!(per_worker.iter().all(|&n| n == DEPTH), "{per_worker:?}");
     assert_eq!(connections.len(), 28, "28 distinct productive sockets");
-    assert_eq!(meter.used(), wire);
+    assert_eq!(meter.used(), opening.setup_bytes + wire);
     assert!(
         server.body_counts().values().all(|&n| n == 1),
         "no BODY was sent twice"

@@ -7,7 +7,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use infinidysk_core::trace::{Outcome, Probe, Reason, SlotTracker, Step};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::article::{Body, Expect};
@@ -412,6 +412,27 @@ struct Worker {
     lease: u64,
     /// Told how the socket closed, for an owner waiting for that.
     farewell: Farewell,
+    /// Who its bytes count for between replies: its lease's meter while lent (or
+    /// closing for the lease), else the endpoint's usage.
+    placed: watch::Sender<Attribution>,
+}
+
+/// The meter a worker's idle and closing bytes count into, and whether it reads
+/// uncapped: a diagnostic lease's while the lease owns it, `None` in production.
+pub(crate) type Attribution = Option<(Arc<Usage>, bool)>;
+
+fn attribution_owner(placement: &Attribution) -> Owner {
+    placement
+        .as_ref()
+        .map(|(meter, uncapped)| (Arc::as_ptr(meter).addr(), *uncapped))
+}
+
+impl Worker {
+    /// Lends it to a lease, or with `None` gives it back to production.
+    fn place(&mut self, lease: u64, placement: Attribution) {
+        self.lease = lease;
+        self.placed.send_replace(placement);
+    }
 }
 
 /// How a worker's socket ended, for an owner that asked to hear it.
@@ -587,7 +608,7 @@ struct Request {
     diag: Option<Box<Diag>>,
 }
 
-/// One diagnostic BODY: its completion, meter and timing travel with the request.
+/// One diagnostic BODY or STAT: its completion, meter and timing travel with the request.
 pub(crate) struct Diag {
     pub(crate) worker: usize,
     pub(crate) sequence: u64,
@@ -636,6 +657,7 @@ impl Diag {
     fn finish(self, started: Instant, result: Option<Result<usize, Error>>) {
         let now = Instant::now();
         let completion = Completion {
+            at: now,
             worker: self.worker,
             sequence: self.sequence,
             connection: self.connection,
@@ -651,11 +673,14 @@ impl Diag {
     }
 }
 
-/// One diagnostic BODY's end. Every [`Diagnostic::send`](crate::Diagnostic::send) that
-/// was accepted produces exactly one, also when the request was discarded unsent or its
-/// connection was lost.
+/// One diagnostic request's end. Every [`Diagnostic::send`](crate::Diagnostic::send) or
+/// [`Diagnostic::stat`](crate::Diagnostic::stat) that was accepted produces exactly
+/// one, also when the request was discarded unsent or its connection was lost.
 #[derive(Debug)]
 pub struct Completion {
+    /// When it ended on its worker, read or discarded: the measurement time, also when
+    /// the caller takes it later.
+    pub at: Instant,
     /// Index of the cohort worker it was pinned to.
     pub worker: usize,
     /// The number [`send`](crate::Diagnostic::send) returned.
@@ -665,7 +690,8 @@ pub struct Completion {
     /// The command reached the connection. `false` means it was discarded unsent and
     /// cost nothing.
     pub sent: bool,
-    /// Decoded (CRC-checked) bytes, or why there are none. [`Error::Closed`] when the
+    /// Decoded (CRC-checked) bytes, or why there are none: 0 for a STAT the provider
+    /// has, [`Error::NotFound`] for one it lacks. [`Error::Closed`] when the
     /// connection was lost or the request was discarded.
     pub result: Result<usize, Error>,
     /// NNTP bytes of this reply on the wire: status line, body and terminator.
@@ -673,6 +699,7 @@ pub struct Completion {
     /// From the send to the head of its connection's reply queue.
     pub queued: Duration,
     /// From the head of the queue to the status line, without local bandwidth pacing.
+    /// `None` for a STAT: its round trip is `at` less the head of the queue.
     pub status_wait: Option<Duration>,
     /// From the status line to the last byte.
     pub body_time: Option<Duration>,
@@ -2501,7 +2528,14 @@ impl Pool {
             };
             let limit = tokio::time::Instant::now() + endpoint.timeout();
             let until = until.map_or(limit, |until| until.min(limit));
-            let conn = match Connection::connect_staged_until(&endpoint, until, &retired).await {
+            // A diagnostic's connect counts for its meter, failed or not.
+            let setup = slot
+                .meter
+                .as_ref()
+                .map(|(meter, uncapped)| (meter, *uncapped));
+            let conn = match Connection::connect_staged_until(&endpoint, until, &retired, setup)
+                .await
+            {
                 Ok(conn) => conn,
                 Err((stage, error)) => {
                     if let Some(report) = slot.report.take() {
@@ -2769,6 +2803,7 @@ impl Pool {
             role: Role::Connecting,
             probe,
             lease: None,
+            meter: None,
             id: 0,
             report: None,
             farewell: Farewell::default(),
@@ -2825,7 +2860,14 @@ impl Pool {
     }
 
     /// Hand them over under the same lock that returns them when playback starts.
-    pub(crate) fn lend_idle(&self, lease: u64, ended: &CancellationToken) -> usize {
+    /// From now on their idle and closing bytes count for `meter`.
+    pub(crate) fn lend_idle(
+        &self,
+        lease: u64,
+        ended: &CancellationToken,
+        meter: &Arc<Usage>,
+        uncapped: bool,
+    ) -> usize {
         let mut state = self.lock();
         if ended.is_cancelled() || state.closing {
             return 0;
@@ -2839,7 +2881,7 @@ impl Pool {
                 continue;
             }
             let mut worker = state.workers.remove(index);
-            worker.lease = lease;
+            worker.place(lease, Some((Arc::clone(meter), uncapped)));
             state.lent.push(worker);
             moved += 1;
         }
@@ -2849,10 +2891,13 @@ impl Pool {
 
     /// Starts one connect whose worker joins `lease`, bounded by the configured
     /// connection limit and never past a pause. `Ok(None)` when every slot is taken.
+    /// Every byte of the connect, failed or not, counts for `meter`.
     pub(crate) fn dial_lent(
         &self,
         lease: u64,
         dials: &CancellationToken,
+        meter: &Arc<Usage>,
+        uncapped: bool,
     ) -> Result<Option<impl Future<Output = Result<u32, DialFailure>> + Send + 'static>, DialFailure>
     {
         {
@@ -2884,6 +2929,7 @@ impl Pool {
         let (report, failed) = oneshot::channel();
         let mut slot = self.slot(None);
         slot.lease = Some((lease, dials.clone()));
+        slot.meter = Some((Arc::clone(meter), uncapped));
         slot.report = Some(report);
         let open = self.open(slot, None);
         Ok(Some(async move {
@@ -2923,7 +2969,7 @@ impl Pool {
                 break;
             };
             let mut worker = state.lent.remove(index);
-            worker.lease = 0;
+            worker.place(0, None);
             state.workers.push(worker);
         }
         drop(state);
@@ -2964,9 +3010,10 @@ impl Pool {
         for mut worker in ours {
             if publish && kept < keep && worker.load.load(Ordering::Relaxed) == 0 {
                 kept += 1;
-                worker.lease = 0;
+                worker.place(0, None);
                 state.workers.push(worker);
             } else {
+                // Its QUIT still counts for the lease.
                 farewells.push(farewell(&worker));
             }
         }
@@ -3046,11 +3093,12 @@ impl Pool {
         }
     }
 
-    /// Queues a diagnostic BODY on `member` with its permits. Never waits: `Err`
-    /// hands the permits back when the worker's queue is full or gone.
+    /// Queues a diagnostic BODY or STAT on `member` with its permits. Never waits:
+    /// `Err` hands the permits back when the worker's queue is full or gone.
     pub(crate) fn send_diag(
         &self,
         member: &Member,
+        command: Command,
         message_id: &str,
         permits: (Permit, Option<Permit>),
         diag: Diag,
@@ -3066,7 +3114,7 @@ impl Pool {
             _early: None,
         };
         let request = Request {
-            command: Command::Body,
+            command,
             message_id: message_id.to_owned(),
             reply: None,
             tag: Tag {
@@ -3135,8 +3183,9 @@ pub(crate) struct PoolHandle {
 
 impl PoolHandle {
     /// Ends `lease` here at once: connects resume, its unfinished connects stop and its
-    /// workers return to production with whatever replies they still owe, unless the
-    /// pool is detached, closing or retired; those workers close after their replies.
+    /// workers return to production with whatever replies they still owe. On a detached
+    /// pool they stay lent, so the owner can still close them with QUIT; on a closing
+    /// or retired pool they close after their replies.
     pub(crate) fn end(&self, lease: u64) {
         self.dials.cancel();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3148,9 +3197,13 @@ impl PoolHandle {
                 index += 1;
                 continue;
             }
+            if state.detached {
+                index += 1;
+                continue;
+            }
             let mut worker = state.lent.remove(index);
             if publish && !worker.tx.is_closed() {
-                worker.lease = 0;
+                worker.place(0, None);
                 state.workers.push(worker);
             }
         }
@@ -3232,6 +3285,8 @@ struct Slot {
     /// The diagnostic lease this connect is for; its worker joins [`State::lent`]
     /// unless the lease ended first.
     lease: Option<(u64, CancellationToken)>,
+    /// The diagnostic meter this connect's bytes count for, and whether uncapped.
+    meter: Attribution,
     /// Connection id once started.
     id: u32,
     /// Hears why a diagnostic's connect failed, with the stage it failed in.
@@ -3278,7 +3333,17 @@ impl Slot {
             .take()
             .filter(|(_, ended)| !ended.is_cancelled())
             .map(|(lease, _)| lease);
-        let task = tokio::spawn(run(self, conn, rx, config, usage, host));
+        // The connection counts for the meter it was opened for until production gets
+        // it; a detached pool's never does.
+        let setup = self.meter.take();
+        let owner = attribution_owner(&setup);
+        let placement = if lease.is_some() || state.detached {
+            setup
+        } else {
+            None
+        };
+        let (placed, placement) = watch::channel(placement);
+        let task = tokio::spawn(run(self, conn, rx, config, usage, host, owner, placement));
         state.failed_at = None;
         state.connect_error = None;
         state.connected = true;
@@ -3289,6 +3354,7 @@ impl Slot {
             link,
             lease: lease.unwrap_or(0),
             farewell,
+            placed,
         };
         match lease {
             Some(_) => state.lent.push(worker),
@@ -3475,6 +3541,26 @@ enum Idle {
     Received,
     HungUp,
     TimedOut,
+    /// The worker was lent to a lease or given back to production.
+    Placed,
+}
+
+/// Between replies: counts the connection's next bytes for where the worker is placed.
+async fn settle(
+    conn: &mut Connection,
+    owner: &mut Owner,
+    placed: &mut watch::Receiver<Attribution>,
+) {
+    let placement = placed.borrow_and_update().clone();
+    let next = attribution_owner(&placement);
+    if next != *owner {
+        conn.attribute(
+            placement.as_ref().map(|(meter, _)| meter),
+            placement.as_ref().is_some_and(|(_, uncapped)| *uncapped),
+        )
+        .await;
+        *owner = next;
+    }
 }
 
 /// Owns one connection: keeps up to `pipeline_depth` requests in flight and answers
@@ -3485,7 +3571,11 @@ enum Idle {
 ///
 /// Requests of different owners (production, or one diagnostic meter) never share a
 /// flush: a request of another owner waits, parked, until every reply in flight is
-/// read, so a reply's bytes always count for its own owner.
+/// read, so a reply's bytes always count for its own owner. Between replies, and when
+/// it closes, the connection counts for where the worker is placed (`placed`): a
+/// lease's meter while lent, the endpoint's usage in production. `owner` is what the
+/// connection counts for at the start.
+#[allow(clippy::too_many_arguments)] // One worker's whole context, passed once at spawn.
 async fn run(
     mut slot: Slot,
     mut conn: Connection,
@@ -3493,15 +3583,19 @@ async fn run(
     config: PoolConfig,
     usage: Option<Arc<Usage>>,
     host: String,
+    mut owner: Owner,
+    mut placed: watch::Receiver<Attribution>,
 ) {
     let mut in_flight = VecDeque::with_capacity(config.pipeline_depth);
-    let mut owner: Owner = None;
     let mut parked: Option<Request> = None;
+    // Until the pool drops the worker, and with it the placement's sender.
+    let mut placing = true;
     loop {
         if in_flight.is_empty() {
             let request = if let Some(request) = parked.take() {
                 request
             } else {
+                settle(&mut conn, &mut owner, &mut placed).await;
                 conn.link().set(Phase::Idle);
                 let mut received = None;
                 let idle = tokio::select! {
@@ -3510,13 +3604,19 @@ async fn run(
                         received = request;
                         Idle::Received
                     }
+                    changed = placed.changed(), if placing => {
+                        placing = changed.is_ok();
+                        Idle::Placed
+                    }
                     () = conn.hung_up() => Idle::HungUp,
                     () = tokio::time::sleep(config.idle_timeout) => Idle::TimedOut,
                 };
                 match idle {
+                    Idle::Placed => continue,
                     Idle::Received => {
                         let Some(request) = received else {
                             slot.closing();
+                            settle(&mut conn, &mut owner, &mut placed).await;
                             let quit = conn.quit_verified().await;
                             slot.goodbye(quit);
                             return;
@@ -3544,6 +3644,7 @@ async fn run(
                             // Closed before QUIT, so no request is sent to this connection.
                             drop(rx);
                             slot.closing();
+                            settle(&mut conn, &mut owner, &mut placed).await;
                             let quit = conn.quit_verified().await;
                             slot.goodbye(quit);
                             return;

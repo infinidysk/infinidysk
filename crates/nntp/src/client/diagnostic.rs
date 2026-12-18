@@ -19,8 +19,11 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::{Client, Entry};
-use crate::connection::validate_message_id;
-use crate::pool::{Completion, Diag, DialFailure, DialProblem, Goodbye, Member, Pool, PoolHandle};
+use crate::connection::{READ_BUFFER_LEN, validate_message_id};
+use crate::framing::MAX_LINE_LEN;
+use crate::pool::{
+    Command, Completion, Diag, DialFailure, DialProblem, Goodbye, Member, Pool, PoolHandle,
+};
 use crate::{Endpoint, Usage};
 
 /// Longest wait for one closing socket's goodbye: the connection's own QUIT wait plus
@@ -30,6 +33,18 @@ const GOODBYE_WAIT: Duration = Duration::from_secs(3);
 const MAX_PARALLEL_DIALS: usize = 8;
 /// Ambiguous setup failures retried once each, at most this many per opening.
 const MAX_DIAL_RETRIES: usize = 1;
+
+/// A conservative bound on the NNTP bytes one connect attempt counts, failed or not:
+/// its greeting and two login replies at the longest line each, plus two read buffers
+/// of whatever the provider sent beyond them (read ahead, and TLS records decrypted
+/// when it closes). A real login is a few dozen bytes. Reserve this per
+/// [`OpenPlan::max_attempts`] before [`Diagnostic::open`]; [`Opening::setup_bytes`] is
+/// what was really counted.
+pub const SETUP_ATTEMPT_MAX_BYTES: u64 = (3 * MAX_LINE_LEN + 2 * READ_BUFFER_LEN) as u64;
+
+/// A conservative bound on the NNTP bytes one closing socket's QUIT counts, as for
+/// [`SETUP_ATTEMPT_MAX_BYTES`]. A real 205 is a few dozen bytes.
+pub const QUIT_MAX_BYTES: u64 = (MAX_LINE_LEN + 2 * READ_BUFFER_LEN) as u64;
 
 /// A lease's shared state: playback ends it from any thread, without waiting.
 pub(crate) struct LeaseShared {
@@ -149,8 +164,12 @@ pub struct DiagnosticRequest {
     pub siblings: Vec<Sibling>,
     /// BODY requests in flight per worker; the saved depth for a speed test.
     pub depth: usize,
-    /// Counts every diagnostic reply's NNTP bytes. Build it with
-    /// [`Usage::within`] the provider's quota, so each byte also counts there once.
+    /// Counts every NNTP byte the diagnostic causes on the target, exactly once:
+    /// connects it starts (failed ones included), its replies, also those drained
+    /// after playback took the workers back, and the QUITs of sockets it closes. Never
+    /// production's bytes, also not on workers it lent or kept for playback. Build it
+    /// with [`Usage::within`] the provider's quota (the endpoint's usage), so each byte
+    /// also counts there once.
     pub meter: Arc<Usage>,
     /// Diagnostic replies skip the download limit; their bytes are never billed to
     /// playback. The limit itself is not changed.
@@ -203,6 +222,20 @@ pub struct OpenPlan {
     pub starts_per_second: u32,
 }
 
+impl OpenPlan {
+    /// Connect attempts [`Diagnostic::open`] starts at most, the one retry included.
+    /// With [`SETUP_ATTEMPT_MAX_BYTES`] each, the setup budget to reserve before it.
+    #[must_use]
+    pub const fn max_attempts(&self) -> usize {
+        let connections = if self.connections == 0 {
+            1
+        } else {
+            self.connections
+        };
+        connections.saturating_add(MAX_DIAL_RETRIES)
+    }
+}
+
 /// The cohort a diagnostic measures, and how it came to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Opening {
@@ -212,8 +245,12 @@ pub struct Opening {
     pub reused: usize,
     /// New connects that logged in.
     pub dialed: usize,
-    /// New connects started, retries included.
+    /// New connects started, retries included; never above
+    /// [`OpenPlan::max_attempts`].
     pub attempts: usize,
+    /// NNTP bytes the meter counted while opening: every connect attempt's greeting
+    /// and login, failed ones included. Already in the meter and its parent.
+    pub setup_bytes: u64,
     /// Most authenticated target sockets open at once, the reserve included.
     pub peak_open: usize,
     /// Idle production workers kept usable by playback.
@@ -256,13 +293,15 @@ pub enum Refused {
     Invalid,
 }
 
-/// How a diagnostic ended.
+/// How a diagnostic ended. Once [`Diagnostic::finish`] returns, every accepted request
+/// has completed and the meter is final, unless a closing socket's goodbye wait ran
+/// out (`unverified` or `lost`): its last bytes may still be counted.
 #[derive(Debug, Default)]
 pub struct Cleanup {
     /// Playback or the job ended the lease first; workers went back with replies owed.
     pub preempted: bool,
-    /// Replies still owed when the workers went back; they complete as
-    /// `after_handover`.
+    /// Requests still outstanding when `finish` found the lease ended; they completed
+    /// as `after_handover` before it returned, and are in `completions`.
     pub owed_at_handover: usize,
     /// Workers returned to production.
     pub returned: usize,
@@ -271,7 +310,8 @@ pub struct Cleanup {
     pub verified: usize,
     pub unverified: usize,
     pub lost: usize,
-    /// Completions that arrived during cleanup.
+    /// Completions not taken with [`Diagnostic::next`] or
+    /// [`try_next`](Diagnostic::try_next) before `finish`.
     pub completions: Vec<Completion>,
 }
 
@@ -307,6 +347,9 @@ pub struct Diagnostic {
     shared: Arc<LeaseShared>,
     target: TargetPool,
     dials: CancellationToken,
+    /// A caller can stop awaiting `open` during a login. Keep its slot and meter
+    /// under the lease until `finish` has joined the cancelled dial.
+    opening: JoinSet<Result<u32, DialFailure>>,
     reserve: Reserve,
     depth: usize,
     meter: Arc<Usage>,
@@ -314,7 +357,10 @@ pub struct Diagnostic {
     cohort: Vec<Member>,
     protected: usize,
     reused: usize,
+    /// Requests accepted; the last sequence number.
     sequence: u64,
+    /// Completions handed out; `sequence - received` are outstanding.
+    received: u64,
     done_tx: mpsc::UnboundedSender<Completion>,
     done_rx: mpsc::UnboundedReceiver<Completion>,
     siblings: (usize, usize, Duration),
@@ -510,6 +556,7 @@ impl Client {
             shared,
             target,
             dials,
+            opening: JoinSet::new(),
             reserve,
             depth,
             meter,
@@ -518,6 +565,7 @@ impl Client {
             protected: 0,
             reused: 0,
             sequence: 0,
+            received: 0,
             done_tx,
             done_rx,
             siblings: (sibling_open, sibling_closed, sibling_release),
@@ -591,19 +639,25 @@ impl Diagnostic {
         let pool = self.target.pool();
         let configured = pool.max_connections();
         let want = plan.connections.clamp(1, configured);
-        let reused = pool.lend_idle(id, &self.shared.token);
+        // Never past what the caller reserved setup for.
+        let max_attempts = want + MAX_DIAL_RETRIES;
+        let counted = self.meter.used();
+        let reused = pool.lend_idle(id, &self.shared.token, &self.meter, self.uncapped);
         let parallel = plan.parallel.clamp(1, MAX_PARALLEL_DIALS);
         let pace = Duration::from_secs(1) / plan.starts_per_second.max(1);
         let mut failures = Vec::new();
         let (mut attempts, mut dialed, mut retries) = (0, 0, 0);
-        let mut dials = JoinSet::new();
+        let dials = &mut self.opening;
         let mut next_start = tokio::time::Instant::now();
         let mut stop = false;
         let open = |pool: &Pool| pool.production().0 + pool.cohort(id).len();
         // Log in on one connection before ramping, unless one is already open.
         let mut limit_now = if open(pool) == 0 { 1 } else { parallel };
         loop {
-            let can_start = !stop && dials.len() < limit_now && open(pool) + dials.len() < want;
+            let can_start = !stop
+                && attempts < max_attempts
+                && dials.len() < limit_now
+                && open(pool) + dials.len() < want;
             if !can_start && dials.is_empty() {
                 break;
             }
@@ -618,7 +672,7 @@ impl Diagnostic {
                 }
                 Some(joined) = dials.join_next(), if !dials.is_empty() => joined,
                 () = tokio::time::sleep_until(next_start), if can_start => {
-                    match pool.dial_lent(id, &self.dials) {
+                    match pool.dial_lent(id, &self.dials, &self.meter, self.uncapped) {
                         Ok(Some(dial)) => {
                             attempts += 1;
                             next_start = tokio::time::Instant::now() + pace;
@@ -689,6 +743,7 @@ impl Diagnostic {
             reused,
             dialed,
             attempts,
+            setup_bytes: self.meter.used().saturating_sub(counted),
             peak_open: usable,
             reserved: protected,
             tested,
@@ -748,6 +803,28 @@ impl Diagnostic {
         message_id: &str,
         size: Option<u32>,
     ) -> Result<u64, Refused> {
+        self.submit(Command::Body, worker, message_id, size)
+    }
+
+    /// Sends one STAT pinned to cohort worker `worker`, as [`send`](Self::send) does a
+    /// BODY: the same worker, permits, meter and completion, and no fallback, retry,
+    /// missing-article memory, breaker or health statistics. Its completion is `Ok(0)`
+    /// when the provider has the article and [`Error::NotFound`](crate::Error::NotFound)
+    /// when not.
+    ///
+    /// # Errors
+    /// As [`send`](Self::send).
+    pub fn stat(&mut self, worker: usize, message_id: &str) -> Result<u64, Refused> {
+        self.submit(Command::Stat, worker, message_id, None)
+    }
+
+    fn submit(
+        &mut self,
+        command: Command,
+        worker: usize,
+        message_id: &str,
+        size: Option<u32>,
+    ) -> Result<u64, Refused> {
         if self.shared.token.is_cancelled() {
             return Err(Refused::Ended);
         }
@@ -776,61 +853,90 @@ impl Diagnostic {
             self.done_tx.clone(),
             self.shared.token.clone(),
         );
-        pool.send_diag(member, message_id, permits, diag)
+        pool.send_diag(member, command, message_id, permits, diag)
             .map_err(|closed| if closed { Refused::Lost } else { Refused::Full })?;
         self.sequence = sequence;
         Ok(sequence)
     }
 
-    /// The next completion, in the order they finish. Waits forever when nothing is
-    /// owed; check [`owed_total`](Self::owed_total) first.
+    /// Accepted requests whose [`Completion`] was not handed out yet. Unlike
+    /// [`owed_total`](Self::owed_total), it counts this diagnostic's requests only,
+    /// also after playback took the workers back.
+    #[must_use]
+    pub const fn outstanding(&self) -> u64 {
+        self.sequence - self.received
+    }
+
+    /// The next completion, in the order they finish; `None` once none is
+    /// [`outstanding`](Self::outstanding). Also after the lease ended: replies owed at
+    /// handover complete here as their production worker drains them.
     pub async fn next(&mut self) -> Option<Completion> {
-        self.done_rx.recv().await
+        if self.outstanding() == 0 {
+            return None;
+        }
+        let completion = self.done_rx.recv().await;
+        self.received += u64::from(completion.is_some());
+        completion
     }
 
     /// A completion that already arrived.
     pub fn try_next(&mut self) -> Option<Completion> {
-        self.done_rx.try_recv().ok()
+        let completion = self.done_rx.try_recv().ok();
+        self.received += u64::from(completion.is_some());
+        completion
     }
 
-    /// Ends the lease. When nothing preempted it, waits for every owed reply (a
-    /// silent socket is given up on by its own read guards, so no total timer cuts a
-    /// healthy slow one), returns the workers production had plus any needed for its
-    /// warm floor, and closes the rest with QUIT at a clean boundary, confirming each
-    /// 205. A detached pool closes everything. After preemption, it reports what was
-    /// still owed when the workers went back.
+    /// Ends the lease and returns once everything it started has ended, so the meter
+    /// can be read as the diagnostic's total.
+    ///
+    /// When nothing preempted it, waits for every outstanding reply (a silent socket is
+    /// given up on by its own read guards, so no total timer cuts a healthy slow one),
+    /// returns the workers production had plus any needed for its warm floor, and
+    /// closes the rest with QUIT at a clean boundary, confirming each 205. A detached
+    /// pool closes everything.
+    ///
+    /// After preemption, or when the job's token is already cancelled, the workers are
+    /// production's again at once; this still waits until each outstanding request
+    /// completes there (`owed_at_handover`), and a detached pool's sockets close with
+    /// QUIT. Background work stays held until it returns.
     pub async fn finish(mut self) -> Cleanup {
+        self.opening.shutdown().await;
         let mut cleanup = Cleanup::default();
-        while !self.shared.token.is_cancelled() && self.owed_total() > 0 {
+        let ended = self.shared.token.clone();
+        while !ended.is_cancelled() && self.outstanding() > 0 {
             tokio::select! {
                 biased;
-                completion = self.done_rx.recv() => {
-                    cleanup.completions.extend(completion);
-                }
-                () = self.shared.token.cancelled() => {}
+                completion = self.next() => cleanup.completions.extend(completion),
+                () = ended.cancelled() => {}
             }
         }
-        if self.shared.token.is_cancelled() {
+        let keep = if ended.is_cancelled() {
             cleanup.preempted = true;
-            cleanup.owed_at_handover = self.owed_total();
+            cleanup.owed_at_handover = usize::try_from(self.outstanding()).unwrap_or(usize::MAX);
+            // Hands an enabled pool's workers back now; playback must not wait for this.
             self.shared.end();
-            while let Ok(completion) = self.done_rx.try_recv() {
+            while let Some(completion) = self.next().await {
                 cleanup.completions.push(completion);
             }
-            return cleanup;
-        }
-        let pool = self.target.pool();
-        let keep = match &self.target {
-            TargetPool::Enabled { .. } => {
-                let (open, _) = pool.production();
-                self.reused.max(pool.min_connections().saturating_sub(open))
+            0
+        } else {
+            let pool = self.target.pool();
+            match &self.target {
+                TargetPool::Enabled { .. } => {
+                    let (open, _) = pool.production();
+                    self.reused.max(pool.min_connections().saturating_sub(open))
+                }
+                TargetPool::Detached(_) => 0,
             }
-            TargetPool::Detached(_) => 0,
         };
+        // After preemption only a detached pool still lends its workers.
+        let pool = self.target.pool();
         let (returned, farewells) = pool.release_lent(self.shared.id, keep);
         cleanup.closed = farewells.len();
         cleanup.returned = returned;
-        cleanup.lost = self.cohort.len().saturating_sub(returned + cleanup.closed);
+        if !cleanup.preempted {
+            cleanup.lost = self.cohort.len().saturating_sub(returned + cleanup.closed);
+        }
         // The cohort's senders keep the closing workers' queues open.
         self.cohort.clear();
         if matches!(self.target, TargetPool::Enabled { .. }) {
@@ -841,7 +947,7 @@ impl Diagnostic {
         cleanup.unverified = tally.unverified;
         cleanup.lost += tally.lost;
         self.shared.end();
-        while let Ok(completion) = self.done_rx.try_recv() {
+        while let Some(completion) = self.try_next() {
             cleanup.completions.push(completion);
         }
         cleanup
