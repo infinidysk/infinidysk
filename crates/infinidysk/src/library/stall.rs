@@ -184,8 +184,10 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// A fixture whose library waits [`LIMIT`] on a folder: only a test that hangs a
+    /// folder on purpose asks for a shorter window, so a slow runner never looks hung.
     async fn new() -> Self {
-        Self::with_stall(STALL).await
+        Self::with_stall(LIMIT).await
     }
 
     /// A fixture whose library waits `stall` on a folder that does not move on.
@@ -341,7 +343,7 @@ impl Drop for Fixture {
 
 /// Long enough for anything that is not stuck.
 const LIMIT: Duration = Duration::from_secs(10);
-/// How long the fixture's library waits on a folder that does not move on.
+/// How long the library of a test that hangs a folder waits on it before it gives up.
 const STALL: Duration = Duration::from_millis(300);
 
 /// A conversion walking a hung library folder, a repair publication pausing writes, and
@@ -431,7 +433,7 @@ async fn a_run_started_while_a_pass_finishes_stays_saved() {
 /// waits instead of finishing, and finishes once the folder answers again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hung_library_folder_does_not_hold_up_the_others() {
-    let f = Fixture::new().await;
+    let f = Fixture::with_stall(STALL).await;
     f.link(&f.movies.join("gone.mkv"));
     let hung = Hung::new(&f.tv);
     f.library
@@ -463,7 +465,7 @@ async fn a_hung_library_folder_does_not_hold_up_the_others() {
 /// again. Only the imports of the hung folder wait, and convert once it answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_the_imports_of_a_hung_library_folder_are_retried() {
-    let f = Fixture::new().await;
+    let f = Fixture::with_stall(STALL).await;
     let (answers, hangs) = (f.movies.join("a.mkv"), f.tv.join("b.mkv"));
     f.link(&answers);
     f.link(&hangs);
@@ -495,11 +497,11 @@ async fn only_the_imports_of_a_hung_library_folder_are_retried() {
     assert_eq!(imported(), Vec::<String>::new());
 }
 
-/// A pointer's new form is written after the converter gave up on its folder: the journal
-/// keeps the move, and the next run finds the written target and finishes it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_write_that_lands_late_is_finished_from_the_journal() {
-    let f = Fixture::new().await;
+/// The STRM a move from a link at `movies/a.mkv` writes lands after the converter gave up
+/// on the folder: the journal keeps the move at its intent. Once the write has landed the
+/// library waits as long as a folder that answers needs, so a slow runner cannot make the
+/// replay give up too. Returns the source, the target and the STRM text.
+async fn land_late(f: &mut Fixture) -> (PathBuf, PathBuf, String) {
     let source = f.movies.join("a.mkv");
     let target = f.movies.join("a.strm");
     let item = f.link(&source);
@@ -521,12 +523,10 @@ async fn a_write_that_lands_late_is_finished_from_the_journal() {
         reason: None,
     };
     f.db.put_conversion(&c).await.unwrap();
+    let mut pass = f.pass().await;
     let hung = Hung::new(&f.movies);
-    let stepped = f
-        .library
-        .steps(c, Vec::new(), false, &mut f.pass().await)
-        .await;
-    assert!(matches!(stepped, Err(Fault::Stalled(_))));
+    let stepped = f.library.steps(c, Vec::new(), false, &mut pass).await;
+    assert!(matches!(stepped, Err(Fault::Stalled(_))), "{stepped:?}");
     let journal = f.db.conversions().await.unwrap();
     assert_eq!(
         journal.iter().map(|c| c.state).collect::<Vec<_>>(),
@@ -540,14 +540,43 @@ async fn a_write_that_lands_late_is_finished_from_the_journal() {
         target.exists(),
         "the write landed after the converter gave up"
     );
+    Arc::get_mut(&mut f.library)
+        .expect("the fixture holds the only library: these tests start no task with it")
+        .gates = Gates::new(LIMIT);
+    (source, target, written)
+}
+
+/// Replays the journal once and requires that it left nothing to do and waits on no
+/// folder. On failure it says whether a folder stalled, a file failed or the replay
+/// stopped.
+async fn replay_once(f: &Fixture) {
     let mut waiting = None;
     let cancel = tokio_util::sync::CancellationToken::new();
     let left = f
         .library
         .finish_unfinished(&mut f.pass().await, &mut waiting, &cancel)
         .await;
-    assert!(matches!(left, Ok(false)), "the move finished");
-    assert_eq!(waiting, None);
+    let problems: Vec<String> = f
+        .library
+        .lock()
+        .progress
+        .problems
+        .iter()
+        .map(|p| p.reason.clone())
+        .collect();
+    assert!(
+        matches!(left, Ok(false)) && waiting.is_none(),
+        "the replay left work: {left:?}, waiting on {waiting:?}, problems {problems:?}"
+    );
+}
+
+/// A pointer's new form is written after the converter gave up on its folder: the journal
+/// keeps the move, and the next run finds the written target and finishes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_that_lands_late_is_finished_from_the_journal() {
+    let mut f = Fixture::with_stall(STALL).await;
+    let (source, target, written) = land_late(&mut f).await;
+    replay_once(&f).await;
     assert!(
         std::fs::symlink_metadata(&source).is_err(),
         "the old form is gone"
@@ -560,7 +589,7 @@ async fn a_write_that_lands_late_is_finished_from_the_journal() {
 /// never an empty folder, and a second look is turned away without another worker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hung_library_folder_never_reads_as_empty() {
-    let f = Fixture::new().await;
+    let f = Fixture::with_stall(STALL).await;
     f.link(&f.movies.join("gone.mkv"));
     let settings = f.library.settings().await;
     let hung = Hung::new(&f.movies);
@@ -581,7 +610,7 @@ async fn a_hung_library_folder_never_reads_as_empty() {
 /// gives up on the folder: the pass does not publish a wait over the cancellation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_cancelled_during_a_hung_walk_stays_cancelled() {
-    let f = Fixture::new().await;
+    let f = Fixture::with_stall(STALL).await;
     let hung = Hung::new(&f.tv);
     f.library
         .start(Run {
@@ -638,7 +667,7 @@ async fn a_run_cancelled_as_its_pass_starts_stays_cancelled() {
 /// of an earlier pass, so the earlier key form is not retired on its old deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sweep_that_cannot_look_at_a_folder_is_not_clean() {
-    let f = Fixture::new().await;
+    let f = Fixture::with_stall(STALL).await;
     f.library.parts.dav.access.write().unwrap().legacy_strm = Some(Arc::default());
     let earlier = Sweep {
         clean_ms: Some(1),
@@ -693,40 +722,8 @@ async fn a_run_cancelled_late_in_its_pass_stays_cancelled() {
 /// Even without a restart, the published target may now be the only pointer left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_write_for_a_changed_source_is_kept_and_reported() {
-    let f = Fixture::new().await;
-    let source = f.movies.join("a.mkv");
-    let target = f.movies.join("a.strm");
-    let item = f.link(&source);
-    let written = f.strm(item).await;
-    let original = std::fs::read_link(&source)
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    let c = Conversion {
-        source: source.display().to_string(),
-        target: target.display().to_string(),
-        item,
-        state: INTENT,
-        from_link: true,
-        to_link: false,
-        original,
-        written: written.clone(),
-        owners: "[]".to_owned(),
-        reason: None,
-    };
-    f.db.put_conversion(&c).await.unwrap();
-    let hung = Hung::new(&f.movies);
-    let stepped = f
-        .library
-        .steps(c, Vec::new(), false, &mut f.pass().await)
-        .await;
-    assert!(matches!(stepped, Err(Fault::Stalled(_))));
-    drop(hung);
-    f.library.gates.settled(&f.movies).await;
-    assert!(
-        target.exists(),
-        "the write landed after the converter gave up"
-    );
+    let mut f = Fixture::with_stall(STALL).await;
+    let (source, target, written) = land_late(&mut f).await;
 
     // An Arr replaces the source and installs a byte-identical target.
     let replacement = f.movies.join("replacement");
@@ -734,14 +731,7 @@ async fn a_late_write_for_a_changed_source_is_kept_and_reported() {
     std::fs::rename(replacement, &target).unwrap();
     std::fs::remove_file(&source).unwrap();
     let replaced = f.link(&source);
-    let mut waiting = None;
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let left = f
-        .library
-        .finish_unfinished(&mut f.pass().await, &mut waiting, &cancel)
-        .await;
-    assert!(matches!(left, Ok(false)), "the row is undone");
-    assert_eq!(waiting, None);
+    replay_once(&f).await;
     assert_eq!(std::fs::read_to_string(&target).unwrap(), written);
     let progress = f.library.lock().progress.clone();
     assert_eq!(progress.problems_total, 1);
@@ -1806,7 +1796,7 @@ async fn key_retirement_waits_for_an_excluded_folder() {
 /// starts the retirement of only the keys it read STRMs with when it started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_key_replaced_during_a_run_is_not_retired_by_it() {
-    let f = Fixture::new().await;
+    let f = Fixture::with_stall(LIMIT * 3).await;
     seed_old_strm(&f).await;
     let hung = Hung::new(&f.tv);
     f.library.start(Run::default()).await;
