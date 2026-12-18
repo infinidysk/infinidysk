@@ -291,6 +291,14 @@ async fn with_nothing_to_download_a_detach_needs_no_connection() {
     assert_eq!(s.server.fake.seen().len(), requests);
     assert_eq!(s.mode().await, None);
     s.local().await;
+    // A historical verification no longer turns local damage into a bucket outage.
+    std::fs::remove_file(&s.file).unwrap();
+    let article = infinidysk_nntp::RepairKey::Article("repair@loopback");
+    assert!(matches!(
+        s.repairs.read(article).await,
+        Err(infinidysk_nntp::Error::DamagedRepair(_))
+    ));
+    assert_eq!(s.server.fake.seen().len(), requests);
     s.close().await;
 }
 

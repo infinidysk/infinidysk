@@ -273,6 +273,19 @@ impl Repairs {
             let Some(copy) = copy.filter(|copy| !copy.on_disk || copy.verified_at.is_some()) else {
                 continue;
             };
+            // A completed detach keeps historical copy records. These articles are
+            // local-only until another binding verifies them. A disabled binding,
+            // however, still owns its copies and must report a storage outage.
+            if copy.on_disk
+                && self
+                    .db
+                    .repair_bucket()
+                    .await
+                    .map_err(|_| Error::Repair("repair catalog cannot be read"))?
+                    .is_none_or(|binding| binding.destination != copy.destination)
+            {
+                continue;
+            }
             let Some(session) = &session else {
                 unavailable = true;
                 continue;
