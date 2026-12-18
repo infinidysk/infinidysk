@@ -789,8 +789,9 @@ export function Settings() {
       bucketTest.current?.focus({ preventScroll: true });
       return;
     }
-    // Repairs kept only in the bucket become unreadable; an unknown count asks too.
-    if (bucket.turningOff && (bucketEstimate.data?.bucket_only.articles ?? 1) > 0) {
+    // Eviction can change this count while the page is open. Always confirm.
+    if (bucket.turningOff) {
+      void bucketEstimate.refetch();
       setBucketOff(true);
       return;
     }
@@ -1793,7 +1794,11 @@ export function Settings() {
         onOpenChange={setBucketOff}
         variant="default"
         title={t("settings.par2_bucket.off.title")}
-        message={bucketOffMessage(t, bucketEstimate.data, bucketEstimate.isError) ?? t("settings.par2_bucket.off.unknown")}
+        message={
+          bucketEstimate.isFetching || bucketEstimate.isError
+            ? t("settings.par2_bucket.off.unknown")
+            : bucketOffMessage(t, bucketEstimate.data, false) ?? t("settings.par2_bucket.off.unknown")
+        }
         confirm={t("settings.par2_bucket.off.confirm")}
         onConfirm={send}
       />

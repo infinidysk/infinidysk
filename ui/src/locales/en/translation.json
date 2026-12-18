@@ -2650,10 +2650,10 @@
       "keys_hint": "The key needs to read and write objects below the prefix. It needs no permission to list, delete or create buckets.",
       "not_running": "Bucket access needs the <link>S3-compatible storage experiment</link> and a restart.",
       "off": {
-        "bucket_only_one": "{{count, number}} repaired articles are kept only in the bucket. infinidysk cannot read them while bucket storage is off. Nothing in the bucket is deleted.",
+        "bucket_only_one": "{{count, number}} repaired article is kept only in the bucket. infinidysk cannot read it while bucket storage is off. Nothing in the bucket is deleted.",
         "bucket_only_other": "{{count, number}} repaired articles are kept only in the bucket. infinidysk cannot read them while bucket storage is off. Nothing in the bucket is deleted.",
         "confirm": "Turn off",
-        "none": "Uploads and bucket reads stop. Every repair is still on disk, and nothing in the bucket is deleted.",
+        "none": "The last check found no repairs kept only in the bucket. Turning off storage stops uploads and bucket reads. Nothing in the bucket is deleted.",
         "title": "Turn off bucket storage?",
         "unknown": "Repairs kept only in the bucket cannot be read while bucket storage is off. Nothing in the bucket is deleted."
       },
