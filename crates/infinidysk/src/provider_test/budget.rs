@@ -26,20 +26,16 @@
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use infinidysk_nntp::Usage;
+use infinidysk_nntp::{QUIT_MAX_BYTES, SETUP_ATTEMPT_MAX_BYTES, Usage};
 
 use super::policy::Account;
 use super::workload::Article;
 
-/// Greeting, CAPABILITIES and AUTHINFO replies of one new connection.
-const SETUP_BYTES: u64 = 4_096;
 /// A status line: code, article number, the message-id's angle brackets and some text.
 /// The message-id's own length is added to it.
 const STATUS_LINE_BYTES: u64 = 64;
 /// The `.\r\n` that ends a multi-line reply.
 const TERMINATOR_BYTES: u64 = 3;
-/// The reply to QUIT: RFC 3977's longest response line, CRLF included.
-const QUIT_BYTES: u64 = 512;
 
 /// Why the budget did not admit a command. Only `Pending` permits another try.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -75,8 +71,8 @@ impl Command<'_> {
         // u32::MAX, so none of these sums can overflow a u64.
         let status = |article: &Article| STATUS_LINE_BYTES + article.id.len() as u64;
         match self {
-            Self::Setup => SETUP_BYTES,
-            Self::Quit => QUIT_BYTES,
+            Self::Setup => SETUP_ATTEMPT_MAX_BYTES,
+            Self::Quit => QUIT_MAX_BYTES,
             Self::Stat(article) => status(article),
             Self::Body(article) => {
                 let declared = u64::from(article.bytes);
@@ -399,8 +395,6 @@ mod tests {
             640_000 + 20_000 + 64 + 10 + 3
         );
         assert_eq!(Command::Stat(&article(640_000)).reservation(), 74);
-        assert_eq!(Command::Setup.reservation(), 4_096);
-        assert_eq!(Command::Quit.reservation(), 512);
     }
 
     #[test]
@@ -461,11 +455,14 @@ mod tests {
     #[test]
     fn the_budget_counts_received_and_owed_bytes() {
         let body = Command::Body(&article(640_000)).reservation();
-        let ledger = Ledger::new(solo(), budget(SETUP_BYTES + 2 * body)).expect("no quota");
+        let ledger = Ledger::new(solo(), budget(1_000 + 2 * body)).expect("no quota");
         let setup = ledger.admit(Command::Setup).expect("fits");
+        assert_eq!(ledger.spend().owed, SETUP_ATTEMPT_MAX_BYTES);
         receive(&ledger, 1_000);
-        setup.finish(Outcome::Closed).expect("ended");
-        // Setup took 1,000 bytes of its 4,096: the rest is free again.
+        setup
+            .finish(Outcome::Complete { bytes: 1_000 })
+            .expect("ended");
+        // Setup took only 1,000 bytes. Both bodies fit once the rest is free.
         let _a = ledger
             .admit(Command::Body(&article(640_000)))
             .expect("fits");
@@ -545,11 +542,13 @@ mod tests {
             Some(Refused::Quota),
             "stays refused"
         );
-        // A connection still closes cleanly when its QUIT fits.
-        let quit = ledger.admit(Command::Quit).expect("512 bytes fit");
+        // The QUIT allowance does not fit until the second BODY has ended.
+        second.finish(Outcome::Closed).expect("ended");
+        let quit = ledger.admit(Command::Quit).expect("room to close");
+        assert_eq!(ledger.spend().owed, QUIT_MAX_BYTES);
+        receive(&ledger, 30);
         quit.finish(Outcome::Complete { bytes: 30 })
             .expect("within the reservation");
-        second.finish(Outcome::Closed).expect("ended");
         assert_eq!(sibling.used(), 1_500_000);
     }
 
