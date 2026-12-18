@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ExternalLink, Info, TriangleAlert } from "lucide-react";
-import { Fragment, useState } from "react";
+import { Fragment, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "./api/client";
@@ -31,7 +31,8 @@ export function ReleaseSectionBlock({ section, max }: { section: ReleaseSection;
       </h4>
       <ul className="marker:text-muted-foreground mt-1.5 list-disc space-y-1 pl-5">
         {visible.map((change, i) => (
-          <li key={i} className="text-pretty">
+          // Some change texts hold long URLs with no break opportunity.
+          <li key={i} className="text-pretty wrap-anywhere">
             {change.scope && <span className="text-muted-foreground font-mono text-xs">{change.scope}: </span>}
             {change.text}
             {change.links.map((link) => (
@@ -41,7 +42,7 @@ export function ReleaseSectionBlock({ section, max }: { section: ReleaseSection;
                   href={link.url}
                   target="_blank"
                   rel="noreferrer"
-                  className="text-muted-foreground hover:text-foreground relative inline-block font-mono text-xs underline-offset-4 after:absolute after:inset-x-0 after:-inset-y-1 hover:underline"
+                  className="text-muted-foreground hover:text-foreground relative inline-block font-mono text-xs wrap-anywhere underline-offset-4 after:absolute after:inset-x-0 after:-inset-y-1 hover:underline"
                 >
                   {link.label}
                 </a>
@@ -215,9 +216,19 @@ function WhatsNewDialog({
   const visible = releases.slice(0, MAX_RELEASES);
   const hidden = releases.slice(MAX_RELEASES);
   const hiddenBreaking = hidden.filter((release) => breakingSections(release).length > 0);
+  const content = useRef<HTMLDivElement>(null);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-2xl">
+      <DialogContent
+        ref={content}
+        className="sm:max-w-2xl"
+        // Radix skips links when it picks the first focus, so it would focus "All release notes" below the fold.
+        // Focus the dialog itself: its title is read first, and Tab reaches the release links from the top.
+        onOpenAutoFocus={(e) => {
+          e.preventDefault();
+          content.current?.focus();
+        }}
+      >
         <DialogHeader>
           <DialogTitle>{t("whats_new.dialog.title")}</DialogTitle>
           <DialogDescription>{description}</DialogDescription>

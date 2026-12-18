@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, Download, Square } from "lucide-react";
-import { useMemo, useState } from "react";
-import { useTranslation } from "react-i18next";
+import { Fragment, useMemo, useState } from "react";
+import { Trans, useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
 import { api, body, type Schemas } from "../api/client";
 import { ago, bytes, fixed, nanos, num, pct, stamp, time } from "../format";
@@ -575,7 +575,8 @@ export function TraceBody({ header, events }: { header: Header; events: TraceEve
               {label}
               {about && hint && <InfoTip label={about}>{hint}</InfoTip>}
             </dt>
-            <dd className={cn("mt-0.5 truncate font-medium tabular-nums", warn && "text-warning-text")}>{value}</dd>
+            {/* Wraps rather than truncates: the full client and request breakdown are only here. */}
+            <dd className={cn("mt-0.5 font-medium tabular-nums wrap-anywhere", warn && "text-warning-text")}>{value}</dd>
           </div>
         ))}
       </dl>
@@ -725,6 +726,14 @@ const outcomeLabels: Record<Exclude<Outcome, object>, MessageKey> = {
 
 function Waterfall({ rows, providers }: { rows: Row[]; providers: string[] }) {
   const { t } = useTranslation();
+  // Rows whose timings show as text. Hover titles alone are out of reach for keyboard and touch.
+  const [expanded, setExpanded] = useState<ReadonlySet<number>>(new Set());
+  const toggle = (segment: number) =>
+    setExpanded((old) => {
+      const next = new Set(old);
+      if (!next.delete(segment)) next.add(segment);
+      return next;
+    });
   const start = Math.min(...rows.map((r) => r.first));
   const end = Math.max(...rows.map((r) => Math.max(r.last, ...r.stalls.map((s) => s.end))));
   const span = Math.max(end - start, 1);
@@ -740,6 +749,12 @@ function Waterfall({ rows, providers }: { rows: Row[]; providers: string[] }) {
         ? t(outcomeLabels[o])
         : // The server writes the reason.
           t("traces.outcome.failed", { reason: o.not_retrieved });
+  const phase = (b: Bar) => (
+    <span className="inline-flex items-center gap-1.5">
+      <span className="h-2 w-3 shrink-0 rounded-sm" style={{ background: color[b.cause] }} aria-hidden />
+      {t(phaseTitles[b.cause], { time: nanos(b.end - b.start) })}
+    </span>
+  );
 
   return (
     <Panel className="font-mono text-[11px]">
@@ -752,42 +767,96 @@ function Waterfall({ rows, providers }: { rows: Row[]; providers: string[] }) {
         </div>
       </div>
       <ul className="divide-y">
-        {rows.map((r) => (
-          <li key={r.segment} className="hover:bg-muted/40 flex items-center px-3 py-0.5">
-            <span className="text-muted-foreground w-16 shrink-0 tabular-nums">{r.segment}</span>
-            <div className="relative flex-1" style={{ height: `${Math.max(1, r.attempts.length) * 6 + 4}px` }}>
-              {r.stalls.map((st, i) => (
-                <div
-                  key={`s${i}`}
-                  className="bg-destructive/25 absolute inset-y-0"
-                  style={pos(st.start, st.end)}
-                  title={t("traces.waterfall.stalled", { time: nanos(st.end - st.start) })}
-                />
-              ))}
-              {r.waits.map((b, i) => (
-                <div
-                  key={`w${i}`}
-                  className="absolute top-0.5 h-1 rounded-sm"
-                  style={{ ...pos(b.start, b.end), background: color[b.cause] }}
-                  title={t(phaseTitles[b.cause], { time: nanos(b.end - b.start) })}
-                />
-              ))}
-              {r.attempts.map((a, j) =>
-                a.bars.map((b, i) => (
-                  <div
-                    key={`a${j}-${i}`}
-                    className={cn("absolute h-1 rounded-sm", a.outcome !== undefined && a.outcome !== "retrieved" && "opacity-50")}
-                    style={{ ...pos(b.start, b.end), top: `${j * 6 + 2}px`, background: color[b.cause] }}
-                    title={`${name(a.provider)} · ${t(phaseTitles[b.cause], { time: nanos(b.end - b.start) })} · ${outcome(a.outcome)}`}
-                  />
-                )),
+        {rows.map((r) => {
+          const open = expanded.has(r.segment);
+          return (
+            <li key={r.segment}>
+              <button
+                type="button"
+                aria-expanded={open}
+                aria-label={t("traces.waterfall.row", { segment: r.segment })}
+                onClick={() => toggle(r.segment)}
+                className="hover:bg-muted/40 focus-visible:outline-ring flex w-full items-center px-3 py-0.5 text-left focus-visible:outline-2 focus-visible:-outline-offset-2"
+              >
+                <span className="text-muted-foreground flex w-16 shrink-0 items-center gap-0.5 tabular-nums">
+                  <ChevronRight className={cn("size-3 shrink-0 transition-transform", open && "rotate-90")} aria-hidden />
+                  {r.segment}
+                </span>
+                <span className="relative block flex-1" style={{ height: `${Math.max(1, r.attempts.length) * 6 + 4}px` }}>
+                  {r.stalls.map((st, i) => (
+                    <span
+                      key={`s${i}`}
+                      className="bg-destructive/25 absolute inset-y-0"
+                      style={pos(st.start, st.end)}
+                      title={t("traces.waterfall.stalled", { time: nanos(st.end - st.start) })}
+                    />
+                  ))}
+                  {r.waits.map((b, i) => (
+                    <span
+                      key={`w${i}`}
+                      className="absolute top-0.5 h-1 rounded-sm"
+                      style={{ ...pos(b.start, b.end), background: color[b.cause] }}
+                      title={t(phaseTitles[b.cause], { time: nanos(b.end - b.start) })}
+                    />
+                  ))}
+                  {r.attempts.map((a, j) =>
+                    a.bars.map((b, i) => (
+                      <span
+                        key={`a${j}-${i}`}
+                        className={cn("absolute h-1 rounded-sm", a.outcome !== undefined && a.outcome !== "retrieved" && "opacity-50")}
+                        style={{ ...pos(b.start, b.end), top: `${j * 6 + 2}px`, background: color[b.cause] }}
+                        title={`${name(a.provider)} · ${t(phaseTitles[b.cause], { time: nanos(b.end - b.start) })} · ${outcome(a.outcome)}`}
+                      />
+                    )),
+                  )}
+                  {r.served !== undefined && (
+                    <span
+                      className="bg-foreground absolute inset-y-0 w-0.5"
+                      style={{ left: pos(r.served, r.served).left }}
+                      title={t("traces.waterfall.served", { time: nanos(r.served) })}
+                    />
+                  )}
+                </span>
+              </button>
+              {open && (
+                <div className="text-muted-foreground space-y-1 pt-0.5 pr-3 pb-2 pl-[4.75rem] tabular-nums">
+                  {r.stalls.map((st, i) => (
+                    <p key={`s${i}`} className="text-destructive">
+                      {t("traces.waterfall.stalled", { time: nanos(st.end - st.start) })}
+                    </p>
+                  ))}
+                  {r.waits.length > 0 && (
+                    <p className="flex flex-wrap gap-x-3 gap-y-0.5">
+                      {r.waits.map((b, i) => (
+                        <Fragment key={i}>{phase(b)}</Fragment>
+                      ))}
+                    </p>
+                  )}
+                  {r.attempts.map((a, j) => (
+                    <p key={j} className="flex flex-wrap gap-x-3 gap-y-0.5">
+                      <span className="text-foreground">{name(a.provider)}</span>
+                      {a.bars.map((b, i) => (
+                        <Fragment key={i}>{phase(b)}</Fragment>
+                      ))}
+                      <span className={cn(a.outcome !== undefined && a.outcome !== "retrieved" && "text-warning-text")}>
+                        {typeof a.outcome === "object" ? (
+                          <Trans
+                            i18nKey="traces.outcome.failed_server"
+                            values={{ reason: a.outcome.not_retrieved }}
+                            components={{ server: <span lang="en" className="break-words" /> }}
+                          />
+                        ) : (
+                          outcome(a.outcome)
+                        )}
+                      </span>
+                    </p>
+                  ))}
+                  {r.served !== undefined && <p>{t("traces.waterfall.served", { time: nanos(r.served) })}</p>}
+                </div>
               )}
-              {r.served !== undefined && (
-                <div className="bg-foreground absolute inset-y-0 w-0.5" style={{ left: pos(r.served, r.served).left }} title={t("traces.waterfall.served", { time: nanos(r.served) })} />
-              )}
-            </div>
-          </li>
-        ))}
+            </li>
+          );
+        })}
       </ul>
     </Panel>
   );
