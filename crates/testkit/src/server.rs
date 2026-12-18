@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rustls::ServerConfig;
@@ -10,6 +10,7 @@ use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until};
@@ -30,35 +31,168 @@ pub struct Impairment {
 
 const BODY_CHUNK: usize = 64 * 1024;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Behavior {
     close_after: Option<usize>,
-    max_connections: usize,
     impairment: Impairment,
     /// Zero-based BODY command (counted across connections) delayed by the duration;
     /// with `true`, after half its body is sent.
     stall: Option<(usize, Duration, bool)>,
-    /// Connections beyond `max_connections` get no greeting instead of a 502.
+    /// Connections refused at the greeting get no greeting instead of the refusal.
     hang: bool,
 }
 
-impl Default for Behavior {
+/// Where the server enforces its [slot limit](LoopbackServer::limit_slots), and the
+/// status line it sends to a connection beyond it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// Sends this line instead of the greeting and closes. A slot is taken on accept.
+    /// A connection is refused when all slots are held or when more connections are
+    /// open than the limit, refused ones included.
+    Greeting(String),
+    /// Greets, answers the AUTHINFO command that would succeed with this line and
+    /// closes. A slot is taken on login, so unauthenticated connections hold none.
+    Login(String),
+}
+
+impl Default for Refusal {
+    /// `502 too many connections` at the greeting, as [`LoopbackServer::start_limited`].
+    fn default() -> Self {
+        Self::Greeting("502 too many connections".to_owned())
+    }
+}
+
+/// How the server answers QUIT.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum QuitReply {
+    /// `205 closing connection`, then close.
+    #[default]
+    Closing,
+    /// This status line instead of 205, then close.
+    Status(String),
+    /// No reply. The connection stays open until the client closes it.
+    Hang,
+}
+
+struct SlotLimit {
+    max: usize,
+    refusal: Refusal,
+}
+
+/// Login, slot and QUIT state shared by all connections.
+struct Sessions {
+    authenticated: AtomicUsize,
+    peak_authenticated: AtomicUsize,
+    /// Slots taken by open connections plus closed ones not yet released.
+    held_slots: AtomicUsize,
+    refusals: AtomicUsize,
+    limit: Mutex<SlotLimit>,
+    release_delay: Mutex<Duration>,
+    release_now: watch::Sender<()>,
+    login_holds: Mutex<VecDeque<HeldReply>>,
+    quit: Mutex<QuitReply>,
+}
+
+impl Default for Sessions {
     fn default() -> Self {
         Self {
-            close_after: None,
-            max_connections: usize::MAX,
-            impairment: Impairment::default(),
-            stall: None,
-            hang: false,
+            authenticated: AtomicUsize::new(0),
+            peak_authenticated: AtomicUsize::new(0),
+            held_slots: AtomicUsize::new(0),
+            refusals: AtomicUsize::new(0),
+            limit: Mutex::new(SlotLimit {
+                max: usize::MAX,
+                refusal: Refusal::default(),
+            }),
+            release_delay: Mutex::new(Duration::ZERO),
+            release_now: watch::Sender::new(()),
+            login_holds: Mutex::default(),
+            quit: Mutex::default(),
         }
+    }
+}
+
+impl Sessions {
+    /// The slot maximum and refusal line when the limit applies at the greeting
+    /// (`greeting`) or at login (`!greeting`).
+    fn limit_at(&self, greeting: bool) -> Option<(usize, String)> {
+        let limit = lock(&self.limit);
+        match &limit.refusal {
+            Refusal::Greeting(reply) if greeting => Some((limit.max, reply.clone())),
+            Refusal::Login(reply) if !greeting => Some((limit.max, reply.clone())),
+            _ => None,
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One server-held slot. Dropping it releases the slot after the release delay.
+struct Slot(Arc<Sessions>);
+
+impl Slot {
+    fn acquire(sessions: &Arc<Sessions>, max: usize) -> Option<Self> {
+        sessions
+            .held_slots
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < max).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self(Arc::clone(sessions)))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let delay = *lock(&self.0.release_delay);
+        match Handle::try_current() {
+            Ok(runtime) if !delay.is_zero() => {
+                let sessions = Arc::clone(&self.0);
+                let mut release_now = sessions.release_now.subscribe();
+                runtime.spawn(async move {
+                    tokio::select! {
+                        () = sleep(delay) => {}
+                        _ = release_now.changed() => {}
+                    }
+                    sessions.held_slots.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+            // No delay, or no runtime left to wait on.
+            _ => {
+                self.0.held_slots.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// Counts one authenticated connection until dropped.
+struct Authenticated(Arc<Sessions>);
+
+impl Authenticated {
+    fn new(sessions: &Arc<Sessions>) -> Self {
+        let now = sessions.authenticated.fetch_add(1, Ordering::SeqCst) + 1;
+        sessions.peak_authenticated.fetch_max(now, Ordering::SeqCst);
+        Self(Arc::clone(sessions))
+    }
+}
+
+impl Drop for Authenticated {
+    fn drop(&mut self) {
+        self.0.authenticated.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 /// NNTP server on `127.0.0.1` serving a fixed set of articles.
 ///
 /// Accepts any AUTHINFO unless told to [refuse logins](Self::refuse_logins), answers BODY with 222 or 430, STAT with 223 or 430, DATE with
-/// 111, QUIT with 205 and anything else with 500. Pipelined commands are answered in
-/// request order. Stops accepting when dropped.
+/// 111, QUIT with 205 unless told [otherwise](Self::answer_quit) and anything else with 500.
+/// Pipelined commands are answered in request order. Stops accepting when dropped.
+///
+/// Counts open TCP connections, authenticated connections and server-held
+/// [slots](Self::limit_slots) separately. A slot can outlive its connection by a
+/// [release delay](Self::delay_slot_release), like a provider that frees a session late.
 pub struct LoopbackServer {
     addr: SocketAddr,
     accept: Mutex<Option<JoinHandle<()>>>,
@@ -117,6 +251,7 @@ struct Acceptor {
     stalls: Stalls,
     holds: Holds,
     hang_up: Arc<watch::Sender<()>>,
+    sessions: Arc<Sessions>,
 }
 
 type LoginReply = Arc<Mutex<Option<String>>>;
@@ -130,11 +265,12 @@ impl Acceptor {
                 let now = self.open.fetch_add(1, Ordering::SeqCst) + 1;
                 self.peak.fetch_max(now, Ordering::SeqCst);
                 let open_count = Arc::clone(&self.open);
+                let (slot, rejected) = self.admit(now);
                 let limit = Limit {
                     behavior: self.behavior,
                     primary_bytes: Arc::clone(&self.primary_bytes),
                     duplicate_bytes: Arc::clone(&self.duplicate_bytes),
-                    rejected: now > self.behavior.max_connections,
+                    rejected,
                     bodies: Arc::clone(&self.bodies),
                     body_counts: Arc::clone(&self.body_counts),
                     stats: Arc::clone(&self.stats),
@@ -144,6 +280,9 @@ impl Acceptor {
                     stalls: Arc::clone(&self.stalls),
                     holds: Arc::clone(&self.holds),
                     hang_up: self.hang_up.subscribe(),
+                    sessions: Arc::clone(&self.sessions),
+                    slot,
+                    authenticated: None,
                 };
                 // A failed connection only affects the test that owns it.
                 tokio::spawn(async move {
@@ -160,6 +299,22 @@ impl Acceptor {
                 });
             }
         })
+    }
+
+    /// Takes a slot for the `now`th open connection under a greeting limit, or returns
+    /// the refusal line. Login limits take their slot later.
+    fn admit(&self, now: usize) -> (Option<Slot>, Option<String>) {
+        let Some((max, reply)) = self.sessions.limit_at(true) else {
+            return (None, None);
+        };
+        let slot = (now <= max)
+            .then(|| Slot::acquire(&self.sessions, max))
+            .flatten();
+        if slot.is_some() {
+            return (slot, None);
+        }
+        self.sessions.refusals.fetch_add(1, Ordering::SeqCst);
+        (None, Some(reply))
     }
 }
 
@@ -181,16 +336,15 @@ impl LoopbackServer {
     }
 
     /// Greets connections beyond `max_connections` open at once with
-    /// `502 too many connections` and closes them.
+    /// `502 too many connections` and closes them. Same as [`start`](Self::start)
+    /// followed by [`limit_slots`](Self::limit_slots) with the default [`Refusal`].
     pub async fn start_limited(
         articles: impl IntoIterator<Item = Article>,
         max_connections: usize,
     ) -> io::Result<Self> {
-        let behavior = Behavior {
-            max_connections,
-            ..Behavior::default()
-        };
-        Self::start_with(articles, None, behavior).await
+        let server = Self::start(articles).await?;
+        server.limit_slots(max_connections, Refusal::default());
+        Ok(server)
     }
 
     /// Every connection is closed abruptly after answering `bodies` BODY commands,
@@ -242,12 +396,13 @@ impl LoopbackServer {
         delay: Duration,
     ) -> io::Result<Self> {
         let behavior = Behavior {
-            max_connections,
             stall: Some((nth, delay, false)),
             hang: true,
             ..Behavior::default()
         };
-        Self::start_with(articles, None, behavior).await
+        let server = Self::start_with(articles, None, behavior).await?;
+        server.limit_slots(max_connections, Refusal::default());
+        Ok(server)
     }
 
     /// Implicit TLS with a fresh self-signed certificate for `localhost`.
@@ -285,6 +440,7 @@ impl LoopbackServer {
             stalls: Arc::default(),
             holds: Arc::default(),
             hang_up: Arc::new(watch::Sender::new(())),
+            sessions: Arc::default(),
         };
         Ok(Self {
             addr,
@@ -336,6 +492,73 @@ impl LoopbackServer {
             .login_reply
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = reply.map(str::to_owned);
+    }
+
+    /// From now on, allows at most `max` server-held slots and refuses connections
+    /// beyond them as `refusal` says. Slots already held stay held, even beyond `max`.
+    pub fn limit_slots(&self, max: usize, refusal: Refusal) {
+        *lock(&self.acceptor.sessions.limit) = SlotLimit { max, refusal };
+    }
+
+    /// Keeps the slot of each connection that closes from now on for `delay` after
+    /// the close, so new connections may be refused while no connection is open.
+    /// [`release_slots`](Self::release_slots) ends every pending delay early.
+    pub fn delay_slot_release(&self, delay: Duration) {
+        *lock(&self.acceptor.sessions.release_delay) = delay;
+    }
+
+    /// Wakes pending slot releases. Wait for [`held_slots`](Self::held_slots) to fall
+    /// before attempting a replacement login.
+    pub fn release_slots(&self) {
+        self.acceptor.sessions.release_now.send_replace(());
+    }
+
+    /// Slots held right now: open connections that took one plus closed connections
+    /// whose [release delay](Self::delay_slot_release) has not passed.
+    #[must_use]
+    pub fn held_slots(&self) -> usize {
+        self.acceptor.sessions.held_slots.load(Ordering::SeqCst)
+    }
+
+    /// Connections refused by the [slot limit](Self::limit_slots), at the greeting or
+    /// at login. Excludes logins refused by [`refuse_logins`](Self::refuse_logins).
+    #[must_use]
+    pub fn limit_refusals(&self) -> usize {
+        self.acceptor.sessions.refusals.load(Ordering::SeqCst)
+    }
+
+    /// Open connections whose login the server has accepted.
+    #[must_use]
+    pub fn authenticated_connections(&self) -> usize {
+        self.acceptor.sessions.authenticated.load(Ordering::SeqCst)
+    }
+
+    /// Most connections that were ever authenticated at the same time.
+    #[must_use]
+    pub fn peak_authenticated(&self) -> usize {
+        self.acceptor
+            .sessions
+            .peak_authenticated
+            .load(Ordering::SeqCst)
+    }
+
+    /// Holds the final AUTHINFO reply of the next login on any connection until
+    /// released, before the slot limit is checked. Each call holds one more login, in
+    /// arrival order. Returns the signals as [`hold_article`](Self::hold_article) does.
+    pub fn hold_login(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrived, arrival) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        lock(&self.acceptor.sessions.login_holds).push_back(HeldReply {
+            arrived,
+            release: released,
+            at: HoldAt::Reply,
+        });
+        (arrival, release)
+    }
+
+    /// From now on, answers QUIT as `reply` says.
+    pub fn answer_quit(&self, reply: QuitReply) {
+        *lock(&self.acceptor.sessions.quit) = reply;
     }
 
     /// `AUTHINFO USER` commands received across all connections: logins tried.
@@ -495,7 +718,8 @@ struct Limit {
     behavior: Behavior,
     primary_bytes: Arc<AtomicUsize>,
     duplicate_bytes: Arc<AtomicUsize>,
-    rejected: bool,
+    /// The greeting refusal line for a connection beyond the slot limit.
+    rejected: Option<String>,
     bodies: Arc<AtomicUsize>,
     body_counts: Arc<Mutex<HashMap<String, usize>>>,
     stats: Arc<AtomicUsize>,
@@ -505,9 +729,29 @@ struct Limit {
     stalls: Stalls,
     holds: Holds,
     hang_up: watch::Receiver<()>,
+    sessions: Arc<Sessions>,
+    // Drop this count before another login can take the slot.
+    authenticated: Option<Authenticated>,
+    /// Released when the connection ends, after the release delay.
+    slot: Option<Slot>,
 }
 
 impl Limit {
+    /// Takes a slot for a login under a login limit, or returns the refusal line.
+    fn login_slot(&mut self) -> Result<(), String> {
+        if self.slot.is_some() {
+            return Ok(());
+        }
+        let Some((max, reply)) = self.sessions.limit_at(false) else {
+            return Ok(());
+        };
+        self.slot = Some(Slot::acquire(&self.sessions, max).ok_or_else(|| {
+            self.sessions.refusals.fetch_add(1, Ordering::SeqCst);
+            reply
+        })?);
+        Ok(())
+    }
+
     fn take_hold(&self, id: &str, stat: bool) -> Option<HeldReply> {
         let mut holds = self.holds.lock().unwrap_or_else(PoisonError::into_inner);
         if (holds.get(id)?.at == HoldAt::Stat) == stat {
@@ -546,12 +790,12 @@ async fn serve<S: AsyncRead + AsyncWrite>(
     mut limit: Limit,
 ) -> io::Result<()> {
     let (mut read, mut write) = tokio::io::split(stream);
-    if limit.rejected && limit.behavior.hang {
+    if limit.rejected.is_some() && limit.behavior.hang {
         tokio::io::copy(&mut read, &mut tokio::io::sink()).await?;
         return Ok(());
     }
-    if limit.rejected {
-        write.write_all(b"502 too many connections\r\n").await?;
+    if let Some(reply) = &limit.rejected {
+        write.write_all(format!("{reply}\r\n").as_bytes()).await?;
         return write.flush().await;
     }
     let impairment = limit.behavior.impairment;
@@ -584,10 +828,26 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone();
-                match refusal {
-                    Some(_) if user => write.write_all(b"381 password required\r\n").await?,
-                    Some(reply) => write.write_all(format!("{reply}\r\n").as_bytes()).await?,
-                    None => write.write_all(b"281 authentication accepted\r\n").await?,
+                if refusal.is_some() && user {
+                    write.write_all(b"381 password required\r\n").await?;
+                } else {
+                    let hold = lock(&limit.sessions.login_holds).pop_front();
+                    if let Some(hold) = hold {
+                        let _ = hold.arrived.send(());
+                        let _ = hold.release.await;
+                    }
+                    if let Some(reply) = refusal {
+                        write.write_all(format!("{reply}\r\n").as_bytes()).await?;
+                    } else if let Err(reply) = limit.login_slot() {
+                        write.write_all(format!("{reply}\r\n").as_bytes()).await?;
+                        return write.flush().await;
+                    } else {
+                        // The client can check the count as soon as it reads the reply.
+                        if limit.authenticated.is_none() {
+                            limit.authenticated = Some(Authenticated::new(&limit.sessions));
+                        }
+                        write.write_all(b"281 authentication accepted\r\n").await?;
+                    }
                 }
             }
             "BODY" if remaining == 0 => return write.flush().await,
@@ -717,7 +977,18 @@ async fn serve<S: AsyncRead + AsyncWrite>(
             "DATE" => write.write_all(b"111 20261013000000\r\n").await?,
             "QUIT" => {
                 limit.quits.fetch_add(1, Ordering::SeqCst);
-                write.write_all(b"205 closing connection\r\n").await?;
+                let reply = lock(&limit.sessions.quit).clone();
+                match reply {
+                    QuitReply::Closing => write.write_all(b"205 closing connection\r\n").await?,
+                    QuitReply::Status(reply) => {
+                        write.write_all(format!("{reply}\r\n").as_bytes()).await?;
+                    }
+                    QuitReply::Hang => {
+                        write.flush().await?;
+                        while lines.next_line().await?.is_some() {}
+                        return Ok(());
+                    }
+                }
                 break;
             }
             _ => write.write_all(b"500 unsupported command\r\n").await?,
