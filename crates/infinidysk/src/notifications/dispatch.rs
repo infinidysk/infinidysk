@@ -638,18 +638,48 @@ struct Worker {
     retire: CancellationToken,
 }
 
-/// Group consecutive events already waiting for this receiver. Never wait to fill
-/// a batch or combine opposite transitions. Keep the first other event for later.
+/// Each outcome has its own deadline, set by the first job in the batch.
+struct ImportBatch {
+    jobs: HashSet<Uuid>,
+    flush_at: Instant,
+}
+
+impl ImportBatch {
+    fn new() -> Self {
+        Self {
+            jobs: HashSet::new(),
+            flush_at: Instant::now(),
+        }
+    }
+
+    fn add(&mut self, job: Uuid) {
+        if self.jobs.is_empty() {
+            self.flush_at = Instant::now() + COLLECT;
+        }
+        self.jobs.insert(job);
+    }
+
+    async fn ready(&self) {
+        if self.jobs.len() < CAPACITY {
+            sleep_until(self.flush_at).await;
+        }
+    }
+
+    fn take_count(&mut self) -> usize {
+        let count = self.jobs.len();
+        self.jobs.clear();
+        count
+    }
+}
+
+/// Group consecutive health events already waiting for this receiver. Never wait
+/// to fill a batch or combine opposite transitions.
 fn batch(
     rx: &mut mpsc::Receiver<(Event, Uuid)>,
     pending: &mut Option<(Event, Uuid)>,
-    recent: &mut VecDeque<Uuid>,
     event: Event,
 ) -> usize {
-    if !matches!(
-        event,
-        Event::ActionNeeded | Event::HealthRecovered | Event::ImportCompleted
-    ) {
+    if !matches!(event, Event::ActionNeeded | Event::HealthRecovered) {
         return 1;
     }
     let mut count = 1;
@@ -659,9 +689,7 @@ fn batch(
             *pending = Some((next, id));
             break;
         }
-        if event != Event::ImportCompleted || new_job(recent, id) {
-            count += 1;
-        }
+        count += 1;
     }
     count
 }
@@ -693,10 +721,10 @@ impl Worker {
         Fut: Future<Output = Outcome>,
     {
         let gates = &self.status.gates;
-        let mut failures = HashSet::new();
+        let mut failures = ImportBatch::new();
+        let mut completions = ImportBatch::new();
         let mut recent = VecDeque::new();
         let mut pending = None;
-        let mut flush = Instant::now();
         let mut reported = 0;
         let mut warn_after = Instant::now();
         loop {
@@ -704,17 +732,19 @@ impl Worker {
                 biased;
                 () = self.retire.cancelled() => {
                     rx.close();
-                    let mut queued = failures.len() + usize::from(pending.is_some());
+                    let mut queued = failures.jobs.len() + completions.jobs.len()
+                        + usize::from(pending.is_some());
                     while rx.try_recv().is_ok() {
                         queued += 1;
                     }
                     self.status.discard(queued);
                     return;
                 }
-                () = sleep_until(flush), if !failures.is_empty() => {
-                    let n = failures.len();
-                    failures.clear();
-                    (Event::ImportFailed, n)
+                () = failures.ready(), if !failures.jobs.is_empty() => {
+                    (Event::ImportFailed, failures.take_count())
+                }
+                () = completions.ready(), if !completions.jobs.is_empty() => {
+                    (Event::ImportCompleted, completions.take_count())
                 }
                 msg = async {
                     match pending.take() {
@@ -730,16 +760,18 @@ impl Worker {
                     }
                     // A committed job only ever has one outcome. Health and provider
                     // transitions can recur for the same id after a recovery.
-                    if matches!(event, Event::ImportFailed | Event::ImportCompleted) && !new_job(&mut recent, id) {
+                    let imports = match event {
+                        Event::ImportFailed => Some(&mut failures),
+                        Event::ImportCompleted => Some(&mut completions),
+                        _ => None,
+                    };
+                    if let Some(imports) = imports {
+                        if new_job(&mut recent, id) {
+                            imports.add(id);
+                        }
                         continue;
                     }
-                    if event == Event::ImportFailed {
-                        if failures.is_empty() { flush = Instant::now() + COLLECT; }
-                        failures.insert(id);
-                        if failures.len() == CAPACITY { flush = Instant::now(); }
-                        continue;
-                    }
-                    (event, batch(&mut rx, &mut pending, &mut recent, event))
+                    (event, batch(&mut rx, &mut pending, event))
                 }
             };
             let overflow = self.status.overflow.load(Ordering::Relaxed);
@@ -751,9 +783,9 @@ impl Worker {
             if !self.deliver_with(event, count, &attempt).await {
                 self.status.discard(count);
             }
-            if gates.paused().is_some() && !failures.is_empty() {
-                self.status.discard(failures.len());
-                failures.clear();
+            if gates.paused().is_some() {
+                self.status
+                    .discard(failures.take_count() + completions.take_count());
             }
         }
     }
@@ -1064,16 +1096,17 @@ mod tests {
     async fn an_edit_counts_retired_work_on_the_same_destination() {
         let app = Notifications::new(CancellationToken::new());
         let mut d = hook("http://127.0.0.1:1".into());
+        d.events.push(Event::ImportCompleted);
         app.configure(std::slice::from_ref(&d));
-        app.emit(Event::ImportFailed, Uuid::new_v4());
+        app.emit(Event::ImportCompleted, Uuid::new_v4());
         app.emit(Event::ImportFailed, Uuid::new_v4());
         tokio::task::yield_now().await;
-        // Each failure waits in the queue or the collection window. Neither is attempted.
-        d.events.push(Event::ImportCompleted);
+        // Both import outcomes are still waiting for delivery.
+        d.events.push(Event::HealthRecovered);
         app.configure(std::slice::from_ref(&d));
         assert!(
             wait_for(Duration::from_secs(1), || app.status().dropped == 2).await,
-            "both retired failures are counted"
+            "both retired imports are counted"
         );
         let status = app.status();
         assert_eq!(status.destinations.len(), 1);
@@ -1164,7 +1197,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_health_burst_preserves_counts_and_transition_order() {
+    async fn health_transitions_pass_through_a_window_of_completed_imports() {
         let (tx, mut responses) = mpsc::channel(4);
         let url = serve(Router::new().route(
             "/",
@@ -1181,19 +1214,13 @@ mod tests {
         d.events
             .extend([Event::HealthRecovered, Event::ImportCompleted]);
         app.configure(&[d]);
+        let id = Uuid::new_v4();
+        app.emit(Event::ImportCompleted, id);
         for _ in 0..200 {
             app.emit(Event::ActionNeeded, Uuid::new_v4());
         }
         app.emit(Event::HealthRecovered, Uuid::new_v4());
-        let id = Uuid::new_v4();
-        for job in [id, id, Uuid::new_v4()] {
-            app.emit(Event::ImportCompleted, job);
-        }
-        for (event, count) in [
-            ("health.action_needed", 200),
-            ("health.recovered", 1),
-            ("queue.import.completed", 2),
-        ] {
+        for (event, count) in [("health.action_needed", 200), ("health.recovered", 1)] {
             let body = timeout(Duration::from_secs(2), responses.recv())
                 .await
                 .unwrap()
@@ -1209,6 +1236,30 @@ mod tests {
                 );
             }
         }
+        // Finish the HTTP response before advancing the clock past its timeout.
+        assert!(
+            wait_for(Duration::from_secs(2), || !app.status().destinations[0]
+                .sending)
+            .await
+        );
+        // A second completion after the health alerts joins the first window.
+        tokio::time::pause();
+        tokio::time::advance(COLLECT / 2).await;
+        app.emit(Event::ImportCompleted, id);
+        app.emit(Event::ImportCompleted, Uuid::new_v4());
+        tokio::task::yield_now().await;
+        tokio::time::advance(COLLECT / 2).await;
+        tokio::time::resume();
+        let body = timeout(Duration::from_secs(2), responses.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(body["event"], "queue.import.completed");
+        assert_eq!(body["data"]["count"], 2);
+        assert_eq!(
+            body["message"],
+            "2 imports finished. Open History for details."
+        );
         assert_eq!(app.status().dropped, 0);
         app.configure(&[]);
     }
@@ -1841,7 +1892,7 @@ mod tests {
             name: "telegram".into(),
             enabled: true,
             allow_private: false,
-            events: vec![Event::ImportCompleted],
+            events: vec![Event::ActionNeeded, Event::HealthRecovered],
             service: telegram.clone(),
         };
         let (worker, _) = worker(settings);
@@ -1862,9 +1913,9 @@ mod tests {
 
         let origin = Instant::now();
         for event in [
-            Event::ImportCompleted,
+            Event::ActionNeeded,
             Event::HealthRecovered,
-            Event::ImportCompleted,
+            Event::ActionNeeded,
         ] {
             tx.send((event, Uuid::new_v4())).await.unwrap();
         }
