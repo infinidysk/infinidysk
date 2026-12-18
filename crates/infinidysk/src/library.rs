@@ -277,6 +277,7 @@ impl Owned {
 }
 
 /// Why a job stopped early.
+#[derive(Debug)]
 enum Stop {
     Cancelled,
     Wait(String),
@@ -3131,6 +3132,7 @@ impl Library {
 
 /// Why a file was not converted: `Wait` stops the job until later, `Stalled` its folder,
 /// `File` skips the file.
+#[derive(Debug)]
 enum Fault {
     /// The failed move is closed. A later library check may try it anew.
     Conflict(String),
