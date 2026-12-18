@@ -17,7 +17,7 @@
 
 use std::borrow::Cow;
 use std::fmt::{self, Write as _};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -1097,15 +1097,14 @@ fn seconds(value: &Value) -> Option<Duration> {
     Duration::try_from_secs_f64(value.as_f64()?).ok()
 }
 
-/// `Retry-After` in either form RFC 9110 allows: delta-seconds, or an HTTP-date
-/// measured from the current time. A date in the past means retry now.
+/// `Retry-After` in either form RFC 9110 allows: delta-seconds, or an HTTP-date in
+/// any of its three formats (IMF-fixdate, RFC 850, asctime), measured from the
+/// current time. A date in the past means retry now.
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     header_seconds(headers, RETRY_AFTER).or_else(|| {
         let date = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
-        let at = jiff::fmt::rfc2822::DateTimeParser::new()
-            .parse_timestamp(date)
-            .ok()?;
-        Some(Duration::try_from(at.duration_since(jiff::Timestamp::now())).unwrap_or_default())
+        let at = httpdate::parse_http_date(date).ok()?;
+        Some(at.duration_since(SystemTime::now()).unwrap_or_default())
     })
 }
 

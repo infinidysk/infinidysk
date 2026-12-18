@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { TriangleAlert } from "lucide-react";
 import { useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
@@ -6,6 +7,7 @@ import { toast } from "sonner";
 import { api, body, type Schemas } from "./api/client";
 import { bytes, duration, stamp } from "./format";
 import type { MessageKey } from "./i18n";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { ConfirmButton, Failure, Loading } from "./ui";
 
@@ -88,6 +90,57 @@ const repairAnnouncement: Record<Par2StateName, MessageKey> = {
 const known = (state: string): state is Par2StateName => Object.hasOwn(verifyStatus, state);
 
 const english = { state: <span lang="en" /> };
+
+const cleanupRead = {
+  previous_sqlite: "par2.cleanup_paused.read_previous_sqlite",
+  cutover: "par2.cleanup_paused.read_cutover",
+  undo: "par2.cleanup_paused.read_undo",
+} as const satisfies Record<Schemas["RollbackDatabase"], MessageKey>;
+
+const cleanupSync = {
+  previous_sqlite: "par2.cleanup_paused.sync_previous_sqlite",
+  cutover: "par2.cleanup_paused.sync_cutover",
+  undo: "par2.cleanup_paused.sync_undo",
+} as const satisfies Record<Schemas["RollbackDatabase"], MessageKey>;
+
+const cleanupResolve: Record<Schemas["CleanupResolution"], MessageKey> = {
+  database_settings: "par2.cleanup_paused.resolve_database",
+  backup_settings: "par2.cleanup_paused.resolve_backups",
+  manual: "par2.cleanup_paused.resolve_manual",
+  directory_sync: "par2.cleanup_paused.resolve_sync",
+};
+
+const code = { code: <code className="break-all" /> };
+
+function CleanupPaused({ pause }: { pause: Schemas["RepairCleanupPause"] }) {
+  const { t } = useTranslation();
+  const summary = pause.resolution === "directory_sync" ? cleanupSync[pause.database] : cleanupRead[pause.database];
+  return (
+    <Alert>
+      <TriangleAlert className="text-warning-text" />
+      <AlertTitle>{t("par2.cleanup_paused.title")}</AlertTitle>
+      <AlertDescription className="space-y-2">
+        <p>
+          <Trans i18nKey={summary} values={{ path: pause.path }} components={code} />
+        </p>
+        <p lang="en" className="font-mono text-xs break-words">
+          {pause.reason}
+        </p>
+        <p>{t(cleanupResolve[pause.resolution])}</p>
+        {pause.resolution === "database_settings" && (
+          <Button asChild variant="outline" size="sm">
+            <Link to="/settings/database">{t("par2.cleanup_paused.open_database")}</Link>
+          </Button>
+        )}
+        {pause.resolution === "backup_settings" && (
+          <Button asChild variant="outline" size="sm">
+            <Link to="/settings/backups">{t("par2.cleanup_paused.open_backups")}</Link>
+          </Button>
+        )}
+      </AlertDescription>
+    </Alert>
+  );
+}
 
 /** "Availability: running", without the reason. */
 function JobState({ job }: { job: Schemas["Par2Job"] }) {
@@ -327,8 +380,8 @@ export function Par2Jobs() {
   });
   if (query.isPending) return <Loading />;
   if (query.isError) return <Failure error={query.error} />;
-  const { enabled, jobs, pending_jobs, storage_used_bytes } = query.data;
-  if (!enabled && jobs.length === 0) return null;
+  const { cleanup_pause, enabled, jobs, pending_jobs, storage_used_bytes } = query.data;
+  if (!enabled && jobs.length === 0 && !cleanup_pause) return null;
   return (
     <section className="mb-6 space-y-3" aria-label={t("par2.jobs.label")}>
       <h2 className="font-medium">{t("par2.jobs.title")}</h2>
@@ -339,6 +392,7 @@ export function Par2Jobs() {
           ? t("par2.jobs.pending_no_storage", { count: pending_jobs })
           : t("par2.jobs.pending_storage", { count: pending_jobs, size: bytes(storage_used_bytes) })}
       </p>
+      {cleanup_pause && <CleanupPaused pause={cleanup_pause} />}
       <p role="status" className="sr-only">
         {announcement && <JobAnnouncement job={announcement} />}
       </p>

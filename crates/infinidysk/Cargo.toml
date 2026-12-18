@@ -14,6 +14,7 @@ axum = { workspace = true, features = ["form", "http1", "json", "multipart", "qu
 base64.workspace = true
 flate2.workspace = true
 hmac.workspace = true
+httpdate.workspace = true
 infinidysk-allocator.workspace = true
 infinidysk-arr.workspace = true
 infinidysk-core.workspace = true

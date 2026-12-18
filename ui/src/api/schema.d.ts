@@ -2496,6 +2496,8 @@ export interface components {
         /** @enum {string} */
         CheckResult: "healthy" | "missing" | "degraded" | "inconclusive" | "damaged";
         /** @enum {string} */
+        CleanupResolution: "database_settings" | "backup_settings" | "manual" | "directory_sync";
+        /** @enum {string} */
         ConnectionState: "connected" | "waiting" | "paused" | "failing" | "login_rejected";
         Contents: {
             /** Format: int64 */
@@ -3974,6 +3976,7 @@ export interface components {
             verify_only: boolean;
         };
         Par2Jobs: {
+            cleanup_pause?: components["schemas"]["RepairCleanupPause"] | null;
             enabled: boolean;
             /** @description Pending jobs, then the latest finished ones. */
             jobs: components["schemas"]["Par2Job"][];
@@ -4811,6 +4814,16 @@ export interface components {
             links: string[];
             path: string;
         };
+        RepairCleanupPause: {
+            /** @description Which saved database prevented repair cleanup from running. */
+            database: components["schemas"]["RollbackDatabase"];
+            /** @description Path to the affected saved database on disk. */
+            path: string;
+            /** @description Why the saved database could not be read reliably. */
+            reason: string;
+            /** @description Where the operator can resolve the saved copy without automatic deletion. */
+            resolution: components["schemas"]["CleanupResolution"];
+        };
         RescueView: {
             /** Format: int64 */
             count: number;
@@ -4920,6 +4933,11 @@ export interface components {
         RevealedKey: {
             value: string;
         };
+        /**
+         * @description Which saved rollback database prevented repair cleanup from running.
+         * @enum {string}
+         */
+        RollbackDatabase: "previous_sqlite" | "cutover" | "undo";
         /**
          * @description How a test reached the provider.
          * @enum {string}

@@ -1472,6 +1472,21 @@
       },
       "verify_unknown": "Availability for {{file}}: <state>{{state}}</state>"
     },
+    "cleanup_paused": {
+      "open_backups": "Open backup settings",
+      "open_database": "Open database settings",
+      "read_cutover": "infinidysk could not read the pre-PostgreSQL database copy at <code>{{path}}</code>, so unused repair files are kept to protect rollback.",
+      "read_previous_sqlite": "infinidysk could not read the previous SQLite database at <code>{{path}}</code>, so unused repair files are kept to protect rollback.",
+      "read_undo": "infinidysk could not read the restore undo database at <code>{{path}}</code>, so unused repair files are kept to protect rollback.",
+      "resolve_backups": "Check the file, any -wal or -journal sidecars and folder permissions. If you no longer need to undo the restore, delete the undo copy in Settings → Backups. infinidysk does not delete rollback copies automatically.",
+      "resolve_database": "Check the file, any -wal or -journal sidecars and config folder permissions. If you no longer need to go back to SQLite, delete the saved copy in Settings → Database. infinidysk does not delete rollback copies automatically.",
+      "resolve_manual": "Check the file, any -wal or -journal sidecars and folder permissions. Move or remove the saved copy manually only if you no longer need it for rollback. infinidysk does not delete rollback copies automatically.",
+      "resolve_sync": "Check the volume and folder permissions so infinidysk can confirm the removed rollback copy is gone on disk. infinidysk does not delete rollback copies automatically.",
+      "sync_cutover": "infinidysk could not confirm on disk that the pre-PostgreSQL database copy at <code>{{path}}</code> is gone, so unused repair files are kept to protect rollback.",
+      "sync_previous_sqlite": "infinidysk could not confirm on disk that the previous SQLite database at <code>{{path}}</code> is gone, so unused repair files are kept to protect rollback.",
+      "sync_undo": "infinidysk could not confirm on disk that the restore undo database at <code>{{path}}</code> is gone, so unused repair files are kept to protect rollback.",
+      "title": "Repair cleanup is paused"
+    },
     "enable_hint": "Enable PAR2 repair in <link>Settings → Experiments</link> and restart first.",
     "jobs": {
       "cancel": "Cancel job",
