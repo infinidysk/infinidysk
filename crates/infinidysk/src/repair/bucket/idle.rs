@@ -37,10 +37,6 @@ use crate::repair::Repairs;
 #[cfg(test)]
 mod tests;
 
-/// Live eviction stays off until the integration checks of #2236 pass: [`follow`]
-/// returns at once. Flip this to start idle trim in the server.
-pub(crate) const LIVE: bool = false;
-
 /// With room, look again this often even without a wake.
 const IDLE: Duration = Duration::from_mins(15);
 /// First pause after a round that left the store short, doubled per round without
@@ -61,25 +57,14 @@ pub(crate) async fn follow(
     vfs: Arc<Vfs>,
     mut changes: watch::Receiver<Option<Arc<Session>>>,
     shutdown: CancellationToken,
+    room: Room,
 ) {
-    if !LIVE {
-        return;
-    }
     loop {
         let current = changes.borrow_and_update().clone();
         if let Some(session) = current
             && session.write_mode.is_some()
         {
-            run(
-                &repairs,
-                &vfs,
-                &session.binding,
-                &session.client,
-                &session.background,
-                &session.cancel,
-                Room::STORE,
-            )
-            .await;
+            run(&repairs, &vfs, &session, room).await;
         }
         tokio::select! {
             () = shutdown.cancelled() => return,
@@ -88,24 +73,15 @@ pub(crate) async fn follow(
     }
 }
 
-/// Keeps `room` free in the local store until `cancel`. Call it for an active `binding`
-/// whose session has a tested write mode, with that session's client, shared background
-/// slot and token.
-pub(crate) async fn run(
-    repairs: &Arc<Repairs>,
-    vfs: &Vfs,
-    binding: &Binding,
-    bucket: &Bucket,
-    slot: &Arc<Semaphore>,
-    cancel: &CancellationToken,
-    room: Room,
-) {
+/// Keeps `room` free in the local store for the lifetime of this session.
+async fn run(repairs: &Arc<Repairs>, vfs: &Vfs, session: &Session, room: Room) {
+    let cancel = &session.cancel;
     let mut idler = Idler {
         repairs,
         vfs,
-        binding,
-        bucket,
-        slot,
+        binding: &session.binding,
+        bucket: &session.client,
+        slot: &session.background,
         cancel,
         room,
         suspects: HashMap::new(),

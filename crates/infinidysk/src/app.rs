@@ -741,6 +741,7 @@ pub async fn serve_with(
             Arc::clone(&vfs),
             repairs.bucket_changes(),
             cancel.clone(),
+            crate::repair::bucket::trim::Room::STORE,
         );
         tokio::spawn(async move {
             tokio::join!(copies, trim);

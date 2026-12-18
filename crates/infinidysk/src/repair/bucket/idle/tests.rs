@@ -134,20 +134,25 @@ async fn a_copy_is_lost_only_after_two_matching_reads_and_a_good_marker() {
 async fn uploads_do_not_cut_a_pause_short_but_a_cleanup_wake_does() {
     let s = setup().await;
     let object = lock(&s.server.fake.objects).remove(&s.stored).unwrap();
-    let task = {
-        let (repairs, vfs, binding, bucket, slot, cancel, room) = (
-            Arc::clone(&s.repairs),
-            Arc::clone(&s.vfs),
-            s.binding.clone(),
-            s.bucket.clone(),
-            Arc::clone(&s.slot),
-            s.cancel.clone(),
-            s.room(),
-        );
-        tokio::spawn(async move {
-            run(&repairs, &vfs, &binding, &bucket, &slot, &cancel, room).await;
-        })
-    };
+    let runtime = s.repairs.bucket();
+    runtime.start(&crate::config::Par2Bucket::default(), s.cancel.clone());
+    runtime.publish(Some((s.binding.clone(), s.bucket.clone(), None)));
+    let task = tokio::spawn(follow(
+        Arc::clone(&s.repairs),
+        Arc::clone(&s.vfs),
+        s.repairs.bucket_changes(),
+        s.cancel.clone(),
+        s.room(),
+    ));
+    // A read-only session cannot evict even under pressure. Testing writes
+    // replaces that session and starts trim without restarting the server.
+    tokio::task::yield_now().await;
+    assert_eq!(s.reads(), 0);
+    runtime.publish(Some((
+        s.binding.clone(),
+        s.bucket.clone(),
+        Some(crate::repair::bucket::WriteMode::Conditional),
+    )));
     // The first round starts at once, finds nothing to remove and pauses.
     s.object_reads(1).await;
     s.repairs.trim_wake.notify_one();
@@ -166,7 +171,10 @@ async fn uploads_do_not_cut_a_pause_short_but_a_cleanup_wake_does() {
     assert!(!s.file.exists(), "a cleanup wake starts a round");
     assert_eq!(s.reads(), 2);
     s.cancel.cancel();
-    task.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
     s.close().await;
 }
 
