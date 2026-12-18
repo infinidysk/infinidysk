@@ -1494,7 +1494,8 @@ async fn settings_patch_preserves_omissions_and_rejects_stale_writes() {
 }
 
 /// The pipeline auto-tune is retired: a request from an old client finds no route, so it
-/// cannot start a sweep or save a depth. Stopping tests and a restart keep a saved depth.
+/// cannot start a sweep or save a depth. Neither can the old bodyless start or the old
+/// stop of every test. A restart keeps a saved depth.
 #[tokio::test]
 async fn an_old_auto_tune_request_changes_no_saved_depth() {
     const P1: &str = "0190f6c4-0000-7000-8000-0000000000f1";
@@ -1529,11 +1530,15 @@ async fn an_old_auto_tune_request_changes_no_saved_depth() {
         serde_json::from_str::<Value>(&body).unwrap()["job"],
         Value::Null
     );
+    let start = admin_request("POST", &format!("/api/v1/providers/{P1}/speed-test"), "");
+    assert_eq!(status(addr, &start).await, "HTTP/1.1 400 Bad Request");
     let stop = admin_request("DELETE", "/api/v1/provider-tests", "");
-    assert_eq!(status(addr, &stop).await, "HTTP/1.1 204 No Content");
+    assert_eq!(status(addr, &stop).await, "HTTP/1.1 405 Method Not Allowed");
     let spec = "GET /api/v1/openapi.json HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
     let spec: Value = serde_json::from_str(&send(addr, spec).await.1).unwrap();
-    assert!(spec["paths"]["/api/v1/providers/{id}/speed-test"].is_object());
+    assert!(spec["paths"]["/api/v1/providers/{id}/speed-test"]["post"]["requestBody"].is_object());
+    assert!(spec["paths"]["/api/v1/provider-tests/{id}"]["delete"].is_object());
+    assert!(spec["paths"]["/api/v1/provider-tests"]["delete"].is_null());
     assert!(spec["paths"]["/api/v1/providers/tune-pipeline"].is_null());
     assert_eq!(get(addr).await["revision"], saved["revision"]);
     cancel.cancel();
@@ -1590,6 +1595,95 @@ async fn provider_test_previews_follow_the_settings_and_sibling_accounts() {
     assert_eq!(previews[TARGET], preview(true, json!(5_000_000_000_u64)));
     assert_eq!(previews[BLOCK], preview(true, json!(5_000_000_000_u64)));
     assert_eq!(previews[OTHER], preview(false, Value::Null));
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+}
+
+/// A speed test start is checked against the settings before any network work: a
+/// missing or invalid body, a stale revision, missing block consent and a used-up quota
+/// are refused, and nothing starts. So is a stop of a job that does not exist.
+#[tokio::test]
+async fn speed_test_starts_are_refused_before_any_network_work() {
+    const TARGET: &str = "0190f6c4-0000-7000-8000-0000000000f1";
+    const BLOCK: &str = "0190f6c4-0000-7000-8000-0000000000f2";
+    let (addr, cancel, server, _) = start().await;
+    let (_, body) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+    let first: Value = serde_json::from_str(&body).unwrap();
+    // Port 1 refuses on loopback: a dial would fail the job, not the request.
+    let entry = |id, quota: Value| {
+        json!({"id": id, "name": id, "hostname": "127.0.0.1", "port": 1, "username": "user",
+            "quota": quota, "enabled": true})
+    };
+    let changes = json!({"providers": [
+        entry(TARGET, json!({"gb": 1, "period": "monthly"})),
+        entry(BLOCK, json!({"gb": 5, "period": "block"})),
+    ]});
+    let body = json!({"revision": first["revision"], "changes": changes});
+    let (code, body) = send(
+        addr,
+        &admin_request("PATCH", "/api/v1/settings", &body.to_string()),
+    )
+    .await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let revision = serde_json::from_str::<Value>(&body).unwrap()["revision"].clone();
+    let path = format!("/api/v1/providers/{TARGET}/speed-test");
+    let post = async |body: Value| {
+        let (code, body) = send(addr, &admin_request("POST", &path, &body.to_string())).await;
+        (
+            code,
+            serde_json::from_str::<Value>(&body).unwrap_or(Value::Null),
+        )
+    };
+    let refused = [
+        (json!({"revision": revision}), "HTTP/1.1 400 Bad Request"),
+        (
+            json!({"budget_bytes": 0, "revision": revision}),
+            "HTTP/1.1 400 Bad Request",
+        ),
+        (
+            json!({"budget_bytes": 1_000_000, "revision": "0190f6c4-0000-7000-8000-000000000000"}),
+            "HTTP/1.1 409 Conflict",
+        ),
+        // The sibling's block quota needs consent.
+        (
+            json!({"budget_bytes": 1_000_000, "revision": revision}),
+            "HTTP/1.1 400 Bad Request",
+        ),
+    ];
+    for (body, code) in refused {
+        assert_eq!(post(body.clone()).await.0, code, "{body}");
+    }
+    let unknown = admin_request(
+        "POST",
+        "/api/v1/providers/0190f6c4-0000-7000-8000-0000000000f9/speed-test",
+        &json!({"budget_bytes": 1, "revision": revision}).to_string(),
+    );
+    assert_eq!(status(addr, &unknown).await, "HTTP/1.1 404 Not Found");
+
+    // The target's quota is used up.
+    let reset = admin_request(
+        "POST",
+        &format!("/api/v1/providers/{TARGET}/usage/reset"),
+        &json!({"used_bytes": 1_000_000_000_u64}).to_string(),
+    );
+    assert_eq!(status(addr, &reset).await, "HTTP/1.1 200 OK");
+    let (code, body) = post(json!({"budget_bytes": 1_000_000, "revision": revision,
+        "allow_block": true}))
+    .await;
+    assert_eq!(code, "HTTP/1.1 409 Conflict", "{body}");
+    assert!(body["error"].as_str().unwrap().contains("quota"), "{body}");
+
+    let (_, body) = send(addr, &admin_request("GET", "/api/v1/provider-tests", "")).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["job"],
+        Value::Null
+    );
+    let stop = admin_request(
+        "DELETE",
+        "/api/v1/provider-tests/0190f6c4-0000-7000-8000-0000000000f9",
+        "",
+    );
+    assert_eq!(status(addr, &stop).await, "HTTP/1.1 404 Not Found");
     cancel.cancel();
     server.await.unwrap().unwrap();
 }

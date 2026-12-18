@@ -128,7 +128,7 @@ pub struct Admin {
         provider_status::post_provider_retry,
         provider_test::post_speed_test,
         provider_test::get_provider_tests,
-        provider_test::delete_provider_tests,
+        provider_test::delete_provider_test,
         quota::get_provider_usage,
         quota::post_reset_usage,
         queue::get_queue,
@@ -319,7 +319,11 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
         )
         .route(
             "/api/v1/provider-tests",
-            get(provider_test::get_provider_tests).delete(provider_test::delete_provider_tests),
+            get(provider_test::get_provider_tests),
+        )
+        .route(
+            "/api/v1/provider-tests/{id}",
+            delete(provider_test::delete_provider_test),
         )
         .route("/api/v1/provider-usage", get(quota::get_provider_usage))
         .route(

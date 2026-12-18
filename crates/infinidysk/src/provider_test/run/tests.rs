@@ -1,0 +1,457 @@
+use std::time::Instant;
+
+use infinidysk_nntp::{
+    Client, Downloads, Endpoint, LimitEvidence as Evidence, Pool, PoolConfig, Provider, TlsMode,
+    Usage, Workload as Traffic,
+};
+use infinidysk_testkit::{Corpus as Generated, Impairment, LoopbackServer};
+
+use super::super::window::Window;
+use super::super::workload::Corpus;
+use super::*;
+
+const ARTICLE_SIZE: usize = 64 * 1024;
+const GB: u64 = 1_000_000_000;
+
+/// A loopback provider `p` with `connections` sockets at `depth`, its quota counter and
+/// the job's articles, walked from seed 1025.
+struct Setup {
+    server: LoopbackServer,
+    client: Arc<Client>,
+    downloads: Arc<Downloads>,
+    quota: Arc<Usage>,
+    corpus: Arc<Corpus>,
+    ids: Vec<String>,
+    workload: Arc<Workload>,
+}
+
+async fn setup(connections: usize, depth: usize, bandwidth: Option<u64>) -> Setup {
+    let generated = Generated::generate(1025, 64, ARTICLE_SIZE);
+    let server = LoopbackServer::start_impaired(
+        generated.articles.clone(),
+        Impairment {
+            bandwidth,
+            ..Impairment::default()
+        },
+    )
+    .await
+    .expect("the loopback server starts");
+    let quota = Arc::new(Usage::default());
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(5),
+    )
+    .expect("a plain loopback endpoint is valid")
+    .with_usage(Arc::clone(&quota));
+    let config = PoolConfig {
+        max_connections: connections,
+        pipeline_depth: depth,
+        idle_timeout: Duration::from_secs(30),
+        min_connections: 0,
+    };
+    let downloads = Downloads::new(64);
+    let pool = Pool::new(endpoint, config, Arc::clone(&downloads)).expect("a valid pool");
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: "p".to_owned(),
+        name: "p".to_owned(),
+        priority: 0,
+        backbone: None,
+    }]));
+    let corpus = Corpus::from_segments(generated.articles.iter().map(|a| Article {
+        id: a.message_id.clone(),
+        bytes: u32::try_from(a.wire.len()).expect("a test article is small"),
+    }))
+    .expect("the loopback articles are test articles");
+    let corpus = Arc::new(corpus);
+    Setup {
+        server,
+        client,
+        downloads,
+        quota,
+        workload: Arc::new(Workload::new(Arc::clone(&corpus), 1025)),
+        corpus,
+        ids: generated
+            .articles
+            .iter()
+            .map(|a| a.message_id.clone())
+            .collect(),
+    }
+}
+
+impl Setup {
+    async fn lease(&self, ledger: &Ledger, depth: usize) -> (Diagnostic, Opening) {
+        let mut diagnostic = self
+            .client
+            .diagnose(DiagnosticRequest {
+                target: DiagnosticTarget::Enabled {
+                    key: "p".to_owned(),
+                    reserve: Reserve::Primary,
+                },
+                siblings: Vec::new(),
+                depth,
+                meter: Arc::clone(ledger.meter()),
+                uncapped: false,
+                wait: Duration::from_secs(2),
+                cancel: CancellationToken::new(),
+            })
+            .await
+            .expect("the idle provider is leased");
+        let opening = diagnostic
+            .open(OpenPlan {
+                connections: 16,
+                parallel: 8,
+                starts_per_second: 1000,
+            })
+            .await;
+        (diagnostic, opening)
+    }
+
+    /// The first article the job's cursor hands out.
+    fn first_article(&self) -> String {
+        let again = Arc::new(Workload::new(Arc::clone(&self.corpus), 1025));
+        again.cursor().next_body().article.id.clone()
+    }
+}
+
+fn account(quota: &Arc<Usage>) -> super::super::policy::Account {
+    let provider = crate::config::Provider::default();
+    let id = provider.id;
+    super::super::policy::Account::of(&[provider], id, |_| Arc::clone(quota))
+        .expect("a saved provider")
+}
+
+fn ledger(quota: &Arc<Usage>) -> Arc<Ledger> {
+    Ledger::new(
+        account(quota),
+        NonZeroU64::new(1_000 * GB).expect("positive"),
+    )
+    .expect("no quota")
+}
+
+fn far() -> tokio::time::Instant {
+    tokio::time::Instant::now() + HARD_LIMIT
+}
+
+#[tokio::test]
+async fn the_window_measures_every_tested_worker_and_reconciles_every_request() {
+    let s = setup(3, 2, Some(4_000_000)).await;
+    let ledger = ledger(&s.quota);
+    let (mut diagnostic, opening) = s.lease(&ledger, 2).await;
+    assert_eq!((opening.reserved, opening.tested, opening.depth), (1, 2, 2));
+    let cursor = s.workload.cursor();
+    let mut phases = Vec::new();
+    let mut last = None;
+    let mut progress = |phase, sample| {
+        if phases.last() != Some(&phase) {
+            phases.push(phase);
+        }
+        last = Some(sample);
+    };
+    let started = Instant::now();
+    let measurement = measure(
+        &mut diagnostic,
+        &opening,
+        &ledger,
+        &cursor,
+        far(),
+        &mut progress,
+    )
+    .await;
+    assert!(started.elapsed() >= WARMUP + MEASURED);
+    assert!(measurement.halt.is_none(), "{:?}", measurement.halt);
+    assert!(!measurement.permits_limited);
+    let report = measurement.report.as_ref().expect("the window ran");
+    let speed = report.speed().expect("a valid window");
+    assert!(speed > 0.0);
+    assert_eq!(
+        report.sustained, 2,
+        "both tested workers completed articles"
+    );
+    assert_eq!(
+        phases,
+        [Phase::WarmingUp, Phase::Measuring, Phase::CleaningUp]
+    );
+    let shown = last.expect("progress was shown");
+    assert!(!shown.warming);
+    assert!(
+        shown.bytes > report.wire_bytes,
+        "the warm-up counts in bytes"
+    );
+
+    let spend = ledger.spend();
+    assert_eq!((spend.owed, spend.open), (0, 0), "every ticket ended");
+    assert_eq!(spend.reconciled.abandoned, 0);
+    assert_eq!(spend.reconciled.overruns, 0);
+    assert_eq!(
+        usize::try_from(spend.reconciled.complete).expect("small"),
+        s.server.body_commands(),
+        "one completion per BODY the server saw"
+    );
+    assert_eq!(spend.received, ledger.meter().used());
+    assert!(
+        s.quota.used() >= spend.received,
+        "the quota counts the test"
+    );
+
+    let cleanup = diagnostic.finish().await;
+    assert!(cleanup.is_clean(), "{cleanup:?}");
+    assert_eq!(s.downloads.available_permits(), 64, "no permit leaked");
+    let (mb_per_s, warnings) =
+        verdict(&opening, 2, &measurement, &cleanup, 0).expect("a full window gives a speed");
+    assert!((mb_per_s - speed).abs() < f64::EPSILON);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[tokio::test]
+async fn playback_ends_the_measurement_and_owed_replies_still_drain_to_the_job() {
+    let s = setup(3, 2, None).await;
+    let ledger = ledger(&s.quota);
+    let (mut diagnostic, opening) = s.lease(&ledger, 2).await;
+    let first = s.first_article();
+    let (asked, release) = s.server.hold_article(&first);
+    let cursor = s.workload.cursor();
+    let client = Arc::clone(&s.client);
+    let play = s
+        .ids
+        .iter()
+        .find(|id| **id != first)
+        .cloned()
+        .expect("more than one article");
+    let mut measured = Box::pin(async {
+        measure(
+            &mut diagnostic,
+            &opening,
+            &ledger,
+            &cursor,
+            far(),
+            &mut |_, _| {},
+        )
+        .await
+    });
+    let playback = async {
+        asked.await.expect("the held request reached the provider");
+        let started = Instant::now();
+        client
+            .body(&play, Traffic::Stream, None)
+            .await
+            .expect("the reserve serves playback");
+        started.elapsed()
+    };
+    let waited = tokio::select! {
+        _ = &mut measured => panic!("the held reply is still owed"),
+        waited = playback => waited,
+    };
+    assert!(waited < Duration::from_millis(500), "{waited:?}");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut measured)
+            .await
+            .is_err(),
+        "the measurement waits for its owed reply"
+    );
+    release.send(()).expect("the server waits");
+    let measurement = tokio::time::timeout(Duration::from_secs(5), measured)
+        .await
+        .expect("the drain ends once the reply arrives");
+    assert!(matches!(measurement.halt, Some(Halt::Ended)));
+    assert!(diagnostic.preempted());
+    let spend = ledger.spend();
+    assert_eq!((spend.owed, spend.open), (0, 0));
+    assert_eq!(spend.reconciled.abandoned, 0);
+    assert!(spend.reconciled.complete >= 1, "the held reply counts");
+    assert_eq!(spend.received, ledger.meter().used());
+    let cleanup = diagnostic.finish().await;
+    assert!(cleanup.preempted);
+    assert_eq!(s.client.stats()[0].connections.len(), 3, "workers are back");
+}
+
+#[tokio::test]
+async fn a_used_up_budget_stops_sending_and_every_request_still_ends() {
+    let s = setup(2, 2, None).await;
+    // Enough for a few articles and nothing more.
+    let ledger = Ledger::new(
+        account(&s.quota),
+        NonZeroU64::new(5 * ARTICLE_SIZE as u64).expect("positive"),
+    )
+    .expect("no quota");
+    let (mut diagnostic, opening) = s.lease(&ledger, 2).await;
+    let cursor = s.workload.cursor();
+    let measurement = tokio::time::timeout(
+        Duration::from_secs(5),
+        measure(
+            &mut diagnostic,
+            &opening,
+            &ledger,
+            &cursor,
+            far(),
+            &mut |_, _| {},
+        ),
+    )
+    .await
+    .expect("the budget ends the test early");
+    match measurement.halt {
+        Some(Halt::Fail(problem)) => assert_eq!(problem.reason, Reason::Budget),
+        other => panic!("{other:?}"),
+    }
+    assert!(measurement.report.is_none(), "no speed from the warm-up");
+    let spend = ledger.spend();
+    assert_eq!((spend.owed, spend.open), (0, 0));
+    assert!(spend.received <= spend.budget, "{spend:?}");
+    assert_eq!(spend.refused, Some(Refused::Budget));
+    assert!(diagnostic.finish().await.is_clean());
+}
+
+fn opening(configured: usize, peak_open: usize, depth: usize, limit: Evidence) -> Opening {
+    let reserved = Reserve::Primary.protected(peak_open);
+    let tested = peak_open - reserved;
+    Opening {
+        configured,
+        reused: 0,
+        dialed: peak_open,
+        attempts: peak_open,
+        setup_bytes: 0,
+        peak_open,
+        reserved,
+        tested,
+        depth,
+        permit_limit: tested * depth,
+        limit,
+        failures: Vec::new(),
+        sibling_open: 0,
+        sibling_closed: 0,
+        sibling_release: Duration::ZERO,
+        ended: false,
+    }
+}
+
+/// A full window of `workers` in which the first `active` complete one article a
+/// second.
+fn steady_of(workers: usize, active: usize) -> Measurement {
+    let t0 = Instant::now();
+    let busy = vec![true; workers];
+    let mut window = Window::start(t0, 0, &busy);
+    for s in 1..=10u32 {
+        for worker in 0..active {
+            window.complete(Reply {
+                worker,
+                at: t0 + SECOND * (s - 1) + Duration::from_millis(500),
+                decoded_bytes: 700_000,
+                status_wait: Duration::from_millis(20),
+                body: Duration::from_millis(40),
+            });
+        }
+        window.tick(t0 + SECOND * s, u64::from(s) * 2_000_000, &busy);
+    }
+    Measurement {
+        halt: None,
+        report: Some(window.finish()),
+        permits_limited: false,
+    }
+}
+
+fn steady(workers: usize) -> Measurement {
+    steady_of(workers, workers)
+}
+
+#[test]
+fn a_reduced_cohort_after_an_explicit_refusal_still_gives_a_stored_speed() {
+    let refusal = infinidysk_nntp::DialFailure {
+        stage: "greeting",
+        problem: infinidysk_nntp::DialProblem::Limit,
+        reason: "too many connections".to_owned(),
+    };
+    let opening = opening(50, 30, 4, Evidence::Explicit(refusal));
+    assert_eq!((opening.reserved, opening.tested), (2, 28));
+    let (mb_per_s, warnings) = verdict(&opening, 4, &steady(28), &Cleanup::default(), 0)
+        .expect("a stable reduced cohort gives a speed");
+    assert!((mb_per_s - 2.0).abs() < 1e-9);
+    assert_eq!(warnings, [Warning::ReducedCapacity]);
+    let evidence = limit_evidence(&opening);
+    assert_eq!(evidence.kind, LimitKind::Explicit);
+    assert_eq!(evidence.stage.as_deref(), Some("greeting"));
+}
+
+#[test]
+fn a_single_socket_observation_and_doubtful_runs_are_shown_but_not_stored() {
+    // One usable socket of four: depth 1, not the saved 4.
+    let single = opening(4, 1, 1, Evidence::None);
+    let (_, warnings) =
+        verdict(&single, 4, &steady(1), &Cleanup::default(), 0).expect("an observation");
+    assert_eq!(
+        warnings,
+        [Warning::ReducedCapacity, Warning::SingleConnection]
+    );
+    // A saved depth of 1 on a one-connection account is the saved setting.
+    let (_, warnings) = verdict(
+        &opening(1, 1, 1, Evidence::None),
+        1,
+        &steady(1),
+        &Cleanup::default(),
+        0,
+    )
+    .expect("a speed");
+    assert_eq!(warnings, []);
+
+    let full = opening(4, 4, 2, Evidence::None);
+    let limited = Measurement {
+        permits_limited: true,
+        ..steady(3)
+    };
+    let unverified = Cleanup {
+        unverified: 1,
+        ..Cleanup::default()
+    };
+    let (_, warnings) = verdict(&full, 2, &limited, &unverified, 3).expect("a speed");
+    assert_eq!(
+        warnings,
+        [
+            Warning::PermitsLimited,
+            Warning::RepeatedArticles,
+            Warning::CleanupUnverified
+        ]
+    );
+
+    // A worker that never completed in the window voids the speed.
+    let idle = verdict(&full, 2, &steady_of(3, 2), &Cleanup::default(), 0);
+    assert_eq!(idle.err().map(|p| p.reason), Some(Reason::IdleConnections));
+    let mut short = steady(3);
+    short.report = None;
+    assert_eq!(
+        verdict(&full, 2, &short, &Cleanup::default(), 0)
+            .err()
+            .map(|p| p.reason),
+        Some(Reason::Incomplete)
+    );
+}
+
+#[tokio::test]
+async fn the_guard_reports_each_stop() {
+    let (changes_tx, changes) = watch::channel(3);
+    let (reads_tx, playback) = watch::channel(());
+    let shutdown = CancellationToken::new();
+    let guard = Guard {
+        job: shutdown.child_token(),
+        shutdown: shutdown.clone(),
+        changes,
+        generation: 3,
+        playback,
+    };
+    assert_eq!(guard.check(), None);
+    let mut waiting = guard.clone();
+    reads_tx.send_replace(());
+    assert_eq!(guard.check(), Some(Stop::Playback));
+    assert_eq!(waiting.wait().await, Stop::Playback);
+
+    let (_, playback) = watch::channel(());
+    let guard = Guard { playback, ..guard };
+    // Off and on again: the same settings, but a newer generation.
+    changes_tx.send_modify(|g| *g += 2);
+    assert_eq!(guard.check(), Some(Stop::Changed));
+    guard.job.cancel();
+    assert_eq!(guard.check(), Some(Stop::Cancelled));
+    shutdown.cancel();
+    assert_eq!(guard.check(), Some(Stop::Shutdown));
+}

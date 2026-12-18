@@ -15,13 +15,6 @@
 //! Only the target's quota counts the job's bytes; a sibling's counter is never written.
 //! This bounds the work the test asks for. Declared sizes, the provider's billing and
 //! other clients of the account can differ, so it cannot guarantee the final count.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the speed engine admits commands through it once the worker API lands"
-    )
-)]
 
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -55,12 +48,12 @@ pub enum Refused {
 /// A command to reserve bytes for.
 #[derive(Debug, Clone, Copy)]
 pub enum Command<'a> {
-    /// Opening and logging in one connection.
-    Setup,
+    /// All possible attempts in an opening, including a retry.
+    Setup(usize),
     Stat(&'a Article),
     Body(&'a Article),
-    /// Closing one connection. Admitted after a refusal too, when it still fits.
-    Quit,
+    /// The most sockets cleanup can close. Reserve before opening.
+    Quit(usize),
 }
 
 impl Command<'_> {
@@ -71,8 +64,8 @@ impl Command<'_> {
         // u32::MAX, so none of these sums can overflow a u64.
         let status = |article: &Article| STATUS_LINE_BYTES + article.id.len() as u64;
         match self {
-            Self::Setup => SETUP_ATTEMPT_MAX_BYTES,
-            Self::Quit => QUIT_MAX_BYTES,
+            Self::Setup(attempts) => SETUP_ATTEMPT_MAX_BYTES.saturating_mul(attempts as u64),
+            Self::Quit(sockets) => QUIT_MAX_BYTES.saturating_mul(sockets as u64),
             Self::Stat(article) => status(article),
             Self::Body(article) => {
                 let declared = u64::from(article.bytes);
@@ -179,7 +172,7 @@ impl Ledger {
     pub fn admit(self: &Arc<Self>, command: Command<'_>) -> Result<Ticket, Refused> {
         let reserved = command.reservation();
         let mut state = self.lock();
-        if let Some(reason) = state.refused.filter(|_| !matches!(command, Command::Quit)) {
+        if let Some(reason) = state.refused {
             return Err(reason);
         }
         self.reserve(&mut state, reserved, self.meter.used())?;
@@ -218,7 +211,6 @@ impl Ledger {
                 if state.open > 0 && owed_after(state.owed.saturating_sub(pending)).is_ok() {
                     return Err(Refused::Pending);
                 }
-                // A QUIT after a refusal keeps the first reason.
                 state.refused.get_or_insert(refused);
                 Err(refused)
             }
@@ -255,6 +247,7 @@ pub struct Ticket {
 }
 
 impl Ticket {
+    #[cfg(test)]
     #[must_use]
     pub const fn reserved(&self) -> u64 {
         self.reserved
@@ -456,7 +449,7 @@ mod tests {
     fn the_budget_counts_received_and_owed_bytes() {
         let body = Command::Body(&article(640_000)).reservation();
         let ledger = Ledger::new(solo(), budget(1_000 + 2 * body)).expect("no quota");
-        let setup = ledger.admit(Command::Setup).expect("fits");
+        let setup = ledger.admit(Command::Setup(1)).expect("fits");
         assert_eq!(ledger.spend().owed, SETUP_ATTEMPT_MAX_BYTES);
         receive(&ledger, 1_000);
         setup
@@ -520,6 +513,7 @@ mod tests {
             "capped at the sibling's quota left"
         );
         let body = Command::Body(&article(640_000));
+        let quit = ledger.admit(Command::Quit(1)).expect("room to close");
         let first = ledger.admit(body).expect("fits");
         receive(&ledger, 640_000);
         first
@@ -531,25 +525,24 @@ mod tests {
             "the job never writes a sibling's counter"
         );
 
-        // Another client spends 1.5 MB through the sibling: 860,000 bytes left once the
-        // job's 640,000 are taken off too.
-        sibling.set_used(1_500_000);
+        // After another client spends 1.2 MB, 1,160,000 bytes remain for the
+        // next body and the already reserved QUIT.
+        sibling.set_used(1_200_000);
         let second = ledger.admit(body).expect("660,077 fit");
-        // 199,923 left, though the budget alone would admit this body.
+        // The budget alone would admit this body, but the sibling quota cannot.
         assert_eq!(ledger.admit(body).err(), Some(Refused::Quota));
         assert_eq!(
             ledger.admit(Command::Stat(&article(1))).err(),
             Some(Refused::Quota),
             "stays refused"
         );
-        // The QUIT allowance does not fit until the second BODY has ended.
+        // Cleanup still has its allowance after the refusal.
         second.finish(Outcome::Closed).expect("ended");
-        let quit = ledger.admit(Command::Quit).expect("room to close");
         assert_eq!(ledger.spend().owed, QUIT_MAX_BYTES);
         receive(&ledger, 30);
         quit.finish(Outcome::Complete { bytes: 30 })
             .expect("within the reservation");
-        assert_eq!(sibling.used(), 1_500_000);
+        assert_eq!(sibling.used(), 1_200_000);
     }
 
     #[test]

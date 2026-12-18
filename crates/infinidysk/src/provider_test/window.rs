@@ -6,13 +6,10 @@
 //! a second until it returns [`Tick::Done`], [`Window::complete`] for every valid BODY
 //! reply (late reports are fine), and [`Window::finish`] after the drain. Invalid replies,
 //! lost workers, budget, route and cleanup failures stay with the runner.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the speed test runner adopts this window next")
-)]
-
 use std::time::{Duration, Instant};
 
+/// Length of the warm-up before the measured window.
+pub(super) const WARMUP: Duration = Duration::from_secs(2);
 /// Length of the measured window, after warmup.
 pub(super) const MEASURED: Duration = Duration::from_secs(10);
 const MB: f64 = 1_000_000.0;

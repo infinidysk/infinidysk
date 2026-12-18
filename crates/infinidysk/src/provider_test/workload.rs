@@ -121,22 +121,8 @@ pub struct Workload {
     corpus: Arc<Corpus>,
     seed: u64,
     /// Indexes into the corpus.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the speed engine runs STAT checks once the worker API lands"
-        )
-    )]
     stat: Box<[usize]>,
     body: Box<[usize]>,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the speed engine runs STAT checks once the worker API lands"
-        )
-    )]
     next_stat: AtomicU64,
     next_body: AtomicU64,
 }
@@ -226,13 +212,6 @@ impl Cursor {
     /// The next article for a STAT check, never one of the BODY order. `None` when the
     /// corpus is too small for a STAT pool. Wraps around the pool: a STAT downloads no
     /// article.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the speed engine runs STAT checks once the worker API lands"
-        )
-    )]
     pub fn next_stat(&self) -> Option<&Article> {
         let workload = &*self.workload;
         if workload.stat.is_empty() {

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::window::{MEASURED, WARMUP};
 use super::{Route, Speed};
 use crate::admin::Fail;
 use crate::config::{self, QuotaPeriod, Settings};
@@ -23,9 +24,6 @@ use crate::config::{self, QuotaPeriod, Settings};
 /// The largest integer a JavaScript number holds exactly, `2^53 - 1`. A larger budget
 /// would reach the UI rounded.
 pub(crate) const MAX_BUDGET_BYTES: u64 = (1 << 53) - 1;
-/// The planned standalone schedule: a warm-up, then the measured window.
-const WARMUP: Duration = Duration::from_secs(2);
-const WINDOW: Duration = Duration::from_secs(10);
 /// Time for ramping up and settling outside the two windows.
 const SETTLE: Duration = Duration::from_secs(1);
 /// Bytes allowed per BODY still owed when the window closes.
@@ -94,10 +92,8 @@ fn normalize_host(hostname: &str) -> String {
 }
 
 /// One saved entry of an account, enabled or not.
-#[cfg_attr(not(test), allow(dead_code))] // `id` and `enabled`: until the runner coordinates siblings.
 pub(crate) struct Member {
     pub(crate) id: Uuid,
-    pub(crate) enabled: bool,
     /// Has a block quota.
     pub(crate) block: bool,
     /// The live counter the entry's pools charge; it outlives pool rebuilds.
@@ -108,7 +104,6 @@ impl Member {
     fn of(provider: &config::Provider, usage: Arc<Usage>) -> Self {
         Self {
             id: provider.id,
-            enabled: provider.enabled,
             block: provider
                 .quota
                 .is_some_and(|q| q.period == QuotaPeriod::Block),
@@ -118,9 +113,7 @@ impl Member {
 }
 
 /// A target entry and the saved entries that likely share its account.
-#[cfg_attr(not(test), allow(dead_code))] // `key`: until the runner coordinates siblings.
 pub(crate) struct Account {
-    pub(crate) key: AccountKey,
     pub(crate) target: Member,
     pub(crate) siblings: Vec<Member>,
 }
@@ -142,7 +135,6 @@ impl Account {
             .collect();
         Some(Self {
             target: Member::of(provider, usage(target)),
-            key,
             siblings,
         })
     }
@@ -223,12 +215,12 @@ pub(crate) fn estimate_bytes(
         mb_per_s = mb_per_s.min(f64::from(limit));
     }
     #[allow(clippy::cast_precision_loss)] // MB is exact in an f64.
-    let timed = mb_per_s * MB as f64 * (WARMUP + WINDOW + SETTLE).as_secs_f64();
+    let timed = mb_per_s * MB as f64 * (WARMUP + MEASURED + SETTLE).as_secs_f64();
     // One connection has no spare and runs at depth 1.
     let depth = if provider.max_connections <= 1 {
         1
     } else {
-        u64::from(provider.pipeline_depth)
+        crate::app::pipeline_depth(provider) as u64
     };
     let owed = u64::from(provider.max_connections)
         .saturating_mul(depth)
@@ -290,18 +282,15 @@ impl From<Refusal> for Fail {
 }
 
 /// A start request that passed [`admit`], with what the runner needs to recheck it.
-#[cfg_attr(not(test), allow(dead_code))] // Until the speed test start calls `admit`.
 pub(crate) struct Admission {
     pub(crate) provider: config::Provider,
-    pub(crate) revision: Uuid,
     pub(crate) route: Route,
     /// The requested budget, held to the remaining quota when admitted. Never raised.
     pub(crate) budget_bytes: u64,
     /// The download limit this run keeps; `None` for no limit or when ignored.
     pub(crate) limit_mb_per_s: Option<u32>,
     pub(crate) ignore_download_limit: bool,
-    pub(crate) allow_block: bool,
-    /// Matching keys and live quota counters, to recheck before every admission.
+    /// Live quota counters of the target and its likely siblings.
     pub(crate) account: Account,
 }
 
@@ -309,7 +298,6 @@ pub(crate) struct Admission {
 /// work. Call it under the config read guard that `settings` and `revision` come from,
 /// so no save lands between the check and the snapshot. `usage` returns an entry's live
 /// quota counter.
-#[cfg_attr(not(test), allow(dead_code))] // Until the speed test start calls it.
 pub(crate) fn admit(
     body: Result<Json<SpeedTestRequest>, JsonRejection>,
     id: Uuid,
@@ -343,7 +331,6 @@ pub(crate) fn admit(
     };
     Ok(Admission {
         provider: provider.clone(),
-        revision,
         route,
         budget_bytes,
         limit_mb_per_s: settings
@@ -351,7 +338,6 @@ pub(crate) fn admit(
             .download_limit_mb_per_s
             .filter(|_| !request.ignore_download_limit),
         ignore_download_limit: request.ignore_download_limit,
-        allow_block: request.allow_block,
         account,
     })
 }
@@ -436,7 +422,6 @@ mod tests {
         let account = Account::of(&providers, Uuid::from_u128(1), lookup(&usage))
             .expect("the target is saved");
         assert_eq!(ids(&account), [Uuid::from_u128(2), Uuid::from_u128(3)]);
-        assert!(!account.siblings[1].enabled, "disabled entries count");
 
         // Without a username nothing matches, not even the same hostname.
         let anonymous = vec![provider(1, "", "a.example"), provider(2, "", "a.example")];
@@ -529,6 +514,7 @@ mod tests {
             mb_per_s: 100.0,
             at,
             route,
+            ..Speed::default()
         };
         let owed = 4 * 2 * OWED_BODY_BYTES;
         let recent = speed(Some(Route::Direct), NOW - 1000);
@@ -667,13 +653,10 @@ mod tests {
         let admitted = start(request(3 * GB, r#","allow_block":true"#))
             .expect("consent and quota are present");
         assert_eq!(admitted.budget_bytes, GB);
-        assert_eq!(admitted.revision, revision);
-        assert!(admitted.allow_block);
         assert_eq!(admitted.limit_mb_per_s, Some(40));
         assert_eq!(admitted.route, Route::Socks5);
         assert_eq!(admitted.provider.id, Uuid::from_u128(1));
         assert!(!admitted.provider.enabled, "a disabled entry can be tested");
-        assert!(admitted.account.key == AccountKey::of(&admitted.provider));
         // The admission reads the live counters, not a copy.
         usage[&Uuid::from_u128(2)].set_used(4 * GB + 1);
         assert_eq!(admitted.account.remaining_quota_bytes(0), Some(GB - 1));
