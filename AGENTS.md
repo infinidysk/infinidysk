@@ -44,6 +44,10 @@ Nothing that talks to a Usenet provider ships until everything that talks to a p
 
 **Out of v1** (do not build unless asked): Stremio/addon routes, Watchtower, search, search profiles, indexers, Prowlarr, Preflight, Warden, transfer connections (connection management likely returns to a single shared provider pool; final design follows prior-art research). The README's Status section is the user-facing version of both lists; change them together.
 
+## Feature documentation
+
+Write 2.x feature guides in [infinidysk/docs](https://github.com/infinidysk/docs) under `src/content/docs/v2/`. Keep the README feature entry brief and link to the guide on [infinidysk.com](https://www.infinidysk.com/v2/).
+
 ## Project principles
 
 - **SABnzbd is the truthstone.** When deciding how strict NZB validation, bounds and constraints are: if SABnzbd can download it, so can we. Do not reject inputs SABnzbd accepts. The one exception is streaming: compressed archive content is not playable (stored members only); detect it and fail it cleanly instead of rejecting the NZB on parse.
