@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
+import type { TFunction } from "i18next";
 import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { CircleAlert, Loader2, RefreshCw, TriangleAlert } from "lucide-react";
@@ -372,11 +373,38 @@ function Details({ v, open, onOpenChange }: { v: View; open: boolean; onOpenChan
   );
 }
 
+type Compat = Schemas["LegacyView"];
+
+/** Uses, rewrites and when imported symlinks stop, for their row. */
+function pathsDetail(t: TFunction, c: Compat): string {
+  if (c.last_used_ms) {
+    return c.retires_ms
+      ? t("library.imported.paths.used_stops_on", { count: c.uses, rewritten: c.rewritten, last: ago(c.last_used_ms), day: day(c.retires_ms) })
+      : t("library.imported.paths.used", { count: c.uses, rewritten: c.rewritten, last: ago(c.last_used_ms) });
+  }
+  return c.retires_ms
+    ? t("library.imported.paths.stops_on", { count: c.uses, rewritten: c.rewritten, day: day(c.retires_ms) })
+    : t("library.imported.paths.plain", { count: c.uses, rewritten: c.rewritten });
+}
+
+/** Uses, rewrites and when imported STRM links stop, for their row. */
+function strmDetail(t: TFunction, c: Compat): string {
+  if (c.last_used_ms) {
+    return c.retires_ms
+      ? t("library.imported.strm.used_stops_on", { count: c.uses, rewritten: c.rewritten, last: ago(c.last_used_ms), day: day(c.retires_ms) })
+      : t("library.imported.strm.used", { count: c.uses, rewritten: c.rewritten, last: ago(c.last_used_ms) });
+  }
+  return c.retires_ms
+    ? t("library.imported.strm.stops_on", { count: c.uses, rewritten: c.rewritten, day: day(c.retires_ms) })
+    : t("library.imported.strm.plain", { count: c.uses, rewritten: c.rewritten });
+}
+
 /** Conversion progress and the keys still accepted, below the strategy cards. */
 export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) => void }) {
   const { t } = useTranslation();
   const v = useLibrary().data;
   const [details, setDetails] = useState(false);
+  const importedId = useId();
   const cancel = useAction(() => body(api.POST("/api/v1/library/cancel")), t("library.toast.stopping"));
   const check = useAction(() => body(api.POST("/api/v1/library/check")), t("library.toast.checking"));
   const revoke = useAction(() => body(api.POST("/api/v1/library/keys/revoke")), t("library.toast.revoked"));
@@ -398,12 +426,49 @@ export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) =
     t("library.toast.altmount_strm_stopped"),
   );
   if (!v) return null;
-  const streams = v.decypharr_strm ?? v.altmount_strm;
-  const streamSource = v.decypharr_strm ? "Decypharr" : "altmount";
-  const stopStreams = v.decypharr_strm ? stopDecypharrStrm : stopAltmountStrm;
-  const paths = v.decypharr_paths ?? v.altmount_paths;
-  const stopPaths = v.decypharr_paths ? stopDecypharrPaths : stopAltmountPaths;
-  const source = v.decypharr_paths ? "Decypharr" : "altmount";
+  // One row per imported source that is still accepted; an install may have imported from both.
+  const imported = [
+    v.decypharr_paths && {
+      id: "decypharr_paths",
+      title: t("library.imported.title.decypharr_paths"),
+      detail: pathsDetail(t, v.decypharr_paths),
+      stop: stopDecypharrPaths,
+      label: t("library.imported_paths.stop_label"),
+      stopTitle: t("library.imported_paths.stop_title", { source: "Decypharr" }),
+      stopMessage: t("library.imported_paths.stop_decypharr"),
+      confirm: t("library.imported_paths.stop_confirm"),
+    },
+    v.decypharr_strm && {
+      id: "decypharr_strm",
+      title: t("library.imported.title.decypharr_strm"),
+      detail: strmDetail(t, v.decypharr_strm),
+      stop: stopDecypharrStrm,
+      label: t("library.imported_strm.stop_label"),
+      stopTitle: t("library.imported_strm.stop_title", { source: "Decypharr" }),
+      stopMessage: t("library.imported.stop_strm", { source: "Decypharr" }),
+      confirm: t("library.imported_strm.stop_confirm"),
+    },
+    v.altmount_paths && {
+      id: "altmount_paths",
+      title: t("library.imported.title.altmount_paths"),
+      detail: pathsDetail(t, v.altmount_paths),
+      stop: stopAltmountPaths,
+      label: t("library.imported_paths.stop_label"),
+      stopTitle: t("library.imported_paths.stop_title", { source: "altmount" }),
+      stopMessage: t("library.imported.stop_altmount_paths"),
+      confirm: t("library.imported_paths.stop_confirm"),
+    },
+    v.altmount_strm && {
+      id: "altmount_strm",
+      title: t("library.imported.title.altmount_strm"),
+      detail: strmDetail(t, v.altmount_strm),
+      stop: stopAltmountStrm,
+      label: t("library.imported_strm.stop_label"),
+      stopTitle: t("library.imported_strm.stop_title", { source: "altmount" }),
+      stopMessage: t("library.imported.stop_strm", { source: "altmount" }),
+      confirm: t("library.imported_strm.stop_confirm"),
+    },
+  ].filter((row) => !!row);
   // The newest failure shows, so an earlier failed action does not hide a later one.
   const failed = [cancel, check, revoke, stop, stopAltmountPaths, stopDecypharrPaths, stopAltmountStrm, stopDecypharrStrm]
     .filter((a) => a.isError)
@@ -512,98 +577,40 @@ export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) =
           />
         </div>
       )}
-      {paths && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs">
-          <span className="text-pretty tabular-nums">
-            {paths.last_used_ms
-              ? paths.retires_ms
-                ? t("library.imported_paths.used_stops_on", {
-                    source, count: paths.uses,
-                    last: ago(paths.last_used_ms),
-                    rewritten: paths.rewritten,
-                    day: day(paths.retires_ms),
-                  })
-                : t("library.imported_paths.used", {
-                    source, count: paths.uses,
-                    last: ago(paths.last_used_ms),
-                    rewritten: paths.rewritten,
-                  })
-              : paths.retires_ms
-                ? t("library.imported_paths.stops_on", {
-                    source, count: paths.uses,
-                    rewritten: paths.rewritten,
-                    day: day(paths.retires_ms),
-                  })
-                : t("library.imported_paths.plain", {
-                    source, count: paths.uses,
-                    rewritten: paths.rewritten,
-                  })}
-          </span>
-          <ConfirmButton
-            variant="outline"
-            disabled={stopPaths.isPending}
-            label={
-              <>
-                {stopPaths.isPending && <Loader2 className="animate-spin" />}
-                {t("library.imported_paths.stop_label")}
-              </>
-            }
-            title={t("library.imported_paths.stop_title", { source })}
-            message={v.decypharr_paths ? t("library.imported_paths.stop_decypharr") : t("library.imported_paths.stop_altmount")}
-            confirm={t("library.imported_paths.stop_confirm")}
-            onConfirm={() => stopPaths.mutate()}
-          />
-        </div>
-      )}
-      {streams && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs">
-          <span className="text-pretty tabular-nums">
-            {streams.last_used_ms
-              ? streams.retires_ms
-                ? t("library.imported_strm.used_stops_on", {
-                    source: streamSource,
-                    count: streams.uses,
-                    last: ago(streams.last_used_ms),
-                    rewritten: streams.rewritten,
-                    day: day(streams.retires_ms),
-                  })
-                : t("library.imported_strm.used", {
-                    source: streamSource,
-                    count: streams.uses,
-                    last: ago(streams.last_used_ms),
-                    rewritten: streams.rewritten,
-                  })
-              : streams.retires_ms
-                ? t("library.imported_strm.stops_on", {
-                    source: streamSource,
-                    count: streams.uses,
-                    rewritten: streams.rewritten,
-                    day: day(streams.retires_ms),
-                  })
-                : t("library.imported_strm.plain", {
-                    source: streamSource,
-                    count: streams.uses,
-                    rewritten: streams.rewritten,
-                  })}
-          </span>
-          <ConfirmButton
-            variant="outline"
-            disabled={stopStreams.isPending}
-            label={
-              <>
-                {stopStreams.isPending && <Loader2 className="animate-spin" />}
-                {t("library.imported_strm.stop_label")}
-              </>
-            }
-            title={t("library.imported_strm.stop_title", { source: streamSource })}
-            message={t("library.imported_strm.stop_message", { source: streamSource })}
-            confirm={t("library.imported_strm.stop_confirm")}
-            onConfirm={() => stopStreams.mutate()}
-          />
-        </div>
-      )}
-      {(v.altmount_paths || v.altmount_strm) && (
-        <p className="text-muted-foreground text-xs text-pretty">{t("library.altmount_reminder")}</p>
+      {imported.length > 0 && (
+        <section aria-labelledby={importedId} className="space-y-2 pt-3">
+          <h3 id={importedId} className="text-muted-foreground text-xs font-medium tracking-wide uppercase">
+            {t("library.imported.heading")}
+          </h3>
+          <p className="text-muted-foreground text-xs text-pretty">{t("library.imported.description")}</p>
+          <ul className="bg-card divide-y rounded-lg border">
+            {imported.map((row) => (
+              <li key={row.id} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-3 py-2">
+                <div className="min-w-0 flex-1 basis-64 space-y-0.5">
+                  <p className="font-medium">{row.title}</p>
+                  <p className="text-muted-foreground text-xs text-pretty tabular-nums">{row.detail}</p>
+                </div>
+                <ConfirmButton
+                  variant="outline"
+                  disabled={row.stop.isPending}
+                  label={
+                    <>
+                      {row.stop.isPending && <Loader2 className="animate-spin" />}
+                      {row.label}
+                    </>
+                  }
+                  title={row.stopTitle}
+                  message={row.stopMessage}
+                  confirm={row.confirm}
+                  onConfirm={() => row.stop.mutate()}
+                />
+              </li>
+            ))}
+          </ul>
+          {(v.altmount_paths || v.altmount_strm) && (
+            <p className="text-muted-foreground text-xs text-pretty">{t("library.altmount_reminder")}</p>
+          )}
+        </section>
       )}
       {failed && <Failure error={failed} />}
       <Details v={v} open={details} onOpenChange={setDetails} />
