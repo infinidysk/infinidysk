@@ -99,6 +99,19 @@ async fn eventually(what: &str, check: impl Fn() -> bool) {
     panic!("never: {what}");
 }
 
+/// Stops endless tasks and fails on any that ended other than by this stop, such as a
+/// panic. `JoinSet::shutdown` would discard it.
+async fn stop_all(mut tasks: tokio::task::JoinSet<()>) {
+    tasks.abort_all();
+    while let Some(ended) = tasks.join_next().await {
+        if let Err(error) = ended
+            && !error.is_cancelled()
+        {
+            std::panic::resume_unwind(error.into_panic());
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_diagnostic_measures_on_production_workers_and_keeps_the_playback_reserve() {
     let corpus = Corpus::generate(1025, 12, ARTICLE_SIZE);
@@ -1805,7 +1818,7 @@ async fn sustained_capped_playback_bounds_cleanup_and_releases_permits_and_gate(
         "no pause or breaker trip during bounded handover close"
     );
 
-    playback.shutdown().await;
+    stop_all(playback).await;
     eventually("all global permits return", || {
         downloads.available_permits() == 64
     })
@@ -1925,7 +1938,7 @@ async fn detached_target_closes_immediately_on_sustained_capped_playback() {
         "detached quota matches the diagnostic meter"
     );
 
-    playback.shutdown().await;
+    stop_all(playback).await;
     eventually("all global permits return", || {
         downloads.available_permits() == 64
     })
