@@ -63,13 +63,16 @@ struct Setup {
 async fn setup() -> Setup {
     let f = Fixture::new().await;
     let server = server().await;
+    let bucket = server.connect();
+    let marker = bucket.write_marker(WriteMode::Conditional).await.unwrap();
+    lock(&server.fake.seen).clear();
     let binding =
-        f.db.bind_repair_bucket([7; 32], "marker/1", [8; 32], Mode::Active, 1)
+        f.db.bind_repair_bucket([7; 32], marker.key.as_str(), marker.sha256, Mode::Active, 1)
             .await
             .unwrap()
             .unwrap();
     let archive = Archive {
-        bucket: server.connect(),
+        bucket,
         binding: binding.clone(),
         mode: Some(WriteMode::Conditional),
         slot: Arc::new(Semaphore::new(1)),
@@ -171,7 +174,7 @@ async fn an_offered_set_seeds_discovery_and_repair_from_exact_verified_objects()
             stopped: None
         }
     );
-    assert_eq!(s.server.fake.keys().len(), 4);
+    assert_eq!(s.server.fake.keys().len(), 5); // marker, index, three packets
 
     let seeding = s
         .archive
@@ -193,7 +196,7 @@ async fn an_offered_set_seeds_discovery_and_repair_from_exact_verified_objects()
     let [saved] = seeding.sets.as_slice() else {
         panic!("one saved set");
     };
-    let kept_rows = s.archive.recovery(saved).unwrap();
+    let kept_rows = s.archive.recovery(&s.f.db, &s.f.source, saved).unwrap();
     let mut exponents: Vec<u32> = packets.iter().map(|p| exponent(p)).collect();
     exponents.sort_unstable();
     assert_eq!(kept_rows.exponents, exponents);
@@ -253,7 +256,10 @@ async fn damaged_missing_or_unreachable_objects_are_told_apart() {
         .seed(&s.f.db, &s.f.source, usize::MAX)
         .await
         .unwrap();
-    let rows = s.archive.recovery(&seeding.sets[0]).unwrap();
+    let rows = s
+        .archive
+        .recovery(&s.f.db, &s.f.source, &seeding.sets[0])
+        .unwrap();
     let [first, second, third] = [0, 1, 2].map(|i| exponent(&packets[i]));
 
     // A length the repair did not reserve is refused before any request.
@@ -264,6 +270,10 @@ async fn damaged_missing_or_unreachable_objects_are_told_apart() {
         Fetched::Missing
     ));
     assert_eq!(s.requests(), before);
+
+    // A transient miss cannot quarantine a healthy row.
+    s.server.fake.fault(404, "NoSuchKey");
+    assert!(matches!((rows.fetch)(first, PACKET).await, Fetched::Packet(p) if !p.is_empty()));
 
     // Corrupt bytes, a longer object and a missing object at the exact keys.
     let [corrupt_key, longer_key, missing_key] =
@@ -277,12 +287,36 @@ async fn damaged_missing_or_unreachable_objects_are_told_apart() {
         objects.insert(longer_key, longer.into());
         objects.remove(&missing_key);
     }
+    let remaining = async || {
+        s.f.db
+            .bucket_sets(s.f.source.nzb(), s.f.source.generation())
+            .await
+            .unwrap()[0]
+            .recovery
+            .len()
+    };
+    let marker_key = s
+        .server
+        .fake
+        .keys()
+        .into_iter()
+        .find(|k| k.ends_with(&s.binding.marker_key))
+        .unwrap();
+    let marker = lock(&s.server.fake.objects).remove(&marker_key).unwrap();
+    assert!(matches!(
+        (rows.fetch)(first, PACKET).await,
+        Fetched::Unavailable
+    ));
+    assert_eq!(remaining().await, 3);
+    lock(&s.server.fake.objects).insert(marker_key, marker);
     assert!(matches!((rows.fetch)(first, PACKET).await, Fetched::Packet(p) if p.is_empty()));
     assert!(matches!((rows.fetch)(second, PACKET).await, Fetched::Packet(p) if p.is_empty()));
     assert!(matches!(
         (rows.fetch)(third, PACKET).await,
         Fetched::Missing
     ));
+
+    assert_eq!(remaining().await, 0);
 
     // An outage gives no verdict, for packets and for the seed.
     for _ in 0..8 {

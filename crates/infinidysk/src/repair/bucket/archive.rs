@@ -102,9 +102,9 @@ pub(crate) enum Stop {
     Catalog,
 }
 
-/// One exact read.
+/// One exact, verified read.
 enum Read {
-    Object(Bytes),
+    Payload(Vec<u8>),
     Missing,
     /// The object at the key is not the recorded one.
     Rejected,
@@ -142,17 +142,17 @@ impl Archive {
                 tracing::debug!("a saved PAR2 set index does not fit the seed allowance");
                 continue;
             }
-            match self.read(index).await {
-                Read::Object(object) => {
-                    match verify_index(&object, &saved.set, saved.slice_size, &index.sha256) {
-                        Ok(payload) => {
-                            let header = object.len() - payload.len();
-                            let payload = payload_of(object, header);
-                            out.held_bytes += payload.capacity();
-                            out.seed.indexes.push((saved.set, payload));
-                        }
-                        Err(_) => out.rejected.push(saved.set),
-                    }
+            let read = self
+                .read(index, |object| {
+                    verify_index(object, &saved.set, saved.slice_size, &index.sha256)
+                        .ok()
+                        .map(<[u8]>::len)
+                })
+                .await;
+            match read {
+                Read::Payload(payload) => {
+                    out.held_bytes += payload.capacity();
+                    out.seed.indexes.push((saved.set, payload));
                 }
                 Read::Missing => out.missing.push(saved.set),
                 Read::Rejected => out.rejected.push(saved.set),
@@ -173,30 +173,35 @@ impl Archive {
     /// the object's own buffer (header bytes beyond the packet stay in its capacity, which
     /// the repair charges). A packet that fails its checks returns empty, so the repair
     /// records it in the [`ArchiveReport`](infinidysk_queue::repair::ArchiveReport) as
-    /// rejected; read `report.outcomes().rejected` afterwards and stop offering those
-    /// exponents.
-    pub(crate) fn recovery(&self, saved: &SavedSet) -> Option<ArchivedRecovery> {
+    /// rejected. A confirmed failure removes just that reference from the catalog.
+    pub(crate) fn recovery(
+        &self,
+        db: &Db,
+        source: &Source,
+        saved: &SavedSet,
+    ) -> Option<ArchivedRecovery> {
         if saved.destination != self.binding.destination {
             return None;
         }
-        let packets: Arc<[(u32, Object)]> = saved
+        let exponents: Vec<_> = saved
             .recovery
             .iter()
-            .filter(|packet| packet.destination == self.binding.destination)
-            .map(|packet| (packet.exponent, packet.object.clone()))
+            .filter(|p| p.destination == self.binding.destination)
+            .map(|p| p.exponent)
             .collect();
-        if packets.is_empty() {
+        if exponents.is_empty() {
             return None;
         }
-        let exponents = packets.iter().map(|(exponent, _)| *exponent).collect();
-        let (archive, set, slice_size) = (self.clone(), saved.set, saved.slice_size);
+        let saved = Arc::new(saved.clone());
+        let (archive, db, source) = (self.clone(), db.clone(), source.clone());
         let fetch: RecoveryFetch = Arc::new(move |exponent, length| {
-            let (archive, packets) = (archive.clone(), Arc::clone(&packets));
-            Box::pin(async move {
-                archive
-                    .fetch(set, slice_size, &packets, exponent, length)
-                    .await
-            })
+            let (archive, saved, db, source) = (
+                archive.clone(),
+                Arc::clone(&saved),
+                db.clone(),
+                source.clone(),
+            );
+            Box::pin(async move { archive.fetch(&db, &source, &saved, exponent, length).await })
         });
         Some(ArchivedRecovery {
             exponents,
@@ -207,17 +212,23 @@ impl Archive {
 
     async fn fetch(
         &self,
-        set: Id,
-        slice_size: u64,
-        packets: &[(u32, Object)],
+        db: &Db,
+        source: &Source,
+        saved: &SavedSet,
         exponent: u32,
         length: usize,
     ) -> Fetched {
-        // An empty packet never has the reserved length: the repair rejects it.
+        // A bad local descriptor is not evidence about the remote object.
         let rejected = || Fetched::Packet(Vec::new());
-        let Some((_, object)) = packets.iter().find(|(e, _)| *e == exponent) else {
+        let Some(packet) = saved
+            .recovery
+            .iter()
+            .find(|p| p.exponent == exponent && p.destination == self.binding.destination)
+        else {
             return Fetched::Missing;
         };
+        let object = &packet.object;
+        let (set, slice_size) = (saved.set, saved.slice_size);
         let expected = Header {
             set,
             kind: Kind::Recovery {
@@ -234,24 +245,61 @@ impl Archive {
         {
             return rejected();
         }
-        match self.read(object).await {
-            Read::Object(found) => {
-                match verify_recovery(&found, &set, slice_size, exponent, &object.sha256) {
-                    Ok(packet) if packet.len() == length => {
-                        let header = found.len() - length;
-                        Fetched::Packet(payload_of(found, header))
-                    }
-                    _ => rejected(),
+        let read = self
+            .read(object, |found| {
+                verify_recovery(found, &set, slice_size, exponent, &object.sha256)
+                    .ok()
+                    .filter(|packet| packet.len() == length)
+                    .map(<[u8]>::len)
+            })
+            .await;
+        match read {
+            Read::Payload(payload) => Fetched::Packet(payload),
+            Read::Unavailable => Fetched::Unavailable,
+            Read::Missing | Read::Rejected => {
+                if self.cancel.is_cancelled() {
+                    return Fetched::Unavailable;
+                }
+                match db
+                    .quarantine_recovery(&self.binding, source, saved, exponent)
+                    .await
+                {
+                    Ok(true) if matches!(read, Read::Missing) => Fetched::Missing,
+                    Ok(true) => rejected(),
+                    // A concurrent re-verification or binding change can invalidate this read.
+                    Ok(false) | Err(_) => Fetched::Unavailable,
                 }
             }
-            Read::Missing => Fetched::Missing,
-            Read::Rejected => rejected(),
-            Read::Unavailable => Fetched::Unavailable,
         }
     }
 
-    /// Reads one recorded object, at most its recorded size, under the shared slot.
-    async fn read(&self, object: &Object) -> Read {
+    /// One failed read cannot prove loss. A second independent read must agree,
+    /// and the connection marker must still verify at the bound destination.
+    async fn read(&self, object: &Object, verify: impl Fn(&[u8]) -> Option<usize>) -> Read {
+        let first = self.read_once(object, &verify).await;
+        if !matches!(first, Read::Missing | Read::Rejected) {
+            return first;
+        }
+        let again = self.read_once(object, &verify).await;
+        match (&first, &again) {
+            (_, Read::Payload(_) | Read::Unavailable) => return again,
+            (Read::Missing, Read::Missing) | (Read::Rejected, Read::Rejected) => {}
+            _ => return Read::Unavailable,
+        }
+        let confirm = async {
+            let marker = super::runtime::marker(&self.binding)?;
+            let _slot = self.slot.acquire().await.map_err(|_| Problem::Ambiguous)?;
+            self.bucket.check_marker(Lane::Background, &marker).await
+        };
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Read::Unavailable,
+            result = confirm => if result.is_ok() { again } else { Read::Unavailable },
+        }
+    }
+
+    /// Return the payload in the GET buffer so no second packet allocation is needed.
+    async fn read_once(&self, object: &Object, verify: &impl Fn(&[u8]) -> Option<usize>) -> Read {
         let Some(key) = Key::new(object.key.clone()) else {
             return Read::Rejected;
         };
@@ -269,7 +317,13 @@ impl Archive {
             found = self.bucket.get(Lane::Background, &key, object.encoded_bytes, None) => found,
         };
         match found {
-            Ok(Some(found)) if found.len() as u64 == object.encoded_bytes => Read::Object(found),
+            Ok(Some(found)) if found.len() as u64 == object.encoded_bytes => {
+                let Some(len) = verify(&found) else {
+                    return Read::Rejected;
+                };
+                let header = found.len() - len;
+                Read::Payload(payload_of(found, header))
+            }
             Ok(Some(_)) | Err(Problem::TooLarge) => Read::Rejected,
             Ok(None) => Read::Missing,
             Err(_) => Read::Unavailable,

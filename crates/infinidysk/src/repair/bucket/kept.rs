@@ -44,8 +44,15 @@ impl Kept {
         self.sets.iter().find(|s| s.set == set)
     }
 
-    pub(crate) fn recovery(&self, set: Id) -> Option<repair::ArchivedRecovery> {
-        self.archive.as_ref()?.recovery(self.saved(set)?)
+    pub(crate) fn recovery(
+        &self,
+        db: &Db,
+        source: &Source,
+        set: Id,
+    ) -> Option<repair::ArchivedRecovery> {
+        self.archive
+            .as_ref()?
+            .recovery(db, source, self.saved(set)?)
     }
 
     pub(crate) fn known(&self, set: Id) -> Vec<u32> {

@@ -649,6 +649,10 @@ impl Repairs {
             .is_some_and(|current| current.id == job.id))
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the capture permit moves into the background writer after publication"
+    )]
     pub(super) async fn perform(
         self: &Arc<Self>,
         client: &Arc<Client>,
@@ -800,7 +804,7 @@ impl Repairs {
         for set in sets {
             progress.phase("Verifying source files and reconstructing damage");
             let supplement = repair::Supplement {
-                recovery: archive.recovery(set),
+                recovery: archive.recovery(&self.db, &source, set),
                 capture: copies
                     .as_ref()
                     .and_then(|batch| batch.capture(archive.known(set))),
