@@ -13,6 +13,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+use super::archive::{self, ArchivedRecovery, Capture, Captured};
 use super::{
     Budget, Context, Error, Layout, Limits, VerifiedSource, read_recovery, resolve_budget,
 };
@@ -34,6 +35,18 @@ pub struct Execution {
     pub transferred_bytes: u64,
     pub remaining: Limits,
     pub sources: Vec<VerifiedSource>,
+    /// Packets [`Supplement::capture`] copied; `remaining` is already charged for them.
+    pub captured: Option<Captured>,
+}
+
+/// Optional inputs and outputs of one execution beyond the provider postings.
+#[derive(Clone, Default)]
+pub struct Supplement {
+    /// Kept recovery packets of the set, read after the reader's rows and before
+    /// supplemental provider parity, and only when they add rank for the holes.
+    pub recovery: Option<ArchivedRecovery>,
+    /// Copies of packets this execution reads anyway, returned once the whole set verified.
+    pub capture: Option<Capture>,
 }
 
 /// Refuses a release over the 16 GB repair limit before any provider read.
@@ -65,6 +78,33 @@ pub async fn execute(
     context: Context,
     cancel: &CancellationToken,
 ) -> Result<Execution, Error> {
+    execute_with(
+        client,
+        nzb,
+        reader,
+        set,
+        limits,
+        verify_only,
+        context,
+        Supplement::default(),
+        cancel,
+    )
+    .await
+}
+
+/// [`execute`] with kept recovery packets and packet capture.
+#[allow(clippy::too_many_arguments)] // `execute`'s inputs plus the supplement.
+pub async fn execute_with(
+    client: &Arc<Client>,
+    nzb: Arc<nzb::Nzb>,
+    reader: Arc<Reader>,
+    set: Id,
+    limits: Limits,
+    verify_only: bool,
+    context: Context,
+    supplement: Supplement,
+    cancel: &CancellationToken,
+) -> Result<Execution, Error> {
     let cancel = cancel.child_token();
     let _stop = cancel.clone().drop_guard();
     if !verify_only {
@@ -87,6 +127,7 @@ pub async fn execute(
             limits,
             verify_only,
             context,
+            supplement,
             &cancel,
         ))
     })
@@ -178,6 +219,7 @@ async fn run(
     limits: Limits,
     verify_only: bool,
     context: Context,
+    supplement: Supplement,
     cancel: &CancellationToken,
 ) -> Result<Execution, Error> {
     let set = if verify_only {
@@ -220,13 +262,19 @@ async fn run(
             .map(|layout| VerifiedSource::new(&set, layout))
             .collect::<Result<Vec<_>, _>>()?;
         let verified_bytes = set.sources().iter().map(|source| source.file.length).sum();
-        budget.limits.memory_bytes = limits.memory_bytes - retained;
+        let captured = supplement
+            .capture
+            .as_ref()
+            .map(|capture| archive::finish_capture(capture, reader, &set, Vec::new(), &mut budget));
+        budget.limits.memory_bytes =
+            (limits.memory_bytes - retained).saturating_sub(archive::held(captured.as_ref()));
         return Ok(Execution {
             patches: Vec::new(),
             verified_bytes,
             transferred_bytes: budget.network_bytes,
             remaining: budget.limits,
             sources,
+            captured,
         });
     }
     let inputs = set.inputs().ok_or(Error::Unavailable("slice checksums"))?;
@@ -387,6 +435,8 @@ async fn run(
     }
     let mut recovered = VecDeque::new();
     let mut recovered_bytes = 0usize;
+    // Copies of supplemental rows, made before the solver consumes them.
+    let mut read_rows = Vec::new();
     if missing.is_empty() {
         budget.metadata(cached_article)?;
     } else {
@@ -413,6 +463,21 @@ async fn run(
                 }
             }
         }
+        let mut outage = false;
+        if !rank.full()
+            && let Some(kept) = &supplement.recovery
+        {
+            outage = archive::add_kept_rows(
+                kept,
+                reader,
+                &set,
+                &mut rank,
+                &mut owned_rows,
+                &mut owned_bytes,
+                &mut budget,
+            )
+            .await?;
+        }
         if !rank.full() {
             let (extra_rows, extra_bytes) = read_recovery(
                 client,
@@ -426,8 +491,27 @@ async fn run(
                 &mut budget,
             )
             .await?;
+            if let Some(capture) = &supplement.capture {
+                read_rows = archive::copy_rows(
+                    capture,
+                    &extra_rows,
+                    archive::Headroom {
+                        missing: missing.len(),
+                        inputs: inputs.len(),
+                        slice_size: set.slice_size(),
+                        rows: owned_bytes + extra_bytes,
+                        pass4: pass4_min,
+                    },
+                    &mut budget,
+                );
+            }
             owned_rows.extend(extra_rows);
             owned_bytes += extra_bytes;
+        }
+        if outage && !rank.full() {
+            return Err(Error::Archive(
+                "kept recovery packets could not be read and the posted parity is not enough",
+            ));
         }
         drop(rank);
         budget.refund(rank_bytes);
@@ -605,13 +689,19 @@ async fn run(
         .iter()
         .map(|layout| VerifiedSource::new(&set, layout))
         .collect::<Result<Vec<_>, _>>()?;
-    budget.limits.memory_bytes = limits.memory_bytes - retained;
+    let captured = supplement
+        .capture
+        .as_ref()
+        .map(|capture| archive::finish_capture(capture, reader, &set, read_rows, &mut budget));
+    budget.limits.memory_bytes =
+        (limits.memory_bytes - retained).saturating_sub(archive::held(captured.as_ref()));
     Ok(Execution {
         patches,
         verified_bytes,
         transferred_bytes: budget.network_bytes,
         remaining: budget.limits,
         sources,
+        captured,
     })
 }
 

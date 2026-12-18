@@ -290,6 +290,15 @@ async fn backs_up_downloads_restores_and_undoes() {
     assert_eq!(listed["kind"], "manual");
     assert!(listed["sha256"].is_string() && listed["verified_ms"].is_i64());
     assert!(listed["items"].as_u64().unwrap() >= 1);
+    // No repairs here; the check still records what a restore would write.
+    assert_eq!(
+        (
+            listed["repair_files"].as_u64(),
+            listed["repair_bytes"].as_u64()
+        ),
+        (Some(0), Some(0))
+    );
+    assert_eq!(view["repair_quota_bytes"], 4_000_000_000_u64);
     let range = request(
         addr,
         "GET",

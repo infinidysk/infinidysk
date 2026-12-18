@@ -40,6 +40,7 @@ mod media_probe;
 pub mod metrics;
 mod queue;
 pub mod repair;
+pub mod repair_bucket;
 pub mod repair_jobs;
 pub mod replacements;
 pub mod transfer;
@@ -177,6 +178,8 @@ pub enum Error {
     RepairQueueFull,
     #[error("repair publication conflicts with an immutable reference")]
     RepairConflict,
+    #[error("repair bucket reference has an invalid {0}")]
+    BucketReference(&'static str),
 }
 
 impl From<sqlx::Error> for Error {

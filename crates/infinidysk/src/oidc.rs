@@ -266,6 +266,8 @@ impl Discovered {
 impl Sso {
     pub(crate) fn new() -> Result<Self, reqwest::Error> {
         let http = reqwest::Client::builder()
+            // The S3 client turns on reqwest's HTTP/2; this one stays on HTTP/1.1.
+            .http1_only()
             .user_agent(format!("infinidysk/{}", crate::update::VERSION))
             // Following redirects would let a provider send us anywhere (SSRF).
             .redirect(reqwest::redirect::Policy::none())

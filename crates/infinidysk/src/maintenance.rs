@@ -33,6 +33,7 @@ use crate::library::Library;
 mod compact;
 mod dead_links;
 mod pointers;
+mod recovery;
 mod unlinked;
 mod unread;
 
@@ -50,6 +51,9 @@ const NO_LIBRARY: &str = "Set your library folders under Imports first.";
 const IMPORTING: &str = "Imports are running; compacting waits until they finish.";
 
 pub struct Parts {
+    pub repairs: Arc<crate::repair::Repairs>,
+    pub client: Arc<infinidysk_nntp::Client>,
+    pub health: Arc<infinidysk_health::Health>,
     pub db: Db,
     pub vfs: Arc<Vfs>,
     pub handoff: Arc<handoff::Writer>,
@@ -208,6 +212,8 @@ pub struct MaintenanceReport {
     databases: Vec<DatabaseCompaction>,
     /// Back up database: the copy it wrote.
     backup: Option<crate::backup::BackupReport>,
+    /// Fetch recovery data: local inventory and progress under the run budget.
+    recovery: Option<recovery::RecoveryReport>,
     #[serde(skip)]
     files: Vec<MaintenanceFile>,
 }
@@ -235,14 +241,16 @@ impl MaintenanceReport {
             folders_removed: self.folders_removed,
             databases: self.databases.clone(),
             backup: self.backup.clone(),
+            recovery: self.recovery.clone(),
             files: Vec::new(),
         }
     }
 
     /// Whether [`post_confirm`] can start a review run from this report.
     const fn reviewable(&self) -> bool {
-        matches!(self.outcome, RunOutcome::Held)
-            || (self.dry_run && matches!(self.outcome, RunOutcome::Finished))
+        !matches!(self.job, MaintenanceJob::FetchRecoveryData)
+            && (matches!(self.outcome, RunOutcome::Held)
+                || (self.dry_run && matches!(self.outcome, RunOutcome::Finished)))
     }
 
     /// Releases duplicate filesystem `exact` paths once a report can no longer be confirmed,
@@ -301,9 +309,9 @@ pub struct MaintenanceRun {
     pub(crate) outcome: RunOutcome,
     pub(crate) reason: Option<String>,
     /// Files removed, or for dry runs and held runs the files found; databases
-    /// compacted for compact database.
+    /// compacted for compact database, or recovery packets for fetch recovery data.
     files: u64,
-    /// Bytes removed, found or reclaimed, like `files`.
+    /// Bytes removed, found or reclaimed, or bytes charged to the recovery budget.
     bytes: u64,
     /// Unlinked files left for a later run, see [`MaintenanceReport`].
     #[serde(default)]
@@ -394,10 +402,23 @@ impl Maintenance {
         let job = MaintenanceJob::ALL.into_iter().find(|j| {
             (j.always_scheduled() || settings.maintenance.scheduled.contains(j))
                 && !done.contains(j)
+                && !(*j == MaintenanceJob::FetchRecoveryData
+                    && (importing
+                        || self.parts.health.playback_active()
+                        || recovery::ready(
+                            &settings,
+                            self.parts.repairs.bucket_session().as_deref(),
+                        )
+                        .is_err()))
                 && !(importing && *j == MaintenanceJob::CompactDatabase)
                 && !(*j == MaintenanceJob::BackupDatabase
                     && self.parts.backups.unavailable().is_some())
         })?;
+        if job == MaintenanceJob::FetchRecoveryData
+            && self.parts.db.par2_due(now_ms()).await.ok()?
+        {
+            return None;
+        }
         Some((job, start_ms, end_ms))
     }
 
@@ -525,6 +546,7 @@ impl Maintenance {
             folders_removed: 0,
             databases: Vec::new(),
             backup: None,
+            recovery: None,
             files: Vec::new(),
         };
         info!(dry_run = run.dry_run, trigger = ?run.trigger, "maintenance job started");
@@ -540,6 +562,9 @@ impl Maintenance {
                     .create(kind, cancel)
                     .await
                     .map(|backup| report.backup = Some(backup))
+            }
+            MaintenanceJob::FetchRecoveryData => {
+                self.fetch_recovery(&run, cancel, &mut report).await
             }
             MaintenanceJob::RemoveUnlinked => self.remove_unlinked(&run, cancel, &mut report).await,
             MaintenanceJob::RemoveUnreadDownloads => {
@@ -565,7 +590,13 @@ impl Maintenance {
         };
         report.finished_ms = now_ms();
         let duration_ms = report.finished_ms - report.at_ms;
-        let (files, bytes) = if run.job == MaintenanceJob::BackupDatabase {
+        let (files, bytes) = if let Some(recovery) = &report.recovery {
+            if run.dry_run {
+                (recovery.packets, recovery.packet_bytes)
+            } else {
+                (recovery.saved_packets, recovery.used_bytes)
+            }
+        } else if run.job == MaintenanceJob::BackupDatabase {
             report
                 .backup
                 .as_ref()
@@ -683,14 +714,21 @@ impl Maintenance {
                 end_local: local(end_ms),
                 active,
             });
+        let session = self.parts.repairs.bucket_session();
+        let recovery_blocked = recovery::ready(&settings, session.as_deref()).err();
         let state = self.lock();
         let jobs = MaintenanceJob::ALL
             .into_iter()
+            .filter(|job| {
+                *job != MaintenanceJob::FetchRecoveryData
+                    || infinidysk_core::experiment(crate::repair::bucket::EXPERIMENT)
+            })
             .map(|job| {
                 let unavailable_reason = match job {
                     MaintenanceJob::BackupDatabase => {
                         self.parts.backups.unavailable().map(str::to_owned)
                     }
+                    MaintenanceJob::FetchRecoveryData => recovery_blocked.map(str::to_owned),
                     MaintenanceJob::RemoveUnreadDownloads => None,
                     MaintenanceJob::RemoveUnlinked | MaintenanceJob::RemoveDeadLinks => settings
                         .imports
@@ -708,7 +746,15 @@ impl Maintenance {
                     always_scheduled: job.always_scheduled(),
                     has_dry_run: job.has_dry_run(),
                     unavailable_reason,
-                    report: state.reports.get(&job).map(MaintenanceReport::header),
+                    report: state
+                        .reports
+                        .get(&job)
+                        .filter(|r| {
+                            r.recovery
+                                .as_ref()
+                                .is_none_or(|e| e.current(session.as_deref()))
+                        })
+                        .map(MaintenanceReport::header),
                 }
             })
             .collect();
@@ -850,12 +896,12 @@ pub async fn post_run(
     Json(body): Json<MaintenanceRunRequest>,
 ) -> Result<Json<MaintenanceView>, Fail> {
     let view = admin.maintenance.view().await;
-    if let Some(reason) = view
+    let selected = view
         .jobs
         .iter()
         .find(|j| j.job == job)
-        .and_then(|j| j.unavailable_reason.clone())
-    {
+        .ok_or_else(|| Fail::Bad("This maintenance job is not enabled.".into()))?;
+    if let Some(reason) = selected.unavailable_reason.clone() {
         return Err(Fail::Bad(reason));
     }
     if body.dry_run && !job.has_dry_run() {
@@ -1066,6 +1112,7 @@ mod tests {
             folders_removed: 0,
             databases: Vec::new(),
             backup: None,
+            recovery: None,
             files: vec![MaintenanceFile {
                 id: Uuid::nil(),
                 path: "/content/tv/a.mkv".to_owned(),

@@ -20,7 +20,7 @@ use infinidysk_queue::{
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 
-use super::{Publisher, READERS, Repairs};
+use super::{Blocked, Publisher, READERS, Repairs};
 
 /// Health policy §7.2: three attempts, six hours apart.
 const ATTEMPTS: i32 = 3;
@@ -28,12 +28,15 @@ const COOLDOWN_MS: i64 = 6 * 3_600_000;
 /// Health policy §7.3: least recently read repairs make room for new ones.
 pub(super) const STORE_BYTES: u64 = 4_000_000_000;
 const CHECK_CONCURRENCY: usize = 64;
-const MEMORY_BYTES: usize = 256_000_000;
+pub(super) const MEMORY_BYTES: usize = 256_000_000;
 /// Fixed framing reserve covering worker tasks, DB handles, and small per-job structures
 /// beyond the measured parsed NZB and stored `FileMeta` heap bytes.
 const WORKER_RESERVE_BYTES: usize = 8_000_000;
-const TRANSFER_BYTES: u64 = 100_000_000_000;
+pub(super) const TRANSFER_BYTES: u64 = 100_000_000_000;
 const TIMEOUT: Duration = Duration::from_hours(1);
+/// A job blocked by storage waits 1, 2, 4, 8 and 16 minutes, then every 30.
+const BLOCKED_MS: i64 = 60_000;
+const BLOCKED_MAX_MS: i64 = 30 * 60_000;
 
 const AVAILABLE: &str =
     "Articles are available. Body spot checks passed; full byte integrity was not checked.";
@@ -47,6 +50,26 @@ pub(super) struct Unavailable(pub(super) String);
 
 fn unavailable(reason: impl Into<String>) -> Unavailable {
     Unavailable(reason.into())
+}
+
+/// A job deferred by storage: its backoff step and, after a batch did not fit a bound
+/// store, what must change before the job reads its source again.
+#[derive(Default)]
+pub(super) struct Deferral {
+    step: u32,
+    /// The job generation the shortfall was found for.
+    space: Option<(i64, Shortfall)>,
+}
+
+/// With a bucket bound in any mode, staging removes only unused files, and they cannot
+/// make room for the batch. The store must shrink first: uploads and idle eviction free
+/// space, and a cleanup pass removes files that became unused.
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("{}", Blocked::Uploads)]
+pub(super) struct Shortfall {
+    /// What the whole batch charges, descriptor headers included.
+    needed: u64,
+    binding: infinidysk_db::repair_bucket::Binding,
 }
 
 /// One attempt's result. [`Outcome::finish`] alone decides state, retry and stored outcome.
@@ -72,6 +95,8 @@ pub(super) enum Outcome {
     Restarted,
     /// A previous publication still holds an item or the last refresh slot.
     RefreshBusy,
+    /// Repair storage blocks the attempt; it does not count and retries after the wait.
+    Blocked(Blocked, i64),
     Cancelled,
     Unavailable(String),
     /// Provider, storage or time-limit failure, retried after the cooldown.
@@ -92,7 +117,11 @@ impl Outcome {
     pub(super) fn finish(self, attempts: i32, now: i64) -> Option<Finish> {
         let yielded = matches!(
             self,
-            Self::Yielded | Self::Interrupted | Self::Restarted | Self::RefreshBusy
+            Self::Yielded
+                | Self::Interrupted
+                | Self::Restarted
+                | Self::RefreshBusy
+                | Self::Blocked(..)
         );
         let hashes = |hash_only| if hash_only { HASH_ONLY } else { "" }.to_owned();
         let (state, reason, retry, outcome) = match self {
@@ -123,6 +152,16 @@ impl Outcome {
                 4,
                 "Waiting for a previous FUSE refresh.".to_owned(),
                 Some(now + 60_000),
+                0,
+            ),
+            Self::Blocked(blocked, wait) => (
+                4,
+                match blocked {
+                    Blocked::Storage => "Waiting for repair storage; retrying later.",
+                    Blocked::Uploads => "Waiting for space in the local repair store.",
+                }
+                .to_owned(),
+                Some(now.saturating_add(wait)),
                 0,
             ),
             Self::Cancelled => (6, "cancelled".to_owned(), None, 0),
@@ -367,12 +406,13 @@ impl Repairs {
             _ if expired => Outcome::Failed("repair time limit reached".to_owned()),
             _ if stopped.is_cancelled() => Outcome::Cancelled,
             Err(error) if error.is::<super::publish::RefreshBusy>() => Outcome::RefreshBusy,
-            Err(error) => match error.downcast_ref::<Unavailable>() {
-                Some(Unavailable(detail)) => match progress.current_phase() {
+            Err(error) => match (blocked(&error), error.downcast_ref::<Unavailable>()) {
+                (Some(blocked), _) => Outcome::Blocked(blocked, 0),
+                (None, Some(Unavailable(detail))) => match progress.current_phase() {
                     "" => Outcome::Unavailable(format!("repair unavailable: {detail}")),
                     phase => Outcome::Unavailable(format!("repair unavailable: {phase}: {detail}")),
                 },
-                None => Outcome::Failed(format!("{error:#}")),
+                (None, None) => Outcome::Failed(format!("{error:#}")),
             },
             // A late result that published nothing is taken by `_ if expired` above.
             Ok(_) => Outcome::Failed("repair time limit reached".to_owned()),
@@ -386,6 +426,16 @@ impl Repairs {
         let observed = match outcome {
             Outcome::Available(epoch) | Outcome::Damaged(epoch) => Some(epoch),
             _ => None,
+        };
+        let outcome = match outcome {
+            Outcome::Blocked(blocked, _) => Outcome::Blocked(blocked, self.backoff(job, blocked)),
+            outcome => {
+                self.blocked
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&job.id);
+                outcome
+            }
         };
         let Some(finish) = outcome.finish(job.attempts, now_ms()) else {
             return;
@@ -453,6 +503,70 @@ impl Repairs {
             }
             tokio::select! { () = cancel.cancelled() => return, () = tokio::time::sleep(Duration::from_secs(5)) => {} }
         }
+    }
+
+    /// The wait before a job blocked by storage runs again. Warns once per blocked job.
+    fn backoff(&self, job: &Job, blocked: Blocked) -> i64 {
+        let step = {
+            let mut waits = self.blocked.lock().unwrap_or_else(PoisonError::into_inner);
+            // ponytail: at 1,024 entries discard older waits left by cancellations.
+            // Keep this job's newly recorded shortfall. Persist waits if needed later.
+            if waits.len() >= 1_024 {
+                waits.retain(|id, _| *id == job.id);
+            }
+            let deferral = waits.entry(job.id).or_default();
+            let current = deferral.step;
+            deferral.step = current.saturating_add(1);
+            drop(waits);
+            current
+        };
+        if step == 0 {
+            tracing::warn!(job = %job.id, reason = %blocked, "repair waits for storage");
+        } else {
+            tracing::debug!(job = %job.id, reason = %blocked, "repair still waits for storage");
+        }
+        BLOCKED_MS
+            .saturating_mul(1 << step.min(5))
+            .min(BLOCKED_MAX_MS)
+    }
+
+    /// Keeps a staging shortfall so the job's next attempt can skip the source read.
+    pub(super) fn remember_shortfall(&self, job: &Job, error: &anyhow::Error) {
+        if let Some(short) = error.downcast_ref::<Shortfall>() {
+            self.blocked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(job.id)
+                .or_default()
+                .space = Some((job.generation, short.clone()));
+        }
+    }
+
+    /// Whether `job` would meet its known shortfall again. Freed bytes, another binding
+    /// or revision, or a new source generation each allow a full attempt. So does any
+    /// failed lookup, so stale information cannot hold a job.
+    ///
+    /// ponytail: `used` misses files that became unused since the last cleanup pass.
+    /// The shortfall wakes one pass and the idle lane runs one each hour, so such room
+    /// waits at most that long. Plan from the directory if that ever matters.
+    async fn still_short(self: &Arc<Self>, job: &Job, capacity: u64) -> bool {
+        let known = self
+            .blocked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&job.id)
+            .and_then(|deferral| deferral.space.clone());
+        let Some((generation, short)) = known else {
+            return false;
+        };
+        if generation != job.generation
+            || !matches!(self.db.repair_bucket().await, Ok(Some(binding)) if binding == short.binding)
+        {
+            return false;
+        }
+        self.used_bytes()
+            .await
+            .is_ok_and(|used| short.needed > capacity.saturating_sub(used))
     }
 
     async fn check(
@@ -535,6 +649,10 @@ impl Repairs {
             .is_some_and(|current| current.id == job.id))
     }
 
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the capture permit moves into the background writer after publication"
+    )]
     pub(super) async fn perform(
         self: &Arc<Self>,
         client: &Arc<Client>,
@@ -546,6 +664,10 @@ impl Repairs {
     ) -> Result<Outcome> {
         if job.verify_only {
             return self.check(health, job, cancel, progress).await;
+        }
+        // Reading the whole source again cannot help while its batch still cannot fit.
+        if self.still_short(job, progress.store_bytes).await {
+            return Err(Blocked::Uploads.into());
         }
         let legacy = self
             .db
@@ -610,6 +732,7 @@ impl Repairs {
             progress: Some(Arc::clone(&progress.requests)),
             metadata: None,
             parity: None,
+            run: None,
         };
         let metadata = if let infinidysk_db::repair::Owner::Item(id) = owner
             && let Some(item) = self.db.item(id).await?
@@ -641,57 +764,52 @@ impl Repairs {
         let retained_bytes = progress.store_bytes;
         progress.phase("Checking original NZB");
         let phase = Arc::clone(&progress.phase);
-        let (nzb, reader, parity, nzb_bytes, mut limits) =
-            tokio::task::spawn_blocking(move || -> Result<_> {
-                let decoded = blob::decode_nzb_limited(&raw, 16_000_000).context(unavailable(
-                    "original NZB exceeds its allowance or is unreadable",
-                ))?;
-                let nzb =
-                    Arc::new(nzb::parse(&decoded).context(unavailable("original NZB is invalid"))?);
-                drop((raw, decoded));
-                // An oversized release fails before discovery reads any PAR2 article.
-                repair::check_release_size(&nzb).map_err(classify)?;
-                // Charge the live parsed NZB, stored `FileMeta`, and worker framing reserve.
-                let nzb_bytes = nzb_heap_bytes(&nzb);
-                let overhead = WORKER_RESERVE_BYTES
-                    .saturating_add(nzb_bytes)
-                    .saturating_add(meta_bytes);
-                let memory_bytes = total_memory.checked_sub(overhead).ok_or_else(|| {
-                    classify(repair::Error::Memory {
-                        required: overhead,
-                        available: total_memory,
-                    })
-                })?;
-                let limits = Limits {
-                    requests: 100_000,
-                    decoded_bytes,
-                    memory_bytes,
-                    comparisons: 10_000_000,
-                    retained_bytes,
-                };
-                // The current phase also appears in the saved stop reason.
-                *phase.lock().unwrap_or_else(PoisonError::into_inner) = "Discovering PAR2 files";
-                let (reader, parity, limits, _) = runtime
-                    .block_on(repair::discover_with_parity(
-                        &client_for_discovery,
-                        &nzb,
-                        limits,
-                        discovery_context,
-                        &stopped,
-                    ))
-                    .map_err(classify)?;
-                Ok((nzb, Arc::new(reader), Arc::new(parity), nzb_bytes, limits))
-            })
-            .await??;
+        let session = self.bucket_session();
+        let storage = self.db.clone();
+        let snapshot = source.clone();
+        let (nzb, found, nzb_bytes, archive) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let (nzb, nzb_bytes, limits) =
+                parse_release(raw, meta_bytes, total_memory, decoded_bytes, retained_bytes)?;
+            *phase.lock().unwrap_or_else(PoisonError::into_inner) = "Discovering PAR2 files";
+            let (found, archive) = runtime
+                .block_on(super::bucket::kept::discover(
+                    &storage,
+                    &client_for_discovery,
+                    session.as_deref(),
+                    &snapshot,
+                    &nzb,
+                    limits,
+                    discovery_context,
+                    &stopped,
+                ))
+                .map_err(classify)?;
+            Ok((nzb, found, nzb_bytes, archive))
+        })
+        .await??;
+        let reader = Arc::new(found.reader);
+        let parity = Arc::new(found.parity);
+        let mut limits = found.limits;
         let parity_bytes = parity.retained_bytes();
         context.parity = Some(parity);
         let mut hash_only = false;
         let mut pending = Vec::new();
         let mut article_hashes = std::collections::HashMap::new();
         let mut verified_sets = Vec::new();
-        for set in reader.sets() {
+        let sets = reader.sets();
+        let mut copies = context
+            .parity
+            .as_ref()
+            .filter(|p| !p.stopped_early())
+            .and_then(|_| archive.batch(&self.capture_slot, &sets));
+        for set in sets {
             progress.phase("Verifying source files and reconstructing damage");
-            let result = repair::execute(
+            let supplement = repair::Supplement {
+                recovery: archive.recovery(&self.db, &source, set),
+                capture: copies
+                    .as_ref()
+                    .and_then(|batch| batch.capture(set, archive.known(set))),
+            };
+            let result = repair::execute_with(
                 client,
                 Arc::clone(&nzb),
                 Arc::clone(&reader),
@@ -699,11 +817,19 @@ impl Repairs {
                 limits,
                 false,
                 context.clone(),
+                supplement,
                 cancel,
             )
             .await
             .map_err(classify)?;
             limits = result.remaining;
+            if let Some(captured) = result.captured
+                && let Some(batch) = copies.as_mut()
+            {
+                // The separately bounded writer owns the buffers from here. Optional
+                // copies cannot consume the next set's reconstruction allowance.
+                limits.memory_bytes += batch.push(captured);
+            }
             hash_only |= result
                 .sources
                 .iter()
@@ -852,7 +978,8 @@ impl Repairs {
         let receipts = if repaired {
             progress.phase("Saving repaired articles");
             self.stage(pending, source.nzb(), progress.store_bytes, cancel)
-                .await?
+                .await
+                .inspect_err(|error| self.remember_shortfall(job, error))?
         } else {
             Vec::new()
         };
@@ -871,6 +998,9 @@ impl Repairs {
             anyhow::ensure!(published, unavailable("source changed before publication"));
             progress.stored.fetch_add(stored_bytes, Ordering::Relaxed);
         }
+        // Only offer packets after every sibling checked out and publication succeeded.
+        // The writer checks ownership again, and never holds up the import.
+        super::bucket::kept::Batch::offer(copies, &self.db, &source, cancel);
         // The repair stands either way; Health then runs its next check at its scheduled
         // time. Waiting imports wake when the result is saved.
         if let Err(error) = self.db.wake_par2(source.nzb(), now_ms()).await {
@@ -927,6 +1057,8 @@ impl Repairs {
     }
 
     /// Write one set's articles, evicting least recently read repairs of other NZBs for room.
+    /// With a rollback copy or a bucket binding in any mode, remove only unused files. A
+    /// bound store too full for the batch returns a [`Shortfall`] and wakes a cleanup pass.
     pub(super) async fn stage(
         self: &Arc<Self>,
         patches: Vec<(Patch, Vec<u8>)>,
@@ -956,9 +1088,11 @@ impl Repairs {
                 }
                 needed = needed.saturating_add(patch::Store::charge(patch)?);
             }
-            // Staging and cleanup share the lifecycle lock. Only inspect
-            // rollback catalogs when this write actually needs eviction.
-            let retained = if needed <= capacity && store.used_bytes()? > capacity - needed {
+            // Staging and cleanup share the lifecycle lock. Only inspect rollback
+            // catalogs and the binding when this write actually needs eviction.
+            let (retained, binding) = if needed <= capacity
+                && store.used_bytes()? > capacity - needed
+            {
                 let saved = runtime.block_on(repairs.rollback_patches(&stopped)).map_err(|error| {
                     unavailable(format!("repair store full. Eviction paused to protect retained repairs: {error}"))
                 })?;
@@ -966,16 +1100,27 @@ impl Repairs {
                 runtime
                     .block_on(stopped.run_until_cancelled(repairs.db.drain_repair_writes()))
                     .ok_or(patch::Error::Cancelled)??;
-                saved
+                (saved, runtime.block_on(repairs.db.repair_bucket())?)
             } else {
-                None
+                (None, None)
             };
             // A failed write or refused publication cannot undo an earlier live eviction.
-            // With a saved database, reclaim only files outside every catalog.
-            let eligible = |owner: Option<BlobId>| {
-                owner.is_none() || (retained.is_none() && owner != Some(nzb))
-            };
+            // With a saved database or a bound bucket, even off, paused or unreachable,
+            // reclaim only files outside every catalog. Idle eviction alone frees live
+            // copies, after checking the bucket copy.
+            let live = retained.is_none() && binding.is_none();
+            let eligible =
+                |owner: Option<BlobId>| owner.is_none() || (live && owner != Some(nzb));
             let full = || -> anyhow::Error {
+                if let Some(binding) = &binding {
+                    // Removing files that became unused may already make room.
+                    repairs.wake_cleanup();
+                    return Shortfall {
+                        needed,
+                        binding: binding.clone(),
+                    }
+                    .into();
+                }
                 unavailable(if retained.is_none() {
                     "repaired articles exceed the repair store"
                 } else {
@@ -999,6 +1144,12 @@ impl Repairs {
                 Err(patch::Error::Capacity) => return Err(full()),
                 result => result?,
             };
+            // Eviction stops short when a planned file is in use by then. A write needs
+            // no room beyond its charge: `linkat` publishes the temporary file in place.
+            // Refuse the whole batch before writing any of it.
+            if needed > capacity.saturating_sub(store.used_bytes()?) {
+                return Err(full());
+            }
             patches
                 .into_iter()
                 .map(|(patch, bytes)| {
@@ -1060,6 +1211,43 @@ impl Repairs {
             Ok(Some(readers))
         })
     }
+}
+
+/// Parse and bound a release before either repair or optional collection spends
+/// provider quota. Called on a blocking thread.
+pub(super) fn parse_release(
+    raw: Vec<u8>,
+    meta_bytes: usize,
+    total_memory: usize,
+    decoded_bytes: u64,
+    retained_bytes: u64,
+) -> Result<(Arc<nzb::Nzb>, usize, Limits)> {
+    let decoded = blob::decode_nzb_limited(&raw, 16_000_000).context(unavailable(
+        "original NZB exceeds its allowance or is unreadable",
+    ))?;
+    let nzb = Arc::new(nzb::parse(&decoded).context(unavailable("original NZB is invalid"))?);
+    drop((raw, decoded));
+    // An oversized release fails before discovery reads any PAR2 article.
+    repair::check_release_size(&nzb).map_err(classify)?;
+    // Charge the live parsed NZB, stored `FileMeta`, and worker framing reserve.
+    let nzb_bytes = nzb_heap_bytes(&nzb);
+    let overhead = WORKER_RESERVE_BYTES
+        .saturating_add(nzb_bytes)
+        .saturating_add(meta_bytes);
+    let memory_bytes = total_memory.checked_sub(overhead).ok_or_else(|| {
+        classify(repair::Error::Memory {
+            required: overhead,
+            available: total_memory,
+        })
+    })?;
+    let limits = Limits {
+        requests: 100_000,
+        decoded_bytes,
+        memory_bytes,
+        comparisons: 10_000_000,
+        retained_bytes,
+    };
+    Ok((nzb, nzb_bytes, limits))
 }
 
 fn nzb_heap_bytes(nzb: &nzb::Nzb) -> usize {
@@ -1162,8 +1350,27 @@ pub(super) fn file_meta_heap_bytes(meta: &infinidysk_core::FileMeta) -> usize {
     }
 }
 
+/// The storage deferral `error` carries: a [`Blocked`] signal, or a repair read that
+/// storage could not serve, at any depth of the chain.
+pub(super) fn blocked(error: &anyhow::Error) -> Option<Blocked> {
+    error.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<Blocked>()
+            .copied()
+            .or_else(|| cause.is::<Shortfall>().then_some(Blocked::Uploads))
+            .or_else(|| {
+                matches!(
+                    cause.downcast_ref::<infinidysk_nntp::Error>(),
+                    Some(infinidysk_nntp::Error::RepairUnavailable)
+                )
+                .then_some(Blocked::Storage)
+            })
+    })
+}
+
 fn classify(error: repair::Error) -> anyhow::Error {
     match error {
+        repair::Error::Archive(_) => Blocked::Storage.into(),
         repair::Error::Source(_)
         | repair::Error::Changed(_)
         | repair::Error::Worker(_)

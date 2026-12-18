@@ -76,7 +76,7 @@ pub(super) async fn put_settings(
         expected = Some(store.revision());
     }
     let settings = config::decode_settings(serde_json::Value::Object(tree))?;
-    write_settings(&admin, settings, expected).await
+    write_settings(admin, settings, expected).await
 }
 
 const NOTIFICATIONS: &str = "notification_destinations";
@@ -124,7 +124,7 @@ pub(super) async fn patch_settings(
     let candidate = config::decode_settings(snapshot)?;
     let decoded = serde_json::to_value(&candidate).map_err(|_| Fail::Internal)?;
     config::check_input("", &changes, &decoded)?;
-    write_settings(&admin, candidate, Some(patch.revision)).await
+    write_settings(admin, candidate, Some(patch.revision)).await
 }
 
 /// A replaced list keeps the secret of every entry that stays and takes none for a new one.
@@ -233,14 +233,13 @@ fn check_candidate_endpoints(settings: &Settings) -> Result<(), Fail> {
     }
 }
 
-pub(super) async fn write_settings(
-    admin: &Admin,
+async fn write_settings(
+    admin: Arc<Admin>,
     settings: Settings,
     expected: Option<Uuid>,
 ) -> Result<Json<SettingsView>, Fail> {
     // The probe can hang on a dead share, so it runs before the settings lock.
-    let wanted = |current: &config::Imports| {
-        let next = &settings.imports;
+    let wanted = |current: &config::Imports, next: &config::Imports| {
         let dir = next.strm_dir.trim();
         (next.strategy == ImportStrategy::Strm
             && dir.starts_with('/')
@@ -248,7 +247,14 @@ pub(super) async fn write_settings(
             .then(|| dir.to_owned())
     };
     check_candidate_endpoints(&settings)?;
-    let probed = wanted(&admin.config.read().await.settings().imports);
+    let (probed, saved_bucket, revision) = {
+        let store = admin.config.read().await;
+        (
+            wanted(&store.settings().imports, &settings.imports),
+            store.settings().par2_bucket.clone(),
+            store.revision(),
+        )
+    };
     if let Some(dir) = &probed
         && let Err(reason) = admin.live.probe_strm_dir(dir).await
     {
@@ -257,39 +263,72 @@ pub(super) async fn write_settings(
             format!("Cannot write STRM files in {dir:?}: {reason}"),
         ));
     }
-    let mut store = admin.config.write().await;
-    if expected.is_some_and(|revision| revision != store.revision()) {
-        return Err(Fail::Conflict(STALE.to_owned()));
-    }
-    if let Some(dir) = wanted(&store.settings().imports)
-        && probed.as_ref() != Some(&dir)
-    {
-        return Err(Fail::Setting(
-            "imports.strm_dir".to_owned(),
-            "Settings changed while the STRM folder was checked; save again".to_owned(),
-        ));
-    }
-    let dir = admin.live.default_cache_dir();
-    let pins = admin
-        .pins
-        .check_settings(
-            &crate::app::effective_tuning(&store.settings().performance, dir),
-            &crate::app::effective_tuning(&settings.performance, dir),
-            admin.live.cache(),
-        )
+    // A bucket change does its network I/O here, before any lock, and then commits only
+    // if no other save came between.
+    let bucket = admin.repairs.bucket();
+    let planned = bucket
+        .prepare(&saved_bucket, &settings.par2_bucket, revision)
         .await?;
-    store.save(settings).await?;
-    // The save is committed: apply it even if a missing key cannot be generated, so
-    // running services (notification workers among them) match what is stored.
-    let generated = store.generate_missing_secrets().await;
-    if let Err(error) = admin.live.apply(store.settings()).await {
-        return Err(Fail::Bad(format!("saved, but could not apply: {error:#}")));
+    let changing_bucket = planned.is_some();
+    let save = async move {
+        let bucket = admin.repairs.bucket();
+        let transition = match &planned {
+            Some(_) => Some(bucket.lock().await),
+            None => None,
+        };
+        let mut store = admin.config.write().await;
+        if store.settings().par2_bucket != saved_bucket
+            || expected.is_some_and(|revision| revision != store.revision())
+            || planned
+                .as_ref()
+                .is_some_and(|planned| planned.revision() != store.revision())
+        {
+            return Err(Fail::Conflict(STALE.to_owned()));
+        }
+        if let Some(dir) = wanted(&store.settings().imports, &settings.imports)
+            && probed.as_ref() != Some(&dir)
+        {
+            return Err(Fail::Setting(
+                "imports.strm_dir".to_owned(),
+                "Settings changed while the STRM folder was checked; save again".to_owned(),
+            ));
+        }
+        let dir = admin.live.default_cache_dir();
+        let pins = admin
+            .pins
+            .check_settings(
+                &crate::app::effective_tuning(&store.settings().performance, dir),
+                &crate::app::effective_tuning(&settings.performance, dir),
+                admin.live.cache(),
+            )
+            .await?;
+        store.save(settings).await?;
+        let saved_bucket = store.settings().par2_bucket.clone();
+        // The save is committed: apply it even if a missing key cannot be generated, so
+        // running services (notification workers among them) match what is stored.
+        let generated = store.generate_missing_secrets().await;
+        let applied = admin.live.apply(store.settings()).await;
+        drop(pins);
+        let view = view(&admin, &store);
+        drop(store);
+        // Outside the settings lock: the commit waits for staging.
+        if let Some(planned) = planned {
+            bucket.commit(planned, &saved_bucket).await?;
+        }
+        drop(transition);
+        if let Err(error) = applied {
+            return Err(Fail::Bad(format!("saved, but could not apply: {error:#}")));
+        }
+        generated?;
+        Ok(Json(view))
+    };
+    // After the first durable write a disconnected caller must not leave the
+    // old bucket running with settings that have already changed.
+    if changing_bucket {
+        tokio::spawn(save).await.map_err(|_| Fail::Internal)?
+    } else {
+        save.await
     }
-    generated?;
-    drop(pins);
-    let view = view(admin, &store);
-    drop(store);
-    Ok(Json(view))
 }
 
 #[derive(Serialize, ToSchema)]

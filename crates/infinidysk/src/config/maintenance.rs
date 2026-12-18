@@ -15,6 +15,8 @@ pub struct Maintenance {
     #[serde(deserialize_with = "known_jobs")]
     pub scheduled: Vec<MaintenanceJob>,
     pub backup: BackupSettings,
+    /// Optional collection only. A zero allowance prevents new Usenet downloads.
+    pub recovery_download_mb: u32,
     /// Remove unread downloads: a download goes once none of its files was read through
     /// FUSE or `WebDAV` for this many days.
     pub unread_days: u16,
@@ -29,9 +31,19 @@ impl Default for Maintenance {
             window: MaintenanceWindow::default(),
             scheduled: vec![MaintenanceJob::RemoveDeadLinks],
             backup: BackupSettings::default(),
+            recovery_download_mb: 0,
             unread_days: 30,
             unread_categories: Vec::new(),
         }
+    }
+}
+
+/// A run must be able to reserve one large Usenet article. Zero disables downloads.
+pub(super) const MIN_RECOVERY_MB: u64 = infinidysk_nntp::RunBudget::RESERVE.div_ceil(1_000_000);
+
+impl Maintenance {
+    pub(super) const fn insufficient_budget(&self) -> bool {
+        self.recovery_download_mb != 0 && (self.recovery_download_mb as u64) < MIN_RECOVERY_MB
     }
 }
 
@@ -129,15 +141,18 @@ pub enum MaintenanceJob {
     RemoveDeadLinks,
     /// Rewrites the SQLite databases without their unused space; always scheduled.
     CompactDatabase,
+    /// Fetches useful PAR2 packets into the private bucket. Always runs last.
+    FetchRecoveryData,
 }
 
 impl MaintenanceJob {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::BackupDatabase,
         Self::RemoveUnlinked,
         Self::RemoveUnreadDownloads,
         Self::RemoveDeadLinks,
         Self::CompactDatabase,
+        Self::FetchRecoveryData,
     ];
 
     #[must_use]
@@ -148,6 +163,7 @@ impl MaintenanceJob {
             Self::RemoveUnreadDownloads => "remove-unread-downloads",
             Self::RemoveDeadLinks => "remove-dead-links",
             Self::CompactDatabase => "compact-database",
+            Self::FetchRecoveryData => "fetch-recovery-data",
         }
     }
 
@@ -161,7 +177,10 @@ impl MaintenanceJob {
     pub const fn has_dry_run(self) -> bool {
         matches!(
             self,
-            Self::RemoveUnlinked | Self::RemoveUnreadDownloads | Self::RemoveDeadLinks
+            Self::RemoveUnlinked
+                | Self::RemoveUnreadDownloads
+                | Self::RemoveDeadLinks
+                | Self::FetchRecoveryData
         )
     }
 }

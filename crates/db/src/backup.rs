@@ -77,6 +77,11 @@ pub struct FileCheck {
     /// What `PRAGMA quick_check` reported, at most 10 lines; empty when sound.
     pub problems: Vec<String>,
     pub items: u64,
+    /// Repair files a restore writes at the next start; 0 before schema 10.
+    pub repair_files: u64,
+    /// Their size on disk before filesystem blocks: each descriptor header plus its
+    /// article, the bytes the repair store counts against its quota.
+    pub repair_bytes: u64,
 }
 
 impl FileCheck {
@@ -86,6 +91,8 @@ impl FileCheck {
             incompatible: Some(why),
             problems: Vec::new(),
             items: 0,
+            repair_files: 0,
+            repair_bytes: 0,
         }
     }
 
@@ -223,6 +230,7 @@ async fn inspect(
     } else {
         problems.into_iter().take(MAX_PROBLEMS).collect()
     };
+    let (mut repair_files, mut repair_bytes) = (0u64, 0u64);
     // A restore has no live store, so every reference must carry its bytes.
     if schema_version >= 10 && problems.is_empty() {
         let mut after: Option<uuid::Uuid> = None;
@@ -265,17 +273,24 @@ async fn inspect(
                 crate::repair::decode(&row.catalog)
                     .ok()
                     .zip(row.payload)
-                    .is_some_and(|(patch, bytes)| {
+                    .filter(|(patch, bytes)| {
                         patch.source.range.len() == bytes.len() as u64
-                            && patch.sha256 == <[u8; 32]>::from(Sha256::digest(&bytes))
+                            && patch.sha256 == <[u8; 32]>::from(Sha256::digest(bytes))
+                    })
+                    // The store writes the header this build encodes, then the article.
+                    .and_then(|(patch, bytes)| {
+                        let header = patch.encode().ok()?.len() as u64;
+                        Some(header.saturating_add(bytes.len() as u64))
                     })
             })
             .await
             .map_err(|_| Error::Corrupt("backup repair verification stopped"))?;
-            if !valid {
+            let Some(file_bytes) = valid else {
                 problems.push("A backed-up repair article is missing or corrupt.".to_owned());
                 break;
-            }
+            };
+            repair_files += 1;
+            repair_bytes = repair_bytes.saturating_add(file_bytes);
         }
     }
     if schema_version >= 10 && problems.is_empty() {
@@ -321,5 +336,7 @@ async fn inspect(
         incompatible: None,
         problems,
         items: u64::try_from(items).unwrap_or(0),
+        repair_files,
+        repair_bytes,
     })
 }

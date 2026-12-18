@@ -796,6 +796,109 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/health/par2/bucket": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Current access and completed transfers. Reads no objects or credentials. */
+        get: operations["get_bucket"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/health/par2/bucket/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Tests an S3-compatible bucket with settings, saved or not, and changes no settings.
+         *     Masked keys are the saved ones, only for the saved endpoint, bucket, prefix, region and
+         *     addressing (and, for the secret, the saved access key ID). Writes two small objects
+         *     under `probe/` below the prefix and never deletes them. Needs the `par2-bucket`
+         *     experiment.
+         */
+        post: operations["post_bucket_check"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/health/par2/bucket/detach": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Brings every repair kept only in the bucket back to disk, then clears the binding.
+         *     Never deletes bucket objects. Saved PAR2 indexes and recovery packets stay at the
+         *     bucket. Uploads, eviction and collection pause first and stay paused if the detach
+         *     fails; a new request resumes it. After a detach the bucket settings stay saved: turn
+         *     the bucket off in settings to stop using them, or test and save to bind again. Needs
+         *     the `par2-bucket` experiment.
+         */
+        post: operations["post_bucket_detach"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/health/par2/bucket/estimate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Estimates bucket uploads, bucket-only repairs and the next SQLite backup from the local
+         *     catalog. Never contacts the bucket or Usenet and works without the `par2-bucket`
+         *     experiment, so it answers before a bucket is set up, while access is off and before a
+         *     manual backup.
+         */
+        get: operations["get_bucket_estimate"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/health/par2/bucket/uploads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Pause or resume new uploads, recovery collection and live eviction. Reads continue. */
+        put: operations["put_bucket_uploads"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/health/rejected": {
         parameters: {
             query?: never;
@@ -2353,6 +2456,31 @@ export interface components {
         };
         /** @enum {string} */
         Backend: "sqlite" | "postgres";
+        /**
+         * @description A manual or scheduled SQLite backup embeds every repair the catalog references. The
+         *     estimate counts bucket-only repairs as fetched from the bucket into the copy.
+         */
+        BackupEstimate: {
+            /** Format: int64 */
+            articles: number;
+            /**
+             * Format: int64
+             * @description Bytes fetching the bucket-only repairs would download (GET).
+             */
+            get_bytes: number;
+            /**
+             * Format: int64
+             * @description Repaired bytes embedded in the copy, bucket-only repairs included.
+             */
+            repair_payload_bytes: number;
+            /**
+             * Format: int64
+             * @description Free space the backup folder needs, as the check before a backup computes it: the
+             *     database's used pages plus the embedded repairs. `null` on PostgreSQL, which backs
+             *     up with its own tools.
+             */
+            sqlite_file_bytes?: number | null;
+        };
         /** @enum {string} */
         BackupKind: "scheduled" | "manual" | "uploaded" | "added";
         BackupPatch: {
@@ -2406,6 +2534,18 @@ export interface components {
             newer: boolean;
             note: string;
             pinned: boolean;
+            /**
+             * Format: int64
+             * @description Their bytes with headers, as repair storage counts them; above
+             *     `repair_quota_bytes` a restore needs `expand_repairs`.
+             */
+            repair_bytes?: number | null;
+            /**
+             * Format: int64
+             * @description Repair files a restore writes at the next start, from the last good check;
+             *     absent until a check of this build.
+             */
+            repair_files?: number | null;
             /** Format: int64 */
             schema_version?: number | null;
             sha256?: string | null;
@@ -2435,6 +2575,11 @@ export interface components {
             keep: number;
             last_restore?: components["schemas"]["LastRestore"] | null;
             legacy?: components["schemas"]["LegacyBackups"] | null;
+            /**
+             * Format: int64
+             * @description Normal repair storage size; restoring more repair bytes needs `expand_repairs`.
+             */
+            repair_quota_bytes: number;
             task?: components["schemas"]["TaskResult"] | null;
             /** @description Why backups are unavailable (PostgreSQL); the rest is empty then. */
             unavailable_reason?: string | null;
@@ -2452,6 +2597,110 @@ export interface components {
             provider: string;
             /** @description The provider's key; none on outages stored before keys were. */
             provider_key?: string | null;
+        };
+        BucketCheck: components["schemas"]["Probe"] & {
+            /**
+             * @description Names the tested destination, addressing and keys in this server run, without
+             *     revealing the keys. Equal settings give an equal value until a restart.
+             */
+            fingerprint: string;
+            /**
+             * Format: uuid
+             * @description The saved settings' revision when the test ran.
+             */
+            revision: string;
+        };
+        /**
+         * @description What enabling, switching off or backing up bucket storage would move. Counts
+         *     references in the local catalog only; the bucket may hold, and bill for, more.
+         *     Decimal bytes.
+         */
+        BucketEstimate: {
+            backup: components["schemas"]["BackupEstimate"];
+            bucket_only: components["schemas"]["BucketOnlyEstimate"];
+            upload: components["schemas"]["UploadEstimate"];
+        };
+        /**
+         * @description Bucket access as the catalog records it.
+         * @enum {string}
+         */
+        BucketMode: "off" | "paused" | "active";
+        /**
+         * @description Repairs whose only copy is in a bucket, bound or not. Turning bucket access off makes
+         *     them unreadable; detaching or switching buckets first brings them back to disk.
+         */
+        BucketOnlyEstimate: {
+            /** Format: int64 */
+            articles: number;
+            /**
+             * Format: int64
+             * @description Bytes one complete GET of each object downloads.
+             */
+            get_bytes: number;
+            /**
+             * Format: int64
+             * @description Local repair storage they take back on disk, local headers included.
+             */
+            local_bytes: number;
+        };
+        /**
+         * @description Why a bucket request failed, without any text from the service.
+         * @enum {string}
+         */
+        BucketProblem: "settings" | "unreachable" | "timeout" | "network" | "tls_untrusted" | "tls_name" | "tls_expired" | "tls" | "redirect" | "region" | "clock" | "credentials" | "permission" | "no_bucket" | "capacity" | "throttled" | "server" | "unsupported" | "rejected" | "missing" | "too_large" | "mismatch" | "absence_unclear" | "ambiguous";
+        BucketStatus: {
+            connection: components["schemas"]["RepairBucketState"];
+            detach?: components["schemas"]["RepairBucketDetach"] | null;
+            /** @description A marker read succeeded, but this connection has no tested write mode. */
+            needs_write_test: boolean;
+            read_problem?: components["schemas"]["BucketProblem"] | null;
+            transfers?: components["schemas"]["Transfers"] | null;
+        };
+        /**
+         * @description Referenced bucket storage and copy work from the local catalog. The provider may
+         *     bill more, such as old versions and objects no row references.
+         */
+        BucketStorage: {
+            /** Format: int64 */
+            bound_at?: number | null;
+            /**
+             * Format: int64
+             * @description Repairs whose only copy is in a bucket, bound or not.
+             */
+            bucket_only_articles: number;
+            /**
+             * Format: int64
+             * @description NZB sources with a bucket-only repair. One source can hold many files; files
+             *     are not counted, since that needs every file's metadata.
+             */
+            bucket_only_sources: number;
+            /**
+             * Format: int64
+             * @description Copies at the bound bucket whose last upload or check failed.
+             */
+            failed_copies: number;
+            /** @description Distinct PAR2 set indexes saved at the bound bucket. */
+            indexes: components["schemas"]["StoredObjects"];
+            /** Format: int64 */
+            last_verified_at?: number | null;
+            mode?: components["schemas"]["BucketMode"] | null;
+            /** @description Distinct repaired-article objects verified at the bound bucket. */
+            patches: components["schemas"]["StoredObjects"];
+            /**
+             * Format: int64
+             * @description Repairs in use without a verified copy at the bound bucket.
+             */
+            pending_uploads: number;
+            /** @description Distinct recovery packets saved at the bound bucket. */
+            recovery: components["schemas"]["StoredObjects"];
+            /**
+             * Format: int64
+             * @description Set indexes and recovery packets saved only at an earlier bucket.
+             */
+            references_elsewhere: number;
+        };
+        BucketUploads: {
+            enabled: boolean;
         };
         /** @description Counters since start; sizes are bytes. */
         CacheView: {
@@ -2536,6 +2785,8 @@ export interface components {
         /** @enum {string} */
         CleanupResolution: "database_settings" | "backup_settings" | "manual" | "directory_sync";
         /** @enum {string} */
+        Conditional: "supported" | "rejected" | "ignored" | "untested";
+        /** @enum {string} */
         ConnectionState: "connected" | "waiting" | "paused" | "failing" | "login_rejected";
         Contents: {
             /** Format: int64 */
@@ -2547,6 +2798,11 @@ export interface components {
         };
         /** @enum {string} */
         ConversionState: "idle" | "running" | "waiting" | "cancelled";
+        /**
+         * @description A current problem with reading the file's repaired articles.
+         * @enum {string}
+         */
+        CoverageIssue: "bucket_detached" | "bucket_off" | "bucket_unavailable" | "copy_failed" | "conflicting_repairs" | "unknown_mapping";
         CutoverProgress: {
             /** Format: int64 */
             done: number;
@@ -2970,6 +3226,11 @@ export interface components {
              */
             strm_key: components["schemas"]["Secret"];
         };
+        /**
+         * @description Where the private index of one PAR2 set the file reads is saved.
+         * @enum {string}
+         */
+        IndexState: "saved" | "elsewhere" | "missing";
         /** @enum {string} */
         InspectAccess: "plain" | "password_required" | "password_validated" | "unsupported" | "unknown";
         /** @enum {string} */
@@ -3546,6 +3807,12 @@ export interface components {
              */
             backup: components["schemas"]["BackupSettings"];
             /**
+             * Format: int32
+             * @description Optional collection only. A zero allowance prevents new Usenet downloads.
+             * @default 0
+             */
+            recovery_download_mb: number;
+            /**
              * @description Jobs that run in the window, once each per window.
              * @default [
              *       "remove-dead-links"
@@ -3608,7 +3875,7 @@ export interface components {
          * @description A maintenance job, in the order the window runs them.
          * @enum {string}
          */
-        MaintenanceJob: "backup-database" | "remove-unlinked" | "remove-unread-downloads" | "remove-dead-links" | "compact-database";
+        MaintenanceJob: "backup-database" | "remove-unlinked" | "remove-unread-downloads" | "remove-dead-links" | "compact-database" | "fetch-recovery-data";
         MaintenanceJobView: {
             /** @description Runs in every window; `scheduled` cannot be turned off. */
             always_scheduled: boolean;
@@ -3656,6 +3923,7 @@ export interface components {
             outcome: components["schemas"]["RunOutcome"];
             /** @description Why the run stopped, or why a held run waits for review. */
             reason?: string | null;
+            recovery?: components["schemas"]["RecoveryReport"] | null;
             /** Format: int64 */
             removed: number;
             /** Format: int64 */
@@ -3686,7 +3954,7 @@ export interface components {
         MaintenanceRun: {
             /**
              * Format: int64
-             * @description Bytes removed, found or reclaimed, like `files`.
+             * @description Bytes removed, found or reclaimed, or bytes charged to the recovery budget.
              */
             bytes: number;
             /**
@@ -3698,7 +3966,7 @@ export interface components {
             /**
              * Format: int64
              * @description Files removed, or for dry runs and held runs the files found; databases
-             *     compacted for compact database.
+             *     compacted for compact database, or recovery packets for fetch recovery data.
              */
             files: number;
             /** Format: int64 */
@@ -3741,6 +4009,11 @@ export interface components {
             /** Format: int64 */
             start_ms: number;
         };
+        /**
+         * @description How completely the file's articles were matched against the repair catalog.
+         * @enum {string}
+         */
+        Mapping: "complete" | "partial" | "unknown";
         Mark: {
             /**
              * Format: int64
@@ -4071,6 +4344,51 @@ export interface components {
             workloads: components["schemas"]["WorkloadView"][];
             writer_error?: string | null;
         };
+        /**
+         * @description One private, writable S3-compatible destination. Everything is off by default, also
+         *     on installs that already repair with PAR2. The keys are write-only: the API returns
+         *     them masked, and a masked key is reused only for the destination it was saved for.
+         */
+        Par2Bucket: {
+            /** @default  */
+            access_key_id: components["schemas"]["Secret"];
+            /** @default  */
+            bucket: string;
+            /**
+             * @description Store verified repairs in the bucket. Needs the `par2-bucket` experiment.
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * @description HTTPS address of the service, without the bucket or a path, like
+             *     `https://s3.eu-central-1.example.com`.
+             * @default
+             */
+            endpoint: string;
+            /**
+             * @description Put the bucket in the path (`https://host/bucket/key`) instead of the host name
+             *     (`https://bucket.host/key`).
+             * @default true
+             */
+            path_style: boolean;
+            /**
+             * @description Folder for this installation's objects, ending in `/`. Give each writer its own.
+             * @default infinidysk/
+             */
+            prefix: string;
+            /**
+             * @description The bucket's region; services without regions accept `us-east-1` or `auto`.
+             * @default us-east-1
+             */
+            region: string;
+            /**
+             * @description Keep PAR2 recovery data that repair already read. Applies only while `enabled`.
+             * @default false
+             */
+            save_recovery: boolean;
+            /** @default  */
+            secret_access_key: components["schemas"]["Secret"];
+        };
         Par2Job: {
             /** Format: int32 */
             attempts: number;
@@ -4105,6 +4423,7 @@ export interface components {
             verify_only: boolean;
         };
         Par2Jobs: {
+            bucket?: components["schemas"]["BucketStorage"] | null;
             cleanup_pause?: components["schemas"]["RepairCleanupPause"] | null;
             enabled: boolean;
             /** @description Pending jobs, then the latest finished ones. */
@@ -4118,6 +4437,7 @@ export interface components {
             storage_used_bytes?: number | null;
         };
         Par2Status: {
+            coverage?: components["schemas"]["RepairCoverage"] | null;
             enabled: boolean;
             /**
              * @description A saved repair still waits for the FUSE mount to refresh, even when
@@ -4382,6 +4702,29 @@ export interface components {
         };
         /** @enum {string} */
         PreviewState: "none" | "running" | "ready";
+        /** @description What the connection test found. */
+        Probe: {
+            /** @description How the service treats `If-None-Match: *` on `PUT`. */
+            conditional_writes: components["schemas"]["Conditional"];
+            /**
+             * Format: int64
+             * @description Time for the whole test.
+             */
+            latency_ms: number;
+            /** @description `problem` as one sentence. */
+            message?: string | null;
+            /**
+             * Format: int32
+             * @description Objects the test left under `probe/` below the prefix. A lifecycle rule that
+             *     expires `probe/` alone removes them.
+             */
+            objects_left: number;
+            /** @description Reads and writes work and a safe write mode exists. */
+            ok: boolean;
+            problem?: components["schemas"]["BucketProblem"] | null;
+            steps: components["schemas"]["Step"][];
+            write_mode?: components["schemas"]["WriteMode"] | null;
+        };
         Problem: {
             path: string;
             reason: string;
@@ -4881,6 +5224,54 @@ export interface components {
              */
             since?: number | null;
         };
+        RecoveryReport: {
+            /**
+             * Format: int64
+             * @description Per-run provider allowance and charges including uncertain transfers.
+             */
+            budget_bytes: number;
+            budget_exhausted: boolean;
+            /** Format: int64 */
+            complete_sets: number;
+            /** Format: int64 */
+            covered_sources: number;
+            /**
+             * Format: int64
+             * @description Packet content, not the cost of discovery and whole article downloads.
+             */
+            packet_bytes: number;
+            /**
+             * Format: int64
+             * @description Missing recovery packets with a known slice size, before the run.
+             */
+            packets: number;
+            /** Format: int64 */
+            saved_indexes: number;
+            /** Format: int64 */
+            saved_packets: number;
+            /** Format: int64 */
+            sets: number;
+            /** Format: int64 */
+            skipped_sources: number;
+            /**
+             * Format: int64
+             * @description Imported sources and sources known to hold the complete target.
+             */
+            sources: number;
+            /** Format: int64 */
+            unindexed_sets: number;
+            /**
+             * Format: int64
+             * @description No complete set list, so these sources have no reliable total.
+             */
+            unknown_inventory_sources: number;
+            /** Format: int64 */
+            unsized_packets: number;
+            /** Format: int64 */
+            unsized_sets: number;
+            /** Format: int64 */
+            used_bytes: number;
+        };
         /**
          * @description A release health asked an Arr to replace. NZBs with its name or any of its articles
          *     fail to import until it expires.
@@ -4943,6 +5334,72 @@ export interface components {
             links: string[];
             path: string;
         };
+        /** @description A detach in this server run. Decimal bytes. */
+        RepairBucketDetach: {
+            /**
+             * Format: int64
+             * @description Repairs kept only in the bucket when the detach started.
+             */
+            articles: number;
+            /**
+             * Format: int64
+             * @description Bytes the object reads downloaded (GET).
+             */
+            get_bytes: number;
+            /**
+             * Format: int64
+             * @description Saved PAR2 set indexes and recovery packets at the bucket. They stay there and
+             *     repairs cannot use them once detached.
+             */
+            left_indexes: number;
+            /** Format: int64 */
+            left_recovery_packets: number;
+            /** @description Why the detach stopped; set when `state` is `failed`. */
+            reason?: string | null;
+            /**
+             * Format: int64
+             * @description Back on disk and verified.
+             */
+            restored: number;
+            state: components["schemas"]["RepairBucketDetachState"];
+            /**
+             * Format: int64
+             * @description Repairs whose object was missing or did not match. They keep their bucket
+             *     reference; with any, the bucket stays bound.
+             */
+            unreadable: number;
+        };
+        /** @enum {string} */
+        RepairBucketDetachState: "restoring" | "detached" | "failed";
+        /** @description Where the bucket stands, for status displays. */
+        RepairBucketState: {
+            /** @enum {string} */
+            state: "disabled";
+        } | {
+            bound: boolean;
+            /** @enum {string} */
+            state: "off";
+        } | {
+            /** @enum {string} */
+            state: "unbound";
+        } | {
+            /** @enum {string} */
+            state: "reconnect";
+        } | {
+            /** @enum {string} */
+            state: "connecting";
+        } | {
+            /** @enum {string} */
+            state: "ready";
+            uploads: boolean;
+        } | {
+            problem: components["schemas"]["BucketProblem"];
+            /** @enum {string} */
+            state: "unavailable";
+        } | {
+            /** @enum {string} */
+            state: "mismatch";
+        };
         RepairCleanupPause: {
             /** @description Which saved database prevented repair cleanup from running. */
             database: components["schemas"]["RollbackDatabase"];
@@ -4952,6 +5409,55 @@ export interface components {
             reason: string;
             /** @description Where the operator can resolve the saved copy without automatic deletion. */
             resolution: components["schemas"]["CleanupResolution"];
+        };
+        /**
+         * @description The repaired articles one file reads, by where their verified bytes are. Counts each
+         *     posted article once, including articles of an archive volume the file shares.
+         */
+        RepairCoverage: {
+            /**
+             * Format: int64
+             * @description On disk and verified at the bound bucket.
+             */
+            both: number;
+            /**
+             * Format: int64
+             * @description Only at the bound bucket.
+             */
+            bucket_only: number;
+            /** @description Reading the whole file needs a bucket. */
+            depends_on_bucket: boolean;
+            /**
+             * Format: int64
+             * @description Only at a bucket this install is not bound to now.
+             */
+            detached: number;
+            /**
+             * Format: int64
+             * @description Copies at the bound bucket whose last upload or check failed.
+             */
+            failed: number;
+            issues: components["schemas"]["CoverageIssue"][];
+            /**
+             * Format: int64
+             * @description Latest complete check of one of these articles at the bound bucket.
+             */
+            last_verified_at?: number | null;
+            /** Format: int64 */
+            local_only: number;
+            mapping: components["schemas"]["Mapping"];
+            /**
+             * Format: int64
+             * @description Posted files the file reads that name no PAR2 set.
+             */
+            posted_files_without_set: number;
+            /** @description The PAR2 sets the file reads, in file order. */
+            sets: components["schemas"]["SetCoverage"][];
+            /**
+             * Format: int64
+             * @description Placeholders whose repair state is unknown because their posted range is.
+             */
+            unknown_articles: number;
         };
         RescueView: {
             /** Format: int64 */
@@ -5182,6 +5688,22 @@ export interface components {
             /** Format: int64 */
             segments: number;
         };
+        /** @description Saved PAR2 data of one set, separate from what the file's repairs depend on. */
+        SetCoverage: {
+            index: components["schemas"]["IndexState"];
+            /** Format: int64 */
+            index_verified_at?: number | null;
+            /**
+             * Format: int64
+             * @description Recovery packets saved with the index.
+             */
+            recovery_packets: number;
+            /**
+             * Format: int64
+             * @description Packets kept per set at most.
+             */
+            recovery_target: number;
+        };
         Settings: {
             /**
              * @default {
@@ -5241,6 +5763,7 @@ export interface components {
              *         "dir": "",
              *         "keep": 3
              *       },
+             *       "recovery_download_mb": 0,
              *       "scheduled": [
              *         "remove-dead-links"
              *       ],
@@ -5296,6 +5819,21 @@ export interface components {
              * @default []
              */
             notification_destinations: components["schemas"]["NotificationDestination"][];
+            /**
+             * @description S3-compatible storage for PAR2 repairs and recovery data.
+             * @default {
+             *       "access_key_id": "",
+             *       "bucket": "",
+             *       "enabled": false,
+             *       "endpoint": "",
+             *       "path_style": true,
+             *       "prefix": "infinidysk/",
+             *       "region": "us-east-1",
+             *       "save_recovery": false,
+             *       "secret_access_key": ""
+             *     }
+             */
+            par2_bucket: components["schemas"]["Par2Bucket"];
             /**
              * @default {
              *       "disk_cache_dir": null,
@@ -5462,8 +6000,23 @@ export interface components {
             update?: components["schemas"]["Update"] | null;
             version: string;
         };
+        Step: {
+            /** Format: int64 */
+            latency_ms: number;
+            name: components["schemas"]["StepName"];
+            /** @description The request got the answer the test needs. */
+            ok: boolean;
+        };
+        /** @enum {string} */
+        StepName: "create_only" | "read_back" | "repeat_create" | "plain_write" | "absent_read";
         /** @enum {string} */
         Storage: "nzb_file" | "multipart";
+        StoredObjects: {
+            /** Format: int64 */
+            encoded_bytes: number;
+            /** Format: int64 */
+            objects: number;
+        };
         SupportPackRequest: {
             /** @description Add the read traces the server still holds. */
             include_traces?: boolean;
@@ -5592,6 +6145,22 @@ export interface components {
              * @description Unix milliseconds; absent while tracing is off.
              */
             until?: number | null;
+        };
+        /**
+         * @description Complete object bodies on this connection, including verification and marker reads.
+         *     A lost PUT reply cannot confirm an upload. These counts exclude partial transfers,
+         *     service errors and HTTP overhead, and never enter provider statistics.
+         */
+        Transfers: {
+            /** Format: int64 */
+            downloaded_bytes: number;
+            /**
+             * Format: int64
+             * @description Unix milliseconds of the last complete GET or acknowledged PUT.
+             */
+            last_success_at?: number | null;
+            /** Format: int64 */
+            uploaded_bytes: number;
         };
         /** @description Concrete performance values: a preset with its overrides applied. */
         Tuning: {
@@ -5760,6 +6329,30 @@ export interface components {
              */
             nzb: string;
         };
+        /**
+         * @description Uploads a bucket would still need for the repairs in use. An upper bound: an object
+         *     that is already present is read, not written again.
+         */
+        UploadEstimate: {
+            /** Format: int64 */
+            articles: number;
+            /**
+             * Format: int64
+             * @description Encoded object bytes the uploads send (PUT request bodies), headers included.
+             */
+            put_bytes: number;
+            scope: components["schemas"]["UploadScope"];
+            /**
+             * Format: int64
+             * @description Bytes the complete read-back that verifies each upload downloads (GET).
+             */
+            verify_get_bytes: number;
+        };
+        /**
+         * @description Which repairs the upload estimate covers.
+         * @enum {string}
+         */
+        UploadScope: "bound_bucket" | "all_local";
         UsageStatus: {
             /** @description By provider id. */
             providers: {
@@ -5825,6 +6418,11 @@ export interface components {
             /** @description `stream`, `queue` or `health`. */
             workload: string;
         };
+        /**
+         * @description How [`Bucket::store`] avoids replacing an object; the connection test picks it.
+         * @enum {string}
+         */
+        WriteMode: "conditional" | "check_then_write";
     };
     responses: never;
     parameters: never;
@@ -6429,7 +7027,13 @@ export interface operations {
     };
     post_restore: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description Restore repair files beyond the normal repair storage size
+                 *     (`repair_quota_bytes`). Without it such a restore fails with 409.
+                 */
+                expand_repairs?: boolean;
+            };
             header?: never;
             path: {
                 name: string;
@@ -6454,6 +7058,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
+            /** @description not enough space, more repairs than the normal storage without `expand_repairs`, or other backup work */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -7536,6 +8141,182 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_bucket: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BucketStatus"];
+                };
+            };
+        };
+    };
+    post_bucket_check: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Par2Bucket"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BucketCheck"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    post_bucket_detach: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Let local repair storage grow past its normal size (`repair_quota_bytes` of
+                 *     `GET /api/v1/backups`). Without it such a detach fails with 409.
+                 */
+                expand_repairs?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description detached at once: no repair was kept only in the bucket */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BucketStatus"];
+                };
+            };
+            /** @description bringing repairs back in the background; `detach` reports progress */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BucketStatus"];
+                };
+            };
+            /** @description no bucket bound, a detach running, the bucket not connected, not enough space, or more repairs than the normal storage without `expand_repairs` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_bucket_estimate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BucketEstimate"];
+                };
+            };
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    put_bucket_uploads: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BucketUploads"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BucketStatus"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
             500: {
                 headers: {

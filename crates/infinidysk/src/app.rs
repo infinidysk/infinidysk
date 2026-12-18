@@ -390,8 +390,9 @@ pub struct DatabaseUnreachable(String);
 /// 11. The task that saves read times, then metrics.
 /// 12. The counter of C# STRM key uses, `WebDAV`, the live settings, the admin account,
 ///     the SAB API, the Arr client.
-/// 13. Cleanup, the library, repairs (an experiment), backups, maintenance, Arr
-///     discovery, the update check, the PostgreSQL migration worker.
+/// 13. Cleanup, the library, repairs (an experiment), the repair bucket connection (an
+///     experiment; it does not wait for the bucket), backups, maintenance, Arr discovery,
+///     the update check, the PostgreSQL migration worker.
 /// 14. The admin API and the routes, then the HTTP server.
 ///
 /// # Stop order
@@ -724,6 +725,28 @@ pub async fn serve_with(
     } else {
         None
     };
+    // Rereads the bound bucket marker in the background; independent of `par2-repair`.
+    repairs
+        .bucket()
+        .start(&settings.par2_bucket, cancel.clone());
+    // Uploads, then idle trim of verified local copies; neither needs `par2-repair`.
+    let bucket_task = infinidysk_core::experiment(crate::repair::bucket::EXPERIMENT).then(|| {
+        let copies = crate::repair::bucket::copy::follow(
+            Arc::clone(&repairs),
+            repairs.bucket_changes(),
+            cancel.clone(),
+        );
+        let trim = crate::repair::bucket::idle::follow(
+            Arc::clone(&repairs),
+            Arc::clone(&vfs),
+            repairs.bucket_changes(),
+            cancel.clone(),
+            crate::repair::bucket::trim::Room::STORE,
+        );
+        tokio::spawn(async move {
+            tokio::join!(copies, trim);
+        })
+    });
     let restart = Arc::new(AtomicBool::new(false));
     let backups = Arc::new(
         crate::backup::Backups::new(crate::backup::Parts {
@@ -743,6 +766,9 @@ pub async fn serve_with(
         .await,
     );
     let maintenance = crate::maintenance::Maintenance::load(crate::maintenance::Parts {
+        repairs: Arc::clone(&repairs),
+        client: Arc::clone(&client),
+        health: Arc::clone(&health),
         db: db.clone(),
         vfs: Arc::clone(&vfs),
         handoff,
@@ -814,6 +840,7 @@ pub async fn serve_with(
     let app = routes(sab, healthcheck, admin, auth, dav, webdav_stop.clone()).await;
     // Before routing, so probe calls reach the SAB route.
     let app = axum::middleware::map_request(probe_path).layer(app);
+    let app = axum::middleware::map_request(crate::listener::refuse_http2).layer(app);
 
     if !fuse {
         unread
@@ -861,6 +888,10 @@ pub async fn serve_with(
             reason = "repair finalization is still pending",
             "repair will reconcile after restart"
         );
+    }
+    if let Some(task) = bucket_task {
+        task.abort();
+        let _ = task.await;
     }
     pin_task.abort();
     worker.abort();

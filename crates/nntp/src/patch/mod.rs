@@ -245,6 +245,69 @@ impl Store {
         result
     }
 
+    /// Up to `limit` stored repairs as `(id, file bytes)`, least recently read first,
+    /// without unpublished receipts: candidates to remove when their bytes are kept
+    /// elsewhere. Lists the whole directory, as [`Self::evict`] does.
+    pub fn least_recent(&self, limit: usize) -> Result<Vec<(PatchId, u64)>, Error> {
+        let state = self.0.used.lock().map_err(|_| Error::Recovery)?;
+        let files = files::by_age(&self.0.dir)?;
+        let pins = self.0.pins.lock().map_err(|_| Error::Recovery)?;
+        let oldest = files
+            .into_iter()
+            .filter(|(_, _, id, _)| !pins.contains_key(id))
+            .take(limit)
+            .map(|(_, _, id, size)| (id, size))
+            .collect();
+        drop((pins, state));
+        Ok(oldest)
+    }
+
+    /// Removes one repair file whose bytes are kept elsewhere. Under the usage lock an
+    /// unpublished receipt stays. Otherwise `release` commits that the file may go and
+    /// returns a guard that lives through the unlink and the directory sync; `None`
+    /// keeps the file. Returns the bytes freed, or `None` when the file stays or is gone.
+    pub fn release<G>(
+        &self,
+        id: PatchId,
+        release: impl FnOnce() -> Result<Option<G>, Error>,
+    ) -> Result<Option<u64>, Error> {
+        use nix::fcntl::AtFlags;
+        use nix::sys::stat::fstatat;
+        use nix::unistd::{UnlinkatFlags, unlinkat};
+        let mut state = self.0.used.lock().map_err(|_| Error::Recovery)?;
+        if self
+            .0
+            .pins
+            .lock()
+            .map_err(|_| Error::Recovery)?
+            .contains_key(&id)
+        {
+            return Ok(None);
+        }
+        let name = format!("{id}.patch");
+        let size = match fstatat(&self.0.dir, name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(metadata) => {
+                u64::try_from(metadata.st_size).map_err(|_| Error::Integrity("store entry size"))?
+            }
+            Err(nix::errno::Errno::ENOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let Some(guard) = release()? else {
+            return Ok(None);
+        };
+        let removed = unlinkat(&self.0.dir, name.as_str(), UnlinkatFlags::NoRemoveDir)
+            .map_err(Error::from)
+            .and_then(|()| self.0.dir.sync_all().map_err(Error::from));
+        drop(guard);
+        // Unlinked or not after an error, the next use rescans.
+        *state = match removed {
+            Ok(()) => state.map(|used| used.saturating_sub(size)),
+            Err(_) => scan(&self.0.dir, false).ok(),
+        };
+        drop(state);
+        removed.map(|()| Some(size))
+    }
+
     /// Open one private dedicated directory. Its parent must exist. The process lease
     /// excludes other writers/recovery. Remove only abandoned temporary files; retain
     /// every durable file until SQL reconciliation can prove it is unreferenced.

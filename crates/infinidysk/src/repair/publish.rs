@@ -278,6 +278,9 @@ impl Publisher {
                 .await
                 .context("repair references could not be published");
             // A lost COMMIT reply can still mean the repair is visible.
+            if !patches.is_empty() && !matches!(committed, Ok(false)) {
+                self.repairs.copy_wake.notify_one();
+            }
             if !matches!(committed, Ok(false)) && self.claim.is_some() {
                 *published = self.claim;
             }

@@ -1430,6 +1430,48 @@ async fn a_damaged_local_repair_falls_back_to_providers_and_reports_only_when_th
     }
 }
 
+#[tokio::test]
+async fn a_repair_storage_outage_serves_providers_and_never_fills_or_reports_a_hole() {
+    let corpus = Corpus::generate(1025, 12, ARTICLE_SIZE);
+    for provider_has_it in [true, false] {
+        let served = corpus
+            .articles
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| (provider_has_it || i != MISSING).then_some(a.clone()));
+        let server = LoopbackServer::start(served).await.unwrap();
+        let (client, layout) = setup(&corpus, &server);
+        let repaired = corpus.articles[MISSING].message_id.clone();
+        client.set_repairs(Box::new(move |id| {
+            if !matches!(id, infinidysk_nntp::RepairKey::Article(id) if id == repaired) {
+                return None;
+            }
+            Some(Box::pin(async {
+                Err(infinidysk_nntp::Error::RepairUnavailable)
+            }))
+        }));
+        // A known hole would normally play as filler without asking anyone.
+        let gaps = Arc::new(Gaps::default());
+        gaps.refresh([MISSING].into_iter().collect(), true);
+        let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&reported);
+        let mut reader = SegmentReader::new(client, layout, 3)
+            .with_gaps(gaps)
+            .with_report(Arc::new(move |index, _| seen.lock().unwrap().push(index)));
+        let mut bytes = Vec::new();
+        let result = reader.read_to_end(&mut bytes).await;
+        if provider_has_it {
+            result.unwrap();
+            assert_eq!(bytes, corpus.data, "the provider's copy serves the article");
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.to_string(), "repair storage is unavailable");
+            assert_eq!(bytes, &corpus.data[..MISSING * ARTICLE_SIZE], "no filler");
+        }
+        assert!(reported.lock().unwrap().is_empty(), "no hole is reported");
+    }
+}
+
 /// A body to keep in a cache, posted at `offset` and announcing its own length.
 fn kept(offset: u64, data: bytes::Bytes) -> infinidysk_nntp::Body {
     infinidysk_nntp::Body {

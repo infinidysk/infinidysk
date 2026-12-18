@@ -241,14 +241,25 @@ fn restart(admin: &Admin) {
     admin.cancel.cancel();
 }
 
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct RestoreQuery {
+    /// Restore repair files beyond the normal repair storage size
+    /// (`repair_quota_bytes`). Without it such a restore fails with 409.
+    #[serde(default)]
+    expand_repairs: bool,
+}
+
 /// Copies and checks a backup, then restarts into it.
 #[utoipa::path(post, path = "/api/v1/backups/{name}/restore", tag = "backups",
-    params(("name" = String, Path)),
+    params(("name" = String, Path), RestoreQuery),
     responses((status = 202, body = AttemptId), (status = 404, body = ApiError),
-        (status = 409, body = ApiError)))]
+        (status = 409, body = ApiError,
+            description = "not enough space, more repairs than the normal storage without `expand_repairs`, or other backup work")))]
 pub async fn post_restore(
     State(admin): State<Arc<Admin>>,
     UrlPath(name): UrlPath<String>,
+    Query(query): Query<RestoreQuery>,
 ) -> Result<(StatusCode, Json<AttemptId>), Fail> {
     check_name(&name)?;
     let backups = &admin.backups;
@@ -273,20 +284,26 @@ pub async fn post_restore(
             "This backup was made by a newer infinidysk; update infinidysk first.".to_owned(),
         ));
     }
-    files::room(
-        infinidysk_stream::free_space(paths.dir()),
-        entry.size_bytes,
-        "The database folder",
-        "Delete the undo copy or free some space.",
-    )
-    .map_err(Fail::Conflict)?;
+    // An early answer from the manifest; staging measures the checked copy again.
+    let saved = entry.manifest.as_ref();
+    let need = files::RestoreNeed {
+        staged: entry.size_bytes,
+        repair_files: saved.and_then(|m| m.repair_files).unwrap_or(0),
+        repair_bytes: saved.and_then(|m| m.repair_bytes).unwrap_or(0),
+    };
+    let expand = query.expand_repairs;
+    backups
+        .restore_room(&paths, need, expand)
+        .map_err(Fail::Conflict)?;
     let (slot, cancel) = admin.maintenance.claim("Restoring: copying the backup")?;
     let id = Uuid::new_v4();
     backups.set_attempt(id, AttemptAction::Restore, AttemptState::Staging, None);
     let admin = Arc::clone(&admin);
     tokio::spawn(async move {
         let backups = &admin.backups;
-        let staged = backups.stage_restore(&dir, entry, id, &cancel).await;
+        let staged = backups
+            .stage_restore(&dir, entry, id, expand, &cancel)
+            .await;
         drop(slot);
         match staged {
             Ok(()) => {
