@@ -450,7 +450,11 @@ fn run(
                 |c| Ok(Arc::clone(c)),
             )?;
             // Room for every event, so the summary covers the whole read.
-            let traced = trace.then(|| Arc::new(Trace::new(scenario.articles * 16 + 64)));
+            let traced = trace.then(|| {
+                Arc::new(Trace::new(
+                    scenario.articles * scenario.viewers.max(1) * 16 + 64,
+                ))
+            });
             let cpu = usage::cpu();
             let mut timing = if scenario.viewers <= 1 {
                 let (_, timing) = read(
@@ -469,6 +473,7 @@ fn run(
                     Arc::clone(&client),
                     Arc::clone(layout),
                     scenario.viewers,
+                    traced.clone(),
                 )
                 .await?
             };
@@ -497,6 +502,7 @@ async fn read_concurrent(
     client: Arc<Client>,
     layout: Arc<Layout>,
     viewers: usize,
+    trace: Option<Arc<Trace>>,
 ) -> std::io::Result<Timing> {
     let start = Instant::now();
     let mut handles = Vec::with_capacity(viewers);
@@ -505,32 +511,43 @@ async fn read_concurrent(
         let layout = Arc::clone(&layout);
         let prefetch = scenario.prefetch();
         let prewarm = scenario.prewarm;
+        let trace = trace.clone();
         handles.push(tokio::spawn(async move {
-            let mut reader = SegmentReader::new(client, layout, prefetch).with_prewarm(prewarm);
+            let reader = SegmentReader::new(client, layout, prefetch).with_prewarm(prewarm);
+            let mut reader = match trace {
+                Some(trace) => reader.with_trace(trace),
+                None => reader,
+            };
             let mut buf = vec![0; READ_SIZE];
-            let mut total = 0_u64;
+            let mut chunks = Vec::new();
             loop {
                 let n = reader.read(&mut buf).await?;
                 if n == 0 {
                     break;
                 }
-                total += n as u64;
+                chunks.push((start.elapsed(), n as u64));
             }
-            Ok::<u64, std::io::Error>(total)
+            Ok::<Vec<(Duration, u64)>, std::io::Error>(chunks)
         }));
     }
-    let mut bytes = 0_u64;
+    let mut chunks = Vec::new();
     for handle in handles {
-        bytes += handle
+        let viewer_chunks = handle
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))??;
+        chunks.extend(viewer_chunks);
     }
     let wall = start.elapsed();
-    Ok(Timing {
-        wall_seconds: wall.as_secs_f64(),
-        throughput_mbps: bytes as f64 / wall.as_secs_f64() / 1e6,
-        ..Timing::default()
-    })
+    chunks.sort_by_key(|&(at, _)| at);
+    let mut total = 0_u64;
+    let points: Vec<(Duration, u64)> = chunks
+        .into_iter()
+        .map(|(at, n)| {
+            total += n;
+            (at, total)
+        })
+        .collect();
+    Ok(Timing::from_points(&points, wall))
 }
 
 fn client(
