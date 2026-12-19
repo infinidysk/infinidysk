@@ -15,25 +15,28 @@
 //! read is a false miss, every permit and connection lease is back, and a full pass
 //! succeeds once the network is repaired and the breaker cooldowns are over.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use infinidysk_core::trace::Outcome;
 use infinidysk_nntp::{
-    Client, Downloads, Endpoint, Error, Pool, PoolConfig, Provider, ProviderStats, TlsMode,
+    Client, Downloads, Endpoint, Error, Pool, PoolConfig, Provider, ProviderStats, Proxy, TlsMode,
     Workload,
 };
 use infinidysk_testkit::sim::{Dice, Published, ready, schedule};
-use infinidysk_testkit::{Corpus, LoopbackServer, sim};
+use infinidysk_testkit::{Corpus, LoopbackServer, SocksProxy, sim};
 use tokio::task::{JoinHandle, spawn_local};
 use tokio::time::{Instant, sleep, sleep_until};
 
 const PLAYER: &str = "player";
 const PRIMARY: &str = "primary";
 const BACKUP: &str = "backup";
+/// The SOCKS5 proxy, in scenarios that go through one.
+const PROXY: &str = "proxy";
 /// In cascade order: priority 0, then 1.
 const PROVIDERS: [&str; 2] = [PRIMARY, BACKUP];
 
@@ -58,6 +61,28 @@ const PASS_BOUND: Duration = Duration::from_secs(60);
 /// Simulated time a scenario may take, its final checks included.
 const LIMIT: Duration = Duration::from_secs(600);
 
+/// How a scenario sets up the client.
+#[derive(Clone, Copy, Debug)]
+struct Setup {
+    /// Of the primary and the backup.
+    priorities: [u32; 2],
+    /// Endpoint timeout.
+    timeout: Duration,
+    idle_timeout: Duration,
+    pipeline_depth: usize,
+    /// Every provider connection goes through the proxy host.
+    proxied: bool,
+}
+
+/// The primary first, then the backup, both direct.
+const CASCADE: Setup = Setup {
+    priorities: [0, 1],
+    timeout: TIMEOUT,
+    idle_timeout: Duration::from_secs(30),
+    pipeline_depth: 4,
+    proxied: false,
+};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Read {
     Delivered,
@@ -77,41 +102,66 @@ struct Event {
 
 /// The player host's view of one simulation run.
 struct Run {
+    setup: Setup,
     client: Client,
+    /// Set when the setup is proxied.
+    proxy: Option<Rc<SocksProxy>>,
     downloads: Arc<Downloads>,
     corpus: Rc<Corpus>,
     started: Instant,
     log: RefCell<Vec<Event>>,
 }
 
-type Servers = [Published<LoopbackServer>; 2];
+/// The hosts a scenario's player talks to.
+struct Hosts {
+    servers: [Published<LoopbackServer>; 2],
+    proxy: Option<Published<SocksProxy>>,
+}
 
-/// A simulation with both providers running; the scenario registers the player.
+/// A simulation with both providers running, and the proxy if the setup has one; the
+/// scenario registers the player.
 fn simulation(
     seed: u64,
     duration: Duration,
     corpus: &Rc<Corpus>,
-) -> (turmoil::Sim<'static>, Servers) {
+    setup: Setup,
+) -> (turmoil::Sim<'static>, Hosts) {
     let mut sim = sim::builder(seed, duration).build();
     let servers = PROVIDERS.map(|name| sim::provider(&mut sim, name, corpus));
-    (sim, servers)
+    let proxy = setup.proxied.then(|| {
+        let routes = PROVIDERS.map(|name| name).into_iter().zip(servers.clone());
+        sim::proxy(&mut sim, PROXY, &routes.collect::<Vec<_>>())
+    });
+    (sim, Hosts { servers, proxy })
 }
 
-/// Waits for both servers to listen, then builds the client on the player host.
-async fn start(servers: &Servers, corpus: Rc<Corpus>) -> Rc<Run> {
+/// Waits for every host to listen, then builds the client on the player host.
+async fn start(hosts: &Hosts, corpus: Rc<Corpus>, setup: Setup) -> Rc<Run> {
     let mut ports = Vec::new();
-    for server in servers {
+    for server in &hosts.servers {
         ports.push(ready(server).await.addr().port());
     }
+    let mut proxy = None;
+    let mut route = None;
+    if let Some(published) = &hosts.proxy {
+        let socks = ready(published).await;
+        let host = turmoil::lookup(PROXY).to_string();
+        route = Some(Arc::new(
+            Proxy::new(host, socks.addr().port(), None).unwrap(),
+        ));
+        proxy = Some(socks);
+    }
     let downloads = Downloads::new(PERMITS);
-    let providers = PROVIDERS.into_iter().zip(ports).zip(0..);
+    let providers = PROVIDERS.into_iter().zip(ports).zip(setup.priorities);
     let client = Client::new(providers.map(|((name, port), priority)| {
         let host = turmoil::lookup(name).to_string();
-        let endpoint = Endpoint::new(host, port, TlsMode::Plain, None, TIMEOUT).unwrap();
+        let endpoint = Endpoint::new(host, port, TlsMode::Plain, None, setup.timeout)
+            .unwrap()
+            .with_proxy(route.clone());
         let config = PoolConfig {
             max_connections: MAX_CONNECTIONS,
-            pipeline_depth: 4,
-            idle_timeout: Duration::from_secs(30),
+            pipeline_depth: setup.pipeline_depth,
+            idle_timeout: setup.idle_timeout,
             min_connections: 0,
         };
         Provider {
@@ -123,7 +173,9 @@ async fn start(servers: &Servers, corpus: Rc<Corpus>) -> Rc<Run> {
         }
     }));
     Rc::new(Run {
+        setup,
         client,
+        proxy,
         downloads,
         corpus,
         started: Instant::now(),
@@ -263,16 +315,22 @@ async fn wait_idle(run: &Run) {
     }
 }
 
-/// Repairs the network and checks the invariants every scenario shares. `outage` is
+/// Repairs the network and checks the invariants every scenario shares. `outages` are
 /// when reads may fail for want of any reachable provider.
-async fn settle(run: &Rc<Run>, outage: Option<std::ops::Range<Duration>>) {
+async fn settle(run: &Rc<Run>, outages: &[Range<Duration>]) {
     for provider in PROVIDERS {
         turmoil::repair(PLAYER, provider);
+        if run.setup.proxied {
+            turmoil::repair(PROXY, provider);
+        }
+    }
+    if run.setup.proxied {
+        turmoil::repair(PLAYER, PROXY);
     }
     wait_idle(run).await;
 
     // Liveness: once no breaker is cooling down, a full pass succeeds in bounded time.
-    let until = Instant::now() + MAX_COOLDOWN + TIMEOUT;
+    let until = Instant::now() + MAX_COOLDOWN + run.setup.timeout;
     while run
         .client
         .stats()
@@ -310,7 +368,7 @@ async fn settle(run: &Rc<Run>, outage: Option<std::ops::Range<Duration>>) {
         assert_ne!(event.read, Read::Wrong, "{event:?}");
         // Every article is on both providers, so a miss is always false.
         assert_ne!(event.read, Read::NotFound, "{event:?}");
-        let outage = outage.as_ref().is_some_and(|o| o.contains(&event.at));
+        let outage = outages.iter().any(|o| o.contains(&event.at));
         assert!(
             event.read == Read::Delivered || outage,
             "read failed outside an outage: {event:?}"
@@ -329,18 +387,38 @@ where
     F: FnOnce(Rc<Run>) -> Fut + 'static,
     Fut: Future<Output = ()> + 'static,
 {
+    simulate_with(CASCADE, seed, duration, scenario, |_| {})
+}
+
+/// [`simulate`] with another setup. `control` runs on the test thread after every step,
+/// for what only the simulation itself can change, such as a link's latency.
+fn simulate_with<F, Fut>(
+    setup: Setup,
+    seed: u64,
+    duration: Duration,
+    scenario: F,
+    mut control: impl FnMut(&turmoil::Sim<'static>),
+) -> Vec<Event>
+where
+    F: FnOnce(Rc<Run>) -> Fut + 'static,
+    Fut: Future<Output = ()> + 'static,
+{
     let corpus = corpus();
-    let (mut sim, servers) = simulation(seed, duration, &corpus);
+    let (mut sim, hosts) = simulation(seed, duration, &corpus, setup);
     let log = Rc::new(RefCell::new(Vec::new()));
     let out = Rc::clone(&log);
     sim.client(PLAYER, async move {
-        let run = start(&servers, corpus).await;
+        let run = start(&hosts, corpus, setup).await;
         scenario(Rc::clone(&run)).await;
         *out.borrow_mut() = run.log.take();
         Ok(())
     });
-    sim.run()
-        .unwrap_or_else(|error| panic!("seed {seed}: {error}"));
+    while !sim
+        .step()
+        .unwrap_or_else(|error| panic!("seed {seed}: {error}"))
+    {
+        control(&sim);
+    }
     log.take()
 }
 
@@ -373,7 +451,7 @@ fn a_partitioned_primary_falls_back_and_serves_again_after_repair() {
             );
             assert_eq!(run.stats(PRIMARY).open_for, None, "{}", run.describe());
             stop(playback).await;
-            settle(&run, None).await;
+            settle(&run, &[]).await;
         });
     }
 }
@@ -410,7 +488,7 @@ fn connections_that_stall_together_resume_or_fail_over_once() {
                 .map(|(_, attempts)| attempts)
                 .sum();
             assert_eq!(not_retrieved, 0, "{stream:?}");
-            settle(&run, None).await;
+            settle(&run, &[]).await;
         });
         // b: one batch stalls past the reply timeout; the backup takes over.
         simulate(seed, LIMIT, |run| async move {
@@ -428,7 +506,7 @@ fn connections_that_stall_together_resume_or_fail_over_once() {
             assert!(run.served(BACKUP) > 0, "{}", run.describe());
             // The timeouts of one instant are one failure, not a trip.
             assert_eq!(run.stats(PRIMARY).trips, 0, "{}", run.describe());
-            settle(&run, None).await;
+            settle(&run, &[]).await;
         });
     }
 }
@@ -456,7 +534,7 @@ async fn faults(run: Rc<Run>, seed: u64) {
     }
     sleep_until(run.started + FAULT_RUN).await;
     stop(playback).await;
-    settle(&run, None).await;
+    settle(&run, &[]).await;
 }
 
 #[test]
@@ -503,7 +581,318 @@ fn losing_every_provider_is_never_a_missing_article() {
             sleep(Duration::from_secs(10)).await;
             stop(playback).await;
             assert!(run.reads_since(back).len() > 1, "{}", run.describe());
-            settle(&run, Some(cut..back)).await;
+            settle(&run, &[cut..back]).await;
         });
+    }
+}
+
+/// The breaker counters that must stay clear while only the proxy fails.
+fn blamed(run: &Run) -> Option<String> {
+    run.client
+        .stats()
+        .iter()
+        .find(|s| s.trips != 0 || s.connect_failures != 0 || s.open_for.is_some())
+        .map(|_| run.describe())
+}
+
+/// Reads in flight when a link breaks end within two reply timeouts: one on the provider
+/// that had them, one on the peer it fails over to.
+const RECOVERY: Duration = Duration::from_secs(11);
+/// A read sent into the partition just before the repair waits out its reply timeout,
+/// then a new connection waits the flat 1 s dial pause at most once. A breaker cooldown
+/// would take 60 s.
+const BACK_WITHIN: Duration = Duration::from_secs(7);
+
+#[test]
+fn a_flapping_proxy_is_never_blamed_on_a_provider() {
+    let setup = Setup {
+        priorities: [0, 0],
+        idle_timeout: LIMIT,
+        proxied: true,
+        ..CASCADE
+    };
+    for seed in [1, 2, 3, 4] {
+        simulate_with(
+            setup,
+            seed,
+            LIMIT,
+            move |run| async move {
+                let mut dice = Dice(seed);
+                run.client.prewarm(2 * MAX_CONNECTIONS).await;
+                // Checks the counters every 100 ms, so a blame that heals still shows.
+                let watch = spawn_local({
+                    let run = Rc::clone(&run);
+                    async move {
+                        loop {
+                            if let Some(blame) = blamed(&run) {
+                                return blame;
+                            }
+                            sleep(Duration::from_millis(100)).await;
+                        }
+                    }
+                });
+                let playback = keep_playing(&run, 0);
+                let mut outages = Vec::new();
+                let mut next = Duration::from_secs(5);
+                for _ in 0..3 {
+                    sleep_until(run.started + next).await;
+                    // A partition during a dial's tunnel, greeting or login is the
+                    // provider's fault, so the proxy only fails between dials.
+                    while run.client.stats().iter().any(|s| s.connecting > 0) {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                    let cut = run.started.elapsed();
+                    turmoil::partition(PLAYER, PROXY);
+                    sleep(dice.between(Duration::from_secs(3), Duration::from_secs(8))).await;
+                    turmoil::repair(PLAYER, PROXY);
+                    let repaired = run.started.elapsed();
+                    outages.push(cut..repaired + RECOVERY);
+                    let until = Instant::now() + BACK_WITHIN;
+                    while !run
+                        .reads_since(repaired)
+                        .iter()
+                        .any(|e| e.read == Read::Delivered)
+                    {
+                        assert!(
+                            Instant::now() < until,
+                            "seed {seed}: nothing delivered {BACK_WITHIN:?} after the repair: {}",
+                            run.describe()
+                        );
+                        sleep(Duration::from_millis(50)).await;
+                    }
+                    next = repaired + Duration::from_secs(10);
+                }
+                sleep_until(run.started + next).await;
+                stop(playback).await;
+                assert!(
+                    !watch.is_finished(),
+                    "seed {seed}: {}",
+                    watch.await.unwrap()
+                );
+                watch.abort();
+                let connects = run.proxy.as_ref().unwrap().connects();
+                for provider in PROVIDERS {
+                    assert!(
+                        connects
+                            .iter()
+                            .any(|c| c.starts_with(&format!("{}:", turmoil::lookup(provider)))),
+                        "seed {seed}: no CONNECT for {provider}: {connects:?}"
+                    );
+                }
+                settle(&run, &outages).await;
+                assert_eq!(blamed(&run), None, "seed {seed}");
+            },
+            |_| {},
+        );
+    }
+}
+
+#[test]
+fn a_provider_the_proxy_cannot_reach_falls_back() {
+    let setup = Setup {
+        proxied: true,
+        ..CASCADE
+    };
+    for seed in [1, 2, 3, 4] {
+        simulate_with(
+            setup,
+            seed,
+            LIMIT,
+            |run| async move {
+                let playback = keep_playing(&run, 0);
+                sleep(Duration::from_secs(5)).await;
+                let cut = run.started.elapsed();
+                let backup_before = run.served(BACKUP);
+                turmoil::partition(PROXY, PRIMARY);
+                sleep(Duration::from_secs(15)).await;
+                assert!(
+                    run.served(BACKUP) > backup_before,
+                    "the backup served nothing during the outage: {}",
+                    run.describe()
+                );
+                assert!(run.stats(PRIMARY).trips > 0, "{}", run.describe());
+                turmoil::repair(PROXY, PRIMARY);
+
+                // Past the cooldown of a breaker opened during the outage, and a probe.
+                sleep_until(run.started + cut + COOLDOWN + Duration::from_secs(15)).await;
+                let primary_after_cooldown = run.served(PRIMARY);
+                sleep(Duration::from_secs(10)).await;
+                assert!(
+                    run.served(PRIMARY) > primary_after_cooldown,
+                    "the primary did not serve again: {}",
+                    run.describe()
+                );
+                assert_eq!(run.stats(PRIMARY).open_for, None, "{}", run.describe());
+                stop(playback).await;
+                settle(&run, &[]).await;
+            },
+            |_| {},
+        );
+    }
+}
+
+/// Every message on a slow link takes this long one way, so a reply comes 5 s after
+/// its request: a stall even when it is delivered.
+const SLOW_LINK: Duration = Duration::from_millis(2500);
+/// The link speed after the slow period.
+const FAST_LINK: Duration = Duration::from_millis(10);
+/// Stalls that demote a provider for playback, and how long the first demotion lasts.
+const DEMOTE_STALLS: usize = 3;
+const DEMOTION: Duration = Duration::from_secs(30);
+/// The shortest window in which a demoted provider must serve no playback.
+const DEMOTED_WINDOW: Duration = Duration::from_secs(10);
+
+#[test]
+fn a_slow_provider_is_demoted_and_probed_back() {
+    let setup = Setup {
+        priorities: [0, 0],
+        // The reply timeout is then 10 s, above a slow link's 5 s.
+        timeout: Duration::from_secs(30),
+        idle_timeout: LIMIT,
+        // A deeper pipeline answers the requests behind a stalled head promptly, and
+        // four prompt replies take a counted stall away.
+        pipeline_depth: 1,
+        proxied: false,
+    };
+    for seed in [1, 2, 3, 4] {
+        // The player asks the test thread for a link latency.
+        let latency: Rc<Cell<Option<Duration>>> = Rc::default();
+        let ask = Rc::clone(&latency);
+        simulate_with(
+            setup,
+            seed,
+            LIMIT,
+            move |run| async move {
+                run.client.prewarm(2 * MAX_CONNECTIONS).await;
+                ask.set(Some(SLOW_LINK));
+                sleep(Duration::from_millis(100)).await;
+                // Each burst fills both providers' connections, so the slow one has
+                // requests in every slow period; its replies come back as one wave.
+                let mut waves = 0;
+                let mut last_wave = None;
+                let mut position = 0;
+                while waves < DEMOTE_STALLS {
+                    let before = run.served(PRIMARY);
+                    let burst: Vec<_> = (0..2 * MAX_CONNECTIONS)
+                        .map(|i| spawn_local(read(Rc::clone(&run), position + i)))
+                        .collect();
+                    position += burst.len();
+                    for read in burst {
+                        let event = read.await.unwrap();
+                        run.log.borrow_mut().push(event);
+                    }
+                    assert!(
+                        run.served(PRIMARY) > before,
+                        "seed {seed}: the slow primary got no request: {}",
+                        run.describe()
+                    );
+                    waves += 1;
+                    last_wave = Some(run.started.elapsed());
+                }
+                // The third wave started the cooldown; a slow probe would double it.
+                ask.set(Some(FAST_LINK));
+                let demoted_at = last_wave.unwrap();
+                while run.stats(PRIMARY).busy > 0 {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                let from = run.started.elapsed();
+                let primary_before = run.served(PRIMARY);
+                let backup_before = run.served(BACKUP);
+                let playback = keep_playing(&run, position);
+                // Ends a second before the cooldown, which started at the third wave or before.
+                let window_end = (demoted_at + DEMOTION)
+                    .saturating_sub(Duration::from_secs(1))
+                    .min(from + Duration::from_secs(15));
+                assert!(
+                    window_end >= from + DEMOTED_WINDOW,
+                    "seed {seed}: the demoted window is only {:?}",
+                    window_end.saturating_sub(from)
+                );
+                sleep_until(run.started + window_end).await;
+                assert_eq!(
+                    run.served(PRIMARY),
+                    primary_before,
+                    "seed {seed}: the demoted primary served playback: {}",
+                    run.describe()
+                );
+                assert!(run.served(BACKUP) > backup_before, "{}", run.describe());
+
+                // After the cooldown one probe finds the link fast again.
+                sleep_until(run.started + demoted_at + DEMOTION + Duration::from_secs(10)).await;
+                let primary_after_cooldown = run.served(PRIMARY);
+                sleep(Duration::from_secs(10)).await;
+                assert!(
+                    run.served(PRIMARY) > primary_after_cooldown,
+                    "seed {seed}: the primary did not serve again: {}",
+                    run.describe()
+                );
+                stop(playback).await;
+                for provider in PROVIDERS {
+                    assert_eq!(run.stats(provider).trips, 0, "{}", run.describe());
+                }
+                settle(&run, &[]).await;
+            },
+            move |sim| {
+                if let Some(value) = latency.take() {
+                    sim.set_link_latency(PLAYER, PRIMARY, value);
+                }
+            },
+        );
+    }
+}
+
+/// A dropped read whose provider stays silent is cut after 2 s of silence.
+const DRAIN_CUT: Duration = Duration::from_secs(2);
+
+#[test]
+fn a_seek_away_from_a_silent_provider_frees_its_permits_early() {
+    let setup = Setup {
+        // The reply timeout is then 10 s, far above the drain cut.
+        timeout: Duration::from_secs(30),
+        ..CASCADE
+    };
+    for seed in [1, 2, 3, 4] {
+        simulate_with(
+            setup,
+            seed,
+            LIMIT,
+            move |run| async move {
+                run.client.prewarm(MAX_CONNECTIONS).await;
+                turmoil::hold(PLAYER, PRIMARY);
+                let mut batch = Window::default();
+                for segment in 0..WINDOW {
+                    batch
+                        .0
+                        .push_back(spawn_local(read(Rc::clone(&run), segment)));
+                }
+                sleep(Duration::from_millis(500)).await;
+                assert!(run.stats(PRIMARY).busy > 0, "{}", run.describe());
+                drop(batch);
+                let dropped = Instant::now();
+                let bound = DRAIN_CUT + Duration::from_millis(1500);
+                while !run.is_idle() {
+                    assert!(
+                        dropped.elapsed() < bound,
+                        "seed {seed}: not idle {bound:?} after the seek: {}",
+                        run.describe()
+                    );
+                    sleep(Duration::from_millis(10)).await;
+                }
+                let primary = run.stats(PRIMARY);
+                assert_eq!(primary.trips, 0, "{}", run.describe());
+                let stream = &primary.workloads[Workload::Stream as usize];
+                assert_eq!(stream.failed, 0, "{stream:?}");
+                let not_retrieved: u64 = Outcome::ALL
+                    .iter()
+                    .zip(&stream.attempts)
+                    .filter(|(outcome, _)| matches!(outcome, Outcome::NotRetrieved(_)))
+                    .map(|(_, attempts)| attempts)
+                    .sum();
+                assert_eq!(not_retrieved, 0, "{stream:?}");
+                turmoil::release(PLAYER, PRIMARY);
+                settle(&run, &[]).await;
+            },
+            |_| {},
+        );
     }
 }
