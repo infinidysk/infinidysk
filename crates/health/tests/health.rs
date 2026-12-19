@@ -544,6 +544,14 @@ async fn import_at(
     name: &str,
     percent: u8,
 ) -> (Db, Item, JobId) {
+    let (db, queue) = checking_queue(server, percent).await;
+    let (item, job) = import_through(&queue, &db, articles, len, name).await;
+    (db, item, job)
+}
+
+/// A queue on a fresh database, sampling `percent` and running the first health check of
+/// a 100 % import.
+async fn checking_queue(server: &LoopbackServer, percent: u8) -> (Db, Queue) {
     let path = std::env::temp_dir().join(format!("infinidysk-health-{}.sqlite", ItemId::new()));
     let db = Db::connect(&format!("sqlite:{}", path.display()))
         .await
@@ -551,6 +559,17 @@ async fn import_at(
     let queue = Queue::new(db.clone(), client(server));
     queue.set_verifier(Arc::new(FirstCheck));
     queue.update_rules(|r| r.check_percent = percent);
+    (db, queue)
+}
+
+/// Imports `articles` of file `name` through `queue` as `/content/tv/job/job.<ext>`.
+async fn import_through(
+    queue: &Queue,
+    db: &Db,
+    articles: &[Article],
+    len: usize,
+    name: &str,
+) -> (Item, JobId) {
     let job = Submission {
         file_name: "job.nzb",
         category: "tv",
@@ -568,7 +587,7 @@ async fn import_at(
         .await
         .unwrap()
         .unwrap();
-    (db, item, job)
+    (item, job)
 }
 
 #[tokio::test]
@@ -598,6 +617,24 @@ async fn a_full_import_is_the_first_health_check() {
             .requested_at
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn a_name_matched_import_is_the_first_health_check() {
+    let (articles, len) = mkv("name-matched");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, queue) = checking_queue(&server, 5).await;
+    db.reject_release("job", &["replaced-0@loopback"], 0, i64::MAX)
+        .await
+        .unwrap();
+    let (item, _) = import_through(&queue, &db, &articles, len, "a.mkv").await;
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(
+        status.state,
+        HealthState::Healthy,
+        "the name forced a full check"
+    );
+    assert!(status.last_check.is_some());
 }
 
 /// A running [`sonarr`], as the only Arr instance.

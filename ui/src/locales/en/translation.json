@@ -812,11 +812,11 @@
       "title": "Library cleanup on hold"
     },
     "rejected": {
-      "description": "Health asked an Arr to replace these. An NZB with the same name or the same articles fails to import until the block expires, so the Arr picks a different release.",
       "expires": "Expires",
       "rejected": "Rejected",
       "release": "Release",
       "shown": "{{shown, number}} of {{total, number}}",
+      "summary": "Health asked an Arr to replace these releases. Until the block expires, the queue rejects an NZB if a file’s first article ID matches a remembered ID. If only the name matches, the queue checks every article for availability.",
       "title": "Rejected releases"
     },
     "repair": {

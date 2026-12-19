@@ -173,7 +173,10 @@ struct InspectFailure {
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 enum InspectFailureKind {
-    /// The release was recently replaced because its articles are missing.
+    /// A single file's first article id matches an id health remembers for a release it
+    /// recently replaced. Other article positions are not compared. A match on the name
+    /// alone is not a failure here: the import runs the full availability check, the
+    /// inspection does not.
     Rejected,
     /// Providers could not answer; an import would retry later.
     ProvidersUnavailable,

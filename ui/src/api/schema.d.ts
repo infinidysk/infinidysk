@@ -5297,8 +5297,10 @@ export interface components {
             used_bytes: number;
         };
         /**
-         * @description A release health asked an Arr to replace. NZBs with its name or any of its articles
-         *     fail to import until it expires.
+         * @description A release health asked an Arr to replace. Until it expires, an NZB fails to import if
+         *     a single file's first article id matches one of its remembered ids; other article
+         *     positions are not compared. An NZB matching only its name imports with a full 100%
+         *     availability check of the files it keeps, never during an inspection.
          */
         RejectedRelease: {
             /**
