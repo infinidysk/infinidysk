@@ -78,13 +78,15 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          # The commands without their `replay: ` marker, so each line can be pasted.
+          commands=$(grep '^replay: ' sim.log | sed 's/^replay: //' || true)
           {
             echo "## Failing simulation seeds"
             echo
             echo "Commit \`$SHA\`. Run each command from a checkout of that commit:"
             echo
             echo '```text'
-            grep '^replay:' sim.log || echo "no replay line: see the sim-log artifact"
+            echo "${commands:-no replay line: see the sim-log artifact}"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - if: failure()
