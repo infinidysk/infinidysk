@@ -264,7 +264,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             Some((cached, corpus, layout)) if *cached == key => (corpus, layout),
             _ => {
                 let (corpus, layout) = generate(scenario);
-                let (_, corpus, layout) = shape.insert((key, corpus, layout));
+                let (_, corpus, layout) = shape.insert((key, Arc::new(corpus), layout));
                 (&*corpus, &*layout)
             }
         };
@@ -419,7 +419,7 @@ fn run(
     server_rt: &Runtime,
     client_rt: &Runtime,
     primary: &PrimaryHooks,
-    corpus: &Corpus,
+    corpus: &Arc<Corpus>,
     layout: &Arc<Layout>,
     trace: bool,
 ) -> Result<Outcome, Box<dyn Error>> {
@@ -433,13 +433,13 @@ fn run(
     };
     let port = server.addr().port();
     client_rt.block_on(async {
-        // Warmup doubles as the correctness run.
+        // Warmup doubles as the initial correctness run.
         let warm = client(scenario, port, primary, client_rt)?;
-        let (data, _) = read(
+        let (actual_bytes, mut data_match, _) = read_checked(
             scenario,
             Arc::clone(&warm),
             Arc::clone(layout),
-            true,
+            &corpus.data,
             true,
             None,
         )
@@ -454,25 +454,27 @@ fn run(
                 || client(scenario, port, primary, client_rt),
                 |c| Ok(Arc::clone(c)),
             )?;
+            let mig_before = client.io_runtime_stats().map_or(0, |s| s.migrations);
             let cpu = usage::cpu();
-            let (mut timing, rep_traces) = if scenario.viewers <= 1 {
+            let (matched, mut timing, rep_traces) = if scenario.viewers <= 1 {
                 // Room for every event, so the summary covers the whole read.
                 let traced = trace.then(|| Arc::new(Trace::new(scenario.articles * 16 + 64)));
-                let (_, timing) = read(
+                let (_, matched, timing) = read_checked(
                     scenario,
                     Arc::clone(&client),
                     Arc::clone(layout),
+                    &corpus.data,
                     scenario.prewarm,
-                    false,
                     traced.clone(),
                 )
                 .await?;
-                (timing, traced.into_iter().map(|t| t.summary()).collect())
+                (matched, timing, traced.into_iter().collect())
             } else {
                 read_concurrent(
                     scenario,
                     Arc::clone(&client),
                     Arc::clone(layout),
+                    Arc::clone(corpus),
                     scenario.viewers,
                     trace,
                 )
@@ -480,15 +482,19 @@ fn run(
             };
             let delivered_bytes = corpus.data.len() * scenario.viewers.max(1);
             timing.cpu_ms_per_mb = usage::cpu_ms_since(cpu) / (delivered_bytes as f64 / 1e6);
+            data_match &= matched;
             total.add(&timing);
-            io_stats = client.io_runtime_stats();
-            traces = rep_traces;
+            io_stats = client.io_runtime_stats().map(|mut s| {
+                s.migrations = s.migrations.saturating_sub(mig_before);
+                s
+            });
+            traces = rep_traces.into_iter().map(|t| t.summary()).collect();
         }
         total.divide(REPETITIONS);
         Ok::<_, Box<dyn Error>>(Outcome {
             expected_bytes: corpus.data.len(),
-            actual_bytes: data.len(),
-            data_match: data == corpus.data,
+            actual_bytes,
+            data_match,
             body_commands: (server.body_commands() - bodies_before) / REPETITIONS as usize,
             timing: total,
             max_rss_bytes: usage::max_rss_bytes(),
@@ -502,14 +508,16 @@ async fn read_concurrent(
     scenario: &Scenario,
     client: Arc<Client>,
     layout: Arc<Layout>,
+    corpus: Arc<Corpus>,
     viewers: usize,
     trace: bool,
-) -> std::io::Result<(Timing, Vec<Summary>)> {
+) -> std::io::Result<(bool, Timing, Vec<Arc<Trace>>)> {
     let start = Instant::now();
     let mut handles = Vec::with_capacity(viewers);
     for _ in 0..viewers {
         let client = Arc::clone(&client);
         let layout = Arc::clone(&layout);
+        let corpus = Arc::clone(&corpus);
         let prefetch = scenario.prefetch();
         let prewarm = scenario.prewarm;
         // Each viewer gets its own Trace so `(segment, hedge)` keys never collide across viewers.
@@ -522,26 +530,38 @@ async fn read_concurrent(
             };
             let mut buf = vec![0; READ_SIZE];
             let mut chunks = Vec::new();
+            let (mut offset, mut matched) = (0_usize, true);
             loop {
                 let n = reader.read(&mut buf).await?;
                 if n == 0 {
                     break;
                 }
+                let end = offset.saturating_add(n);
+                if corpus.data.get(offset..end) != Some(&buf[..n]) {
+                    matched = false;
+                }
+                offset = end;
                 chunks.push((start.elapsed(), n as u64));
             }
-            let summary = viewer_trace.map(|t| t.summary());
-            Ok::<(Vec<(Duration, u64)>, Option<Summary>), std::io::Error>((chunks, summary))
+            matched &= offset == corpus.data.len();
+            Ok::<(bool, Vec<(Duration, u64)>, Option<Arc<Trace>>), std::io::Error>((
+                matched,
+                chunks,
+                viewer_trace,
+            ))
         }));
     }
     let mut chunks = Vec::new();
-    let mut summaries = Vec::new();
+    let mut traces = Vec::new();
+    let mut all_matched = true;
     for handle in handles {
-        let (viewer_chunks, summary) = handle
+        let (matched, viewer_chunks, viewer_trace) = handle
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))??;
+        all_matched &= matched;
         chunks.extend(viewer_chunks);
-        if let Some(summary) = summary {
-            summaries.push(summary);
+        if let Some(viewer_trace) = viewer_trace {
+            traces.push(viewer_trace);
         }
     }
     let wall = start.elapsed();
@@ -554,7 +574,7 @@ async fn read_concurrent(
             (at, total)
         })
         .collect();
-    Ok((Timing::from_points(&points, wall), summaries))
+    Ok((all_matched, Timing::from_points(&points, wall), traces))
 }
 
 fn client(
@@ -639,6 +659,44 @@ async fn read(
         }
     }
     Ok((kept, Timing::from_points(&points, start.elapsed())))
+}
+
+/// Reads the whole file in player-sized chunks, checking every chunk against `expected`.
+#[allow(clippy::significant_drop_tightening)] // False positive: the reader is used until EOF.
+async fn read_checked(
+    scenario: &Scenario,
+    client: Arc<Client>,
+    layout: Arc<Layout>,
+    expected: &[u8],
+    prewarm: bool,
+    trace: Option<Arc<Trace>>,
+) -> std::io::Result<(usize, bool, Timing)> {
+    let start = Instant::now();
+    let reader = SegmentReader::new(client, layout, scenario.prefetch()).with_prewarm(prewarm);
+    let mut reader = match trace {
+        Some(trace) => reader.with_trace(trace),
+        None => reader,
+    };
+    let mut buf = vec![0; READ_SIZE];
+    let (mut points, mut offset, mut matched) = (Vec::new(), 0_usize, true);
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let end = offset.saturating_add(n);
+        if expected.get(offset..end) != Some(&buf[..n]) {
+            matched = false;
+        }
+        offset = end;
+        points.push((start.elapsed(), offset as u64));
+    }
+    matched &= offset == expected.len();
+    Ok((
+        offset,
+        matched,
+        Timing::from_points(&points, start.elapsed()),
+    ))
 }
 
 #[derive(Default, Clone, Copy)]
