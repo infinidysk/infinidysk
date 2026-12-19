@@ -119,7 +119,7 @@ impl PrimaryHooks {
 
     /// Call from [`tokio::runtime::Builder::on_thread_unpark`].
     pub fn on_unpark(&self) {
-        self.metrics.on_unpark();
+        self.metrics.on_unpark(self.window_ns);
     }
 }
 
@@ -480,7 +480,7 @@ impl Shard {
                         park_metrics.on_park(window_ns);
                     })
                     .on_thread_unpark(move || {
-                        unpark_metrics.on_unpark();
+                        unpark_metrics.on_unpark(window_ns);
                     })
                     .build();
                 let rt = match built {
@@ -689,21 +689,37 @@ impl ShardMetrics {
         self.window_seq.fetch_add(1, Ordering::Release);
     }
 
-    fn on_unpark(&self) {
+    fn on_unpark(&self, window_ns: u64) {
         let now = self.now_ns();
         self.window_seq.fetch_add(1, Ordering::AcqRel);
         fence(Ordering::Release);
+        let start = self.window_start_ns.load(Ordering::Relaxed);
+        let elapsed = now.saturating_sub(start);
+        if elapsed >= window_ns {
+            let pct = if elapsed >= window_ns.saturating_mul(2) {
+                0
+            } else {
+                let busy = self.window_busy_ns.load(Ordering::Relaxed);
+                u8::try_from((busy.saturating_mul(100) / elapsed.max(1)).min(100)).unwrap_or(100)
+            };
+            self.last_busy_pct.store(pct, Ordering::Relaxed);
+            self.window_busy_ns.store(0, Ordering::Relaxed);
+            self.window_start_ns.store(now, Ordering::Relaxed);
+        }
         self.unparked_at_ns.store(now, Ordering::Relaxed);
         self.parked.store(false, Ordering::Relaxed);
         self.window_seq.fetch_add(1, Ordering::Release);
     }
 
     fn busy_pct(&self, window_ns: u64) -> u8 {
+        let now = self.now_ns();
+        if now < window_ns {
+            return 0;
+        }
         let seq1 = self.window_seq.load(Ordering::Acquire);
         if seq1 & 1 != 0 {
             return self.last_busy_pct.load(Ordering::Acquire);
         }
-        let now = self.now_ns();
         let start = self.window_start_ns.load(Ordering::Relaxed);
         let mut busy = self.window_busy_ns.load(Ordering::Relaxed);
         let parked = self.parked.load(Ordering::Relaxed);
@@ -877,7 +893,7 @@ mod tests {
     fn idle_shard_reports_zero_busy_and_does_not_mutate_window() {
         let metrics = ShardMetrics::new();
         let window_ns = u64::try_from(Duration::from_millis(20).as_nanos()).unwrap_or(u64::MAX);
-        metrics.on_unpark();
+        metrics.on_unpark(window_ns);
         metrics.on_park(window_ns);
         let seq_before = metrics.window_seq.load(Ordering::Acquire);
         let start_before = metrics.window_start_ns.load(Ordering::Acquire);
@@ -899,7 +915,7 @@ mod tests {
         let metrics = ShardMetrics::new();
         let window_ns = u64::try_from(Duration::from_millis(100).as_nanos()).unwrap_or(u64::MAX);
         // Saturate one full window so `last_busy_pct` rolls to ~100%.
-        metrics.on_unpark();
+        metrics.on_unpark(window_ns);
         let burn_until = Instant::now() + Duration::from_millis(110);
         while Instant::now() < burn_until {
             std::hint::spin_loop();
@@ -916,6 +932,39 @@ mod tests {
         assert!(
             decayed < 60,
             "expected idle partial window to decay below 60%, got {decayed}%"
+        );
+    }
+
+    #[test]
+    fn busy_pct_returns_zero_before_first_window_elapses() {
+        let metrics = ShardMetrics::new();
+        let window_ns = u64::try_from(Duration::from_millis(120).as_nanos()).unwrap_or(u64::MAX);
+        metrics.on_unpark(window_ns);
+        let burn_until = Instant::now() + Duration::from_millis(40);
+        while Instant::now() < burn_until {
+            std::hint::spin_loop();
+        }
+        assert_eq!(metrics.busy_pct(window_ns), 0);
+    }
+
+    #[test]
+    fn busy_pct_rolls_window_on_wake_after_long_park() {
+        let metrics = ShardMetrics::new();
+        let window_ns = u64::try_from(Duration::from_millis(30).as_nanos()).unwrap_or(u64::MAX);
+        // Stay parked across multiple windows before waking into sustained saturation.
+        let idle_until = Instant::now() + Duration::from_millis(90);
+        while Instant::now() < idle_until {
+            std::hint::spin_loop();
+        }
+        metrics.on_unpark(window_ns);
+        let burn_until = Instant::now() + Duration::from_millis(35);
+        while Instant::now() < burn_until {
+            std::hint::spin_loop();
+        }
+        let pct = metrics.busy_pct(window_ns);
+        assert!(
+            pct >= 90,
+            "expected wake after long park to report >= 90% after one busy window, got {pct}%"
         );
     }
 

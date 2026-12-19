@@ -3150,15 +3150,15 @@ impl Pool {
                         Connection::connect_staged_until(&endpoint, until, &cancel, setup).await;
                     (Some(ShardContext::new(&io, shard, lease)), result)
                 } else {
-                    let ctx = ShardContext::new(&io, Arc::clone(&shard), lease);
+                    let owned = OwnedDial {
+                        ctx: ShardContext::new(&io, Arc::clone(&shard), lease),
+                        slot,
+                    };
                     let dial_endpoint = endpoint.clone();
                     let dial_cancel = cancel.clone();
                     let task = AbortOnDrop(shard.handle().spawn(async move {
-                        // Declare `slot` before `ctx` and the connect future so caller
-                        // cancellation drops the socket and shard lease before releasing `slot`.
-                        let slot = slot;
-                        let ctx = ctx;
-                        let setup = slot
+                        let setup = owned
+                            .slot
                             .meter
                             .as_ref()
                             .map(|(meter, uncapped)| (meter, *uncapped));
@@ -3169,15 +3169,15 @@ impl Pool {
                             setup,
                         )
                         .await;
-                        // Tuple fields drop left-to-right, so if the caller abandons the
-                        // completed JoinHandle, `result` (Connection) and `ctx` (ShardLease)
-                        // drop before `slot` releases pool occupancy.
-                        (result, ctx, slot)
+                        // Tuple fields drop left-to-right and `OwnedDial` drops `ctx` before
+                        // `slot`, so an abandoned JoinHandle or unpolled task always tears
+                        // down `Connection` and `ShardLease` before releasing `Slot`.
+                        (result, owned)
                     }));
                     match task.await {
-                        Ok((result, ctx, returned_slot)) => {
-                            slot = returned_slot;
-                            (Some(ctx), result)
+                        Ok((result, owned)) => {
+                            slot = owned.slot;
+                            (Some(owned.ctx), result)
                         }
                         Err(_) => return Err(Failure::Request(Error::Closed)),
                     }
@@ -3451,12 +3451,17 @@ impl Pool {
                     drop(slot);
                 } else {
                     let shard_handle = ctx.shard.handle().clone();
+                    let mut owned = OwnedQuit {
+                        conn: Some(conn),
+                        ctx: Some(ctx),
+                        _slot: slot,
+                    };
                     let handle = AbortOnDrop(shard_handle.spawn(async move {
-                        // Keep `slot` declared before `ctx` and `conn.quit()` so cancellation
-                        // tears down the socket and shard lease before releasing the slot.
-                        let _slot = slot;
-                        let _ctx = ctx;
-                        conn.quit().await;
+                        if let Some(conn) = owned.conn.take() {
+                            conn.quit().await;
+                        }
+                        owned.ctx.take();
+                        drop(owned);
                     }));
                     let _ = handle.await;
                 }
@@ -3964,6 +3969,25 @@ pub(crate) async fn join_all<F: Future>(futures: impl IntoIterator<Item = F>) {
 
 /// Aborts the spawned task if dropped before completion (e.g. a cancelled connect).
 struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+/// Single ordered teardown owner for a cross-shard dial task.
+///
+/// Capturing one struct (instead of separate variables) guarantees `ctx` drops before
+/// `slot` even if the task is dropped before its first poll.
+struct OwnedDial {
+    ctx: ShardContext,
+    slot: Slot,
+}
+
+/// Single ordered teardown owner for a cross-shard shutdown `QUIT` task.
+///
+/// Field declaration order guarantees `conn` and `ctx` drop before `_slot` both before
+/// the first poll and if cancelled mid-`quit`.
+struct OwnedQuit {
+    conn: Option<Connection>,
+    ctx: Option<ShardContext>,
+    _slot: Slot,
+}
 
 impl<T> Future for AbortOnDrop<T> {
     type Output = Result<T, tokio::task::JoinError>;
@@ -4525,6 +4549,14 @@ async fn run_loop(mut state: WorkerRun) {
                             return;
                         }
                         // A warm connection waits on, silent like a downloader's.
+                        if let Some(ctx) = state.shard.as_mut()
+                            && let Some((target, target_lease)) = ctx.maybe_rebalance()
+                        {
+                            match try_migrate(state, target, target_lease) {
+                                Some(stayed) => state = stayed,
+                                None => return,
+                            }
+                        }
                         continue;
                     }
                 }
