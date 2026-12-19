@@ -111,6 +111,8 @@ jobs:
         with:
           name: digest-${{ strategy.job-index }}
           path: digest-${{ strategy.job-index }}
+          # Without the file the image would be published for one platform only.
+          if-no-files-found: error
           retention-days: 1
 
   image-manifest:
