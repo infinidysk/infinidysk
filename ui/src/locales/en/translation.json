@@ -262,7 +262,8 @@
         "check": "Check that the import finished without errors.",
         "load": "Load the dump into a new, empty database.",
         "place": "Put that database and the matching repair directory back in place.",
-        "start": "Restart infinidysk."
+        "start": "Start infinidysk again.",
+        "stop": "Stop infinidysk."
       },
       "restore_title": "Restore",
       "title": "Back up PostgreSQL by hand"

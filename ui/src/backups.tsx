@@ -461,6 +461,7 @@ function PostgresBackups() {
         <div className="space-y-1">
           <h4 className="font-medium">{t("backups.postgres.restore_title")}</h4>
           <ol className="list-decimal space-y-1 pl-5">
+            <li>{t("backups.postgres.restore.stop")}</li>
             <li>{t("backups.postgres.restore.load")}</li>
             <li>{t("backups.postgres.restore.check")}</li>
             <li>{t("backups.postgres.restore.place")}</li>
