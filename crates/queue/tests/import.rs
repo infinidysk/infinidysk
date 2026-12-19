@@ -3429,7 +3429,7 @@ async fn an_inspection_of_a_rejected_release_fetches_nothing() {
 
 /// The failure of an NZB sharing articles with a release health replaced.
 const REJECTED: &str =
-    "Rejected: this NZB has the same articles as a release that health recently replaced.";
+    "Rejected: this NZB shares an article with a release that health recently replaced.";
 /// Parts of the clips below: enough that the default sample probes fewer than all.
 const PARTS: usize = 50;
 /// A part outside the default sample of [`PARTS`] parts.
@@ -3494,7 +3494,8 @@ async fn a_name_matched_nzb_missing_an_unsampled_article_fails() {
 
     let history = run(&queue, &db, &xml).await;
     assert_eq!(history.status, JobStatus::Failed);
-    assert_ne!(history.fail_message.as_deref(), Some(REJECTED));
+    let reason = history.fail_message.unwrap();
+    assert!(reason.starts_with("Missing articles: "), "{reason}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3523,6 +3524,63 @@ async fn an_nzb_sharing_a_rejected_article_is_refused_without_a_request() {
     let queued = db.history_entry(id).await.unwrap().unwrap();
     // Submitted after: an article match wins over a name match, and refuses alone too.
     for history in [queued, refused("job.nzb").await, refused("other.nzb").await] {
+        assert_eq!(
+            (history.status, history.fail_message.as_deref()),
+            (JobStatus::Failed, Some(REJECTED))
+        );
+    }
+    assert_eq!(
+        (server.stat_commands(), server.body_commands()),
+        (0, 0),
+        "nothing was asked"
+    );
+}
+
+/// Files of an NZB before the one whose first article health remembers.
+const EARLY_FILES: usize = 1000;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_article_in_a_late_file_refuses_a_same_named_nzb() {
+    let posted: Vec<(String, Vec<Article>)> = (0..=EARLY_FILES)
+        .map(|i| {
+            let name = format!("f{i:04}.bin");
+            let articles = post(&format!("late{i}"), &name, &[0; 100], 1000);
+            (name, articles)
+        })
+        .collect();
+    let files: Vec<_> = posted
+        .iter()
+        .map(|(name, articles)| (name.as_str(), articles.as_slice(), 100, 1000))
+        .collect();
+    let xml = nzb(&files);
+    let (server, queue) = setup(Vec::new()).await;
+    let db = queue.db().clone();
+    let submit = |file_name| Submission {
+        file_name,
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    let queued = queue.enqueue(&submit("job.nzb"), &xml).await.unwrap();
+    // Health remembers only the last file's first article; the name matches too.
+    let late = posted[EARLY_FILES].1[0].message_id.as_str();
+    db.reject_release("job", &[late], 0, i64::MAX)
+        .await
+        .unwrap();
+
+    let failure = inspect(&queue, &xml, None)
+        .await
+        .failure
+        .expect("health replaced this release");
+    assert_eq!(
+        (failure.kind, failure.step),
+        (import::FailureKind::Rejected, import::Step::Starting)
+    );
+    // Queued before the rejection, the worker fails it; submitted after, it is refused.
+    assert!(queue.process_next().await);
+    let refused = queue.enqueue(&submit("job.nzb"), &xml).await.unwrap();
+    for id in [queued, refused] {
+        let history = db.history_entry(id).await.unwrap().unwrap();
         assert_eq!(
             (history.status, history.fail_message.as_deref()),
             (JobStatus::Failed, Some(REJECTED))
@@ -3597,7 +3655,8 @@ async fn an_inner_nzb_of_a_name_matched_job_keeps_the_full_check() {
 
     let history = run(&queue, &db, &outer).await;
     assert_eq!(history.status, JobStatus::Failed);
-    assert_ne!(history.fail_message.as_deref(), Some(REJECTED));
+    let reason = history.fail_message.unwrap();
+    assert!(reason.starts_with("Missing articles: "), "{reason}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

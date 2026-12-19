@@ -389,6 +389,18 @@ async fn exercise(db: &Db) {
         db.rejection("other", &["x@y"], 10).await.expect("query"),
         Rejection::None
     );
+    // Past the first batch of compared ids, a late article match still counts.
+    let early: Vec<String> = (0..1200).map(|i| format!("early-{i}@x")).collect();
+    let mut late: Vec<&str> = early.iter().map(String::as_str).collect();
+    assert_eq!(
+        db.rejection("other", &late, 10).await.expect("query"),
+        Rejection::None
+    );
+    late.push("c@d");
+    assert_eq!(
+        db.rejection("other", &late, 10).await.expect("query"),
+        Rejection::Articles
+    );
     let listed = db.rejected_releases(10).await.expect("query");
     assert_eq!(
         listed

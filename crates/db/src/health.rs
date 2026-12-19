@@ -10,6 +10,10 @@ use crate::{
     item_columns, like_escape, now_ms, on, probe_item_gone, repair_action, replacements,
 };
 
+/// Message ids [`Db::rejection`] compares per query, plus one bind for `now`: far below the
+/// bind limits of SQLite (32,766) and PostgreSQL (65,535).
+const REJECTION_BATCH: usize = 500;
+
 /// Files per health state; `items_health_summary` covers it.
 const HEALTH_SUMMARY: &str = "SELECT health_state, CAST(COUNT(*) AS BIGINT) FROM items \
                               WHERE kind <> $1 AND meta_blob IS NOT NULL GROUP BY health_state";
@@ -1125,22 +1129,28 @@ impl Db {
     }
 
     /// How an NZB named `name` carrying `message_ids` matches a release rejected and not
-    /// expired at `now`. An article match wins over a name match.
+    /// expired at `now`. An article match wins over a name match. The search stops at the
+    /// first matching batch.
     pub async fn rejection(
         &self,
         name: &str,
         message_ids: &[&str],
         now: i64,
     ) -> Result<Rejection, Error> {
-        for message_id in message_ids {
-            let hit: Option<i32> = on!(self, pool => sqlx::query_scalar(
-                "SELECT 1 FROM rejected_articles a JOIN rejected_releases r ON r.id = a.release_id \
-                 WHERE a.message_id = $1 AND r.expires_at > $2 LIMIT 1",
-            )
-            .bind(*message_id)
-            .bind(now)
-            .fetch_optional(pool)
-            .await?);
+        for batch in message_ids.chunks(REJECTION_BATCH) {
+            let hit: Option<i32> = on!(self, pool => {
+                let mut sql = sqlx::QueryBuilder::new(
+                    "SELECT 1 FROM rejected_articles a JOIN rejected_releases r \
+                     ON r.id = a.release_id WHERE r.expires_at > ",
+                );
+                sql.push_bind(now).push(" AND a.message_id IN (");
+                let mut ids = sql.separated(", ");
+                for id in batch {
+                    ids.push_bind(*id);
+                }
+                sql.push(") LIMIT 1");
+                sql.build_query_scalar().fetch_optional(pool).await?
+            });
             if hit.is_some() {
                 return Ok(Rejection::Articles);
             }

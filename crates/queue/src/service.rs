@@ -31,10 +31,8 @@ const BACKOFF_MINUTES: [u64; 5] = [1, 2, 4, 8, 15];
 /// Upper bound on idle sleeps, so jobs waiting to retry start without a wake-up.
 const POLL: Duration = Duration::from_secs(5);
 const MAX_DUPLICATES: u32 = 99;
-/// Files whose first article id is compared against releases health had replaced.
-const REJECTED_PROBES: usize = 1000;
 const REJECTED: &str =
-    "Rejected: this NZB has the same articles as a release that health recently replaced.";
+    "Rejected: this NZB shares an article with a release that health recently replaced.";
 /// Jobs importing at once unless configured.
 pub const CONCURRENCY: usize = 2;
 /// Config key holding the global pause, `true` or absent.
@@ -689,11 +687,11 @@ impl Queue {
     /// How this NZB matches a release health asked an Arr to replace.
     async fn rejected(&self, job_name: &str, parsed: &nzb::Nzb) -> Result<Rejection, Error> {
         // Health remembers each rejected file's leading ids, so a file's first id is enough.
+        // Every file is compared: one late file may be the only one health remembers.
         let ids: Vec<&str> = parsed
             .files
             .iter()
             .filter_map(|f| f.segments.first())
-            .take(REJECTED_PROBES)
             .map(|s| s.id.as_str())
             .collect();
         Ok(self.db.rejection(job_name, &ids, now_ms()).await?)
