@@ -146,6 +146,16 @@ INFINIDYSK_CONFIG_DIR="$PWD/scrap/config" cargo run -p infinidysk
 cd ui && npm ci && npm run dev
 ```
 
+To see what the server's Tokio tasks are doing, build the diagnostics build and attach the [`tokio-console`](https://github.com/tokio-rs/console) CLI (`cargo install --locked tokio-console`). The server serves task data on `127.0.0.1:6669`; set `TOKIO_CONSOLE_BIND` to change it. That port has no authentication. The diagnostics build is slower, so never use it for benchmarks. Release builds and the Docker image never include it.
+
+```sh
+RUSTFLAGS="--cfg tokio_unstable" INFINIDYSK_CONFIG_DIR="$PWD/scrap/config" \
+    cargo run -p infinidysk --features tokio-console --target-dir target/console
+tokio-console
+```
+
+Resume a paused console before you quit it. While it is paused, the server keeps every task that ends in memory, and it stays paused after the console quits.
+
 ## Looking for 1.x?
 
 1.x (the C# version) lives on the [`v1`](https://github.com/infinidysk/infinidysk/tree/v1) branch and keeps the `ghcr.io/infinidysk/infinidysk` image. It gets bug fixes only. Its docs are at [infinidysk.com/v1](https://www.infinidysk.com/v1/).
