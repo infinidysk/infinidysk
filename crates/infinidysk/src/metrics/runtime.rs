@@ -144,6 +144,9 @@ pub(super) struct Tracker {
     samples: VecDeque<RuntimeSample>,
     /// When the overload warning was last logged.
     warned: Option<Instant>,
+    /// Reads of samples with no lag yet. A probe the runtime ran late reports its lag
+    /// one sample later, so the reads of that sample still count then.
+    unseen_reads: usize,
 }
 
 impl Tracker {
@@ -196,15 +199,20 @@ impl Tracker {
 
     /// Whether to log that the runtime ran work late: a lag of [`OVERLOAD_LAG_MS`] or more
     /// in a sample with `reads` (open, or ended since the previous sample), at most once
-    /// per [`OVERLOAD_WARN_EVERY`].
+    /// per [`OVERLOAD_WARN_EVERY`]. Reads of samples without a lag (the probe did not run
+    /// yet) carry over to the next sample with one, which holds the late probe's lag.
     pub(super) fn overloaded(
         &mut self,
         sample: &RuntimeSample,
         reads: usize,
         now: Instant,
     ) -> bool {
-        // `None` (the probe did not run) is below every `Some`.
-        if sample.scheduler_lag_max_ms < Some(OVERLOAD_LAG_MS) || reads == 0 {
+        self.unseen_reads = self.unseen_reads.saturating_add(reads);
+        let Some(lag) = sample.scheduler_lag_max_ms else {
+            return false;
+        };
+        let reads = std::mem::take(&mut self.unseen_reads);
+        if lag < OVERLOAD_LAG_MS || reads == 0 {
             return false;
         }
         if self
@@ -448,18 +456,28 @@ mod tests {
             !tracker.overloaded(&lagged(Some(999)), 1, start),
             "under the threshold"
         );
-        assert!(!tracker.overloaded(&lagged(None), 1, start), "no probe ran");
         assert!(
             !tracker.overloaded(&lagged(Some(5000)), 0, start),
             "no read"
         );
-        assert!(tracker.overloaded(&lagged(Some(1000)), 1, start));
+        assert!(!tracker.overloaded(&lagged(None), 1, start), "no probe ran");
+        assert!(
+            tracker.overloaded(&lagged(Some(1000)), 0, start),
+            "the late lag counts the reads of the sample before it"
+        );
         let soon = start + OVERLOAD_WARN_EVERY.saturating_sub(Duration::from_secs(1));
         assert!(
             !tracker.overloaded(&lagged(Some(5000)), 3, soon),
             "logged already"
         );
         assert!(tracker.overloaded(&lagged(Some(1000)), 1, start + OVERLOAD_WARN_EVERY));
+        let later = start + OVERLOAD_WARN_EVERY * 2;
+        assert!(!tracker.overloaded(&lagged(None), 1, later), "no probe ran");
+        assert!(!tracker.overloaded(&lagged(Some(10)), 0, later), "on time");
+        assert!(
+            !tracker.overloaded(&lagged(Some(5000)), 0, later),
+            "a sample with a lag uses up the reads carried to it"
+        );
     }
 
     #[test]
