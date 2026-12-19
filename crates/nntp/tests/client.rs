@@ -4071,3 +4071,32 @@ async fn custom_provider_endpoint_change_does_not_inherit_retired_miss() {
     assert_eq!(got.data, corpus.data);
     assert_eq!(new_server.body_commands(), 1);
 }
+
+#[tokio::test]
+async fn client_replace_propagates_io_runtime_to_new_providers() {
+    let corpus = Corpus::generate(1025, 1, 16 * 1024);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let io = Arc::new(
+        infinidysk_nntp::IoRuntime::new(infinidysk_nntp::IoRuntimeConfig::fixed(1))
+            .expect("io runtime"),
+    );
+    let client = Client::with_io_runtime([], Some(Arc::clone(&io)));
+    assert_eq!(io.stats().shard_connections, vec![0]);
+
+    client.replace([provider(server.addr().port(), 0, None, &Downloads::new(2))]);
+    let got = tokio::time::timeout(
+        Duration::from_secs(5),
+        body(&client, &corpus.articles[0].message_id),
+    )
+    .await
+    .expect("replaced provider body timed out")
+    .unwrap();
+    assert_eq!(got.data, corpus.data);
+    assert_eq!(io.stats().shard_connections, vec![1]);
+
+    client.close(Duration::from_secs(5)).await;
+    assert_eq!(io.stats().shard_connections, vec![0]);
+    io.shutdown();
+}
