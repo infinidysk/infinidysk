@@ -15,7 +15,6 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 concurrency:
   group: sync-issue-votes
@@ -25,6 +24,9 @@ jobs:
   sync-votes:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write # the upvote footer on Feature issues
     steps:
       - name: Sync thumbs-up counts to Votes
         env:
