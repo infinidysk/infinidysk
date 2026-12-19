@@ -632,6 +632,7 @@ impl ShardContext {
 /// cross-window races while still detecting a 100%-pegged thread that has not parked yet.
 struct ShardMetrics {
     origin: Instant,
+    measure_start_ns: AtomicU64,
     window_seq: AtomicU64,
     window_start_ns: AtomicU64,
     window_busy_ns: AtomicU64,
@@ -646,6 +647,7 @@ impl ShardMetrics {
     fn new() -> Self {
         Self {
             origin: Instant::now(),
+            measure_start_ns: AtomicU64::new(0),
             window_seq: AtomicU64::new(0),
             window_start_ns: AtomicU64::new(0),
             window_busy_ns: AtomicU64::new(0),
@@ -696,7 +698,11 @@ impl ShardMetrics {
         let start = self.window_start_ns.load(Ordering::Relaxed);
         let elapsed = now.saturating_sub(start);
         if elapsed >= window_ns {
-            let pct = if elapsed >= window_ns.saturating_mul(2) {
+            let long_park = elapsed >= window_ns.saturating_mul(2);
+            if long_park {
+                self.measure_start_ns.store(now, Ordering::Relaxed);
+            }
+            let pct = if long_park {
                 0
             } else {
                 let busy = self.window_busy_ns.load(Ordering::Relaxed);
@@ -712,14 +718,12 @@ impl ShardMetrics {
     }
 
     fn busy_pct(&self, window_ns: u64) -> u8 {
-        let now = self.now_ns();
-        if now < window_ns {
-            return 0;
-        }
         let seq1 = self.window_seq.load(Ordering::Acquire);
         if seq1 & 1 != 0 {
             return self.last_busy_pct.load(Ordering::Acquire);
         }
+        let now = self.now_ns();
+        let measure_start = self.measure_start_ns.load(Ordering::Relaxed);
         let start = self.window_start_ns.load(Ordering::Relaxed);
         let mut busy = self.window_busy_ns.load(Ordering::Relaxed);
         let parked = self.parked.load(Ordering::Relaxed);
@@ -728,6 +732,9 @@ impl ShardMetrics {
         fence(Ordering::Acquire);
         if self.window_seq.load(Ordering::Relaxed) != seq1 {
             return self.last_busy_pct.load(Ordering::Acquire);
+        }
+        if now.saturating_sub(measure_start) < window_ns {
+            return 0;
         }
         let elapsed = now.saturating_sub(start);
         if !parked {
@@ -938,9 +945,26 @@ mod tests {
     #[test]
     fn busy_pct_returns_zero_before_first_window_elapses() {
         let metrics = ShardMetrics::new();
-        let window_ns = u64::try_from(Duration::from_millis(120).as_nanos()).unwrap_or(u64::MAX);
+        let window_ns = u64::try_from(Duration::from_secs(5).as_nanos()).unwrap_or(u64::MAX);
         metrics.on_unpark(window_ns);
         let burn_until = Instant::now() + Duration::from_millis(40);
+        while Instant::now() < burn_until {
+            std::hint::spin_loop();
+        }
+        assert_eq!(metrics.busy_pct(window_ns), 0);
+    }
+
+    #[test]
+    fn busy_pct_gates_partial_window_after_long_park() {
+        let metrics = ShardMetrics::new();
+        let window_ns = u64::try_from(Duration::from_millis(200).as_nanos()).unwrap_or(u64::MAX);
+        // Stay parked for > 2 windows so `on_unpark` resets `measure_start_ns`.
+        let idle_until = Instant::now() + Duration::from_millis(450);
+        while Instant::now() < idle_until {
+            std::hint::spin_loop();
+        }
+        metrics.on_unpark(window_ns);
+        let burn_until = Instant::now() + Duration::from_millis(25);
         while Instant::now() < burn_until {
             std::hint::spin_loop();
         }
