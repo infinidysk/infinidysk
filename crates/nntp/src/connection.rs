@@ -210,6 +210,10 @@ struct Metered {
     /// NNTP bytes handed to the reader so far, so one reply's wire size is exact even
     /// when the buffer already holds bytes of the next one.
     consumed: u64,
+    /// Diagnostic reply bytes already metered and consumed for the active reply.
+    /// `None` for production traffic.
+    diag_progress: Option<Arc<AtomicU64>>,
+    diag_base: u64,
 }
 
 impl Metered {
@@ -366,6 +370,11 @@ impl AsyncBufRead for Metered {
         Pin::new(&mut self.inner).consume(amt);
         self.accounted = self.accounted.saturating_sub(amt);
         self.consumed += amt as u64;
+        if amt > 0
+            && let Some(progress) = &self.diag_progress
+        {
+            progress.store(self.consumed - self.diag_base, Ordering::Release);
+        }
     }
 }
 
@@ -388,6 +397,11 @@ impl AsyncRead for Metered {
         let already = read.min(self.accounted);
         self.accounted -= already;
         self.account((read - already) as u64);
+        if read > 0
+            && let Some(progress) = &self.diag_progress
+        {
+            progress.store(self.consumed - self.diag_base, Ordering::Release);
+        }
         poll
     }
 }
@@ -1017,9 +1031,16 @@ impl Connection {
     }
 
     /// Starts reading the reply to the oldest request: `wait` hears of its progress,
-    /// `left` says its caller already left, and `watch` measures its wire silence (a
-    /// diagnostic's reply). Until [`served`](Self::served).
-    pub(crate) fn serve(&mut self, wait: Option<Arc<Wait>>, left: bool, watch: bool) {
+    /// `left` says its caller already left, `watch` measures its wire silence (a
+    /// diagnostic's reply), and `progress` records metered wire bytes consumed for it.
+    /// Until [`served`](Self::served).
+    pub(crate) fn serve(
+        &mut self,
+        wait: Option<Arc<Wait>>,
+        left: bool,
+        watch: bool,
+        progress: Option<Arc<AtomicU64>>,
+    ) {
         let tcp = match &mut self.stream.inner {
             Either::Left(buf_tcp) => buf_tcp.get_mut(),
             Either::Right(tls) => tls.get_mut().0.get_mut(),
@@ -1031,6 +1052,8 @@ impl Connection {
         }
         tcp.watch = watch;
         self.stream.wait = wait;
+        self.stream.diag_base = self.stream.consumed;
+        self.stream.diag_progress = progress;
         self.stream.link.left.store(left, Ordering::Relaxed);
         self.stream.link.drain_cut.store(false, Ordering::Relaxed);
     }
@@ -1039,7 +1062,7 @@ impl Connection {
     /// local [`DRAIN_STALL`] cutoff before its own budget expired.
     pub(crate) fn served(&mut self) -> bool {
         let drain_cut = self.stream.link.drain_cut.load(Ordering::Relaxed);
-        self.serve(None, false, false);
+        self.serve(None, false, false, None);
         drain_cut
     }
 
@@ -1138,6 +1161,8 @@ impl Connection {
                 link,
                 wait: None,
                 consumed: 0,
+                diag_progress: None,
+                diag_base: 0,
             },
             line: Vec::with_capacity(1024),
             write_buf: Vec::with_capacity(4096),

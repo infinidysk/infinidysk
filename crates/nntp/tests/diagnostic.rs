@@ -2366,3 +2366,53 @@ async fn rebalance_keeps_prewarmed_sockets_as_the_playback_reserve() {
     }
     assert!(diagnostic.finish().await.is_clean());
 }
+
+#[tokio::test]
+async fn diagnostic_progress_reports_metered_bytes_before_reply_completes() {
+    let corpus = Corpus::generate(1025, 2, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (held, release) = server.hold_trailer(&corpus.articles[0].message_id);
+    let downloads = Downloads::new(16);
+    let client = Client::new([provider("p", setup(&server, 2, 2), &downloads)]);
+    let meter = Arc::new(Usage::default());
+    let mut diagnostic = client.diagnose(request("p", 2, &meter)).await.unwrap();
+    let opening = diagnostic.open(PLAN).await;
+    assert_eq!(opening.tested, 1);
+
+    let size = Some(u32::try_from(ARTICLE_SIZE).unwrap());
+    let first = diagnostic
+        .send(0, &corpus.articles[0].message_id, size)
+        .unwrap();
+    let second = diagnostic
+        .send(0, &corpus.articles[1].message_id, size)
+        .unwrap();
+    held.await.unwrap();
+
+    eventually("in-flight progress reports consumed bytes", || {
+        let mut any = false;
+        diagnostic.progress(|_, bytes| any |= bytes > 0);
+        any
+    })
+    .await;
+    let mut seen = Vec::new();
+    diagnostic.progress(|seq, bytes| seen.push((seq, bytes)));
+    assert_eq!(seen.len(), 1, "only the active reply has consumed bytes");
+    assert_eq!(seen[0].0, first);
+    assert!(seen[0].1 > 0);
+    assert!(
+        seen[0].1 <= meter.used().saturating_sub(opening.setup_bytes),
+        "reported bytes must already be metered"
+    );
+    assert!(diagnostic.try_next().is_none(), "reply is still in flight");
+
+    release.send(()).unwrap();
+    let done_first = next(&mut diagnostic).await;
+    let done_second = next(&mut diagnostic).await;
+    assert_eq!((done_first.sequence, done_second.sequence), (first, second));
+    seen.clear();
+    diagnostic.progress(|seq, bytes| seen.push((seq, bytes)));
+    assert!(seen.is_empty(), "completed replies leave no progress entry");
+    assert!(diagnostic.finish().await.is_clean());
+}
