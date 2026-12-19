@@ -146,7 +146,7 @@ INFINIDYSK_CONFIG_DIR="$PWD/scrap/config" cargo run -p infinidysk
 cd ui && npm ci && npm run dev
 ```
 
-To see what the server's Tokio tasks are doing, build the diagnostics build and attach the [`tokio-console`](https://github.com/tokio-rs/console) CLI (`cargo install --locked tokio-console`). The server serves task data on `127.0.0.1:6669`; set `TOKIO_CONSOLE_BIND` to change it. That port has no authentication. The diagnostics build is slower, so never use it for benchmarks. Release builds and the Docker image never include it.
+To see what the server's Tokio tasks are doing, build the diagnostics build and attach the [`tokio-console`](https://github.com/tokio-rs/console) CLI (`cargo install --locked tokio-console`). The server serves task data on `127.0.0.1:6669`; set `TOKIO_CONSOLE_BIND` to change it. That port has no authentication. The diagnostics build is slower, so never use it for benchmarks. Release, nightly and edge builds never include it. For a Linux host, the `Diagnostics image` workflow builds an image with it from any branch (`ghcr.io/infinidysk/infinidysk-diagnostics`), and `docker build --build-arg TOKIO_CONSOLE=1 .` does the same locally. In a container, set `TOKIO_CONSOLE_BIND=0.0.0.0:6669` and publish the port to the host's loopback only (`-p 127.0.0.1:6669:6669`). With host networking Docker ignores `-p`, so keep the default bind address there. Other containers on the same Docker network can reach the port too, so share that network with trusted containers only.
 
 ```sh
 RUSTFLAGS="--cfg tokio_unstable" INFINIDYSK_CONFIG_DIR="$PWD/scrap/config" \
