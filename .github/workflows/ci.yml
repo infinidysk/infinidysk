@@ -233,6 +233,34 @@ jobs:
           save-if: true
       - run: cargo test --workspace --locked
 
+  loom:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # A private cfg name: tokio removes `tokio::net` under the usual `--cfg loom`.
+      RUSTFLAGS: --cfg infinidysk_loom
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          env-vars: CARGO_PROFILE_DEV_DEBUG
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy -p infinidysk-core -p infinidysk-nntp --lib --profile test --locked -- -D warnings
+      - name: Run the loom models
+        run: |
+          set -euo pipefail
+          cargo test -p infinidysk-core -p infinidysk-nntp --lib --locked -- loom_models:: --color never | tee "$RUNNER_TEMP/loom.log"
+          # A renamed module makes the filter match nothing. Fail then; do not pass empty.
+          if grep -q 'test result: ok. 0 passed' "$RUNNER_TEMP/loom.log"; then
+            echo "::error::A crate ran no loom model"
+            exit 1
+          fi
+
   deny:
     needs: changes
     if: needs.changes.outputs.deps == 'true'
@@ -468,7 +496,7 @@ jobs:
   ci-gate:
     name: CI gate
     if: always()
-    needs: [changes, fmt, clippy, test-linux, test-linux-arm64, macos-check, test-macos, deny, ui, helm, scripts, release-check, docker, fuzz-build]
+    needs: [changes, fmt, clippy, test-linux, test-linux-arm64, macos-check, test-macos, loom, deny, ui, helm, scripts, release-check, docker, fuzz-build]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
