@@ -272,8 +272,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             scenario, &server_rt, &client_rt, &primary, corpus, layout, trace,
         )?;
         print_line(scenario, &result);
-        if let Some(summary) = &result.trace {
-            print_trace(summary);
+        for (index, summary) in result.traces.iter().enumerate() {
+            let label = if result.traces.len() == 1 {
+                "  trace".to_owned()
+            } else {
+                format!("  trace[v{index}]")
+            };
+            print_trace(&label, summary);
         }
         if !json.is_empty() {
             json.push(',');
@@ -387,8 +392,8 @@ struct Outcome {
     max_rss_bytes: u64,
     /// Dedicated NNTP I/O runtime stats from the last timed repetition, if enabled.
     io_stats: Option<infinidysk_nntp::IoRuntimeStats>,
-    /// The last timed read's, with `--trace`.
-    trace: Option<Summary>,
+    /// The last timed read's per-viewer trace summaries, with `--trace`.
+    traces: Vec<Summary>,
 }
 
 fn generate(scenario: &Scenario) -> (Corpus, Arc<Layout>) {
@@ -442,21 +447,17 @@ fn run(
         let warm = scenario.warm.then_some(warm);
         let bodies_before = server.body_commands();
         let mut total = Timing::default();
-        let mut summary = None;
+        let mut traces = Vec::new();
         let mut io_stats = None;
         for _ in 0..REPETITIONS {
             let client = warm.as_ref().map_or_else(
                 || client(scenario, port, primary, client_rt),
                 |c| Ok(Arc::clone(c)),
             )?;
-            // Room for every event, so the summary covers the whole read.
-            let traced = trace.then(|| {
-                Arc::new(Trace::new(
-                    scenario.articles * scenario.viewers.max(1) * 16 + 64,
-                ))
-            });
             let cpu = usage::cpu();
-            let mut timing = if scenario.viewers <= 1 {
+            let (mut timing, rep_traces) = if scenario.viewers <= 1 {
+                // Room for every event, so the summary covers the whole read.
+                let traced = trace.then(|| Arc::new(Trace::new(scenario.articles * 16 + 64)));
                 let (_, timing) = read(
                     scenario,
                     Arc::clone(&client),
@@ -466,14 +467,14 @@ fn run(
                     traced.clone(),
                 )
                 .await?;
-                timing
+                (timing, traced.into_iter().map(|t| t.summary()).collect())
             } else {
                 read_concurrent(
                     scenario,
                     Arc::clone(&client),
                     Arc::clone(layout),
                     scenario.viewers,
-                    traced.clone(),
+                    trace,
                 )
                 .await?
             };
@@ -481,7 +482,7 @@ fn run(
             timing.cpu_ms_per_mb = usage::cpu_ms_since(cpu) / (delivered_bytes as f64 / 1e6);
             total.add(&timing);
             io_stats = client.io_runtime_stats();
-            summary = traced.map(|t| t.summary());
+            traces = rep_traces;
         }
         total.divide(REPETITIONS);
         Ok::<_, Box<dyn Error>>(Outcome {
@@ -492,7 +493,7 @@ fn run(
             timing: total,
             max_rss_bytes: usage::max_rss_bytes(),
             io_stats,
-            trace: summary,
+            traces,
         })
     })
 }
@@ -502,8 +503,8 @@ async fn read_concurrent(
     client: Arc<Client>,
     layout: Arc<Layout>,
     viewers: usize,
-    trace: Option<Arc<Trace>>,
-) -> std::io::Result<Timing> {
+    trace: bool,
+) -> std::io::Result<(Timing, Vec<Summary>)> {
     let start = Instant::now();
     let mut handles = Vec::with_capacity(viewers);
     for _ in 0..viewers {
@@ -511,10 +512,11 @@ async fn read_concurrent(
         let layout = Arc::clone(&layout);
         let prefetch = scenario.prefetch();
         let prewarm = scenario.prewarm;
-        let trace = trace.clone();
+        // Each viewer gets its own Trace so `(segment, hedge)` keys never collide across viewers.
+        let viewer_trace = trace.then(|| Arc::new(Trace::new(scenario.articles * 16 + 64)));
         handles.push(tokio::spawn(async move {
             let reader = SegmentReader::new(client, layout, prefetch).with_prewarm(prewarm);
-            let mut reader = match trace {
+            let mut reader = match viewer_trace.clone() {
                 Some(trace) => reader.with_trace(trace),
                 None => reader,
             };
@@ -527,15 +529,20 @@ async fn read_concurrent(
                 }
                 chunks.push((start.elapsed(), n as u64));
             }
-            Ok::<Vec<(Duration, u64)>, std::io::Error>(chunks)
+            let summary = viewer_trace.map(|t| t.summary());
+            Ok::<(Vec<(Duration, u64)>, Option<Summary>), std::io::Error>((chunks, summary))
         }));
     }
     let mut chunks = Vec::new();
+    let mut summaries = Vec::new();
     for handle in handles {
-        let viewer_chunks = handle
+        let (viewer_chunks, summary) = handle
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))??;
         chunks.extend(viewer_chunks);
+        if let Some(summary) = summary {
+            summaries.push(summary);
+        }
     }
     let wall = start.elapsed();
     chunks.sort_by_key(|&(at, _)| at);
@@ -547,7 +554,7 @@ async fn read_concurrent(
             (at, total)
         })
         .collect();
-    Ok(Timing::from_points(&points, wall))
+    Ok((Timing::from_points(&points, wall), summaries))
 }
 
 fn client(
@@ -785,13 +792,13 @@ fn print_line(scenario: &Scenario, result: &Outcome) {
     );
 }
 
-fn print_trace(s: &Summary) {
+fn print_trace(label: &str, s: &Summary) {
     let ms = |ns: u64| ns as f64 / 1e6;
     let share = |ns: u64| ns as f64 * 100.0 / s.stall_ns.max(1) as f64;
     let c = &s.causes;
     println!(
         "{:<24} first-byte={:.1}ms stalls={} stall={:.0}ms longest={:.1}ms budget={:.0}% permit={:.0}% connection={:.0}% pipeline={:.0}% latency={:.0}% transfer={:.0}% decode={:.0}% other={:.0}% client={:.0}ms attempts={} failed={} hedges={} dropped={}",
-        "  trace",
+        label,
         ms(s.first_byte_ns.unwrap_or_default()),
         s.stalls,
         ms(s.stall_ns),
