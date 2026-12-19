@@ -81,6 +81,7 @@ The maintainer's Rust rules are in the private [`hoivikaj/rust-skills`](https://
 - `thiserror` in library crates, `anyhow` only at the binary edge.
 - `tracing` with structured fields. Never log secrets (provider passwords, API keys, WebDAV credentials).
 - Encode streaming lifecycle invariants as types and `Drop` guards, not conventions (see `infinidysk-crates`).
+- A new lock-free state machine whose correctness depends on what another thread does at the same time (a flag one thread sets and another acts on, several atomics that must agree) gets a loom model in a `loom_models.rs` child module. `crates/nntp/src/downloads/loom_models.rs` shows the pattern and the command. Independent counters and telemetry need none.
 - Tests use deterministic generated data and a loopback NNTP server. Never require live Usenet providers in CI.
 
 ### Performance
