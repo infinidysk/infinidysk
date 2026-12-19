@@ -19,11 +19,14 @@ function job(id: string, state: s.RunState): s.Job {
 
 const preview: s.Preview = {
   block_consent_required: false,
+  depth: 4,
   estimate_bytes: 1_300_000_000,
+  in_flight_bytes: 207_700_000,
   limit_mb_per_s: 50,
   remaining_quota_bytes: null,
   revision: "r1",
   route: "direct",
+  tested_connections: 48,
 };
 
 test("a dialog shows only its own job, and waits for a read from after its start", () => {
@@ -147,4 +150,32 @@ test("a start submits the typed budget, held to the remaining quota shown", () =
   assert.equal(s.submittedBudget(1e9, 2e9), 1e9);
   assert.equal(s.submittedBudget(5e9, null), 5e9);
   assert.equal(s.submittedBudget(5e9, undefined), 5e9);
+});
+
+test("suggested budget leaves room above the in-flight reserve, estimate or limit", () => {
+  // With a comparable estimate, rounds up with headroom above the estimate.
+  assert.equal(s.suggestedBudgetMb(preview, false), 2000);
+  // Ignoring the limit drops the estimate and falls back to the uncapped floor rule.
+  assert.equal(s.suggestedBudgetMb(preview, true), 2000);
+  // High connections × depth (e.g. 149 × 16 ≈ 2.43 GB in flight) suggests well above 2000 MB.
+  const wide: s.Preview = {
+    ...preview,
+    tested_connections: 149,
+    depth: 16,
+    in_flight_bytes: 2_432_824_320,
+    estimate_bytes: null,
+    limit_mb_per_s: null,
+  };
+  assert.equal(s.suggestedBudgetMb(wide, false), 5000);
+  // A low download limit without a recent speed keeps the suggestion proportional.
+  const capped: s.Preview = {
+    ...preview,
+    tested_connections: 8,
+    depth: 2,
+    in_flight_bytes: 18_621_440,
+    estimate_bytes: null,
+    limit_mb_per_s: 10,
+  };
+  assert.equal(s.suggestedBudgetMb(capped, false), 200);
+  assert.equal(s.suggestedBudgetMb(capped, true), 2000);
 });

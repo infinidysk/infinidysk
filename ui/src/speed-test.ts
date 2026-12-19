@@ -73,6 +73,33 @@ export function submittedBudget(typed: number, remaining: number | null | undefi
   return remaining != null && remaining > 0 ? Math.min(typed, remaining) : typed;
 }
 
+const MB = 1_000_000;
+const DEFAULT_SUGGESTED_BYTES = 2_000_000_000;
+const TIMED_SECONDS = 13;
+
+function roundUpMb(bytes: number): number {
+  const mb = Math.ceil(bytes / MB);
+  if (mb <= 100) return Math.max(10, Math.ceil(mb / 10) * 10);
+  if (mb <= 1000) return Math.ceil(mb / 100) * 100;
+  return Math.ceil(mb / 500) * 500;
+}
+
+/**
+ * An example budget in decimal MB that leaves room above the in-flight reserve and any known estimate or download
+ * limit. Only an input placeholder; the user still enters a budget explicitly.
+ */
+export function suggestedBudgetMb(preview: Preview, ignoreLimit: boolean): number {
+  const floor = preview.in_flight_bytes;
+  const estimate = shownEstimate(preview, ignoreLimit);
+  if (estimate != null) {
+    return roundUpMb(Math.max(estimate * 1.25, floor * 1.25));
+  }
+  if (!ignoreLimit && preview.limit_mb_per_s != null) {
+    return roundUpMb(preview.limit_mb_per_s * MB * TIMED_SECONDS + floor);
+  }
+  return roundUpMb(Math.max(DEFAULT_SUGGESTED_BYTES, floor * 2));
+}
+
 /** The progress of the timed part in percent, or `undefined` before it starts. */
 export function timedPercent(sample: Schemas["Sample"] | null | undefined): number | undefined {
   if (!sample) return undefined;

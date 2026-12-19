@@ -18,6 +18,7 @@ import {
   shownRate,
   stopOnClose,
   submittedBudget,
+  suggestedBudgetMb,
   timedPercent,
   type Track,
   type View,
@@ -355,8 +356,11 @@ function Draft({
   const consentMissing = preview.block_consent_required && !allowBlock;
   const remaining = preview.remaining_quota_bytes;
   const usedUp = remaining === 0;
+  const quotaTooLow = remaining != null && remaining > 0 && remaining <= preview.in_flight_bytes;
+  const budgetTooLow = !quotaTooLow && budgetValid && submittedBudget(budgetBytes, remaining) <= preview.in_flight_bytes;
   const estimate = shownEstimate(preview, ignoreLimit);
   const limited = preview.limit_mb_per_s != null;
+  const placeholderMb = String(suggestedBudgetMb(preview, ignoreLimit));
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -387,6 +391,15 @@ function Draft({
         <Fact label={t("providers.test.remaining_quota")} tip={t("providers.test.remaining_quota_tip")}>
           {remaining == null ? t("providers.test.no_quota") : bytes(remaining)}
         </Fact>
+        <Fact
+          label={t("providers.test.in_flight")}
+          tip={t("providers.test.in_flight_tip", {
+            count: preview.tested_connections,
+            depth: preview.depth,
+          })}
+        >
+          {t("providers.test.estimate_about", { size: bytes(preview.in_flight_bytes) })}
+        </Fact>
         <Fact label={t("providers.test.estimate")} tip={t("providers.test.estimate_download_tip")}>
           {estimate != null
             ? t("providers.test.estimate_about", { size: bytes(estimate) })
@@ -399,6 +412,19 @@ function Draft({
         <Alert variant="destructive">
           <TriangleAlert />
           <AlertDescription>{t("providers.test.quota_used_up")}</AlertDescription>
+        </Alert>
+      )}
+      {quotaTooLow && (
+        <Alert>
+          <TriangleAlert className="text-warning-text" />
+          <AlertDescription>
+            {t("providers.test.quota_below_in_flight", {
+              quota: bytes(remaining),
+              size: bytes(preview.in_flight_bytes),
+              count: preview.tested_connections,
+              depth: preview.depth,
+            })}
+          </AlertDescription>
         </Alert>
       )}
       <Field
@@ -423,8 +449,7 @@ function Draft({
             inputMode="decimal"
             autoComplete="off"
             required
-            // An example value. i18next-instrument-ignore-next-line
-            placeholder="2000"
+            placeholder={placeholderMb}
             value={budget}
             onChange={(e) => edit(setBudget)(e.target.value)}
           />
@@ -432,6 +457,18 @@ function Draft({
           <span className="text-muted-foreground">MB</span>
         </div>
       </Field>
+      {budgetTooLow && (
+        <Alert>
+          <TriangleAlert className="text-warning-text" />
+          <AlertDescription>
+            {t("providers.test.budget_below_in_flight", {
+              size: bytes(preview.in_flight_bytes),
+              count: preview.tested_connections,
+              depth: preview.depth,
+            })}
+          </AlertDescription>
+        </Alert>
+      )}
       {limited && (
         <Choice
           id="speed-ignore-limit"
