@@ -155,6 +155,12 @@ function ProxyDialog({
   const current = check.variables?.revision === view.revision && same(check.variables?.proxy) ? check : null;
   const failed = current?.data?.error ?? (current?.error && !(current.error instanceof HttpError && current.error.path) ? current.error.message : undefined);
   const plain = settings.providers.filter((p) => p.enabled && !p.tls);
+  // Why Test proxy is off, when it is not obvious; a pending test shows its spinner.
+  const blockedBy = !draft.host.trim()
+    ? t("providers.proxy.test_needs_host")
+    : moved
+      ? t("providers.proxy.test_needs_password")
+      : undefined;
   const target = settings.providers.find((p) => p.enabled);
 
   const submit = (event: FormEvent) => {
@@ -256,30 +262,36 @@ function ProxyDialog({
                   type="button"
                   variant="outline"
                   disabled={check.isPending || !draft.host.trim() || moved}
+                  aria-describedby={blockedBy ? "proxy-test-blocked" : undefined}
                   onClick={() => check.mutate({ proxy: draft, providerId: target?.id, revision: view.revision })}
                 >
                   {check.isPending ? <Loader2 className="animate-spin" /> : <PlugZap />}
                   {t("providers.proxy.test")}
                 </Button>
-                {current &&
-                  !current.isPending &&
-                  (failed ? (
-                    <p role="alert" className="text-destructive flex min-w-0 items-start gap-2">
-                      <CircleAlert className="mt-0.5 size-4 shrink-0" />
-                      <span lang="en" className="min-w-0 break-words">
-                        {failed}
+                {/* Always mounted, so screen readers announce a result that appears in it. */}
+                <span role="status" className="min-w-0">
+                  {current && !current.isPending && !failed && current.isSuccess && (
+                    <Status tone="success" className="min-w-0 whitespace-normal">
+                      <span className="min-w-0 break-words">
+                        {target ? t("providers.proxy.reached", { name: target.name }) : t("providers.proxy.reached_any")}
                       </span>
-                    </p>
-                  ) : (
-                    current.isSuccess && (
-                      <Status tone="success" className="min-w-0 whitespace-normal">
-                        <span className="min-w-0 break-words">
-                          {target ? t("providers.proxy.reached", { name: target.name }) : t("providers.proxy.reached_any")}
-                        </span>
-                      </Status>
-                    )
-                  ))}
+                    </Status>
+                  )}
+                </span>
+                {current && !current.isPending && failed && (
+                  <p role="alert" className="text-destructive flex min-w-0 items-start gap-2">
+                    <CircleAlert className="mt-0.5 size-4 shrink-0" />
+                    <span lang="en" className="min-w-0 break-words">
+                      {failed}
+                    </span>
+                  </p>
+                )}
               </div>
+              {blockedBy && (
+                <p id="proxy-test-blocked" className="text-muted-foreground text-xs">
+                  {blockedBy}
+                </p>
+              )}
               <p className="text-muted-foreground text-xs">
                 {target
                   ? t("providers.proxy.test_hint", { name: target.name })

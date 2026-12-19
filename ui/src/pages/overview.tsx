@@ -6,12 +6,14 @@ import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
-import { ago, bucketTime, bytes, clock, duration, fixed, millis, num, pct, rate, seconds, share, stamp } from "../format";
+import { ago, bucketTime, bytes, clock, duration, fixed, longDuration, millis, num, pct, rate, seconds, share, stamp } from "../format";
 import type { MessageKey } from "../i18n";
+import { parseImportReport } from "../import-report";
 import { copyText } from "../settings";
 import { cn } from "@/lib/utils";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -391,6 +393,28 @@ function Leftovers() {
   );
 }
 
+const reportCounts: Record<"directories" | "files" | "nzbs" | "history" | "queued", MessageKey> = {
+  directories: "overview.import_report.count.directories",
+  files: "overview.import_report.count.files",
+  nzbs: "overview.import_report.count.nzbs",
+  history: "overview.import_report.count.history",
+  queued: "overview.import_report.count.queued",
+};
+
+/** A collapsible group in the import report, with a meta-label trigger. */
+function ReportGroup({ title, count, defaultOpen, children }: { title: ReactNode; count?: number; defaultOpen?: boolean; children: ReactNode }) {
+  return (
+    <Collapsible defaultOpen={defaultOpen} className="group/report">
+      <CollapsibleTrigger className="hover:text-foreground relative flex w-full items-start gap-2 rounded-sm py-1 text-left">
+        <ChevronRight className="text-muted-foreground mt-0.5 size-3.5 shrink-0 transition-transform group-data-[state=open]/report:rotate-90" aria-hidden />
+        <span className="min-w-0 flex-1">{title}</span>
+        {count !== undefined && <span className="text-muted-foreground tabular-nums">{num(count)}</span>}
+      </CollapsibleTrigger>
+      <CollapsibleContent className="pt-1 pb-2 pl-5.5">{children}</CollapsibleContent>
+    </Collapsible>
+  );
+}
+
 export function ImportReportDialog({
   text,
   open,
@@ -403,6 +427,7 @@ export function ImportReportDialog({
   children?: ReactNode;
 }) {
   const { t } = useTranslation();
+  const parsed = parseImportReport(text);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-3xl">
@@ -410,10 +435,66 @@ export function ImportReportDialog({
           <DialogTitle>{t("overview.import_report.title")}</DialogTitle>
           <DialogDescription>{t("overview.import_report.summary")}</DialogDescription>
         </DialogHeader>
-        {/* The server writes the report, and users paste it into support issues. */}
-        <pre lang="en" className="bg-muted/50 max-h-[60vh] overflow-auto rounded-md border p-3 font-mono text-xs whitespace-pre-wrap">
-          {text}
-        </pre>
+        {parsed && (
+          <>
+            <Tiles tiles={(["directories", "files", "nzbs", "history", "queued"] as const).map((id) => [t(reportCounts[id]), num(parsed.counts[id])])} />
+            {parsed.other.length > 0 && (
+              <div lang="en" className="space-y-1 break-words">
+                {parsed.other.map((line, i) => (
+                  <p key={i}>{line}</p>
+                ))}
+              </div>
+            )}
+            {parsed.notes.length > 0 && (
+              <section>
+                <h3 className="text-muted-foreground mb-1 text-xs font-medium tracking-wide uppercase">{t("overview.import_report.notes")}</h3>
+                <ul lang="en" className="list-disc space-y-1 pl-5 break-words marker:text-muted-foreground">
+                  {parsed.notes.map((note, i) => (
+                    <li key={i}>{note}</li>
+                  ))}
+                </ul>
+              </section>
+            )}
+            {/* Text the parser does not read (above) may say what was left behind, so only a report with none claims nothing was. */}
+            {(parsed.nothingLeftBehind || parsed.skipped.length > 0 || parsed.omitted.length > 0) && (
+              <section>
+                <h3 className="text-muted-foreground mb-1 text-xs font-medium tracking-wide uppercase">{t("overview.import_report.not_carried_over")}</h3>
+                {parsed.nothingLeftBehind ? (
+                  <p className="text-muted-foreground">{t("overview.import_report.nothing_left_behind")}</p>
+                ) : (
+                  <div className="divide-y">
+                    {parsed.skipped.map((group, i) => (
+                      <ReportGroup key={i} title={<span lang="en" className="break-words">{group.reason}</span>} count={group.count}>
+                        <ul className="max-h-48 space-y-0.5 overflow-auto font-mono text-xs break-all">
+                          {group.paths.map((path, j) => (
+                            <li key={j}>{path}</li>
+                          ))}
+                        </ul>
+                      </ReportGroup>
+                    ))}
+                    {parsed.omitted.length > 0 && (
+                      <ReportGroup title={t("overview.import_report.queued_jobs")} count={parsed.omitted.length}>
+                        <ul lang="en" className="max-h-48 space-y-0.5 overflow-auto font-mono text-xs break-all">
+                          {parsed.omitted.map((line, j) => (
+                            <li key={j}>{line}</li>
+                          ))}
+                        </ul>
+                      </ReportGroup>
+                    )}
+                  </div>
+                )}
+              </section>
+            )}
+          </>
+        )}
+        {/* The server writes the report, and users paste it into support issues. Unparsed, it is all there is. */}
+        {parsed ? (
+          <ReportGroup title={<span className="text-muted-foreground text-xs font-medium tracking-wide uppercase">{t("overview.import_report.full_report")}</span>}>
+            <RawReport text={text} />
+          </ReportGroup>
+        ) : (
+          <RawReport text={text} />
+        )}
         {/* DESIGN.md › Code, logs and long text: users paste this report into support issues, so it offers Copy. */}
         <DialogFooter>
           <Button
@@ -431,6 +512,14 @@ export function ImportReportDialog({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+function RawReport({ text }: { text: string }) {
+  return (
+    <pre lang="en" className="bg-muted/50 max-h-[60vh] overflow-auto rounded-md border p-3 font-mono text-xs whitespace-pre-wrap">
+      {text}
+    </pre>
   );
 }
 
@@ -506,7 +595,8 @@ function Now({ live }: { live: Live }) {
         flush
         tiles={[
           [
-            t("overview.now.active_reads"),
+            // It counts open files: a paused player keeps one open at 0 B/s.
+            t("overview.now.open_files"),
             num(live.reads.length),
             <>
               {t("overview.now.busy_connections", { count: busy })}
@@ -634,7 +724,11 @@ const Windowed = memo(function Windowed({ history: h, span }: { history: History
             t("overview.reads.stalls"),
             <span className={cn(totals.stalls > 0 && "text-warning-text")}>{num(totals.stalls)}</span>,
             totals.read_ms > 0
-              ? t("overview.totals.stall_time", { time: seconds(totals.stall_ms), share: share(totals.stall_ms, totals.read_ms) })
+              ? t("overview.totals.stall_time", {
+                  // Totals grow to hours over long windows; below a minute the tenths still matter.
+                  time: totals.stall_ms < 60_000 ? seconds(totals.stall_ms) : longDuration(totals.stall_ms),
+                  share: share(totals.stall_ms, totals.read_ms),
+                })
               : t("overview.totals.seeks", { count: totals.seeks }),
             trend(p.map((x) => x.stalls), "var(--color-warning)", { bars: true }),
           ],
@@ -807,7 +901,7 @@ const Activity = memo(function Activity({ history: h, span }: { history: History
       </div>
       <div
         ref={plot}
-        className="focus-visible:ring-ring/50 relative min-w-0 touch-pan-y rounded-sm outline-none focus-visible:ring-[3px]"
+        className="relative min-w-0 touch-pan-y rounded-sm"
         tabIndex={0}
         role="group"
         aria-label={t("overview.activity.chart_label")}
@@ -854,7 +948,7 @@ const Activity = memo(function Activity({ history: h, span }: { history: History
         {at && hover != null && (
           <div
             ref={tip}
-            className="bg-popover text-popover-foreground pointer-events-none absolute top-2 z-10 w-max max-w-full rounded-md border px-3 py-2 font-mono text-xs shadow-md"
+            className="bg-popover text-popover-foreground pointer-events-none absolute top-2 z-10 w-max max-w-full rounded-md border px-3 py-2 text-xs tabular-nums shadow-md"
           >
             <div className="mb-1 font-medium">
               {start(at.ts)}

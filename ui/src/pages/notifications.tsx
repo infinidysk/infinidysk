@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Trans, useTranslation } from "react-i18next";
 import { CircleAlert, Info, Loader2, Pencil, PlugZap, Plus, Trash2, TriangleAlert } from "lucide-react";
@@ -10,7 +10,6 @@ import type { MessageKey } from "../i18n";
 import {
   allowsPrivate,
   blankDestination,
-  complete,
   currentReport,
   type Destination,
   entered,
@@ -18,6 +17,7 @@ import {
   fields,
   fieldsOf,
   forSubmission,
+  incomplete,
   type Kind,
   keepsStored,
   kinds,
@@ -31,7 +31,7 @@ import {
   withUrl,
 } from "../notifications";
 import { MASK, notAPassword, usePatchSettings, useSettings, uuid } from "../settings";
-import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -147,7 +147,7 @@ const eventLabels: Record<NotificationEvent, MessageKey> = {
 
 const eventHints: Record<NotificationEvent, MessageKey> = {
   "queue.import.failed": "notifications.event.queue_import_failed.hint",
-  "queue.import.completed": "notifications.event.queue_import_completed.grouping_hint",
+  "queue.import.completed": "notifications.event.queue_import_completed.hint",
   "health.action_needed": "notifications.event.health_action_needed.hint",
   "health.recovered": "notifications.event.health_recovered.hint",
   "provider.unavailable": "notifications.event.provider_unavailable.hint",
@@ -266,7 +266,9 @@ export function Notifications({
             <li key={d.id} className="flex items-start gap-3 px-3 py-2.5">
               <div className={cn("min-w-0 flex-1", !d.enabled && "opacity-60")}>
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                  <span className="min-w-0 truncate font-medium">{d.name}</span>
+                  <span className="min-w-0 truncate font-medium" title={d.name}>
+                    {d.name}
+                  </span>
                   <Badge variant="secondary">{t(serviceNames[d.service.kind])}</Badge>
                   {!d.enabled && <Badge variant="outline">{t("common.disabled")}</Badge>}
                 </div>
@@ -321,6 +323,7 @@ export function Notifications({
         revision={view.revision}
         delivery={stale ? undefined : statusOf(saved?.id)}
         error={editing ? save.error : null}
+        errorPath={`notification_destinations[${saved ? list.findIndex((x) => x.id === saved.id) : list.length}]`}
         submitted={save.variables?.changes.notification_destinations?.find((d) => d.id === editing?.initial.id)}
         saving={save.isPending}
         onDirtyChange={onDirtyChange}
@@ -338,11 +341,11 @@ export function Notifications({
   );
 }
 
-function Paused({ reason, saved = false }: { reason: string; saved?: boolean }) {
+function Paused({ reason }: { reason: string }) {
   const { t } = useTranslation();
   return (
     <>
-      <Status tone="warning">{saved ? t("notifications.delivery.saved_paused") : t("notifications.delivery.paused")}</Status>
+      <Status tone="warning">{t("notifications.delivery.paused")}</Status>
       <span lang="en" className="text-muted-foreground min-w-0 break-words">{reason}</span>
     </>
   );
@@ -397,6 +400,7 @@ function DestinationSheet({
   revision,
   delivery,
   error,
+  errorPath,
   submitted,
   saving,
   onDirtyChange,
@@ -411,6 +415,8 @@ function DestinationSheet({
   revision: string;
   delivery?: Delivery;
   error: Error | null;
+  /** The settings path of this destination, `notification_destinations[2]`, as the server writes it; a save error under it goes to its field. */
+  errorPath: string;
   submitted?: Destination;
   saving: boolean;
   onDirtyChange: (dirty: boolean) => void;
@@ -433,6 +439,32 @@ function DestinationSheet({
   const set = (patch: Partial<Destination>) => setDraft((d) => (d ? { ...d, ...patch } : d));
   const isNew = destination !== null && !saved;
   const kind = draft?.service.kind;
+  // Only the error of the values now in the form; an edit makes it stale.
+  const shown = !stale && payload === submitted ? error : null;
+  // A save error about one field, `notification_destinations[2].service.url`, goes under that field.
+  const fieldPaths = kind ? ["name", "service.topic_id", ...fieldsOf(kind).map((f) => `service.${f}`)] : [];
+  const about =
+    shown instanceof HttpError && shown.path?.startsWith(`${errorPath}.`) ? shown.path.slice(errorPath.length + 1) : undefined;
+  const onField = about !== undefined && fieldPaths.includes(about);
+  /** The save error, when it is about `path`. The server writes it, so it is marked as English and announced. */
+  const fieldError = (path: string) =>
+    onField && about === path ? (
+      <span role="alert" lang="en">
+        {shown?.message}
+      </span>
+    ) : undefined;
+  // Nothing shows near Save for a field error, so focus moves to the field, which scrolls it into view.
+  const invalid =
+    !onField || about === undefined
+      ? undefined
+      : about === "name"
+        ? "notify-name"
+        : about === "service.topic_id"
+          ? "notify-topic-id"
+          : `notify-${about.slice("service.".length)}`;
+  useEffect(() => {
+    if (invalid) document.getElementById(invalid)?.focus();
+  }, [shown, invalid]);
 
   return (
     <EditorSheet
@@ -447,7 +479,7 @@ function DestinationSheet({
       description={locked ? t("notifications.sheet.description_locked") : t("notifications.sheet.description")}
       dirty={dirty}
       saving={saving}
-      error={!stale && payload === submitted ? error : null}
+      error={onField ? null : shown}
       notice={stale && <p role="alert" className="text-destructive text-sm">{t("notifications.sheet.stale")}</p>}
       submit={isNew ? t("notifications.sheet.submit_add") : t("common.save_changes")}
       readOnly={locked || stale}
@@ -456,6 +488,16 @@ function DestinationSheet({
     >
       {draft && kind && (
         <>
+          {/* The reason to open a paused destination, so it comes first. */}
+          {delivery?.paused_reason && (
+            <Alert>
+              <TriangleAlert className="text-warning-text" />
+              <AlertTitle>{t("notifications.delivery.saved_paused")}</AlertTitle>
+              <AlertDescription lang="en" className="break-words">
+                {delivery.paused_reason}
+              </AlertDescription>
+            </Alert>
+          )}
           <fieldset disabled={locked || saving || stale} className="space-y-4">
             <Field id="notify-service" label={t("notifications.sheet.service")} hint={t(serviceHelp[kind])} layout="horizontal">
               <Select value={kind} onValueChange={(k) => setDraft((d) => d && withKind(d, saved, k as Kind))}>
@@ -471,7 +513,7 @@ function DestinationSheet({
                 </SelectContent>
               </Select>
             </Field>
-            <Field id="notify-name" label={t("notifications.sheet.name")} layout="horizontal">
+            <Field id="notify-name" label={t("notifications.sheet.name")} layout="horizontal" error={fieldError("name")}>
               <Input id="notify-name" required value={draft.name} onChange={(e) => set({ name: e.target.value })} />
             </Field>
             {fieldsOf(kind).map((field) => (
@@ -480,6 +522,7 @@ function DestinationSheet({
                 draft={draft}
                 saved={saved}
                 field={field}
+                error={fieldError(`service.${field}`)}
                 onChange={(value) => setDraft((d) => d && (field === "url" ? withUrl(d, saved, value) : { ...d, service: setText(d.service, field, value) }))}
               />
             ))}
@@ -488,6 +531,7 @@ function DestinationSheet({
                 id="notify-topic-id"
                 label={t("notifications.field.telegram_topic_id.label")}
                 hint={t("notifications.field.telegram_topic_id.hint")}
+                error={fieldError("service.topic_id")}
                 layout="horizontal"
               >
                 <Input
@@ -554,11 +598,6 @@ function DestinationSheet({
             {draft.events.length === 0 && <p className="text-muted-foreground text-xs">{t("notifications.sheet.events_none")}</p>}
           </FieldGroup>
           {!stale && payload && <DestinationTest key={revision} destination={payload} revision={revision} />}
-          {delivery?.paused_reason && (
-            <p className="flex flex-wrap items-center gap-x-2">
-              <Paused reason={delivery.paused_reason} saved />
-            </p>
-          )}
           {saved && !stale && (
             <FieldGroup title={t("notifications.sheet.delivery")}>
               <DeliveryDetails delivery={delivery} />
@@ -575,11 +614,14 @@ function ServiceField({
   draft,
   saved,
   field,
+  error,
   onChange,
 }: {
   draft: Destination;
   saved?: Destination;
   field: TextField;
+  /** A save error about this field. */
+  error?: ReactNode;
   onChange: (value: string) => void;
 }) {
   const { t } = useTranslation();
@@ -597,11 +639,12 @@ function ServiceField({
       ? t("notifications.sheet.removed")
       : t(fieldHints[fieldId]);
   return (
-    <Field id={id} label={t(fieldLabels[fieldId])} hint={hint} layout="horizontal">
+    <Field id={id} label={t(fieldLabels[fieldId])} hint={hint} error={error} layout="horizontal">
       <div className="flex flex-wrap gap-2">
         <Input
           id={id}
-          type={hiddenFields.has(field) ? "password" : "text"}
+          // A URL field checks its form before Save, like a test does.
+          type={hiddenFields.has(field) ? "password" : field === "url" ? "url" : "text"}
           className="min-w-48 flex-1 font-mono"
           {...notAPassword}
           placeholder={value === MASK ? MASK_DOTS : fieldPlaceholders[fieldId]}
@@ -635,20 +678,28 @@ function DestinationTest({ destination, revision }: { destination: Destination; 
   const current = test.variables === destination;
   const result = current ? test.data : undefined;
   const reason = test.error?.message ?? result?.error;
+  const blocked = incomplete(destination.service);
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-3">
         <Button
           type="button"
           variant="outline"
-          disabled={test.isPending || !complete(destination.service)}
+          disabled={test.isPending || blocked !== null}
+          aria-describedby={blocked ? "notify-test-blocked" : undefined}
           onClick={() => test.mutate(destination)}
         >
           {test.isPending ? <Loader2 className="animate-spin" /> : <PlugZap />}
           {t("notifications.test.send")}
         </Button>
-        {result?.ok && <Status tone="success">{t("notifications.test.sent")}</Status>}
+        {/* Always mounted, so screen readers announce a result that appears in it. */}
+        <span role="status">{result?.ok && <Status tone="success">{t("notifications.test.sent")}</Status>}</span>
       </div>
+      {blocked && (
+        <p id="notify-test-blocked" className="text-muted-foreground text-xs">
+          {blocked === "url" ? t("notifications.test.needs_url") : t("notifications.test.needs_fields")}
+        </p>
+      )}
       {current && (test.isError || (result && !result.ok)) && (
         <p role="alert" className="text-destructive flex items-start gap-2 break-words">
           <CircleAlert className="mt-0.5 size-4 shrink-0" />

@@ -81,8 +81,9 @@ async function files(query: Filters) {
 function HealthStatus({ entry, compact }: { entry: Entry; compact?: boolean }) {
   const { t } = useTranslation();
   if (entry.item_id == null || entry.kind === "directory" || !entry.state) return null;
+  // The table's Health column is a dot wide on phones; the label stays for screen readers.
   return (
-    <Status tone={healthTones[entry.state]} compact={compact}>
+    <Status tone={healthTones[entry.state]} compact={compact} dot={compact}>
       {t(healthStates[entry.state])}
     </Status>
   );
@@ -128,6 +129,13 @@ function EntryActions({ entry, actions }: { entry: Entry; actions: Actions }) {
   );
 }
 
+/** Breakpoints of the columns phones and tablets hide. Head, rows and message rows share them, so the column count always matches. */
+const column = {
+  nextCheck: "hidden lg:table-cell",
+  added: "hidden md:table-cell",
+  size: "hidden sm:table-cell",
+};
+
 function Cells({ entry, actions, name }: { entry: Entry; actions: Actions; name: ReactNode }) {
   return (
     <>
@@ -139,13 +147,13 @@ function Cells({ entry, actions, name }: { entry: Entry; actions: Actions; name:
           <HealthStatus entry={entry} compact />
         )}
       </TableCell>
-      <TableCell className="text-muted-foreground hidden lg:table-cell" title={entry.next_check ? stamp(entry.next_check) : undefined}>
+      <TableCell className={cn("text-muted-foreground", column.nextCheck)} title={entry.next_check ? stamp(entry.next_check) : undefined}>
         {entry.next_check ? ago(entry.next_check) : ""}
       </TableCell>
-      <TableCell className="text-muted-foreground hidden md:table-cell" title={entry.added ? stamp(entry.added) : undefined}>
+      <TableCell className={cn("text-muted-foreground", column.added)} title={entry.added ? stamp(entry.added) : undefined}>
         {entry.added ? ago(entry.added) : ""}
       </TableCell>
-      <TableCell className="hidden text-right tabular-nums sm:table-cell">
+      <TableCell className={cn("text-right tabular-nums", column.size)}>
         {entry.size != null ? bytes(entry.size) : <span className="text-muted-foreground">–</span>}
       </TableCell>
       <TableCell>
@@ -173,6 +181,40 @@ function Name({ entry, detail }: { entry: Entry; detail?: ReactNode }) {
 // Tree indents scale with `--depth`, tighter on phones so names keep their room.
 const indent = "pl-[calc(var(--depth)*0.75rem)] sm:pl-[calc(var(--depth)*1.25rem)]";
 const inset = "pl-[calc(var(--depth)*0.75rem+1.75rem)] sm:pl-[calc(var(--depth)*1.25rem+1.75rem)]";
+
+/**
+ * A row with one message under Name and Health, in the tree or the list. A single cell spanning all six columns would
+ * bring back the columns phones hide (a `table-fixed` table counts them) and squeeze the names, so the other cells keep
+ * their breakpoints.
+ */
+function MessageRow({
+  depth,
+  className,
+  rowClassName,
+  children,
+}: {
+  depth: number;
+  className?: string;
+  rowClassName?: string;
+  children: ReactNode;
+}) {
+  return (
+    <TableRow className={rowClassName}>
+      <TableCell colSpan={2} style={{ "--depth": depth } as CSSProperties} className={cn("whitespace-normal", className)}>
+        {children}
+      </TableCell>
+      <TableCell className={column.nextCheck} />
+      <TableCell className={column.added} />
+      <TableCell className={column.size} />
+      <TableCell />
+    </TableRow>
+  );
+}
+
+// An open folder's toggle carries `aria-expanded`, which the row's open-menu tint also matches. Keep that tint for
+// hover, selection and an open row menu only, so open folders do not look hovered.
+const treeRow =
+  "[&:has([data-tree-toggle][aria-expanded=true]):not(:hover):not([data-state=selected]):not(:has([aria-haspopup][aria-expanded=true]))]:bg-transparent";
 
 /** One directory's children in tree mode, each expandable in place. */
 function TreeRows({
@@ -203,20 +245,16 @@ function TreeRows({
   const depthVar = { "--depth": depth } as CSSProperties;
   // A failed poll keeps the cached rows mounted, so expanded folders stay open.
   const failure = page.isError && (
-    <TableRow>
-      <TableCell colSpan={6} style={depthVar} className={cn(indent, "text-destructive")}>
-        <span lang="en">{page.error.message}</span>
-      </TableCell>
-    </TableRow>
+    <MessageRow depth={depth} className={cn(indent, "text-destructive break-words")}>
+      <span lang="en">{page.error.message}</span>
+    </MessageRow>
   );
   if (!page.data)
     return (
       failure || (
-        <TableRow>
-          <TableCell colSpan={6} style={depthVar} className={cn(indent, "text-muted-foreground")}>
-            {t("explorer.loading")}
-          </TableCell>
-        </TableRow>
+        <MessageRow depth={depth} className={cn(indent, "text-muted-foreground")}>
+          {t("explorer.loading")}
+        </MessageRow>
       )
     );
   const toggle = (p: string) =>
@@ -233,13 +271,19 @@ function TreeRows({
         const dir = entry.kind === "directory";
         const expanded = open.has(entry.path);
         return [
-          <TableRow key={entry.path} data-state={selected && entry.item_id === selected ? "selected" : undefined}>
+          <TableRow
+            key={entry.path}
+            className={dir ? treeRow : undefined}
+            data-state={selected && entry.item_id === selected ? "selected" : undefined}
+          >
             <Cells
               entry={entry}
               actions={actions}
               name={
                 <button
                   type="button"
+                  data-tree-toggle={dir || undefined}
+                  aria-expanded={dir ? expanded : undefined}
                   style={depthVar}
                   className={cn(indent, "flex w-full min-w-0 items-center gap-1 text-left")}
                   onClick={() => (dir ? toggle(entry.path) : entry.item_id && actions.select(entry))}
@@ -271,23 +315,19 @@ function TreeRows({
         ];
       })}
       {page.data.total > page.data.entries.length && (
-        <TableRow>
-          <TableCell colSpan={6} style={depthVar} className={inset}>
-            <Button variant="ghost" size="xs" onClick={() => setLimit((l) => l + LIMIT)} disabled={page.isFetching}>
-              {t("explorer.tree.load_more", {
-                shown: Math.min(LIMIT, page.data.total - page.data.entries.length),
-                count: page.data.total - page.data.entries.length,
-              })}
-            </Button>
-          </TableCell>
-        </TableRow>
+        <MessageRow depth={depth} className={inset}>
+          <Button variant="ghost" size="xs" onClick={() => setLimit((l) => l + LIMIT)} disabled={page.isFetching}>
+            {t("explorer.tree.load_more", {
+              shown: Math.min(LIMIT, page.data.total - page.data.entries.length),
+              count: page.data.total - page.data.entries.length,
+            })}
+          </Button>
+        </MessageRow>
       )}
       {page.data.total === 0 && (
-        <TableRow>
-          <TableCell colSpan={6} style={depthVar} className={cn(inset, "text-muted-foreground")}>
-            {t("explorer.tree.empty")}
-          </TableCell>
-        </TableRow>
+        <MessageRow depth={depth} className={cn(inset, "text-muted-foreground")}>
+          {t("explorer.tree.empty")}
+        </MessageRow>
       )}
     </>
   );
@@ -833,7 +873,10 @@ function Details({
                             ? t("explorer.details.kind_multipart")
                             : t("explorer.details.kind_file")}
                       </Fact>
-                      <Fact label={t("explorer.details.size")}>{entry.size != null ? bytes(entry.size) : "–"}</Fact>
+                      {/* A folder has no size of its own; Contents gives its total. */}
+                      {(entry.size != null || entry.kind !== "directory") && (
+                        <Fact label={t("explorer.details.size")}>{entry.size != null ? bytes(entry.size) : "–"}</Fact>
+                      )}
                       {entry.kind !== "directory" && (
                         <Fact label={t("explorer.details.encrypted")}>
                           {entry.encrypted ? t("explorer.details.encrypted_yes") : t("explorer.details.encrypted_no")}
@@ -849,9 +892,11 @@ function Details({
                         </Fact>
                       )}
                       {entry.added && <Fact label={t("explorer.details.added")}>{stamp(entry.added)}</Fact>}
-                      <Fact label={t("explorer.details.health")}>
-                        <HealthStatus entry={entry} />
-                      </Fact>
+                      {entry.kind !== "directory" && entry.state && (
+                        <Fact label={t("explorer.details.health")}>
+                          <HealthStatus entry={entry} />
+                        </Fact>
+                      )}
                       {entry.last_check && <Fact label={t("explorer.details.last_check")}>{stamp(entry.last_check)}</Fact>}
                       {entry.next_check && <Fact label={t("explorer.details.next_check")}>{stamp(entry.next_check)}</Fact>}
                       {segments && (
@@ -1076,9 +1121,10 @@ export function Explorer() {
         <TableHead className="w-8 sm:w-32">
           <span className="sr-only sm:not-sr-only">{t("explorer.column.health")}</span>
         </TableHead>
-        <TableHead className="hidden w-28 lg:table-cell">{t("explorer.column.next_check")}</TableHead>
-        <TableHead className="hidden w-28 md:table-cell">{t("explorer.column.added")}</TableHead>
-        <TableHead className="hidden w-24 text-right sm:table-cell">{t("explorer.column.size")}</TableHead>
+        {/* Long labels (German) wrap instead of running into the next head; a wider column would cost Name its room. */}
+        <TableHead className={cn("w-28 whitespace-normal", column.nextCheck)}>{t("explorer.column.next_check")}</TableHead>
+        <TableHead className={cn("w-28 whitespace-normal", column.added)}>{t("explorer.column.added")}</TableHead>
+        <TableHead className={cn("w-24 text-right", column.size)}>{t("explorer.column.size")}</TableHead>
         <TableHead className="w-20">
           <span className="sr-only">{t("common.actions")}</span>
         </TableHead>
@@ -1257,11 +1303,13 @@ export function Explorer() {
           <>
             {list.data.total > 0 && (
               <p className="text-muted-foreground mb-2 tabular-nums">
-                {t("explorer.list.showing", {
-                  count: list.data.total,
-                  first: offset + 1,
-                  last: offset + list.data.entries.length,
-                })}
+                {offset === 0 && list.data.entries.length >= list.data.total
+                  ? t("explorer.list.matching", { count: list.data.total })
+                  : t("explorer.list.showing", {
+                      count: list.data.total,
+                      first: offset + 1,
+                      last: offset + list.data.entries.length,
+                    })}
               </p>
             )}
             <Panel className={cn(list.isFetching && "opacity-80")}>
@@ -1269,19 +1317,17 @@ export function Explorer() {
                 {header}
                 <TableBody>
                   {list.data.total === 0 && (
-                    <TableRow className="[&>td]:hover:bg-inherit">
-                      <TableCell colSpan={6} className="py-10 text-center whitespace-normal">
-                        <p className="font-medium">{t("common.no_results")}</p>
-                        <p className="text-muted-foreground mt-1">
-                          {filters.search
-                            ? t("explorer.list.no_match", { term: filters.search })
-                            : t("explorer.list.no_match_filters")}
-                        </p>
-                        <Button variant="outline" size="sm" className="mt-4" onClick={clearFilters}>
-                          {t("common.clear_filters")}
-                        </Button>
-                      </TableCell>
-                    </TableRow>
+                    <MessageRow depth={0} rowClassName="[&>td]:hover:bg-inherit" className="py-10">
+                      <p className="font-medium">{t("common.no_results")}</p>
+                      <p className="text-muted-foreground mt-1">
+                        {filters.search
+                          ? t("explorer.list.no_match", { term: filters.search })
+                          : t("explorer.list.no_match_filters")}
+                      </p>
+                      <Button variant="outline" size="sm" className="mt-4" onClick={clearFilters}>
+                        {t("common.clear_filters")}
+                      </Button>
+                    </MessageRow>
                   )}
                   {list.data.entries.map((entry) => (
                     <TableRow key={entry.path} data-state={entry.item_id === selected ? "selected" : undefined}>

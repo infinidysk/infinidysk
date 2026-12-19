@@ -127,7 +127,12 @@
 
 @layer base {
   * {
-    @apply border-border outline-ring/50;
+    @apply border-border outline-ring;
+  }
+  /* The focus indicator for everything that has no ring of its own: full-strength `ring` reaches 3:1 on every
+     surface in both themes, where `ring/50` measured 2.2:1. Primitives replace it with `outline-none` and a ring. */
+  :focus-visible {
+    @apply outline-2 outline-offset-2;
   }
   html {
     @apply font-sans;

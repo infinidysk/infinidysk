@@ -152,7 +152,17 @@ export function forSubmission(draft: Destination): Destination {
   return draft;
 }
 
-/** Whether every required field holds a value, so a test can run. A stored value counts. */
-export function complete(service: Service): boolean {
-  return fieldsOf(service.kind).every((f) => optional(service.kind, f) || text(service, f).trim() !== "");
+/**
+ * What stops a test from running: an empty required field, or a URL that does not parse, as a `type="url"` input
+ * checks it. A stored value counts as filled.
+ */
+export function incomplete(service: Service): "missing" | "url" | null {
+  const { kind } = service;
+  if (fieldsOf(kind).some((f) => !optional(kind, f) && text(service, f).trim() === "")) return "missing";
+  const url = text(service, "url").trim();
+  if (fieldsOf(kind).includes("url") && url !== MASK && !URL.canParse(url)) return "url";
+  return null;
 }
+
+/** Whether a test can run with these values. */
+export const complete = (service: Service): boolean => incomplete(service) === null;

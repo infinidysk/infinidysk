@@ -1,25 +1,16 @@
-import { type ReactNode, useState, useSyncExternalStore } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CircleAlert, DatabaseZap, Loader2, PlugZap, TriangleAlert } from "lucide-react";
+import { CircleAlert, DatabaseZap, Eye, EyeOff, Loader2, PlugZap, TriangleAlert } from "lucide-react";
 import { Trans, useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "./api/client";
 import { ago, bytes, num, pct, stamp } from "./format";
 import type { MessageKey } from "./i18n";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { ConfirmButton, Failure, Field, SettingsPanel, SettingsSection, Status, TextConfirmDialog } from "./ui";
+import { ConfirmButton, ConfirmDialog, Failure, Field, IconButton, SettingsPanel, SettingsSection, Status, TextConfirmDialog } from "./ui";
 import { notAPassword } from "./settings";
+import { CleanupPaused, useCleanupPause } from "./par2";
 
 type Migration = Schemas["MigrationView"];
 
@@ -65,17 +56,25 @@ const stages: Record<Schemas["ProgressStage"], MessageKey> = {
   switching: "database.stage.switching",
 };
 
-/** Settings → Database: which database runs, and moving from SQLite to PostgreSQL. */
-export function DatabasePanel({ title, description }: { title: string; description: string }) {
-  const { t } = useTranslation();
-  const view = useQuery({
+/** Which database runs and any move in progress. Polls while a move runs. */
+export function useDatabase() {
+  return useQuery({
     queryKey: ["database"],
     queryFn: () => body(api.GET("/api/v1/database")),
     refetchInterval: (q) => (q.state.data?.migration ? 1000 : false),
   });
+}
+
+/** Settings → Database: which database runs, and moving from SQLite to PostgreSQL. */
+export function DatabasePanel({ title, description }: { title: string; description: string }) {
+  const { t } = useTranslation();
+  const view = useDatabase();
   const data = view.data;
+  const { pause, error: pauseError } = useCleanupPause("database_settings");
   return (
     <SettingsSection title={title} description={description}>
+      {pause && <CleanupPaused pause={pause} here />}
+      {pauseError && <Failure error={pauseError} />}
       {!data ? (
         view.isError ? (
           <Failure error={view.error} />
@@ -172,6 +171,7 @@ function Start({ folder }: { folder: string }) {
   const { t } = useTranslation();
   const client = useQueryClient();
   const [url, setUrl] = useState("");
+  const [shown, setShown] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const check = useMutation({ mutationFn: (target: string) => body(api.POST("/api/v1/database/check", { body: { url: target } })) });
   const start = useMutation({
@@ -183,16 +183,27 @@ function Start({ folder }: { folder: string }) {
   return (
     <div className="space-y-4">
       <Field id="database-url" label={t("database.url.label")} hint={t("database.url.hint")}>
-        <Input
-          id="database-url"
-          type="password"
-          className="font-mono"
-          {...notAPassword}
-          // An example URL, the same in every language. i18next-instrument-ignore-next-line
-          placeholder="postgres://infinidysk:secret@db:5432/infinidysk"
-          value={url}
-          onChange={(e) => setUrl(e.target.value.trim())}
-        />
+        <div className="flex gap-2">
+          <Input
+            id="database-url"
+            type={shown ? "text" : "password"}
+            className="flex-1 font-mono"
+            {...notAPassword}
+            // An example URL, the same in every language. i18next-instrument-ignore-next-line
+            placeholder="postgres://infinidysk:secret@db:5432/infinidysk"
+            value={url}
+            onChange={(e) => setUrl(e.target.value.trim())}
+          />
+          <IconButton
+            variant="outline"
+            size="icon"
+            label={shown ? t("database.url.hide") : t("database.url.reveal")}
+            aria-controls="database-url"
+            onClick={() => setShown((s) => !s)}
+          >
+            {shown ? <EyeOff /> : <Eye />}
+          </IconButton>
+        </div>
       </Field>
       <div className="flex flex-wrap items-center gap-3">
         <Button type="button" variant="outline" disabled={check.isPending || !url} onClick={() => check.mutate(url)}>
@@ -227,15 +238,15 @@ function Start({ folder }: { folder: string }) {
         </Button>
         {start.isError && start.variables === url && <Failure error={start.error} />}
       </div>
-      <Confirm
+      <ConfirmDialog
         open={confirming}
         onOpenChange={setConfirming}
+        variant="default"
         title={t("database.copy.title")}
+        message={<Trans i18nKey="database.copy.message" values={{ folder }} components={{ code: <code className="break-all" /> }} />}
         confirm={t("database.copy.confirm")}
         onConfirm={() => start.mutate(url)}
-      >
-        <Trans i18nKey="database.copy.message" values={{ folder }} components={{ code: <code className="break-all" /> }} />
-      </Confirm>
+      />
     </div>
   );
 }
@@ -336,7 +347,7 @@ function Move({ migration, target }: { migration: Migration; target?: string | n
         )}
         {migration.state !== "cutover" && (
           <ConfirmButton
-            label={cancel.isPending ? t("database.cancel.pending") : t("common.cancel")}
+            label={cancel.isPending ? t("database.cancel.pending") : t("database.cancel.button")}
             variant="outline"
             disabled={cancel.isPending || cutover.isPending}
             title={t("database.cancel.title")}
@@ -348,48 +359,15 @@ function Move({ migration, target }: { migration: Migration; target?: string | n
         {cancel.isError && <Failure error={cancel.error} />}
         {cutover.isError && <Failure error={cutover.error} />}
       </div>
-      <Confirm
+      <ConfirmDialog
         open={confirming}
         onOpenChange={setConfirming}
+        variant="default"
         title={t("database.switch.title")}
+        message={<Trans i18nKey="database.switch.message" values={{ file: SQLITE_COPY }} components={{ code: <code /> }} />}
         confirm={t("database.switch.confirm")}
         onConfirm={() => cutover.mutate()}
-      >
-        <Trans i18nKey="database.switch.message" values={{ file: SQLITE_COPY }} components={{ code: <code /> }} />
-      </Confirm>
+      />
     </div>
-  );
-}
-
-/** Asks before a non-destructive step. */
-function Confirm({
-  open,
-  onOpenChange,
-  title,
-  confirm,
-  onConfirm,
-  children,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  title: string;
-  confirm: string;
-  onConfirm: () => void;
-  children: ReactNode;
-}) {
-  const { t } = useTranslation();
-  return (
-    <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>{title}</AlertDialogTitle>
-          <AlertDialogDescription className="break-words">{children}</AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel>{t("database.not_now")}</AlertDialogCancel>
-          <AlertDialogAction onClick={onConfirm}>{confirm}</AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
   );
 }

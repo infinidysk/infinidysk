@@ -1,6 +1,6 @@
 import { Fragment, type ReactNode, useState } from "react";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowRight, CircleAlert, Loader2, ScrollText, TriangleAlert } from "lucide-react";
+import { ArrowRight, ChevronRight, CircleAlert, Loader2, ScrollText, TriangleAlert } from "lucide-react";
 import type { TFunction } from "i18next";
 import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
@@ -11,6 +11,7 @@ import type { MessageKey } from "./i18n";
 import type { Settings as Doc } from "./settings";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -47,19 +48,72 @@ export const jobTitles: Record<Job, MessageKey> = {
   "fetch-recovery-data": "maintenance.jobs.fetch_recovery_data.title",
 };
 
-export const jobTips: Record<Job, MessageKey> = {
-  "backup-database": "maintenance.jobs.backup_database.details",
-  "remove-unlinked": "maintenance.jobs.remove_unlinked.tip",
-  "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.tip",
-  "remove-dead-links": "maintenance.jobs.remove_dead_links.tip",
-  "compact-database": "maintenance.jobs.compact_database.tip",
-  "fetch-recovery-data": "maintenance.jobs.fetch_recovery_data.tip",
+/** One sentence on why the job exists, for its InfoTip. The rules are in `jobRules`, under How it works. */
+const jobTips: Record<Job, MessageKey> = {
+  "backup-database": "maintenance.jobs.backup_database.why",
+  "remove-unlinked": "maintenance.jobs.remove_unlinked.why",
+  "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.why",
+  "remove-dead-links": "maintenance.jobs.remove_dead_links.why",
+  "compact-database": "maintenance.jobs.compact_database.why",
+  "fetch-recovery-data": "maintenance.jobs.fetch_recovery_data.why",
+};
+
+/** The rules of each job, one list item each, in the How it works section of its card. Keyed `job/rule`, in order. */
+const jobRules = {
+  "backup-database/what": "maintenance.jobs.backup_database.rules.what",
+  "backup-database/checksum": "maintenance.jobs.backup_database.rules.checksum",
+  "backup-database/prune": "maintenance.jobs.backup_database.rules.prune",
+  "backup-database/room": "maintenance.jobs.backup_database.rules.room",
+  "backup-database/order": "maintenance.jobs.backup_database.rules.order",
+  "backup-database/postgres": "maintenance.jobs.backup_database.rules.postgres",
+  "remove-unlinked/meaning": "maintenance.jobs.remove_unlinked.rules.meaning",
+  "remove-unlinked/two_runs": "maintenance.jobs.remove_unlinked.rules.two_runs",
+  "remove-unlinked/dry_run": "maintenance.jobs.remove_unlinked.rules.dry_run",
+  "remove-unlinked/stops": "maintenance.jobs.remove_unlinked.rules.stops",
+  "remove-unlinked/review": "maintenance.jobs.remove_unlinked.rules.review",
+  "remove-unlinked/folder_removed": "maintenance.jobs.remove_unlinked.rules.folder_removed",
+  "remove-unread-downloads/scope": "maintenance.jobs.remove_unread_downloads.rules.scope",
+  "remove-unread-downloads/played": "maintenance.jobs.remove_unread_downloads.rules.played",
+  "remove-unread-downloads/play_counts": "maintenance.jobs.remove_unread_downloads.rules.play_counts",
+  "remove-unread-downloads/arr_folders": "maintenance.jobs.remove_unread_downloads.rules.arr_folders",
+  "remove-unread-downloads/stays": "maintenance.jobs.remove_unread_downloads.rules.stays",
+  "remove-unread-downloads/links_as_of": "maintenance.jobs.remove_unread_downloads.rules.links_as_of",
+  "remove-unread-downloads/cap": "maintenance.jobs.remove_unread_downloads.rules.cap",
+  "remove-unread-downloads/recording": "maintenance.jobs.remove_unread_downloads.rules.recording",
+  "remove-unread-downloads/crash": "maintenance.jobs.remove_unread_downloads.rules.crash",
+  "remove-unread-downloads/finish_time": "maintenance.jobs.remove_unread_downloads.rules.finish_time",
+  "remove-dead-links/meaning": "maintenance.jobs.remove_dead_links.rules.meaning",
+  "remove-dead-links/search": "maintenance.jobs.remove_dead_links.rules.search",
+  "remove-dead-links/limit": "maintenance.jobs.remove_dead_links.rules.limit",
+  "remove-dead-links/stops": "maintenance.jobs.remove_dead_links.rules.stops",
+  "remove-dead-links/review": "maintenance.jobs.remove_dead_links.rules.review",
+  "compact-database/threshold": "maintenance.jobs.compact_database.rules.threshold",
+  "compact-database/scope": "maintenance.jobs.compact_database.rules.scope",
+  "compact-database/waits": "maintenance.jobs.compact_database.rules.waits",
+  "compact-database/postgres": "maintenance.jobs.compact_database.rules.postgres",
+  "fetch-recovery-data/experiment": "maintenance.jobs.fetch_recovery_data.rules.experiment",
+  "fetch-recovery-data/keeps": "maintenance.jobs.fetch_recovery_data.rules.keeps",
+  "fetch-recovery-data/order": "maintenance.jobs.fetch_recovery_data.rules.order",
+  "fetch-recovery-data/skips": "maintenance.jobs.fetch_recovery_data.rules.skips",
+  "fetch-recovery-data/budget": "maintenance.jobs.fetch_recovery_data.rules.budget",
+  "fetch-recovery-data/limits": "maintenance.jobs.fetch_recovery_data.rules.limits",
+  "fetch-recovery-data/dry_run": "maintenance.jobs.fetch_recovery_data.rules.dry_run",
+} as const satisfies Record<`${Job}/${string}`, MessageKey>;
+
+/** The name of each job's How it works button: one whole message per job that starts with the visible text. */
+const jobHow: Record<Job, MessageKey> = {
+  "backup-database": "maintenance.jobs.backup_database.how",
+  "remove-unlinked": "maintenance.jobs.remove_unlinked.how",
+  "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.how",
+  "remove-dead-links": "maintenance.jobs.remove_dead_links.how",
+  "compact-database": "maintenance.jobs.compact_database.how",
+  "fetch-recovery-data": "maintenance.jobs.fetch_recovery_data.how",
 };
 
 const jobBlurbs: Record<Job, MessageKey> = {
   "backup-database": "maintenance.jobs.backup_database.blurb",
   "remove-unlinked": "maintenance.jobs.remove_unlinked.blurb",
-  "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.blurb",
+  "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.blurb_days",
   "remove-dead-links": "maintenance.jobs.remove_dead_links.blurb",
   "compact-database": "maintenance.jobs.compact_database.blurb",
   "fetch-recovery-data": "maintenance.jobs.fetch_recovery_data.blurb",
@@ -68,7 +122,7 @@ const jobBlurbs: Record<Job, MessageKey> = {
 const jobConfirms: Record<Job, MessageKey> = {
   "backup-database": "maintenance.jobs.backup_database.confirm",
   "remove-unlinked": "maintenance.jobs.remove_unlinked.confirm",
-  "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.confirm",
+  "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.confirm_period",
   "remove-dead-links": "maintenance.jobs.remove_dead_links.confirm",
   "compact-database": "maintenance.jobs.compact_database.confirm",
   "fetch-recovery-data": "maintenance.jobs.fetch_recovery_data.confirm",
@@ -93,14 +147,32 @@ const jobSchedule: Record<Job, MessageKey> = {
   "fetch-recovery-data": "maintenance.jobs.fetch_recovery_data.schedule",
 };
 
-/** The title of the dialog that asks before Run now; remove unlinked files asks with a typed word instead. */
-const jobRunNow: Record<Exclude<Job, "remove-unlinked">, MessageKey> = {
+/** The title of the dialog that asks before Run now. The jobs in `typedTitles` ask with a typed word instead. */
+const jobRunNow: Record<Exclude<Job, TypedJob>, MessageKey> = {
   "backup-database": "maintenance.jobs.backup_database.run_now",
-  "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.run_now",
   "remove-dead-links": "maintenance.jobs.remove_dead_links.run_now",
   "compact-database": "maintenance.jobs.compact_database.run_now",
   "fetch-recovery-data": "maintenance.jobs.fetch_recovery_data.run_now",
 };
+
+/** Jobs whose Run now deletes files or downloads for good, so it asks for a typed word (DESIGN.md › Modality). */
+type TypedJob = "remove-unlinked" | "remove-unread-downloads";
+const typedTitles: Record<TypedJob, MessageKey> = {
+  "remove-unlinked": "maintenance.delete_unlinked.title",
+  "remove-unread-downloads": "maintenance.delete_unread.title",
+};
+const typedConfirms: Record<TypedJob, MessageKey> = {
+  "remove-unlinked": "maintenance.delete_unlinked.confirm",
+  "remove-unread-downloads": "maintenance.delete_unread.confirm",
+};
+const typedWords: Record<TypedJob, MessageKey> = {
+  "remove-unlinked": "maintenance.delete_unlinked.word",
+  "remove-unread-downloads": "maintenance.delete_unread.word",
+};
+const isTyped = (job: Job): job is TypedJob => Object.hasOwn(typedTitles, job);
+
+/** Jobs that delete nothing; their Run now confirmation is not red. */
+const deletesNothing = new Set<Job>(["backup-database", "compact-database", "fetch-recovery-data"]);
 
 const outcomeLabels: Record<Outcome, MessageKey> = {
   finished: "maintenance.outcome.finished",
@@ -280,7 +352,12 @@ export function MaintenancePanel({
   return (
     <div className="space-y-8">
       <Field
-        label={t("maintenance.window.label")}
+        label={
+          <>
+            {t("maintenance.window.label")}
+            <Locked locked={locked("maintenance.window")} />
+          </>
+        }
         hint={
           <>
             {view.data ? t("maintenance.window.hint_zone", { zone: view.data.time_zone }) : t("maintenance.window.hint")}
@@ -613,6 +690,31 @@ function RecoveryJob({
   );
 }
 
+/** The job's rules behind a disclosure, so its InfoTip stays one sentence. */
+function HowItWorks({ job }: { job: Job }) {
+  const { t } = useTranslation();
+  return (
+    <Collapsible className="group/how mt-2">
+      <CollapsibleTrigger
+        aria-label={t(jobHow[job])}
+        className="text-muted-foreground hover:text-foreground relative flex items-center gap-1 rounded-sm text-xs font-medium after:absolute after:-inset-x-2 after:-inset-y-1.5"
+      >
+        <ChevronRight className="size-3.5 transition-transform group-data-[state=open]/how:rotate-90" />
+        {t("maintenance.job.how_it_works")}
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <ul className="text-muted-foreground mt-2 max-w-prose list-disc space-y-1 pl-4 text-xs">
+          {(Object.keys(jobRules) as (keyof typeof jobRules)[])
+            .filter((id) => id.startsWith(`${job}/`))
+            .map((id) => (
+              <li key={id}>{t(jobRules[id])}</li>
+            ))}
+        </ul>
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}
+
 function StepNumber({ step }: { step: number }) {
   return (
     <span className="bg-muted text-muted-foreground mr-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded text-xs tabular-nums">
@@ -666,28 +768,42 @@ export function JobCard({
   const r = job.report;
   const busy = !!running || start.isPending;
   const id = `job-${job.job}`;
-  const waits = job.unavailable_reason ?? (unsaved ? t("maintenance.job.save_first") : undefined);
-  const runWait = waits ?? runWaits;
+  /** Its commands wait for a reason shown on the card: the server's, or unsaved settings. */
+  const waits = !!job.unavailable_reason || !!unsaved;
+  const runWait = waits || !!runWaits;
+  /** Another job runs, so this one's commands wait. */
+  const other = !!running && !mine;
 
   return (
     <div className="bg-card rounded-lg border">
-      <div className="flex items-start justify-between gap-4 p-4">
-        <div className="min-w-0">
+      {/* Wraps on phones, so a Set by environment badge moves the switch below instead of squeezing the title. */}
+      <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 p-4">
+        <div className="min-w-0 flex-1 basis-56">
           <div className="flex items-center gap-1.5 font-medium">
             {step != null && <StepNumber step={step} />}
             {t(jobTitles[job.job])}
             <InfoTip label={t(jobAbout[job.job])}>{t(jobTips[job.job])}</InfoTip>
           </div>
           <p className="text-muted-foreground mt-0.5 text-xs">{t(jobBlurbs[job.job])}</p>
+          <HowItWorks job={job.job} />
         </div>
         {job.always_scheduled ? (
           <span className="text-muted-foreground shrink-0 text-xs">{t("maintenance.schedule.always")}</span>
         ) : (
-          <label htmlFor={id} className="text-muted-foreground flex shrink-0 items-center gap-2 text-xs">
-            {t("maintenance.schedule.toggle")}
-            {/* Every job has this switch, so its name says which job runs daily. */}
-            <Switch id={id} aria-label={t(jobSchedule[job.job])} checked={scheduled} disabled={locked || ((!!job.unavailable_reason || !!runWaits) && !scheduled)} onCheckedChange={onScheduled} />
-          </label>
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-x-2 gap-y-1">
+            <Locked locked={locked} />
+            <label htmlFor={id} className="text-muted-foreground flex items-center gap-2 text-xs">
+              {t("maintenance.schedule.toggle")}
+              {/* Every job has this switch, so its name says which job runs daily. */}
+              <Switch
+                id={id}
+                aria-label={t(jobSchedule[job.job])}
+                checked={scheduled}
+                disabled={locked || ((!!job.unavailable_reason || !!runWaits) && !scheduled)}
+                onCheckedChange={onScheduled}
+              />
+            </label>
+          </div>
         )}
       </div>
       {children}
@@ -756,27 +872,24 @@ export function JobCard({
             </Button>
           ) : (
             <>
+              {/* The reason a command waits shows as text on the card, not in a hover title. */}
               {job.has_dry_run && (
-                <span title={busy ? undefined : waits}>
-                  <Button type="button" variant="outline" size="sm" disabled={busy || !!waits} onClick={() => start.mutate(true)}>
-                    {t("maintenance.job.dry_run")}
-                  </Button>
-                </span>
+                <Button type="button" variant="outline" size="sm" disabled={busy || waits} onClick={() => start.mutate(true)}>
+                  {t("maintenance.job.dry_run")}
+                </Button>
               )}
               {busy || runWait ? (
-                // A disabled button gets no hover, so the reason sits on its wrapper.
-                <span title={waits ?? (busy ? t("maintenance.job.another_running") : runWaits)}>
-                  <Button type="button" variant="outline" size="sm" disabled>
-                    {t("maintenance.job.run_now")}
-                  </Button>
-                </span>
-              ) : job.job === "remove-unlinked" ? (
+                <Button type="button" variant="outline" size="sm" disabled>
+                  {t("maintenance.job.run_now")}
+                </Button>
+              ) : isTyped(job.job) ? (
                 <Button type="button" variant="outline" size="sm" onClick={() => setDeleting(true)}>
                   {t("maintenance.job.run_now")}
                 </Button>
               ) : (
                 <ConfirmButton
                   variant="outline"
+                  confirmVariant={deletesNothing.has(job.job) ? "default" : "destructive"}
                   label={t("maintenance.job.run_now")}
                   title={t(jobRunNow[job.job])}
                   message={
@@ -792,7 +905,7 @@ export function JobCard({
             </>
           )}
           {r && r.unlinked > 0 && !mine && (
-            <Button type="button" variant={reviewable(r) ? "default" : "ghost"} size="sm" onClick={() => setReviewing(true)}>
+            <Button type="button" variant={reviewable(r) ? "outline" : "ghost"} size="sm" onClick={() => setReviewing(true)}>
               {reviewable(r)
                 ? t("maintenance.job.review")
                 : job.job === "remove-unread-downloads"
@@ -806,20 +919,29 @@ export function JobCard({
             </Link>
           </Button>
         </div>
+        {other && <p className="text-muted-foreground text-xs">{t("maintenance.job.waits_for_other")}</p>}
+        {/* Without a report the status line above already shows the reason. */}
+        {!mine && r && job.unavailable_reason && (
+          <p lang="en" className="text-muted-foreground text-xs break-words">
+            {job.unavailable_reason}
+          </p>
+        )}
       </div>
       {unsaved && !mine && !job.unavailable_reason && (
         <p className="text-muted-foreground -mt-1 px-4 pb-3 text-xs">{t("maintenance.job.save_first_to_run")}</p>
       )}
       {reviewing && <ReportDialog job={job.job} busy={busy} unsaved={!!unsaved} onClose={() => setReviewing(false)} />}
-      <TextConfirmDialog
-        open={deleting}
-        onOpenChange={setDeleting}
-        title={t("maintenance.delete_unlinked.title")}
-        message={t(jobConfirms[job.job])}
-        expected={t("maintenance.delete_unlinked.word")}
-        confirm={t("maintenance.delete_unlinked.confirm")}
-        onConfirm={() => start.mutate(false)}
-      />
+      {isTyped(job.job) && (
+        <TextConfirmDialog
+          open={deleting}
+          onOpenChange={setDeleting}
+          title={t(typedTitles[job.job])}
+          message={t(jobConfirms[job.job])}
+          expected={t(typedWords[job.job])}
+          confirm={t(typedConfirms[job.job])}
+          onConfirm={() => start.mutate(false)}
+        />
+      )}
     </div>
   );
 }
@@ -842,6 +964,41 @@ function reviewNote(t: TFunction, r: Report): string {
   if (now) sentences.push(t("maintenance.review.note_now", { count: now }));
   if (r.deferred) sentences.push(t("maintenance.review.note_later", { count: r.deferred }));
   return sentences.join(" ");
+}
+
+/**
+ * How many items confirming a review deletes now. Zero when it only schedules removals, which deletes nothing yet,
+ * so it needs no typed confirmation.
+ */
+function removedNow(job: Job, r: Report): number {
+  return job === "remove-unlinked" ? dueNow(r) : r.unlinked;
+}
+
+/** The confirm button of a review, which the typed confirmation repeats. */
+function reviewLabel(t: TFunction, job: Job, r: Report): string {
+  if (job === "remove-unlinked") return reviewAction(t, r);
+  if (job === "remove-dead-links") return t("maintenance.report.remove_links", { count: r.unlinked });
+  return t("maintenance.report.remove_downloads", { count: r.unlinked });
+}
+
+/** The typed confirmation of a review that deletes now: title and what cannot be undone. */
+function reviewConfirm(t: TFunction, job: Job, r: Report): { title: string; message: ReactNode } {
+  const count = removedNow(job, r);
+  if (job === "remove-dead-links") {
+    return { title: t("maintenance.report.confirm.title_links", { count }), message: t("maintenance.report.confirm.links") };
+  }
+  if (job === "remove-unread-downloads") {
+    return { title: t("maintenance.report.confirm.title_downloads", { count }), message: t("maintenance.report.confirm.downloads") };
+  }
+  return {
+    title: t("maintenance.report.confirm.title_files", { count }),
+    message: (
+      <>
+        {reviewNote(t, r)}
+        <span className="mt-2 block">{t("maintenance.report.confirm.files")}</span>
+      </>
+    ),
+  };
 }
 
 /** How many items a report lists. Only jobs that find files, downloads or links have a report to review. */
@@ -870,6 +1027,8 @@ function ReportDialog({ job, busy, unsaved, onClose }: { job: Job; busy: boolean
     mutationFn: (at_ms: number) => body(api.POST("/api/v1/maintenance/{job}/report/confirm", { params: { path: { job } }, body: { at_ms } })),
     onSuccess: (view) => done(view),
   });
+  /** The report as shown when the typed confirmation opened, so a newer report cannot change what is confirmed. */
+  const [asked, setAsked] = useState<Report | null>(null);
   const dismiss = useMutation({
     mutationFn: () => body(api.DELETE("/api/v1/maintenance/{job}/report", { params: { path: { job } } })),
     onSuccess: () => done(),
@@ -944,8 +1103,13 @@ function ReportDialog({ job, busy, unsaved, onClose }: { job: Job; busy: boolean
             )}
             {unsaved && reviewable(r) && <p className="text-muted-foreground text-xs">{t("maintenance.report.save_first")}</p>}
             {confirm.isError && (
-              <p lang="en" className="text-destructive text-xs">
+              <p role="alert" lang="en" className="text-destructive text-xs break-words">
                 {confirm.error.message}
+              </p>
+            )}
+            {dismiss.isError && (
+              <p role="alert" lang="en" className="text-destructive text-xs break-words">
+                {dismiss.error.message}
               </p>
             )}
           </div>
@@ -962,17 +1126,28 @@ function ReportDialog({ job, busy, unsaved, onClose }: { job: Job; busy: boolean
             {t("common.close")}
           </Button>
           {r && reviewable(r) && (
-            <Button variant="destructive" disabled={busy || unsaved || confirm.isPending} onClick={() => confirm.mutate(r.at_ms)}>
+            <Button
+              variant="destructive"
+              disabled={busy || unsaved || confirm.isPending}
+              // Deleting now asks for the typed count; scheduling only deletes nothing yet.
+              onClick={() => (removedNow(job, r) > 0 ? setAsked(r) : confirm.mutate(r.at_ms))}
+            >
               {confirm.isPending && <Loader2 className="animate-spin" />}
-              {unlinked
-                ? reviewAction(t, r)
-                : links
-                  ? t("maintenance.report.remove_links", { count: r.unlinked })
-                  : t("maintenance.report.remove_downloads", { count: r.unlinked })}
+              {reviewLabel(t, job, r)}
             </Button>
           )}
         </DialogFooter>
       </DialogContent>
+      {asked && (
+        <TextConfirmDialog
+          open
+          onOpenChange={(open) => !open && setAsked(null)}
+          {...reviewConfirm(t, job, asked)}
+          expected={String(removedNow(job, asked))}
+          confirm={reviewLabel(t, job, asked)}
+          onConfirm={() => confirm.mutate(asked.at_ms)}
+        />
+      )}
     </Dialog>
   );
 }
@@ -997,8 +1172,12 @@ function amount(t: TFunction, run: Schemas["MaintenanceRun"]): string {
   return waiting ? `${files} · ${waiting}` : files;
 }
 
+/** Runs shown at first and added by each Show more (DESIGN.md › Tables › Feeds). */
+const RUN_ROWS = 10;
+
 function Runs({ runs }: { runs: Schemas["MaintenanceRun"][] }) {
   const { t } = useTranslation();
+  const [limit, setLimit] = useState(RUN_ROWS);
   return (
     <div className="space-y-3">
       <h3 className="font-medium">{t("maintenance.runs.title")}</h3>
@@ -1007,7 +1186,7 @@ function Runs({ runs }: { runs: Schemas["MaintenanceRun"][] }) {
       ) : (
         <Panel>
           <ul className="divide-y text-xs">
-            {runs.map((run) => (
+            {runs.slice(0, limit).map((run) => (
               <li key={`${run.job}-${run.started_ms}`} className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-0.5 px-3 py-2 sm:grid-cols-[10rem_1fr_auto_auto]">
                 <span className="text-muted-foreground tabular-nums" title={stamp(run.started_ms)}>
                   {ago(run.started_ms)}
@@ -1035,6 +1214,21 @@ function Runs({ runs }: { runs: Schemas["MaintenanceRun"][] }) {
             ))}
           </ul>
         </Panel>
+      )}
+      {runs.length > RUN_ROWS && (
+        <div className="text-muted-foreground flex items-center justify-end gap-2 text-xs">
+          <span className="tabular-nums">{t("maintenance.runs.shown", { shown: Math.min(limit, runs.length), total: runs.length })}</span>
+          {limit > RUN_ROWS && (
+            <Button type="button" variant="ghost" size="sm" onClick={() => setLimit(RUN_ROWS)}>
+              {t("common.show_fewer")}
+            </Button>
+          )}
+          {limit < runs.length && (
+            <Button type="button" variant="outline" size="sm" onClick={() => setLimit((n) => n + RUN_ROWS)}>
+              {t("common.show_more")}
+            </Button>
+          )}
+        </div>
       )}
     </div>
   );

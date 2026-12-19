@@ -32,7 +32,7 @@ import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetT
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import type { Schemas } from "./api/client";
+import { HttpError, type Schemas } from "./api/client";
 import type { MessageKey } from "./i18n";
 
 /** Sets the browser title, most specific part first, and restores the previous one on unmount. */
@@ -62,9 +62,9 @@ export function PageHeader({
   useTitle(...(tab ?? [title]));
   return (
     <header className="mb-6 flex flex-wrap items-end justify-between gap-3">
-      <div>
-        <h1 className="text-xl font-medium tracking-tight">{title}</h1>
-        {description && <p className="text-muted-foreground mt-1">{description}</p>}
+      <div className="min-w-0">
+        <h1 className="text-xl font-medium tracking-tight break-words">{title}</h1>
+        {description && <p className="text-muted-foreground mt-1 text-pretty break-words">{description}</p>}
       </div>
       {children && <div className="flex max-w-full min-w-0 flex-wrap items-center gap-2">{children}</div>}
     </header>
@@ -85,7 +85,10 @@ export function Failure({ error, className }: { error: Error; className?: string
   return (
     <Alert variant="destructive" className={className}>
       <CircleAlert />
-      <AlertDescription>{error.message}</AlertDescription>
+      {/* Server messages are English whatever the UI language; messages built in the browser are translated. */}
+      <AlertDescription lang={error instanceof HttpError && error.server ? "en" : undefined} className="break-words">
+        {error.message}
+      </AlertDescription>
     </Alert>
   );
 }
@@ -117,9 +120,11 @@ export function SettingsSection({
   return (
     <section className={cn("max-w-3xl", className)}>
       <header className="mb-6 flex flex-wrap items-end justify-between gap-3 border-b pb-5">
-        <div>
-          <h2 className="text-lg font-medium tracking-tight">{title}</h2>
-          <p className="text-muted-foreground mt-1">{description}</p>
+        <div className="min-w-0">
+          <h2 data-slot="section-title" tabIndex={-1} className="text-lg font-medium tracking-tight">
+            {title}
+          </h2>
+          <p className="text-muted-foreground mt-1 text-pretty">{description}</p>
         </div>
         {actions && <div className="flex flex-wrap gap-2">{actions}</div>}
       </header>
@@ -136,6 +141,7 @@ export function SettingsSection({
 export function Field({
   id,
   label,
+  aside,
   hint,
   error,
   layout,
@@ -144,6 +150,8 @@ export function Field({
 }: {
   id?: string;
   label: ReactNode;
+  /** Shown after the label but outside it, so an `InfoTip` button does not become part of the control's name. */
+  aside?: ReactNode;
   hint?: ReactNode;
   error?: ReactNode;
   layout?: "horizontal" | "row";
@@ -166,6 +174,7 @@ export function Field({
       {hint}
     </p>
   );
+  const labelText = <FieldLabel id={id} label={label} aside={aside} />;
   if (layout)
     return (
       <div
@@ -176,7 +185,7 @@ export function Field({
         )}
       >
         <div className={cn("space-y-1", layout === "row" ? "md:pt-1.5" : "sm:pt-1.5")}>
-          <Label htmlFor={id}>{label}</Label>
+          {labelText}
           {hintText}
         </div>
         <div className="min-w-0 space-y-1.5">
@@ -187,10 +196,20 @@ export function Field({
     );
   return (
     <div className={cn("space-y-1.5", className)}>
-      <Label htmlFor={id}>{label}</Label>
+      {labelText}
       {control}
       {errorText}
       {hintText}
+    </div>
+  );
+}
+
+function FieldLabel({ id, label, aside }: { id?: string; label: ReactNode; aside?: ReactNode }) {
+  if (!aside) return <Label htmlFor={id}>{label}</Label>;
+  return (
+    <div className="flex items-center gap-2">
+      <Label htmlFor={id}>{label}</Label>
+      {aside}
     </div>
   );
 }
@@ -364,7 +383,7 @@ export function AdvancedSettings({ children }: { children: ReactNode }) {
   const { t } = useTranslation();
   return (
     <Collapsible className="group/advanced space-y-4">
-      <CollapsibleTrigger className="text-muted-foreground hover:text-foreground relative flex items-center gap-1 rounded-sm text-xs font-medium tracking-wide uppercase outline-none after:absolute after:-inset-x-2 after:-inset-y-3 focus-visible:ring-3 focus-visible:ring-ring/50">
+      <CollapsibleTrigger className="text-muted-foreground hover:text-foreground relative flex items-center gap-1 rounded-sm text-xs font-medium tracking-wide uppercase after:absolute after:-inset-x-2 after:-inset-y-3">
         <ChevronRight className="size-3.5 transition-transform group-data-[state=open]/advanced:rotate-90" />
         {t("common.advanced_settings")}
       </CollapsibleTrigger>
@@ -377,6 +396,7 @@ export function AdvancedSettings({ children }: { children: ReactNode }) {
 export function Toggle({
   id,
   label,
+  aside,
   hint,
   checked,
   disabled,
@@ -384,6 +404,8 @@ export function Toggle({
 }: {
   id: string;
   label: ReactNode;
+  /** As in `Field`: after the label, outside the switch's name. */
+  aside?: ReactNode;
   hint?: ReactNode;
   checked: boolean;
   disabled?: boolean;
@@ -392,7 +414,7 @@ export function Toggle({
   return (
     <div className="flex items-start justify-between gap-4">
       <div>
-        <Label htmlFor={id}>{label}</Label>
+        <FieldLabel id={id} label={label} aside={aside} />
         {hint && (
           <p id={`${id}-hint`} className="text-muted-foreground mt-1 text-xs">
             {hint}
@@ -440,7 +462,7 @@ export function InfoTip({ label, children }: { label: string; children: ReactNod
 /** A selectable card: an option card, or an action card that starts a change. */
 export const choiceCard = cn(
   "bg-card flex flex-col justify-start rounded-lg border p-3 text-left transition-colors disabled:opacity-50",
-  "focus-visible:ring-ring/50 outline-none focus-visible:ring-3",
+  "focus-visible:border-ring focus-visible:ring-ring/50 outline-none focus-visible:ring-3",
 );
 
 /** One radio group of cards: one Tab stop, arrow keys move and select. */
@@ -504,12 +526,37 @@ const dots: Record<Tone, string> = {
   muted: "bg-muted-foreground/50",
 };
 
-/** A coloured dot followed by a label; `compact` sets the label in `text-xs` below `sm`. */
-export function Status({ tone, className, children, compact }: { tone: Tone; className?: string; children: ReactNode; compact?: boolean }) {
+/**
+ * A coloured dot followed by a label; `compact` sets the label in `text-xs` below `sm`.
+ * `dot` shows only the dot below `sm` and keeps the label for screen readers, for columns too narrow for text.
+ * `wrap` lets a long label wrap under itself, with the dot on its first line.
+ */
+export function Status({
+  tone,
+  className,
+  children,
+  compact,
+  dot,
+  wrap,
+}: {
+  tone: Tone;
+  className?: string;
+  children: ReactNode;
+  compact?: boolean;
+  dot?: boolean;
+  wrap?: boolean;
+}) {
   return (
-    <span className={cn("inline-flex items-center whitespace-nowrap", compact ? "gap-1.5 text-xs sm:gap-2 sm:text-sm" : "gap-2", className)}>
-      <span className={cn("size-2 shrink-0 rounded-full", dots[tone])} aria-hidden />
-      {children}
+    <span
+      className={cn(
+        "inline-flex",
+        wrap ? "items-start whitespace-normal" : "items-center whitespace-nowrap",
+        compact ? "gap-1.5 text-xs sm:gap-2 sm:text-sm" : "gap-2",
+        className,
+      )}
+    >
+      <span className={cn("size-2 shrink-0 rounded-full", wrap && (compact ? "mt-1 sm:mt-1.5" : "mt-1.5"), dots[tone])} aria-hidden />
+      {dot ? <span className="sr-only sm:not-sr-only">{children}</span> : wrap ? <span className="min-w-0">{children}</span> : children}
     </span>
   );
 }
@@ -588,9 +635,9 @@ export function CheckStatus({ check }: { check: { result: Schemas["CheckResult"]
   const { t } = useTranslation();
   const repair = checkRepairs[check.repair];
   return (
-    <Status tone={checkTones[check.result]}>
+    <Status tone={checkTones[check.result]} wrap>
       {t(checkResults[check.result])}
-      {repair && <span className="text-muted-foreground">· {t(repair)}</span>}
+      {repair && <span className="text-muted-foreground"> · {t(repair)}</span>}
     </Status>
   );
 }
@@ -732,6 +779,7 @@ export function ConfirmButton({
   confirm,
   onConfirm,
   variant = "ghost",
+  confirmVariant,
   size = "sm",
   disabled,
 }: ({ label: ReactNode; icon?: undefined } | { label: string; icon: ReactNode }) & {
@@ -740,6 +788,8 @@ export function ConfirmButton({
   confirm: string;
   onConfirm: () => void;
   variant?: "ghost" | "outline" | "destructive";
+  /** The dialog's confirm button: `default` for a confirmation that deletes nothing, such as a backup. */
+  confirmVariant?: "default" | "destructive";
   size?: "sm" | "icon-sm" | "icon";
   disabled?: boolean;
 }) {
@@ -755,7 +805,15 @@ export function ConfirmButton({
           {label}
         </Button>
       )}
-      <ConfirmDialog open={open} onOpenChange={setOpen} title={title} message={message} confirm={confirm} onConfirm={onConfirm} />
+      <ConfirmDialog
+        open={open}
+        onOpenChange={setOpen}
+        variant={confirmVariant}
+        title={title}
+        message={message}
+        confirm={confirm}
+        onConfirm={onConfirm}
+      />
     </>
   );
 }
