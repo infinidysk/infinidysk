@@ -3515,11 +3515,16 @@ async fn an_nzb_sharing_a_rejected_article_is_refused_without_a_request() {
         db.history_entry(id).await.unwrap().unwrap()
     };
 
-    // Queued before health rejected the release: the worker fails it before importing.
+    // Queued before health rejected the release.
     let id = queue.enqueue(&submit("queued.nzb"), &xml).await.unwrap();
     db.reject_release("job", &[articles[0].message_id.as_str()], 0, i64::MAX)
         .await
         .unwrap();
+    // The same content sent again returns the queued job: the duplicate wins.
+    let again = queue.enqueue(&submit("queued.nzb"), &xml).await.unwrap();
+    assert_eq!(again, id, "the duplicate returns the queued job");
+    assert!(db.history().await.unwrap().is_empty(), "nothing failed yet");
+    // The worker fails it before importing.
     assert!(queue.process_next().await);
     let queued = db.history_entry(id).await.unwrap().unwrap();
     // Submitted after: an article match wins over a name match, and refuses alone too.

@@ -727,8 +727,9 @@ function Attention() {
 const REJECTED_ROWS = 10;
 
 /**
- * Releases health asked an Arr to replace. NZBs sharing their articles fail to import until each
- * expires; NZBs matching only a name get a 100% article check.
+ * Releases health asked an Arr to replace. Until each expires, an NZB fails to import if a single
+ * file's first article ID matches a remembered ID; other positions are not compared. An NZB
+ * matching only a name imports with a 100% availability check, never during an inspection.
  */
 function Rejected() {
   const { t } = useTranslation();

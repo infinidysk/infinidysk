@@ -1128,9 +1128,10 @@ impl Db {
         Ok(())
     }
 
-    /// How an NZB named `name` carrying `message_ids` matches a release rejected and not
-    /// expired at `now`. An article match wins over a name match. The search stops at the
-    /// first matching batch.
+    /// How an NZB named `name` matches a release rejected and not expired at `now`, where
+    /// `message_ids` are the ids to compare (the queue passes each file's first article id).
+    /// One remembered id among them is an article match, which wins over a name match. The
+    /// search stops at the first matching batch.
     pub async fn rejection(
         &self,
         name: &str,
@@ -1431,14 +1432,17 @@ impl TryFrom<ActionNeededRow> for ActionNeeded {
 pub enum Rejection {
     /// No rejected release matches.
     None,
-    /// Only the name of a rejected release matches; the articles may differ.
+    /// Only the name of a rejected release matches; the articles may differ. The queue
+    /// imports it with a full availability check.
     Name,
-    /// The NZB shares articles with a rejected release.
+    /// One compared id (a file's first article id, as the queue calls it) is remembered for
+    /// a rejected release. Ids at other positions are not compared.
     Articles,
 }
 
-/// A release we asked an Arr to replace. NZBs sharing its articles fail until
-/// `expires_at`; NZBs matching only its name run a full availability check.
+/// A release we asked an Arr to replace. Until `expires_at`, an NZB in which a single
+/// file's first article id matches one of its remembered ids fails; an NZB matching only
+/// its name imports with a full availability check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RejectedRelease {
     pub name: String,
