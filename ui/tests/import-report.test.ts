@@ -35,6 +35,14 @@ test("altmount: notes under a Notes header, skipped files and queued jobs left b
   assert.equal(r.nothingLeftBehind, false);
 });
 
+test("altmount: a folder named like a root folder is a warning, so it never claims nothing was left behind", () => {
+  const warning = "Folders named like infinidysk's own root folders: content, nzbs; their old paths cannot be served";
+  const r = parseImportReport("altmount database migration 7: supported\n" + warning + "\nQueue: none\n" + counts);
+  assert.ok(r);
+  assert.deepEqual(r.other, [warning]);
+  assert.equal(r.nothingLeftBehind, false);
+});
+
 test("Decypharr: survey and appended note lines and the closing next steps are kept, so it never claims nothing was left behind", () => {
   const steps = "Create a new admin account. The pending queue is not migrated.";
   const text =

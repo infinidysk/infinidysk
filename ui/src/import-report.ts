@@ -8,19 +8,20 @@ export type ImportReport = {
   skipped: { reason: string; count: number; paths: string[] }[];
   /** `Queued jobs not carried over`, one `path: reason` line each. */
   omitted: string[];
-  /** Lines from the counts line on that no rule above reads, such as Decypharr's closing next steps. */
+  /** Lines from the counts line on that no rule above reads, such as Decypharr's closing next steps, and altmount's root-folder warning. */
   other: string[];
   /** True only when the report lists nothing left behind and has no other text that might say so. */
   nothingLeftBehind: boolean;
 };
 
+const COLLISION = /^Folders named like infinidysk's own root folders: .+; their old paths cannot be served$/;
 const COUNTS = /^Imported (\d+) directories, (\d+) files, (\d+) NZBs, (\d+) history rows, (\d+) queued jobs$/;
 
 /**
  * The server sends one text blob: the source's survey (and, for 1.x, its settings), then `Imported`'s `Display` in
  * `crates/import/src/writer.rs`, then text the source adds. Survey and settings lines before the counts line stay in
- * the raw report, as does the `fetched … articles` line under it. Every other line lands in one of the fields, so the
- * dialog loses none of it. Returns null when the counts line is missing; the dialog then shows the raw report alone.
+ * the raw report, as does the `fetched … articles` line under it; only altmount's root-folder warning before it lands in
+ * `other`. Every other line lands in one of the fields, so the dialog loses none of it. Returns null when the counts line is missing; the dialog then shows the raw report alone.
  */
 export function parseImportReport(text: string): ImportReport | null {
   const lines = text.split("\n");
@@ -35,6 +36,8 @@ export function parseImportReport(text: string): ImportReport | null {
   for (const line of lines.slice(0, start)) {
     const found = note(line);
     if (found !== undefined) notes.push(found);
+    // altmount's survey warns that folders named like infinidysk's root folders lose their old paths.
+    else if (COLLISION.test(line)) other.push(line.trim());
   }
   let section: "skipped" | "omitted" | undefined;
   let listed = false;
