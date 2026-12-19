@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
-use infinidysk_nntp::Usage;
+use infinidysk_nntp::{OpenPlan, QUIT_MAX_BYTES, Reserve, SETUP_ATTEMPT_MAX_BYTES, Usage};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -41,6 +41,18 @@ pub struct SpeedTestPreview {
     revision: Uuid,
     /// How a test would reach the provider now.
     route: Route,
+    /// Connections the test sends requests on if every configured connection opens
+    /// (configured connections minus the playback reserve).
+    tested_connections: usize,
+    /// Requests in flight per tested connection.
+    depth: usize,
+    /// Upper bound on the budget a test needs before it sends any BODY: one full
+    /// pipeline for the saved connections (minus the playback reserve) and depth, one
+    /// more article per tested connection, plus closing the sockets (or opening and
+    /// closing them, whichever is larger). The runner refuses a budget below its own
+    /// version of this floor. A full-capacity test needs room above this for the
+    /// 12-second download.
+    in_flight_bytes: u64,
     /// This entry or a likely sibling has a block quota, so a start needs `allow_block`.
     block_consent_required: bool,
     /// Bytes left before the tightest quota of this entry and its likely siblings; `null`
@@ -52,6 +64,60 @@ pub struct SpeedTestPreview {
     /// The download limit a test runs under unless the start ignores it; `null` for no
     /// limit.
     limit_mb_per_s: Option<u32>,
+}
+
+/// First enabled priority level in `settings`, or `None` when every provider is disabled.
+pub(crate) fn primary_priority(settings: &Settings) -> Option<u32> {
+    settings
+        .providers
+        .iter()
+        .filter(|p| p.enabled)
+        .map(|p| p.priority)
+        .min()
+}
+
+/// Playback reserve role of `provider` given the settings' `primary` priority level.
+pub(crate) const fn reserve_for(provider: &config::Provider, primary: Option<u32>) -> Reserve {
+    if !provider.enabled {
+        Reserve::None
+    } else if matches!(primary, Some(level) if level == provider.priority) {
+        Reserve::Primary
+    } else {
+        Reserve::Fallback
+    }
+}
+
+/// Tested connections, effective depth and the upper-bound budget floor for a
+/// full-capacity test of `provider` under `reserve`. The floor counts one full pipeline
+/// plus one more article per tested connection, as the runner's pipeline check does,
+/// at an upper-bound article size, so a budget the dialog accepts is never refused
+/// there for want of room.
+pub(crate) fn plan_shape(provider: &config::Provider, reserve: Reserve) -> (usize, usize, u64) {
+    let configured = usize::from(provider.max_connections);
+    let reserved = reserve.protected(configured);
+    let tested = configured.saturating_sub(reserved);
+    // One enabled connection has no spare for playback and runs at depth 1. A disabled
+    // entry serves no playback and keeps its depth.
+    let depth = if provider.enabled && configured <= 1 {
+        1
+    } else {
+        crate::app::pipeline_depth(provider)
+    };
+    let bodies = (tested as u64)
+        .saturating_mul(depth.saturating_add(1) as u64)
+        .saturating_mul(OWED_BODY_BYTES);
+    let quit = (tested as u64).saturating_mul(QUIT_MAX_BYTES);
+    let pipeline = bodies.saturating_add(quit);
+    let attempts = OpenPlan {
+        connections: configured,
+        parallel: 1,
+        starts_per_second: 1,
+    }
+    .max_attempts() as u64;
+    let open_and_close = attempts
+        .saturating_mul(SETUP_ATTEMPT_MAX_BYTES)
+        .saturating_add((configured as u64).saturating_mul(QUIT_MAX_BYTES));
+    (tested, depth, pipeline.max(open_and_close))
 }
 
 /// Who a provider entry likely logs in as. Two entries likely share an account when the
@@ -175,17 +241,30 @@ pub(crate) fn previews(
     usage: impl Fn(Uuid) -> Arc<Usage>,
 ) -> HashMap<Uuid, SpeedTestPreview> {
     let limit_mb_per_s = settings.network.download_limit_mb_per_s;
+    let primary = primary_priority(settings);
     settings
         .providers
         .iter()
         .filter_map(|p| {
             let account = Account::of(&settings.providers, p.id, &usage)?;
+            let reserve = reserve_for(p, primary);
+            let (tested_connections, depth, in_flight_bytes) = plan_shape(p, reserve);
             let preview = SpeedTestPreview {
                 revision,
                 route,
+                tested_connections,
+                depth,
+                in_flight_bytes,
                 block_consent_required: account.block_consent_required(),
                 remaining_quota_bytes: account.remaining_quota_bytes(0),
-                estimate_bytes: estimate_bytes(p, speeds.get(&p.id), route, limit_mb_per_s, now_ms),
+                estimate_bytes: estimate_bytes(
+                    p,
+                    reserve,
+                    speeds.get(&p.id),
+                    route,
+                    limit_mb_per_s,
+                    now_ms,
+                ),
                 limit_mb_per_s,
             };
             Some((p.id, preview))
@@ -204,6 +283,7 @@ pub(crate) fn previews(
 /// every QUIT until it settles them, and that room is not downloaded.
 pub(crate) fn estimate_bytes(
     provider: &config::Provider,
+    reserve: Reserve,
     speed: Option<&Speed>,
     route: Route,
     limit_mb_per_s: Option<u32>,
@@ -223,17 +303,9 @@ pub(crate) fn estimate_bytes(
     }
     #[allow(clippy::cast_precision_loss)] // MB is exact in an f64.
     let timed = mb_per_s * MB as f64 * (WARMUP + MEASURED + SETTLE).as_secs_f64();
-    // One enabled connection has no spare for playback and runs at depth 1. A disabled
-    // entry serves no playback and keeps its depth.
-    let depth = if provider.enabled && provider.max_connections <= 1 {
-        1
-    } else {
-        crate::app::pipeline_depth(provider) as u64
-    };
-    // ponytail: counts the playback reserve as tested, so an enabled entry's owed bytes
-    // are an upper bound. Take the reserve off once the preview knows the entry's level.
-    let owed = u64::from(provider.max_connections)
-        .saturating_mul(depth)
+    let (tested, depth, _) = plan_shape(provider, reserve);
+    let owed = (tested as u64)
+        .saturating_mul(depth as u64)
         .saturating_mul(OWED_BODY_BYTES);
     // `as` saturates: a positive finite rate gives a byte count in range.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -467,11 +539,15 @@ mod tests {
         );
         assert_eq!(previews.len(), 3);
         let target = &previews[&Uuid::from_u128(1)];
+        let default_in_flight = 8 * 5 * OWED_BODY_BYTES + 8 * QUIT_MAX_BYTES;
         assert_eq!(
             *target,
             SpeedTestPreview {
                 revision,
                 route: Route::Direct,
+                tested_connections: 8,
+                depth: 4,
+                in_flight_bytes: default_in_flight,
                 block_consent_required: true,
                 remaining_quota_bytes: Some(3 * GB),
                 estimate_bytes: None,
@@ -486,11 +562,21 @@ mod tests {
             Some(serde_json::json!({
                 "revision": revision,
                 "route": "direct",
+                "tested_connections": 8,
+                "depth": 4,
+                "in_flight_bytes": default_in_flight,
                 "block_consent_required": false,
                 "remaining_quota_bytes": null,
                 "estimate_bytes": null,
                 "limit_mb_per_s": 50,
             }))
+        );
+        // A disabled entry keeps no playback reserve, so all 10 connections are tested.
+        let disabled = &previews[&Uuid::from_u128(2)];
+        assert_eq!(disabled.tested_connections, 10);
+        assert_eq!(
+            disabled.in_flight_bytes,
+            10 * 5 * OWED_BODY_BYTES + 10 * QUIT_MAX_BYTES
         );
     }
 
@@ -526,15 +612,30 @@ mod tests {
             route,
             ..Speed::default()
         };
-        let owed = 4 * 2 * OWED_BODY_BYTES;
+        // Primary with 4 connections reserves 1 for playback, testing 3 at depth 2.
+        let owed = 3 * 2 * OWED_BODY_BYTES;
         let recent = speed(Some(Route::Direct), NOW - 1000);
-        // 13 s at 100 MB/s, then 8 owed bodies.
+        // 13 s at 100 MB/s, then 6 owed bodies.
         assert_eq!(
-            estimate_bytes(&p, Some(&recent), Route::Direct, None, NOW),
+            estimate_bytes(
+                &p,
+                Reserve::Primary,
+                Some(&recent),
+                Route::Direct,
+                None,
+                NOW
+            ),
             Some(1_300_000_000 + owed)
         );
         assert_eq!(
-            estimate_bytes(&p, Some(&recent), Route::Direct, Some(10), NOW),
+            estimate_bytes(
+                &p,
+                Reserve::Primary,
+                Some(&recent),
+                Route::Direct,
+                Some(10),
+                NOW
+            ),
             Some(130_000_000 + owed)
         );
         for unknown in [
@@ -543,20 +644,37 @@ mod tests {
             speed(Some(Route::Direct), NOW - COMPARABLE_FOR_MS - 1),
         ] {
             assert_eq!(
-                estimate_bytes(&p, Some(&unknown), Route::Direct, None, NOW),
+                estimate_bytes(
+                    &p,
+                    Reserve::Primary,
+                    Some(&unknown),
+                    Route::Direct,
+                    None,
+                    NOW
+                ),
                 None
             );
         }
-        assert_eq!(estimate_bytes(&p, None, Route::Direct, None, NOW), None);
+        assert_eq!(
+            estimate_bytes(&p, Reserve::Primary, None, Route::Direct, None, NOW),
+            None
+        );
         p.max_connections = 1;
         assert_eq!(
-            estimate_bytes(&p, Some(&recent), Route::Direct, None, NOW),
+            estimate_bytes(
+                &p,
+                Reserve::Primary,
+                Some(&recent),
+                Route::Direct,
+                None,
+                NOW
+            ),
             Some(1_300_000_000 + OWED_BODY_BYTES),
             "one enabled connection runs at depth 1"
         );
         p.enabled = false;
         assert_eq!(
-            estimate_bytes(&p, Some(&recent), Route::Direct, None, NOW),
+            estimate_bytes(&p, Reserve::None, Some(&recent), Route::Direct, None, NOW),
             Some(1_300_000_000 + 2 * OWED_BODY_BYTES),
             "a disabled entry keeps its depth on one connection"
         );
@@ -567,7 +685,7 @@ mod tests {
         let mut p = provider(1, "user", "news.example.com");
         p.max_connections = 4;
         p.pipeline_depth = 2;
-        let owed = 4 * 2 * OWED_BODY_BYTES;
+        let owed = 3 * 2 * OWED_BODY_BYTES;
         let capped = Speed {
             mb_per_s: 10.0,
             at: NOW,
@@ -575,7 +693,16 @@ mod tests {
             limit_mb_per_s: Some(10),
             ..Speed::default()
         };
-        let estimate = |limit| estimate_bytes(&p, Some(&capped), Route::Direct, limit, NOW);
+        let estimate = |limit| {
+            estimate_bytes(
+                &p,
+                Reserve::Primary,
+                Some(&capped),
+                Route::Direct,
+                limit,
+                NOW,
+            )
+        };
         // The limit was removed or raised: the provider may be much faster now.
         assert_eq!(estimate(None), None);
         assert_eq!(estimate(Some(11)), None);
@@ -590,9 +717,44 @@ mod tests {
             ..capped
         };
         assert_eq!(
-            estimate_bytes(&p, Some(&ignored), Route::Direct, None, NOW),
+            estimate_bytes(
+                &p,
+                Reserve::Primary,
+                Some(&ignored),
+                Route::Direct,
+                None,
+                NOW
+            ),
             Some(1_300_000_000 + owed)
         );
+    }
+
+    #[test]
+    fn plan_shape_accounts_for_fallback_reserve_and_setup_floor() {
+        let mut fallback = provider(1, "user", "news.example.com");
+        fallback.max_connections = 150;
+        fallback.pipeline_depth = 16;
+        let (tested, depth, in_flight) = plan_shape(&fallback, Reserve::Fallback);
+        assert_eq!((tested, depth), (149, 16));
+        assert_eq!(in_flight, 149 * 17 * OWED_BODY_BYTES + 149 * QUIT_MAX_BYTES);
+
+        // With 2 primary connections at depth 1 (1 reserved, 1 tested), the floor is
+        // one body in flight plus one more article, which tops setup + quit for both.
+        let mut narrow = provider(2, "user", "news.example.com");
+        narrow.max_connections = 2;
+        narrow.pipeline_depth = 1;
+        let (tested, depth, in_flight) = plan_shape(&narrow, Reserve::Primary);
+        assert_eq!((tested, depth), (1, 1));
+        assert_eq!(in_flight, 2 * OWED_BODY_BYTES + QUIT_MAX_BYTES);
+        assert!(in_flight > 3 * SETUP_ATTEMPT_MAX_BYTES + 2 * QUIT_MAX_BYTES);
+
+        // One enabled connection keeps no playback reserve and clamps depth to 1.
+        let mut single = provider(3, "user", "news.example.com");
+        single.max_connections = 1;
+        single.pipeline_depth = 16;
+        let (tested, depth, in_flight) = plan_shape(&single, Reserve::Primary);
+        assert_eq!((tested, depth), (1, 1));
+        assert_eq!(in_flight, 2 * OWED_BODY_BYTES + QUIT_MAX_BYTES);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -892,6 +892,8 @@ pub(crate) struct Diag {
     pub(crate) recovery: Arc<[RecoveryHandle]>,
     /// Set once a detached lease's end path has armed recovery for its open sockets.
     pub(crate) detached_armed: Arc<AtomicBool>,
+    /// Metered wire bytes consumed for this reply so far.
+    pub(crate) progress: Arc<AtomicU64>,
     /// The command reached the connection's write buffer.
     sent: bool,
     head: Option<Instant>,
@@ -913,6 +915,7 @@ impl Diag {
         left: CancellationToken,
         recovery: Arc<[RecoveryHandle]>,
         detached_armed: Arc<AtomicBool>,
+        progress: Arc<AtomicU64>,
     ) -> Self {
         Self {
             worker,
@@ -924,6 +927,7 @@ impl Diag {
             left,
             recovery,
             detached_armed,
+            progress,
             sent: false,
             head: None,
             status_wait: None,
@@ -4349,7 +4353,8 @@ async fn run(
         });
         let wait = request.tag.probe.as_ref().and_then(|p| p.wait.clone());
         let diag = request.diag.is_some();
-        conn.serve(wait, abandoned, diag);
+        let progress = request.diag.as_ref().map(|d| Arc::clone(&d.progress));
+        conn.serve(wait, abandoned, diag, progress);
         let before = conn.consumed();
         let head = diag.then(Instant::now);
         let mut reply_wait = None;

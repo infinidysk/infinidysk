@@ -4849,7 +4849,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a28a26-a246-7387-8334-59a9401aa4f8
+             * @default 01a28bfe-b325-777c-b0e7-fb3372e42d09
              */
             id: string;
             /**
@@ -6056,12 +6056,24 @@ export interface components {
         SpeedTestPreview: {
             /** @description This entry or a likely sibling has a block quota, so a start needs `allow_block`. */
             block_consent_required: boolean;
+            /** @description Requests in flight per tested connection. */
+            depth: number;
             /**
              * Format: int64
              * @description Likely bytes a speed test uses, from the latest speed on the same route; `null`
              *     when no comparable speed exists.
              */
             estimate_bytes?: number | null;
+            /**
+             * Format: int64
+             * @description Upper bound on the budget a test needs before it sends any BODY: one full
+             *     pipeline for the saved connections (minus the playback reserve) and depth, one
+             *     more article per tested connection, plus closing the sockets (or opening and
+             *     closing them, whichever is larger). The runner refuses a budget below its own
+             *     version of this floor. A full-capacity test needs room above this for the
+             *     12-second download.
+             */
+            in_flight_bytes: number;
             /**
              * Format: int32
              * @description The download limit a test runs under unless the start ignores it; `null` for no
@@ -6081,6 +6093,11 @@ export interface components {
             revision: string;
             /** @description How a test would reach the provider now. */
             route: components["schemas"]["Route"];
+            /**
+             * @description Connections the test sends requests on if every configured connection opens
+             *     (configured connections minus the playback reserve).
+             */
+            tested_connections: number;
         };
         /** @description The body of `POST /api/v1/providers/{id}/speed-test`. */
         SpeedTestRequest: {
