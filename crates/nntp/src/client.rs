@@ -5,8 +5,6 @@ use std::time::{Duration, Instant};
 
 use infinidysk_core::repair::Omitted;
 use infinidysk_core::trace::{self, Probe};
-use tokio::sync::OwnedRwLockWriteGuard;
-use tokio_util::sync::CancellationToken;
 
 use crate::article::{Body, Expect, Placement};
 use crate::breaker::{Breaker, Outcome};
@@ -14,15 +12,21 @@ use crate::connection::validate_message_id;
 use crate::downloads::{Demand, Downloads, Lane};
 use crate::missing::Missing;
 use crate::pool::{
-    Command, DisplacedHandle, Failure, FetchGuard, Guarded, Load, Pool, ProviderSlots, Tag,
-    join_all,
+    Command, DisplacedHandle, Failure, FetchGuard, Guarded, Load, Ownership, Pool, ProviderSlots,
+    Tag, join_all,
 };
 use crate::stall::StallGuard;
 use crate::stats::{self, ProviderStats, Rescue, Stats, Workload};
 use crate::{ArticleFuture, Error, Progress, RunBudget};
 
 mod checks;
+mod diagnostic;
 pub use checks::ImportChecks;
+use diagnostic::LeaseShared;
+pub use diagnostic::{
+    Busy, CheckAdmission, Cleanup, Diagnostic, DiagnosticRequest, DiagnosticTarget, LimitEvidence,
+    OpenPlan, Opening, QUIT_MAX_BYTES, Refused, Reserve, SETUP_ATTEMPT_MAX_BYTES, Sibling,
+};
 
 /// Sees every body a request returns, with the message-id, who asked, and whether the
 /// caller had already left (the reply was drained to keep the connection in sync).
@@ -87,37 +91,19 @@ pub struct Client {
     repairs: OnceLock<RepairLookup>,
     /// Rare (a miss followed by a hit), so a lock is fine.
     rescues: Mutex<HashMap<(u16, u16, trace::Outcome), u64>>,
-    /// Background requests pass this before being counted; a [`Lease`] holds it shut.
+    /// Background requests pass this before being counted; a [`Diagnostic`] holds it shut.
     gate: Arc<tokio::sync::RwLock<()>>,
-    /// The current [`Lease`]'s token; playback cancels it instead of waiting.
-    preempt: Arc<Mutex<Option<CancellationToken>>>,
+    /// Playback ends the registered diagnostic instead of waiting.
+    preempt: Arc<Mutex<Option<Arc<LeaseShared>>>>,
+    /// Set while a lease is registered, so playback skips the lock otherwise.
+    lease_active: Arc<std::sync::atomic::AtomicBool>,
     /// Requests admitted and not yet finished.
     admitted: Arc<AtomicUsize>,
     /// Download budgets a [`Client::replace`] swapped out. Requests admitted under them can
     /// still hold their slots, which the current budget does not count.
     retired: Mutex<Vec<Weak<Downloads>>>,
-}
-
-/// Exclusive use of the providers for a diagnostic: background requests wait at
-/// admission until it drops, and playback cancels [`token`](Self::token).
-pub struct Lease {
-    _gate: OwnedRwLockWriteGuard<()>,
-    token: CancellationToken,
-    preempt: Arc<Mutex<Option<CancellationToken>>>,
-}
-
-impl Lease {
-    /// Cancelled when playback needs the providers.
-    #[must_use]
-    pub const fn token(&self) -> &CancellationToken {
-        &self.token
-    }
-}
-
-impl Drop for Lease {
-    fn drop(&mut self) {
-        *self.preempt.lock().unwrap_or_else(PoisonError::into_inner) = None;
-    }
+    /// Replaced and detached pools, by settings id, until their last slot is gone.
+    retired_pools: Mutex<Vec<(String, Ownership)>>,
 }
 
 struct Known {
@@ -318,8 +304,10 @@ impl Client {
             rescues: Mutex::default(),
             gate: Arc::default(),
             preempt: Arc::default(),
+            lease_active: Arc::default(),
             admitted: Arc::default(),
             retired: Mutex::default(),
+            retired_pools: Mutex::default(),
         };
         client.replace(providers);
         client
@@ -414,6 +402,19 @@ impl Client {
                     }
                 }
             }
+            // Registered before the new snapshot shows, so a lease that sees it also
+            // sees the old sockets still closing. Weak handles: no socket lives longer.
+            let mut pools = self
+                .retired_pools
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            pools.retain(|(_, owner)| owner.alive());
+            pools.extend(
+                current
+                    .iter()
+                    .map(|e| (e.provider.key.clone(), e.provider.pool.ownership())),
+            );
+            drop(pools);
             let previous = std::mem::replace(&mut *current, Arc::clone(&next));
             drop(current);
             drop(known);
@@ -578,6 +579,25 @@ impl Client {
                 count,
             })
             .collect()
+    }
+
+    /// Handshakes and sockets, closing ones included, still alive in swapped-out pools
+    /// of the providers with these settings ids.
+    pub(crate) fn retired_sockets(&self, keys: &[&str]) -> usize {
+        let mut pools = self
+            .retired_pools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut open = 0;
+        pools.retain(|(key, owner)| {
+            let (slots, _, _) = owner.sockets();
+            if keys.contains(&key.as_str()) {
+                open += slots;
+            }
+            owner.alive()
+        });
+        drop(pools);
+        open
     }
 
     fn has_retired_in_flight(&self) -> bool {
@@ -814,8 +834,10 @@ impl Client {
     /// Opens up to `connections` across the first healthy level, split by connection
     /// limits, so a stream's first reads skip the handshakes.
     pub async fn prewarm(&self, connections: usize) {
+        // Counted before preempting so a diagnostic being granted sees playback prewarm,
+        // without waiting on `self.gate` (which a preempted diagnostic still holds).
+        let _admitted = Load::acquire(&self.admitted);
         self.cancel_lease();
-        let _open = self.gate.read().await;
         let providers = self.snapshot();
         let healthy = || providers.iter().filter(|e| e.eligible());
         let Some(level) = healthy().map(|e| e.provider.priority).min() else {
@@ -835,7 +857,7 @@ impl Client {
     }
 
     /// Tops each pool up to its warm floor, skipping open circuits and used-up quotas.
-    /// Does nothing while a [`Lease`] is held, and a lease waits for it to finish.
+    /// Does nothing while a [`Diagnostic`] is held, and a lease waits for it to finish.
     /// Failed opens are left to the pool's connect backoff, not the circuit breaker.
     pub async fn warm(&self) {
         let Ok(_open) = self.gate.try_read() else {
@@ -897,14 +919,14 @@ impl Client {
 
     /// Tries a login to the provider with settings id `key` now, ending its pause when
     /// it works, and closes its circuit once a connection is open. Shares a login
-    /// already being tried. Refused while a [`Lease`] is held, as the login could take
+    /// already being tried. Refused while a [`Diagnostic`] is held, as the login could take
     /// a connection the diagnostic counts on. `None` when no provider in use has that id.
     pub async fn retry(&self, key: &str) -> Option<Result<(), Arc<str>>> {
         let providers = self.snapshot();
         let entry = providers.iter().find(|e| e.provider.key == key)?;
         let Ok(_open) = self.gate.try_read() else {
             return Some(Err(
-                "A speed test or tuning run is using the providers; try again when it ends.".into(),
+                "A speed test is using the providers. Try again when it ends.".into(),
             ));
         };
         let result = entry.provider.pool.retry().await;
@@ -1265,78 +1287,26 @@ impl Client {
         self.request(Command::Stat, message_id, tag).await.map(drop)
     }
 
-    /// Takes a [`Lease`] once every admitted request has finished and closes the idle
-    /// connections of provider `close`, so a diagnostic can open its own within the
-    /// provider's limit. `None` if work is still running after `drain` or playback
-    /// started meanwhile.
-    pub async fn exclusive(&self, close: &str, drain: Duration) -> Option<Lease> {
-        let deadline = tokio::time::Instant::now() + drain;
-        let gate = tokio::time::timeout_at(deadline, Arc::clone(&self.gate).write_owned())
-            .await
-            .ok()?;
-        let token = CancellationToken::new();
-        *self.preempt.lock().unwrap_or_else(PoisonError::into_inner) = Some(token.clone());
-        let lease = Lease {
-            _gate: gate,
-            token,
-            preempt: Arc::clone(&self.preempt),
-        };
-        // Set once a drain sleep ran; the deadline then holds even if work finished meanwhile.
-        let mut waited = false;
-        while self.admitted.load(Ordering::SeqCst) > 0
-            || self.snapshot().iter().any(|e| e.provider.pool.busy() > 0)
-        {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if lease.token.is_cancelled() || remaining.is_zero() {
-                return None;
-            }
-            tokio::time::sleep(Duration::from_millis(50).min(remaining)).await;
-            waited = true;
-        }
-        // Without a wait the deadline is not checked, so a zero `drain` still takes an
-        // idle client at once.
-        loop {
-            if lease.token.is_cancelled() {
-                return None;
-            }
-            let providers = self.snapshot();
-            let entry = providers.iter().find(|e| e.provider.key == close);
-            if let Some(entry) = entry {
-                entry.provider.pool.close_idle();
-            }
-            let draining = self
-                .known
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .iter_mut()
-                .find(|k| k.key == close)
-                .is_some_and(Known::has_occupied_draining);
-            let open = entry.is_some_and(|e| e.provider.pool.occupied() > 0) || draining;
-            if !open {
-                break;
-            }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if lease.token.is_cancelled() || remaining.is_zero() {
-                return None;
-            }
-            tokio::time::sleep(Duration::from_millis(10).min(remaining)).await;
-            waited = true;
-        }
-        let expired = waited && tokio::time::Instant::now() >= deadline;
-        (!lease.token.is_cancelled() && !expired).then_some(lease)
-    }
-
+    /// Ends a registered lease at once. Lock-free unless one is registered.
     fn cancel_lease(&self) {
-        if let Some(token) = &*self.preempt.lock().unwrap_or_else(PoisonError::into_inner) {
-            token.cancel();
+        // Pairs with the fence in `grant`: either this sees the lease, or the lease
+        // sees this request counted in `admitted`.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if !self.lease_active.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(lease) = &*self.preempt.lock().unwrap_or_else(PoisonError::into_inner) {
+            lease.preempt();
         }
     }
 
-    /// Playback preempts a [`Lease`]; other work waits for it.
+    /// Playback preempts a [`Diagnostic`]; other work waits for it.
     async fn admit(&self, workload: Workload) -> Load {
         if workload == Workload::Stream {
+            // Counted before the lease check, so a lease granted after it sees it.
+            let admitted = Load::acquire(&self.admitted);
             self.cancel_lease();
-            return Load::acquire(&self.admitted);
+            return admitted;
         }
         // Counted before the gate opens again, so a lease sees it.
         let _open = self.gate.read().await;
@@ -1839,6 +1809,7 @@ mod tests {
     use super::*;
     use crate::{Downloads, Endpoint, PauseKind, PoolConfig, TlsMode};
     use infinidysk_testkit::{Corpus, Impairment, LoopbackServer};
+    use tokio_util::sync::CancellationToken;
 
     #[allow(clippy::unwrap_used)] // Test helper; panics are the assertions.
     fn provider(server: &LoopbackServer, downloads: &Arc<Downloads>) -> Provider {
@@ -2182,14 +2153,25 @@ mod tests {
             .unwrap();
         let client = Client::new([login_provider(&server, &Downloads::new(4), 0)]);
         let key = client.snapshot()[0].provider.key.clone();
-        let lease = client
-            .exclusive(&key, Duration::from_secs(1))
+        let diagnostic = client
+            .diagnose(DiagnosticRequest {
+                target: DiagnosticTarget::Enabled {
+                    key: key.clone(),
+                    reserve: Reserve::Primary,
+                },
+                siblings: Vec::new(),
+                depth: 1,
+                meter: Arc::new(crate::Usage::default()),
+                uncapped: false,
+                wait: Duration::from_secs(1),
+                cancel: CancellationToken::new(),
+            })
             .await
             .unwrap();
         let reason = client.retry(&key).await.unwrap().expect_err("busy");
         assert!(reason.contains("speed test"), "{reason}");
         assert_eq!(server.logins(), 0);
-        drop(lease);
+        drop(diagnostic);
         assert_eq!(client.retry(&key).await, Some(Ok(())));
         assert_eq!(server.logins(), 1);
     }
@@ -4822,5 +4804,36 @@ mod tests {
         assert_eq!(run.spent(), 2 * body + RESERVE);
         assert!(run.exhausted());
         drop(release);
+    }
+
+    #[tokio::test]
+    async fn a_retired_generation_keeps_its_sockets_counted_until_they_close() {
+        let corpus = Corpus::generate(1025, 1, 4096);
+        let server = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(4);
+        let client = Arc::new(Client::new([provider(&server, &downloads)]));
+        let key = server.addr().port().to_string();
+        let id = corpus.articles[0].message_id.clone();
+        let (arrived, release) = server.hold_article(&id);
+        let read = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.body(&id, Workload::Queue, None).await }
+        });
+        arrived.await.unwrap();
+        assert_eq!(client.retired_sockets(&[key.as_str()]), 0);
+        client.retire([provider(&server, &downloads)]);
+        assert_eq!(client.retired_sockets(&[key.as_str()]), 1);
+        assert_eq!(client.retired_sockets(&["other"]), 0);
+        release.send(()).unwrap();
+        read.await.unwrap().unwrap();
+        for _ in 0..200 {
+            if client.retired_sockets(&[key.as_str()]) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(client.retired_sockets(&[key.as_str()]), 0);
     }
 }

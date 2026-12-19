@@ -6,13 +6,17 @@ use std::time::Duration;
 
 use infinidysk_core::trace::{Event, Step, Trace};
 use infinidysk_core::wait::{Stage, Watch};
-use infinidysk_nntp::{Client, Downloads, Endpoint, Expect, Pool, PoolConfig, Provider, TlsMode};
+use infinidysk_nntp::{
+    Client, DiagnosticRequest, DiagnosticTarget, Downloads, Endpoint, Expect, Pool, PoolConfig,
+    Provider, Reserve, TlsMode, Usage,
+};
 use infinidysk_stream::{
     Budget, Cache, CacheConfig, DiskConfig, Fault, Filler, Gaps, Layout, Report, Segment,
     SegmentReader,
 };
 use infinidysk_testkit::{Corpus, Impairment, LoopbackServer};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::sync::CancellationToken;
 
 const ARTICLE_SIZE: usize = 16 * 1024;
 const MISSING: usize = 5;
@@ -598,7 +602,21 @@ async fn playback_does_not_join_analysis_waiting_for_a_maintenance_lease() {
         .unwrap();
     let (client, layout) = setup(&corpus, &server);
     let cache = Arc::new(Cache::new(true, ARTICLE_SIZE as u64 * 64));
-    let lease = client.exclusive("", Duration::from_secs(5)).await.unwrap();
+    let lease = client
+        .diagnose(DiagnosticRequest {
+            target: DiagnosticTarget::Enabled {
+                key: "p0".to_owned(),
+                reserve: Reserve::Primary,
+            },
+            siblings: Vec::new(),
+            depth: 1,
+            meter: Arc::new(Usage::default()),
+            uncapped: false,
+            wait: Duration::from_secs(5),
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .unwrap();
     let mut analysis = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 1)
         .with_cache(Arc::clone(&cache))
         .with_strict();

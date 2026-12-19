@@ -417,7 +417,7 @@ export function ProviderSheet({
           </FieldGroup>
 
           <AdvancedSettings>
-            <Field id="pipeline" label={t("providers.sheet.pipeline")} layout="horizontal" hint={t("providers.sheet.pipeline_hint")}>
+            <Field id="pipeline" label={t("providers.sheet.pipeline")} layout="horizontal" hint={t("providers.sheet.pipeline_per_connection")}>
               <Input
                 id="pipeline"
                 type="number"

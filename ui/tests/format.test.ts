@@ -121,6 +121,25 @@ test("English: dates and times", () => {
   assert.equal(f.ago(Date.now() - 2 * DAY), "2 days ago");
 });
 
+test("a typed size converts to exact bytes", () => {
+  f.setLocale("en-US", "en");
+  assert.equal(f.typedBytes("2000", 6), 2_000_000_000);
+  assert.equal(f.typedBytes(" 1.1 ", 6), 1_100_000);
+  assert.equal(f.typedBytes(".5", 6), 500_000);
+  assert.equal(f.typedBytes("0.000001", 6), 1);
+  assert.equal(f.typedBytes("0", 6), 0);
+  // The largest budget the server takes, 2^53 - 1 bytes, and one byte more.
+  assert.equal(f.typedBytes("9007199254.740991", 6), Number.MAX_SAFE_INTEGER);
+  assert.equal(f.typedBytes("9007199254.740992", 6), undefined);
+  assert.equal(f.typedBytes("9007199255", 6), undefined);
+  // Finer than a byte, a sign, an exponent, grouping or nothing at all.
+  for (const text of ["0.0000001", "-1", "1e3", "1,000", "", ".", "MB"]) assert.equal(f.typedBytes(text, 6), undefined, text);
+  f.setLocale("de-DE", "de-DE");
+  assert.equal(f.typedBytes("1,5", 6), 1_500_000);
+  assert.equal(f.typedBytes("1.5", 6), 1_500_000);
+  f.setLocale("en-US", "en");
+});
+
 test("typed numbers accept what the page shows", () => {
   f.setLocale("en-US", "en");
   assert.equal(f.typedNumber("1.5"), 1.5);

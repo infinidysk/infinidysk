@@ -30,15 +30,17 @@ pub use article::{
 };
 pub use bandwidth::Bandwidth;
 pub use client::{
-    BodySink, Client, HedgeHint, ImportChecks, Lease, Provider, ProviderBudget, RepairKey,
-    RepairLookup,
+    BodySink, Busy, CheckAdmission, Cleanup, Client, Diagnostic, DiagnosticRequest,
+    DiagnosticTarget, HedgeHint, ImportChecks, LimitEvidence, OpenPlan, Opening, Provider,
+    ProviderBudget, QUIT_MAX_BYTES, Refused, RepairKey, RepairLookup, Reserve,
+    SETUP_ATTEMPT_MAX_BYTES, Sibling,
 };
 pub use connection::{
-    Connection, ConnectionStats, Endpoint, Phase, Progress, ProviderRoute, Streamed, Timing,
-    TlsMode,
+    Connection, ConnectionStats, Endpoint, Phase, Progress, ProviderRoute, Silence, Streamed,
+    Timing, TlsMode,
 };
 pub use downloads::{Blocker, Demand, Downloads, FollowGuard};
-pub use pool::{Pool, PoolConfig};
+pub use pool::{Completion, DialFailure, DialProblem, Goodbye, Pool, PoolConfig};
 pub use socks::Proxy;
 pub use stats::{
     LATENCY_BUCKETS, PauseKind, Paused, ProviderStats, Rescue, Workload, WorkloadStats,

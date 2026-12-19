@@ -1826,6 +1826,7 @@ dependencies = [
  "quick_cache",
  "sha2 0.11.3",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 

@@ -395,6 +395,8 @@ struct Inner {
     ended: VecDeque<Arc<Session>>,
     /// Set during final shutdown accounting; refuses any new tracked read.
     sealed: bool,
+    /// Marked on every tracked read start, for [`Sessions::watch_while_idle`].
+    started: tokio::sync::watch::Sender<()>,
     tracing: Option<Tracing>,
     ops: FuseOps,
     /// Metadata calls without a reply, by request id: op, inode, arrival.
@@ -451,6 +453,16 @@ impl Sessions {
         let mut inner = self.lock();
         inner.sealed = true;
         inner.open.is_empty()
+    }
+
+    /// `None` while a tracked read is open or the registry is sealed. Otherwise a receiver
+    /// that is marked changed by the next tracked read start, even one that closes before
+    /// the receiver is checked. Runs under the same lock as registration, so no start can
+    /// fall between the idle check and the subscription. The receiver errors once the
+    /// registry is dropped.
+    pub fn watch_while_idle(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        let inner = self.lock();
+        (!inner.sealed && inner.open.is_empty()).then(|| inner.started.subscribe())
     }
 
     /// Whether a read of one of `ids` is open, or finished and not yet taken by
@@ -673,6 +685,7 @@ impl Sessions {
             handle: OnceLock::new(),
         });
         inner.open.push(Arc::clone(&session));
+        inner.started.send_replace(());
         drop(inner);
         Some(Guard {
             session,
@@ -1089,6 +1102,34 @@ mod tests {
         drop(fresh);
         drop(stuck);
         assert!(sessions.pending_ops().is_empty());
+    }
+
+    #[tokio::test]
+    async fn watch_while_idle_refuses_open_reads_or_sees_the_next_start() {
+        let sessions = Arc::new(Sessions::default());
+        let open = || {
+            let origin = Origin {
+                delivery: Delivery::WebDav,
+                client: String::new(),
+                player: None,
+            };
+            sessions.start(ItemId::new(), "/f".into(), 1, origin)
+        };
+
+        // A read that opens first refuses the watch until it closes.
+        let read = open().expect("session open");
+        assert!(sessions.watch_while_idle().is_none(), "read open");
+        drop(read);
+
+        // A watch taken first sees a read that opened and closed before the check.
+        let mut watch = sessions.watch_while_idle().expect("idle");
+        assert!(!watch.has_changed().unwrap(), "nothing started yet");
+        drop(open().expect("session open"));
+        assert!(watch.has_changed().unwrap(), "short read seen after close");
+        watch.changed().await.unwrap();
+
+        assert!(sessions.seal_and_check_empty());
+        assert!(sessions.watch_while_idle().is_none(), "sealed");
     }
 
     #[test]

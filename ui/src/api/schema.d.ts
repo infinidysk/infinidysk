@@ -1466,12 +1466,31 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The running or last test job and the latest speed of each provider. */
+        /**
+         * The running or last test job, the latest verified speed of each provider, and what a
+         *     speed test of each provider would run under.
+         */
         get: operations["get_provider_tests"];
         put?: never;
         post?: never;
-        /** Stops the running test job; depths already saved stay. */
-        delete: operations["delete_provider_tests"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/provider-tests/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Stops test job `id`. Stopping a job that already ended changes nothing. */
+        delete: operations["delete_provider_test"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1506,7 +1525,8 @@ export interface paths {
         /**
          * Opens one connection with a provider's settings, saved or not, and logs in, through
          *     the saved provider proxy when it is on. A masked password is the saved password of
-         *     the provider with the same id.
+         *     the provider with the same id. Busy, without connecting, while a speed test holds the
+         *     providers.
          */
         post: operations["post_provider_check"];
         delete?: never;
@@ -1528,6 +1548,7 @@ export interface paths {
          * Opens a tunnel through a SOCKS5 proxy, saved or not, to a saved provider and reads
          *     its greeting with that provider's TLS setting. Stops before the provider login, so
          *     the proxy tried never gets the provider's username or password. Changes nothing.
+         *     Busy, without connecting, while a speed test holds the providers.
          */
         post: operations["post_proxy_check"];
         delete?: never;
@@ -1547,26 +1568,6 @@ export interface paths {
         get: operations["get_provider_status"];
         put?: never;
         post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/providers/tune-pipeline": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Measures pipeline depths 1, 4, 8 and 16 on every enabled provider in turn and saves
-         *     each provider's best depth.
-         */
-        post: operations["post_tune_pipeline"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1602,7 +1603,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Starts a speed test of one saved provider, enabled or not, at its saved settings. */
+        /**
+         * Starts a speed test of one saved provider, enabled or not, at its saved connection
+         *     limit and effective depth. The body states the most bytes the test may download and the
+         *     settings revision of the preview the user saw. The test stores a verified speed and
+         *     changes no setting.
+         */
         post: operations["post_speed_test"];
         delete?: never;
         options?: never;
@@ -3350,11 +3356,21 @@ export interface components {
          */
         ItemHealth: "unchecked" | "healthy" | "degraded" | "suspect" | "repairing" | "hidden" | "action_needed" | "ignored";
         Job: {
+            /**
+             * Format: int64
+             * @description Most bytes the job may download, held to the remaining quota at the start.
+             */
+            budget_bytes: number;
             /** Format: uuid */
             id: string;
-            kind: components["schemas"]["Kind"];
+            ignore_download_limit: boolean;
+            /**
+             * Format: int32
+             * @description The download limit the job runs under; `null` for none or when ignored.
+             */
+            limit_mb_per_s?: number | null;
             providers: components["schemas"]["Run"][];
-            /** @description The route every provider in the job is tested on: the one in effect at the start. */
+            /** @description The route the test reaches the provider on: the one in effect at the start. */
             route: components["schemas"]["Route"];
             state: components["schemas"]["RunState"];
         };
@@ -3391,8 +3407,6 @@ export interface components {
             /** Format: int64 */
             uses: number;
         };
-        /** @enum {string} */
-        Kind: "speed" | "tune";
         /** @description The last restore, from config key `backup.last_restore`. */
         LastRestore: {
             /** Format: int64 */
@@ -3515,6 +3529,16 @@ export interface components {
             state: components["schemas"]["ConversionState"];
             target?: components["schemas"]["ImportStrategy"] | null;
         };
+        /** @description What opening the connections showed about the account's connection limit. */
+        LimitEvidence: {
+            kind: components["schemas"]["LimitKind"];
+            /** @description English text, safe to show. */
+            reason?: string | null;
+            /** @description Where the refusal came: `greeting`, `auth`, `tcp` and so on. */
+            stage?: string | null;
+        };
+        /** @enum {string} */
+        LimitKind: "none" | "explicit" | "suspected";
         LinkRequest: {
             /** @description Tree path, e.g. `/content/<category>/<job>/<file>`. */
             path: string;
@@ -4825,7 +4849,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a26501-c9d3-772c-8ff8-7c78f14a93a3
+             * @default 01a28a26-a246-7387-8334-59a9401aa4f8
              */
             id: string;
             /**
@@ -4839,7 +4863,7 @@ export interface components {
             password: components["schemas"]["Secret"];
             /**
              * Format: int32
-             * @description BODY requests in flight per connection, `1..=16`; Auto-Tune Pipeline sets it.
+             * @description BODY requests in flight per connection, `1..=16`; only a settings save changes it.
              * @default 4
              */
             pipeline_depth: number;
@@ -5580,29 +5604,43 @@ export interface components {
         Route: "direct" | "socks5";
         /** @description One provider's part of a job. */
         Run: {
-            /** @description Whether `recommended_depth` was saved. */
-            applied: boolean;
-            /** @description Connections the test opens. */
-            connections: number;
-            /** Format: int32 */
-            current_depth: number;
-            /** @description Auto-tune: one sample per pipeline depth tried, in order. */
-            depths: components["schemas"]["Sample"][];
-            error?: string | null;
+            /** @description The saved connection limit. */
+            configured_connections: number;
+            error?: components["schemas"]["TestProblem"] | null;
+            limit_evidence?: components["schemas"]["LimitEvidence"] | null;
             name: string;
-            /** @description What the test is doing now. */
-            phase: string;
+            /**
+             * @description Most authenticated connections open at once, the reserve included; `null` until
+             *     the connections opened.
+             */
+            peak_open_connections?: number | null;
+            phase?: components["schemas"]["TestPhase"] | null;
             /** Format: uuid */
             provider_id: string;
-            /** Format: int32 */
-            recommended_depth?: number | null;
+            /**
+             * Format: int64
+             * @description NNTP bytes read for this job, including setup, article checks and cleanup.
+             */
+            received_bytes: number;
+            /** @description Idle connections kept for playback during the test. */
+            reserved_connections?: number | null;
             sample?: components["schemas"]["Sample"] | null;
+            /** @description This run's speed replaced the stored one. */
+            saved: boolean;
             state: components["schemas"]["RunState"];
+            /**
+             * @description Tested connections that completed an article in the measured window; `null`
+             *     until it ends.
+             */
+            sustained_connections?: number | null;
+            /** @description Connections the test sent requests on. */
+            tested_connections?: number | null;
+            warnings: components["schemas"]["TestWarning"][];
         };
         /** @enum {string} */
         RunOutcome: "finished" | "held" | "stopped" | "cancelled" | "interrupted";
         /** @enum {string} */
-        RunState: "pending" | "running" | "done" | "failed" | "cancelled";
+        RunState: "pending" | "running" | "stopping" | "done" | "failed" | "cancelled";
         /** @enum {string} */
         RunTrigger: "manual" | "window" | "review";
         Sab: {
@@ -5628,32 +5666,68 @@ export interface components {
              */
             unread_api_key: components["schemas"]["Secret"];
         };
-        /** @description NNTP data received in a timed run: a warm-up, then the measured window. */
+        /** @description Progress of a timed run and, once it ends, its result. */
         Sample: {
+            /** @description Valid article replies, warm-up included, to the end of the measurement. */
             articles: number;
+            body?: components["schemas"]["TestPercentiles"] | null;
             /**
              * Format: int64
-             * @description NNTP bytes received since the first request, warm-up included; they count against
-             *     the quota.
+             * @description NNTP bytes from the first request, warm-up included, to the end of the
+             *     measurement. The run's `received_bytes` counts setup, the drain and cleanup too.
              */
             bytes: number;
+            /**
+             * Format: int64
+             * @description Decoded article bytes of the window's replies; the speed counts NNTP bytes.
+             */
+            decoded_bytes: number;
+            /** @description Requests in flight per tested connection. */
             depth: number;
             /**
              * Format: int64
-             * @description Planned length of the run, warm-up included.
+             * @description From the first request to now, or to the end of the measurement once it ended.
+             *     The drain of replies still owed after it is not included.
              */
-            duration_ms: number;
-            /** Format: int64 */
             elapsed_ms: number;
-            failed: number;
+            /**
+             * Format: int64
+             * @description Longest time a tested connection received no byte while it waited for a reply
+             *     in the measured window. Local bandwidth pacing does not count.
+             */
+            longest_silence_ms?: number | null;
             /**
              * Format: double
-             * @description Decimal MB per second of NNTP data received during the measured window; since
-             *     the start while warming up.
+             * @description Decimal MB per second of NNTP data in the measured window; `null` while warming
+             *     up, and after the run ends unless it is `done`.
              */
-            mb_per_s: number;
-            /** @description Still warming up; `mb_per_s` is then the rate since the start. */
+            mb_per_s?: number | null;
+            /**
+             * Format: int64
+             * @description Test articles this run downloaded that the job had handed out before.
+             */
+            repeats: number;
+            /** @description MB/s of each one-second interval of the measured window. */
+            seconds_mb_per_s: number[];
+            /**
+             * @description Silences of at least 1 s on a tested connection while it waited for a reply in
+             *     the measured window; each silence counts once per connection, however many
+             *     seconds it spans. Local bandwidth pacing does not count.
+             */
+            stalls: number;
+            status_wait?: components["schemas"]["TestPercentiles"] | null;
             warming: boolean;
+            /** Format: int64 */
+            warmup_ms: number;
+            /** @description Valid article replies in the measured window. */
+            window_articles: number;
+            /**
+             * Format: int64
+             * @description NNTP bytes of the measured window so far; never the drain after it.
+             */
+            window_bytes: number;
+            /** Format: int64 */
+            window_ms: number;
         };
         /** @description A file waiting for health work. */
         ScheduledCheck: {
@@ -5943,18 +6017,88 @@ export interface components {
             files: number;
             reason: components["schemas"]["SkipReason"];
         };
+        /** @description A verified speed, stored apart from the settings. */
         Speed: {
             /**
              * Format: int64
              * @description Unix milliseconds.
              */
             at: number;
+            configured_connections?: number | null;
+            /** @description Decimal seed for replaying the shuffle, kept as text for a lossless JSON round trip. */
+            corpus_seed?: string | null;
+            depth?: number | null;
+            /** @description Whether this run bypassed the configured limit. */
+            ignore_download_limit?: boolean | null;
+            limit_evidence?: components["schemas"]["LimitKind"] | null;
+            /**
+             * Format: int32
+             * @description The download limit the test ran under; absent for none or when ignored.
+             */
+            limit_mb_per_s?: number | null;
             /**
              * Format: double
              * @description Decimal MB per second of NNTP data received during the measured window.
              */
             mb_per_s: number;
+            peak_open_connections?: number | null;
+            /**
+             * Format: int64
+             * @description Test articles downloaded a second time in the job.
+             */
+            repeats?: number | null;
+            reserved_connections?: number | null;
             route?: components["schemas"]["Route"] | null;
+            sustained_connections?: number | null;
+            tested_connections?: number | null;
+        };
+        /** @description What a speed test of one saved provider would run under, computed when asked. */
+        SpeedTestPreview: {
+            /** @description This entry or a likely sibling has a block quota, so a start needs `allow_block`. */
+            block_consent_required: boolean;
+            /**
+             * Format: int64
+             * @description Likely bytes a speed test uses, from the latest speed on the same route; `null`
+             *     when no comparable speed exists.
+             */
+            estimate_bytes?: number | null;
+            /**
+             * Format: int32
+             * @description The download limit a test runs under unless the start ignores it; `null` for no
+             *     limit.
+             */
+            limit_mb_per_s?: number | null;
+            /**
+             * Format: int64
+             * @description Bytes left before the tightest quota of this entry and its likely siblings; `null`
+             *     when none has a quota. Other clients' use of the account is unknown.
+             */
+            remaining_quota_bytes?: number | null;
+            /**
+             * Format: uuid
+             * @description The settings `revision` this preview was computed from. A start sends it back.
+             */
+            revision: string;
+            /** @description How a test would reach the provider now. */
+            route: components["schemas"]["Route"];
+        };
+        /** @description The body of `POST /api/v1/providers/{id}/speed-test`. */
+        SpeedTestRequest: {
+            /** @description Consent to spend a block quota of this provider or a likely sibling. */
+            allow_block?: boolean;
+            /**
+             * Format: int64
+             * @description Most bytes the test may download from this provider, `1..=2^53-1`. It is held to
+             *     the remaining quota.
+             */
+            budget_bytes: number;
+            /** @description Run this one test without the download limit. */
+            ignore_download_limit?: boolean;
+            /**
+             * Format: uuid
+             * @description The `revision` of the preview the user saw.
+             */
+            revision: string;
         };
         SqliteRollback: {
             revision: string;
@@ -6033,13 +6177,50 @@ export interface components {
             name: string;
             reason: string;
         };
+        /** @description Nearest-rank percentiles in milliseconds. */
+        TestPercentiles: {
+            /** Format: double */
+            p50: number;
+            /** Format: double */
+            p90: number;
+            /** Format: double */
+            p99: number;
+        };
+        /**
+         * @description What a running test is doing.
+         * @enum {string}
+         */
+        TestPhase: "preparing" | "waiting" | "opening" | "warming_up" | "measuring" | "cleaning_up";
+        /** @description A failure or stop, with an English detail safe to show. */
+        TestProblem: {
+            /** @description English text; the UI shows it next to its own words for `reason`. */
+            detail: string;
+            reason: components["schemas"]["TestReason"];
+        };
+        /**
+         * @description Why a test stopped or failed.
+         * @enum {string}
+         */
+        TestReason: "cancelled" | "shutdown" | "settings_changed" | "playback" | "busy" | "time_limit" | "test_nzb" | "connect" | "budget" | "quota" | "article_missing" | "invalid_reply" | "connection_lost" | "incomplete" | "idle_connections" | "no_progress" | "internal";
         TestStatus: {
             job?: components["schemas"]["Job"] | null;
-            /** @description Latest speed test result by provider id. */
+            /**
+             * @description What a speed test of each saved provider, enabled or not, would run under, by
+             *     provider id. Computed for each request from the settings and usage counters.
+             */
+            previews: {
+                [key: string]: components["schemas"]["SpeedTestPreview"];
+            };
+            /** @description Latest verified speed by provider id. */
             speeds: {
                 [key: string]: components["schemas"]["Speed"];
             };
         };
+        /**
+         * @description Something about a finished run the user should know.
+         * @enum {string}
+         */
+        TestWarning: "reduced_capacity" | "single_connection" | "permits_limited" | "stalls" | "repeated_articles" | "cleanup_unverified" | "not_stored";
         TopRead: {
             /** Format: uuid */
             item_id: string;
@@ -9223,11 +9404,13 @@ export interface operations {
             };
         };
     };
-    delete_provider_tests: {
+    delete_provider_test: {
         parameters: {
             query?: never;
             header?: never;
-            path?: never;
+            path: {
+                id: string;
+            };
             cookie?: never;
         };
         requestBody?: never;
@@ -9237,6 +9420,15 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Not the current or last job */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
@@ -9340,42 +9532,6 @@ export interface operations {
             };
         };
     };
-    post_tune_pipeline: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Started"];
-                };
-            };
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
-            /** @description A test is already running */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
-        };
-    };
     post_provider_retry: {
         parameters: {
             query?: never;
@@ -9414,7 +9570,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpeedTestRequest"];
+            };
+        };
         responses: {
             202: {
                 headers: {
@@ -9422,6 +9582,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Started"];
+                };
+            };
+            /** @description Invalid options or missing consent */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             404: {
@@ -9432,7 +9601,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description A test is already running */
+            /** @description A test is running, playback is active, the quota is used up or the revision is stale */
             409: {
                 headers: {
                     [name: string]: unknown;

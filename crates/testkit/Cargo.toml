@@ -12,7 +12,7 @@ publish.workspace = true
 simd-yenc.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
 
 [lints]

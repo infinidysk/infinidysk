@@ -27,7 +27,6 @@ import {
   Plus,
   RotateCcw,
   Trash2,
-  Zap,
 } from "lucide-react";
 import {
   type CSSProperties,
@@ -36,6 +35,7 @@ import {
   type ReactNode,
   type RefObject,
   useCallback,
+  useEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -72,6 +72,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { ago, bytes, duration, gigabytes, mbps, monthDay } from "../format";
 import type { MessageKey } from "../i18n";
 import { Empty, Failure, Field, IconButton, InfoTip, Loading, SettingsSection, Status, type Tone } from "../ui";
+import { active, speedConnections, speedDepth } from "../speed-test";
 import { ProviderProxy } from "./provider-proxy";
 import { blankProvider, ProviderSheet } from "./provider-sheet";
 import { ProviderTestDialog, type TestTarget, useProviderTests } from "./provider-test-dialog";
@@ -147,6 +148,18 @@ export function Providers({ title, description }: { title: string; description: 
     refetchInterval: 5_000,
   });
   const queryClient = useQueryClient();
+  // A test spends quota and leases connections: read both again once the job it ran in ends.
+  const job = tests.data?.job;
+  const ran = useRef<string | null>(null);
+  useEffect(() => {
+    if (!job) return;
+    if (active(job.state)) ran.current = job.id;
+    else if (ran.current === job.id) {
+      ran.current = null;
+      void queryClient.invalidateQueries({ queryKey: USAGE });
+      void queryClient.invalidateQueries({ queryKey: STATUS });
+    }
+  }, [job, queryClient]);
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
     useSensor(KeyboardSensor),
@@ -171,7 +184,7 @@ export function Providers({ title, description }: { title: string; description: 
   );
   const lanes = lanesOf(levels.flat(), colors);
   const existing = editing !== null && providers.some((p) => p.id === editing.id);
-  const busy = tests.data?.job?.state === "running";
+  const busy = active(job?.state);
   const speeds = tests.data?.speeds ?? {};
   const add = () => {
     save.reset();
@@ -275,19 +288,10 @@ export function Providers({ title, description }: { title: string; description: 
       description={description}
       actions={
         <>
-          {busy ? (
-            <Button variant="outline" onClick={() => setTesting({ id: null, view: true })}>
-              <Loader2 className="animate-spin" />
-              {t("providers.test_running")}
-            </Button>
-          ) : (
-            <Button
-              variant="outline"
-              disabled={locked || !providers.some((p) => p.enabled)}
-              onClick={() => setTesting({ id: null })}
-            >
-              <Zap />
-              {t("providers.auto_tune")}
+          {job && (
+            <Button variant="outline" onClick={() => setTesting({ view: true, job: job.id })}>
+              {busy ? <Loader2 className="animate-spin" /> : <Gauge />}
+              {busy ? t("providers.test_running") : t("providers.last_test")}
             </Button>
           )}
           <Button disabled={locked} onClick={add}>
@@ -366,7 +370,7 @@ export function Providers({ title, description }: { title: string; description: 
                         <IconButton
                           label={t("providers.row.speed_test", { name: p.name })}
                           disabled={busy}
-                          onClick={() => setTesting({ id: p.id, name: p.name })}
+                          onClick={() => setTesting({ view: false, id: p.id, name: p.name, enabled: p.enabled })}
                         >
                           <Gauge />
                         </IconButton>
@@ -731,6 +735,30 @@ function RetryLogin({ provider }: { provider: Provider }) {
   );
 }
 
+/**
+ * What a stored speed covered, when it differs from the provider now: the connections that delivered data, those kept
+ * for playback and the configured limit when they cover fewer than configured or the limit changed, another depth, the
+ * download limit it ran under or ignored, and repeated test articles. An older record without counts says nothing.
+ */
+function SpeedDetails({ speed, provider }: { speed: Schemas["Speed"]; provider: Provider }) {
+  const { t } = useTranslation();
+  const connections = speedConnections(speed, provider.max_connections);
+  const depth = speedDepth(speed, provider.pipeline_depth);
+  const repeats = speed.repeats ?? 0;
+  const reserved = connections?.reserved ?? 0;
+  const parts = [
+    connections && t("providers.row.speed_productive", { count: connections.productive }),
+    reserved > 0 && t("providers.row.speed_reserved", { count: reserved }),
+    connections && t("providers.row.speed_configured", { count: connections.configured }),
+    depth != null && t("providers.row.speed_depth", { depth }),
+    speed.limit_mb_per_s != null && t("providers.row.speed_limit", { rate: mbps(speed.limit_mb_per_s, 0) }),
+    speed.ignore_download_limit === true && t("providers.row.speed_limit_ignored"),
+    repeats > 0 && t("providers.row.speed_repeats", { count: repeats }),
+  ].filter(Boolean);
+  // Separate details, joined as everywhere else (DESIGN.md › Copywriting).
+  return parts.length > 0 ? ` · ${parts.join(" · ")}` : null;
+}
+
 function Row({
   provider,
   backbone,
@@ -817,9 +845,10 @@ function Row({
         <div className="text-muted-foreground text-xs sm:truncate">
           {t("providers.connections_depth", { count: provider.max_connections, depth: provider.pipeline_depth })}
           {provider.tls ? "" : ` · ${t("providers.row.no_tls")}`}
-          {speed && (
+        </div>
+        {speed && (
+          <div className="text-muted-foreground text-xs">
             <span title={t("providers.row.speed_title", { when: ago(speed.at) })}>
-              {" · "}
               <Trans
                 i18nKey={
                   speed.route === "socks5"
@@ -832,8 +861,9 @@ function Row({
                 components={{ rate: <span className="text-foreground tabular-nums" /> }}
               />
             </span>
-          )}
-        </div>
+            <SpeedDetails speed={speed} provider={provider} />
+          </div>
+        )}
         {twin && (
           <div className="text-muted-foreground text-xs">
             {t("providers.row.twin", { name: twin })}

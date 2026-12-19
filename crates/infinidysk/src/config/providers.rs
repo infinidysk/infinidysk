@@ -23,7 +23,7 @@ pub struct Provider {
     pub username: String,
     pub password: Secret,
     pub max_connections: u16,
-    /// BODY requests in flight per connection, `1..=16`; Auto-Tune Pipeline sets it.
+    /// BODY requests in flight per connection, `1..=16`; only a settings save changes it.
     pub pipeline_depth: u8,
     /// Same number = one pool; higher numbers are asked only after lower ones miss.
     pub priority: u32,

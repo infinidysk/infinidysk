@@ -814,6 +814,24 @@ impl Downloads {
         Some(Permit(Some(Arc::clone(self)), weight))
     }
 
+    /// A diagnostic request's slots: background slots only, never queued behind or
+    /// overtaking any waiter, and leaving `headroom` slots free for playback.
+    pub(crate) fn try_reserve(self: &Arc<Self>, weight: usize, headroom: usize) -> Option<Permit> {
+        let mut lanes = self.lock();
+        let weight = lanes.clamp_weight(Lane::Background, weight);
+        if lanes.has_live_ahead(Lane::Background)
+            || lanes.background_cap() == 0
+            || lanes.background_free() < weight
+            || lanes.free().saturating_sub(weight) < headroom
+        {
+            return None;
+        }
+        lanes.held += weight;
+        self.free_hint.store(lanes.free(), Ordering::SeqCst);
+        drop(lanes);
+        Some(Permit(Some(Arc::clone(self)), weight))
+    }
+
     /// Waits for `weight` slots (capped at the total); blocking stream waiters are served
     /// before read-ahead waiters, and all stream waiters before background ones, each
     /// lane strictly in order.

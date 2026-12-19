@@ -27,6 +27,7 @@ tracing.workspace = true
 [dev-dependencies]
 infinidysk-testkit.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util"] }
+tokio-util.workspace = true
 
 [lints]
 workspace = true

@@ -6,12 +6,14 @@ use std::time::Duration;
 
 use infinidysk_core::trace::{Probe, SlotTracker};
 use infinidysk_nntp::{
-    Client, Credentials, Downloads, Endpoint, Error, Expect, HedgeHint, Phase, Pool, PoolConfig,
-    Progress, Provider, ProviderRoute, TlsMode, Usage, Workload,
+    Client, Credentials, Diagnostic, DiagnosticRequest, DiagnosticTarget, Downloads, Endpoint,
+    Error, Expect, HedgeHint, Phase, Pool, PoolConfig, Progress, Provider, ProviderRoute, Reserve,
+    TlsMode, Usage, Workload,
 };
 use infinidysk_testkit::{Article, Corpus, Impairment, LoopbackServer, placed, post};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
 
 const ARTICLE_SIZE: usize = 16 * 1024;
 
@@ -1131,6 +1133,25 @@ async fn progress_shares_nothing_until_wanted_then_the_whole_buffer() {
     });
 }
 
+/// A speed-test lease on provider `key` that opens no connections of its own.
+async fn diagnostic(client: &Client, key: &str) -> Diagnostic {
+    client
+        .diagnose(DiagnosticRequest {
+            target: DiagnosticTarget::Enabled {
+                key: key.to_owned(),
+                reserve: Reserve::Primary,
+            },
+            siblings: Vec::new(),
+            depth: 1,
+            meter: Arc::new(Usage::default()),
+            uncapped: false,
+            wait: Duration::from_secs(1),
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn lease_holds_background_work_and_playback_preempts_it() {
     let corpus = Corpus::generate(1025, 1, ARTICLE_SIZE);
@@ -1142,10 +1163,7 @@ async fn lease_holds_background_work_and_playback_preempts_it() {
     let client = Arc::new(Client::new([provider(port, 0, None, &downloads)]));
     let id = corpus.articles[0].message_id.clone();
 
-    let lease = client
-        .exclusive(&port.to_string(), Duration::from_secs(1))
-        .await
-        .unwrap();
+    let lease = diagnostic(&client, &port.to_string()).await;
     let queued = tokio::spawn({
         let (client, id) = (Arc::clone(&client), id.clone());
         async move { client.stat(&id, Workload::Queue, None).await }
@@ -1158,21 +1176,6 @@ async fn lease_holds_background_work_and_playback_preempts_it() {
     assert!(lease.token().is_cancelled());
     drop(lease);
     queued.await.unwrap().unwrap();
-}
-
-#[tokio::test]
-async fn a_zero_drain_takes_an_idle_client_at_once() {
-    let server = LoopbackServer::start([]).await.unwrap();
-    let port = server.addr().port();
-    let downloads = Downloads::new(16);
-    let client = Client::new([provider(port, 0, None, &downloads)]);
-
-    assert!(
-        client
-            .exclusive(&port.to_string(), Duration::ZERO)
-            .await
-            .is_some()
-    );
 }
 
 #[tokio::test]
@@ -1892,15 +1895,8 @@ async fn warm_keeps_the_floor_only_where_eligible_and_never_during_a_lease() {
         assert_eq!(open(), want);
     };
 
-    client.warm().await;
-    settle([2, 0, 0]).await;
-
     let primary = servers[0].addr().port().to_string();
-    let lease = client
-        .exclusive(&primary, Duration::from_secs(1))
-        .await
-        .unwrap();
-    settle([0, 0, 0]).await;
+    let lease = diagnostic(&client, &primary).await;
     client.warm().await;
     settle([0, 0, 0]).await;
 

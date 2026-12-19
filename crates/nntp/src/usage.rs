@@ -29,16 +29,18 @@ impl Usage {
     }
 
     pub(crate) fn add(&self, bytes: u64) {
-        self.used.fetch_add(bytes, Ordering::Relaxed);
+        // A parent's increment publishes the preceding charge to its child meter.
+        self.used.fetch_add(bytes, Ordering::Release);
         if let Some(parent) = &self.parent {
             parent.add(bytes);
         }
     }
 
-    /// Bytes counted here; a parent's other bytes are not included.
+    /// Bytes counted here. If a child meter added bytes to this counter, reading
+    /// the child after observing that charge here includes the child's increment.
     #[must_use]
     pub fn used(&self) -> u64 {
-        self.used.load(Ordering::Relaxed)
+        self.used.load(Ordering::Acquire)
     }
 
     pub fn set_used(&self, bytes: u64) {

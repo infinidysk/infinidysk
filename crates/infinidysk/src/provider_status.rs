@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, State};
-use infinidysk_nntp::{Connection, PauseKind, Paused};
+use infinidysk_nntp::{Client, Connection, Endpoint, Error, PauseKind, Paused};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -19,15 +19,35 @@ use crate::config;
 /// A check gives up after this long in total: the whole connect, through a proxy too.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Why a check did not run: a speed test holds the providers. Same text as a refused retry.
+const BUSY: &str = "A speed test is using the providers. Try again when it ends.";
+
 #[derive(Serialize, ToSchema)]
 pub struct ProviderCheck {
     /// Why the server could not be reached or refused the login; absent when it worked.
     error: Option<String>,
 }
 
+/// Connects once for a manual check, or `None` while a speed test holds the providers.
+/// Holds the admission until the connection is gone, so a speed test that starts next
+/// never shares the account with it: an opened connection ends with a QUIT bounded by
+/// the client, and a failed connect closes on drop.
+async fn connect_once(client: &Client, endpoint: &Endpoint) -> Option<Result<(), Error>> {
+    let _admitted = client.admit_check()?;
+    let connection = match Connection::connect(endpoint).await {
+        Ok(connection) => connection,
+        Err(error) => return Some(Err(error)),
+    };
+    if connection.quit_verified().await.is_err() {
+        tracing::debug!("a provider check connection closed without a clean QUIT");
+    }
+    Some(Ok(()))
+}
+
 /// Opens one connection with a provider's settings, saved or not, and logs in, through
 /// the saved provider proxy when it is on. A masked password is the saved password of
-/// the provider with the same id.
+/// the provider with the same id. Busy, without connecting, while a speed test holds the
+/// providers.
 #[utoipa::path(post, path = "/api/v1/providers/check", tag = "settings", request_body = config::Provider,
     responses((status = 200, body = ProviderCheck), (status = 400, body = ApiError)))]
 pub async fn post_provider_check(
@@ -54,10 +74,12 @@ pub async fn post_provider_check(
     let endpoint = app::endpoint(&provider, &proxy)
         .map_err(|error| Fail::Bad(error.connect_problem()))?
         .with_timeout(CHECK_TIMEOUT);
-    let result = Connection::connect(&endpoint).await;
-    Ok(Json(match result {
-        Ok(_) => ProviderCheck { error: None },
-        Err(error) => {
+    Ok(Json(match connect_once(&admin.client, &endpoint).await {
+        None => ProviderCheck {
+            error: Some(BUSY.to_owned()),
+        },
+        Some(Ok(())) => ProviderCheck { error: None },
+        Some(Err(error)) => {
             tracing::warn!(provider = %provider.name, reason = %error, "provider connection check failed");
             ProviderCheck {
                 error: Some(error.connect_problem()),
@@ -78,6 +100,7 @@ pub struct ProxyCheckRequest {
 /// Opens a tunnel through a SOCKS5 proxy, saved or not, to a saved provider and reads
 /// its greeting with that provider's TLS setting. Stops before the provider login, so
 /// the proxy tried never gets the provider's username or password. Changes nothing.
+/// Busy, without connecting, while a speed test holds the providers.
 #[utoipa::path(post, path = "/api/v1/providers/proxy-check", tag = "settings",
     request_body = ProxyCheckRequest,
     responses((status = 200, body = ProviderCheck), (status = 400, body = ApiError)))]
@@ -129,10 +152,12 @@ pub async fn post_proxy_check(
     let endpoint = app::endpoint(&greeting_only, &route)
         .map_err(|error| Fail::Bad(error.connect_problem()))?
         .with_timeout(CHECK_TIMEOUT);
-    let result = Connection::connect(&endpoint).await;
-    Ok(Json(match result {
-        Ok(_) => ProviderCheck { error: None },
-        Err(error) => {
+    Ok(Json(match connect_once(&admin.client, &endpoint).await {
+        None => ProviderCheck {
+            error: Some(BUSY.to_owned()),
+        },
+        Some(Ok(())) => ProviderCheck { error: None },
+        Some(Err(error)) => {
             tracing::warn!(provider = %greeting_only.name, reason = %error, "provider proxy check failed");
             ProviderCheck {
                 error: Some(error.connect_problem()),
@@ -251,7 +276,81 @@ pub async fn post_provider_retry(
 
 #[cfg(test)]
 mod tests {
+    use infinidysk_nntp::{
+        Busy, DiagnosticRequest, DiagnosticTarget, Downloads, Pool, PoolConfig, Provider, Reserve,
+        TlsMode, Usage,
+    };
+    use infinidysk_testkit::{LoopbackServer, QuitReply};
+    use tokio_util::sync::CancellationToken;
+
     use super::*;
+
+    #[tokio::test]
+    async fn a_check_and_a_speed_test_lease_never_share_the_provider() {
+        let server = LoopbackServer::start([]).await.unwrap();
+        let endpoint = || {
+            let port = server.addr().port();
+            Endpoint::new("127.0.0.1", port, TlsMode::Plain, None, CHECK_TIMEOUT).unwrap()
+        };
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_secs(30),
+            min_connections: 0,
+        };
+        let client = Arc::new(Client::new([Provider {
+            pool: Pool::new(endpoint(), config, Downloads::new(8)).unwrap(),
+            key: "p".to_owned(),
+            name: "p".to_owned(),
+            priority: 0,
+            backbone: None,
+        }]));
+        let lease = || {
+            client.diagnose(DiagnosticRequest {
+                target: DiagnosticTarget::Enabled {
+                    key: "p".to_owned(),
+                    reserve: Reserve::Primary,
+                },
+                siblings: Vec::new(),
+                depth: 1,
+                meter: Arc::new(Usage::default()),
+                uncapped: false,
+                wait: Duration::from_millis(100),
+                cancel: CancellationToken::new(),
+            })
+        };
+
+        // A check while a lease is held is busy and never dials.
+        let lease_held = lease().await.unwrap();
+        assert!(connect_once(&client, &endpoint()).await.is_none());
+        assert_eq!(server.peak_connections(), 0);
+        drop(lease_held);
+
+        // A check that worked ends with QUIT.
+        assert!(matches!(
+            connect_once(&client, &endpoint()).await,
+            Some(Ok(()))
+        ));
+        assert_eq!(server.quit_commands(), 1);
+
+        // The check keeps its admission until its bounded QUIT gives up: no lease meanwhile.
+        server.answer_quit(QuitReply::Hang);
+        let check = tokio::spawn({
+            let client = Arc::clone(&client);
+            let endpoint = endpoint();
+            async move { connect_once(&client, &endpoint).await.map(|r| r.is_ok()) }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.quit_commands() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the check sent QUIT");
+        assert_eq!(lease().await.err(), Some(Busy::Deadline("background work")));
+        assert_eq!(check.await.unwrap(), Some(true));
+        assert!(lease().await.is_ok());
+    }
 
     #[test]
     fn a_refused_login_outranks_every_other_state() {

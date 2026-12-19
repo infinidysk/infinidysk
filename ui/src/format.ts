@@ -50,6 +50,24 @@ export function typedNumber(text: string): number {
   return Number.parseFloat(text.replace(decimal, "."));
 }
 
+/**
+ * Exact bytes of a decimal size the user typed in a unit of `10^digits` bytes (6 for MB): "1.5" MB is 1500000. Read
+ * with the decimal separator `bytes()` shows, or a point, like `typedNumber()`. `undefined` for anything else, a value
+ * finer than a byte, or one past the largest exact integer (2^53 - 1).
+ */
+export function typedBytes(text: string, digits: number): number | undefined {
+  const match = /^(\d*)(?:\.(\d*))?$/.exec(text.trim().replace(decimal, "."));
+  const whole = match?.[1] ?? "";
+  const part = match?.[2] ?? "";
+  if (!match || (whole === "" && part === "") || part.length > digits) return undefined;
+  // Whole numbers below 2^53 multiply and add exactly; the first check keeps the product below it.
+  const unit = 10 ** digits;
+  const units = Number(whole || "0");
+  if (units > Math.floor(Number.MAX_SAFE_INTEGER / unit)) return undefined;
+  const value = units * unit + Number(part.padEnd(digits, "0") || "0");
+  return value <= Number.MAX_SAFE_INTEGER ? value : undefined;
+}
+
 // The no-break spaces some locales group digits with (fr: U+202F, ru and sv: U+00A0); a keyboard types U+0020.
 const spaces = /[\u00a0\u202f]/g;
 

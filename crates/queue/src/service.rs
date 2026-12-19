@@ -144,6 +144,9 @@ pub struct Queue {
     concurrency: AtomicUsize,
     /// No new job starts while set; running ones finish.
     paused: AtomicBool,
+    /// A provider diagnostic holds new claims; see [`Queue::try_hold_for_diagnostic`]. Set
+    /// under `serial`, cleared by dropping its [`DiagnosticHold`].
+    diagnostic: AtomicBool,
     stall: Duration,
     counters: [AtomicU64; 5],
     rules: Mutex<Arc<import::Rules>>,
@@ -211,6 +214,18 @@ impl InspectionSlot<'_> {
         })
         .await
         .unwrap_or_else(|_| Ok(inspector.timed_out()))
+    }
+}
+
+/// Keeps the queue from starting jobs while a provider diagnostic runs; see
+/// [`Queue::try_hold_for_diagnostic`]. Dropping it lets the queue claim again at once.
+#[must_use = "the hold ends when this is dropped"]
+pub struct DiagnosticHold<'a>(&'a Queue);
+
+impl Drop for DiagnosticHold<'_> {
+    fn drop(&mut self) {
+        self.0.diagnostic.store(false, Ordering::Release);
+        self.0.wake.notify_one();
     }
 }
 
@@ -332,6 +347,7 @@ impl Queue {
             submit: tokio::sync::Mutex::new(()),
             concurrency: AtomicUsize::new(CONCURRENCY),
             paused: AtomicBool::new(false),
+            diagnostic: AtomicBool::new(false),
             stall: STALL,
             counters: Default::default(),
             rules: Mutex::default(),
@@ -360,6 +376,41 @@ impl Queue {
         if let Some(observer) = &self.observer {
             observer(id, status);
         }
+    }
+
+    /// Holds new claims while a provider diagnostic runs, so no import starts during it.
+    /// Granted only when the queue is idle: no import is running and, unless the queue is
+    /// paused, no job is due. `None` otherwise, and while another hold exists. A job due at
+    /// the time wakes the queue to claim it, so successive holds never keep due work waiting.
+    /// Requests that ended attempts abandoned may still be draining; checking that the
+    /// providers are quiet is the caller's job.
+    ///
+    /// The check and the hold are one step under the claim lock, so a claim racing it either
+    /// lands first and is refused here, or comes after and is held. The lock is released
+    /// before this returns. Running imports, their watchdog, the stored pause, enqueue,
+    /// removal and pausing are untouched. Cancel-safe: the hold exists only once this
+    /// returns it.
+    pub async fn try_hold_for_diagnostic(&self) -> Option<DiagnosticHold<'_>> {
+        let _serial = self.serial.lock().await;
+        if self.diagnostic.load(Ordering::Acquire) || !self.lock_active().is_empty() {
+            return None;
+        }
+        if !self.is_paused() {
+            match self.db.next_jobs(now_ms(), 1).await {
+                Ok(due) if due.is_empty() => {}
+                Ok(_) => {
+                    // Due work goes first; the dispatcher may be asleep until its next poll.
+                    self.wake.notify_one();
+                    return None;
+                }
+                Err(error) => {
+                    tracing::warn!(reason = %error, "could not read the queue");
+                    return None;
+                }
+            }
+        }
+        self.diagnostic.store(true, Ordering::Release);
+        Some(DiagnosticHold(self))
     }
 
     /// Takes the inspection slot; `None` while another inspection holds it.
@@ -704,10 +755,11 @@ impl Queue {
         }
     }
 
-    /// The next due job not already importing, marked active; none while paused.
+    /// The next due job not already importing, marked active; none while paused or held for
+    /// a diagnostic.
     async fn claim(&self) -> Option<(QueueEntry, Running)> {
         let _serial = self.serial.lock().await;
-        if self.is_paused() {
+        if self.is_paused() || self.diagnostic.load(Ordering::Acquire) {
             return None;
         }
         let active = self.active();
@@ -1431,8 +1483,9 @@ mod tests {
 
     use super::{Queue, Submission};
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_removal_between_reading_and_claiming_a_job_fetches_and_records_nothing() {
+    /// A queue importing from a loopback server holding one small posted file, its NZB and
+    /// a count of results told to the import observer.
+    async fn fixture() -> (LoopbackServer, Arc<Queue>, Vec<u8>, Arc<AtomicUsize>) {
         let articles = post("c", "Clip.mkv", &[7; 4000], 1000);
         let mut xml = String::from("<nzb><file poster=\"p\" date=\"0\" subject=\"Clip.mkv\">");
         xml.push_str("<groups><group>a.b</group></groups><segments>");
@@ -1482,13 +1535,21 @@ mod tests {
                 observed.fetch_add(1, Ordering::Relaxed);
             }
         }));
-        let job = Submission {
-            file_name: "job.nzb",
-            category: "tv",
-            priority: 0,
-            post_processing: 0,
-        };
-        let id = queue.enqueue(&job, xml.as_bytes()).await.unwrap();
+        (server, queue, xml.into_bytes(), observed)
+    }
+
+    const JOB: Submission<'static> = Submission {
+        file_name: "job.nzb",
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removal_between_reading_and_claiming_a_job_fetches_and_records_nothing() {
+        let (server, queue, xml, observed) = fixture().await;
+        let job = JOB;
+        let id = queue.enqueue(&job, &xml).await.unwrap();
 
         // The steps of `claim`, with the removal sent after its read.
         let serial = queue.serial.lock().await;
@@ -1518,6 +1579,169 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_diagnostic_hold_stops_claims_only_until_dropped() {
+        let (_server, queue, xml, _) = fixture().await;
+        let hold = queue.try_hold_for_diagnostic().await.expect("idle queue");
+        assert!(
+            queue.try_hold_for_diagnostic().await.is_none(),
+            "one hold at a time"
+        );
+
+        // Submitting, pausing and resuming work as usual; nothing starts.
+        let id = queue.enqueue(&JOB, &xml).await.unwrap();
+        queue.set_paused(true).await.unwrap();
+        queue.set_paused(false).await.unwrap();
+        assert!(!queue.is_paused());
+        assert!(!queue.process_next().await, "held");
+        assert_eq!(queue.db.queue().await.unwrap()[0].id, id, "still queued");
+
+        drop(hold);
+        assert!(queue.process_next().await, "claims again once dropped");
+        assert_eq!(queue.db.history().await.unwrap()[0].0.id, id);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hold_leaves_the_stored_pause_as_the_user_set_it() {
+        let (_server, queue, xml, _) = fixture().await;
+        queue.enqueue(&JOB, &xml).await.unwrap();
+        queue.set_paused(true).await.unwrap();
+        let hold = queue
+            .try_hold_for_diagnostic()
+            .await
+            .expect("due work waits for the pause anyway");
+        drop(hold);
+        assert!(queue.is_paused());
+        let stored = queue.db.config().await.unwrap();
+        assert!(
+            stored
+                .iter()
+                .any(|(k, v)| k == super::PAUSED_KEY && v == "true")
+        );
+        assert!(!queue.process_next().await, "still paused");
+
+        // Resumed during a hold: the job waits for the hold, then starts.
+        let hold = queue.try_hold_for_diagnostic().await.unwrap();
+        queue.set_paused(false).await.unwrap();
+        assert!(!queue.process_next().await);
+        drop(hold);
+        assert!(queue.process_next().await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn due_work_gets_its_turn_between_holds() {
+        let (_server, queue, xml, _) = fixture().await;
+        let hold = queue.try_hold_for_diagnostic().await.unwrap();
+        queue.enqueue(&JOB, &xml).await.unwrap();
+        drop(hold);
+        assert!(
+            queue.try_hold_for_diagnostic().await.is_none(),
+            "the job that came due during the hold goes first"
+        );
+        assert!(queue.process_next().await);
+        assert!(
+            queue.try_hold_for_diagnostic().await.is_some(),
+            "idle again"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_running_import_refuses_the_hold_and_finishes_unhindered() {
+        let (server, queue, xml, observed) = fixture().await;
+        let id = queue.enqueue(&JOB, &xml).await.unwrap();
+        let (job, running) = queue.claim().await.unwrap();
+        assert!(queue.try_hold_for_diagnostic().await.is_none());
+
+        queue.process(job, running).await;
+        assert!(server.body_commands() > 0);
+        assert_eq!(queue.db.history().await.unwrap()[0].0.id, id);
+        assert_eq!(observed.load(Ordering::Relaxed), 1);
+        assert!(queue.try_hold_for_diagnostic().await.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_claim_that_read_its_job_first_refuses_the_hold() {
+        let (_server, queue, xml, _) = fixture().await;
+        queue.enqueue(&JOB, &xml).await.unwrap();
+
+        // The steps of `claim`, with the hold asked for after its read.
+        let serial = queue.serial.lock().await;
+        let job = queue.db.next_jobs(now_ms(), 1).await.unwrap().remove(0);
+        let holding = tokio::spawn({
+            let queue = Arc::clone(&queue);
+            async move { queue.try_hold_for_diagnostic().await.is_some() }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!holding.is_finished(), "the hold waits for the claim");
+        let _running = queue.activate(job.id);
+        drop(serial);
+        assert!(!holding.await.unwrap(), "refused: an import is active");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hold_taken_first_refuses_a_claim_for_work_queued_after_it() {
+        let (_server, queue, xml, _) = fixture().await;
+        let hold = queue.try_hold_for_diagnostic().await.unwrap();
+        queue.enqueue(&JOB, &xml).await.unwrap();
+        assert!(queue.claim().await.is_none());
+        assert!(queue.active().is_empty(), "nothing claimed");
+        drop(hold);
+        assert!(queue.claim().await.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_hold_request_leaves_no_hold() {
+        let (_server, queue, xml, _) = fixture().await;
+        let serial = queue.serial.lock().await;
+        let asked =
+            tokio::time::timeout(Duration::from_millis(50), queue.try_hold_for_diagnostic()).await;
+        assert!(asked.is_err(), "waits for the claim lock");
+        drop(serial);
+        queue.enqueue(&JOB, &xml).await.unwrap();
+        assert!(queue.claim().await.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_the_hold_wakes_the_dispatcher() {
+        let (_server, queue, xml, _) = fixture().await;
+        let hold = queue.try_hold_for_diagnostic().await.unwrap();
+        let dispatcher = tokio::spawn({
+            let queue = Arc::clone(&queue);
+            async move { queue.run().await }
+        });
+        let id = queue.enqueue(&JOB, &xml).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(queue.active().is_empty(), "held");
+        assert!(
+            queue.db.history().await.unwrap().is_empty(),
+            "nothing imported"
+        );
+
+        // Well inside the dispatcher's idle poll, so only the wake-up can start it.
+        drop(hold);
+        let imported = tokio::time::timeout(super::POLL / 2, async {
+            loop {
+                if queue
+                    .db
+                    .history()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|(h, _)| h.id == id)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        dispatcher.abort();
+        assert!(
+            imported.is_ok(),
+            "the job imported soon after the hold ended"
         );
     }
 
