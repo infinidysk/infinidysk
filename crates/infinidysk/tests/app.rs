@@ -1782,13 +1782,18 @@ async fn provider_test_previews_follow_the_settings_and_sibling_accounts() {
     assert_eq!(code, "HTTP/1.1 200 OK");
     assert!(!body.contains("secret-password"));
     let previews = &serde_json::from_str::<Value>(&body).unwrap()["previews"];
-    let preview = |block: bool, remaining: Value| {
+    // The default 10 connections at depth 4: an enabled entry keeps 2 for playback and
+    // tests 8, a disabled one tests all 10. The floor is (depth + 1) bodies of 1 MB per
+    // tested connection plus a QUIT reserve of 327,680 bytes each.
+    let preview = |block: bool, remaining: Value, tested: u64| {
         json!({"revision": revision, "route": "direct", "block_consent_required": block,
+            "tested_connections": tested, "depth": 4,
+            "in_flight_bytes": tested * (5 * 1_000_000 + 327_680),
             "remaining_quota_bytes": remaining, "estimate_bytes": null, "limit_mb_per_s": 50})
     };
-    assert_eq!(previews[TARGET], preview(true, json!(5_000_000_000_u64)));
-    assert_eq!(previews[BLOCK], preview(true, json!(5_000_000_000_u64)));
-    assert_eq!(previews[OTHER], preview(false, Value::Null));
+    assert_eq!(previews[TARGET], preview(true, json!(5_000_000_000_u64), 8));
+    assert_eq!(previews[BLOCK], preview(true, json!(5_000_000_000_u64), 10));
+    assert_eq!(previews[OTHER], preview(false, Value::Null, 8));
     cancel.cancel();
     server.await.unwrap().unwrap();
 }
