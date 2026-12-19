@@ -18,6 +18,10 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 fn main() -> anyhow::Result<()> {
     // Tune glibc arenas and thresholds before Tokio spawns worker threads.
     let allocator = infinidysk_allocator::configure();
+    // Drains the log file queue on every return and unwind out of `run`. The runtime is a
+    // temporary of the tail expression, which edition 2024 drops before this local, so lines
+    // logged while the runtime stops still reach the file.
+    let _logs = logs::CloseOnDrop;
     // Run the primary Tokio runtime on one `current_thread` reactor wired as shard 0 of
     // `IoRuntime` so NNTP I/O, streaming, cache, and WebDAV/FUSE stay cache-hot without
     // cross-core work-stealing contention; overflow shards spill onto dedicated OS threads
@@ -258,7 +262,7 @@ async fn run(
             }
         }
     };
-    let exit = match app::serve_with_primary(
+    let served = app::serve_with_primary(
         listener,
         &boot,
         std::env::vars(),
@@ -266,8 +270,11 @@ async fn run(
         ready,
         Some(primary),
     )
-    .await
-    {
+    .await;
+    // The exits, the update swap and the restart below end the process without destructors:
+    // from here on every line is in the log file before the call that logs it returns.
+    logs::close();
+    let exit = match served {
         Ok(exit) => exit,
         // Invalid settings are a known failure: one line, no backtrace.
         Err(error)
