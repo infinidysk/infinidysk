@@ -26,8 +26,10 @@ Dependencies point downward only. Parsers do no I/O. No traits just for mocking.
 | | `mount` | FUSE mount on `infinidysk-fuse`; Linux only (`cfg(target_os = "linux")`), so macOS dev builds skip it |
 | bin | `infinidysk` | lib + thin `main.rs`: config, auth, SAB API, admin API, embedded UI |
 | side | `import` | one-time importers of a C# `/config` and of an altmount install (deletable, one module per source) |
-| | `testkit` | loopback NNTP server, seed-1025 corpus (dev-dependency only) |
+| | `testkit` | loopback NNTP server, seed-1025 corpus, turmoil simulation helpers (dev-dependency only) |
 | | `bench` | benchmarks with C# scenario names |
+
+A simulation build (`--cfg turmoil`) is the one exception to "no tokio" in `core`: there `core::wait::now_ns` reads the Tokio clock, so every wait stamp follows simulated time.
 
 ## Streaming lifecycle invariants
 

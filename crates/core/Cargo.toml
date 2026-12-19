@@ -16,5 +16,8 @@ thiserror.workspace = true
 uuid.workspace = true
 zstd.workspace = true
 
+[target.'cfg(turmoil)'.dependencies]
+tokio = { workspace = true, features = ["time"] }
+
 [lints]
 workspace = true
