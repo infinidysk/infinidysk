@@ -156,6 +156,8 @@ tokio-console
 
 Resume a paused console before you quit it. While it is paused, the server keeps every task that ends in memory, and it stays paused after the console quits.
 
+The console shows a name for each task started with `infinidysk_nntp::spawn_named`: the background loops (`health`, `queue`, `maintenance` and others), the provider connections (`nntp-connection`) and the segment fetches. A `playback-fetch` is the segment a read waits for, a `prefetch` is read-ahead, and an `analysis-fetch` belongs to a read that checks data instead of playing it. A fetch keeps the name it started with, also when a read later waits for a segment that began as read-ahead. A `hedge-fetch` or `read-ahead-hedge` is a second fetch of a slow segment, and `prewarm` opens provider connections ahead of a read. Start a new background task with `spawn_named`, so it has a name too.
+
 ## Looking for 1.x?
 
 1.x (the C# version) lives on the [`v1`](https://github.com/infinidysk/infinidysk/tree/v1) branch and keeps the `ghcr.io/infinidysk/infinidysk` image. It gets bug fixes only. Its docs are at [infinidysk.com/v1](https://www.infinidysk.com/v1/).
