@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
+
+use crate::net::{LISTEN, TcpListener, TcpStream};
 
 /// How long the proxy waits for the provider to speak first after CONNECT; what it
 /// sends in that time goes out in the same write as the CONNECT reply.
@@ -31,7 +32,7 @@ pub struct SocksConfig {
     pub anonymous: bool,
 }
 
-/// SOCKS5 proxy on `127.0.0.1` for tests. Opens tunnels to the addresses its routes
+/// SOCKS5 proxy on `127.0.0.1` (every address of its host in a simulation) for tests. Opens tunnels to the addresses its routes
 /// name, records every CONNECT destination, and sends the CONNECT reply together with
 /// whatever the provider says first. Stops accepting when dropped.
 pub struct SocksProxy {
@@ -46,7 +47,7 @@ pub struct SocksProxy {
 
 impl SocksProxy {
     pub async fn start(config: SocksConfig) -> io::Result<Self> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let listener = TcpListener::bind((LISTEN, 0)).await?;
         let proxy = Self {
             addr: listener.local_addr()?,
             config: Arc::new(config),

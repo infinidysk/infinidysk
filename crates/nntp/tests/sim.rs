@@ -15,7 +15,7 @@
 //! read is a false miss, every permit and connection lease is back, and a full pass
 //! succeeds once the network is repaired and the breaker cooldowns are over.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -26,7 +26,8 @@ use infinidysk_nntp::{
     Client, Downloads, Endpoint, Error, Pool, PoolConfig, Provider, ProviderStats, TlsMode,
     Workload,
 };
-use infinidysk_testkit::{Corpus, LoopbackServer};
+use infinidysk_testkit::sim::{Dice, Published, ready, schedule};
+use infinidysk_testkit::{Corpus, LoopbackServer, sim};
 use tokio::task::{JoinHandle, spawn_local};
 use tokio::time::{Instant, sleep, sleep_until};
 
@@ -83,7 +84,7 @@ struct Run {
     log: RefCell<Vec<Event>>,
 }
 
-type Servers = Rc<[OnceCell<Rc<LoopbackServer>>; 2]>;
+type Servers = [Published<LoopbackServer>; 2];
 
 /// A simulation with both providers running; the scenario registers the player.
 fn simulation(
@@ -91,40 +92,20 @@ fn simulation(
     duration: Duration,
     corpus: &Rc<Corpus>,
 ) -> (turmoil::Sim<'static>, Servers) {
-    let mut builder = turmoil::Builder::new();
-    builder
-        .rng_seed(seed)
-        .simulation_duration(duration)
-        .tick_duration(Duration::from_millis(5))
-        .min_message_latency(Duration::from_millis(1))
-        .max_message_latency(Duration::from_millis(20));
-    let mut sim = builder.build();
-    let servers: Servers = Rc::default();
-    for (i, name) in PROVIDERS.into_iter().enumerate() {
-        let (servers, corpus) = (Rc::clone(&servers), Rc::clone(corpus));
-        // Listener calls must run on the server's own host, so the server lives here.
-        sim.host(name, move || {
-            let (servers, corpus) = (Rc::clone(&servers), Rc::clone(&corpus));
-            async move {
-                let server = Rc::new(LoopbackServer::start(corpus.articles.clone()).await?);
-                let _ = servers[i].set(Rc::clone(&server));
-                std::future::pending::<()>().await;
-                Ok(())
-            }
-        });
-    }
+    let mut sim = sim::builder(seed, duration).build();
+    let servers = PROVIDERS.map(|name| sim::provider(&mut sim, name, corpus));
     (sim, servers)
 }
 
 /// Waits for both servers to listen, then builds the client on the player host.
 async fn start(servers: &Servers, corpus: Rc<Corpus>) -> Rc<Run> {
-    while servers.iter().any(|s| s.get().is_none()) {
-        sleep(Duration::from_millis(1)).await;
+    let mut ports = Vec::new();
+    for server in servers {
+        ports.push(ready(server).await.addr().port());
     }
     let downloads = Downloads::new(PERMITS);
-    let providers = PROVIDERS.into_iter().zip(servers.iter()).zip(0..);
-    let client = Client::new(providers.map(|((name, server), priority)| {
-        let port = server.get().unwrap().addr().port();
+    let providers = PROVIDERS.into_iter().zip(ports).zip(0..);
+    let client = Client::new(providers.map(|((name, port), priority)| {
         let host = turmoil::lookup(name).to_string();
         let endpoint = Endpoint::new(host, port, TlsMode::Plain, None, TIMEOUT).unwrap();
         let config = PoolConfig {
@@ -452,81 +433,6 @@ fn connections_that_stall_together_resume_or_fail_over_once() {
     }
 }
 
-/// `SplitMix64`: a fault schedule that depends on the seed alone.
-struct Dice(u64);
-
-impl Dice {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        usize::try_from(self.next() % u64::try_from(n).unwrap()).unwrap()
-    }
-
-    /// Whole milliseconds in `[low, high)`.
-    fn between(&mut self, low: Duration, high: Duration) -> Duration {
-        let span = u64::try_from(high.checked_sub(low).unwrap().as_millis()).unwrap();
-        low + Duration::from_millis(self.next() % span)
-    }
-}
-
-/// What goes wrong on the link between the player and the primary.
-#[derive(Clone, Copy, Debug)]
-enum Fault {
-    /// Nothing gets through; a connect is refused.
-    Partition,
-    /// Requests are lost; a connect is refused.
-    Deaf,
-    /// Replies are lost; a connect is accepted and never greeted.
-    Mute,
-    /// Everything waits and arrives at the end, a connect included.
-    Hold,
-}
-
-impl Fault {
-    const ALL: [Self; 4] = [Self::Partition, Self::Deaf, Self::Mute, Self::Hold];
-
-    fn begin(self) {
-        match self {
-            Self::Partition => turmoil::partition(PLAYER, PRIMARY),
-            Self::Deaf => turmoil::partition_oneway(PLAYER, PRIMARY),
-            Self::Mute => turmoil::partition_oneway(PRIMARY, PLAYER),
-            Self::Hold => turmoil::hold(PLAYER, PRIMARY),
-        }
-    }
-
-    /// Each fault ends with its own opposite: turmoil does not combine a hold with a
-    /// one-way partition, and a repair does not deliver held messages.
-    fn end(self) {
-        match self {
-            Self::Partition => turmoil::repair(PLAYER, PRIMARY),
-            Self::Deaf => turmoil::repair_oneway(PLAYER, PRIMARY),
-            Self::Mute => turmoil::repair_oneway(PRIMARY, PLAYER),
-            Self::Hold => turmoil::release(PLAYER, PRIMARY),
-        }
-    }
-}
-
-/// Non-overlapping fault windows from 5 s on: `(start, length, fault)`.
-fn schedule(dice: &mut Dice, until: Duration) -> Vec<(Duration, Duration, Fault)> {
-    let mut windows = Vec::new();
-    let mut at = Duration::from_secs(5);
-    loop {
-        let start = at + dice.between(Duration::from_secs(2), Duration::from_secs(20));
-        let length = dice.between(Duration::from_secs(1), Duration::from_secs(15));
-        if start + length > until {
-            return windows;
-        }
-        windows.push((start, length, Fault::ALL[dice.below(Fault::ALL.len())]));
-        at = start + length;
-    }
-}
-
 /// 16 seeds of about 150 simulated seconds each.
 const FAULT_SEEDS: std::ops::Range<u64> = 1..17;
 const FAULT_RUN: Duration = Duration::from_secs(150);
@@ -539,14 +445,14 @@ async fn faults(run: Rc<Run>, seed: u64) {
     let mut playback = keep_playing(&run, 0);
     for (i, &(start, length, fault)) in windows.iter().enumerate() {
         sleep_until(run.started + start).await;
-        fault.begin();
+        fault.begin(PLAYER, PRIMARY);
         if i == seek_in {
             sleep(length / 2).await;
             stop(playback).await;
             playback = keep_playing(&run, dice.below(SEGMENTS));
         }
         sleep_until(run.started + start + length).await;
-        fault.end();
+        fault.end(PLAYER, PRIMARY);
     }
     sleep_until(run.started + FAULT_RUN).await;
     stop(playback).await;
