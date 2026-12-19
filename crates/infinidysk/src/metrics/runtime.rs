@@ -34,19 +34,21 @@ const NOTES: &str = "Load of the primary Tokio runtime, one sample per 2 s. The 
     same number with one worker); null on the first sample or when the worker count \
     changed. Tokio publishes busy time when a worker parks or every 61 scheduler ticks, so \
     a value can come late and read over 100; values are not clamped. A busy share near 100 \
-    with a low lag is a thread saturated with short polls. global_queue_depth counts ready \
-    tasks woken from other threads (the blocking pool, NNTP shards); the queue of tasks \
-    woken on a worker itself cannot be read. scheduler_lag_max_ms is how late a 250 ms \
-    timer task ran at most since the previous sample; under about 2 ms is timer \
+    with a low lag points to a thread full of short polls. global_queue_depth counts ready \
+    tasks that another thread woke or spawned (the blocking pool, NNTP shards); the queue \
+    of tasks woken on a worker itself cannot be read. scheduler_lag_max_ms is how late a \
+    250 ms timer task ran at most since the previous sample; under about 2 ms is timer \
     granularity. It is null when that task did not run at all since the previous sample: \
-    at start, or because the runtime ran it late, and then the next sample holds the lag. \
-    It reads high when a task blocks the runtime thread in a long poll, when many ready \
-    tasks run ahead of the timer task, or when the process is short of CPU (host load, \
-    cgroup throttling, a paused container, memory reclaim or swap). With one thread the \
-    timer task queues behind the other ready tasks, so the lag is close to what any woken \
-    task waits; the sampler waits too, so the sample after a stall comes late and covers a \
-    longer interval. With several workers a free worker runs the timer task first, so the \
-    lag can read low while another worker is blocked.";
+    at start, or when two samples are under 250 ms apart. It reads high when a task blocks the runtime \
+    thread in a long poll, when many ready tasks run ahead of the timer task, or when the \
+    process is short of CPU (host load, cgroup throttling, a paused container, memory \
+    reclaim or swap). With one thread the timer task queues behind the other ready tasks, \
+    so the lag is close to what a task woken on that thread waits; a task woken from \
+    another thread can wait longer. The sampler waits too and then lets the late timer \
+    task run first, so the first sample after a stall comes late, covers a longer interval \
+    and holds the lag of that stall. With several workers a free worker runs the timer \
+    task first, so the lag can read low while another worker is blocked, and the lag of a \
+    stall can land one sample late.";
 
 /// The scheduler-lag probe: how late a task woken by a timer runs.
 #[derive(Default)]
@@ -144,9 +146,6 @@ pub(super) struct Tracker {
     samples: VecDeque<RuntimeSample>,
     /// When the overload warning was last logged.
     warned: Option<Instant>,
-    /// Reads of samples with no lag yet. A probe the runtime ran late reports its lag
-    /// one sample later, so the reads of that sample still count then.
-    unseen_reads: usize,
 }
 
 impl Tracker {
@@ -199,20 +198,15 @@ impl Tracker {
 
     /// Whether to log that the runtime ran work late: a lag of [`OVERLOAD_LAG_MS`] or more
     /// in a sample with `reads` (open, or ended since the previous sample), at most once
-    /// per [`OVERLOAD_WARN_EVERY`]. Reads of samples without a lag (the probe did not run
-    /// yet) carry over to the next sample with one, which holds the late probe's lag.
+    /// per [`OVERLOAD_WARN_EVERY`].
     pub(super) fn overloaded(
         &mut self,
         sample: &RuntimeSample,
         reads: usize,
         now: Instant,
     ) -> bool {
-        self.unseen_reads = self.unseen_reads.saturating_add(reads);
-        let Some(lag) = sample.scheduler_lag_max_ms else {
-            return false;
-        };
-        let reads = std::mem::take(&mut self.unseen_reads);
-        if lag < OVERLOAD_LAG_MS || reads == 0 {
+        // `None` (the probe did not run) is below every `Some`.
+        if sample.scheduler_lag_max_ms < Some(OVERLOAD_LAG_MS) || reads == 0 {
             return false;
         }
         if self
@@ -259,13 +253,13 @@ pub(super) fn write_prometheus(out: &mut String, reading: Option<&Reading>, prob
             ),
             (
                 "runtime_alive_tasks",
-                "Tasks of the primary Tokio runtime, spawned and not finished.",
+                "Async tasks of the primary Tokio runtime, spawned and not finished.",
                 r.alive_tasks,
             ),
             (
                 "runtime_global_queue_depth",
-                "Ready tasks of the primary Tokio runtime that another thread woke. Tasks \
-                 woken on a worker itself are not counted.",
+                "Ready tasks of the primary Tokio runtime that another thread woke or \
+                 spawned. Tasks woken on a worker itself are not counted.",
                 r.global_queue_depth,
             ),
         ] {
@@ -278,7 +272,7 @@ pub(super) fn write_prometheus(out: &mut String, reading: Option<&Reading>, prob
             "counter",
             "Time each worker thread of the primary Tokio runtime spent running tasks. \
              Published when the worker parks or every 61 scheduler ticks, so a long poll \
-             shows when it ends.",
+             is counted only after it ends.",
         );
         for (i, busy) in r.busy.iter().enumerate() {
             let _ = writeln!(
@@ -433,28 +427,18 @@ mod tests {
             !tracker.overloaded(&lagged(Some(999)), 1, start),
             "under the threshold"
         );
+        assert!(!tracker.overloaded(&lagged(None), 1, start), "no probe ran");
         assert!(
             !tracker.overloaded(&lagged(Some(5000)), 0, start),
             "no read"
         );
-        assert!(!tracker.overloaded(&lagged(None), 1, start), "no probe ran");
-        assert!(
-            tracker.overloaded(&lagged(Some(1000)), 0, start),
-            "the late lag counts the reads of the sample before it"
-        );
+        assert!(tracker.overloaded(&lagged(Some(1000)), 1, start));
         let soon = start + OVERLOAD_WARN_EVERY.saturating_sub(Duration::from_secs(1));
         assert!(
             !tracker.overloaded(&lagged(Some(5000)), 3, soon),
             "logged already"
         );
         assert!(tracker.overloaded(&lagged(Some(1000)), 1, start + OVERLOAD_WARN_EVERY));
-        let later = start + OVERLOAD_WARN_EVERY * 2;
-        assert!(!tracker.overloaded(&lagged(None), 1, later), "no probe ran");
-        assert!(!tracker.overloaded(&lagged(Some(10)), 0, later), "on time");
-        assert!(
-            !tracker.overloaded(&lagged(Some(5000)), 0, later),
-            "a sample with a lag uses up the reads carried to it"
-        );
     }
 
     /// Waits (at most 5 s) until the probe has recorded more than `seen` lags.

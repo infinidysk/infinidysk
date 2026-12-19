@@ -1244,6 +1244,11 @@ impl Metrics {
                 _ = tick.tick() => {}
             }
             self.refresh_slow(Instant::now()).await;
+            // After a stall the timers of this task and of the probe fire in one turn, and
+            // this task can be first in the queue. The yield lets Tokio publish busy time
+            // and run the probe first, so this sample holds the lag and the busy time of
+            // that stall. That is certain on one thread only.
+            tokio::task::yield_now().await;
             if let Some(sampled_at) = self.sample(idle_trim.as_mut()) {
                 match idle_trim::release(
                     sampled_at,
