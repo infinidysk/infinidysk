@@ -429,6 +429,10 @@ impl AsyncRead for PartsReader {
 
 impl PartsReader {
     fn set_end(&mut self, end: u64) {
+        self.set_end_bounded(end, end < self.len);
+    }
+
+    fn set_end_bounded(&mut self, end: u64, bounded: bool) {
         let end = end.min(self.len);
         let inner_end = match end.checked_sub(1) {
             Some(last) => {
@@ -437,7 +441,7 @@ impl PartsReader {
             }
             None => 0,
         };
-        self.inner.set_end(inner_end);
+        self.inner.set_end_bounded(inner_end, bounded);
     }
 
     fn read_into(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
@@ -576,6 +580,7 @@ impl CryptReader {
     }
 
     fn set_end(&mut self, end: u64) {
+        let bounded = end < self.chains.size;
         let end = end.min(self.chains.size);
         let inner_end = match end.checked_sub(1) {
             Some(last) => {
@@ -584,7 +589,7 @@ impl CryptReader {
             }
             None => 0,
         };
-        self.inner.set_end(inner_end);
+        self.inner.set_end_bounded(inner_end, bounded);
     }
 
     fn fill_plain(
@@ -879,7 +884,7 @@ mod tests {
         let enabled = std::env::var(CHILD).unwrap() == "win-floor";
         assert_eq!(infinidysk_core::experiment("win-floor"), enabled);
 
-        let corpus = Corpus::generate(1025, 24, ARTICLE);
+        let corpus = Corpus::generate(1025, 32, ARTICLE);
         let server = LoopbackServer::start(corpus.articles.clone())
             .await
             .unwrap();
@@ -964,17 +969,19 @@ mod tests {
         .await;
         assert_eq!(queued(&trace), (0..8).collect::<Vec<_>>(), "opening window");
 
-        let mut head = vec![0; ARTICLE + 1];
+        let mut head = vec![0; 7 * ARTICLE];
         reader.read_exact(&mut head).await.unwrap();
         assert_eq!(head, corpus.data[..head.len()]);
         let window = if enabled { 16 } else { 8 };
         let count = queued(&trace).len();
         assert!(
-            (window + 1..=window + 2).contains(&count),
-            "ramped window: {count}"
+            (6 + window..=7 + window).contains(&count),
+            "ramped window after 7 segments: {count} (expected {}..={})",
+            6 + window,
+            7 + window
         );
 
-        for offset in [20 * ARTICLE + 13, 3 * ARTICLE + 11] {
+        for offset in [28 * ARTICLE + 13, 3 * ARTICLE + 11] {
             let before = queued(&trace).len();
             reader.seek(SeekFrom::Start(offset as u64)).await.unwrap();
             let mut bytes = [0; 64];
@@ -1369,5 +1376,88 @@ mod tests {
             all.extend_from_slice(&chunk);
         }
         assert_eq!(all, fx.expected);
+    }
+
+    #[tokio::test]
+    async fn open_ended_archive_set_end_preserves_progressive_ramp() {
+        const SEG: usize = 750_000;
+        const SEG_COUNT: usize = 100;
+        let corpus = Corpus::generate(1025, SEG_COUNT, SEG);
+        let (_server, client) = loopback(corpus.articles.clone()).await;
+        let volume_len = u64::try_from(SEG_COUNT * SEG).unwrap();
+        // Simulate a stored archive member with a 128-byte header and a 512-byte trailer
+        // inside the volume, so `inner_end < layout.len()` even on an open-ended GET.
+        let file_len = volume_len - 640;
+        let meta = FileMeta::Multipart(infinidysk_core::MultipartFile {
+            parts: vec![infinidysk_core::FilePart {
+                segments: Segments {
+                    items: corpus
+                        .articles
+                        .iter()
+                        .map(|article| MetaSegment {
+                            id: article.message_id.clone(),
+                            size: u32::try_from(SEG).unwrap(),
+                            fallbacks: Vec::new(),
+                        })
+                        .collect(),
+                    ..Segments::default()
+                },
+                offset: 0,
+                data: infinidysk_core::ByteRange {
+                    start: 128,
+                    end: volume_len - 512,
+                },
+                split_after: false,
+                proof: None,
+            }],
+            crypt: None,
+        });
+        let budget = Budget::new(128 * 1024 * 1024);
+
+        // Open-ended WebDAV GET calls `set_end(file_len)`: must keep `bounded = false`
+        // so the progressive ramp opens at 8.0 MB (11 segments), not full 60 MB (80).
+        let open_trace = Arc::new(Trace::new(10_000));
+        let mut open = Reader::new(
+            &meta,
+            None,
+            &client,
+            &budget,
+            None,
+            60_000_000,
+            Some(&open_trace),
+            None,
+        )
+        .unwrap()
+        .with_whole_articles();
+        open.set_end(file_len);
+        open.read_exact(&mut [0; 1]).await.unwrap();
+        assert_eq!(
+            queued(&open_trace).into_iter().max().unwrap(),
+            11,
+            "open-ended archive read with set_end(file_len) must stay on progressive ramp"
+        );
+        drop(open);
+
+        // Bounded range (`end < file_len`) must bypass the ramp and open full prefetch (80).
+        let bounded_trace = Arc::new(Trace::new(10_000));
+        let mut bounded = Reader::new(
+            &meta,
+            None,
+            &client,
+            &budget,
+            None,
+            60_000_000,
+            Some(&bounded_trace),
+            None,
+        )
+        .unwrap()
+        .with_whole_articles();
+        bounded.set_end(file_len - 1);
+        bounded.read_exact(&mut [0; 1]).await.unwrap();
+        assert_eq!(
+            queued(&bounded_trace).into_iter().max().unwrap(),
+            80,
+            "bounded archive read with set_end(end < file_len) must open full prefetch"
+        );
     }
 }
