@@ -19,8 +19,8 @@ use infinidysk_health::{
     Arr, Health, Profile, Settings as HealthSettings, UnownedAction, Unverified,
 };
 use infinidysk_nntp::{
-    Articles, Bandwidth, Client, Credentials, Endpoint, Pool, PoolConfig, Provider, ProviderRoute,
-    Proxy, TlsMode, Workload,
+    Articles, Bandwidth, Client, Credentials, Endpoint, IoRuntime, IoRuntimeConfig, Pool,
+    PoolConfig, PrimaryHooks, Provider, ProviderRoute, Proxy, TlsMode, Workload,
 };
 use infinidysk_queue::Queue;
 use infinidysk_queue::import::{self, Output, Verifier};
@@ -444,6 +444,22 @@ pub async fn serve_with(
     cancel: CancellationToken,
     ready: impl FnOnce() + Send,
 ) -> anyhow::Result<Exit> {
+    Box::pin(serve_with_primary(
+        listener, boot, vars, cancel, ready, None,
+    ))
+    .await
+}
+
+/// [`serve_with`], attaching `primary` so the process's single-threaded Tokio runtime acts
+/// as shard 0 of [`IoRuntime`] and spills overflow NNTP shards only under saturation.
+pub async fn serve_with_primary(
+    listener: TcpListener,
+    boot: &Boot,
+    vars: impl IntoIterator<Item = (String, String)>,
+    cancel: CancellationToken,
+    ready: impl FnOnce() + Send,
+    primary: Option<PrimaryHooks>,
+) -> anyhow::Result<Exit> {
     #[cfg(debug_assertions)]
     crate::update::hooks::start().await?;
     let vars: Vec<(String, String)> = vars.into_iter().collect();
@@ -473,7 +489,7 @@ pub async fn serve_with(
         client,
         repairs,
         warm_task,
-    } = start_providers(&db, &settings, boot, &cancel).await?;
+    } = start_providers(&db, &settings, boot, &cancel, primary.as_ref()).await?;
     let optimize_task = spawn_optimize(db.clone(), cancel.clone());
     let now = infinidysk_db::now_ms();
     // `cache_pins` skips expired rows and the pin monitor purges them later.
@@ -1094,6 +1110,7 @@ async fn start_providers(
     settings: &Settings,
     boot: &Boot,
     cancel: &CancellationToken,
+    primary: Option<&PrimaryHooks>,
 ) -> anyhow::Result<Providers> {
     let quotas = Arc::new(
         Quotas::load(db.clone())
@@ -1109,12 +1126,28 @@ async fn start_providers(
     let bandwidth = Arc::new(Bandwidth::new(download_limit(settings)));
     let proxy = provider_proxy(&settings.network.provider_proxy)
         .context("configuring the provider proxy")?;
-    let client = Arc::new(Client::new(providers(
-        &settings.providers,
-        &proxy,
-        &quotas,
-        &bandwidth,
-    )?));
+    let config = IoRuntimeConfig::default();
+    let (io_runtime, mode) = match primary {
+        Some(hooks) => (
+            IoRuntime::with_primary(hooks, tokio::runtime::Handle::current(), config)
+                .context("starting the co-located NNTP I/O runtime")?,
+            "primary-overflow",
+        ),
+        None => (
+            IoRuntime::new(config).context("starting the dedicated NNTP I/O runtime")?,
+            "dedicated-shards",
+        ),
+    };
+    info!(
+        mode,
+        min_shards = config.min_shards,
+        max_shards = config.max_shards,
+        "started NNTP I/O runtime"
+    );
+    let client = Arc::new(Client::with_io_runtime(
+        providers(&settings.providers, &proxy, &quotas, &bandwidth)?,
+        Some(Arc::new(io_runtime)),
+    ));
     let repairs = crate::repair::install(&client, db.clone(), boot.config_dir.join("repairs"));
     repairs
         .restore_embedded()

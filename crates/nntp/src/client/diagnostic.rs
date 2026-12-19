@@ -486,9 +486,12 @@ impl Client {
                 if max_connections == 0 {
                     return Err(Busy::Invalid("max_connections"));
                 }
-                let pool = Pool::detached(endpoint, max_connections, depth)
+                let mut pool = Pool::detached(endpoint, max_connections, depth)
                     .map_err(|_| Busy::Invalid("endpoint"))?
                     .with_weight_large(weight_large);
+                if let Some(io) = &self.io_runtime {
+                    pool.set_io_runtime(Arc::clone(io));
+                }
                 (key, Reserve::None, TargetPool::Detached(Box::new(pool)))
             }
         };
