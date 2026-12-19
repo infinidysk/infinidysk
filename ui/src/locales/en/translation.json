@@ -2244,7 +2244,7 @@
     },
     "stream_failed": "The server could not send the stream (HTTP {{status}}).",
     "stream_failed_detail": "The server could not send the stream (HTTP {{status}}): <server>{{detail}}</server>",
-    "stream_failed_hint": "Close the player and open it again for a new link. If it fails again, the logs on the System page say why.",
+    "stream_failed_hint": "Close the player and open it again to retry. If it fails again, the logs on the System page say why.",
     "stream_unreachable": "The server did not answer the stream request.",
     "stuck": "no data for {{seconds}} s",
     "trace": "Trace this playback",
