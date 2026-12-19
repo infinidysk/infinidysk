@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use futures_util::FutureExt;
 use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, JobId, blob, media, name::fold};
 use infinidysk_db::{
-    Change, Db, FirstCheck, Handoff, HistoryEntry, Item, JobStatus, QueueEntry, now_ms,
+    Change, Db, FirstCheck, Handoff, HistoryEntry, Item, JobStatus, QueueEntry, Rejection, now_ms,
 };
 use infinidysk_nntp::Client;
 use tokio::sync::Notify;
@@ -34,7 +34,7 @@ const MAX_DUPLICATES: u32 = 99;
 /// Files whose first article id is compared against releases health had replaced.
 const REJECTED_PROBES: usize = 1000;
 const REJECTED: &str =
-    "Rejected: this release was recently replaced because its articles are missing.";
+    "Rejected: this NZB has the same articles as a release that health recently replaced.";
 /// Jobs importing at once unless configured.
 pub const CONCURRENCY: usize = 2;
 /// Config key holding the global pause, `true` or absent.
@@ -191,7 +191,8 @@ impl InspectionSlot<'_> {
         let mut inspector = Inspector::default();
         tokio::time::timeout_at(inspector.deadline(), async {
             for level in 0..=INNER_NZBS {
-                if queue.rejected(&job_name, &parsed).await? {
+                // A name match alone imports with a full check, which inspection does not run.
+                if queue.rejected(&job_name, &parsed).await? == Rejection::Articles {
                     return Ok(inspector.failed(FailureKind::Rejected, REJECTED.to_owned()));
                 }
                 let named = password
@@ -610,7 +611,8 @@ impl Queue {
             tracing::info!(job = %id, "same NZB already queued; returning that job");
             return Ok(id);
         }
-        if self.rejected(&job_name, &parsed).await? {
+        // A name match alone queues; the import checks every article.
+        if self.rejected(&job_name, &parsed).await? == Rejection::Articles {
             return self.refuse(job, total_bytes, REJECTED.to_owned()).await;
         }
         let mut nzb_blob = BlobId::new();
@@ -684,8 +686,8 @@ impl Queue {
         Ok(id)
     }
 
-    /// Whether health asked an Arr to replace this release.
-    async fn rejected(&self, job_name: &str, parsed: &nzb::Nzb) -> Result<bool, Error> {
+    /// How this NZB matches a release health asked an Arr to replace.
+    async fn rejected(&self, job_name: &str, parsed: &nzb::Nzb) -> Result<Rejection, Error> {
         // Health remembers each rejected file's leading ids, so a file's first id is enough.
         let ids: Vec<&str> = parsed
             .files
@@ -694,7 +696,7 @@ impl Queue {
             .take(REJECTED_PROBES)
             .map(|s| s.id.as_str())
             .collect();
-        Ok(self.db.is_rejected(job_name, &ids, now_ms()).await?)
+        Ok(self.db.rejection(job_name, &ids, now_ms()).await?)
     }
 
     /// Queues a failed history job again from its stored NZB, as a new job.
@@ -1055,12 +1057,21 @@ impl Queue {
             Ok(parsed) => parsed,
             Err(error) => return Ok(Outcome::Failed(error.to_string())),
         };
-        let rules = Arc::clone(&self.rules.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut rules = Arc::clone(&self.rules.lock().unwrap_or_else(PoisonError::into_inner));
         let mut inner: Option<Inner> = None;
         for _ in 0..=INNER_NZBS {
-            // A job queued before health rejected its release.
-            if self.rejected(&job.job_name, &parsed).await? {
-                return Ok(Outcome::Failed(REJECTED.to_owned()));
+            match self.rejected(&job.job_name, &parsed).await? {
+                // A job queued before health rejected its release.
+                Rejection::Articles => return Ok(Outcome::Failed(REJECTED.to_owned())),
+                // The same name may be a new upload: check every article, for this job only.
+                Rejection::Name if rules.check_percent < 100 => {
+                    tracing::info!(
+                        job = %job.id,
+                        "name matches a release health recently replaced; checking every article"
+                    );
+                    Arc::make_mut(&mut rules).check_percent = 100;
+                }
+                Rejection::Name | Rejection::None => {}
             }
             // The password in the job's name opens what the job posted, not an inner NZB's files.
             let named = names::password(&job.file_name).filter(|_| inner.is_none());

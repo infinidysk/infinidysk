@@ -181,8 +181,18 @@ async fn queue_budgeted(
 }
 
 async fn run(queue: &Queue, db: &Db, xml: &[u8]) -> infinidysk_db::HistoryEntry {
+    run_as(queue, db, "job.nzb", xml).await
+}
+
+/// [`run`] with the NZB submitted as `file_name`.
+async fn run_as(
+    queue: &Queue,
+    db: &Db,
+    file_name: &str,
+    xml: &[u8],
+) -> infinidysk_db::HistoryEntry {
     let job = Submission {
-        file_name: "job.nzb",
+        file_name,
         category: "tv",
         priority: 0,
         post_processing: 0,
@@ -3415,6 +3425,205 @@ async fn an_inspection_of_a_rejected_release_fetches_nothing() {
     assert!(!report.manifest_complete);
     assert_eq!(server.body_commands(), 0, "nothing was fetched");
     assert!(queue.db().history().await.unwrap().is_empty(), "in history");
+}
+
+/// The failure of an NZB sharing articles with a release health replaced.
+const REJECTED: &str =
+    "Rejected: this NZB has the same articles as a release that health recently replaced.";
+/// Parts of the clips below: enough that the default sample probes fewer than all.
+const PARTS: usize = 50;
+/// A part outside the default sample of [`PARTS`] parts.
+const UNSAMPLED: usize = 25;
+
+/// A clip of [`PARTS`] distinct 1000-byte parts posted under `prefix`, and its NZB.
+fn rejection_clip(prefix: &str, seed: u64) -> (Vec<Article>, Vec<u8>) {
+    let data = noisy_mkv(seed, PARTS * 1000);
+    let articles = post(prefix, "Clip.mkv", &data, 1000);
+    let xml = nzb(&[("Clip.mkv", &articles, data.len(), 1000)]);
+    (articles, xml)
+}
+
+/// `articles` without the part [`UNSAMPLED`], which the default sample skips.
+fn without_unsampled(articles: &[Article]) -> Vec<Article> {
+    let sampled = media::sample(PARTS, media::SAMPLE_PERCENT);
+    assert!(sampled.len() < PARTS && !sampled.contains(&UNSAMPLED));
+    [&articles[..UNSAMPLED], &articles[UNSAMPLED + 1..]].concat()
+}
+
+/// The `check_percent` the queue's saved rules hold.
+fn saved_check_percent(queue: &Queue) -> u8 {
+    let mut percent = 0;
+    queue.update_rules(|r| percent = r.check_percent);
+    percent
+}
+
+/// Health remembers the release `job` with one article no NZB below lists.
+async fn reject_name(queue: &Queue) {
+    queue
+        .db()
+        .reject_release("job", &["replaced-0@loopback"], 0, i64::MAX)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_matched_nzb_checks_every_article_and_imports() {
+    let (articles, xml) = rejection_clip("name-healthy", 81);
+    let (server, queue) = setup(articles).await;
+    let db = queue.db().clone();
+    assert_eq!(saved_check_percent(&queue), media::SAMPLE_PERCENT);
+    reject_name(&queue).await;
+
+    let history = run(&queue, &db, &xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert_eq!(server.stat_commands(), PARTS, "every article answered STAT");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_matched_nzb_missing_an_unsampled_article_fails() {
+    let (articles, xml) = rejection_clip("name-missing", 82);
+    let (_server, queue) = setup(without_unsampled(&articles)).await;
+    let db = queue.db().clone();
+    assert_eq!(saved_check_percent(&queue), media::SAMPLE_PERCENT);
+    reject_name(&queue).await;
+
+    let history = run(&queue, &db, &xml).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    assert_ne!(history.fail_message.as_deref(), Some(REJECTED));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_nzb_sharing_a_rejected_article_is_refused_without_a_request() {
+    let (articles, xml) = rejection_clip("articles", 83);
+    let (server, queue) = setup(articles.clone()).await;
+    let db = queue.db().clone();
+    assert_eq!(saved_check_percent(&queue), media::SAMPLE_PERCENT);
+    let submit = |file_name| Submission {
+        file_name,
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    let refused = async |file_name| {
+        let id = queue.enqueue(&submit(file_name), &xml).await.unwrap();
+        db.history_entry(id).await.unwrap().unwrap()
+    };
+
+    // Queued before health rejected the release: the worker fails it before importing.
+    let id = queue.enqueue(&submit("queued.nzb"), &xml).await.unwrap();
+    db.reject_release("job", &[articles[0].message_id.as_str()], 0, i64::MAX)
+        .await
+        .unwrap();
+    assert!(queue.process_next().await);
+    let queued = db.history_entry(id).await.unwrap().unwrap();
+    // Submitted after: an article match wins over a name match, and refuses alone too.
+    for history in [queued, refused("job.nzb").await, refused("other.nzb").await] {
+        assert_eq!(
+            (history.status, history.fail_message.as_deref()),
+            (JobStatus::Failed, Some(REJECTED))
+        );
+    }
+    assert_eq!(
+        (server.stat_commands(), server.body_commands()),
+        (0, 0),
+        "nothing was asked"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_nzb_after_a_name_matched_import_is_sampled_again() {
+    let (matched, matched_xml) = rejection_clip("name-first", 84);
+    let (next, next_xml) = rejection_clip("name-next", 85);
+    let (server, queue) = setup([matched, without_unsampled(&next)].concat()).await;
+    let db = queue.db().clone();
+    assert_eq!(saved_check_percent(&queue), media::SAMPLE_PERCENT);
+    reject_name(&queue).await;
+
+    let history = run(&queue, &db, &matched_xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert_eq!(server.stat_commands(), PARTS);
+    assert_eq!(
+        saved_check_percent(&queue),
+        media::SAMPLE_PERCENT,
+        "the full check was for that job only"
+    );
+
+    // The sample skips the part the server lacks.
+    let history = run_as(&queue, &db, "next.nzb", &next_xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert_eq!(
+        server.stat_commands() - PARTS,
+        media::sample(PARTS, media::SAMPLE_PERCENT).len()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inspection_of_a_name_matched_nzb_runs_without_a_full_check() {
+    let (articles, xml) = rejection_clip("name-inspect", 86);
+    let (server, queue) = setup(articles).await;
+    assert_eq!(saved_check_percent(&queue), media::SAMPLE_PERCENT);
+    reject_name(&queue).await;
+
+    let report = inspect(&queue, &xml, None).await;
+    assert!(report.failure.is_none(), "{:?}", report.failure);
+    assert!(report.manifest_complete);
+    assert_eq!(server.stat_commands(), 0, "no availability check");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inner_nzb_of_a_name_matched_job_keeps_the_full_check() {
+    let (clip, release) = rejection_clip("name-inner", 87);
+    let mut articles = without_unsampled(&clip);
+    let outer = wrap("name-wrapper", &release, &mut articles);
+    let (_server, queue) = setup(articles).await;
+    let db = queue.db().clone();
+    assert_eq!(saved_check_percent(&queue), media::SAMPLE_PERCENT);
+    reject_name(&queue).await;
+
+    let history = run(&queue, &db, &outer).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    assert_ne!(history.fail_message.as_deref(), Some(REJECTED));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inner_nzb_sharing_a_rejected_article_fails_the_job() {
+    let (clip, release) = rejection_clip("articles-inner", 88);
+    let mut articles = clip.clone();
+    let outer = wrap("articles-wrapper", &release, &mut articles);
+    let (server, queue) = setup(articles).await;
+    let db = queue.db().clone();
+    assert_eq!(saved_check_percent(&queue), media::SAMPLE_PERCENT);
+    queue
+        .db()
+        .reject_release("other", &[clip[0].message_id.as_str()], 0, i64::MAX)
+        .await
+        .unwrap();
+
+    let history = run(&queue, &db, &outer).await;
+    assert_eq!(
+        (history.status, history.fail_message.as_deref()),
+        (JobStatus::Failed, Some(REJECTED))
+    );
+    assert_eq!(
+        server.stat_commands(),
+        0,
+        "the inner release was not checked"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -173,7 +173,7 @@ struct InspectFailure {
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 enum InspectFailureKind {
-    /// The release was recently replaced because its articles are missing.
+    /// The NZB shares articles with a release health recently replaced.
     Rejected,
     /// Providers could not answer; an import would retry later.
     ProvidersUnavailable,

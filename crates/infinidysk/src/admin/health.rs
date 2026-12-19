@@ -514,8 +514,8 @@ pub(super) async fn get_health_schedule(
     ))
 }
 
-/// A release health asked an Arr to replace. NZBs with its name or any of its articles
-/// fail to import until it expires.
+/// A release health asked an Arr to replace. NZBs sharing its articles fail to import
+/// until it expires; NZBs matching only its name run a full 100% availability check.
 #[derive(Serialize, ToSchema)]
 pub(super) struct RejectedRelease {
     name: String,

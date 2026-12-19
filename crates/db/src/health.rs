@@ -1124,24 +1124,14 @@ impl Db {
         Ok(())
     }
 
-    /// Whether a release named `name` or carrying any of `message_ids` was rejected and
-    /// has not expired at `now`.
-    pub async fn is_rejected(
+    /// How an NZB named `name` carrying `message_ids` matches a release rejected and not
+    /// expired at `now`. An article match wins over a name match.
+    pub async fn rejection(
         &self,
         name: &str,
         message_ids: &[&str],
         now: i64,
-    ) -> Result<bool, Error> {
-        let by_name: Option<i32> = on!(self, pool => sqlx::query_scalar(
-            "SELECT 1 FROM rejected_releases WHERE name = $1 AND expires_at > $2 LIMIT 1",
-        )
-        .bind(name)
-        .bind(now)
-        .fetch_optional(pool)
-        .await?);
-        if by_name.is_some() {
-            return Ok(true);
-        }
+    ) -> Result<Rejection, Error> {
         for message_id in message_ids {
             let hit: Option<i32> = on!(self, pool => sqlx::query_scalar(
                 "SELECT 1 FROM rejected_articles a JOIN rejected_releases r ON r.id = a.release_id \
@@ -1152,10 +1142,21 @@ impl Db {
             .fetch_optional(pool)
             .await?);
             if hit.is_some() {
-                return Ok(true);
+                return Ok(Rejection::Articles);
             }
         }
-        Ok(false)
+        let by_name: Option<i32> = on!(self, pool => sqlx::query_scalar(
+            "SELECT 1 FROM rejected_releases WHERE name = $1 AND expires_at > $2 LIMIT 1",
+        )
+        .bind(name)
+        .bind(now)
+        .fetch_optional(pool)
+        .await?);
+        Ok(if by_name.is_some() {
+            Rejection::Name
+        } else {
+            Rejection::None
+        })
     }
 
     /// Rejected releases not expired at `now`, newest first.
@@ -1415,7 +1416,19 @@ impl TryFrom<ActionNeededRow> for ActionNeeded {
     }
 }
 
-/// A release we asked an Arr to replace; matching NZBs fail until `expires_at`.
+/// How an NZB matches the releases health rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rejection {
+    /// No rejected release matches.
+    None,
+    /// Only the name of a rejected release matches; the articles may differ.
+    Name,
+    /// The NZB shares articles with a rejected release.
+    Articles,
+}
+
+/// A release we asked an Arr to replace. NZBs sharing its articles fail until
+/// `expires_at`; NZBs matching only its name run a full availability check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RejectedRelease {
     pub name: String,

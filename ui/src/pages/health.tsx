@@ -726,7 +726,10 @@ function Attention() {
 
 const REJECTED_ROWS = 10;
 
-/** Releases health asked an Arr to replace; matching NZBs fail to import until each expires. */
+/**
+ * Releases health asked an Arr to replace. NZBs sharing their articles fail to import until each
+ * expires; NZBs matching only a name get a 100% article check.
+ */
 function Rejected() {
   const { t } = useTranslation();
   const [limit, setLimit] = useState(REJECTED_ROWS);
@@ -738,7 +741,7 @@ function Rejected() {
   return (
     <section className="mb-6">
       <h2 className="mb-1 font-medium">{t("health.rejected.title")}</h2>
-      <p className="text-muted-foreground mb-3 text-pretty">{t("health.rejected.description")}</p>
+      <p className="text-muted-foreground mb-3 text-pretty">{t("health.rejected.summary")}</p>
       <Panel>
         <Table>
           <TableHeader>

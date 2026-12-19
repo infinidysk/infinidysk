@@ -8,7 +8,7 @@ use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
 use infinidysk_db::{
     ArrOwner, Db, Error, FileQuery, FileSort, Handoff, HealthCheck, HealthResult, HealthState,
     HealthStatus, HistoryEntry, HistoryQuery, Item, JobStatus, MediaProbe, OwnedFile, QueueEntry,
-    Recheck, Repair, SubtreeStats, UnownedDelete,
+    Recheck, Rejection, Repair, SubtreeStats, UnownedDelete,
 };
 use items::listing_changes_follow_committed_writes;
 use maintenance::{adoption_during_cleanup_keeps_the_item, unlinked, unread_jobs};
@@ -372,8 +372,23 @@ async fn exercise(db: &Db) {
         .await
         .expect("reject");
     media_probes(db, &other, &file).await;
-    assert!(db.is_rejected("rel", &[], 10).await.expect("query"));
-    assert!(db.is_rejected("other", &["c@d"], 10).await.expect("query"));
+    assert_eq!(
+        db.rejection("rel", &[], 10).await.expect("query"),
+        Rejection::Name
+    );
+    assert_eq!(
+        db.rejection("other", &["c@d"], 10).await.expect("query"),
+        Rejection::Articles
+    );
+    assert_eq!(
+        db.rejection("rel", &["c@d"], 10).await.expect("query"),
+        Rejection::Articles,
+        "an article match wins over a name match"
+    );
+    assert_eq!(
+        db.rejection("other", &["x@y"], 10).await.expect("query"),
+        Rejection::None
+    );
     let listed = db.rejected_releases(10).await.expect("query");
     assert_eq!(
         listed
@@ -390,11 +405,15 @@ async fn exercise(db: &Db) {
     db.reject_release("rel", &["a@b", "e@f"], 10, 50)
         .await
         .expect("reject");
-    assert!(db.is_rejected("other", &["e@f"], 10).await.expect("query"));
+    assert_eq!(
+        db.rejection("other", &["e@f"], 10).await.expect("query"),
+        Rejection::Articles
+    );
     assert_eq!(db.rejected_releases(10).await.expect("query"), listed);
     assert_eq!(db.rejected_releases(50).await.expect("query"), []);
-    assert!(
-        !db.is_rejected("rel", &["a@b"], 50).await.expect("query"),
+    assert_eq!(
+        db.rejection("rel", &["a@b"], 50).await.expect("query"),
+        Rejection::None,
         "expired"
     );
     // Rejected again after it expired, the name is a new rejection: the ids of the
@@ -402,13 +421,20 @@ async fn exercise(db: &Db) {
     db.reject_release("rel", &["g@h"], 50, 90)
         .await
         .expect("reject");
-    assert!(db.is_rejected("other", &["g@h"], 60).await.expect("query"));
-    assert!(
-        !db.is_rejected("other", &["a@b"], 60).await.expect("query"),
+    assert_eq!(
+        db.rejection("other", &["g@h"], 60).await.expect("query"),
+        Rejection::Articles
+    );
+    assert_eq!(
+        db.rejection("other", &["a@b"], 60).await.expect("query"),
+        Rejection::None,
         "an expired id is not rejected again"
     );
     db.prune_rejected_releases(90).await.expect("prune");
-    assert!(!db.is_rejected("other", &["c@d"], 0).await.expect("query"));
+    assert_eq!(
+        db.rejection("other", &["c@d"], 0).await.expect("query"),
+        Rejection::None
+    );
     assert_eq!(
         db.subtree_stats(dir.id).await.expect("query"),
         SubtreeStats {
