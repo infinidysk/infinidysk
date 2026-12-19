@@ -1,5 +1,35 @@
 # Changelog
 
+## [2.4.0](https://github.com/infinidysk/infinidysk/compare/v2.3.0...v2.4.0) (2026-12-19)
+
+
+### Features
+
+* **api:** rewrite provider speed tests with playback priority and byte budgets ([#2268](https://github.com/infinidysk/infinidysk/issues/2268)) ([dfa41ad](https://github.com/infinidysk/infinidysk/commit/dfa41add0dc19d81e271d56310fc4f76db481a21))
+* **api:** send notifications for imports, file health and provider outages ([#2242](https://github.com/infinidysk/infinidysk/issues/2242)) ([11f9c82](https://github.com/infinidysk/infinidysk/commit/11f9c82ee335a3ff437c872e654572343b3db9b6))
+* **health:** keep PAR2 repairs and recovery data in private S3-compatible storage ([#2263](https://github.com/infinidysk/infinidysk/issues/2263)) ([d1f4cf3](https://github.com/infinidysk/infinidysk/commit/d1f4cf3d7ba4fe446c4d34b2991ae851af387dc0))
+* **health:** show why repair cleanup paused and how to resolve it ([#2235](https://github.com/infinidysk/infinidysk/issues/2235)) ([da0f72a](https://github.com/infinidysk/infinidysk/commit/da0f72a04f21cba543649acd398ec9be3f0f36b9))
+* **queue:** mark completed imports as seen without deleting history ([#2252](https://github.com/infinidysk/infinidysk/issues/2252)) ([1b89dc9](https://github.com/infinidysk/infinidysk/commit/1b89dc99526e1291915111d177ea87e8a7c59c5a))
+* **ui:** manage and test notification destinations in Settings ([#2243](https://github.com/infinidysk/infinidysk/issues/2243)) ([4f56c9b](https://github.com/infinidysk/infinidysk/commit/4f56c9b522ff916fce551abbc1659bcbe5c5eecd))
+
+
+### Bug Fixes
+
+* **api:** group completed import notifications in 30-second windows ([#2262](https://github.com/infinidysk/infinidysk/issues/2262)) ([861327c](https://github.com/infinidysk/infinidysk/commit/861327cf3bbf624561e971fd1b316cd791c72a42))
+* **api:** prevent provider speed tests from failing early or burning data on small budgets ([#2269](https://github.com/infinidysk/infinidysk/issues/2269)) ([4a32711](https://github.com/infinidysk/infinidysk/commit/4a327115970b2d6d8ee9b5f0f742ecfb86828020))
+* **api:** return JSON 401/404 for unknown /api/v1 paths ([#2259](https://github.com/infinidysk/infinidysk/issues/2259)) ([2f3ade0](https://github.com/infinidysk/infinidysk/commit/2f3ade076a736cab0f19add4f66c01e39896ccaa)), closes [#2257](https://github.com/infinidysk/infinidysk/issues/2257)
+* **deps:** Bump the cargo-minor-patch group with 5 updates ([#2250](https://github.com/infinidysk/infinidysk/issues/2250)) ([56d0928](https://github.com/infinidysk/infinidysk/commit/56d09281a71ac632a79335d363acb7b4c1a9f17d))
+* **deps:** Bump the npm-minor-patch group in /ui with 5 updates ([#2249](https://github.com/infinidysk/infinidysk/issues/2249)) ([6d7934c](https://github.com/infinidysk/infinidysk/commit/6d7934c0cc79c4b2f84ecb1c63c1742d2c5ad80d))
+* faster UI loads, clean release notes, full app names and a clearer Queue "mark as seen" ([#2267](https://github.com/infinidysk/infinidysk/issues/2267)) ([e0e9b79](https://github.com/infinidysk/infinidysk/commit/e0e9b7929b36d38769c21bc0955c1c9184c98742))
+* **mount:** prevent corrupted partial articles from reaching buffered FUSE readers or staying in the page cache ([#2260](https://github.com/infinidysk/infinidysk/issues/2260)) ([d131eb9](https://github.com/infinidysk/infinidysk/commit/d131eb980602ab6a6411b5057b6fc41015617b4a))
+* **nntp:** hand a new connection's slot to its worker after unlocking ([#2264](https://github.com/infinidysk/infinidysk/issues/2264)) ([ba50127](https://github.com/infinidysk/infinidysk/commit/ba50127349d306b19414866ee3cf836b12a96388))
+* **nntp:** saving provider settings no longer exceeds connection limits or triggers 502 pauses ([#2261](https://github.com/infinidysk/infinidysk/issues/2261)) ([c001c57](https://github.com/infinidysk/infinidysk/commit/c001c57e08d8d4002c6568511569decee6f722ff))
+* **par2:** stop a PAR2 repair that cannot succeed without reading the whole release ([#2246](https://github.com/infinidysk/infinidysk/issues/2246)) ([92baa5c](https://github.com/infinidysk/infinidysk/commit/92baa5c7eff8db0a760cc6f98d9628824ef3f3ff))
+* **queue:** a waiting import continues as soon as its PAR2 repair ends ([#2245](https://github.com/infinidysk/infinidysk/issues/2245)) ([b46f748](https://github.com/infinidysk/infinidysk/commit/b46f74872fe9acec0fb867d698e7b49af9dae731))
+* **queue:** filter all finished history entries with finished_after_ms ([#2254](https://github.com/infinidysk/infinidysk/issues/2254)) ([6e363c1](https://github.com/infinidysk/infinidysk/commit/6e363c12607c02406fa50d9e857af516445ffb78))
+* **queue:** import healthy re-uploads that reuse a replaced release name ([#2271](https://github.com/infinidysk/infinidysk/issues/2271)) ([17c18ff](https://github.com/infinidysk/infinidysk/commit/17c18ff6f9e15d0587a69c6f89a85473a186f731))
+* **ui:** keyboard focus, phone layouts and light-theme controls work across the admin UI ([#2266](https://github.com/infinidysk/infinidysk/issues/2266)) ([b7f58fb](https://github.com/infinidysk/infinidysk/commit/b7f58fb3fddce175dc3c6ba777cd7d5ae4fd28d6))
+
 ## [2.3.0](https://github.com/infinidysk/infinidysk/compare/v2.2.0...v2.3.0) (2026-12-16)
 
 
