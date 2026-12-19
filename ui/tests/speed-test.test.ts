@@ -183,4 +183,8 @@ test("suggested budget leaves room above the in-flight reserve, estimate or limi
   assert.equal(s.suggestedBudgetMb({ ...capped, remaining_quota_bytes: 5_000_000_000 }, true), 2000);
   // A quota under 1 MB suggests that quota, never more; the dialog warns about it.
   assert.equal(s.suggestedBudgetMb({ ...capped, remaining_quota_bytes: 400_000 }, true), 0.4);
+  // Whole MB that would fall to the in-flight reserve suggests the exact quota instead, which clears it.
+  const small: s.Preview = { ...capped, in_flight_bytes: 1_200_000 };
+  assert.equal(s.suggestedBudgetMb({ ...small, remaining_quota_bytes: 1_500_000 }, true), 1.5);
+  assert.equal(s.suggestedBudgetMb({ ...small, remaining_quota_bytes: 2_500_000 }, true), 2);
 });

@@ -87,15 +87,17 @@ function roundUpMb(bytes: number): number {
 /**
  * An example budget in decimal MB that leaves room above the in-flight reserve and any known estimate or download
  * limit, held to the remaining quota since the start holds the budget to it anyway: whole MB, or the exact quota
- * below 1 MB. Only an input placeholder; the user still enters a budget explicitly.
+ * when whole MB would not clear the reserve. Only an input placeholder; the user still enters a budget explicitly.
  */
 export function suggestedBudgetMb(preview: Preview, ignoreLimit: boolean): number {
   const remaining = preview.remaining_quota_bytes;
   const suggested = unheldBudgetMb(preview, ignoreLimit);
   if (remaining == null || remaining <= 0) return suggested;
-  // Below 1 MB, suggest the exact remaining quota; the budget input takes six decimals.
-  if (remaining < MB) return Math.floor(remaining) / MB;
-  return Math.min(suggested, Math.floor(remaining / MB));
+  const wholeMb = Math.floor(remaining / MB);
+  // Below 1 MB, or when whole MB would fall to the in-flight reserve, suggest the exact remaining quota; the budget
+  // input takes six decimals.
+  if (wholeMb * MB <= preview.in_flight_bytes) return Math.floor(remaining) / MB;
+  return Math.min(suggested, wholeMb);
 }
 
 function unheldBudgetMb(preview: Preview, ignoreLimit: boolean): number {
