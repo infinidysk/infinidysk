@@ -1,0 +1,7 @@
+# zizmor configuration (https://docs.zizmor.sh/configuration/). The Workflow audit
+# workflow reads it. A rule or an ignore added here needs its reason in a comment.
+rules:
+  dependabot-cooldown:
+    config:
+      # zizmor asks for seven days. Every entry in dependabot.yml waits two.
+      days: 2

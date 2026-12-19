@@ -1,0 +1,92 @@
+name: Workflow audit
+
+# zizmor audits the workflows themselves: template injection in `run:` blocks, kept
+# credentials, broad permissions, dangerous triggers, and actions that are unpinned, known
+# vulnerable or pinned to a commit their repository does not hold. Any finding fails the
+# run. Fix it, or ignore it with a reason: `# zizmor: ignore[<audit>] <reason>` on the
+# line, or a rule in `.github/zizmor.yml`. It also runs weekly on `main`: an advisory
+# against a pinned action arrives without a commit of ours, and Dependabot does not alert
+# on actions pinned by SHA. A failed run on `main` opens one issue; the next run that
+# passes closes it.
+on:
+  pull_request:
+    paths:
+      - .github/**
+  push:
+    branches: [main]
+    paths:
+      - .github/**
+  schedule:
+    - cron: "27 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workflow-audit-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  zizmor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+      # No version: the pinned install-action commit names the zizmor release and its
+      # checksum, so Dependabot moves both together. No fallback: a tool that the pinned
+      # commit does not name fails the step instead of coming from somewhere else.
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: zizmor
+          fallback: none
+      # The token is read-only. It turns on the audits that ask GitHub about the pinned
+      # actions. A workflow that does not parse fails the run instead of being skipped, a
+      # file that `.gitignore` names is read too, and a missing config file is an error.
+      - name: Audit the workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: zizmor --collect=all --strict-collection --config .github/zizmor.yml .github
+
+  # Its own job, so the audit above never runs with a token that can write issues.
+  # Only `main` owns the issue: a pull request or a manual run on a branch says nothing
+  # about the workflows that `main` runs.
+  issue:
+    needs: zizmor
+    if: >-
+      always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+      && (needs.zizmor.result == 'success' || needs.zizmor.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write # opens, edits and closes the one issue below
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ISSUE_TITLE: Workflow audit failed
+      PASSED: ${{ needs.zizmor.result == 'success' }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Open, refresh or close the issue
+        run: |
+          number=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --label v2 --limit 100 \
+            --json number,title --jq 'map(select(.title == env.ISSUE_TITLE)) | .[0].number // empty')
+          if [ "$PASSED" = true ]; then
+            if [ -n "$number" ]; then
+              gh issue close "$number" --repo "$GITHUB_REPOSITORY" \
+                --comment "The workflow audit passes again: $RUN_URL"
+            fi
+            exit 0
+          fi
+          body="The workflow audit failed on \`main\`. The [latest failed run]($RUN_URL) lists each finding, or the error if the audit itself broke.
+
+          For a finding, fix the workflow or update the action it names. If it is not a defect, add an ignore with its reason on the line, or a rule to \`.github/zizmor.yml\`. This issue closes itself when the audit passes again."
+          if [ -n "$number" ]; then
+            # Editing the body keeps the link current without a notification per run.
+            gh issue edit "$number" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" \
+              --label v2 --body "$body"
+          fi
