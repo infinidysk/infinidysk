@@ -831,6 +831,9 @@ pub(crate) struct Tag {
     /// Blocking vs read-ahead priority for playback stream requests; `None` treats a
     /// stream request as blocking.
     pub(crate) demand: Option<Demand>,
+    /// Open-ended read-ahead still in its initial ramp; caps per-connection pipeline
+    /// depth on this pool's admission budget until promoted to blocking.
+    pub(crate) ramping: bool,
     /// Charged for every transfer of this request, retries included.
     pub(crate) run: Option<Arc<RunBudget>>,
 }
@@ -849,6 +852,7 @@ impl Tag {
         hedge: None,
         remember: true,
         demand: None,
+        ramping: false,
         run: None,
     };
 
@@ -1958,16 +1962,46 @@ impl Pool {
         })
     }
 
+    /// Admission weight for read-ahead requests. While a reader is still in its initial
+    /// open-ended ramp, hold wire depth to 1 per connection on pools with >8 connections
+    /// (and depth 2 on smaller pools) so aborted short seeks drain at most one body per
+    /// socket instead of a full pipeline.
+    fn readahead_weight(&self, size: Option<u32>, ramping: bool) -> usize {
+        const RAMP_DEPTH_ONE_MIN_CONNS: usize = 9;
+        let base = self.weight(size);
+        if !ramping {
+            return base;
+        }
+        let target_depth = if self.config.max_connections >= RAMP_DEPTH_ONE_MIN_CONNS {
+            1
+        } else {
+            2.min(self.config.pipeline_depth).max(1)
+        };
+        let depth_weight = self.config.pipeline_depth.div_ceil(target_depth);
+        base.max(depth_weight)
+    }
+
     /// Whether a playback request of `size` bytes on `lane` would get a permit and an
     /// idle or new connection other than `avoid`. A snapshot, not a reservation.
-    pub(crate) fn stream_ready(&self, lane: Lane, size: Option<u32>, avoid: Option<u32>) -> bool {
+    pub(crate) fn stream_ready(
+        &self,
+        lane: Lane,
+        size: Option<u32>,
+        avoid: Option<u32>,
+        ramping: bool,
+    ) -> bool {
         self.sync_admission();
-        let weight = self.weight(size);
-        if !self.admission.can_acquire(lane, weight) {
+        let base_weight = self.weight(size);
+        let admission_weight = if lane == Lane::ReadAhead {
+            self.readahead_weight(size, ramping)
+        } else {
+            base_weight
+        };
+        if !self.admission.can_acquire(lane, admission_weight) {
             return false;
         }
         if !Arc::ptr_eq(&self.admission, &self.downloads)
-            && !self.downloads.can_acquire(lane, weight)
+            && !self.downloads.can_acquire(lane, base_weight)
         {
             return false;
         }
@@ -2286,7 +2320,9 @@ impl Pool {
                 charge = Some(reserved);
             }
             budget.start_attempt();
-            let weight = self.weight(tag.probe.as_ref().map(|probe| probe.size));
+            let size = tag.probe.as_ref().map(|probe| probe.size);
+            let weight = self.weight(size);
+            let readahead_weight = self.readahead_weight(size, tag.ramping);
             // A transport retry holding an active recovery probe runs in the blocking
             // lane so it finishes promptly instead of holding the probe in read-ahead.
             let probing_retry = attempt.as_ref().is_some_and(Attempt::is_probe)
@@ -2360,7 +2396,10 @@ impl Pool {
                         }
                     } => Acquire::Deferred,
                     permits = async {
-                        let pool_permit = self.admission.acquire(permit_request, weight).await?;
+                        let pool_permit = self
+                            .admission
+                            .acquire_weighted(permit_request, weight, readahead_weight)
+                            .await?;
                         let shared_permit = if Arc::ptr_eq(&self.admission, &self.downloads) {
                             None
                         } else {
@@ -6400,8 +6439,8 @@ mod tests {
         );
 
         drop(load);
-        assert!(pool.stream_ready(Lane::Blocking, Some(1024), None));
-        assert!(!pool.stream_ready(Lane::Blocking, Some(1024), Some(id)));
+        assert!(pool.stream_ready(Lane::Blocking, Some(1024), None, false));
+        assert!(!pool.stream_ready(Lane::Blocking, Some(1024), Some(id), false));
         assert!(
             pool.has_fresh_fallback(None, STALL_SUSPECT_AGE),
             "sole recovered idle socket must be accepted when avoided id is unknown"
@@ -6426,10 +6465,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-            assert!(pool.stream_ready(Lane::Blocking, Some(1_000_000), None));
-            assert!(!pool.stream_ready(Lane::Blocking, Some(1_000_001), None));
+            assert!(pool.stream_ready(Lane::Blocking, Some(1_000_000), None, false));
+            assert!(!pool.stream_ready(Lane::Blocking, Some(1_000_001), None, false));
             drop(held);
-            assert!(pool.stream_ready(Lane::Blocking, Some(1_000_001), None));
+            assert!(pool.stream_ready(Lane::Blocking, Some(1_000_001), None, false));
         }
     }
 
@@ -7254,6 +7293,74 @@ mod tests {
         drop(load);
         assert_released(&pool);
         assert_eq!(retired.occupied(), 0);
+    }
+
+    #[tokio::test]
+    async fn ramping_readahead_caps_wire_depth_by_connection_count() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let make_pool = |max_connections| {
+            let endpoint = Endpoint::new(
+                "127.0.0.1",
+                port,
+                crate::TlsMode::Plain,
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            Pool::new(
+                endpoint,
+                PoolConfig {
+                    max_connections,
+                    pipeline_depth: 4,
+                    idle_timeout: Duration::from_secs(5),
+                    min_connections: 0,
+                },
+                Downloads::new(max_connections * 4),
+            )
+            .unwrap()
+        };
+
+        let large = make_pool(10);
+        assert_eq!(large.readahead_weight(Some(750_000), true), 4);
+        assert_eq!(large.readahead_weight(Some(750_000), false), 1);
+        assert_eq!(large.readahead_weight(Some(4_000_000), true), 4);
+
+        let small = make_pool(6);
+        assert_eq!(small.readahead_weight(Some(750_000), true), 2);
+        assert_eq!(small.readahead_weight(Some(750_000), false), 1);
+        assert_eq!(small.readahead_weight(Some(4_000_000), true), 4);
+
+        // On >8 connections, ramping read-ahead requires 4 slots while blocking stays at 1.
+        let held = large
+            .admission()
+            .acquire(downloads::Request::Blocking, 37)
+            .await
+            .unwrap();
+        assert_eq!(large.admission().available_permits(), 3);
+        assert!(!large.stream_ready(Lane::ReadAhead, Some(750_000), None, true));
+        assert!(large.stream_ready(Lane::ReadAhead, Some(750_000), None, false));
+        assert!(large.stream_ready(Lane::Blocking, Some(750_000), None, true));
+        drop(held);
+
+        // On <=8 connections, ramping read-ahead requires 2 slots while blocking stays at 1.
+        let held = small
+            .admission()
+            .acquire(downloads::Request::Blocking, 23)
+            .await
+            .unwrap();
+        assert_eq!(small.admission().available_permits(), 1);
+        assert!(!small.stream_ready(Lane::ReadAhead, Some(750_000), None, true));
+        assert!(small.stream_ready(Lane::Blocking, Some(750_000), None, true));
+        drop(held);
+        let held = small
+            .admission()
+            .acquire(downloads::Request::Blocking, 22)
+            .await
+            .unwrap();
+        assert_eq!(small.admission().available_permits(), 2);
+        assert!(small.stream_ready(Lane::ReadAhead, Some(750_000), None, true));
+        drop(held);
     }
 
     #[tokio::test]

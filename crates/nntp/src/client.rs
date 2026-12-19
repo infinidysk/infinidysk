@@ -215,6 +215,16 @@ struct Preference {
     fallback_load: usize,
 }
 
+struct PreferenceQuery<'a> {
+    workload: Workload,
+    lane: Lane,
+    size: Option<u32>,
+    head: Option<&'a Entry>,
+    avoid: Option<u32>,
+    is_hedge: bool,
+    ramping: bool,
+}
+
 impl Entry {
     fn group(&self) -> &str {
         &self.group
@@ -225,15 +235,16 @@ impl Entry {
         !self.breaker.is_open() && !self.provider.pool.exhausted() && !self.provider.pool.blocked()
     }
 
-    fn preference(
-        &self,
-        workload: Workload,
-        lane: Lane,
-        size: Option<u32>,
-        head: Option<&Self>,
-        avoid: Option<u32>,
-        is_hedge: bool,
-    ) -> Preference {
+    fn preference(&self, query: &PreferenceQuery<'_>) -> Preference {
+        let PreferenceQuery {
+            workload,
+            lane,
+            size,
+            head,
+            avoid,
+            is_hedge,
+            ramping,
+        } = *query;
         let pool = &self.provider.pool;
         let stream = workload == Workload::Stream;
         let breaker_due = self.breaker.probe_due() || pool.probe_due();
@@ -251,7 +262,7 @@ impl Entry {
         // free permit and socket; fall back to total load only when saturated.
         let (saturated, primary_load, fallback_load) = match workload {
             Workload::Stream => {
-                let saturated = !pool.stream_ready(lane, size, avoid);
+                let saturated = !pool.stream_ready(lane, size, avoid, ramping);
                 let fallback = if saturated { pool.busy_permille() } else { 0 };
                 (saturated, pool.stream_busy_permille(), fallback)
             }
@@ -821,14 +832,15 @@ impl Client {
                     && message_id.is_none_or(|id| !self.missing.peek(entry.group(), id))
             })
             .map(|entry| {
-                entry.preference(
-                    Workload::Stream,
-                    Lane::Blocking,
-                    Some(size),
+                entry.preference(&PreferenceQuery {
+                    workload: Workload::Stream,
+                    lane: Lane::Blocking,
+                    size: Some(size),
                     head,
-                    hint.connection,
-                    true,
-                )
+                    avoid: hint.connection,
+                    is_hedge: true,
+                    ramping: false,
+                })
             })
             .min()
             .is_some_and(|preference| !preference.saturated)
@@ -1090,12 +1102,28 @@ impl Client {
         expect: Option<Expect>,
         demand: &Demand,
     ) -> Result<Body, Error> {
+        self.provider_stream_body_ramping(message_id, probe, progress, expect, demand, false)
+            .await
+    }
+
+    /// Like [`Self::provider_stream_body`], marking open-ended read-ahead still in its
+    /// initial ramp so provider pools cap per-connection wire depth until promoted.
+    pub async fn provider_stream_body_ramping(
+        &self,
+        message_id: &str,
+        probe: Option<&Probe>,
+        progress: Option<&Progress>,
+        expect: Option<Expect>,
+        demand: &Demand,
+        ramping: bool,
+    ) -> Result<Body, Error> {
         let tag = Tag {
             workload: Workload::Stream,
             probe: probe.cloned(),
             progress: progress.cloned(),
             expect,
             demand: Some(demand.clone()),
+            ramping,
             ..Tag::UNTRACKED
         };
         self.provider_body_tagged(message_id, tag).await
@@ -1422,10 +1450,18 @@ impl Client {
             Lane::ReadAhead
         };
         let size = base.probe.as_ref().map(|probe| probe.size);
+        let ramping = base.ramping && !base.demand.as_ref().is_some_and(Demand::is_unramped);
+        let query = PreferenceQuery {
+            workload,
+            lane,
+            size,
+            head,
+            avoid: hint.connection,
+            is_hedge,
+            ramping,
+        };
         let mut order: Vec<_> = providers.iter().collect();
-        order.sort_by_cached_key(|entry| {
-            entry.preference(workload, lane, size, head, hint.connection, is_hedge)
-        });
+        order.sort_by_cached_key(|entry| entry.preference(&query));
 
         let mut state = CascadeState::default();
         // When every circuit is open, try them anyway: the fault is likely ours.
@@ -1562,7 +1598,7 @@ impl Client {
                     other
                         .provider
                         .pool
-                        .stream_ready(Lane::Blocking, size, avoid)
+                        .stream_ready(Lane::Blocking, size, avoid, false)
                 })
         })
     }
