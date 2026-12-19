@@ -102,21 +102,21 @@ pub struct Cache {
 /// Permit and flight priority for a body fetch.
 #[derive(Clone, Debug)]
 pub(crate) enum Priority {
-    Stream(Demand),
+    Stream { demand: Demand, ramping: bool },
     Background(Workload),
 }
 
 impl Priority {
     pub(crate) const fn workload(&self) -> Workload {
         match self {
-            Self::Stream(_) => Workload::Stream,
+            Self::Stream { .. } => Workload::Stream,
             Self::Background(workload) => *workload,
         }
     }
 
     const fn demand(&self) -> Option<&Demand> {
         match self {
-            Self::Stream(demand) => Some(demand),
+            Self::Stream { demand, .. } => Some(demand),
             Self::Background(_) => None,
         }
     }
@@ -130,9 +130,11 @@ impl Priority {
         expect: Option<Expect>,
     ) -> Result<Body, Error> {
         match self {
-            Self::Stream(demand) => {
+            Self::Stream { demand, ramping } => {
                 client
-                    .provider_stream_body(message_id, probe, progress, expect, demand)
+                    .provider_stream_body_ramping(
+                        message_id, probe, progress, expect, demand, *ramping,
+                    )
                     .await
             }
             Self::Background(workload) => {
@@ -484,6 +486,15 @@ impl Cache {
         }
     }
 
+    /// Side-effect-free check for whether a fitting copy sits in the memory tier right now.
+    pub(crate) fn has_memory_hit(&self, message_id: &str, expect: Option<Expect>) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+            && self
+                .memory
+                .peek(message_id)
+                .is_some_and(|entry| entry.fits(expect))
+    }
+
     /// The article's body from memory, another reader's fetch in flight, or providers.
     /// Only a fetch this call starts sends to `progress`.
     pub(crate) async fn body(
@@ -826,7 +837,10 @@ mod tests {
                 cache.flight(&client, "priority@test", priority, None, None, None)
             };
             let bg = Priority::Background(background);
-            let stream = Priority::Stream(Demand::read_ahead());
+            let stream = Priority::Stream {
+                demand: Demand::read_ahead(),
+                ramping: false,
+            };
             let (original, joined) = flight(&bg);
             assert!(joined.is_none());
             let (follower, joined) = flight(&bg);
