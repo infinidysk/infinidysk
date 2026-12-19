@@ -114,11 +114,16 @@ jobs:
           # Same scope as the release build: both build `main`, so they warm each other's cache.
           cache-from: type=gha,scope=${{ matrix.platform }}
           cache-to: type=gha,scope=${{ matrix.platform }},mode=max
-      - run: echo "${{ steps.build.outputs.digest }}" > "digest-${{ strategy.job-index }}"
+      - env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          JOB_INDEX: ${{ strategy.job-index }}
+        run: echo "$DIGEST" > "digest-$JOB_INDEX"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digest-${{ strategy.job-index }}
           path: digest-${{ strategy.job-index }}
+          # Without the file the image would be published for one platform only.
+          if-no-files-found: error
           retention-days: 1
 
   image-manifest:
