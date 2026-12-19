@@ -323,7 +323,7 @@ export function Notifications({
         revision={view.revision}
         delivery={stale ? undefined : statusOf(saved?.id)}
         error={editing ? save.error : null}
-        errorPath={`notification_destinations.${saved ? list.findIndex((x) => x.id === saved.id) : list.length}`}
+        errorPath={`notification_destinations[${saved ? list.findIndex((x) => x.id === saved.id) : list.length}]`}
         submitted={save.variables?.changes.notification_destinations?.find((d) => d.id === editing?.initial.id)}
         saving={save.isPending}
         onDirtyChange={onDirtyChange}
@@ -415,7 +415,7 @@ function DestinationSheet({
   revision: string;
   delivery?: Delivery;
   error: Error | null;
-  /** The settings path of this destination, `notification_destinations.2`; a save error under it goes to its field. */
+  /** The settings path of this destination, `notification_destinations[2]`, as the server writes it; a save error under it goes to its field. */
   errorPath: string;
   submitted?: Destination;
   saving: boolean;
@@ -441,7 +441,7 @@ function DestinationSheet({
   const kind = draft?.service.kind;
   // Only the error of the values now in the form; an edit makes it stale.
   const shown = !stale && payload === submitted ? error : null;
-  // A save error about one field, `notification_destinations.2.service.url`, goes under that field.
+  // A save error about one field, `notification_destinations[2].service.url`, goes under that field.
   const fieldPaths = kind ? ["name", "service.topic_id", ...fieldsOf(kind).map((f) => `service.${f}`)] : [];
   const about =
     shown instanceof HttpError && shown.path?.startsWith(`${errorPath}.`) ? shown.path.slice(errorPath.length + 1) : undefined;
