@@ -670,8 +670,9 @@ pub fn log_settled(marker: &Marker) {
 /// Replaces this process with `binary`, with the arguments this process got. Returns only
 /// when that fails.
 pub fn start(binary: &Path) -> io::Error {
-    // `exec` runs no destructors: queued log lines must reach the file first. A rollback can
-    // start the old binary while the queue is live.
+    // `exec` runs no destructors, so the log queue is closed first: its lines are written on
+    // a best effort, for about 1.1 s at most. A rollback can start the old binary while the
+    // queue is live.
     crate::logs::close();
     Command::new(binary)
         .args(std::env::args_os().skip(1))

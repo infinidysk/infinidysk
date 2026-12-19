@@ -189,8 +189,8 @@ async fn run(
             return Err(error);
         }
     };
-    // Declared after `_instance`, so dropped before it on every return and unwind: the queued
-    // log lines are in the file before a waiting server may take the config folder.
+    // Declared after `_instance`, so dropped before it on every return and unwind: the log
+    // queue is closed before a waiting server may take the config folder.
     let _logs = logs::CloseOnDrop;
     let (capture, unkept) = match Capture::persisted(&boot.log_dir, (boot.uid, boot.gid)) {
         Ok(capture) => (capture, None),
@@ -270,8 +270,9 @@ async fn run(
         Some(primary),
     )
     .await;
-    // The exits, the update swap and the restart below end the process without destructors:
-    // from here on every line is in the log file before the call that logs it returns.
+    // The exits, the update swap and the restart below end the process without destructors.
+    // `close` writes the queued lines on a best effort (it waits about 1.1 s at most); every
+    // line logged from here on is in the log file before the call that logs it returns.
     logs::close();
     let exit = match served {
         Ok(exit) => exit,

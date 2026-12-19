@@ -34,7 +34,8 @@ const FILE_NAME: &str = "infinidysk.log";
 const OWNERSHIP_TARGET: &str = "infinidysk::logs::ownership";
 /// Lines waiting for the log file; a line that finds the queue full is dropped from the file.
 /// It holds a burst of 1 600 lines per second for 10 s, such as a disk spin-up during a
-/// provider outage, for about 0.5 MB of idle memory.
+/// provider outage. The empty queue costs about 0.5 MB; the queued lines come on top, about
+/// 5 MB when it is full of 300-byte lines.
 const QUEUE_LINES: usize = 16_384;
 /// Least time between two notices that the log file is missing lines.
 const NOTICE_MS: u64 = 10_000;
@@ -210,10 +211,14 @@ impl io::Write for Queued {
     }
 }
 
-/// Stops the log file queue: it waits for the writer thread to write the queued lines, and
-/// from then on every line is in the file before the call that logs it returns. Call it
-/// before the process ends without running destructors (`exec`, `std::process::exit`).
-/// Does nothing before [`Capture::persisted`] ran, and nothing the second time.
+/// Stops the log file queue. Call it before the process ends without running destructors
+/// (`exec`, `std::process::exit`).
+///
+/// The queued lines are written on a best effort: it waits for the writer thread for about
+/// 1.1 s at most (see `Sink::close`), and the lines not written by then are lost when the
+/// process ends first. A line logged after it returns is in the file before the call that
+/// logs it returns. Does nothing before [`Capture::persisted`] ran, and nothing the second
+/// time.
 pub fn close() {
     if let Some(sink) = SINK.get() {
         sink.close();
@@ -221,7 +226,7 @@ pub fn close() {
 }
 
 /// Calls [`close`] when dropped, so a return from the function that holds it, or a panic that
-/// unwinds out of it, drains the log queue before the locals declared earlier are dropped.
+/// unwinds out of it, closes the log queue before the locals declared earlier are dropped.
 pub struct CloseOnDrop;
 
 impl Drop for CloseOnDrop {
@@ -331,9 +336,10 @@ impl Sink {
             time: now_ms(),
             level: Level::Warn,
             target: module_path!().to_owned(),
-            message:
-                "the log file is missing lines; the Logs page and the console output have them"
-                    .to_owned(),
+            // The ring keeps only the newest events, so it may no longer have the dropped ones.
+            message: "the log file is missing lines; the console output has every line, the \
+                      Logs page only the newest"
+                .to_owned(),
             fields: format!("dropped={dropped} reason=the log folder is too slow"),
             task: None,
             run: Some(*RUN),
