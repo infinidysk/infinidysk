@@ -564,6 +564,36 @@ async fn a_budget_too_small_to_open_and_close_fails_before_any_dial() {
 }
 
 #[tokio::test]
+async fn a_budget_too_small_to_fill_the_pipeline_fails_before_any_body() {
+    let db = database("pipeline-floor");
+    let previous = seed_speeds(&db).await;
+    let off = provider(&[]).await;
+    let mut wide = entry(DISABLED, off.addr().port(), false);
+    wide["max_connections"] = json!(8);
+    wide["pipeline_depth"] = json!(16);
+    let app = App::start(db, &json!([wide])).await;
+    // Covers Setup(9) + Quit(8) (~6.75 MB) so connections open, but after Quit(8)
+    // (~2.62 MB) is held, the remaining ~4.18 MB cannot hold 8 × 16 + 8 bodies (~4.6 MB).
+    let (code, body) = app.start_budget(DISABLED, 6_800_000).await;
+    assert_eq!(code, "HTTP/1.1 202 Accepted", "{body}");
+    let job = app.ended().await;
+    assert_eq!(failed(&job), "budget", "{job}");
+    let run = &job["providers"][0];
+    assert_eq!(run["peak_open_connections"], 8, "{run}");
+    assert_eq!(run["tested_connections"], 8, "{run}");
+    assert_eq!(run["sample"], Value::Null, "{run}");
+    let detail = run["error"]["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("8 connections at depth 16") && detail.contains("in flight"),
+        "{detail}"
+    );
+    assert_eq!(off.stat_commands(), 0, "no STAT before pipeline check");
+    assert_eq!(off.body_commands(), 0, "no BODY data burned");
+    assert_eq!(app.status().await["speeds"][DISABLED], previous);
+    app.stop().await;
+}
+
+#[tokio::test]
 async fn an_unconfirmed_goodbye_after_a_valid_window_keeps_the_last_speed() {
     let db = database("goodbye");
     let previous = seed_speeds(&db).await;

@@ -24,7 +24,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::budget::{Command, Ledger, Outcome, Refused, Ticket};
-use super::policy::Admission;
+use super::policy::{self, Admission};
 use super::window::{MEASURED, Reply, Report, STALL, Tick, WARMUP, Window};
 use super::workload::{Cursor, Draw, Workload};
 use super::{
@@ -162,27 +162,16 @@ impl Roles {
     /// Enabled entries of the first priority level keep a primary's reserve, later
     /// levels a fallback's. A disabled target and disabled siblings run no pool.
     pub fn of(settings: &Settings, admission: &Admission) -> Self {
-        let primary = settings
-            .providers
-            .iter()
-            .filter(|p| p.enabled)
-            .map(|p| p.priority)
-            .min();
+        let primary = policy::primary_priority(settings);
         let role = |id| {
             settings
                 .providers
                 .iter()
-                .find(|p| p.id == id && p.enabled)
-                .map(|p| {
-                    if Some(p.priority) == primary {
-                        Reserve::Primary
-                    } else {
-                        Reserve::Fallback
-                    }
-                })
+                .find(|p| p.id == id)
+                .map_or(Reserve::None, |p| policy::reserve_for(p, primary))
         };
         Self {
-            reserve: role(admission.provider.id).unwrap_or(Reserve::None),
+            reserve: role(admission.provider.id),
             siblings: admission
                 .account
                 .siblings
@@ -190,7 +179,7 @@ impl Roles {
                 // A disabled sibling can still have sockets on a retired route.
                 .map(|m| Sibling {
                     key: m.id.to_string(),
-                    reserve: role(m.id).unwrap_or(Reserve::None),
+                    reserve: role(m.id),
                 })
                 .collect(),
         }
@@ -362,6 +351,12 @@ async fn provider(
         corpus = admin.tests.manifest() => corpus.map_err(|e| Problem::new(Reason::TestNzb, e))?,
     };
     let (workload_len, median_bytes) = (corpus.len(), corpus.median_bytes());
+    let min_body = corpus
+        .articles()
+        .iter()
+        .map(|a| Command::Body(a).reservation())
+        .min()
+        .unwrap_or(0);
     let workload = Arc::new(Workload::new(corpus, Workload::random_seed()));
     tracing::debug!(
         seed = workload.seed(),
@@ -461,6 +456,8 @@ async fn provider(
             |f| f.reason.clone(),
         );
         Err(Halt::Fail(Problem::new(Reason::Connect, detail)))
+    } else if let Err(halt) = check_pipeline_budget(&opening, &ledger, min_body) {
+        Err(halt)
     } else if let Err(halt) = preflight(&mut diagnostic, &opening, &ledger, &cursor, hard).await {
         Err(halt)
     } else {
@@ -737,6 +734,83 @@ struct Flight<'a> {
     measuring: bool,
 }
 
+/// Checks that the remaining budget and quota can at least hold one full pipeline
+/// fill and one completed article per tested worker before any STAT or BODY is sent.
+fn check_pipeline_budget(opening: &Opening, ledger: &Ledger, min_body: u64) -> Result<(), Halt> {
+    let in_flight = opening
+        .permit_limit
+        .min(opening.tested.saturating_mul(opening.depth));
+    if in_flight == 0 || min_body == 0 {
+        return Ok(());
+    }
+    let pipeline_bytes = (in_flight as u64).saturating_mul(min_body);
+    let needed = (in_flight.saturating_add(opening.tested) as u64).saturating_mul(min_body);
+    let (room, tight) = ledger.room();
+    if room >= needed {
+        return Ok(());
+    }
+    let spend = ledger.spend();
+    let quit_bytes = Command::Quit(opening.tested).reservation();
+    let (reason, detail) = if tight == Refused::Quota {
+        (
+            Reason::Quota,
+            format!(
+                "{} at depth {} reserve at least {} in flight (plus {} to close), which exceeds the remaining quota",
+                connections_label(opening.tested),
+                opening.depth,
+                fmt_bytes(pipeline_bytes),
+                fmt_bytes(quit_bytes),
+            ),
+        )
+    } else {
+        (
+            Reason::Budget,
+            format!(
+                "{} at depth {} reserve at least {} in flight (plus {} to close), leaving no room in the {} budget",
+                connections_label(opening.tested),
+                opening.depth,
+                fmt_bytes(pipeline_bytes),
+                fmt_bytes(quit_bytes),
+                fmt_bytes(spend.budget),
+            ),
+        )
+    };
+    Err(fail(reason, detail))
+}
+
+fn connections_label(count: usize) -> String {
+    if count == 1 {
+        "1 connection".to_owned()
+    } else {
+        format!("{count} connections")
+    }
+}
+
+/// Formats a byte count in decimal units (`B`, `KB`, `MB`, `GB`, `TB`).
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "human-readable display with at most one decimal"
+)]
+fn fmt_bytes(bytes: u64) -> String {
+    const UNITS: [(&str, u64); 4] = [
+        ("TB", 1_000_000_000_000),
+        ("GB", 1_000_000_000),
+        ("MB", 1_000_000),
+        ("KB", 1_000),
+    ];
+    for (unit, scale) in UNITS {
+        if bytes >= scale {
+            let value = bytes as f64 / scale as f64;
+            return if value >= 100.0 {
+                format!("{value:.0} {unit}")
+            } else {
+                format!("{value:.1} {unit}")
+            };
+        }
+    }
+    format!("{bytes} B")
+}
+
 /// Check up to three shuffled articles outside the timed workload. Wait for
 /// each reply before sending the next, so a missing corpus costs only one STAT.
 async fn preflight(
@@ -841,6 +915,38 @@ fn check_reserve(diagnostic: &Diagnostic) -> Result<(), Halt> {
 }
 
 impl Flight<'_> {
+    /// Reports bytes already metered and consumed on active replies to their tickets so
+    /// tight budgets do not count in-flight reads twice.
+    fn reconcile(&mut self, diagnostic: &Diagnostic) -> Result<(), Halt> {
+        let mut overrun = false;
+        diagnostic.progress(|sequence, arrived| {
+            if let Some((ticket, _, _)) = self.tickets.get_mut(&sequence)
+                && ticket.arrived(arrived).is_err()
+            {
+                overrun = true;
+            }
+        });
+        if overrun {
+            return Err(fail(
+                Reason::InvalidReply,
+                "a reply was larger than its declared size",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Settles completions already waiting on `diagnostic` before checking the budget.
+    fn drain_ready(
+        &mut self,
+        diagnostic: &mut Diagnostic,
+        window: &mut Option<(Window, Instant, u64)>,
+    ) -> Result<(), Halt> {
+        while let Some(completion) = diagnostic.try_next() {
+            self.complete(&completion, window.as_mut().map(|(w, _, _)| w))?;
+        }
+        Ok(())
+    }
+
     /// Tops the workers up to the depth one level at a time, so a permit shortage
     /// leaves no worker without a request, as far as the budget allows.
     fn fill(&mut self, diagnostic: &mut Diagnostic) -> Result<(), Halt> {
@@ -853,11 +959,19 @@ impl Flight<'_> {
                 let draw = self.held.take().unwrap_or_else(|| self.cursor.next_body());
                 let article = draw.article;
                 let command = Command::Body(article);
-                // Nothing reports progress when no request is in flight: never wait then.
-                let ticket = if self.measuring || self.tickets.is_empty() {
-                    self.ledger.admit_now(command)
-                } else {
-                    self.ledger.admit(command)
+                // Reconcile active replies only when the budget looks tight, then hold
+                // to `admit_now` in the measured window or when nothing is in flight.
+                let ticket = match self.ledger.admit(command) {
+                    Ok(ticket) => Ok(ticket),
+                    Err(Refused::Pending) => {
+                        self.reconcile(diagnostic)?;
+                        if self.measuring || self.tickets.is_empty() {
+                            self.ledger.admit_now(command)
+                        } else {
+                            self.ledger.admit(command)
+                        }
+                    }
+                    Err(other) => Err(other),
                 };
                 let ticket = match ticket {
                     Ok(ticket) => ticket,
@@ -867,7 +981,18 @@ impl Flight<'_> {
                         return Ok(());
                     }
                     Err(Refused::Budget) => {
-                        return Err(fail(Reason::Budget, "the test used its byte budget"));
+                        let spend = self.ledger.spend();
+                        return Err(fail(
+                            Reason::Budget,
+                            format!(
+                                "{} at depth {} had {} reserved in flight and {} received of the {} budget",
+                                connections_label(self.owed.len()),
+                                self.depth,
+                                fmt_bytes(spend.owed),
+                                fmt_bytes(spend.received),
+                                fmt_bytes(spend.budget),
+                            ),
+                        ));
                     }
                     Err(Refused::Quota) => {
                         return Err(fail(Reason::Quota, "the provider's quota is used up"));
@@ -1037,16 +1162,23 @@ pub(super) async fn measure(
             biased;
             () = lease.cancelled() => halt = Some(Halt::Ended),
             () = tokio::time::sleep_until(warm), if window.is_none() => {
+                if let Err(err) = flight.drain_ready(diagnostic, &mut window) {
+                    halt = Some(err);
+                    continue;
+                }
+                // A request the budget held back in the warm-up goes out now, or the
+                // run fails for the budget before a zero-length window starts.
+                flight.measuring = true;
+                if let Err(err) = flight.fill(diagnostic) {
+                    halt = Some(err);
+                    continue;
+                }
                 let now = Instant::now();
                 let wire = meter.used();
                 diagnostic.watch(STALL);
                 window = Some((Window::start(now, wire, opening.tested), now, wire));
                 ticks = tokio::time::interval_at(tokio::time::Instant::from_std(now) + SECOND, SECOND);
                 ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                // A request the budget held back in the warm-up goes out now, or the
-                // window fails for the budget.
-                flight.measuring = true;
-                halt = flight.fill(diagnostic).err();
                 show(Phase::Measuring, Some((now, wire)), flight.articles, progress);
             }
             _ = ticks.tick(), if window.is_some() => {
@@ -1057,13 +1189,17 @@ pub(super) async fn measure(
                     break;
                 }
                 let start = (*at, *wire);
-                halt = flight.fill(diagnostic).err();
+                halt = flight
+                    .drain_ready(diagnostic, &mut window)
+                    .err()
+                    .or_else(|| flight.fill(diagnostic).err());
                 show(phase, Some(start), flight.articles, progress);
                 shown = Instant::now();
             }
             Some(completion) = diagnostic.next() => {
                 halt = flight
                     .complete(&completion, window.as_mut().map(|(w, _, _)| w))
+                    .and_then(|()| flight.drain_ready(diagnostic, &mut window))
                     .err()
                     .or_else(|| flight.fill(diagnostic).err());
                 if shown.elapsed() >= PROGRESS_EVERY {
@@ -1188,11 +1324,16 @@ fn finish_sample(sample: &mut Sample, report: Option<&Report>, repeats: u64) {
     sample.window_bytes = report.wire_bytes;
     sample.window_articles = report.completions;
     sample.decoded_bytes = report.decoded_bytes;
-    sample.longest_silence_ms = report
-        .workers
-        .iter()
-        .map(|w| millis(w.longest_silence))
-        .max();
+    sample.longest_silence_ms =
+        (report.elapsed >= SECOND || report.wire_bytes > 0 || report.completions > 0)
+            .then(|| {
+                report
+                    .workers
+                    .iter()
+                    .map(|w| millis(w.longest_silence))
+                    .max()
+            })
+            .flatten();
     sample.mb_per_s = report.speed().ok();
     sample.seconds_mb_per_s = report
         .buckets

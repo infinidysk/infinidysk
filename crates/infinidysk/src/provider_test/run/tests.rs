@@ -888,3 +888,92 @@ async fn only_a_repeat_the_provider_was_sent_counts() {
         .expect("a valid reply");
     assert_eq!(cursor.exposure().repeats, 1);
 }
+
+#[tokio::test]
+async fn measuring_reconciles_in_flight_progress_instead_of_double_counting() {
+    let s = setup(2, 2, None).await;
+    let first = s.first_article();
+    let (held, release) = s.server.hold_trailer(&first);
+    let body = {
+        let again = Arc::new(Workload::new(Arc::clone(&s.corpus), 1025));
+        let cursor = again.cursor();
+        Command::Body(cursor.next_body().article).reservation()
+    };
+    // Exact room for two body reservations plus setup bytes, with no slack to double-count
+    // the ~64 KB already read from the held reply.
+    let ledger = Ledger::new(
+        account(&s.quota),
+        NonZeroU64::new(2 * body + 2_000).expect("positive"),
+    )
+    .expect("no quota");
+    let (mut diagnostic, opening) = s.lease(&ledger, 2).await;
+    assert_eq!(opening.tested, 1);
+    let cursor = s.workload.cursor();
+    let mut flight = Flight {
+        ledger: &ledger,
+        cursor: &cursor,
+        tickets: HashMap::new(),
+        owed: vec![0; opening.tested],
+        held: None,
+        depth: 1,
+        permits_limited: false,
+        articles: 0,
+        measuring: false,
+    };
+    flight.fill(&mut diagnostic).expect("first body fits");
+    held.await.expect("first body reached its trailer");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut arrived = 0;
+        diagnostic.progress(|_, bytes| arrived = bytes);
+        if arrived >= ARTICLE_SIZE as u64 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "active reply never reported progress"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Without reconciling progress, `meter.used() + owed` counts the first reply's
+    // body twice and `admit_now` would refuse the second request.
+    flight.depth = 2;
+    flight.measuring = true;
+    flight
+        .fill(&mut diagnostic)
+        .expect("reconciled in-flight progress leaves room for the second body");
+    assert_eq!(flight.tickets.len(), 2);
+
+    release.send(()).expect("server waits");
+    while diagnostic.outstanding() > 0 {
+        let done = diagnostic.next().await.expect("completion");
+        flight.complete(&done, None).expect("valid reply");
+    }
+    assert!(diagnostic.finish().await.is_clean());
+}
+
+#[test]
+fn a_zero_progress_instant_window_omits_longest_silence() {
+    let t0 = Instant::now();
+    let mut short = Window::start(t0, 0, 1);
+    short.tick(t0 + Duration::from_millis(1), 0);
+    short.hear(vec![infinidysk_nntp::Silence {
+        longest: Duration::from_millis(1),
+        stalls: 0,
+    }]);
+    let mut sample = Sample::default();
+    finish_sample(&mut sample, Some(&short.finish()), 0);
+    assert_eq!(sample.longest_silence_ms, None);
+
+    // A genuine 2-second stall with zero bytes still reports its silence.
+    let mut stalled = Window::start(t0, 0, 1);
+    stalled.tick(t0 + Duration::from_secs(2), 0);
+    stalled.hear(vec![infinidysk_nntp::Silence {
+        longest: Duration::from_secs(2),
+        stalls: 1,
+    }]);
+    let mut sample = Sample::default();
+    finish_sample(&mut sample, Some(&stalled.finish()), 0);
+    assert_eq!(sample.longest_silence_ms, Some(2_000));
+}

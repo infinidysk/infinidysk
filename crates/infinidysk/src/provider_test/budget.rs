@@ -251,6 +251,22 @@ impl Ledger {
         }
     }
 
+    /// Remaining bytes that can be reserved right now, and whether the job budget or an
+    /// account quota is the tighter cap.
+    #[must_use]
+    pub fn room(&self) -> (u64, Refused) {
+        let state = self.lock();
+        let owed = state.owed;
+        let received = self.meter.used();
+        let quota = self.account.remaining_quota_bytes(received);
+        drop(state);
+        let budget = self.budget.saturating_sub(received).saturating_sub(owed);
+        match quota.map(|left| left.saturating_sub(owed)) {
+            Some(left) if left <= budget => (left, Refused::Quota),
+            _ => (budget, Refused::Budget),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
