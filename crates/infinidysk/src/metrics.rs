@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{info, warn};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
@@ -39,6 +40,7 @@ use uuid::Uuid;
 use crate::admin::{Admin, Fail};
 
 mod idle_trim;
+mod runtime;
 pub(crate) mod unread;
 use idle_trim::{IdleTrim, ReleaseOutcome, TrimRecord};
 use unread::Unread;
@@ -103,6 +105,8 @@ pub struct Metrics {
     live: watch::Sender<Arc<LiveView>>,
     /// External reads for remove unread downloads, fed by every sample.
     pub(crate) unread: Arc<Unread>,
+    /// The scheduler-lag probe, run by [`run`](Self::run).
+    probe: Arc<runtime::Probe>,
 }
 
 #[derive(Default)]
@@ -149,6 +153,8 @@ struct Sampled {
     trims: VecDeque<TrimRecord>,
     /// When the last container anonymous memory pressure warning was logged.
     last_anon_pressure_warn: Option<Instant>,
+    /// Tokio runtime load per sample.
+    runtime: runtime::Tracker,
     /// Incremented whenever the metrics store commits a write or prune.
     write_epoch: u64,
     /// Cached SQLite aggregation for SAB `mode=server_stats`.
@@ -1057,6 +1063,7 @@ impl Metrics {
             cgroup: Cgroup::find(),
             state: Mutex::default(),
             live: watch::channel(Arc::default()).0,
+            probe: Arc::default(),
         }
     }
 
@@ -1114,6 +1121,11 @@ impl Metrics {
             notes: RESOURCE_NOTES,
             samples: state.resources.iter().copied().collect(),
         }
+    }
+
+    /// Tokio runtime load of the last 10 minutes, for support packs.
+    pub(crate) fn runtime_history(&self) -> runtime::RuntimeHistory {
+        self.state().runtime.history()
     }
 
     /// Fresh process, allocator, THP and thread-name snapshot for support packs.
@@ -1213,6 +1225,12 @@ impl Metrics {
     /// Opens the store, then samples every 2 s and writes each finished minute until
     /// `cancel`, then writes the rest and closes the store.
     pub async fn run(&self, cancel: CancellationToken) {
+        // First, so startup is covered; it ends with `run`.
+        let probe = Arc::clone(&self.probe);
+        let _probe = AbortOnDropHandle::new(tokio::spawn({
+            let cancel = cancel.clone();
+            async move { probe.run(cancel).await }
+        }));
         self.open().await;
         let mut tick = tokio::time::interval(SAMPLE_EVERY);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -1359,6 +1377,7 @@ impl Metrics {
             .as_ref()
             .map_err(String::clone)
             .and_then(Cgroup::read);
+        let runtime = runtime::read();
 
         let mut guard = self.state();
         let state = &mut *guard;
@@ -1626,6 +1645,11 @@ impl Metrics {
             congestion_threshold: k.congestion_threshold,
             waiting: k.waiting(),
         });
+        if let Some(reading) = &runtime {
+            state
+                .runtime
+                .sample(reading, self.probe.take_max(), at, now);
+        }
         watch_stalls(
             state,
             &reads,
@@ -2245,6 +2269,7 @@ impl Metrics {
                 trims: infinidysk_allocator::SUPPORTED.then_some((trim_count, trim_released_bytes)),
             },
         );
+        runtime::write_prometheus(&mut out, runtime::read().as_ref(), &self.probe);
         out
     }
 }
