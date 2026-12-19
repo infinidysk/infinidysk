@@ -20,7 +20,7 @@ use infinidysk_health::{
 };
 use infinidysk_nntp::{
     Articles, Bandwidth, Client, Credentials, Endpoint, IoRuntime, IoRuntimeConfig, Pool,
-    PoolConfig, PrimaryHooks, Provider, ProviderRoute, Proxy, TlsMode, Workload,
+    PoolConfig, PrimaryHooks, Provider, ProviderRoute, Proxy, TlsMode, Workload, spawn_named,
 };
 use infinidysk_queue::Queue;
 use infinidysk_queue::import::{self, Output, Verifier};
@@ -575,14 +575,13 @@ pub async fn serve_with_primary(
     let (health, busy) = gate_health(health, &queue, &vfs, analyzes, boot);
     let health_task = {
         let health = Arc::clone(&health);
-        tokio::spawn(async move { health.run().await })
+        spawn_named("health", async move { health.run().await })
     };
     // Playback damage, batched per file so a broken stretch costs one blob rewrite.
-    tokio::spawn(record_playback_damage(
-        fault_rx,
-        Arc::clone(&health),
-        db.clone(),
-    ));
+    spawn_named(
+        "playback-damage",
+        record_playback_damage(fault_rx, Arc::clone(&health), db.clone()),
+    );
     if !infinidysk_core::experiments().is_empty() {
         tracing::warn!(experiments = ?infinidysk_core::experiments(), "experiments on");
     }
@@ -625,13 +624,16 @@ pub async fn serve_with_primary(
     let invalidator = Arc::new(infinidysk_mount::Invalidator::default());
     #[cfg(target_os = "linux")]
     let mount = fuse.then(|| {
-        tokio::spawn(infinidysk_mount::run(
-            Arc::clone(&vfs),
-            Arc::clone(&invalidator),
-            mount_config(&settings, &tuning, boot),
-            mount_tx,
-            cancel.clone(),
-        ))
+        spawn_named(
+            "mount",
+            infinidysk_mount::run(
+                Arc::clone(&vfs),
+                Arc::clone(&invalidator),
+                mount_config(&settings, &tuning, boot),
+                mount_tx,
+                cancel.clone(),
+            ),
+        )
     });
     let maintenance_live = Arc::new(crate::maintenance::Tracker::default());
     let healthcheck = Arc::new(crate::healthcheck::Healthcheck::new(
@@ -663,7 +665,7 @@ pub async fn serve_with_primary(
     let metrics_task = {
         let metrics = Arc::clone(&metrics);
         let cancel = cancel.clone();
-        tokio::spawn(async move { metrics.run(cancel).await })
+        spawn_named("metrics", async move { metrics.run(cancel).await })
     };
 
     let (legacy_strm, legacy_strm_saver) = crate::upgrade::legacy_strm(&db).await.unzip();
@@ -706,13 +708,16 @@ pub async fn serve_with_primary(
         handoff: Arc::clone(&handoff),
     };
     let auth = Auth::start(&db, &config, initial_admin).await?;
-    let cleanup_task = tokio::spawn(crate::cleanup::run(
-        db.clone(),
-        Arc::clone(&live.cleanup),
-        Arc::clone(&discovery),
-        arr_tx.subscribe(),
-        Arc::clone(&handoff),
-    ));
+    let cleanup_task = spawn_named(
+        "cleanup",
+        crate::cleanup::run(
+            db.clone(),
+            Arc::clone(&live.cleanup),
+            Arc::clone(&discovery),
+            arr_tx.subscribe(),
+            Arc::clone(&handoff),
+        ),
+    );
     let library = Arc::new(
         crate::library::Library::load(crate::library::Parts {
             path_source,
@@ -727,7 +732,7 @@ pub async fn serve_with_primary(
         })
         .await,
     );
-    let library_task = tokio::spawn(Arc::clone(&library).run());
+    let library_task = spawn_named("library", Arc::clone(&library).run());
     let repair_task = if infinidysk_core::experiment("par2-repair") {
         let publisher = crate::repair::Publisher::new(Arc::clone(&repairs), Arc::clone(&vfs))?;
         #[cfg(target_os = "linux")]
@@ -736,12 +741,15 @@ pub async fn serve_with_primary(
         } else {
             publisher
         };
-        Some(tokio::spawn(Arc::clone(&repairs).run(
-            Arc::clone(&client),
-            publisher,
-            Arc::clone(&health),
-            cancel.clone(),
-        )))
+        Some(spawn_named(
+            "repair",
+            Arc::clone(&repairs).run(
+                Arc::clone(&client),
+                publisher,
+                Arc::clone(&health),
+                cancel.clone(),
+            ),
+        ))
     } else {
         None
     };
@@ -763,7 +771,7 @@ pub async fn serve_with_primary(
             cancel.clone(),
             crate::repair::bucket::trim::Room::STORE,
         );
-        tokio::spawn(async move {
+        spawn_named("repair-bucket", async move {
             tokio::join!(copies, trim);
         })
     });
@@ -802,17 +810,20 @@ pub async fn serve_with_primary(
         backups: Arc::clone(&backups),
     })
     .await;
-    let maintenance_task = tokio::spawn(Arc::clone(&maintenance).run());
-    let discovery_task = tokio::spawn(crate::arr::run(
-        Arc::clone(&discovery),
-        arr_tx.subscribe(),
-        arr_tx.subscribe(),
-        remote,
-    ));
+    let maintenance_task = spawn_named("maintenance", Arc::clone(&maintenance).run());
+    let discovery_task = spawn_named(
+        "arr-discovery",
+        crate::arr::run(
+            Arc::clone(&discovery),
+            arr_tx.subscribe(),
+            arr_tx.subscribe(),
+            remote,
+        ),
+    );
     let update_task = {
         let updates = Arc::clone(&updates);
         let cancel = cancel.clone();
-        tokio::spawn(async move { updates.run(cancel).await })
+        spawn_named("updates", async move { updates.run(cancel).await })
     };
     let updater = Arc::new(crate::update::api::Updater::new(&boot.home, db.is_postgres()).await);
     let database = crate::database::Migrator::new(
@@ -855,7 +866,7 @@ pub async fn serve_with_primary(
         restart: Arc::clone(&restart),
         api_docs: boot.api_docs,
     });
-    let pin_task = tokio::spawn(crate::pins::Pins::run(Arc::clone(&admin)));
+    let pin_task = spawn_named("pins", crate::pins::Pins::run(Arc::clone(&admin)));
     let webdav_stop = infinidysk_webdav::Shutdown::new();
     let app = routes(sab, healthcheck, admin, auth, dav, webdav_stop.clone()).await;
     // Before routing, so probe calls reach the SAB route.
@@ -1125,7 +1136,7 @@ async fn start_providers(
     let quota_task = {
         let quotas = Arc::clone(&quotas);
         let cancel = cancel.clone();
-        tokio::spawn(async move { quotas.run(cancel).await })
+        spawn_named("quotas", async move { quotas.run(cancel).await })
     };
     let bandwidth = Arc::new(Bandwidth::new(download_limit(settings)));
     let proxy = provider_proxy(&settings.network.provider_proxy)
@@ -1160,7 +1171,7 @@ async fn start_providers(
     let warm_task = {
         let client = Arc::clone(&client);
         let cancel = cancel.clone();
-        tokio::spawn(async move {
+        spawn_named("provider-warm", async move {
             let mut tick = tokio::time::interval(IDLE_TIMEOUT / 2);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -1185,7 +1196,7 @@ async fn start_providers(
 /// Starts the task that refreshes stale query planner statistics every
 /// [`OPTIMIZE_EVERY`], the first time at once.
 fn spawn_optimize(db: Db, cancel: CancellationToken) -> JoinHandle<()> {
-    tokio::spawn(async move {
+    spawn_named("db-optimize", async move {
         let mut tick = tokio::time::interval(OPTIMIZE_EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -1272,7 +1283,7 @@ fn start_worker(
         queue.enable_par2();
     }
     let queue = Arc::clone(queue);
-    tokio::spawn(async move { queue.run().await })
+    spawn_named("queue", async move { queue.run().await })
 }
 
 /// Makes health checks give way to imports and streams. Also returns that test, whether

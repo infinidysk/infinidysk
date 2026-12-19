@@ -348,7 +348,7 @@ impl SegmentReader {
             target,
             generation: Arc::clone(wait),
             expect,
-            task: tokio::spawn(async move {
+            task: infinidysk_nntp::spawn_named("read-ahead-hedge", async move {
                 let body = tokio::time::timeout_at(deadline, reply)
                     .await
                     .map_err(|_| Rescue::Expired)?

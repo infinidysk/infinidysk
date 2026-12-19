@@ -8,6 +8,12 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Developer diagnostics: `spawn_named` gives each task a name and a span of its own for
+# tokio-console. It needs RUSTFLAGS="--cfg tokio_unstable". The `tokio-console` feature of
+# the infinidysk package turns it on; no release build does.
+tokio-console = ["tokio/tracing"]
+
 [dependencies]
 bytes.workspace = true
 infinidysk-core.workspace = true

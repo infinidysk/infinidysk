@@ -4156,8 +4156,8 @@ impl Slot {
             }
         };
         let task = match spawn_handle {
-            Some(handle) => handle.spawn(worker_fut),
-            None => tokio::spawn(worker_fut),
+            Some(handle) => crate::spawn_named_on("nntp-connection", &handle, worker_fut),
+            None => crate::spawn_named("nntp-connection", worker_fut),
         };
         state.failed_at = None;
         state.connect_error = None;
@@ -4505,7 +4505,7 @@ fn try_migrate(
         drop(pool);
         return state.conn.attach_tcp().ok().map(|()| state);
     };
-    let task = target.handle().spawn(async move {
+    let task = crate::spawn_named_on("nntp-connection", target.handle(), async move {
         if let Ok(mut migrated) = take.await
             && migrated.conn.attach_tcp().is_ok()
         {

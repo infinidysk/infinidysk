@@ -10,10 +10,10 @@ use console_subscriber::{ConsoleLayer, Server};
 use infinidysk::logs::Capture;
 use tracing::{Metadata, Subscriber};
 use tracing_subscriber::filter::{EnvFilter, FilterExt as _, filter_fn};
-use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::layer::{Filter, Identity, SubscriberExt as _};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt as _;
-use tracing_subscriber::{Layer, fmt};
+use tracing_subscriber::{Layer, Registry, fmt};
 
 /// How long an ended task stays in the console. The engine starts a task per segment fetch
 /// and per FUSE request, and an ended task holds about 50 kB (two latency histograms): at
@@ -42,16 +42,28 @@ pub(crate) fn init(filter: EnvFilter, capture: Capture) {
         // After the defaults, so `TOKIO_CONSOLE_*` variables win.
         .with_default_env()
         .spawn();
-    tracing_subscriber::registry()
-        .with(console)
-        .with(log_layers(filter, capture))
-        .init();
+    subscriber(console, filter, capture).init();
     let bind = std::env::var("TOKIO_CONSOLE_BIND")
         .unwrap_or_else(|_| SocketAddr::new(Server::DEFAULT_IP, Server::DEFAULT_PORT).to_string());
     tracing::warn!(
         %bind,
         "diagnostics build: tokio-console serves task data without authentication, and the server is slower"
     );
+}
+
+/// The console layer, the spans of named tasks and the logs, each behind its own filter.
+fn subscriber<C>(
+    console: C,
+    filter: EnvFilter,
+    capture: Capture,
+) -> impl Subscriber + Send + Sync + 'static
+where
+    C: Layer<Registry> + Send + Sync + 'static,
+{
+    tracing_subscriber::registry()
+        .with(console)
+        .with(task_spans())
+        .with(log_layers(filter, capture))
 }
 
 /// stdout and the log capture behind one filter, so both keep showing the same events.
@@ -63,7 +75,31 @@ where
 {
     fmt::layer()
         .and_then(capture)
-        .with_filter(filter.and(filter_fn(|meta| !is_runtime_trace(meta))))
+        .with_filter(log_filter(filter))
+}
+
+/// `filter` minus the spans that exist only for the console, so the logs of this build
+/// match the logs of a normal build.
+fn log_filter<S: Subscriber>(filter: EnvFilter) -> impl Filter<S> {
+    filter.and(filter_fn(|meta| {
+        !is_runtime_trace(meta) && !is_task_span(meta)
+    }))
+}
+
+/// Asks for the span of each named task and does nothing with it. The console and the logs
+/// both filter that span out, and a span no layer asks for is never made: the task's
+/// current span would stay Tokio's own, which is what the span is there to prevent (see
+/// `infinidysk_nntp::spawn_named`).
+fn task_spans<S>() -> impl Layer<S>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    Identity::new().with_filter(filter_fn(is_task_span))
+}
+
+/// The span a named task runs in.
+fn is_task_span(meta: &Metadata<'_>) -> bool {
+    meta.is_span() && meta.target() == infinidysk_nntp::TASK_SPAN_TARGET
 }
 
 /// Tokio's own instrumentation, which only the console wants. Without this, `RUST_LOG=trace`
@@ -87,6 +123,7 @@ fn is_runtime_trace(meta: &Metadata<'_>) -> bool {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread::ThreadId;
 
     use infinidysk::logs::{LOGS, Level};
     use tracing::Instrument as _;
@@ -110,6 +147,83 @@ mod tests {
                 self.0.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Counts the times a thread other than `home` entered a span the layer is shown.
+    struct Foreign {
+        home: ThreadId,
+        entered: Arc<AtomicUsize>,
+    }
+
+    impl<S: Subscriber> Layer<S> for Foreign {
+        fn on_enter(&self, _: &Id, _: Context<'_, S>) {
+            if std::thread::current().id() != self.home {
+                self.entered.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The real stack around a stand-in for the console layer, which is shown Tokio's
+    /// instrumentation and nothing else. `entered` counts what the stand-in sees.
+    fn stack(entered: &Arc<AtomicUsize>) -> impl Subscriber + Send + Sync + 'static {
+        let console = Foreign {
+            home: std::thread::current().id(),
+            entered: Arc::clone(entered),
+        };
+        subscriber(
+            console.with_filter(filter_fn(is_runtime_trace)),
+            EnvFilter::new("trace"),
+            Capture::MEMORY,
+        )
+    }
+
+    /// What the `SQLite` driver's worker does with each query: it enters the span that
+    /// was current where the query was made, on its own thread.
+    fn query() {
+        let span = tracing::Span::current();
+        std::thread::spawn(move || drop(span.enter()))
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_worker_thread_enters_the_span_of_a_named_task_not_tokios() {
+        let console = Arc::default();
+        let subscriber = stack(&console);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        tracing::subscriber::with_default(subscriber, || {
+            runtime.block_on(async {
+                tokio::spawn(async { query() }).await.unwrap();
+                assert_eq!(
+                    console.load(Ordering::Relaxed),
+                    1,
+                    "the worker entered Tokio's span of a plain task: a poll that never ran"
+                );
+                infinidysk_nntp::spawn_named("console-test", async { query() })
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    console.load(Ordering::Relaxed),
+                    1,
+                    "the span of a named task is not the console's"
+                );
+            });
+        });
+    }
+
+    /// A span that no layer asks for is never made, and callsites keep that answer for the
+    /// whole process, tests of other stacks included. So this asks the stack itself.
+    #[test]
+    fn the_stack_asks_for_the_span_of_a_named_task_and_the_logs_do_not() {
+        let meta = tracing::trace_span!(target: infinidysk_nntp::TASK_SPAN_TARGET, "named_task")
+            .metadata()
+            .expect("a span from the macro keeps its metadata, enabled or not");
+        assert!(is_task_span(meta));
+        assert!(!stack(&Arc::default()).register_callsite(meta).is_never());
+        let logs = log_filter::<Registry>(EnvFilter::new("trace"));
+        assert!(logs.callsite_enabled(meta).is_never());
     }
 
     #[test]

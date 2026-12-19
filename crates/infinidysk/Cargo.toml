@@ -11,7 +11,7 @@ publish.workspace = true
 # Developer diagnostics: serves task data to the tokio-console CLI. It needs
 # RUSTFLAGS="--cfg tokio_unstable" and is never part of a release build.
 # See README.md, Development.
-tokio-console = ["dep:console-subscriber", "tokio/tracing"]
+tokio-console = ["dep:console-subscriber", "infinidysk-nntp/tokio-console", "tokio/tracing"]
 
 [dependencies]
 anyhow.workspace = true

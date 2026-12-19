@@ -208,7 +208,10 @@ fn watch(deleted: &Arc<Deleted>, db: Db) {
     // Subscribed before the task first checks the unchecked jobs.
     let changes = db.subscribe();
     let wake = Arc::clone(&deleted.wake);
-    tokio::spawn(run(Arc::downgrade(deleted), db, changes, wake));
+    infinidysk_nntp::spawn_named(
+        "hide-watcher",
+        run(Arc::downgrade(deleted), db, changes, wake),
+    );
 }
 
 async fn run(deleted: Weak<Deleted>, db: Db, changes: Receiver<Change>, wake: Arc<Notify>) {

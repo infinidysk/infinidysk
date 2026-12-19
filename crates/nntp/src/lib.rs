@@ -17,6 +17,7 @@ mod sim;
 mod socks;
 mod stall;
 mod stats;
+mod task;
 mod tls;
 mod transport;
 mod usage;
@@ -49,6 +50,7 @@ pub use socks::Proxy;
 pub use stats::{
     LATENCY_BUCKETS, PauseKind, Paused, ProviderStats, Rescue, Workload, WorkloadStats,
 };
+pub use task::{TASK_SPAN_TARGET, spawn_named, spawn_named_in, spawn_named_on};
 #[cfg(fuzzing)]
 pub use transport::fuzz_transport;
 pub use usage::{RunBudget, Usage};

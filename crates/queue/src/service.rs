@@ -756,7 +756,9 @@ impl Queue {
                     break;
                 };
                 let queue = Arc::clone(self);
-                running.spawn(async move { queue.process(job, claimed).await });
+                infinidysk_nntp::spawn_named_in(&mut running, "queue-job", async move {
+                    queue.process(job, claimed).await;
+                });
             }
             tokio::select! {
                 Some(_) = running.join_next() => {}

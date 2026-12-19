@@ -246,7 +246,7 @@ async fn run(
     let stopped = candidate
         .as_ref()
         .map(|guard| Arc::clone(guard.candidate()));
-    tokio::spawn(async move {
+    infinidysk_nntp::spawn_named("shutdown-signal", async move {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = term.recv() => {}
