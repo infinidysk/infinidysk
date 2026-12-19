@@ -1,5 +1,5 @@
 //! What the turmoil simulation tests share: the network settings, provider and proxy
-//! hosts, and a fault schedule that depends on the seed alone.
+//! hosts, a fault schedule that depends on the seed alone, and the seeds of a random run.
 //!
 //! Built only in a simulation build (`--cfg turmoil`).
 
@@ -190,4 +190,50 @@ pub fn schedule(dice: &mut Dice, until: Duration) -> Vec<Window> {
         windows.push((start, length, Fault::ALL[dice.below(Fault::ALL.len())]));
         at = start + length;
     }
+}
+
+/// The seeds of a random run, from the environment: `SIM_SEED` is the first (default 1)
+/// and `SIM_RUNS` the count (default 1), so without them a run is deterministic. The
+/// seeds after the first count up, wrapping at `u64::MAX`.
+///
+/// # Panics
+///
+/// If either variable is set and is not a whole number that fits a `u64`.
+pub fn random_seeds() -> impl Iterator<Item = u64> {
+    let first = number("SIM_SEED", 1);
+    let runs = number("SIM_RUNS", 1);
+    (0..runs).map(move |i| first.wrapping_add(i))
+}
+
+fn number(name: &str, default: u64) -> u64 {
+    match std::env::var(name) {
+        Ok(value) => value
+            .parse()
+            .unwrap_or_else(|_| panic!("{name} must be a whole number, not {value:?}")),
+        Err(_) => default,
+    }
+}
+
+/// Runs `scenario` once for each of the [`random_seeds`] and prints each seed first. When
+/// a run panics, prints one `replay:` line to standard error with the command that runs
+/// that seed alone in `package`'s `sim` test, then continues the panic.
+pub fn run_random_seeds(package: &str, mut scenario: impl FnMut(u64)) {
+    for seed in random_seeds() {
+        println!("seed {seed}");
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scenario(seed)));
+        if let Err(panic) = run {
+            eprintln!("{}", replay(package, seed));
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
+/// The command that replays `seed` of a random run in `package`'s `sim` test.
+#[must_use]
+pub fn replay(package: &str, seed: u64) -> String {
+    format!(
+        "replay: RUSTFLAGS=\"--cfg turmoil --cfg tokio_unstable\" SIM_SEED={seed} SIM_RUNS=1 \
+         cargo test -p {package} --test sim --locked --target-dir target/turmoil \
+         -- --ignored random_seeds --nocapture"
+    )
 }

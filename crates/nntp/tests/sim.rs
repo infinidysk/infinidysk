@@ -555,6 +555,16 @@ fn a_seed_replays_the_same_reads() {
     assert_eq!(first.len(), again.len());
 }
 
+/// The seeded faults on the seeds of a random run: `SIM_SEED` (first, default 1) and
+/// `SIM_RUNS` (count, default 1). A failing seed prints a `replay:` command.
+#[test]
+#[ignore = "run by the nightly simulation job"]
+fn random_seeds() {
+    sim::run_random_seeds(env!("CARGO_PKG_NAME"), |seed| {
+        simulate(seed, LIMIT, move |run| faults(run, seed));
+    });
+}
+
 #[test]
 fn losing_every_provider_is_never_a_missing_article() {
     for seed in [1, 2, 3, 4] {

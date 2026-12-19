@@ -340,6 +340,16 @@ fn a_reader_plays_through_seeded_faults_and_a_seek() {
     }
 }
 
+/// The seeded faults on the seeds of a random run: `SIM_SEED` (first, default 1) and
+/// `SIM_RUNS` (count, default 1). A failing seed prints a `replay:` command.
+#[test]
+#[ignore = "run by the nightly simulation job"]
+fn random_seeds() {
+    sim::run_random_seeds(env!("CARGO_PKG_NAME"), |seed| {
+        simulate(CASCADE, seed, move |run| faults(run, seed));
+    });
+}
+
 /// The seed fixes the network schedule and, with `tokio_unstable`, every host's
 /// scheduler, so a failing seed can be replayed: the same reads return at the same
 /// simulated times.
