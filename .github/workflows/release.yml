@@ -219,7 +219,10 @@ jobs:
           if-no-files-found: error
           # A failed `archives` job can run again for as long as these live.
           retention-days: 7
-      - run: echo "${{ steps.build.outputs.digest }}" > "digest-${{ strategy.job-index }}"
+      - env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          JOB_INDEX: ${{ strategy.job-index }}
+        run: echo "$DIGEST" > "digest-$JOB_INDEX"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digest-${{ strategy.job-index }}
