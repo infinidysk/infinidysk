@@ -68,10 +68,16 @@ fn progress_grace_for(timeout: Duration) -> Duration {
 
 type Stream = Either<BufReader<TrackedTcp>, TlsStream<BufReader<TrackedTcp>>>;
 
+enum TcpState {
+    Async(TcpStream),
+    Detached(std::net::TcpStream),
+    Empty,
+}
+
 /// Wraps `TcpStream` below TLS so incoming ciphertext refreshes socket activity before
 /// rustls assembles a complete record. Decrypted byte billing stays above TLS in [`Metered`].
 struct TrackedTcp {
-    inner: TcpStream,
+    inner: TcpState,
     link: Arc<Link>,
     /// The wait of the request being read, told each time socket bytes arrive.
     wait: Option<Arc<Wait>>,
@@ -82,7 +88,50 @@ struct TrackedTcp {
 impl TrackedTcp {
     #[cfg(test)]
     async fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
-        self.inner.peek(buf).await
+        match &self.inner {
+            TcpState::Async(tcp) => tcp.peek(buf).await,
+            TcpState::Detached(_) | TcpState::Empty => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "connection socket is detached",
+            )),
+        }
+    }
+
+    fn detach(&mut self) -> io::Result<()> {
+        match std::mem::replace(&mut self.inner, TcpState::Empty) {
+            TcpState::Async(tcp) => {
+                let std_tcp = tcp.into_std()?;
+                self.inner = TcpState::Detached(std_tcp);
+                Ok(())
+            }
+            TcpState::Detached(std_tcp) => {
+                self.inner = TcpState::Detached(std_tcp);
+                Ok(())
+            }
+            TcpState::Empty => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "connection socket is detached",
+            )),
+        }
+    }
+
+    fn attach(&mut self) -> io::Result<()> {
+        match std::mem::replace(&mut self.inner, TcpState::Empty) {
+            TcpState::Detached(std_tcp) => {
+                std_tcp.set_nonblocking(true)?;
+                let tcp = TcpStream::from_std(std_tcp)?;
+                self.inner = TcpState::Async(tcp);
+                Ok(())
+            }
+            TcpState::Async(tcp) => {
+                self.inner = TcpState::Async(tcp);
+                Ok(())
+            }
+            TcpState::Empty => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "connection socket is detached",
+            )),
+        }
     }
 }
 
@@ -93,7 +142,13 @@ impl AsyncRead for TrackedTcp {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
-        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        let TcpState::Async(tcp) = &mut self.inner else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "connection socket is detached",
+            )));
+        };
+        let poll = Pin::new(tcp).poll_read(cx, buf);
         if self.watch {
             self.link.socket_wait(poll.is_pending(), now_ns());
         }
@@ -114,15 +169,33 @@ impl AsyncWrite for TrackedTcp {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        let TcpState::Async(tcp) = &mut self.inner else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "connection socket is detached",
+            )));
+        };
+        Pin::new(tcp).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let TcpState::Async(tcp) = &mut self.inner else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "connection socket is detached",
+            )));
+        };
+        Pin::new(tcp).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        let TcpState::Async(tcp) = &mut self.inner else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "connection socket is detached",
+            )));
+        };
+        Pin::new(tcp).poll_shutdown(cx)
     }
 }
 
@@ -1066,6 +1139,23 @@ impl Connection {
         drain_cut
     }
 
+    /// Detaches the underlying TCP socket from the current Tokio reactor so the
+    /// connection can move to another NNTP I/O shard without dropping TLS or buffered bytes.
+    pub(crate) fn detach_tcp(&mut self) -> io::Result<()> {
+        match &mut self.stream.inner {
+            Either::Left(buf_tcp) => buf_tcp.get_mut().detach(),
+            Either::Right(tls) => tls.get_mut().0.get_mut().detach(),
+        }
+    }
+
+    /// Re-attaches a previously detached TCP socket to the currently entered Tokio reactor.
+    pub(crate) fn attach_tcp(&mut self) -> io::Result<()> {
+        match &mut self.stream.inner {
+            Either::Left(buf_tcp) => buf_tcp.get_mut().attach(),
+            Either::Right(tls) => tls.get_mut().0.get_mut().attach(),
+        }
+    }
+
     /// Connects, reads the greeting and authenticates.
     pub async fn connect(endpoint: &Endpoint) -> Result<Self, Error> {
         Self::connect_staged(endpoint)
@@ -1126,7 +1216,7 @@ impl Connection {
         let tcp = BufReader::with_capacity(
             READ_BUFFER_LEN,
             TrackedTcp {
-                inner: tcp,
+                inner: TcpState::Async(tcp),
                 link: Arc::clone(&link),
                 wait: None,
                 watch: false,

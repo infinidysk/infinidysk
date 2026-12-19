@@ -8,6 +8,7 @@ mod client;
 mod connection;
 mod downloads;
 pub mod framing;
+mod io_runtime;
 mod missing;
 pub mod patch;
 mod pool;
@@ -40,6 +41,7 @@ pub use connection::{
     Timing, TlsMode,
 };
 pub use downloads::{Blocker, Demand, Downloads, FollowGuard};
+pub use io_runtime::{IoRuntime, IoRuntimeConfig, IoRuntimeStats, PrimaryHooks};
 pub use pool::{Completion, DialFailure, DialProblem, Goodbye, Pool, PoolConfig};
 pub use socks::Proxy;
 pub use stats::{

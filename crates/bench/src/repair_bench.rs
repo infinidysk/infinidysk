@@ -185,6 +185,7 @@ pub(super) fn run(
     json_path: Option<&str>,
     server_rt: &Runtime,
     client_rt: &Runtime,
+    primary: &infinidysk_nntp::PrimaryHooks,
 ) -> Result<()> {
     let mut selected = scenarios(filter).peekable();
     if selected.peek().is_none() {
@@ -210,7 +211,7 @@ pub(super) fn run(
                 scenario.impairment,
             ))?;
             let metrics = client_rt.block_on(async {
-                let client = client(&scenario, server.addr().port())?;
+                let client = client(&scenario, server.addr().port(), primary, client_rt)?;
                 let permits = client.free_permits();
                 let stop = CancellationToken::new();
                 if mode.starts_with("par2-availability") {
