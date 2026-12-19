@@ -23,6 +23,9 @@ use super::{RESOURCE_SAMPLES, SAMPLE_EVERY, family, ms};
 pub(super) const PROBE_EVERY: Duration = Duration::from_millis(250);
 /// Bucket i counts lags up to 1 ms << i (1 ms to 8.192 s); the last bucket the rest.
 const LAG_BUCKETS: usize = 14;
+/// A lag this long during playback is logged; it is the product's own stall threshold.
+const OVERLOAD_LAG_MS: u64 = 1000;
+const OVERLOAD_WARN_EVERY: Duration = Duration::from_mins(15);
 
 const NOTES: &str = "Load of the primary Tokio runtime, one sample per 2 s. The release build \
     runs it on one thread (workers is 1); NNTP shards on their own threads are other \
@@ -139,6 +142,8 @@ pub(super) struct Tracker {
     last: Option<(Instant, Vec<Duration>)>,
     /// Oldest first, capped at [`RESOURCE_SAMPLES`].
     samples: VecDeque<RuntimeSample>,
+    /// When the overload warning was last logged.
+    warned: Option<Instant>,
 }
 
 impl Tracker {
@@ -187,6 +192,29 @@ impl Tracker {
         }
         self.samples.push_back(sample);
         sample
+    }
+
+    /// Whether to log that the runtime ran work late: a lag of [`OVERLOAD_LAG_MS`] or more
+    /// in a sample with `reads` (open, or ended since the previous sample), at most once
+    /// per [`OVERLOAD_WARN_EVERY`].
+    pub(super) fn overloaded(
+        &mut self,
+        sample: &RuntimeSample,
+        reads: usize,
+        now: Instant,
+    ) -> bool {
+        // `None` (the probe did not run) is below every `Some`.
+        if sample.scheduler_lag_max_ms < Some(OVERLOAD_LAG_MS) || reads == 0 {
+            return false;
+        }
+        if self
+            .warned
+            .is_some_and(|prev| now.saturating_duration_since(prev) < OVERLOAD_WARN_EVERY)
+        {
+            return false;
+        }
+        self.warned = Some(now);
+        true
     }
 
     pub(super) fn history(&self) -> RuntimeHistory {
@@ -401,6 +429,37 @@ mod tests {
         assert_eq!(history.samples[0].at, 5, "the oldest four were dropped");
         assert_eq!(history.sample_every_ms, 2000);
         assert_eq!(history.probe_every_ms, 250);
+    }
+
+    #[test]
+    fn overload_is_logged_once_per_interval() {
+        let lagged = |ms: Option<u64>| RuntimeSample {
+            at: 0,
+            workers: 2,
+            alive_tasks: 1,
+            global_queue_depth: 0,
+            workers_busy_percent: None,
+            busiest_worker_percent: None,
+            scheduler_lag_max_ms: ms,
+        };
+        let mut tracker = Tracker::default();
+        let start = Instant::now();
+        assert!(
+            !tracker.overloaded(&lagged(Some(999)), 1, start),
+            "under the threshold"
+        );
+        assert!(!tracker.overloaded(&lagged(None), 1, start), "no probe ran");
+        assert!(
+            !tracker.overloaded(&lagged(Some(5000)), 0, start),
+            "no read"
+        );
+        assert!(tracker.overloaded(&lagged(Some(1000)), 1, start));
+        let soon = start + OVERLOAD_WARN_EVERY.saturating_sub(Duration::from_secs(1));
+        assert!(
+            !tracker.overloaded(&lagged(Some(5000)), 3, soon),
+            "logged already"
+        );
+        assert!(tracker.overloaded(&lagged(Some(1000)), 1, start + OVERLOAD_WARN_EVERY));
     }
 
     #[test]

@@ -1645,10 +1645,26 @@ impl Metrics {
             congestion_threshold: k.congestion_threshold,
             waiting: k.waiting(),
         });
-        if let Some(reading) = &runtime {
-            state
-                .runtime
-                .sample(reading, self.probe.take_max(), at, now);
+        let runtime = runtime.map(|r| state.runtime.sample(&r, self.probe.take_max(), at, now));
+        // Any read of this sample counts, open or ended since the last one: a player may
+        // give up on a stalled read, and a read that opened just before the stall must not
+        // be missed. So a read that opened just after the stall counts too.
+        if let Some(r) = &runtime
+            && state.runtime.overloaded(r, reads.len() + ended.len(), now)
+        {
+            warn!(
+                scheduler_lag_ms = r.scheduler_lag_max_ms,
+                workers = r.workers,
+                workers_busy_percent = r.workers_busy_percent,
+                global_queue_depth = r.global_queue_depth,
+                alive_tasks = r.alive_tasks,
+                open_reads = reads.len(),
+                ended_reads = ended.len(),
+                reason = "a timer ran 1 s or more late",
+                "the server could not run ready work on time; playback may stutter. The cause \
+                 can be CPU overload or throttling, memory pressure, or a task that blocked \
+                 the runtime thread"
+            );
         }
         watch_stalls(
             state,
@@ -1656,6 +1672,7 @@ impl Metrics {
             &live_providers,
             fuse.as_ref(),
             budget_waiters,
+            runtime.as_ref(),
             now,
         );
         let (maintenance, maintenance_started) = self
@@ -3152,14 +3169,15 @@ fn stall_reason(r: &LiveRead) -> &'static str {
     }
 }
 
-/// Logs reads without data for [`STALL_WARN_MS`] once per episode, and FUSE requests
-/// the kernel holds back for as long.
+/// Logs reads without data for [`STALL_WARN_MS`] once per episode, with the runtime load
+/// of the sample, and FUSE requests the kernel holds back for as long.
 fn watch_stalls(
     state: &mut Sampled,
     reads: &[LiveRead],
     providers: &[LiveProvider],
     fuse: Option<&LiveFuse>,
     budget_waiters: usize,
+    runtime: Option<&runtime::RuntimeSample>,
     now: Instant,
 ) {
     let kernel_waiting = fuse.and_then(|f| f.waiting);
@@ -3194,6 +3212,8 @@ fn watch_stalls(
             pending = r.pending.len(),
             pending_stage = oldest.map(|p| p.stage),
             kernel_waiting,
+            scheduler_lag_ms = runtime.and_then(|s| s.scheduler_lag_max_ms),
+            workers_busy_percent = runtime.and_then(|s| s.workers_busy_percent),
             reason = stall_reason(r),
             "read stalled"
         );
