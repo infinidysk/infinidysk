@@ -1079,7 +1079,7 @@ fn process(tid: u32) -> Option<Process> {
             .filter(|comm| !comm.trim_end().is_empty())
             .unwrap_or(name)
     };
-    let name = untruncated(pid, name);
+    let name = untruncated(pid, &name);
     // Threads share their process's parent.
     let parent = HELPERS
         .contains(&name.as_str())
@@ -1087,7 +1087,7 @@ fn process(tid: u32) -> Option<Process> {
             parent_app(pid, parse_ppid(&status), |p| {
                 let status = read_proc(&format!("/proc/{p}/status"))?;
                 Some((
-                    untruncated(p, parse_status(&status)?.0),
+                    untruncated(p, &parse_status(&status)?.0),
                     parse_ppid(&status),
                 ))
             })
@@ -1123,8 +1123,8 @@ fn parent_app(
 
 /// `comm` for `pid`, or the full name when the kernel may have cut it short. `comm` is
 /// as the kernel wrote it, trailing spaces included; the result is trimmed.
-fn untruncated(pid: u32, comm: String) -> String {
-    if !maybe_cut(&comm) {
+fn untruncated(pid: u32, comm: &str) -> String {
+    if !maybe_cut(comm) {
         return comm.trim_end().to_owned();
     }
     let cmdline = read_proc(&format!("/proc/{pid}/cmdline"));
@@ -1134,8 +1134,8 @@ fn untruncated(pid: u32, comm: String) -> String {
 /// The file name of `argv[0]` when `comm` fills the kernel's limit and that file name
 /// starts with it; `comm` otherwise, so a process that rewrote its arguments keeps it.
 /// `comm` keeps its trailing spaces; the result is trimmed.
-fn full_name(comm: String, cmdline: Option<&str>) -> String {
-    if !maybe_cut(&comm) {
+fn full_name(comm: &str, cmdline: Option<&str>) -> String {
+    if !maybe_cut(comm) {
         return comm.trim_end().to_owned();
     }
     // The cut can split a UTF-8 character (decoded lossily as U+FFFD) or end in a space.
@@ -2503,66 +2503,57 @@ mod tests {
         let mine = parse_status(&read_proc(&format!("/proc/{me}/status")).unwrap()).unwrap();
         // The test binary's name passes the kernel's 15-byte limit, so the lookup reads it
         // back from argv[0]; expect the same name.
-        assert_eq!(found.parent, Some(untruncated(me, mine.0)));
+        assert_eq!(found.parent, Some(untruncated(me, &mine.0)));
     }
 
     #[test]
     fn cut_names_take_the_file_name_of_argv0() {
         let cmdline = Some("/usr/lib/mediaserver/Media Server Main\0--flag\0");
+        assert_eq!(full_name("Media Server Ma", cmdline), "Media Server Main");
         assert_eq!(
-            full_name("Media Server Ma".into(), cmdline),
-            "Media Server Main"
-        );
-        assert_eq!(
-            full_name("Media Server Ma".into(), Some("Media Server Main")),
+            full_name("Media Server Ma", Some("Media Server Main")),
             "Media Server Main",
             "argv[0] without a directory"
         );
         assert_eq!(
-            full_name("short".into(), Some("/bin/shortened\0")),
+            full_name("short", Some("/bin/shortened\0")),
             "short",
             "a name under the limit is whole"
         );
         assert_eq!(
-            full_name("worker-process-".into(), Some("/usr/bin/supervisor\0")),
+            full_name("worker-process-", Some("/usr/bin/supervisor\0")),
             "worker-process-",
             "argv[0] of another program keeps comm"
         );
-        assert_eq!(full_name("worker-process-".into(), None), "worker-process-");
+        assert_eq!(full_name("worker-process-", None), "worker-process-");
         assert_eq!(
-            full_name(
-                "Media Server \u{FFFD}".into(),
-                Some("/opt/Media Server Ünïcode\0")
-            ),
+            full_name("Media Server \u{FFFD}", Some("/opt/Media Server Ünïcode\0")),
             "Media Server Ünïcode",
             "a cut inside a multibyte character still finds argv[0]"
         );
         assert_eq!(
-            full_name("Media Server".into(), Some("/opt/Media Server Main\0")),
+            full_name("Media Server", Some("/opt/Media Server Main\0")),
             "Media Server",
             "a 12-byte name is whole"
         );
         assert_eq!(
-            full_name("Media Servers1 ".into(), Some("/opt/Media Servers1 Main\0")),
+            full_name("Media Servers1 ", Some("/opt/Media Servers1 Main\0")),
             "Media Servers1 Main",
             "a cut that ended in a space keeps its length"
         );
         assert_eq!(
-            full_name("Media Server   ".into(), Some("/opt/Media Server   Main\0")),
+            full_name("Media Server   ", Some("/opt/Media Server   Main\0")),
             "Media Server   Main",
             "a cut that ended in several spaces keeps its length"
         );
         assert_eq!(
-            full_name("worker-process".into(), Some("/opt/worker-process-full\0")),
+            full_name("worker-process", Some("/opt/worker-process-full\0")),
             "worker-process",
             "a 14-byte name is whole"
         );
+        assert_eq!(full_name("worker-process-", Some("")), "worker-process-");
         assert_eq!(
-            full_name("worker-process-".into(), Some("")),
-            "worker-process-"
-        );
-        assert_eq!(
-            full_name("worker-process-".into(), Some("/bin/worker-process-\0")),
+            full_name("worker-process-", Some("/bin/worker-process-\0")),
             "worker-process-"
         );
     }
