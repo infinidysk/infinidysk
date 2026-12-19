@@ -1073,9 +1073,10 @@ fn process(tid: u32) -> Option<Process> {
         name
     } else {
         // A thread may rename itself; the process goes by its main thread's name.
+        // Keep trailing spaces: `untruncated` needs the kernel's length.
         read_proc(&format!("/proc/{pid}/comm"))
-            .map(|comm| comm.trim_end().to_owned())
-            .filter(|comm| !comm.is_empty())
+            .map(|comm| comm.strip_suffix('\n').unwrap_or(&comm).to_owned())
+            .filter(|comm| !comm.trim_end().is_empty())
             .unwrap_or(name)
     };
     let name = untruncated(pid, name);
@@ -1120,10 +1121,11 @@ fn parent_app(
     None
 }
 
-/// `comm` for `pid`, or the full name when the kernel may have cut it short.
+/// `comm` for `pid`, or the full name when the kernel may have cut it short. `comm` is
+/// as the kernel wrote it, trailing spaces included; the result is trimmed.
 fn untruncated(pid: u32, comm: String) -> String {
     if !maybe_cut(&comm) {
-        return comm;
+        return comm.trim_end().to_owned();
     }
     let cmdline = read_proc(&format!("/proc/{pid}/cmdline"));
     full_name(comm, cmdline.as_deref())
@@ -1131,9 +1133,10 @@ fn untruncated(pid: u32, comm: String) -> String {
 
 /// The file name of `argv[0]` when `comm` fills the kernel's limit and that file name
 /// starts with it; `comm` otherwise, so a process that rewrote its arguments keeps it.
+/// `comm` keeps its trailing spaces; the result is trimmed.
 fn full_name(comm: String, cmdline: Option<&str>) -> String {
     if !maybe_cut(&comm) {
-        return comm;
+        return comm.trim_end().to_owned();
     }
     // The cut can split a UTF-8 character (decoded lossily as U+FFFD) or end in a space.
     let prefix =
@@ -1145,10 +1148,11 @@ fn full_name(comm: String, cmdline: Option<&str>) -> String {
         .map_or_else(|| comm.trim_end().to_owned(), str::to_owned)
 }
 
-/// Whether the kernel may have cut `comm`. Readers trim the trailing newline and
-/// whitespace, so a cut that ended in a space arrives one byte short of the limit.
+/// Whether the kernel may have cut `comm`, read untrimmed so a cut that ended in a space
+/// still fills the limit. Lossy decoding and `status` escapes only add bytes, so a full
+/// name never reads shorter than the limit.
 const fn maybe_cut(comm: &str) -> bool {
-    comm.len() >= COMM_MAX - 1
+    comm.len() >= COMM_MAX
 }
 
 fn read_proc(path: &str) -> Option<String> {
@@ -1161,15 +1165,17 @@ fn read_proc(path: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// `Name` and `Tgid` (the process id) from `/proc/<tid>/status`.
+/// `Name` and `Tgid` (the process id) from `/proc/<tid>/status`. The name keeps its
+/// trailing spaces so [`untruncated`] sees the kernel's length.
 fn parse_status(status: &str) -> Option<(String, u32)> {
     let field = |key: &str| {
         status
             .lines()
             .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))
-            .map(str::trim)
     };
-    Some((field("Name")?.to_owned(), field("Tgid")?.parse().ok()?))
+    let name = field("Name")?;
+    let name = name.strip_prefix('\t').unwrap_or_else(|| name.trim_start());
+    Some((name.to_owned(), field("Tgid")?.trim().parse().ok()?))
 }
 
 /// `PPid` from `/proc/<tid>/status`.
@@ -2355,6 +2361,11 @@ mod tests {
         assert_eq!(parse_status(status), Some(("Plex Transcoder".into(), 412)));
         assert_eq!(parse_status("Name:\tx\n"), None);
         assert_eq!(
+            parse_status("Name:\tMedia Server   \nTgid:\t7\n"),
+            Some(("Media Server   ".into(), 7)),
+            "trailing spaces stay for the length check"
+        );
+        assert_eq!(
             caller_label(Some(named("player\u{1b}[31m", 412, None)), 419, 1000, 100),
             "player[31m (pid 412, tid 419) \u{b7} uid 1000 gid 100"
         );
@@ -2532,9 +2543,19 @@ mod tests {
             "a 12-byte name is whole"
         );
         assert_eq!(
-            full_name("Media Servers1".into(), Some("/opt/Media Servers1 Main\0")),
+            full_name("Media Servers1 ".into(), Some("/opt/Media Servers1 Main\0")),
             "Media Servers1 Main",
-            "a cut that ended in a space arrives trimmed to 14 bytes"
+            "a cut that ended in a space keeps its length"
+        );
+        assert_eq!(
+            full_name("Media Server   ".into(), Some("/opt/Media Server   Main\0")),
+            "Media Server   Main",
+            "a cut that ended in several spaces keeps its length"
+        );
+        assert_eq!(
+            full_name("worker-process".into(), Some("/opt/worker-process-full\0")),
+            "worker-process",
+            "a 14-byte name is whole"
         );
         assert_eq!(
             full_name("worker-process-".into(), Some("")),
