@@ -584,7 +584,9 @@ async fn a_budget_too_small_to_fill_the_pipeline_fails_before_any_body() {
     assert_eq!(run["sample"], Value::Null, "{run}");
     let detail = run["error"]["detail"].as_str().unwrap_or_default();
     assert!(
-        detail.contains("8 connections at depth 16") && detail.contains("in flight"),
+        detail.contains("8 connections at depth 16")
+            && detail.contains("for a full pipeline and one more article each")
+            && detail.contains("6.8 MB budget leaves"),
         "{detail}"
     );
     assert_eq!(off.stat_commands(), 0, "no STAT before pipeline check");

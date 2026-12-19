@@ -977,3 +977,20 @@ fn a_zero_progress_instant_window_omits_longest_silence() {
     finish_sample(&mut sample, Some(&stalled.finish()), 0);
     assert_eq!(sample.longest_silence_ms, Some(2_000));
 }
+
+#[test]
+fn fmt_bytes_moves_up_a_unit_instead_of_printing_1000() {
+    for (bytes, shown) in [
+        (999, "999 B"),
+        (1_000, "1.0 KB"),
+        (99_940, "99.9 KB"),
+        (99_960, "100 KB"),
+        (999_499, "999 KB"),
+        (999_600, "1.0 MB"),
+        (99_960_000, "100 MB"),
+        (2_432_824_320, "2.4 GB"),
+        (999_600_000_000_000, "1000 TB"),
+    ] {
+        assert_eq!(fmt_bytes(bytes), shown, "{bytes}");
+    }
+}

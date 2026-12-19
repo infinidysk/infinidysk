@@ -743,38 +743,26 @@ fn check_pipeline_budget(opening: &Opening, ledger: &Ledger, min_body: u64) -> R
     if in_flight == 0 || min_body == 0 {
         return Ok(());
     }
-    let pipeline_bytes = (in_flight as u64).saturating_mul(min_body);
     let needed = (in_flight.saturating_add(opening.tested) as u64).saturating_mul(min_body);
     let (room, tight) = ledger.room();
     if room >= needed {
         return Ok(());
     }
-    let spend = ledger.spend();
-    let quit_bytes = Command::Quit(opening.tested).reservation();
-    let (reason, detail) = if tight == Refused::Quota {
-        (
-            Reason::Quota,
-            format!(
-                "{} at depth {} reserve at least {} in flight (plus {} to close), which exceeds the remaining quota",
-                connections_label(opening.tested),
-                opening.depth,
-                fmt_bytes(pipeline_bytes),
-                fmt_bytes(quit_bytes),
-            ),
-        )
+    let (reason, left) = if tight == Refused::Quota {
+        (Reason::Quota, "the remaining quota".to_owned())
     } else {
         (
             Reason::Budget,
-            format!(
-                "{} at depth {} reserve at least {} in flight (plus {} to close), leaving no room in the {} budget",
-                connections_label(opening.tested),
-                opening.depth,
-                fmt_bytes(pipeline_bytes),
-                fmt_bytes(quit_bytes),
-                fmt_bytes(spend.budget),
-            ),
+            format!("the {} budget", fmt_bytes(ledger.spend().budget)),
         )
     };
+    let detail = format!(
+        "{} at depth {} need {} for a full pipeline and one more article each, but {left} leaves {} after the bytes already used and the close reserve",
+        connections_label(opening.tested),
+        opening.depth,
+        fmt_bytes(needed),
+        fmt_bytes(room),
+    );
     Err(fail(reason, detail))
 }
 
@@ -792,23 +780,23 @@ fn connections_label(count: usize) -> String {
     reason = "human-readable display with at most one decimal"
 )]
 fn fmt_bytes(bytes: u64) -> String {
-    const UNITS: [(&str, u64); 4] = [
-        ("TB", 1_000_000_000_000),
-        ("GB", 1_000_000_000),
-        ("MB", 1_000_000),
-        ("KB", 1_000),
-    ];
-    for (unit, scale) in UNITS {
-        if bytes >= scale {
-            let value = bytes as f64 / scale as f64;
-            return if value >= 100.0 {
-                format!("{value:.0} {unit}")
-            } else {
-                format!("{value:.1} {unit}")
-            };
-        }
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1_000 {
+        return format!("{bytes} B");
     }
-    format!("{bytes} B")
+    let mut value = bytes as f64 / 1_000.0;
+    let mut unit = 0;
+    // Move up a unit when rounding would print 1000 or more.
+    while value >= 999.5 && unit + 1 < UNITS.len() {
+        value /= 1_000.0;
+        unit += 1;
+    }
+    let unit = UNITS[unit];
+    if value >= 99.95 {
+        format!("{value:.0} {unit}")
+    } else {
+        format!("{value:.1} {unit}")
+    }
 }
 
 /// Check up to three shuffled articles outside the timed workload. Wait for

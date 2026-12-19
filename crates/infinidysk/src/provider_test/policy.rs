@@ -46,9 +46,11 @@ pub struct SpeedTestPreview {
     tested_connections: usize,
     /// Requests in flight per tested connection.
     depth: usize,
-    /// Upper bound on bytes reserved at once for the saved connections (minus the
-    /// playback reserve) and depth, plus closing the sockets (or opening and closing
-    /// them, whichever is larger). A full-capacity test needs room above this for the
+    /// Upper bound on the budget a test needs before it sends any BODY: one full
+    /// pipeline for the saved connections (minus the playback reserve) and depth, one
+    /// more article per tested connection, plus closing the sockets (or opening and
+    /// closing them, whichever is larger). The runner refuses a budget below its own
+    /// version of this floor. A full-capacity test needs room above this for the
     /// 12-second download.
     in_flight_bytes: u64,
     /// This entry or a likely sibling has a block quota, so a start needs `allow_block`.
@@ -85,8 +87,11 @@ pub(crate) const fn reserve_for(provider: &config::Provider, primary: Option<u32
     }
 }
 
-/// Tested connections, effective depth and upper-bound bytes reserved at once for a
-/// full-capacity test of `provider` under `reserve`.
+/// Tested connections, effective depth and the upper-bound budget floor for a
+/// full-capacity test of `provider` under `reserve`. The floor counts one full pipeline
+/// plus one more article per tested connection, as the runner's pipeline check does,
+/// at an upper-bound article size, so a budget the dialog accepts is never refused
+/// there for want of room.
 pub(crate) fn plan_shape(provider: &config::Provider, reserve: Reserve) -> (usize, usize, u64) {
     let configured = usize::from(provider.max_connections);
     let reserved = reserve.protected(configured);
@@ -99,7 +104,7 @@ pub(crate) fn plan_shape(provider: &config::Provider, reserve: Reserve) -> (usiz
         crate::app::pipeline_depth(provider)
     };
     let bodies = (tested as u64)
-        .saturating_mul(depth as u64)
+        .saturating_mul(depth.saturating_add(1) as u64)
         .saturating_mul(OWED_BODY_BYTES);
     let quit = (tested as u64).saturating_mul(QUIT_MAX_BYTES);
     let pipeline = bodies.saturating_add(quit);
@@ -534,7 +539,7 @@ mod tests {
         );
         assert_eq!(previews.len(), 3);
         let target = &previews[&Uuid::from_u128(1)];
-        let default_in_flight = 8 * 4 * OWED_BODY_BYTES + 8 * QUIT_MAX_BYTES;
+        let default_in_flight = 8 * 5 * OWED_BODY_BYTES + 8 * QUIT_MAX_BYTES;
         assert_eq!(
             *target,
             SpeedTestPreview {
@@ -571,7 +576,7 @@ mod tests {
         assert_eq!(disabled.tested_connections, 10);
         assert_eq!(
             disabled.in_flight_bytes,
-            10 * 4 * OWED_BODY_BYTES + 10 * QUIT_MAX_BYTES
+            10 * 5 * OWED_BODY_BYTES + 10 * QUIT_MAX_BYTES
         );
     }
 
@@ -731,16 +736,17 @@ mod tests {
         fallback.pipeline_depth = 16;
         let (tested, depth, in_flight) = plan_shape(&fallback, Reserve::Fallback);
         assert_eq!((tested, depth), (149, 16));
-        assert_eq!(in_flight, 149 * 16 * OWED_BODY_BYTES + 149 * QUIT_MAX_BYTES);
+        assert_eq!(in_flight, 149 * 17 * OWED_BODY_BYTES + 149 * QUIT_MAX_BYTES);
 
-        // With 2 primary connections at depth 1 (1 reserved, 1 tested), setup + quit
-        // exceeds the single-body pipeline and sets the floor.
+        // With 2 primary connections at depth 1 (1 reserved, 1 tested), the floor is
+        // one body in flight plus one more article, which tops setup + quit for both.
         let mut narrow = provider(2, "user", "news.example.com");
         narrow.max_connections = 2;
         narrow.pipeline_depth = 1;
         let (tested, depth, in_flight) = plan_shape(&narrow, Reserve::Primary);
         assert_eq!((tested, depth), (1, 1));
-        assert_eq!(in_flight, 3 * SETUP_ATTEMPT_MAX_BYTES + 2 * QUIT_MAX_BYTES);
+        assert_eq!(in_flight, 2 * OWED_BODY_BYTES + QUIT_MAX_BYTES);
+        assert!(in_flight > 3 * SETUP_ATTEMPT_MAX_BYTES + 2 * QUIT_MAX_BYTES);
 
         // One enabled connection keeps no playback reserve and clamps depth to 1.
         let mut single = provider(3, "user", "news.example.com");
@@ -748,7 +754,7 @@ mod tests {
         single.pipeline_depth = 16;
         let (tested, depth, in_flight) = plan_shape(&single, Reserve::Primary);
         assert_eq!((tested, depth), (1, 1));
-        assert_eq!(in_flight, OWED_BODY_BYTES + QUIT_MAX_BYTES);
+        assert_eq!(in_flight, 2 * OWED_BODY_BYTES + QUIT_MAX_BYTES);
     }
 
     #[test]
