@@ -18,10 +18,6 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 fn main() -> anyhow::Result<()> {
     // Tune glibc arenas and thresholds before Tokio spawns worker threads.
     let allocator = infinidysk_allocator::configure();
-    // Drains the log file queue on every return and unwind out of `run`. The runtime is a
-    // temporary of the tail expression, which edition 2024 drops before this local, so lines
-    // logged while the runtime stops still reach the file.
-    let _logs = logs::CloseOnDrop;
     // Run the primary Tokio runtime on one `current_thread` reactor wired as shard 0 of
     // `IoRuntime` so NNTP I/O, streaming, cache, and WebDAV/FUSE stay cache-hot without
     // cross-core work-stealing contention; overflow shards spill onto dedicated OS threads
@@ -193,6 +189,9 @@ async fn run(
             return Err(error);
         }
     };
+    // Declared after `_instance`, so dropped before it on every return and unwind: the queued
+    // log lines are in the file before a waiting server may take the config folder.
+    let _logs = logs::CloseOnDrop;
     let (capture, unkept) = match Capture::persisted(&boot.log_dir, (boot.uid, boot.gid)) {
         Ok(capture) => (capture, None),
         Err(error) => (Capture::MEMORY, Some(error)),

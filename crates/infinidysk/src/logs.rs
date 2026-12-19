@@ -220,8 +220,8 @@ pub fn close() {
     }
 }
 
-/// Calls [`close`] when dropped, so a return from `main`, or a panic that unwinds out of it,
-/// drains the log queue.
+/// Calls [`close`] when dropped, so a return from the function that holds it, or a panic that
+/// unwinds out of it, drains the log queue before the locals declared earlier are dropped.
 pub struct CloseOnDrop;
 
 impl Drop for CloseOnDrop {
