@@ -3131,7 +3131,7 @@ mod tests {
         assert!(matches!(read, Err(Error::Timeout)), "{read:?}");
         let body_wait = conn.timing().body_wait;
         assert!(
-            body_wait >= timeout - Duration::from_millis(20),
+            body_wait >= timeout.saturating_sub(Duration::from_millis(20)),
             "the stalled half of the body counts: {body_wait:?}"
         );
     }
