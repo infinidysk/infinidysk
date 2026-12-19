@@ -6066,9 +6066,11 @@ export interface components {
             estimate_bytes?: number | null;
             /**
              * Format: int64
-             * @description Upper bound on bytes reserved at once for the saved connections (minus the
-             *     playback reserve) and depth, plus closing the sockets (or opening and closing
-             *     them, whichever is larger). A full-capacity test needs room above this for the
+             * @description Upper bound on the budget a test needs before it sends any BODY: one full
+             *     pipeline for the saved connections (minus the playback reserve) and depth, one
+             *     more article per tested connection, plus closing the sockets (or opening and
+             *     closing them, whichever is larger). The runner refuses a budget below its own
+             *     version of this floor. A full-capacity test needs room above this for the
              *     12-second download.
              */
             in_flight_bytes: number;

@@ -178,4 +178,9 @@ test("suggested budget leaves room above the in-flight reserve, estimate or limi
   };
   assert.equal(s.suggestedBudgetMb(capped, false), 200);
   assert.equal(s.suggestedBudgetMb(capped, true), 2000);
+  // A remaining quota below the suggestion holds it, rounded down to whole MB.
+  assert.equal(s.suggestedBudgetMb({ ...capped, remaining_quota_bytes: 1_000_400_000 }, true), 1000);
+  assert.equal(s.suggestedBudgetMb({ ...capped, remaining_quota_bytes: 5_000_000_000 }, true), 2000);
+  // A quota under 1 MB still suggests a positive budget; the dialog warns about it.
+  assert.equal(s.suggestedBudgetMb({ ...capped, remaining_quota_bytes: 400_000 }, true), 1);
 });

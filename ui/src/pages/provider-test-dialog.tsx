@@ -92,7 +92,7 @@ const reasonLabels: Record<Schemas["TestReason"], MessageKey> = {
   test_nzb: "providers.test.reason.test_nzb",
   connect: "providers.test.reason.connect",
   budget: "providers.test.reason.budget_full",
-  quota: "providers.test.reason.quota",
+  quota: "providers.test.reason.quota_no_room",
   article_missing: "providers.test.reason.article_missing",
   invalid_reply: "providers.test.reason.invalid_reply",
   connection_lost: "providers.test.reason.connection_lost",
@@ -393,12 +393,12 @@ function Draft({
         </Fact>
         <Fact
           label={t("providers.test.in_flight")}
-          tip={t("providers.test.in_flight_tip", {
+          tip={t("providers.test.in_flight_floor_tip", {
             count: preview.tested_connections,
             depth: preview.depth,
           })}
         >
-          {t("providers.test.estimate_about", { size: bytes(preview.in_flight_bytes) })}
+          {t("providers.test.up_to", { size: bytes(preview.in_flight_bytes) })}
         </Fact>
         <Fact label={t("providers.test.estimate")} tip={t("providers.test.estimate_download_tip")}>
           {estimate != null
