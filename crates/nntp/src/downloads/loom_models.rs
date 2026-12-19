@@ -1,13 +1,14 @@
-//! loom models of [`Demand`] lanes and links.
+//! loom models of [`Demand`] lanes and links, and of cancelled permit waits.
 //!
 //! Covers: `blockers`, the `Demand` `state` mutex, the `lanes` mutex and their lock order
 //! (loom reports a deadlock), for `Demand::block`, `Blocker` drop, `Downloads::sync_lane`,
-//! `Demand::follow`, `FollowGuard` drop and `attach_leader_blocker`.
+//! `Demand::follow`, `FollowGuard` drop and `attach_leader_blocker`; and a cancelled front
+//! waiter (`AcquireCancel::drop`) against a `Downloads::release` that returns a slot.
 //!
 //! Leaves out: the tokio `oneshot` and `Notify` (loom cannot see inside them, so it
-//! explores no interleaving there), `tokio::time::Instant`, and `Weak` / `Arc` counts
-//! (`std`, because loom's `Arc` has no `Weak`). Futures are polled by hand with a no-op
-//! waker.
+//! explores no interleaving there, and the `oneshot` closed flag is sequential to loom),
+//! `tokio::time::Instant`, and `Weak` / `Arc` counts (`std`, because loom's `Arc` has no
+//! `Weak`). Futures are polled by hand with a no-op waker.
 //!
 //! Run (a private cfg name, because tokio removes `tokio::net` under `--cfg loom`):
 //!
@@ -80,4 +81,31 @@ fn a_dropped_follow_releases_its_claim_on_the_leader() {
             drop(blocker);
         });
     }
+}
+
+/// Guards the unconditional `release(0)` in `AcquireCancel::drop`. This model found a lost
+/// wakeup when that call sat behind a lock-free "is a slot free" hint.
+#[test]
+fn cancelling_a_front_waiter_never_strands_the_waiter_behind_it() {
+    loom::model(|| {
+        let downloads = Downloads::new(2);
+        let x = downloads.try_spare(1, 0).unwrap();
+        let _y = downloads.try_spare(1, 0).unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut heavy = {
+            let downloads = Arc::clone(&downloads);
+            Box::pin(async move { downloads.acquire(Request::Blocking, 2).await })
+        };
+        assert!(heavy.as_mut().poll(&mut cx).is_pending());
+        let mut light = pin!(downloads.acquire(Request::Blocking, 1));
+        assert!(light.as_mut().poll(&mut cx).is_pending());
+        let cancel = loom::thread::spawn(move || drop(heavy));
+        drop(x);
+        cancel.join().unwrap();
+        let served = light.as_mut().poll(&mut cx).is_ready();
+        assert!(
+            served,
+            "a free slot was not handed to the waiter behind a cancelled one"
+        );
+    });
 }

@@ -24,8 +24,6 @@ mod loom_models;
 #[derive(Debug)]
 pub struct Downloads {
     lanes: Mutex<Lanes>,
-    /// Mirror of `lanes.free` so a cancelled waiter can skip locking when no slot is free.
-    free_hint: AtomicUsize,
 }
 
 /// Priority lane in [`Downloads`].
@@ -712,9 +710,11 @@ impl Drop for AcquireCancel<'_> {
         }
         if let Some(rx) = self.rx.take() {
             drop(rx);
-            if self.downloads.free_hint.load(Ordering::SeqCst) > 0 {
-                Arc::clone(self.downloads).release(0);
-            }
+            // Always under the `lanes` lock, never behind a lock-free "is a slot free"
+            // check: a `release` that runs at the same time and misses this waiter's
+            // closed receiver must be followed by this pass, or the waiter behind waits
+            // with a free slot.
+            Arc::clone(self.downloads).release(0);
         }
     }
 }
@@ -761,7 +761,6 @@ impl Downloads {
                 readahead: VecDeque::new(),
                 background: VecDeque::new(),
             }),
-            free_hint: AtomicUsize::new(permits),
         })
     }
 
@@ -776,7 +775,6 @@ impl Downloads {
         let grew = capacity > lanes.capacity || reserve < lanes.reserve;
         lanes.capacity = capacity;
         lanes.reserve = reserve;
-        self.free_hint.store(lanes.free(), Ordering::SeqCst);
         grew
     }
 
@@ -856,7 +854,6 @@ impl Downloads {
             return None;
         }
         lanes.held += weight;
-        self.free_hint.store(lanes.free(), Ordering::SeqCst);
         drop(lanes);
         Some(Permit(Some(Arc::clone(self)), weight))
     }
@@ -874,7 +871,6 @@ impl Downloads {
             return None;
         }
         lanes.held += weight;
-        self.free_hint.store(lanes.free(), Ordering::SeqCst);
         drop(lanes);
         Some(Permit(Some(Arc::clone(self)), weight))
     }
@@ -917,7 +913,6 @@ impl Downloads {
             let mut weight = lanes.clamp_weight(lane, raw_weight(lane, unramped));
             if lanes.can_admit(lane, weight) {
                 lanes.held += weight;
-                self.free_hint.store(lanes.free(), Ordering::SeqCst);
                 drop(lanes);
                 return Some(Permit(Some(Arc::clone(self)), weight));
             }
@@ -937,7 +932,6 @@ impl Downloads {
                 weight = lanes.clamp_weight(lane, active_raw);
                 if lanes.can_admit(lane, weight) {
                     lanes.held += weight;
-                    self.free_hint.store(lanes.free(), Ordering::SeqCst);
                     drop(state);
                     drop(lanes);
                     return Some(Permit(Some(Arc::clone(self)), weight));
@@ -1036,9 +1030,7 @@ impl Downloads {
             let next = {
                 let mut guard = self.lock();
                 guard.held = guard.held.saturating_sub(returned);
-                let next = guard.pop_next();
-                self.free_hint.store(guard.free(), Ordering::SeqCst);
-                next
+                guard.pop_next()
             };
             let Some((slots, tx)) = next else {
                 return;
