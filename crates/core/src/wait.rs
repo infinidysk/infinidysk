@@ -1,6 +1,9 @@
 //! Always-on state of reads in progress: what each one waits on right now, so a stall
 //! can be explained while it lasts. Fed by the same steps as traces.
 
+#[cfg(all(infinidysk_loom, test))]
+use loom::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+#[cfg(not(all(infinidysk_loom, test)))]
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
@@ -13,10 +16,21 @@ use tokio::time::Instant;
 
 use crate::trace::{Outcome, Step};
 
+#[cfg(test)]
+#[cfg(infinidysk_loom)]
+mod loom_models;
+
 /// Monotonic nanoseconds since the first call; never 0, which stands for "never".
 #[must_use]
 pub fn now_ns() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
+    // loom does not model clocks: inside a model, time is the model's tick counter.
+    #[cfg(all(infinidysk_loom, test))]
+    {
+        if let Some(tick) = loom_models::tick() {
+            return tick;
+        }
+    }
     let epoch = *EPOCH.get_or_init(epoch);
     u64::try_from(epoch.elapsed().as_nanos())
         .unwrap_or(u64::MAX)
@@ -132,6 +146,10 @@ const NONE32: u32 = u32::MAX;
 const PACING: u64 = u64::MAX;
 
 /// What one segment fetch waits on now. Hedges keep none, so they never hide it.
+///
+/// `step`, `progressed` and `pacing` must not run at the same time as each other: the wire
+/// clock assumes one writer. The fetch task writes, or the connection that serves its
+/// request while that task waits for the reply. `view` may run at any time.
 pub struct Wait {
     stage: AtomicU8,
     since: AtomicU64,
