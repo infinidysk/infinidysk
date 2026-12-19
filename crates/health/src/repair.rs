@@ -1382,14 +1382,16 @@ async fn report_replacement(db: &Db, successor: &Item, result: HealthResult) -> 
     Ok(())
 }
 
-/// The history message of replacement `path`'s check outcome `result`.
+/// The history message of replacement `path`'s check outcome `result`. The verdict comes
+/// before the path, so a row cut to its width still shows it. Rows written before this
+/// order keep their old text.
 pub(super) fn replacement_message(path: &str, result: HealthResult) -> String {
     let outcome = match result {
         HealthResult::Healthy => "passed its sampled health check",
         HealthResult::Degraded => "passed its sampled health check with playable damage",
         _ => "failed its health check",
     };
-    format!("The replacement {path} {outcome}")
+    format!("Replacement {outcome}: {path}")
 }
 
 /// Links `successor`, which Arr `instance` imported from `download` for media `ids` of

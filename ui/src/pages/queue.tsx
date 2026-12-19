@@ -1,8 +1,8 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCheck, ChevronRight, Download, Info, Loader2, Pause, Play, RotateCcw, Search, Trash2, TriangleAlert, Upload } from "lucide-react";
-import { type ReactNode, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
-import { Link } from "react-router";
+import { Link, useLocation } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
 import { ago, bytes, duration, pct, stamp } from "../format";
@@ -21,6 +21,33 @@ import { Empty, Failure, IconButton, InfoTip, Loading, PAGE, PageHeader, Pager, 
 const RING = 2 * Math.PI * 6;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SEEN = "infinidysk.queue.seen-through";
+/** Fired on `window` after this tab changes the seen marker, so a mounted Queue reads it again. */
+const SEEN_CHANGED = "infinidysk:queue-seen";
+/**
+ * Counts marker changes in this tab, including ones another tab made. An Undo acts only while
+ * the count is the one its own mark left: the stored timestamp alone cannot tell a later mark of
+ * the same imports from the mark the Undo belongs to.
+ */
+let seenChanges = 0;
+// Registered once with the module, so marks from other tabs count while no Queue is on screen.
+addEventListener("storage", (e) => {
+  if (e.key !== SEEN && e.key !== null) return;
+  seenChanges++;
+  dispatchEvent(new Event(SEEN_CHANGED));
+});
+
+/** Stores the seen marker; `undefined` clears it. False when the browser refused to store it. */
+function writeSeenThrough(value: number | undefined) {
+  try {
+    if (value === undefined) localStorage.removeItem(SEEN);
+    else localStorage.setItem(SEEN, String(value));
+    seenChanges++;
+    dispatchEvent(new Event(SEEN_CHANGED));
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function readSeenThrough() {
   try {
@@ -348,6 +375,8 @@ function AddNzbs() {
 /** Finished downloads an Arr will not import for a reason only the user can settle, counted per Arr, and Arr queues too long to read in full. */
 function ArrIssues() {
   const { t } = useTranslation();
+  // Overview links here with this hash: open the list, since the Arr's messages are the point of the visit.
+  const { hash } = useLocation();
   const status = useQuery({
     queryKey: ["arr-status"],
     queryFn: () => body(api.GET("/api/v1/arr/status")),
@@ -386,15 +415,15 @@ function ArrIssues() {
         </Alert>
       )}
       {issues.length > 0 && (
-        <Alert className="mb-6">
+        <Alert id="arr-issues" className="mb-6 scroll-mt-4">
           <TriangleAlert className="text-warning-text" />
           <AlertTitle>
             {t("queue.issues.title", { count: issues.length })}
           </AlertTitle>
           <AlertDescription>
             <div>{instances.map((i) => t("queue.issues.in_arr", { count: i.downloads.length, arr: i.name })).join(" · ")}</div>
-            <Collapsible className="group/issues w-full">
-              <CollapsibleTrigger className="text-muted-foreground hover:text-foreground relative mt-2 flex items-center gap-1 rounded-sm text-xs font-medium tracking-wide uppercase outline-none after:absolute after:-inset-x-2 after:-inset-y-3 focus-visible:ring-3 focus-visible:ring-ring/50">
+            <Collapsible className="group/issues w-full" defaultOpen={hash === "#arr-issues"}>
+              <CollapsibleTrigger className="text-muted-foreground hover:text-foreground relative mt-2 flex items-center gap-1 rounded-sm text-xs font-medium tracking-wide uppercase after:absolute after:-inset-x-2 after:-inset-y-3">
                 <ChevronRight className="size-3.5 transition-transform group-data-[state=open]/issues:rotate-90" />
                 {t("queue.issues.downloads")}
               </CollapsibleTrigger>
@@ -406,8 +435,9 @@ function ArrIssues() {
                         <ReleaseName name={issue.title} />
                         <span className="text-muted-foreground"> · {issue.arr}</span>
                       </div>
+                      {/* The Arr's reason is what the user must act on, so it wraps instead of truncating. */}
                       {issue.messages.map((m, j) => (
-                        <div key={j} lang="en" className="truncate text-xs" title={m}>
+                        <div key={j} lang="en" className="text-xs break-words text-pretty">
                           {m}
                         </div>
                       ))}
@@ -431,6 +461,16 @@ export function Queue() {
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState<"any" | Schemas["HistoryStatus"]>("any");
   const [seenThrough, setSeenThrough] = useState(readSeenThrough);
+  // The toast's Undo can run after this page was left and opened again, and another tab can
+  // move the marker: follow the stored value either way.
+  useEffect(() => {
+    const sync = () => {
+      setSeenThrough(readSeenThrough());
+      setOffset(0);
+    };
+    addEventListener(SEEN_CHANGED, sync);
+    return () => removeEventListener(SEEN_CHANGED, sync);
+  }, []);
   const term = search.trim();
   const filtered = term !== "" || status !== "any";
   const queue = useQuery({ queryKey: ["queue"], queryFn: () => body(api.GET("/api/v1/queue")) });
@@ -450,6 +490,7 @@ export function Queue() {
   const active = queued.slice(offset, offset + PAGE);
   const historyOffset = Math.max(0, offset - queued.length);
   const historyLimit = PAGE - active.length;
+  const seenActive = !filtered && seenThrough !== undefined;
   const historyQuery = {
     limit: historyLimit + 1,
     offset: historyOffset,
@@ -493,18 +534,31 @@ export function Queue() {
   // Use the server's timestamps so a fast browser clock can't hide future imports.
   const newest = (historyOffset === 0 ? history.data : anyHistory.data)?.[0]?.created_at;
   const markSeenUnavailable = historyOffset > 0 && (anyHistory.isFetching || anyHistory.isError);
+  const setSeen = (value: number | undefined) => {
+    setSeenThrough(value);
+    setOffset(0);
+    return writeSeenThrough(value);
+  };
   const markSeen = (at: number) => {
     // Another tab may already have marked newer imports.
-    const through = Math.max(at, readSeenThrough() ?? at);
-    setSeenThrough(through);
-    setOffset(0);
-    try {
-      localStorage.setItem(SEEN, String(through));
-    } catch {
+    const before = readSeenThrough();
+    const through = Math.max(at, before ?? at);
+    if (!setSeen(through)) {
       toast.warning(t("queue.toast.finished_seen_not_saved"));
       return;
     }
-    toast.success(t("queue.toast.marked_finished_seen"));
+    const mark = seenChanges;
+    toast.success(t("queue.toast.marked_finished_seen"), {
+      action: {
+        label: t("queue.toast.undo"),
+        // Only while nothing has changed the marker since, in this tab or another: a later
+        // mark, even of the same imports, or Show all wins.
+        // Writes storage only: the Queue on screen, maybe a newer one, follows SEEN_CHANGED.
+        onClick: () => {
+          if (seenChanges === mark) writeSeenThrough(before);
+        },
+      },
+    });
   };
   const error = queue.error ?? history.error;
   const clearFilters = () => {
@@ -587,32 +641,49 @@ export function Queue() {
                 <SelectItem value="failed">{t("queue.status.failed")}</SelectItem>
               </SelectContent>
             </Select>
-            {canMarkSeen && newest !== undefined && (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    aria-disabled={markSeenUnavailable || undefined}
-                    className="ml-auto aria-disabled:opacity-50"
-                    onClick={() => {
-                      if (!markSeenUnavailable) markSeen(newest);
-                    }}
-                  >
-                    <CheckCheck aria-hidden />
-                    {t("queue.action.mark_seen")}
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>{t("queue.action.mark_finished_seen_hint")}</TooltipContent>
-              </Tooltip>
+            {canMarkSeen && newest !== undefined && (seenThrough === undefined || newest > seenThrough) && (
+              // InfoTip, not a hover tooltip: the explanation must open on tap and keyboard before the action runs.
+              <span className="ml-auto inline-flex items-center gap-2">
+                <InfoTip label={t("queue.action.mark_seen_about")}>{t("queue.action.mark_finished_seen_hint")}</InfoTip>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  aria-disabled={markSeenUnavailable || undefined}
+                  className="aria-disabled:opacity-50"
+                  onClick={() => {
+                    if (!markSeenUnavailable) markSeen(newest);
+                  }}
+                >
+                  <CheckCheck aria-hidden />
+                  {t("queue.action.mark_seen")}
+                </Button>
+              </span>
             )}
           </div>
+          {seenActive && !blank && (
+            <p className="text-muted-foreground mb-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+              <span>{t("queue.seen.hidden")}</span>
+              <Button
+                variant="link"
+                size="sm"
+                className="relative h-auto p-0 text-xs after:absolute after:-inset-x-2 after:-inset-y-1.5"
+                onClick={() => setSeen(undefined)}
+              >
+                {t("queue.seen.show_all")}
+              </Button>
+            </p>
+          )}
           {anyHistory.isEnabled && anyHistory.error && <Failure error={anyHistory.error} className="mb-3 break-all" />}
           {blank ? (
             <div className="rounded-lg border border-dashed px-6 py-10 text-center">
               <p className="font-medium">{t("queue.quiet.no_new_imports")}</p>
               <p className="text-muted-foreground mt-1">{t("queue.quiet.hidden_finished")}</p>
               <div className="mt-4 flex flex-wrap justify-center gap-2">
+                {seenThrough !== undefined && (
+                  <Button variant="outline" size="sm" onClick={() => setSeen(undefined)}>
+                    {t("queue.seen.show_all")}
+                  </Button>
+                )}
                 {seenThrough !== undefined && (
                   <Button variant="outline" size="sm" onClick={() => setStatus("completed")}>
                     {t("queue.quiet.show_completed")}

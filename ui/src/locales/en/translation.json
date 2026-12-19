@@ -123,6 +123,9 @@
       "setup": "Set up",
       "sign_in": "Sign in"
     },
+    "throttled": {
+      "message": "Too many sign-in attempts. Try again in {{time}}."
+    },
     "title": {
       "setup": "Welcome to <wordmark />",
       "sign_in": "Sign in to <wordmark />"
@@ -2566,6 +2569,7 @@
       "download_nzb": "Download NZB",
       "mark_finished_seen_hint": "Hide finished imports on all pages in this browser. Search or filter by status to find them again.",
       "mark_seen": "Mark all as seen",
+      "mark_seen_about": "About marking as seen",
       "pause": "Pause",
       "remove": "Remove",
       "remove_history_message": "The imported files stay in place; only the history entry goes.",
@@ -2656,6 +2660,10 @@
     "resume_queue": "Resume queue",
     "retry": "Retry",
     "search": "Search names",
+    "seen": {
+      "hidden": "Finished imports you marked as seen are hidden in this browser.",
+      "show_all": "Show all"
+    },
     "status": {
       "completed": "Completed",
       "failed": "Failed",
@@ -2669,7 +2677,8 @@
     "toast": {
       "finished_seen_not_saved": "Finished imports are hidden until you leave Queue. Allow this site to store data or free up browser storage to keep them hidden.",
       "marked_finished_seen": "Finished imports marked as seen",
-      "queued_again": "Queued again"
+      "queued_again": "Queued again",
+      "undo": "Undo"
     }
   },
   "settings": {

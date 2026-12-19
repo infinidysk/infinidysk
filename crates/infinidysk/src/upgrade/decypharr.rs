@@ -278,10 +278,7 @@ mod tests {
         let cache = "/mnt/infinidysk/config/cache";
         assert!(matches!(
             Settings::default().validate_in(cache),
-            Err(config::Error::Invalid {
-                path: "mount.dir",
-                ..
-            })
+            Err(config::Error::Invalid { path, .. }) if path == "mount.dir"
         ));
         let mut saved = Settings::default();
         saved.mount.dir = "/mnt/decypharr".into();
@@ -467,10 +464,7 @@ mod tests {
         )];
         assert!(matches!(
             ConfigStore::load_in(db.clone(), overlap, cache.clone()).await,
-            Err(config::Error::Invalid {
-                path: "mount.dir",
-                ..
-            })
+            Err(config::Error::Invalid { path, .. }) if path == "mount.dir"
         ));
         let mut store = ConfigStore::load_in(db.clone(), std::iter::empty(), cache)
             .await
@@ -502,10 +496,7 @@ mod tests {
         changed.mount.dir = "/mnt".into();
         assert!(matches!(
             store.save(changed).await,
-            Err(config::Error::Invalid {
-                path: "mount.dir",
-                ..
-            })
+            Err(config::Error::Invalid { path, .. }) if path == "mount.dir"
         ));
         std::fs::remove_dir_all(config).unwrap();
     }
