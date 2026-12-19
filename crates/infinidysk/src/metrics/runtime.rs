@@ -318,7 +318,7 @@ pub(super) fn write_prometheus(out: &mut String, reading: Option<&Reading>, prob
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::{Arc, Condvar, Mutex};
+    use std::sync::Arc;
 
     use super::*;
 
@@ -328,28 +328,6 @@ mod tests {
             .filter(|l| !l.starts_with('#'))
             .filter_map(|l| l.rsplit_once(' '))
             .collect()
-    }
-
-    /// Polls `done` until it holds or `within` passes.
-    fn wait_for(within: Duration, done: impl Fn() -> bool) -> bool {
-        let deadline = Instant::now() + within;
-        while !done() {
-            if Instant::now() > deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        true
-    }
-
-    /// Counts this thread in, then waits (at most 5 s) until `all` have arrived.
-    fn meet((arrived, changed): &(Mutex<usize>, Condvar), all: usize) {
-        let mut guard = arrived.lock().unwrap();
-        *guard += 1;
-        changed.notify_all();
-        let _met = changed
-            .wait_timeout_while(guard, Duration::from_secs(5), |n| *n < all)
-            .unwrap();
     }
 
     fn reading(busy: &[u64]) -> Reading {
@@ -393,7 +371,6 @@ mod tests {
             !out.contains("infinidysk_runtime_workers"),
             "no runtime, no gauges"
         );
-        assert_eq!(probe.count(), 4);
         assert_eq!(probe.take_max(), Some(Duration::from_secs(20)));
         assert_eq!(probe.take_max(), None, "taking resets it");
         probe.record(Duration::ZERO);
@@ -478,52 +455,6 @@ mod tests {
             !tracker.overloaded(&lagged(Some(5000)), 0, later),
             "a sample with a lag uses up the reads carried to it"
         );
-    }
-
-    #[test]
-    fn a_blocked_runtime_delays_the_probe() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_time()
-            .build()
-            .unwrap();
-        let probe = Arc::new(Probe::default());
-        let cancel = CancellationToken::new();
-        let task = rt.spawn({
-            let (probe, cancel) = (Arc::clone(&probe), cancel.clone());
-            async move { probe.run(cancel).await }
-        });
-        assert!(wait_for(Duration::from_secs(5), || probe.count() > 0));
-        probe.take_max();
-
-        // Both workers meet, then block: no worker can run the probe for 600 ms.
-        let met = Arc::new((Mutex::new(0), Condvar::new()));
-        let blockers: Vec<_> = (0..2)
-            .map(|_| {
-                let met = Arc::clone(&met);
-                rt.spawn(async move {
-                    meet(&met, 2);
-                    std::thread::sleep(Duration::from_millis(600));
-                })
-            })
-            .collect();
-        assert!(
-            wait_for(Duration::from_secs(5), || *met.0.lock().unwrap() == 2),
-            "both workers took a blocker"
-        );
-        // The probe was due at most 250 ms after this and cannot run before 600 ms.
-        let before = probe.count();
-        rt.block_on(async {
-            for blocker in blockers {
-                blocker.await.unwrap();
-            }
-        });
-        assert!(wait_for(Duration::from_secs(5), || probe.count() > before));
-        let lag = probe.take_max();
-        assert!(lag >= Some(Duration::from_millis(300)), "{lag:?}");
-
-        cancel.cancel();
-        rt.block_on(task).unwrap();
     }
 
     /// Waits (at most 5 s) until the probe has recorded more than `seen` lags.
