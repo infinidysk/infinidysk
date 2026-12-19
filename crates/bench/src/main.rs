@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 
 use infinidysk_core::trace::{Summary, Trace};
 use infinidysk_nntp::{
-    Client, Credentials, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode,
+    Client, Credentials, Downloads, Endpoint, IoRuntime, IoRuntimeConfig, Pool, PoolConfig,
+    PrimaryHooks, Provider, TlsMode,
 };
 use infinidysk_stream::{Layout, Segment, SegmentReader};
 use infinidysk_testkit::{Corpus, Impairment, LoopbackServer};
@@ -64,6 +65,10 @@ struct Scenario {
     prewarm: bool,
     /// Original suite's throughput baseline in MB/s.
     baseline_mbps: Option<f64>,
+    /// Use TLS on the loopback server to include real TLS 1.3 decryption cost.
+    tls: bool,
+    /// Concurrent readers sharing one client pool (models multi-viewer contention).
+    viewers: usize,
 }
 
 const fn cold(name: &'static str, prewarm: bool, baseline_mbps: f64) -> Scenario {
@@ -78,6 +83,8 @@ const fn cold(name: &'static str, prewarm: bool, baseline_mbps: f64) -> Scenario
         warm: false,
         prewarm,
         baseline_mbps: Some(baseline_mbps),
+        tls: false,
+        viewers: 1,
     }
 }
 
@@ -114,6 +121,32 @@ const fn plain(
         warm: true,
         prewarm: true,
         baseline_mbps,
+        tls: false,
+        viewers: 1,
+    }
+}
+
+/// Unimpaired TLS loopback for single-core saturation and multi-viewer sweeps.
+const fn sat_tls(
+    name: &'static str,
+    articles: usize,
+    article_size: usize,
+    connections: usize,
+    viewers: usize,
+) -> Scenario {
+    Scenario {
+        name,
+        articles,
+        article_size,
+        connections,
+        width: 4,
+        prefetch: 48,
+        impairment: PLAIN,
+        warm: true,
+        prewarm: true,
+        baseline_mbps: None,
+        tls: true,
+        viewers,
     }
 }
 
@@ -166,6 +199,10 @@ const SCENARIOS: &[Scenario] = &[
         128,
         None,
     ),
+    sat_tls("sat-tls-1v-20c", 512, MIB, 20, 1),
+    sat_tls("sat-tls-1v-40c", 512, MIB, 40, 1),
+    sat_tls("sat-tls-2v-40c", 512, MIB, 40, 2),
+    sat_tls("sat-tls-4v-40c", 256, MIB, 40, 4),
 ];
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -184,11 +221,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     // Separate runtimes so server pacing never competes with client tasks for workers.
+    // Match the app's single-threaded primary reactor + adaptive overflow NNTP shards.
     let server_rt = Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
         .build()?;
-    let client_rt = Builder::new_multi_thread().enable_all().build()?;
+    let io_config = IoRuntimeConfig::default();
+    let primary = PrimaryHooks::new(io_config);
+    let park = primary.clone();
+    let unpark = primary.clone();
+    let client_rt = Builder::new_current_thread()
+        .enable_all()
+        .on_thread_park(move || park.on_park())
+        .on_thread_unpark(move || unpark.on_unpark())
+        .build()?;
     if filter.starts_with("par2-")
         || (!filter.is_empty()
             && repair_bench::scenarios(&filter).next().is_some()
@@ -200,7 +246,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         if trace {
             return Err("--trace is not supported by the PAR2 scenarios".into());
         }
-        return repair_bench::run(&filter, json_path.as_deref(), &server_rt, &client_rt);
+        return repair_bench::run(
+            &filter,
+            json_path.as_deref(),
+            &server_rt,
+            &client_rt,
+            &primary,
+        );
     }
 
     let mut json = String::new();
@@ -216,7 +268,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 (&*corpus, &*layout)
             }
         };
-        let result = run(scenario, &server_rt, &client_rt, corpus, layout, trace)?;
+        let result = run(
+            scenario, &server_rt, &client_rt, &primary, corpus, layout, trace,
+        )?;
         print_line(scenario, &result);
         if let Some(summary) = &result.trace {
             print_trace(summary);
@@ -232,7 +286,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         std::fs::write(path, report + "\n")?;
     }
     if SEEK_SCENARIO.contains(filter.as_str()) {
-        seeks(&server_rt, &client_rt)?;
+        seeks(&server_rt, &client_rt, &primary)?;
     }
     Ok(())
 }
@@ -245,7 +299,11 @@ const SEEK_BYTES: u64 = 8_000_000;
 
 /// Prints median and worst time to first byte and to [`SEEK_BYTES`] across seeks, for
 /// open-ended reads and for reads bounded to [`SEEK_BYTES`].
-fn seeks(server_rt: &Runtime, client_rt: &Runtime) -> Result<(), Box<dyn Error>> {
+fn seeks(
+    server_rt: &Runtime,
+    client_rt: &Runtime,
+    primary: &PrimaryHooks,
+) -> Result<(), Box<dyn Error>> {
     // 32 MiB read-ahead over 768 KiB segments, as the default preset gives.
     let scenario = Scenario {
         prefetch: 42,
@@ -256,7 +314,7 @@ fn seeks(server_rt: &Runtime, client_rt: &Runtime) -> Result<(), Box<dyn Error>>
         corpus.articles,
         scenario.impairment,
     ))?;
-    let client = client(&scenario, server.addr().port())?;
+    let client = client(&scenario, server.addr().port(), primary, client_rt)?;
     for bounded in [false, true] {
         let (mut first, mut full) = (Vec::new(), Vec::new());
         client_rt.block_on(async {
@@ -327,6 +385,8 @@ struct Outcome {
     timing: Timing,
     /// Process peak so far: compare it only across single-scenario runs.
     max_rss_bytes: u64,
+    /// Dedicated NNTP I/O runtime stats from the last timed repetition, if enabled.
+    io_stats: Option<infinidysk_nntp::IoRuntimeStats>,
     /// The last timed read's, with `--trace`.
     trace: Option<Summary>,
 }
@@ -353,18 +413,23 @@ fn run(
     scenario: &Scenario,
     server_rt: &Runtime,
     client_rt: &Runtime,
+    primary: &PrimaryHooks,
     corpus: &Corpus,
     layout: &Arc<Layout>,
     trace: bool,
 ) -> Result<Outcome, Box<dyn Error>> {
-    let server = server_rt.block_on(LoopbackServer::start_impaired(
-        corpus.articles.clone(),
-        scenario.impairment,
-    ))?;
+    let server = if scenario.tls {
+        server_rt.block_on(LoopbackServer::start_tls(corpus.articles.clone()))?
+    } else {
+        server_rt.block_on(LoopbackServer::start_impaired(
+            corpus.articles.clone(),
+            scenario.impairment,
+        ))?
+    };
     let port = server.addr().port();
     client_rt.block_on(async {
         // Warmup doubles as the correctness run.
-        let warm = client(scenario, port)?;
+        let warm = client(scenario, port, primary, client_rt)?;
         let (data, _) = read(
             scenario,
             Arc::clone(&warm),
@@ -378,24 +443,39 @@ fn run(
         let bodies_before = server.body_commands();
         let mut total = Timing::default();
         let mut summary = None;
+        let mut io_stats = None;
         for _ in 0..REPETITIONS {
-            let client = warm
-                .as_ref()
-                .map_or_else(|| client(scenario, port), |c| Ok(Arc::clone(c)))?;
+            let client = warm.as_ref().map_or_else(
+                || client(scenario, port, primary, client_rt),
+                |c| Ok(Arc::clone(c)),
+            )?;
             // Room for every event, so the summary covers the whole read.
             let traced = trace.then(|| Arc::new(Trace::new(scenario.articles * 16 + 64)));
             let cpu = usage::cpu();
-            let (_, mut timing) = read(
-                scenario,
-                client,
-                Arc::clone(layout),
-                scenario.prewarm,
-                false,
-                traced.clone(),
-            )
-            .await?;
-            timing.cpu_ms_per_mb = usage::cpu_ms_since(cpu) / (corpus.data.len() as f64 / 1e6);
+            let mut timing = if scenario.viewers <= 1 {
+                let (_, timing) = read(
+                    scenario,
+                    Arc::clone(&client),
+                    Arc::clone(layout),
+                    scenario.prewarm,
+                    false,
+                    traced.clone(),
+                )
+                .await?;
+                timing
+            } else {
+                read_concurrent(
+                    scenario,
+                    Arc::clone(&client),
+                    Arc::clone(layout),
+                    scenario.viewers,
+                )
+                .await?
+            };
+            let delivered_bytes = corpus.data.len() * scenario.viewers.max(1);
+            timing.cpu_ms_per_mb = usage::cpu_ms_since(cpu) / (delivered_bytes as f64 / 1e6);
             total.add(&timing);
+            io_stats = client.io_runtime_stats();
             summary = traced.map(|t| t.summary());
         }
         total.divide(REPETITIONS);
@@ -406,20 +486,72 @@ fn run(
             body_commands: (server.body_commands() - bodies_before) / REPETITIONS as usize,
             timing: total,
             max_rss_bytes: usage::max_rss_bytes(),
+            io_stats,
             trace: summary,
         })
     })
 }
 
-fn client(scenario: &Scenario, port: u16) -> Result<Arc<Client>, infinidysk_nntp::Error> {
+async fn read_concurrent(
+    scenario: &Scenario,
+    client: Arc<Client>,
+    layout: Arc<Layout>,
+    viewers: usize,
+) -> std::io::Result<Timing> {
+    let start = Instant::now();
+    let mut handles = Vec::with_capacity(viewers);
+    for _ in 0..viewers {
+        let client = Arc::clone(&client);
+        let layout = Arc::clone(&layout);
+        let prefetch = scenario.prefetch();
+        let prewarm = scenario.prewarm;
+        handles.push(tokio::spawn(async move {
+            let mut reader = SegmentReader::new(client, layout, prefetch).with_prewarm(prewarm);
+            let mut buf = vec![0; READ_SIZE];
+            let mut total = 0_u64;
+            loop {
+                let n = reader.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                total += n as u64;
+            }
+            Ok::<u64, std::io::Error>(total)
+        }));
+    }
+    let mut bytes = 0_u64;
+    for handle in handles {
+        bytes += handle
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))??;
+    }
+    let wall = start.elapsed();
+    Ok(Timing {
+        wall_seconds: wall.as_secs_f64(),
+        throughput_mbps: bytes as f64 / wall.as_secs_f64() / 1e6,
+        ..Timing::default()
+    })
+}
+
+fn client(
+    scenario: &Scenario,
+    port: u16,
+    primary: &PrimaryHooks,
+    client_rt: &Runtime,
+) -> Result<Arc<Client>, infinidysk_nntp::Error> {
     let credentials = Credentials {
         username: "benchmark".to_owned(),
         password: "benchmark".to_owned(),
     };
+    let tls = if scenario.tls {
+        TlsMode::Unverified
+    } else {
+        TlsMode::Plain
+    };
     let endpoint = Endpoint::new(
         "127.0.0.1",
         port,
-        TlsMode::Plain,
+        tls,
         Some(credentials),
         Duration::from_secs(30),
     )?;
@@ -438,7 +570,12 @@ fn client(scenario: &Scenario, port: u16) -> Result<Arc<Client>, infinidysk_nntp
         priority: 0,
         backbone: None,
     };
-    let client = Client::new([provider]);
+    let io_runtime = Arc::new(IoRuntime::with_primary(
+        primary,
+        client_rt.handle().clone(),
+        IoRuntimeConfig::default(),
+    )?);
+    let client = Client::with_io_runtime([provider], Some(io_runtime));
     // Clones every body like the app's cache-warming sink does for queue and drained bodies.
     if std::env::var_os("BENCH_SINK").is_some() {
         client.set_sink(Box::new(|_, _, body, _| {
@@ -608,8 +745,14 @@ fn print_line(scenario: &Scenario, result: &Outcome) {
     let baseline = scenario
         .baseline_mbps
         .map_or_else(String::new, |b| format!(" (baseline {b:.1})"));
+    let io = result.io_stats.as_ref().map_or_else(String::new, |s| {
+        format!(
+            " shards={}/{} mig={} conns={:?} busy={:?}",
+            s.active_shards, s.max_shards, s.migrations, s.shard_connections, s.shard_busy_pct
+        )
+    });
     println!(
-        "{:<24} {:>6.2} MB/s{baseline} wall={:.3}s to8MB={:.0}ms to64MB={:.0}ms gap={:.0}ms p05={:.1} p50={:.1} cpu={:.2}ms/MB rss={:.0}MB bodies={} match={}",
+        "{:<24} {:>6.2} MB/s{baseline} wall={:.3}s to8MB={:.0}ms to64MB={:.0}ms gap={:.0}ms p05={:.1} p50={:.1} cpu={:.2}ms/MB rss={:.0}MB bodies={} match={}{io}",
         scenario.name,
         t.throughput_mbps,
         t.wall_seconds,
