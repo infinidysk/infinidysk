@@ -4,9 +4,9 @@ on:
   push:
     branches: [main]
 
+# Each job states the permissions it needs; a job without its own block can only read.
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 # Serialize runs so an older build never overwrites a newer `edge`; the `edge` job also shares a group with the edge workflow.
 concurrency:
@@ -21,6 +21,9 @@ jobs:
   release-please:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: write # the release PR branch, the tag and the draft release
+      pull-requests: write # the release PR
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
