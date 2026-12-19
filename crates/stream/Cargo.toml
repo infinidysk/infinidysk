@@ -29,5 +29,8 @@ infinidysk-testkit.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util"] }
 tokio-util.workspace = true
 
+[target.'cfg(turmoil)'.dev-dependencies]
+turmoil.workspace = true
+
 [lints]
 workspace = true

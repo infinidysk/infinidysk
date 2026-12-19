@@ -1841,6 +1841,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "turmoil",
 ]
 
 [[package]]
