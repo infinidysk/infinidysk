@@ -1,8 +1,21 @@
+#[cfg(all(infinidysk_loom, test))]
+use loom::sync::{
+    Mutex, MutexGuard,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, PoisonError, Weak};
+#[cfg(not(all(infinidysk_loom, test)))]
+use std::sync::{
+    Mutex, MutexGuard,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
 use tokio::sync::{Notify, oneshot};
+
+#[cfg(test)]
+#[cfg(infinidysk_loom)]
+mod loom_models;
 
 /// Request slots shared by every provider pool. A freed slot goes to the oldest stream
 /// request that a reader is blocked on, then to the oldest stream read-ahead request,
@@ -100,7 +113,12 @@ struct DemandState {
 /// Serializes [`Demand::follow`] cycle checks with linking, so two concurrent joins
 /// cannot each pass the check and close a cycle together. Unlinking never creates a
 /// cycle, so `unfollow` does not take it.
+#[cfg(not(all(infinidysk_loom, test)))]
 static FOLLOW_LINKING: Mutex<()> = Mutex::new(());
+#[cfg(all(infinidysk_loom, test))]
+loom::lazy_static! {
+    static ref FOLLOW_LINKING: Mutex<()> = Mutex::new(());
+}
 
 /// Active claim keeping a [`Demand`] in the blocking lane until dropped.
 #[derive(Debug)]

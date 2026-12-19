@@ -1790,6 +1790,7 @@ dependencies = [
  "bytes",
  "infinidysk-core",
  "infinidysk-testkit",
+ "loom",
  "nix",
  "rustls",
  "sha2 0.11.3",
