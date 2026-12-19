@@ -32,9 +32,10 @@ pub struct SocksConfig {
     pub anonymous: bool,
 }
 
-/// SOCKS5 proxy on `127.0.0.1` (every address of its host in a simulation) for tests. Opens tunnels to the addresses its routes
-/// name, records every CONNECT destination, and sends the CONNECT reply together with
-/// whatever the provider says first. Stops accepting when dropped.
+/// SOCKS5 proxy for tests, on `127.0.0.1` or on every address of its host in a simulation.
+/// Opens tunnels to the addresses its routes name, records every CONNECT destination, and
+/// sends the CONNECT reply together with whatever the provider says first. Stops accepting
+/// when dropped.
 pub struct SocksProxy {
     addr: SocketAddr,
     config: Arc<SocksConfig>,

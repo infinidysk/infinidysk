@@ -159,8 +159,9 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
       - run: cargo test --workspace --locked
 
-  # Provider outages on turmoil's simulated network (crates/nntp/tests/sim.rs). The
-  # simulation cfg swaps the socket and the provider clocks, so it has its own cache.
+  # Provider outages and reader playback on turmoil's simulated network
+  # (crates/nntp/tests/sim.rs, crates/stream/tests/sim.rs). The simulation cfg swaps the
+  # socket and the clocks, so it has its own cache, which sim.yml shares.
   test-sim:
     needs: changes
     if: needs.changes.outputs.rust == 'true'

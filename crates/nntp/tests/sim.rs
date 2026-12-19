@@ -129,8 +129,8 @@ fn simulation(
     let mut sim = sim::builder(seed, duration).build();
     let servers = PROVIDERS.map(|name| sim::provider(&mut sim, name, corpus));
     let proxy = setup.proxied.then(|| {
-        let routes = PROVIDERS.map(|name| name).into_iter().zip(servers.clone());
-        sim::proxy(&mut sim, PROXY, &routes.collect::<Vec<_>>())
+        let routes: Vec<_> = PROVIDERS.into_iter().zip(servers.clone()).collect();
+        sim::proxy(&mut sim, PROXY, &routes)
     });
     (sim, Hosts { servers, proxy })
 }
