@@ -24,10 +24,10 @@ use rustls::unbuffered::{
     UnbufferedStatus,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
 
 use crate::Usage;
 use crate::connection::{Link, READ_BUFFER_LEN};
+use crate::sim::{self, TcpStream};
 
 /// Initial scratch headroom when appending a TLS record into `tx_buf`.
 const INITIAL_TX_SCRATCH: usize = 4096;
@@ -36,7 +36,7 @@ const UNEXPECTED_EOF_MSG: &str = "peer closed connection without sending TLS clo
 
 enum TcpState {
     Async(TcpStream),
-    Detached(std::net::TcpStream),
+    Detached(sim::Detached),
     Empty,
 }
 
@@ -75,7 +75,7 @@ impl TrackedTcp {
     pub(crate) fn detach(&mut self) -> io::Result<()> {
         match std::mem::replace(&mut self.inner, TcpState::Empty) {
             TcpState::Async(tcp) => {
-                let std_tcp = tcp.into_std()?;
+                let std_tcp = sim::detach(tcp)?;
                 self.inner = TcpState::Detached(std_tcp);
                 Ok(())
             }
@@ -93,8 +93,7 @@ impl TrackedTcp {
     pub(crate) fn attach(&mut self) -> io::Result<()> {
         match std::mem::replace(&mut self.inner, TcpState::Empty) {
             TcpState::Detached(std_tcp) => {
-                std_tcp.set_nonblocking(true)?;
-                let tcp = TcpStream::from_std(std_tcp)?;
+                let tcp = sim::attach(std_tcp)?;
                 self.inner = TcpState::Async(tcp);
                 Ok(())
             }
