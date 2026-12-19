@@ -22,6 +22,9 @@ tokio-util.workspace = true
 tracing.workspace = true
 webpki-roots.workspace = true
 
+[target.'cfg(turmoil)'.dependencies]
+turmoil.workspace = true
+
 [build-dependencies]
 toml.workspace = true
 

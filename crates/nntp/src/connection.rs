@@ -3,15 +3,15 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use infinidysk_core::wait::{Wait, age, now_ns};
 use rustls::ClientConfig;
 use rustls::client::UnbufferedClientConnection;
 use rustls::pki_types::ServerName;
+#[cfg(not(turmoil))]
 use socket2::{SockRef, TcpKeepalive};
-use tokio::net::TcpStream;
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -25,6 +25,7 @@ use crate::framing::{
     BodyFramer, FrameStep, MAX_LINE_LEN, Refusal, WaitKind, check_reply_id, clean_reply,
     greeting_reply, login_reply, parse_status,
 };
+use crate::sim::{Instant, TcpStream};
 use crate::socks::{self, Proxy};
 use crate::transport::{DrainOutcome, Metered};
 use crate::{Bandwidth, Credentials, Error, Usage, Workload, resolve, tls};
@@ -920,6 +921,7 @@ impl Connection {
         let connected = Instant::now();
         let peer = tcp.peer_addr().ok();
         tcp.set_nodelay(true)?;
+        #[cfg(not(turmoil))]
         SockRef::from(&tcp).set_tcp_keepalive(
             &TcpKeepalive::new()
                 .with_time(Duration::from_secs(60))
