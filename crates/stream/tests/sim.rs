@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use infinidysk_core::trace::{Event, Trace};
+use infinidysk_core::trace::{Event, Outcome, Trace};
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_stream::{Layout, Segment, SegmentReader};
 use infinidysk_testkit::sim::{Dice, Published, ready, schedule};
@@ -257,16 +257,13 @@ async fn wait_idle(run: &Run) {
     }
 }
 
-/// With the reader dropped and the network repaired: no article was taken for missing,
-/// every permit and lease comes back, and once no breaker is cooling down a new reader
-/// plays the whole file.
+/// With the reader dropped and the network repaired: every permit and lease comes back,
+/// once no breaker is cooling down a new reader plays the whole file, and no article was
+/// taken for missing.
 async fn settle(run: &Run, timeout: Duration) {
     for provider in PROVIDERS {
         turmoil::repair(PLAYER, provider);
     }
-    // Every article is on both providers, so a miss is always false. A false miss on the
-    // primary is served by the backup, so only the missing-article cache shows it.
-    assert_eq!(run.client.missing_hits(), 0, "{}", run.describe());
     wait_idle(run).await;
     let until = Instant::now() + MAX_COOLDOWN + timeout;
     while run
@@ -288,6 +285,19 @@ async fn settle(run: &Run, timeout: Duration) {
         .unwrap_or_else(|_| panic!("no full pass within {PASS_BOUND:?}: {}", run.describe()));
     drop(reader);
     wait_idle(run).await;
+    // Every article is on both providers, so a miss is always false. The reader does not
+    // see one that the other provider covers. It shows as a provider's `NotFound` answer,
+    // or as a provider skipped for an article that is asked for again, as the pass above
+    // asked for every one.
+    for stats in run.client.stats() {
+        let not_found: u64 = stats
+            .workloads
+            .iter()
+            .map(|w| w.attempts[Outcome::NotFound.index()])
+            .sum();
+        assert_eq!(not_found, 0, "{}: {}", stats.name, run.describe());
+    }
+    assert_eq!(run.client.missing_hits(), 0, "{}", run.describe());
 }
 
 /// The primary first, then the backup, as in the nntp crate's seeded faults.
