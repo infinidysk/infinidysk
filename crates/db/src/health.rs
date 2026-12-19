@@ -10,6 +10,10 @@ use crate::{
     item_columns, like_escape, now_ms, on, probe_item_gone, repair_action, replacements,
 };
 
+/// Message ids [`Db::rejection`] compares per query, plus one bind for `now`: far below the
+/// bind limits of SQLite (32,766) and PostgreSQL (65,535).
+const REJECTION_BATCH: usize = 500;
+
 /// Files per health state; `items_health_summary` covers it.
 const HEALTH_SUMMARY: &str = "SELECT health_state, CAST(COUNT(*) AS BIGINT) FROM items \
                               WHERE kind <> $1 AND meta_blob IS NOT NULL GROUP BY health_state";
@@ -1124,14 +1128,34 @@ impl Db {
         Ok(())
     }
 
-    /// Whether a release named `name` or carrying any of `message_ids` was rejected and
-    /// has not expired at `now`.
-    pub async fn is_rejected(
+    /// How an NZB named `name` matches a release rejected and not expired at `now`, where
+    /// `message_ids` are the ids to compare (the queue passes each file's first article id).
+    /// One remembered id among them is an article match, which wins over a name match. The
+    /// search stops at the first matching batch.
+    pub async fn rejection(
         &self,
         name: &str,
         message_ids: &[&str],
         now: i64,
-    ) -> Result<bool, Error> {
+    ) -> Result<Rejection, Error> {
+        for batch in message_ids.chunks(REJECTION_BATCH) {
+            let hit: Option<i32> = on!(self, pool => {
+                let mut sql = sqlx::QueryBuilder::new(
+                    "SELECT 1 FROM rejected_articles a JOIN rejected_releases r \
+                     ON r.id = a.release_id WHERE r.expires_at > ",
+                );
+                sql.push_bind(now).push(" AND a.message_id IN (");
+                let mut ids = sql.separated(", ");
+                for id in batch {
+                    ids.push_bind(*id);
+                }
+                sql.push(") LIMIT 1");
+                sql.build_query_scalar().fetch_optional(pool).await?
+            });
+            if hit.is_some() {
+                return Ok(Rejection::Articles);
+            }
+        }
         let by_name: Option<i32> = on!(self, pool => sqlx::query_scalar(
             "SELECT 1 FROM rejected_releases WHERE name = $1 AND expires_at > $2 LIMIT 1",
         )
@@ -1139,23 +1163,11 @@ impl Db {
         .bind(now)
         .fetch_optional(pool)
         .await?);
-        if by_name.is_some() {
-            return Ok(true);
-        }
-        for message_id in message_ids {
-            let hit: Option<i32> = on!(self, pool => sqlx::query_scalar(
-                "SELECT 1 FROM rejected_articles a JOIN rejected_releases r ON r.id = a.release_id \
-                 WHERE a.message_id = $1 AND r.expires_at > $2 LIMIT 1",
-            )
-            .bind(*message_id)
-            .bind(now)
-            .fetch_optional(pool)
-            .await?);
-            if hit.is_some() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(if by_name.is_some() {
+            Rejection::Name
+        } else {
+            Rejection::None
+        })
     }
 
     /// Rejected releases not expired at `now`, newest first.
@@ -1415,7 +1427,22 @@ impl TryFrom<ActionNeededRow> for ActionNeeded {
     }
 }
 
-/// A release we asked an Arr to replace; matching NZBs fail until `expires_at`.
+/// How an NZB matches the releases health rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rejection {
+    /// No rejected release matches.
+    None,
+    /// Only the name of a rejected release matches; the articles may differ. The queue
+    /// imports it with a full availability check.
+    Name,
+    /// One compared id (a file's first article id, as the queue calls it) is remembered for
+    /// a rejected release. Ids at other positions are not compared.
+    Articles,
+}
+
+/// A release we asked an Arr to replace. Until `expires_at`, an NZB in which a single
+/// file's first article id matches one of its remembered ids fails; an NZB matching only
+/// its name imports with a full availability check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RejectedRelease {
     pub name: String,

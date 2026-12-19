@@ -514,8 +514,10 @@ pub(super) async fn get_health_schedule(
     ))
 }
 
-/// A release health asked an Arr to replace. NZBs with its name or any of its articles
-/// fail to import until it expires.
+/// A release health asked an Arr to replace. Until it expires, an NZB fails to import if
+/// a single file's first article id matches one of its remembered ids; other article
+/// positions are not compared. An NZB matching only its name imports with a full 100%
+/// availability check of the files it keeps, never during an inspection.
 #[derive(Serialize, ToSchema)]
 pub(super) struct RejectedRelease {
     name: String,

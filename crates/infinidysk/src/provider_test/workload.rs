@@ -107,6 +107,12 @@ impl Corpus {
         self.articles.len()
     }
 
+    /// Kept test articles, in NZB order.
+    #[must_use]
+    pub fn articles(&self) -> &[Article] {
+        &self.articles
+    }
+
     /// Median declared size of the unique segments, before the size filter.
     #[must_use]
     pub const fn median_bytes(&self) -> u32 {

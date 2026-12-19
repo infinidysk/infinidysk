@@ -53,7 +53,7 @@ pub use handoffs::Handoff;
 pub use health::{
     ActionNeeded, ActionNeededList, Blocklisted, CheckVerdict, Finish, FirstCheck, Guarded,
     HealthCheck, HealthFilter, HealthMetadata, HealthResult, HealthState, HealthStatus, Recheck,
-    RejectedRelease, Repair, StepWrite, Structural, UserAction, UserRequest,
+    RejectedRelease, Rejection, Repair, StepWrite, Structural, UserAction, UserRequest,
 };
 pub use history::{HistoryEntry, HistoryQuery, JobStatus};
 pub use library::{Conversion, ConversionOwner};

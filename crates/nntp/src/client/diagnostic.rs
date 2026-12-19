@@ -10,6 +10,7 @@
 //! The caller owns the job: which articles to send, budgets and quota admission, sample
 //! validity and speed. This module owns transport, permits and sockets.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -382,6 +383,8 @@ pub struct Diagnostic {
     meter: Arc<Usage>,
     uncapped: bool,
     cohort: Vec<Member>,
+    /// Per-worker FIFO queue of `(sequence, metered_consumed_bytes)` for active requests.
+    in_flight: Vec<VecDeque<(u64, Arc<AtomicU64>)>>,
     protected: usize,
     reused: usize,
     /// Requests accepted; the last sequence number.
@@ -483,9 +486,12 @@ impl Client {
                 if max_connections == 0 {
                     return Err(Busy::Invalid("max_connections"));
                 }
-                let pool = Pool::detached(endpoint, max_connections, depth)
+                let mut pool = Pool::detached(endpoint, max_connections, depth)
                     .map_err(|_| Busy::Invalid("endpoint"))?
                     .with_weight_large(weight_large);
+                if let Some(io) = &self.io_runtime {
+                    pool.set_io_runtime(Arc::clone(io));
+                }
                 (key, Reserve::None, TargetPool::Detached(Box::new(pool)))
             }
         };
@@ -602,6 +608,7 @@ impl Client {
             meter,
             uncapped,
             cohort: Vec::new(),
+            in_flight: Vec::new(),
             protected: 0,
             reused: 0,
             sequence: 0,
@@ -759,6 +766,7 @@ impl Diagnostic {
         let protected = self.reserve.protected(usable);
         pool.rebalance(id, protected);
         self.cohort = pool.cohort(id);
+        self.in_flight = vec![VecDeque::new(); self.cohort.len()];
         self.protected = protected;
         self.reused = reused;
         if usable == 1 && matches!(self.target, TargetPool::Enabled { .. }) {
@@ -901,6 +909,7 @@ impl Diagnostic {
             .diag_permits(size, self.protected * pool.pipeline_depth())
             .ok_or(Refused::Permits)?;
         let sequence = self.sequence + 1;
+        let progress = Arc::new(AtomicU64::new(0));
         let diag = Diag::new(
             worker,
             sequence,
@@ -911,9 +920,11 @@ impl Diagnostic {
             self.shared.token.clone(),
             Arc::clone(&self.shared.recovery),
             Arc::clone(&self.shared.detached_armed),
+            Arc::clone(&progress),
         );
         pool.send_diag(member, command, message_id, permits, diag)
             .map_err(|closed| if closed { Refused::Lost } else { Refused::Full })?;
+        self.in_flight[worker].push_back((sequence, progress));
         self.sequence = sequence;
         Ok(sequence)
     }
@@ -926,6 +937,38 @@ impl Diagnostic {
         self.sequence - self.received
     }
 
+    /// Reports `(sequence, wire_bytes)` for every in-flight diagnostic request that has
+    /// already consumed metered bytes from its socket. Every reported byte is already in
+    /// [`meter`](Self::meter) and its parent quota counter.
+    pub fn progress(&self, mut visit: impl FnMut(u64, u64)) {
+        for queue in &self.in_flight {
+            for (sequence, bytes) in queue {
+                let arrived = bytes.load(Ordering::Acquire);
+                if arrived == 0 {
+                    break;
+                }
+                visit(*sequence, arrived);
+            }
+        }
+    }
+
+    fn record_completion(&mut self, completion: &Completion) {
+        self.received += 1;
+        if let Some(queue) = self.in_flight.get_mut(completion.worker) {
+            if queue
+                .front()
+                .is_some_and(|(seq, _)| *seq == completion.sequence)
+            {
+                queue.pop_front();
+            } else if let Some(pos) = queue
+                .iter()
+                .position(|(seq, _)| *seq == completion.sequence)
+            {
+                queue.remove(pos);
+            }
+        }
+    }
+
     /// The next completion, in the order they finish; `None` once none is
     /// [`outstanding`](Self::outstanding). Also after the lease ended: replies owed at
     /// handover complete here as their production worker drains them.
@@ -934,14 +977,18 @@ impl Diagnostic {
             return None;
         }
         let completion = self.done_rx.recv().await;
-        self.received += u64::from(completion.is_some());
+        if let Some(done) = &completion {
+            self.record_completion(done);
+        }
         completion
     }
 
     /// A completion that already arrived.
     pub fn try_next(&mut self) -> Option<Completion> {
         let completion = self.done_rx.try_recv().ok();
-        self.received += u64::from(completion.is_some());
+        if let Some(done) = &completion {
+            self.record_completion(done);
+        }
         completion
     }
 

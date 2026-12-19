@@ -73,6 +73,45 @@ export function submittedBudget(typed: number, remaining: number | null | undefi
   return remaining != null && remaining > 0 ? Math.min(typed, remaining) : typed;
 }
 
+const MB = 1_000_000;
+const DEFAULT_SUGGESTED_BYTES = 2_000_000_000;
+const TIMED_SECONDS = 13;
+
+function roundUpMb(bytes: number): number {
+  const mb = Math.ceil(bytes / MB);
+  if (mb <= 100) return Math.max(10, Math.ceil(mb / 10) * 10);
+  if (mb <= 1000) return Math.ceil(mb / 100) * 100;
+  return Math.ceil(mb / 500) * 500;
+}
+
+/**
+ * An example budget in decimal MB that leaves room above the in-flight reserve and any known estimate or download
+ * limit, held to the remaining quota since the start holds the budget to it anyway: whole MB, or the exact quota
+ * when whole MB would not clear the reserve. Only an input placeholder; the user still enters a budget explicitly.
+ */
+export function suggestedBudgetMb(preview: Preview, ignoreLimit: boolean): number {
+  const remaining = preview.remaining_quota_bytes;
+  const suggested = unheldBudgetMb(preview, ignoreLimit);
+  if (remaining == null || remaining <= 0) return suggested;
+  const wholeMb = Math.floor(remaining / MB);
+  // Below 1 MB, or when whole MB would fall to the in-flight reserve, suggest the exact remaining quota; the budget
+  // input takes six decimals.
+  if (wholeMb * MB <= preview.in_flight_bytes) return Math.floor(remaining) / MB;
+  return Math.min(suggested, wholeMb);
+}
+
+function unheldBudgetMb(preview: Preview, ignoreLimit: boolean): number {
+  const floor = preview.in_flight_bytes;
+  const estimate = shownEstimate(preview, ignoreLimit);
+  if (estimate != null) {
+    return roundUpMb(Math.max(estimate * 1.25, floor * 1.25));
+  }
+  if (!ignoreLimit && preview.limit_mb_per_s != null) {
+    return roundUpMb(preview.limit_mb_per_s * MB * TIMED_SECONDS + floor);
+  }
+  return roundUpMb(Math.max(DEFAULT_SUGGESTED_BYTES, floor * 2));
+}
+
 /** The progress of the timed part in percent, or `undefined` before it starts. */
 export function timedPercent(sample: Schemas["Sample"] | null | undefined): number | undefined {
   if (!sample) return undefined;

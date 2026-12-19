@@ -812,11 +812,11 @@
       "title": "Library cleanup on hold"
     },
     "rejected": {
-      "description": "Health asked an Arr to replace these. An NZB with the same name or the same articles fails to import until the block expires, so the Arr picks a different release.",
       "expires": "Expires",
       "rejected": "Rejected",
       "release": "Release",
       "shown": "{{shown, number}} of {{total, number}}",
+      "summary": "Health asked an Arr to replace these releases. Until the block expires, the queue rejects an NZB if a file’s first article ID matches a remembered ID. If only the name matches, the queue checks every article for availability.",
       "title": "Rejected releases"
     },
     "repair": {
@@ -2440,6 +2440,8 @@
       "budget": "Budget",
       "budget_at_most_one": "Up to {{count, number}} byte. The test can stop below this limit.",
       "budget_at_most_other": "Up to {{count, number}} bytes. The test can stop below this limit.",
+      "budget_below_in_flight_one": "This budget leaves no room above the {{size}} reserved in flight for {{count, number}} connection at depth {{depth, number}}. Raise the budget or lower depth.",
+      "budget_below_in_flight_other": "This budget leaves no room above the {{size}} reserved in flight for {{count, number}} connections at depth {{depth, number}}. Raise the budget or lower connections or depth, unless fewer connections open.",
       "budget_held": "The remaining quota holds it to {{size}}.",
       "budget_invalid": "Enter a size above 0 MB, with at most 6 decimals.",
       "budget_reserve_hint": "The test reserves room for each reply before requesting it. It stops when the next reply no longer fits.",
@@ -2469,6 +2471,9 @@
       "gone": "This test is no longer available. A restart or a newer test replaced it.",
       "ignore_limit": "Ignore the download limit for this test",
       "ignore_limit_hint": "Only this test runs without it; playback and imports keep the limit.",
+      "in_flight": "Reserved in flight",
+      "in_flight_floor_tip_one": "Upper bound on what the test needs before it measures: a full pipeline for {{count, number}} tested connection at depth {{depth, number}}, one more article, and closing it. Your budget needs room above this for the 12-second download.",
+      "in_flight_floor_tip_other": "Upper bound on what the test needs before it measures: a full pipeline for {{count, number}} tested connections at depth {{depth, number}}, one more article each, and closing them. Your budget needs room above this for the 12-second download.",
       "limit": "Download limit",
       "limit_ignored": "{{rate}}, ignored for this test",
       "limit_ignored_run": "Download limit ignored",
@@ -2491,6 +2496,8 @@
       },
       "progress": "Speed test progress",
       "proxied": "This test uses your SOCKS5 proxy. The proxy may affect the measured throughput.",
+      "quota_below_in_flight_one": "The remaining quota ({{quota}}) leaves no room above the {{size}} reserved in flight for {{count, number}} connection at depth {{depth, number}}. The test may stop early.",
+      "quota_below_in_flight_other": "The remaining quota ({{quota}}) leaves no room above the {{size}} reserved in flight for {{count, number}} connections at depth {{depth, number}}. The test may stop early.",
       "quota_used_up": "The quota is used up. Reset its usage or wait for the next period to run a test.",
       "rate_checking": "Checking the result…",
       "rate_none": "No verified speed",
@@ -2511,7 +2518,7 @@
         "invalid_reply": "A reply was corrupt or out of step.",
         "no_progress": "No data arrived in the measured window.",
         "playback": "Playback started, so the test stopped.",
-        "quota": "A quota of this provider or one that likely shares its account is used up.",
+        "quota_no_room": "A quota of this provider or one that likely shares its account has no room for the next request.",
         "settings_changed": "Settings changed during the test.",
         "shutdown": "infinidysk shut down.",
         "test_nzb": "The test NZB could not be downloaded or read.",
@@ -2545,6 +2552,7 @@
       "stopping": "Stopping…",
       "title_speed": "Speed test",
       "title_speed_named": "Speed test {{name}}",
+      "up_to": "Up to {{size}}",
       "via_socks5": "Via SOCKS5",
       "warning": {
         "cleanup_unverified": "A connection did not confirm its close. This speed is not stored.",
