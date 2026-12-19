@@ -834,11 +834,11 @@ function Waterfall({ rows, providers }: { rows: Row[]; providers: string[] }) {
                   )}
                   {r.attempts.map((a, j) => (
                     <p key={j} className="flex flex-wrap gap-x-3 gap-y-0.5">
-                      <span className="text-foreground">{name(a.provider)}</span>
+                      <span className="text-foreground min-w-0 wrap-anywhere">{name(a.provider)}</span>
                       {a.bars.map((b, i) => (
                         <Fragment key={i}>{phase(b)}</Fragment>
                       ))}
-                      <span className={cn(a.outcome !== undefined && a.outcome !== "retrieved" && "text-warning-text")}>
+                      <span className={cn("min-w-0 wrap-anywhere", a.outcome !== undefined && a.outcome !== "retrieved" && "text-warning-text")}>
                         {typeof a.outcome === "object" ? (
                           <Trans
                             i18nKey="traces.outcome.failed_server"
