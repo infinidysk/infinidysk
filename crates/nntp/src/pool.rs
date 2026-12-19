@@ -3169,10 +3169,13 @@ impl Pool {
                             setup,
                         )
                         .await;
-                        (slot, ctx, result)
+                        // Tuple fields drop left-to-right, so if the caller abandons the
+                        // completed JoinHandle, `result` (Connection) and `ctx` (ShardLease)
+                        // drop before `slot` releases pool occupancy.
+                        (result, ctx, slot)
                     }));
                     match task.await {
-                        Ok((returned_slot, ctx, result)) => {
+                        Ok((result, ctx, returned_slot)) => {
                             slot = returned_slot;
                             (Some(ctx), result)
                         }
