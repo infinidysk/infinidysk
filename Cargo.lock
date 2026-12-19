@@ -1861,6 +1861,7 @@ dependencies = [
  "simd-yenc",
  "tokio",
  "tokio-rustls",
+ "turmoil",
 ]
 
 [[package]]
