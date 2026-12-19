@@ -203,7 +203,8 @@ function Version() {
       aria-label={name}
       className={cn(
         "hover:bg-sidebar-accent/60 flex items-center gap-2.5 rounded-md border px-2 py-1.5",
-        status.update ? "border-warning" : "border-transparent",
+        // Light `warning` is below 3:1 on the sidebar; `warning-text` passes in both themes.
+        status.update ? "border-warning-text" : "border-transparent",
       )}
     >
       <HardDrive className="text-muted-foreground size-4 shrink-0" />
@@ -216,8 +217,14 @@ function Version() {
         <span className="text-muted-foreground block truncate font-mono text-xs" title={detail}>
           {label}
         </span>
+        {/* The link's accessible name already says it, so this repeats it for sighted users only. */}
+        {status.update && (
+          <span aria-hidden className="text-warning-text flex items-center gap-1 text-xs font-medium">
+            <CircleArrowUp className="size-3.5 shrink-0" />
+            {t("layout.version.update_available")}
+          </span>
+        )}
       </span>
-      {status.update && <CircleArrowUp className="text-warning size-4 shrink-0" />}
     </Link>
   );
 }
@@ -239,19 +246,21 @@ function Now() {
   return (
     <>
       {live.maintenance && <MaintenanceNow live={live.maintenance} />}
-      <Link
-        to="/overview"
-        className="hover:bg-sidebar-accent/60 grid grid-cols-[1fr_auto] gap-x-2 gap-y-0.5 rounded-md px-2 py-1.5 text-xs"
-      >
-        <span className="text-muted-foreground flex items-center gap-1.5">
-          <span className={cn("size-2 rounded-full", reads > 0 ? "bg-success" : "bg-muted-foreground/50")} />
-          {t("layout.now.files_open", { count: reads })}
+      {/* A value that does not fit beside its label moves under it whole, so no phrase breaks. */}
+      <Link to="/overview" className="hover:bg-sidebar-accent/60 block space-y-0.5 rounded-md px-2 py-1.5 text-xs">
+        <span className="flex flex-wrap items-baseline gap-x-2">
+          <span className="text-muted-foreground flex items-center gap-1.5 whitespace-nowrap">
+            <span className={cn("size-2 shrink-0 rounded-full", reads > 0 ? "bg-success" : "bg-muted-foreground/50")} />
+            {t("layout.now.files_open", { count: reads })}
+          </span>
+          <span className="ml-auto whitespace-nowrap tabular-nums">{rate(live.read_bps)}</span>
         </span>
-        <span className="text-right tabular-nums">{rate(live.read_bps)}</span>
-        <span className="text-muted-foreground pl-3">{t("layout.now.connections")}</span>
-        <span className="text-right tabular-nums">
-          {num(busy)} / {num(max)}
-          {warm > 0 && <span className="text-muted-foreground"> · {t("layout.now.warm", { count: warm })}</span>}
+        <span className="flex flex-wrap items-baseline gap-x-2">
+          <span className="text-muted-foreground pl-3 whitespace-nowrap">{t("layout.now.connections")}</span>
+          <span className="ml-auto whitespace-nowrap tabular-nums">
+            {num(busy)} / {num(max)}
+            {warm > 0 && <span className="text-muted-foreground"> · {t("layout.now.warm", { count: warm })}</span>}
+          </span>
         </span>
       </Link>
     </>
@@ -261,8 +270,29 @@ function Now() {
 function Account() {
   const { t, i18n } = useTranslation();
   const client = useQueryClient();
-  const user = useAuth().data?.user;
-  const name = user ?? t("layout.account.auth_off");
+  const auth = useAuth();
+  const user = auth.data?.user;
+  // Without a user, this client needs no sign-in: either sign-in is off, or `local` mode exempts this network.
+  // The auth status does not say which, so the label reads the saved mode.
+  const mode = useQuery({
+    queryKey: ["settings"],
+    queryFn: () => body(api.GET("/api/v1/settings")),
+    enabled: auth.isSuccess && user == null,
+  }).data?.settings.auth.mode;
+  const name =
+    user ??
+    (mode === "disabled"
+      ? t("layout.account.auth_off")
+      : mode === "local"
+        ? t("layout.account.local_no_sign_in")
+        : t("layout.account.no_sign_in"));
+  const menuName = user
+    ? t("layout.account.menu", { name: user })
+    : mode === "disabled"
+      ? t("layout.account.menu_auth_off")
+      : mode === "local"
+        ? t("layout.account.menu_local_no_sign_in")
+        : t("layout.account.menu_no_sign_in");
   // A language name is not a message: each language is named in its own language. While the UI follows the browser,
   // name the language shown: a catalog that failed to load leaves English.
   const browserTag = storedLanguage() ? browserLanguage() : (i18n.resolvedLanguage ?? "en");
@@ -278,8 +308,8 @@ function Account() {
         <button
           type="button"
           // The visible name alone ("Authentication off") does not say the theme and language are in here.
-          // A user name is not a message, so it may go into one; "Authentication off" gets a whole message.
-          aria-label={user ? t("layout.account.menu", { name: user }) : t("layout.account.menu_auth_off")}
+          // A user name is not a message, so it may go into one; each sign-in state gets a whole message.
+          aria-label={menuName}
           className="hover:bg-sidebar-accent/60 aria-expanded:bg-sidebar-accent/60 flex h-8 w-full items-center gap-2 rounded-md px-2 font-medium transition-colors"
         >
           <span
@@ -452,13 +482,27 @@ export function Layout() {
   const [openAt, setOpenAt] = useState<string>();
   const open = openAt === location.key;
   const menuLabel = open ? t("layout.menu.close") : t("layout.menu.open");
+  const menuButton = useRef<HTMLButtonElement>(null);
   useLiveUpdates();
+  // Escape closes the menu and returns focus to its button. A menu or tooltip open inside it closes first: Radix
+  // marks the Escape it handled as default-prevented.
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      setOpenAt(undefined);
+      menuButton.current?.focus();
+    };
+    document.addEventListener("keydown", close);
+    return () => document.removeEventListener("keydown", close);
+  }, [open]);
 
   return (
     <div className="flex min-h-screen">
       <a
         href="#main"
-        className="bg-background focus-visible:ring-ring/50 sr-only z-50 rounded-md border px-3 py-2 text-sm font-medium focus-visible:not-sr-only focus-visible:fixed focus-visible:top-2 focus-visible:left-2 focus-visible:ring-3"
+        // `not-sr-only` resets the padding, so the focused state sets it again. The focus outline is the base one.
+        className="bg-background sr-only z-50 rounded-md border px-3 py-2 text-sm font-medium focus-visible:not-sr-only focus-visible:fixed focus-visible:top-2 focus-visible:left-2 focus-visible:px-3 focus-visible:py-2"
       >
         {t("layout.skip_to_content")}
       </a>
@@ -477,9 +521,12 @@ export function Layout() {
             <Brand />
             <Tooltip>
               <TooltipTrigger asChild>
+                {/* 36px, with a 44px hit area for touch. */}
                 <Button
+                  ref={menuButton}
                   variant="ghost"
-                  size="icon-sm"
+                  size="icon-lg"
+                  className="relative -mr-1 after:absolute after:-inset-1"
                   aria-label={menuLabel}
                   aria-expanded={open}
                   aria-controls="menu"

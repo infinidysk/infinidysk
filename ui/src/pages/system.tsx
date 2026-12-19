@@ -1,10 +1,10 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Archive, Cpu, Database, Download, ExternalLink, HardDrive, Info, Loader2, MemoryStick, Search, Tag, type LucideIcon } from "lucide-react";
-import { Fragment, useDeferredValue, useEffect, useState, type ReactNode } from "react";
+import { type CSSProperties, Fragment, useDeferredValue, useEffect, useState, type ReactNode } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { Link, useSearchParams } from "react-router";
 import { api, body, HttpError, type Schemas } from "../api/client";
-import { ago, buildChannel, bytes, fixed, stamp, time } from "../format";
+import { ago, buildChannel, bytes, clock, fixed, stamp } from "../format";
 import type { MessageKey } from "../i18n";
 import { jobTitles } from "../maintenance";
 import { cn } from "@/lib/utils";
@@ -174,7 +174,7 @@ function SupportPack() {
         parseAs: "blob",
       });
       if (!response.ok || !data) {
-        throw new HttpError(response.status, (error as { error?: string } | undefined)?.error ?? response.statusText);
+        throw new HttpError(response.status, (error as { error?: string } | undefined)?.error ?? response.statusText, undefined, true);
       }
       const name = /filename="([^"]+)"/.exec(response.headers.get("Content-Disposition") ?? "")?.[1];
       const a = document.createElement("a");
@@ -606,6 +606,10 @@ function Logs() {
   const shown = (logs.data ?? [])
     .filter((e) => !search || `${e.message} ${e.fields} ${e.target}`.toLowerCase().includes(search))
     .reverse();
+  const rows = shown.slice(0, limit);
+  // Timestamps differ in length ("2:11:25 PM", "12:58:47 PM"). The list is monospace, so the longest one in
+  // characters sets one width for all, and the level and message columns line up.
+  const stampWidth = `${Math.max(0, ...rows.map((e) => stamp(e.time).length))}ch`;
 
   return (
     <section>
@@ -670,11 +674,15 @@ function Logs() {
       ) : (
         <>
         <ul className="bg-card divide-y rounded-lg border font-mono text-xs">
-          {shown.slice(0, limit).map((e, i) => (
+          {rows.map((e, i) => (
             <Fragment key={`${e.time}-${i}`}>
               <li className="hover:bg-muted/40 flex flex-wrap gap-x-3 px-3 py-1.5 sm:flex-nowrap">
-                <time className="text-muted-foreground shrink-0 tabular-nums" title={stamp(e.time)}>
-                  <span className="sm:hidden">{time(e.time)}</span>
+                <time
+                  className="text-muted-foreground shrink-0 tabular-nums sm:min-w-(--stamp)"
+                  style={{ "--stamp": stampWidth } as CSSProperties}
+                  title={stamp(e.time)}
+                >
+                  <span className="sm:hidden">{clock(e.time)}</span>
                   <span className="hidden sm:inline">{stamp(e.time)}</span>
                 </time>
                 <span className={cn("w-10 shrink-0 uppercase", tone[e.level])}>{e.level}</span>

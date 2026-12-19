@@ -69,6 +69,8 @@ export function ProviderSheet({
   const [superseded, setSuperseded] = useState<string | null>(null);
   // A new provider starts with nothing picked, so the catalog comes before a custom server.
   const [picked, setPicked] = useState(existing);
+  // Submitted with nothing picked. The error goes on the visible Provider control, not the hidden native select.
+  const [unpicked, setUnpicked] = useState(false);
   const settings = useSettings().data;
   const proxied = !!settings?.settings.network.provider_proxy.enabled;
   const revision = settings?.revision;
@@ -79,6 +81,7 @@ export function ProviderSheet({
     setBlocked(null);
     setSuperseded(null);
     setPicked(existing);
+    setUnpicked(false);
     reset();
   }, [provider, existing, reset]);
 
@@ -98,6 +101,11 @@ export function ProviderSheet({
 
   const submit = () => {
     if (!draft || !revision) return;
+    if (!picked) {
+      setUnpicked(true);
+      document.getElementById("profile")?.focus();
+      return;
+    }
     const changed = isNew || !provider || loginOf(draft) !== loginOf(provider);
     const verified = current?.isSuccess && !current.data.error;
     setSuperseded(null);
@@ -154,9 +162,13 @@ export function ProviderSheet({
       {draft && (
         <>
           <FieldGroup title={t("providers.sheet.group.server")}>
-            <Field id="profile" label={t("providers.sheet.profile")} layout="horizontal">
+            <Field
+              id="profile"
+              label={t("providers.sheet.profile")}
+              layout="horizontal"
+              error={unpicked && !picked ? <span role="alert">{t("providers.sheet.profile_required")}</span> : undefined}
+            >
               <Select
-                required
                 value={picked ? (draft.profile ?? CUSTOM) : ""}
                 onValueChange={(value) => {
                   const next = catalog.profiles.find((p) => p.id === value);
@@ -191,7 +203,7 @@ export function ProviderSheet({
                     type="button"
                     variant="link"
                     size="sm"
-                    className="h-auto p-0 text-xs"
+                    className="relative h-auto p-0 text-xs after:absolute after:inset-x-0 after:-inset-y-1.5"
                     onClick={() => set({ profile: null, backbone: backbone ?? null })}
                   >
                     {t("providers.sheet.use_custom")}
@@ -299,6 +311,7 @@ export function ProviderSheet({
                 type="button"
                 variant="outline"
                 disabled={check.isPending || !draft.hostname || !revision}
+                aria-describedby={!draft.hostname ? "provider-test-needs" : undefined}
                 onClick={() => {
                   setBlocked(null);
                   if (revision) check.mutate({ provider: draft, revision });
@@ -307,16 +320,24 @@ export function ProviderSheet({
                 {check.isPending ? <Loader2 className="animate-spin" /> : <PlugZap />}
                 {t("common.test_connection")}
               </Button>
-              {current && !current.isPending && !showBlocked &&
-                (failed ? (
-                  <p lang="en" className="text-destructive flex items-start gap-2">
-                    <CircleAlert className="mt-0.5 size-4 shrink-0" />
-                    {failed}
-                  </p>
-                ) : (
+              {/* Always mounted, so screen readers announce a result that appears in it. */}
+              <span role="status">
+                {current && !current.isPending && !showBlocked && !failed && (
                   <Status tone="success">{t("providers.sheet.logged_in")}</Status>
-                ))}
+                )}
+              </span>
+              {current && !current.isPending && !showBlocked && failed && (
+                <p role="alert" lang="en" className="text-destructive flex min-w-0 items-start gap-2 break-words">
+                  <CircleAlert className="mt-0.5 size-4 shrink-0" />
+                  {failed}
+                </p>
+              )}
             </div>
+            {!draft.hostname && (
+              <p id="provider-test-needs" className="text-muted-foreground text-xs">
+                {t("providers.sheet.test_needs_server")}
+              </p>
+            )}
             {proxied && <p className="text-muted-foreground text-xs">{t("providers.sheet.test_proxied")}</p>}
           </FieldGroup>
 

@@ -1,7 +1,7 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Activity, Copy, Download, ExternalLink, FileDown, RotateCcw } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useTranslation } from "react-i18next";
+import { Trans, useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
 import { bytes, fixed, num, rate, seconds, time, timecode } from "../format";
@@ -51,6 +51,47 @@ export async function download(path: string, name: string) {
 }
 
 type Note = { at: number; text: string };
+
+/** Why the stream request failed: the HTTP status and the server's text, or no answer at all. */
+type StreamFailure = { status: number; detail: string } | { status: null };
+
+/** How long the probe waits for the server before it counts as no answer. */
+const PROBE_TIMEOUT_MS = 10_000;
+
+/**
+ * Asks for the first byte of `url`. Browsers report a failed request as an unsupported source, so this tells an HTTP
+ * error apart from a format the browser cannot play. `null` means the request works. Rejects once `signal` aborts.
+ */
+async function probeStream(url: string, signal: AbortSignal): Promise<StreamFailure | null> {
+  const timed = AbortSignal.any([signal, AbortSignal.timeout(PROBE_TIMEOUT_MS)]);
+  let res: Response;
+  try {
+    res = await fetch(url, { headers: { Range: "bytes=0-0" }, cache: "no-store", signal: timed });
+  } catch (e) {
+    if (signal.aborted) throw e;
+    // A network error or the timeout.
+    return { status: null };
+  }
+  if (res.ok) {
+    void res.body?.cancel();
+    return null;
+  }
+  // A reverse proxy may answer with an HTML page, which is no message to show. The API answers `{"error": "…"}`.
+  const type = res.headers.get("content-type") ?? "";
+  const raw = type.includes("html") ? "" : (await res.text().catch(() => "")).trim();
+  signal.throwIfAborted();
+  let text = raw;
+  if (type.includes("json")) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      const error = parsed && typeof parsed === "object" && "error" in parsed ? parsed.error : undefined;
+      if (typeof error === "string") text = error;
+    } catch {
+      // Not JSON after all; show it as text.
+    }
+  }
+  return { status: res.status, detail: text.length > 300 ? `${text.slice(0, 300)}…` : text };
+}
 
 /** Browser-side playback counters, kept in a ref and copied out once a second. */
 type Stats = {
@@ -198,7 +239,10 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
   const [snap, setSnap] = useState<Snapshot | null>(null);
   const [unsupported, setUnsupported] = useState<string | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
+  const [streamFailure, setStreamFailure] = useState<StreamFailure | null>(null);
   const [diagnostics, setDiagnostics] = useState(false);
+  /** The stream probe after a source error. A reload or a new source makes its answer stale, so both abort it. */
+  const probing = useRef<AbortController | null>(null);
 
   const note = useCallback((text: string) => {
     stats.current.errors = [...stats.current.errors.slice(-19), { at: Date.now(), text }];
@@ -218,6 +262,9 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
         return;
       }
       if (!force) s.recoveries++;
+      probing.current?.abort();
+      // A new attempt: a failure the last probe recorded no longer describes it.
+      setStreamFailure(null);
       note(`${force ? "reload" : "recovery"}: ${why}`);
       const resume = s.lastGoodTime;
       s.stallStartedAt = null;
@@ -240,9 +287,12 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
     if (!el || !src) return;
     const s = stats.current;
     const now = () => performance.now();
+    const direct = link.data;
     const handlers: Record<string, () => void> = {
       canplay: () => {
         if (s.startupMs == null) s.startupMs = now() - s.startedAt;
+        // The stream answers now, so an earlier failed probe must not cover the player.
+        setStreamFailure(null);
       },
       loadedmetadata: () => {
         if (!audio && el.videoWidth === 0 && el.videoHeight === 0)
@@ -279,7 +329,26 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
         const message = err?.message || t("player.media_error", { code: err?.code ?? "?" });
         note(raw);
         if (err?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED && s.startupMs == null) {
-          setUnsupported(t("player.unsupported_format", { message }));
+          // A failed request reads the same as an unsupported format, so ask the server before blaming the format.
+          const unsupported = () => setUnsupported(t("player.unsupported_format", { message }));
+          if (!direct) unsupported();
+          else {
+            probing.current?.abort();
+            const probe = new AbortController();
+            probing.current = probe;
+            probeStream(direct, probe.signal).then(
+              (failure) => {
+                // A reload, a closed player or playback that started since makes this answer stale.
+                if (probe.signal.aborted || s.startupMs != null || !el.error) return;
+                if (!failure) unsupported();
+                else {
+                  note(failure.status == null ? "stream request: no answer" : `stream request: HTTP ${failure.status}`);
+                  setStreamFailure(failure);
+                }
+              },
+              () => undefined,
+            );
+          }
         } else if (err?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED || err?.code === MediaError.MEDIA_ERR_DECODE) {
           setFailed(t("player.decode_stopped", { message }));
         } else {
@@ -298,13 +367,14 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
     return () => {
       for (const [name, fn] of Object.entries(handlers)) el.removeEventListener(name, fn);
       window.clearInterval(tick);
+      probing.current?.abort();
     };
-  }, [src, audio, recover, note, t]);
+  }, [src, link.data, audio, recover, note, t]);
 
   const name = entry.name;
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-h-[92vh] grid-cols-[minmax(0,1fr)] overflow-y-auto sm:max-w-5xl">
+      <DialogContent className="max-h-[92vh] overflow-y-auto sm:max-w-5xl">
         <DialogHeader>
           <DialogTitle className="truncate pr-6" title={name}>
             {name}
@@ -331,11 +401,30 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
                 className="aspect-video max-h-[calc(92vh-12rem)] w-full rounded-md bg-black"
               />
             )}
-            {(unsupported || failed || silent) && (
-              <div className="border-warning/40 bg-warning/10 rounded-md border px-3 py-2">
-                <p>{unsupported ?? failed ?? silent}</p>
-                <p className="text-muted-foreground mt-0.5 text-xs">{t("player.fallback")}</p>
+            {streamFailure ? (
+              <div role="alert" className="border-warning/40 bg-warning/10 rounded-md border px-3 py-2">
+                <p className="break-words">
+                  {streamFailure.status == null ? (
+                    t("player.stream_unreachable")
+                  ) : streamFailure.detail ? (
+                    <Trans
+                      i18nKey="player.stream_failed_detail"
+                      values={{ status: streamFailure.status, detail: streamFailure.detail }}
+                      components={{ server: <span lang="en" className="font-mono text-xs" /> }}
+                    />
+                  ) : (
+                    t("player.stream_failed", { status: streamFailure.status })
+                  )}
+                </p>
+                <p className="text-muted-foreground mt-0.5 text-xs">{t("player.stream_failed_hint")}</p>
               </div>
+            ) : (
+              (unsupported || failed || silent) && (
+                <div className="border-warning/40 bg-warning/10 rounded-md border px-3 py-2">
+                  <p>{unsupported ?? failed ?? silent}</p>
+                  <p className="text-muted-foreground mt-0.5 text-xs">{t("player.fallback")}</p>
+                </div>
+              )
             )}
             <div className="flex flex-wrap items-center gap-2">
               <Button variant={diagnostics ? "secondary" : "outline"} size="sm" onClick={() => setDiagnostics((d) => !d)}>

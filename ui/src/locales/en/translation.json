@@ -177,6 +177,7 @@
     "check": {
       "checked": "Checked {{time}}",
       "failed": "Check failed",
+      "failed_reason": "The check failed: <reason>{{reason}}</reason>",
       "incomplete": "Incomplete",
       "incomplete_tip": "The file is shorter than its header says.",
       "newer": "Newer version",
@@ -237,13 +238,35 @@
       "repairs_over_one": "{{count, number}} repair files · {{size}}, more than the normal {{quota}}",
       "repairs_over_other": "{{count, number}} repair files · {{size}}, more than the normal {{quota}}",
       "size": "Size",
-      "title": "Saved backups"
+      "title": "Saved backups",
+      "upload_hint": "Upload backup takes a .sqlite file from a backup download. It shows up in this list, and restore checks it first."
     },
     "not_applied": "infinidysk restarted, but the restore was not applied. Check the logs.",
     "note": {
       "label": "Note",
       "save": "Save note",
       "title": "Edit note"
+    },
+    "postgres": {
+      "backup": {
+        "bucket": "When repairs use a storage bucket, also keep the bucket objects the dump references and access to that bucket.",
+        "dump": "Take a database dump with <code>{{tool}}</code>.",
+        "repairs": "Copy the repair directory in your config folder (<code>{{path}}</code> by default).",
+        "start": "Start infinidysk again.",
+        "stop": "Stop infinidysk."
+      },
+      "backup_title": "Back up",
+      "intro": "Built-in backup and restore supports SQLite only. Keep the database dump and the repair directory together, as a matched pair.",
+      "note": "A dump alone cannot recover the repair bytes. Startup flags missing repairs for recheck.",
+      "restore": {
+        "check": "Check that the import finished without errors.",
+        "load": "Load the dump into a new, empty database.",
+        "place": "Put that database and the matching repair directory back in place.",
+        "start": "Start infinidysk again.",
+        "stop": "Stop infinidysk."
+      },
+      "restore_title": "Restore",
+      "title": "Back up PostgreSQL by hand"
     },
     "restore": {
       "confirm": "Restore",
@@ -292,8 +315,7 @@
       "failed_unreachable": "Uploading {{name}} failed: The upload did not reach infinidysk.",
       "file": "Backup file",
       "hint": "A reverse proxy may limit upload size. You can also copy the file into the backup folder; it then shows up in this list.",
-      "progress": "Uploading {{name}}",
-      "tip": "A .sqlite file from a backup download. It shows up in the list; restore checks it first."
+      "progress": "Uploading {{name}}"
     },
     "wait": {
       "reload": "infinidysk restarts when it is ready; this page reloads its data then.",
@@ -345,6 +367,7 @@
   },
   "database": {
     "cancel": {
+      "button": "Cancel the move",
       "confirm": "Cancel the move",
       "message": "infinidysk stops copying and empties the PostgreSQL database again. It keeps running on SQLite.",
       "pending": "Cancelling…",
@@ -368,7 +391,6 @@
       "synced": "Last synced",
       "target": "To <target>{{target}}</target>"
     },
-    "not_now": "Not now",
     "rollback": {
       "delete": "Delete SQLite copy",
       "deleted": "SQLite copy deleted",
@@ -392,9 +414,11 @@
       "title": "Switch to PostgreSQL?"
     },
     "url": {
+      "hide": "Hide URL",
       "hint": "postgres://user:password@host:5432/database. Use a new, empty database. Add ?sslmode=require for a server on another machine. Percent-encode special characters in the password.",
       "label": "PostgreSQL URL",
       "ready": "Ready",
+      "reveal": "Show URL",
       "test": "Test connection"
     }
   },
@@ -490,6 +514,8 @@
       "repair_none": "None"
     },
     "list": {
+      "matching_one": "{{count, number}} match",
+      "matching_other": "{{count, number}} matches",
       "no_match": "No files match “{{term}}” with these filters.",
       "no_match_filters": "No files match these filters.",
       "showing_one": "{{count, number}} matching · showing {{first, number}}–{{last, number}}",
@@ -624,6 +650,7 @@
       "repair_on": "Re-check starts the check and repair again. Try another replacement queues a request to the Arr for a different release.",
       "replace": "Try another replacement",
       "replace_off": "Automatic repair is off, so replacements are not offered.",
+      "replace_off_about": "Why replacements are off",
       "requested_check": "Re-check requested {{time}}",
       "requested_replacement": "Replacement requested {{time}}",
       "select_all_failed": "Could not select every file: <error>{{error}}</error>",
@@ -818,8 +845,12 @@
   "layout": {
     "account": {
       "auth_off": "Authentication off",
+      "local_no_sign_in": "No sign-in on LAN",
       "menu": "{{name}}, theme and language",
       "menu_auth_off": "Authentication off, theme and language",
+      "menu_local_no_sign_in": "No sign-in on LAN, theme and language",
+      "menu_no_sign_in": "No sign-in needed, theme and language",
+      "no_sign_in": "No sign-in needed",
       "sign_out": "Sign out"
     },
     "count": {
@@ -879,7 +910,8 @@
       "link": "infinidysk {{version}}. System",
       "link_channel": "infinidysk {{channel}} build {{version}}. System",
       "link_channel_update": "infinidysk {{channel}} build {{version}}. System. Update available",
-      "link_update": "infinidysk {{version}}. System. Update available"
+      "link_update": "infinidysk {{version}}. System. Update available",
+      "update_available": "Update available"
     }
   },
   "library": {
@@ -909,34 +941,48 @@
       "title": "Library conversion",
       "waiting": "Waiting for a rescan"
     },
+    "imported": {
+      "description": "Links in the format of the tool you imported from still play while infinidysk rewrites your library. Each kind stops on its own.",
+      "heading": "Imported links still accepted",
+      "paths": {
+        "plain_one": "Used {{count, number}} time. {{rewritten, number}} rewritten in the library. Stops 7 days after a clean library scan or the last use, whichever comes later.",
+        "plain_other": "Used {{count, number}} times. {{rewritten, number}} rewritten in the library. Stops 7 days after a clean library scan or the last use, whichever comes later.",
+        "stops_on_one": "Used {{count, number}} time. {{rewritten, number}} rewritten in the library. Stops on {{day}} unless used again.",
+        "stops_on_other": "Used {{count, number}} times. {{rewritten, number}} rewritten in the library. Stops on {{day}} unless used again.",
+        "used_one": "Used {{count, number}} time, last {{last}}. {{rewritten, number}} rewritten in the library. Stops 7 days after a clean library scan or the last use, whichever comes later.",
+        "used_other": "Used {{count, number}} times, last {{last}}. {{rewritten, number}} rewritten in the library. Stops 7 days after a clean library scan or the last use, whichever comes later.",
+        "used_stops_on_one": "Used {{count, number}} time, last {{last}}. {{rewritten, number}} rewritten in the library. Stops on {{day}} unless used again.",
+        "used_stops_on_other": "Used {{count, number}} times, last {{last}}. {{rewritten, number}} rewritten in the library. Stops on {{day}} unless used again."
+      },
+      "stop_altmount_paths": "Play a migrated item first to verify playback. altmount symlinks that were not rewritten stop playing right away. Once both altmount options stop, you can no longer rewrite your library links back to altmount.",
+      "stop_strm": "Play a migrated item first to verify playback. {{source}} STRM files that were not rewritten stop playing right away, and you can no longer rewrite STRM files back to {{source}}.",
+      "strm": {
+        "plain_one": "Used {{count, number}} time. {{rewritten, number}} rewritten in the library. Stops 7 days after a full sweep finds none left.",
+        "plain_other": "Used {{count, number}} times. {{rewritten, number}} rewritten in the library. Stops 7 days after a full sweep finds none left.",
+        "stops_on_one": "Used {{count, number}} time. {{rewritten, number}} rewritten in the library. Stops on {{day}} unless used again.",
+        "stops_on_other": "Used {{count, number}} times. {{rewritten, number}} rewritten in the library. Stops on {{day}} unless used again.",
+        "used_one": "Used {{count, number}} time, last {{last}}. {{rewritten, number}} rewritten in the library. Stops 7 days after a full sweep finds none left.",
+        "used_other": "Used {{count, number}} times, last {{last}}. {{rewritten, number}} rewritten in the library. Stops 7 days after a full sweep finds none left.",
+        "used_stops_on_one": "Used {{count, number}} time, last {{last}}. {{rewritten, number}} rewritten in the library. Stops on {{day}} unless used again.",
+        "used_stops_on_other": "Used {{count, number}} times, last {{last}}. {{rewritten, number}} rewritten in the library. Stops on {{day}} unless used again."
+      },
+      "title": {
+        "altmount_paths": "altmount symlinks",
+        "altmount_strm": "altmount STRM links",
+        "decypharr_paths": "Decypharr symlinks",
+        "decypharr_strm": "Decypharr STRM links"
+      }
+    },
     "imported_paths": {
-      "plain_one": "{{source}} symlinks are still accepted. Used {{count, number}} time. {{rewritten, number}} rewritten in the library. They stop 7 days after a clean library scan or the last use, whichever comes later.",
-      "plain_other": "{{source}} symlinks are still accepted. Used {{count, number}} times. {{rewritten, number}} rewritten in the library. They stop 7 days after a clean library scan or the last use, whichever comes later.",
-      "stop_altmount": "Play a migrated item first to verify playback. altmount symlinks that were not rewritten stop playing right away, and reverse rollback ends once both altmount options stop.",
       "stop_confirm": "Stop accepting",
       "stop_decypharr": "Verify playback first. Any remaining Decypharr symlinks will stop working, and you will lose the option to roll back the rewritten links.",
       "stop_label": "Stop accepting now",
-      "stop_title": "Stop accepting {{source}} symlinks?",
-      "stops_on_one": "{{source}} symlinks are still accepted. Used {{count, number}} time. {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
-      "stops_on_other": "{{source}} symlinks are still accepted. Used {{count, number}} times. {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
-      "used_one": "{{source}} symlinks are still accepted. Used {{count, number}} time, last {{last}}. {{rewritten, number}} rewritten in the library. They stop 7 days after a clean library scan or the last use, whichever comes later.",
-      "used_other": "{{source}} symlinks are still accepted. Used {{count, number}} times, last {{last}}. {{rewritten, number}} rewritten in the library. They stop 7 days after a clean library scan or the last use, whichever comes later.",
-      "used_stops_on_one": "{{source}} symlinks are still accepted. Used {{count, number}} time, last {{last}}. {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
-      "used_stops_on_other": "{{source}} symlinks are still accepted. Used {{count, number}} times, last {{last}}. {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again."
+      "stop_title": "Stop accepting {{source}} symlinks?"
     },
     "imported_strm": {
-      "plain_one": "{{source}} STRM links still play. {{count, number}} use. {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
-      "plain_other": "{{source}} STRM links still play. {{count, number}} uses. {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
       "stop_confirm": "Stop accepting",
       "stop_label": "Stop accepting now",
-      "stop_message": "Play a migrated item first to verify playback. {{source}} STRM files that were not rewritten stop playing right away, and STRM rollback ends.",
-      "stop_title": "Stop accepting {{source}} STRM links?",
-      "stops_on_one": "{{source}} STRM links still play. {{count, number}} use. {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
-      "stops_on_other": "{{source}} STRM links still play. {{count, number}} uses. {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
-      "used_one": "{{source}} STRM links still play. {{count, number}} use, last {{last}}. {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
-      "used_other": "{{source}} STRM links still play. {{count, number}} uses, last {{last}}. {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
-      "used_stops_on_one": "{{source}} STRM links still play. {{count, number}} use, last {{last}}. {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
-      "used_stops_on_other": "{{source}} STRM links still play. {{count, number}} uses, last {{last}}. {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again."
+      "stop_title": "Stop accepting {{source}} STRM links?"
     },
     "key": {
       "revoke_confirm": "Revoke",
@@ -1053,73 +1099,133 @@
       "title": "Delete unlinked files now?",
       "word": "delete"
     },
+    "delete_unread": {
+      "confirm": "Delete unread downloads",
+      "title": "Delete unread downloads now?",
+      "word": "delete"
+    },
     "job": {
-      "another_running": "Another job is running",
       "downloads": "Downloads",
       "dry_run": "Dry run",
       "dry_run_badge": "Dry run",
       "dry_run_step": "Dry run: <step>{{step}}</step>",
       "files": "Files",
+      "how_it_works": "How it works",
       "logs": "Logs",
       "not_run": "Not run since the last restart.",
       "review": "Review",
       "run_now": "Run now",
-      "save_first": "Save these settings first",
-      "save_first_to_run": "Save these settings first to run it."
+      "save_first_to_run": "Save these settings first to run it.",
+      "waits_for_other": "Another job is running. Run now and Dry run wait until it finishes."
     },
     "jobs": {
       "backup_database": {
         "about": "About Back up database",
         "blurb": "Writes a copy of the library database to the backup folder and keeps the newest copies.",
         "confirm": "Writes a copy about the size of the database’s used space plus any stored repair bytes. Imports and playback keep running.",
-        "details": "Copies the SQLite library database (settings, logins, downloads, history and file details) and verified repair bytes while infinidysk keeps running. Each copy is checked and gets a SHA-256 checksum. After a good copy, the oldest scheduled and manual backups beyond Copies to keep are deleted; pinned, uploaded and added backups stay. It stops without deleting anything if the backup folder lacks room for the copy plus a reserve. It runs first in the window, before the jobs that delete. Built-in backup and restore supports SQLite only. For PostgreSQL, stop infinidysk, take a database dump with pg_dump and copy the repair directory in your config folder (/config/repairs by default) as a matched pair. To restore, load the dump into a new, empty database, check that the import finished without errors, then put that database and the matching repair directory back in place before restarting infinidysk. When repairs use a storage bucket, also keep the bucket objects the dump references and access to that bucket. A dump alone cannot recover the repair bytes. Startup flags missing repairs for recheck.",
+        "how": "How it works: Back up database",
+        "rules": {
+          "checksum": "Each copy is checked and gets a SHA-256 checksum.",
+          "order": "It runs first in the window, before the jobs that delete.",
+          "postgres": "Built-in backup and restore supports SQLite only. With PostgreSQL, this page lists the steps to back up and restore by hand.",
+          "prune": "After a good copy, the oldest scheduled and manual backups beyond Copies to keep are deleted; pinned, uploaded and added backups stay.",
+          "room": "It stops without deleting anything if the backup folder lacks room for the copy plus a reserve.",
+          "what": "Copies the SQLite library database (settings, logins, downloads, history and file details) and verified repair bytes while infinidysk keeps running."
+        },
         "run_now": "Back up database now?",
         "schedule": "Run daily: Back up the database",
-        "title": "Back up database"
+        "title": "Back up database",
+        "why": "It runs before the jobs that delete, so a fresh copy exists if you need to undo their work."
       },
       "compact_database": {
         "about": "About Compact database",
         "blurb": "Gives space the database no longer uses back to the disk.",
         "confirm": "Imports and other writes wait until it finishes, which can take a minute on a large database.",
+        "how": "How it works: Compact database",
+        "rules": {
+          "postgres": "A PostgreSQL database is skipped; PostgreSQL reclaims space itself.",
+          "scope": "It covers the library database and the metrics store, and skips a file when its disk lacks room for twice its size or the temp folder lacks room for its size.",
+          "threshold": "Runs in every window once at least 25% and 100 MB of a database file can be reclaimed; Run now reclaims any amount.",
+          "waits": "It waits while imports run, and writes wait while it runs."
+        },
         "run_now": "Compact database now?",
         "schedule": "Run daily: Compact the database",
-        "tip": "Runs in every window once at least 25% and 100 MB of a database file can be reclaimed; Run now reclaims any amount. It covers the library database and the metrics store, and skips a file when its disk lacks room for twice its size or the temp folder lacks room for its size. It waits while imports run, and writes wait while it runs. A PostgreSQL database is skipped; PostgreSQL reclaims space itself.",
-        "title": "Compact database"
+        "title": "Compact database",
+        "why": "A database file keeps the space of deleted data until it is compacted."
       },
       "fetch_recovery_data": {
         "about": "About Fetch recovery data",
         "blurb": "Downloads extra PAR2 recovery data from Usenet and keeps it in your repair bucket for later repairs. It repairs nothing itself.",
         "confirm": "Downloads PAR2 recovery data from your Usenet providers into your repair bucket until the budget runs out. Imports, playback and repairs go first. Cancel stops it, and what it already saved stays.",
+        "how": "How it works: Fetch recovery data",
+        "rules": {
+          "budget": "A run stops at its download budget, on Cancel or at the window end, and keeps what it saved. NZB discovery and retries count toward the budget, so provider downloads can exceed the estimate.",
+          "dry_run": "A dry run reads only the local catalog and downloads nothing.",
+          "experiment": "An experiment. It needs PAR2 repair, a tested repair bucket, Save recovery data and a download budget.",
+          "keeps": "For each PAR2 set it keeps a verified set index and up to 16 recovery packets, so a later repair still has recovery data after the posted PAR2 files expire.",
+          "limits": "Saved packets can help with scattered damage later, but they cannot bring back a whole expired post or guarantee that a file stays repairable.",
+          "order": "It visits new imports first, then continues through older ones where the last run stopped.",
+          "skips": "It skips sets that are ambiguous, incomplete or too large, and sets without slice checksums; a skipped source is not a failed import."
+        },
         "run_now": "Fetch recovery data now?",
         "schedule": "Run daily: Fetch recovery data",
-        "tip": "An experiment. It needs PAR2 repair, a tested repair bucket, Save recovery data and a download budget. For each PAR2 set it keeps a verified set index and up to 16 recovery packets, so a later repair still has recovery data after the posted PAR2 files expire. It visits new imports first, then continues through older ones where the last run stopped. It skips sets that are ambiguous, incomplete or too large, and sets without slice checksums; a skipped source is not a failed import. A run stops at its download budget, on Cancel or at the window end, and keeps what it saved. NZB discovery and retries count toward the budget, so provider downloads can exceed the estimate. Saved packets can help with scattered damage later, but they cannot bring back a whole expired post or guarantee that a file stays repairable. A dry run reads only the local catalog and downloads nothing.",
-        "title": "Fetch recovery data"
+        "title": "Fetch recovery data",
+        "why": "Posted PAR2 files expire, so recovery data saved now can still help a later repair."
       },
       "remove_dead_links": {
         "about": "About Remove dead links",
         "blurb": "Removes library symlinks and STRM files whose file is gone, and has the Arr search again.",
         "confirm": "Dead links it finds are removed and the Arrs search for their media again. Run a dry run first to see the list.",
+        "how": "How it works: Remove dead links",
+        "rules": {
+          "limit": "Searches count toward the same limit health checks use; a link whose media was searched too often lately waits for a later run.",
+          "meaning": "A link is dead when the file it points to was deleted from infinidysk, for example by a health check.",
+          "review": "If more than 5% of links are dead, it waits for you to review the list.",
+          "search": "The job removes the link, then has each Sonarr or Radarr that lists it drop that file and search for its monitored episodes or movie.",
+          "stops": "It stops without changing anything if a library folder is unreadable or an Arr does not answer."
+        },
         "run_now": "Remove dead links now?",
         "schedule": "Run daily: Remove dead links",
-        "tip": "A link is dead when the file it points to was deleted from infinidysk, for example by a health check. The job removes the link, then has each Sonarr or Radarr that lists it drop that file and search for its monitored episodes or movie. Searches count toward the same limit health checks use; a link whose media was searched too often lately waits for a later run. It stops without changing anything if a library folder is unreadable or an Arr does not answer. If more than 5% of links are dead, it waits for you to review the list.",
-        "title": "Remove dead links"
+        "title": "Remove dead links",
+        "why": "A link to a deleted file plays nothing, so the job removes it and has the Arr search for the media again."
       },
       "remove_unlinked": {
         "about": "About Remove unlinked files",
         "blurb": "Deletes files that no symlink or STRM file in your library points to.",
         "confirm": "Files a run found unlinked at least 20 hours ago are deleted from infinidysk and cannot be brought back. Files found unlinked for the first time wait for a later run. Run a dry run first to see the list.",
+        "how": "How it works: Remove unlinked files",
+        "rules": {
+          "dry_run": "A dry run lists what would go without deleting or recording anything.",
+          "folder_removed": "After a library folder is removed, every file’s wait starts over.",
+          "meaning": "A file is unlinked when no symlink or STRM file in your library folders points to it and it is no longer in the download history. Files you only play from the mount or WebDAV count as unlinked.",
+          "review": "It waits for you to review the list when more than 90% of the files it checks are newly unlinked, when a library folder was removed from settings since the last run, or when more than 20 files are newly unlinked and they are more than 10% of the files the last run found linked. Confirming starts the 20-hour wait for those files.",
+          "stops": "The job stops without deleting if a library folder is empty or unreadable, or if an Arr root folder is outside your library folders.",
+          "two_runs": "A file goes only once two runs at least 20 hours apart both found it unlinked, so a library folder that is away for one run costs nothing."
+        },
         "schedule": "Run daily: Remove unlinked files",
-        "tip": "A file is unlinked when no symlink or STRM file in your library folders points to it and it is no longer in the download history. Files you only play from the mount or WebDAV count as unlinked. A file goes only once two runs at least 20 hours apart both found it unlinked, so a library folder that is away for one run costs nothing. A dry run lists what would go without deleting or recording anything. The job stops without deleting if a library folder is empty or unreadable, or if an Arr root folder is outside your library folders. It waits for you to review the list when more than 90% of the files it checks are newly unlinked, when a library folder was removed from settings since the last run, or when more than 20 files are newly unlinked and they are more than 10% of the files the last run found linked; confirming starts the 20-hour wait for those files. After a library folder is removed, every file’s wait starts over.",
-        "title": "Remove unlinked files"
+        "title": "Remove unlinked files",
+        "why": "Two runs at least 20 hours apart must both find a file unlinked, so a library folder that is away for one run costs nothing."
       },
       "remove_unread_downloads": {
         "about": "About Remove unread downloads",
-        "blurb": "Deletes eligible downloads once nobody played them for a while.",
-        "confirm": "Downloads nobody played in the window are deleted from infinidysk with their history and cannot be brought back. Run a dry run first to see the list.",
-        "run_now": "Remove unread downloads now?",
+        "blurb_days": "Deletes eligible downloads once nobody played them for the days set below.",
+        "confirm_period": "Downloads nobody played within the unread period are deleted from infinidysk with their history and cannot be brought back. Run a dry run first to see the list.",
+        "how": "How it works: Remove unread downloads",
+        "rules": {
+          "arr_folders": "In folders used by an enabled Arr, only downloads a streaming client added with the unread cleanup key from Settings › Download client qualify. If you list category folders, cleanup only checks those folders.",
+          "cap": "Each run removes at most 100 downloads, oldest first.",
+          "crash": "A play right before a crash may not be saved.",
+          "finish_time": "Once history is cleared, the download’s finish time is when its folder was made.",
+          "links_as_of": "Links count as of the last read of your library folders, just before the run removes anything, and Arr categories as of each Arr’s last check, so a link or category made after that does not keep a download.",
+          "play_counts": "A play counts when one open of a file reads 10 MB or 1% of the file, whichever is smaller. Play times are saved at most once a day per file, so a download stays at least a day longer than the setting.",
+          "played": "A download goes with its history once none of its files was played through FUSE or WebDAV for the days you set.",
+          "recording": "Play times are recorded from the first start of a version with this job, and again from scratch after a restore. Until a whole unread period is recorded, a run removes nothing and says when it can.",
+          "scope": "For downloads that no Arr imports, such as ones you add by hand and play from the mount or WebDAV.",
+          "stays": "A download stays whole when any of its files is open, imported by an Arr, or linked from your library folders, or when another download’s history points into it."
+        },
         "schedule": "Run daily: Remove unread downloads",
-        "tip": "For downloads that no Arr imports, such as ones you add by hand and play from the mount or WebDAV. A download goes with its history once none of its files was played through FUSE or WebDAV for the days you set. A play counts when one open of a file reads 10 MB or 1% of the file, whichever is smaller; play times are saved at most once a day per file, so a download stays at least a day longer than the setting. In folders used by an enabled Arr, only downloads a streaming client added with the unread cleanup key from Settings › Download client qualify. If you list category folders, cleanup only checks those folders. A download stays whole when any of its files is open, imported by an Arr, or linked from your library folders, or when another download’s history points into it. Links count as of the last read of your library folders, just before the run removes anything, and Arr categories as of each Arr’s last check, so a link or category made after that does not keep a download. Each run removes at most 100 downloads, oldest first. Play times are recorded from the first start of a version with this job, and again from scratch after a restore; until a whole window is recorded, a run removes nothing and says when it can. A play right before a crash may not be saved. Once history is cleared, the download’s finish time is when its folder was made.",
-        "title": "Remove unread downloads"
+        "title": "Remove unread downloads",
+        "why": "No Arr cleans up downloads it did not import, so this job removes them once nobody plays them."
       }
     },
     "jobs_heading": "Jobs",
@@ -1181,6 +1287,17 @@
     "report": {
       "added": "Added {{time}}",
       "arrs": "Arrs that list it",
+      "confirm": {
+        "downloads": "Listed downloads that still qualify are deleted from infinidysk with their history and cannot be brought back.",
+        "files": "Deleted files cannot be brought back.",
+        "links": "Each listed link is removed, and the Arrs that list it search for its media again.",
+        "title_downloads_one": "Remove {{count, number}} download now?",
+        "title_downloads_other": "Remove {{count, number}} downloads now?",
+        "title_files_one": "Remove {{count, number}} file now?",
+        "title_files_other": "Remove {{count, number}} files now?",
+        "title_links_one": "Remove {{count, number}} link now?",
+        "title_links_other": "Remove {{count, number}} links now?"
+      },
       "dismiss": "Dismiss report",
       "loading": "Loading the report…",
       "no_arr": "No Arr",
@@ -1228,6 +1345,7 @@
       "recovery_estimate_other": "about {{count, number}} packets · {{size}}",
       "recovery_saved_one": "{{count, number}} packet saved · {{size}} of budget used",
       "recovery_saved_other": "{{count, number}} packets saved · {{size}} of budget used",
+      "shown": "{{shown, number}} of {{total, number}}",
       "title": "Recent runs",
       "waiting_one": "{{count, number}} waiting",
       "waiting_other": "{{count, number}} waiting",
@@ -1368,7 +1486,7 @@
         "label": "Provider unavailable"
       },
       "queue_import_completed": {
-        "grouping_hint": "Successful imports are grouped for 30 seconds.",
+        "hint": "An NZB was imported. Successful imports are grouped for 30 seconds.",
         "label": "Import completed"
       },
       "queue_import_failed": {
@@ -1496,6 +1614,8 @@
     },
     "test": {
       "hint": "Sends one test message with the values above, saved or not. It changes no settings.",
+      "needs_fields": "Fill in the required fields to send a test.",
+      "needs_url": "Enter a full URL, with http:// or https://, to send a test.",
       "rejected": "The service did not accept the test message.",
       "send": "Send test message",
       "sent": "Test message sent"
@@ -1579,11 +1699,22 @@
     "import_report": {
       "copied": "Copied",
       "copy": "Copy",
+      "count": {
+        "directories": "Directories",
+        "files": "Files",
+        "history": "History entries",
+        "nzbs": "NZBs",
+        "queued": "Queued jobs"
+      },
+      "full_report": "Full report",
+      "not_carried_over": "Not carried over",
+      "notes": "Notes",
+      "nothing_left_behind": "Every file and queued job was carried over.",
+      "queued_jobs": "Queued jobs",
       "summary": "What the import carried over and what it left behind.",
       "title": "Import report"
     },
     "now": {
-      "active_reads": "Active reads",
       "article_cap": "of {{size}} cap",
       "article_memory": "Article memory",
       "busy_connections_one": "{{count, number}} busy connection",
@@ -1591,6 +1722,7 @@
       "empty": "Nothing is being read. Files opened through the mount or WebDAV show up here.",
       "fetch_errors": "Fetch errors",
       "fetch_errors_hint": "failed requests / min",
+      "open_files": "Open files",
       "opened": "opened {{ago}}",
       "position": "Position",
       "rate": "Rate",
@@ -2006,6 +2138,7 @@
   },
   "pins": {
     "custom": "Custom duration",
+    "custom_days": "Number of days",
     "days_one": "{{count, number}} day",
     "days_other": "{{count, number}} days",
     "duration": "Pin duration",
@@ -2109,6 +2242,10 @@
       "seeking": "Seeking",
       "waiting": "Waiting"
     },
+    "stream_failed": "The server could not send the stream (HTTP {{status}}).",
+    "stream_failed_detail": "The server could not send the stream (HTTP {{status}}): <server>{{detail}}</server>",
+    "stream_failed_hint": "Close the player and open it again to retry. If it fails again, the logs on the System page say why.",
+    "stream_unreachable": "The server did not answer the stream request.",
     "stuck": "no data for {{seconds}} s",
     "trace": "Trace this playback",
     "trace_again": "Trace again",
@@ -2123,6 +2260,7 @@
       "tip": "Providers on the same backbone store the same articles, so a miss on one counts for all."
     },
     "connection": {
+      "about": "About the connection status of {{name}}",
       "connected": "Connected",
       "failing": "Can’t connect",
       "login_rejected": "Login rejected",
@@ -2138,6 +2276,22 @@
     },
     "connections_depth_one": "{{count, number}} connection · depth {{depth, number}}",
     "connections_depth_other": "{{count, number}} connections · depth {{depth, number}}",
+    "dnd": {
+      "cancelled_fallback": "Move cancelled. {{name}} stays in Fallback {{level, number}}.",
+      "cancelled_primary": "Move cancelled. {{name}} stays in Primary.",
+      "instructions": "Press Space to pick up the provider. Use the arrow keys to move it to another level, then press Space to drop it there, or Escape to cancel.",
+      "moved_fallback": "Moved {{name}} to Fallback {{level, number}}.",
+      "moved_new": "Moved {{name}} to a new fallback level.",
+      "moved_primary": "Moved {{name}} to Primary.",
+      "over_fallback": "{{name}} is over Fallback {{level, number}}.",
+      "over_new": "{{name}} is over the area for a new fallback level.",
+      "over_none": "{{name}} is not over a level.",
+      "over_primary": "{{name}} is over Primary.",
+      "start_fallback": "Picked up {{name}} from Fallback {{level, number}}.",
+      "start_primary": "Picked up {{name}} from Primary.",
+      "stays_fallback": "{{name}} stays in Fallback {{level, number}}.",
+      "stays_primary": "{{name}} stays in Primary."
+    },
     "empty": {
       "description": "Add a Usenet provider to start importing and streaming.",
       "title": "No providers yet"
@@ -2178,6 +2332,8 @@
       "test_add_first": "Add a provider first: the test opens a tunnel to one.",
       "test_enable_first": "Enable a provider first: the test opens a tunnel to one.",
       "test_hint": "Opens a tunnel to {{name}} and reads its greeting, without saving. Your provider login is not sent.",
+      "test_needs_host": "Enter the proxy host to test it.",
+      "test_needs_password": "Enter the password for the new address, or clear it, to test.",
       "title": "Edit provider proxy",
       "unencrypted": "SOCKS5 sends the proxy username and password unencrypted.",
       "username": "Username (optional)"
@@ -2202,6 +2358,9 @@
       "drag": "Drag to another level",
       "edit": "Edit {{name}}",
       "move": "Move {{name}}",
+      "move_down": "Move to level below",
+      "move_new": "Move to a new level",
+      "move_up": "Move to level above",
       "no_tls": "no TLS",
       "speed": "<rate>{{rate}}</rate> {{when}}",
       "speed_configured_one": "{{count, number}} configured",
@@ -2249,6 +2408,7 @@
       "port": "Port",
       "profile": "Provider",
       "profile_placeholder": "Pick your provider",
+      "profile_required": "Pick your provider. For another server, pick Custom server.",
       "quota": "Download quota",
       "quota_gb": "Quota (GB)",
       "quota_hint_block": "Usage only resets when you reset it. At the cap, other providers take over.",
@@ -2260,6 +2420,7 @@
       "server": "Server",
       "submit_add": "Add provider",
       "superseded": "Settings changed elsewhere while the login was checked, so nothing was saved. Save again to check it with the current settings.",
+      "test_needs_server": "Pick a provider or enter a hostname to test the login.",
       "test_proxied": "The test goes through the saved SOCKS5 proxy.",
       "title_add": "Add provider",
       "title_edit": "Edit {{name}}",
@@ -2752,7 +2913,7 @@
         },
         "symlinks": {
           "blurb": "Plex, or any media server that sees the mount",
-          "switch": "Switch to Symlinks",
+          "switch_to": "Switch to symlinks",
           "title": "Symlinks"
         }
       },
@@ -3103,8 +3264,8 @@
       "busy_avg_tip": "Average rate while receiving.",
       "circuit_trips_one": "{{count, number}} circuit trip",
       "circuit_trips_other": "{{count, number}} circuit trips",
-      "connect_failures_one": "{{count, number}} connect",
-      "connect_failures_other": "{{count, number}} connect",
+      "connect_failure_count_one": "{{count, number}} connect failure",
+      "connect_failure_count_other": "{{count, number}} connect failures",
       "description": {
         "all": "Requests to each provider, all time",
         "day": "Requests to each provider, last 24 h",
@@ -3156,6 +3317,7 @@
         "week": "Segments one provider could not deliver and another did, before playback noticed (last 7 days)"
       },
       "down": "Down",
+      "fallback_title": "Fallback rescues",
       "misses_one": "<n>{{count, number}}</n> <unit>miss</unit>",
       "misses_other": "<n>{{count, number}}</n> <unit>misses</unit>",
       "misses_column": "Misses",
@@ -3178,7 +3340,6 @@
       "saves_one": "<n>{{count, number}}</n> <unit>save</unit>",
       "saves_other": "<n>{{count, number}}</n> <unit>saves</unit>",
       "share": "{{share}} of all requests needed a second provider",
-      "title": "Backup rescues",
       "up": "Up",
       "vs_previous": "vs previous",
       "why": "Why they missed"
@@ -3371,6 +3532,7 @@
     "outcome": {
       "cancelled": "cancelled",
       "failed": "failed ({{reason}})",
+      "failed_server": "failed (<server>{{reason}}</server>)",
       "not_found": "not found",
       "retrieved": "retrieved",
       "unfinished": "unfinished"
@@ -3482,6 +3644,7 @@
         "transfer": "transfer {{time}}"
       },
       "provider": "provider {{index}}",
+      "row": "Segment {{segment}} timings",
       "segment": "Segment",
       "served": "Served at {{time}}",
       "stalled": "Reader stalled {{time}}"
