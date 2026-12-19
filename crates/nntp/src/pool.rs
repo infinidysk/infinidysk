@@ -3141,39 +3141,44 @@ impl Pool {
                 let on_shard_runtime = shard.is_primary()
                     && tokio::runtime::Handle::try_current()
                         .is_ok_and(|h| h.id() == shard.handle().id());
-                let result = if on_shard_runtime {
+                if on_shard_runtime {
                     let setup = slot
                         .meter
                         .as_ref()
                         .map(|(meter, uncapped)| (meter, *uncapped));
-                    Connection::connect_staged_until(&endpoint, until, &cancel, setup).await
+                    let result =
+                        Connection::connect_staged_until(&endpoint, until, &cancel, setup).await;
+                    (Some(ShardContext::new(&io, shard, lease)), result)
                 } else {
-                    let remaining = until.saturating_duration_since(tokio::time::Instant::now());
+                    let ctx = ShardContext::new(&io, Arc::clone(&shard), lease);
                     let dial_endpoint = endpoint.clone();
                     let dial_cancel = cancel.clone();
-                    let dial_setup = slot
-                        .meter
-                        .as_ref()
-                        .map(|(meter, uncapped)| (Arc::clone(meter), *uncapped));
                     let task = AbortOnDrop(shard.handle().spawn(async move {
-                        let shard_until = tokio::time::Instant::now() + remaining;
-                        let setup_ref = dial_setup
+                        // Declare `slot` before `ctx` and the connect future so caller
+                        // cancellation drops the socket and shard lease before releasing `slot`.
+                        let slot = slot;
+                        let ctx = ctx;
+                        let setup = slot
+                            .meter
                             .as_ref()
                             .map(|(meter, uncapped)| (meter, *uncapped));
-                        Connection::connect_staged_until(
+                        let result = Connection::connect_staged_until(
                             &dial_endpoint,
-                            shard_until,
+                            until,
                             &dial_cancel,
-                            setup_ref,
+                            setup,
                         )
-                        .await
+                        .await;
+                        (slot, ctx, result)
                     }));
                     match task.await {
-                        Ok(result) => result,
-                        Err(_) => Err((crate::connection::Stage::Resolve, Error::Closed)),
+                        Ok((returned_slot, ctx, result)) => {
+                            slot = returned_slot;
+                            (Some(ctx), result)
+                        }
+                        Err(_) => return Err(Failure::Request(Error::Closed)),
                     }
-                };
-                (Some(ShardContext::new(&io, shard, lease)), result)
+                }
             } else {
                 let setup = slot
                     .meter
@@ -3439,14 +3444,22 @@ impl Pool {
                         .is_ok_and(|h| h.id() == ctx.shard.handle().id());
                 if on_shard_runtime {
                     conn.quit().await;
+                    drop(ctx);
+                    drop(slot);
                 } else {
-                    let handle = AbortOnDrop(ctx.shard.handle().spawn(async move {
+                    let shard_handle = ctx.shard.handle().clone();
+                    let handle = AbortOnDrop(shard_handle.spawn(async move {
+                        // Keep `slot` declared before `ctx` and `conn.quit()` so cancellation
+                        // tears down the socket and shard lease before releasing the slot.
+                        let _slot = slot;
+                        let _ctx = ctx;
                         conn.quit().await;
                     }));
                     let _ = handle.await;
                 }
             } else {
                 conn.quit().await;
+                drop(slot);
             }
             Err(Failure::Request(Error::Closed))
         }
@@ -4319,8 +4332,11 @@ async fn settle(
 
 /// Live state of one connection worker, bundled so it can migrate cleanly across
 /// NNTP I/O shards between replies without dropping the socket or TLS state.
+///
+/// Field order is load-bearing: Rust drops fields in declaration order, so `conn`
+/// and `shard` must precede `slot` so the socket, TLS buffer accounting, and shard
+/// lease finish tearing down before `Slot::drop` frees occupancy and sends `Goodbye::Lost`.
 struct WorkerRun {
-    slot: Slot,
     conn: Connection,
     rx: mpsc::Receiver<Request>,
     config: PoolConfig,
@@ -4334,6 +4350,7 @@ struct WorkerRun {
     placing: bool,
     handover_deadline: Option<tokio::time::Instant>,
     shard: Option<ShardContext>,
+    slot: Slot,
 }
 
 /// Owns one connection: keeps up to `pipeline_depth` requests in flight and answers
@@ -4471,6 +4488,7 @@ async fn run_loop(mut state: WorkerRun) {
                             state.slot.closing();
                             settle(&mut state.conn, &mut state.owner, &mut state.placed).await;
                             let quit = state.conn.quit_verified().await;
+                            drop(state.shard);
                             state.slot.goodbye(quit);
                             return;
                         };
@@ -4499,6 +4517,7 @@ async fn run_loop(mut state: WorkerRun) {
                             state.slot.closing();
                             settle(&mut state.conn, &mut state.owner, &mut state.placed).await;
                             let quit = state.conn.quit_verified().await;
+                            drop(state.shard);
                             state.slot.goodbye(quit);
                             return;
                         }
@@ -4645,6 +4664,7 @@ async fn run_loop(mut state: WorkerRun) {
             // Close the socket, finish TLS buffer accounting and free the slot before
             // delivering completions so the meter and occupied counts are settled.
             drop(state.conn);
+            drop(state.shard);
             drop(state.slot);
             request.answer(Err(Error::Closed), timing.decode, reply_wait, false);
             return;

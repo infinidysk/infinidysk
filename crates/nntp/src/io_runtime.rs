@@ -211,6 +211,7 @@ impl IoRuntime {
 
     /// Signals every overflow shard runtime to stop accepting work and shut down.
     pub fn shutdown(&self) {
+        let _guard = self.scaling.lock().unwrap_or_else(PoisonError::into_inner);
         self.closed.store(true, Ordering::Release);
         let shards = self
             .shards
@@ -264,10 +265,12 @@ impl IoRuntime {
 
         // When traffic cools back down and adaptive mode is active, consolidate new
         // connections back onto shard 0 so overflow cores return to sleep.
+        let consolidate_pct = self.consolidate_busy_pct();
         if self.config.min_shards == 1
+            && consolidate_pct > 0
             && shards
                 .iter()
-                .all(|s| s.busy_pct(window_ns) < CONSOLIDATE_BUSY_PCT)
+                .all(|s| s.busy_pct(window_ns) < consolidate_pct)
         {
             let shard = Arc::clone(&shards[0]);
             let lease = shard.acquire_lease();
@@ -281,7 +284,8 @@ impl IoRuntime {
         (shard, lease)
     }
 
-    /// Checks whether a connection on `current` should migrate to a less-loaded shard.
+    /// Checks whether a connection on `current` should migrate to a less-loaded shard
+    /// (on saturation) or reconsolidate back onto shard 0 (when load cools down).
     pub(crate) fn select_rebalance_target(
         &self,
         current: &Arc<Shard>,
@@ -289,19 +293,44 @@ impl IoRuntime {
         if self.config.max_shards <= 1 || self.closed.load(Ordering::Acquire) {
             return None;
         }
-        let current_conns = current.connections();
-        if current_conns <= 1 {
-            return None;
-        }
         let window_ns = self.window_ns();
         let busy = current.busy_pct(window_ns);
-        if busy < self.config.scale_up_busy_pct {
-            return None;
-        }
         let now = current.metrics.now_ns();
         let cooldown_ns = u64::try_from(REBALANCE_COOLDOWN.as_nanos()).unwrap_or(u64::MAX);
         let prev = current.metrics.last_migrate_ns.load(Ordering::Acquire);
         if now.saturating_sub(prev) < cooldown_ns {
+            return None;
+        }
+
+        // When load cools down on an overflow shard and shard 0 is also cool, migrate
+        // existing warm connections (including the final one) back onto shard 0.
+        let consolidate_pct = self.consolidate_busy_pct();
+        if self.config.min_shards == 1
+            && current.index > 0
+            && consolidate_pct > 0
+            && busy < consolidate_pct
+        {
+            let primary = self
+                .shards
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .first()
+                .cloned()?;
+            if primary.busy_pct(window_ns) < consolidate_pct
+                && current
+                    .metrics
+                    .last_migrate_ns
+                    .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                let lease = primary.acquire_lease();
+                return Some((primary, lease));
+            }
+            return None;
+        }
+
+        let current_conns = current.connections();
+        if current_conns <= 1 || busy < self.config.scale_up_busy_pct {
             return None;
         }
 
@@ -331,6 +360,15 @@ impl IoRuntime {
         }
         let lease = target.acquire_lease();
         Some((target, lease))
+    }
+
+    const fn consolidate_busy_pct(&self) -> u8 {
+        let half_scale = self.config.scale_up_busy_pct / 2;
+        if CONSOLIDATE_BUSY_PCT < half_scale {
+            CONSOLIDATE_BUSY_PCT
+        } else {
+            half_scale
+        }
     }
 
     pub(crate) fn record_migration(&self) {
@@ -682,7 +720,13 @@ impl ShardMetrics {
         if elapsed >= window_ns {
             u8::try_from((busy.saturating_mul(100) / elapsed.max(1)).min(100)).unwrap_or(100)
         } else {
-            last
+            // Sliding trailing-window estimate: weight the previous completed window only
+            // for the portion `(window_ns - elapsed)` still inside the trailing window so
+            // an idle shard decays smoothly instead of holding a stale peak for a full window.
+            let prev_busy = u128::from(last) * u128::from(window_ns - elapsed) / 100;
+            let total_busy = u128::from(busy) + prev_busy;
+            let pct = (total_busy * 100 / u128::from(window_ns.max(1))).min(100);
+            u8::try_from(pct).unwrap_or(100)
         }
     }
 }
@@ -848,5 +892,66 @@ mod tests {
             metrics.window_start_ns.load(Ordering::Acquire),
             start_before
         );
+    }
+
+    #[test]
+    fn busy_pct_decays_when_shard_goes_idle_mid_window() {
+        let metrics = ShardMetrics::new();
+        let window_ns = u64::try_from(Duration::from_millis(100).as_nanos()).unwrap_or(u64::MAX);
+        // Saturate one full window so `last_busy_pct` rolls to ~100%.
+        metrics.on_unpark();
+        let burn_until = Instant::now() + Duration::from_millis(110);
+        while Instant::now() < burn_until {
+            std::hint::spin_loop();
+        }
+        metrics.on_park(window_ns);
+        assert!(metrics.last_busy_pct.load(Ordering::Acquire) >= 90);
+
+        // Stay parked for ~60% of the next window: the sliding estimate must drop well below 90%.
+        let idle_until = Instant::now() + Duration::from_millis(60);
+        while Instant::now() < idle_until {
+            std::hint::spin_loop();
+        }
+        let decayed = metrics.busy_pct(window_ns);
+        assert!(
+            decayed < 60,
+            "expected idle partial window to decay below 60%, got {decayed}%"
+        );
+    }
+
+    #[tokio::test]
+    async fn cool_overflow_shard_reconsolidates_final_connection_to_shard_zero() {
+        let io = Arc::new(
+            IoRuntime::new(IoRuntimeConfig {
+                min_shards: 1,
+                max_shards: 2,
+                scale_up_busy_pct: 50,
+                scale_up_window: Duration::from_millis(40),
+            })
+            .expect("start io runtime"),
+        );
+        let (shard0, _lease0) = io.pick_shard();
+        let done = shard0.handle().spawn(async {
+            let until = Instant::now() + Duration::from_millis(80);
+            while Instant::now() < until {
+                std::hint::spin_loop();
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), done)
+            .await
+            .expect("burn task timed out")
+            .expect("burn task panicked");
+
+        let (shard1, _lease1) = io.pick_shard();
+        assert_eq!(shard1.index, 1);
+        assert_eq!(shard1.connections(), 1);
+
+        // Wait past both the 40 ms busy window and 50 ms rebalance cooldown while both shards sit idle.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let (target, _target_lease) = io
+            .select_rebalance_target(&shard1)
+            .expect("cool overflow shard should consolidate its final connection back to shard 0");
+        assert_eq!(target.index, 0);
+        io.shutdown_and_join();
     }
 }

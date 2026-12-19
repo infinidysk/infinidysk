@@ -300,8 +300,10 @@ impl Client {
         Self::with_io_runtime(providers, None)
     }
 
-    /// Builds a client whose provider pools (including replaced, retired, and diagnostic
-    /// detached pools) share `io_runtime` for NNTP socket I/O when provided.
+    /// Builds a client whose unconfigured provider pools (including replaced, retired, and
+    /// diagnostic detached pools) default to `io_runtime` for NNTP socket I/O when provided.
+    /// Pools already bound via [`Pool::with_io_runtime`] keep their explicit runtime;
+    /// [`io_runtime_stats`](Self::io_runtime_stats) reports this client's default runtime.
     pub fn with_io_runtime(
         providers: impl IntoIterator<Item = Provider>,
         io_runtime: Option<Arc<IoRuntime>>,
