@@ -249,7 +249,9 @@ async fn play(run: Rc<Run>, start: usize, count: usize, pace: Duration) {
                 .push_back(spawn_local(read(Rc::clone(&run), start + queued)));
             queued += 1;
         }
-        let event = window.0.pop_front().unwrap().await.unwrap();
+        // The head stays in the window while it is awaited, so a seek drops it too.
+        let event = window.0.front_mut().unwrap().await.unwrap();
+        window.0.pop_front();
         run.log.borrow_mut().push(event);
         sleep_until(began + pace * u32::try_from(played).unwrap()).await;
     }
@@ -263,7 +265,9 @@ fn keep_playing(run: &Rc<Run>, start: usize) -> JoinHandle<()> {
 /// Stops playback and waits until its reads are dropped.
 async fn stop(playback: JoinHandle<()>) {
     playback.abort();
-    let _ = playback.await;
+    if let Err(error) = playback.await {
+        assert!(error.is_cancelled(), "playback failed: {error}");
+    }
 }
 
 async fn wait_idle(run: &Run) {
