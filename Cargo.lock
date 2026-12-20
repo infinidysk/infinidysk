@@ -1648,6 +1648,7 @@ dependencies = [
  "postcard",
  "serde",
  "thiserror 2.0.21",
+ "tokio",
  "uuid",
  "zstd",
 ]
@@ -1850,6 +1851,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "turmoil",
 ]
 
 [[package]]

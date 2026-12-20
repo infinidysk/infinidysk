@@ -9,24 +9,14 @@ use rustls::ServerConfig;
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-#[cfg(not(turmoil))]
-use tokio::net::TcpListener;
 use tokio::runtime::Handle;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until};
 use tokio_rustls::TlsAcceptor;
-#[cfg(turmoil)]
-use turmoil::net::TcpListener;
 
 use crate::Article;
-
-/// Loopback, or every address of a simulated host: a turmoil listener on loopback is not
-/// reachable from another host.
-#[cfg(not(turmoil))]
-const LISTEN: std::net::Ipv4Addr = std::net::Ipv4Addr::LOCALHOST;
-#[cfg(turmoil)]
-const LISTEN: std::net::Ipv4Addr = std::net::Ipv4Addr::UNSPECIFIED;
+use crate::net::{LISTEN, TcpListener};
 
 /// Simulated provider latency and per-connection bandwidth.
 #[derive(Debug, Clone, Copy, Default)]

@@ -3,9 +3,13 @@
 
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(turmoil))]
+use std::time::Instant;
 
 use serde::Serialize;
+#[cfg(turmoil)]
+use tokio::time::Instant;
 
 use crate::trace::{Outcome, Step};
 
@@ -13,10 +17,26 @@ use crate::trace::{Outcome, Step};
 #[must_use]
 pub fn now_ns() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
-    let epoch = *EPOCH.get_or_init(Instant::now);
+    let epoch = *EPOCH.get_or_init(epoch);
     u64::try_from(epoch.elapsed().as_nanos())
         .unwrap_or(u64::MAX)
         .max(1)
+}
+
+#[cfg(not(turmoil))]
+fn epoch() -> Instant {
+    Instant::now()
+}
+
+/// Every simulated host has its own paused clock, and each starts at the real time of its
+/// creation. The epoch lies an hour before the first call in real time, so no clock of the
+/// process reads a time before it. The subtraction also works on a machine that booted
+/// less than an hour ago: an `Instant` on Unix counts signed seconds and can lie before
+/// the boot.
+#[cfg(turmoil)]
+fn epoch() -> Instant {
+    let now = std::time::Instant::now();
+    Instant::from_std(now.checked_sub(Duration::from_secs(3600)).unwrap_or(now))
 }
 
 /// Time since a [`now_ns`] stamp; `None` for 0.

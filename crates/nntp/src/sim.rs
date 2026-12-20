@@ -1,6 +1,10 @@
 //! What a simulation build (`--cfg turmoil`) replaces: the TCP socket, and the clock that
 //! the circuit breaker, the pool's dial pauses and a connection's read budgets count from.
 //! Every other build gets the OS socket and `std`'s clock.
+//!
+//! ponytail: the missing-article cache's TTL, the client's statistics and the trace stamps
+//! still read real time in a simulation. A scenario that needs one of them moves its clock
+//! to the [`Instant`] here.
 
 #[cfg(not(turmoil))]
 pub(crate) use {std::time::Instant, tokio::net::TcpStream};

@@ -159,8 +159,9 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
       - run: cargo test --workspace --locked
 
-  # Provider outages on turmoil's simulated network (crates/nntp/tests/sim.rs). The
-  # simulation cfg swaps the socket and the provider clocks, so it has its own cache.
+  # Provider outages and reader playback on turmoil's simulated network
+  # (crates/nntp/tests/sim.rs, crates/stream/tests/sim.rs). The simulation cfg swaps the
+  # socket and the clocks, so it has its own cache, which sim.yml shares.
   test-sim:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
@@ -179,8 +180,8 @@ jobs:
           shared-key: linux-sim
           env-vars: CARGO_PROFILE_DEV_DEBUG RUSTFLAGS
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy -p infinidysk-testkit -p infinidysk-nntp --lib --test sim --locked -- -D warnings
-      - run: cargo test -p infinidysk-nntp --test sim --locked
+      - run: cargo clippy -p infinidysk-core -p infinidysk-testkit -p infinidysk-nntp -p infinidysk-stream --lib --test sim --locked -- -D warnings
+      - run: cargo test -p infinidysk-nntp -p infinidysk-stream --test sim --locked
 
   test-linux-arm64:
     needs: changes

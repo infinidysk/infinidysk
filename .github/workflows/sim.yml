@@ -1,0 +1,99 @@
+name: Simulation
+
+# Random seeds of the turmoil simulation tests (crates/nntp/tests/sim.rs and
+# crates/stream/tests/sim.rs, test `random_seeds`). A failing seed turns the run red and
+# writes the command that replays it to the step summary.
+
+on:
+  schedule:
+    # Daily at 06:00 UTC, one hour after fuzz.yml so they do not contend.
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "First seed (a whole number of 1 to 19 digits; empty uses the run id)"
+        type: string
+        default: ""
+      runs:
+        description: "Seeds per test binary (1-250, default 120)"
+        type: string
+        default: "120"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sim-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Same as ci.yml's test-sim job, so the two share one cache.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  random-seeds:
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: --cfg turmoil --cfg tokio_unstable
+    steps:
+      - name: Check inputs
+        env:
+          SEED_INPUT: ${{ inputs.seed }}
+          RUNS_INPUT: ${{ inputs.runs || '120' }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          seed="${SEED_INPUT:-$RUN_ID}"
+          if ! [[ "$seed" =~ ^[0-9]{1,19}$ ]]; then
+            echo "::error::seed must be a whole number of 1 to 19 digits"
+            exit 1
+          fi
+          # About 2.5 s for one seed in both binaries on a laptop, and the job has 30 minutes.
+          if ! [[ "$RUNS_INPUT" =~ ^[1-9][0-9]{0,2}$ ]] || (( RUNS_INPUT > 250 )); then
+            echo "::error::runs must be a whole number between 1 and 250"
+            exit 1
+          fi
+          echo "SIM_SEED=$seed" >> "$GITHUB_ENV"
+          echo "SIM_RUNS=$RUNS_INPUT" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-sim
+          env-vars: CARGO_PROFILE_DEV_DEBUG RUSTFLAGS
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Random seeds
+        run: |
+          set -euo pipefail
+          echo "seeds $SIM_SEED to $SIM_SEED + $SIM_RUNS - 1 in each binary"
+          cargo test -p infinidysk-nntp -p infinidysk-stream --test sim --locked --no-fail-fast \
+            -- --ignored random_seeds --nocapture 2>&1 | tee sim.log
+      - name: Report failing seeds
+        if: failure()
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # The commands without their `replay: ` marker, so each line can be pasted.
+          commands=$(grep '^replay: ' sim.log | sed 's/^replay: //' || true)
+          {
+            echo "## Failing simulation seeds"
+            echo
+            echo "Commit \`$SHA\`. Run each command from a checkout of that commit:"
+            echo
+            echo '```text'
+            echo "${commands:-no replay line: see the sim-log artifact}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sim-log
+          path: sim.log
+          retention-days: 30
+          if-no-files-found: ignore
