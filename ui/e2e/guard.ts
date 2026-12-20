@@ -51,7 +51,7 @@ async function confine(context: BrowserContext, origin: string, strays: string[]
     const url = new URL(address);
     return /^(https?|wss?):$/.test(url.protocol) && url.host !== host;
   };
-  // Every request, redirect hops too.
+  // Every request the browser reports. A redirect hop is not always reported; the sink counts it.
   context.on("request", (request) => {
     if (elsewhere(request.url())) strays.push(`${request.method()} ${request.url()}`);
   });
@@ -68,7 +68,7 @@ interface Confined {
   origin: string;
   /** Where everything else ends. */
   sink: Sink;
-  /** What the browser tried to send to another origin. */
+  /** What the browser reported sending to another origin. The sink's count is the complete record. */
   strays: string[];
 }
 
