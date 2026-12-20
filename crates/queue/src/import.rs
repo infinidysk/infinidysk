@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use infinidysk_archive::crypt::{Derived, Kdf};
-use infinidysk_archive::{Format, rar};
+use infinidysk_archive::{Format, rar, sevenzip};
 use infinidysk_core::crypt::Crypt;
 use infinidysk_core::trace::{self, Causes, Probe, Trace};
 use infinidysk_core::{
@@ -687,6 +687,24 @@ fn job(
     })
 }
 
+fn classify(kind: Kind, head: &[u8], is_par2: bool) -> Kind {
+    let is_rar = matches!(
+        infinidysk_archive::detect(head),
+        Some(Format::Rar4 | Format::Rar5)
+    );
+    match kind {
+        Kind::Par2 => Kind::Par2,
+        Kind::Rar { .. } if is_rar => kind,
+        Kind::Rar { .. } | Kind::SevenZip { volume: 0, .. } | Kind::Plain if is_par2 => Kind::Par2,
+        Kind::Rar { .. } => Kind::Plain,
+        Kind::Plain if is_rar => Kind::Rar {
+            set: String::new(),
+            volume: u32::MAX,
+        },
+        Kind::Plain | Kind::SevenZip { .. } | Kind::Split { .. } => kind,
+    }
+}
+
 /// The files of `nzb` before filtering and naming: first articles, PAR2 names, segment
 /// layouts, then archive members, with the missing-data error of any dropped sidecar.
 /// `at` gets the time each step ended; `percent` only sizes the progress estimate.
@@ -747,7 +765,7 @@ async fn plan(
             }
         }
     }
-    let inputs: Vec<Input> = nzb
+    let mut inputs: Vec<Input> = nzb
         .files
         .iter()
         .zip(firsts)
@@ -817,10 +835,6 @@ async fn plan(
                 (Kind::Par2, _, _) => Kind::Par2,
                 (kind, None, _) | (kind, _, None) => kind,
                 (kind, Some(b), Some(head)) => {
-                    let is_rar = matches!(
-                        infinidysk_archive::detect(head),
-                        Some(Format::Rar4 | Format::Rar5)
-                    );
                     let protected = matched.is_some()
                         || (par2.parity[i]
                             && hash_16k.is_some_and(|hash| {
@@ -832,21 +846,7 @@ async fn plan(
                                 })
                             }));
                     let is_par2 = !protected && par2.parity[i];
-                    match kind {
-                        Kind::Par2 => Kind::Par2,
-                        Kind::Rar { .. } if is_rar => kind,
-                        Kind::Rar { .. } | Kind::SevenZip { volume: 0, .. } | Kind::Plain
-                            if is_par2 =>
-                        {
-                            Kind::Par2
-                        }
-                        Kind::Rar { .. } => Kind::Plain,
-                        Kind::Plain if is_rar => Kind::Rar {
-                            set: String::new(),
-                            volume: u32::MAX,
-                        },
-                        Kind::Plain | Kind::SevenZip { .. } | Kind::Split { .. } => kind,
-                    }
+                    classify(kind, head, is_par2)
                 }
             };
             Input {
@@ -866,6 +866,51 @@ async fn plan(
         })
         .collect();
 
+    // The first listed ID may be a later part. A repaired header has no
+    // message ID, so never cache it under that ID (or a shared empty ID).
+    let mut recovered = HashMap::new();
+    let mut headers: HashMap<_, _> = omitted
+        .iter()
+        .filter(|k| k.range.start == 0)
+        .map(|k| ((k.set, k.file, k.file_length), k))
+        .collect();
+    if !headers.is_empty() {
+        for (i, input) in inputs.iter_mut().enumerate() {
+            // A provider may now have part one. If its prefix claims a
+            // repaired source, verify that posting just as strictly.
+            let claims_header = input.proof.as_ref().is_some_and(|p| {
+                p.set_id
+                    .is_some_and(|set| headers.contains_key(&(set, p.file_id, p.file_length)))
+            });
+            if input.kind == Kind::Par2 || (input.first.is_some() && !claims_header) {
+                continue;
+            }
+            // A blocked subject may hide wanted media. Preserve transient
+            // errors before filtering and leave missing sidecars to layout.
+            let result = match layout::recovered(job, input, &par2, omitted).await {
+                Ok((volume, head)) => {
+                    input.name.clone_from(&volume.name);
+                    input.kind = match names::classify(&input.name) {
+                        // A verified standalone 7z can have two opaque names.
+                        Kind::Plain
+                            if infinidysk_archive::detect(&head) == Some(Format::SevenZip) =>
+                        {
+                            Kind::SevenZip {
+                                set: input.name.clone(),
+                                volume: 0,
+                            }
+                        }
+                        kind => classify(kind, &head, false),
+                    };
+                    input.source = NameSource::Par2;
+                    Ok(volume)
+                }
+                Err(error @ Error::Missing(_)) => Err(error),
+                Err(error) => return Err(error),
+            };
+            recovered.insert(i, result);
+        }
+    }
     let wanted: Vec<usize> = (0..inputs.len())
         .filter(|&i| {
             let input = &inputs[i];
@@ -881,12 +926,20 @@ async fn plan(
     if !repairs.is_empty() {
         let mut claimed = HashSet::new();
         for &i in &wanted {
-            if let Some(proof) = &inputs[i].proof
+            let proof = match recovered.get(&i) {
+                Some(Ok(volume)) => &volume.parts[0].proof,
+                _ => &inputs[i].proof,
+            };
+            if let Some(proof) = proof
                 && let Some(set) = proof.set_id
             {
                 let key = (set, proof.file_id, proof.file_length);
                 if repairs.contains_key(&key) && !claimed.insert(key) {
                     return Err(lacks(&inputs[i].name));
+                }
+                // A prefix match alone cannot account for a missing file.
+                if matches!(recovered.get(&i), Some(Ok(_))) {
+                    headers.remove(&key);
                 }
             }
         }
@@ -926,7 +979,11 @@ async fn plan(
             .as_ref()
             .and_then(|p| repairs.remove(&(p.set_id?, p.file_id, p.file_length)))
             .unwrap_or_default();
+        let recovered = recovered.remove(&i);
         async move {
+            if let Some(result) = recovered {
+                return result;
+            }
             let Some(first) = first else {
                 // The first listed segment may be a later part: the NZB, not the
                 // providers, lacks the start of the file.
@@ -958,6 +1015,41 @@ async fn plan(
                 }
             }
             Err(error) => return Err(error),
+        }
+    }
+    // An obfuscated subject can look like a disposable sidecar until its
+    // header verifies. Never let another output hide lost media or a volume.
+    if !headers.is_empty() {
+        for (set, _, file) in &par2.files {
+            let Some(key) = set.and_then(|set| headers.remove(&(set, file.id, file.length))) else {
+                continue;
+            };
+            match names::classify(&file.name) {
+                Kind::Par2 => continue,
+                // Even the protected name may hide an archive. A vanished
+                // patch cannot establish that this was a disposable sidecar.
+                Kind::Plain if media::kind(&file.name).is_none() || job.blocks(&file.name) => {
+                    let head = layout::patch(job, &file.name, key).await?;
+                    // A small patch can end inside the signature.
+                    if ![
+                        rar::RAR4_SIGNATURE,
+                        rar::RAR5_SIGNATURE,
+                        sevenzip::SIGNATURE,
+                    ]
+                    .iter()
+                    .any(|sig| head.starts_with(sig) || sig.starts_with(&head))
+                    {
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            return Err(lacks(&file.name));
+        }
+        if !headers.is_empty() {
+            return Err(Error::Missing(
+                "PAR2 cannot identify a repaired first article.".into(),
+            ));
         }
     }
     // Set only now: a layout that failed above fails this step.
