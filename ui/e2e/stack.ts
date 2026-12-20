@@ -146,6 +146,15 @@ export async function startServer(dir: string, options: Options = {}): Promise<S
   mkdirSync(join(dir, "tmp"), { recursive: true });
   const logPath = join(dir, "server.log");
   const out = createWriteStream(logPath);
+  // A log that cannot be written fails the start or the stop of this test; it never ends the worker.
+  let logError: Error | null = null;
+  out.on("error", (error) => {
+    logError ??= error;
+  });
+  await new Promise<void>((done, fail) => {
+    out.once("ready", () => done());
+    out.once("error", fail);
+  });
   let printed = "";
   const child = spawn(BIN, [], { cwd: dir, env: environment(dir, options.admin), stdio: ["ignore", "pipe", "pipe"] });
   running.add(child);
@@ -154,8 +163,12 @@ export async function startServer(dir: string, options: Options = {}): Promise<S
   const ended = new Promise<void>((done) => child.once("close", () => done()));
   const close = async () => {
     await ended;
-    out.end();
-    await finished(out);
+    if (!out.destroyed) {
+      out.end();
+      // A failure here is also in `logError`.
+      await finished(out).catch(() => {});
+    }
+    if (logError) throw new Error(`cannot write ${logPath}: ${logError.message}`);
   };
   // A binary that cannot be run reports `error` and never `exit`.
   const started = new Promise<Error | null>((done) => {
@@ -164,7 +177,7 @@ export async function startServer(dir: string, options: Options = {}): Promise<S
   });
   // A later `error`, for example a signal that could not be sent, must not end the worker.
   child.on("error", (error) => {
-    if (!out.writableEnded) out.write(`${error.message}\n`);
+    if (out.writable) out.write(`${error.message}\n`);
   });
   for (const stream of [child.stdout, child.stderr]) {
     stream.on("data", (chunk: Buffer) => {
@@ -176,7 +189,8 @@ export async function startServer(dir: string, options: Options = {}): Promise<S
   const failure = await started;
   if (failure) {
     running.delete(child);
-    await close();
+    // The reason the start failed matters more than a log that could not be written.
+    await close().catch(() => {});
     throw new Error(`cannot run the server binary: ${failure.message}`);
   }
   let url: string | null;
@@ -184,7 +198,7 @@ export async function startServer(dir: string, options: Options = {}): Promise<S
     url = await ready(child, () => printed, logPath, options.admin);
   } catch (error) {
     await stop(child);
-    await close();
+    await close().catch(() => {});
     throw error;
   }
   if (!url) {
