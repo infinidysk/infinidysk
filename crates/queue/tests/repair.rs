@@ -4380,15 +4380,21 @@ async fn a_repeated_or_reposted_part_leaves_only_the_real_gap() {
 
 #[tokio::test]
 async fn repaired_omission_survives_queue_retry_and_reopening_the_file() {
-    repair_duplicate(false, None, 20_000, 100_000).await;
+    repair_duplicate(false, None, 20_000, 100_000, 40_000).await;
     // A short tail listed twice understates the protected length on retry.
-    repair_duplicate(false, None, 20_000, 92_000).await;
-    repair_duplicate(false, None, 8_000, 100_000).await;
+    repair_duplicate(false, None, 20_000, 92_000, 40_000).await;
+    repair_duplicate(false, None, 8_000, 100_000, 40_000).await;
+}
+
+#[tokio::test]
+async fn an_omitted_first_article_supplies_the_header_on_retry() {
+    repair_duplicate(false, None, 20_000, 100_000, 0).await;
+    repair_duplicate(false, Some(0), 8_000, 100_000, 0).await;
 }
 
 #[tokio::test]
 async fn a_repaired_repost_refreshes_the_stored_layout_and_survives_restart() {
-    repair_duplicate(true, None, 20_000, 100_000).await;
+    repair_duplicate(true, None, 20_000, 100_000, 40_000).await;
 }
 
 #[path = "support/sevenzip.rs"]
@@ -4396,21 +4402,25 @@ mod archive_fixture;
 
 #[tokio::test]
 async fn a_stored_member_reads_across_the_repaired_omission() {
-    repair_duplicate(false, Some(0), 20_000, 100_000).await;
-    repair_duplicate(true, Some(0), 20_000, 100_000).await;
+    repair_duplicate(false, Some(0), 20_000, 100_000, 40_000).await;
+    repair_duplicate(true, Some(0), 20_000, 100_000, 40_000).await;
     // Reading the signature of the second member exposes the repost at
     // import. Repair must belong to the queue before any item exists.
-    repair_duplicate(true, Some(20_000), 20_000, 100_000).await;
+    repair_duplicate(true, Some(20_000), 20_000, 100_000, 40_000).await;
 }
 
 #[allow(clippy::unwrap_used)] // Test setup and assertions shared by the three delivery cases.
-async fn repair_duplicate(repost: bool, padding: Option<usize>, size: usize, length: usize) {
+async fn repair_duplicate(
+    repost: bool,
+    padding: Option<usize>,
+    size: usize,
+    length: usize,
+    offset: usize,
+) {
     use infinidysk_core::{ItemId, blob};
     use infinidysk_db::{Db, JobStatus, repair::Owner};
     use infinidysk_nntp::{RepairKey, patch::Store};
     use infinidysk_queue::{Queue, Submission, repair};
-    use infinidysk_vfs::{Delivery, Origin, Vfs};
-    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
     let mut bytes = data(length);
     bytes[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
@@ -4439,22 +4449,40 @@ async fn repair_duplicate(repost: bool, padding: Option<usize>, size: usize, len
     let set = build_set(&[(name, blocks)], 1, &[0, 1, 2, 3, 4]);
     let parts = post("a", name, &posted, size);
     let mut listing = parts.clone();
-    let gap = 40_000 / size;
+    let gap = offset / size;
     listing.remove(gap);
-    listing.insert(1, parts.last().unwrap().clone());
+    let duplicate = gap.min(1);
+    listing.insert(duplicate, parts.last().unwrap().clone());
+    // Copies of the header and the second part under other IDs.
+    let copies: Vec<_> = if offset == 0 {
+        [("head@test", &parts[0]), ("copy@test", &parts[1])]
+            .map(|(id, article)| {
+                let mut article = article.clone();
+                id.clone_into(&mut article.message_id);
+                article
+            })
+            .into()
+    } else {
+        Vec::new()
+    };
     let mut served = parts
         .into_iter()
         .enumerate()
         .filter_map(|(i, a)| (i != gap).then_some(a))
         .collect::<Vec<_>>();
     if repost {
-        "extra@test".clone_into(&mut listing[1].message_id);
-        served.push(listing[1].clone());
+        "extra@test".clone_into(&mut listing[duplicate].message_id);
+        served.push(listing[duplicate].clone());
     }
     let index = post("p", "set.par2", &set.index, 20_000);
     let rows = post("r", "set.vol0+5.par2", &set.recovery.concat(), 20_000);
+    let subject = if padding.is_some() && offset == 0 {
+        "source.bin"
+    } else {
+        name
+    };
     let mut xml = document_xml(&[
-        (name, &listing),
+        (subject, &listing),
         ("set.par2", &index),
         ("set.vol0+5.par2", &rows),
     ]);
@@ -4465,6 +4493,16 @@ async fn repair_duplicate(repost: bool, padding: Option<usize>, size: usize, len
             1,
         );
     }
+    // A different posting of the same length for the retry identity checks.
+    let other = if offset == 0 {
+        let mut other = bytes.clone();
+        other.resize(length, 0);
+        other[3 * size] ^= 1;
+        post("other", "other.mkv", &other, size)
+    } else {
+        Vec::new()
+    };
+    served.extend(other.iter().chain(&copies).cloned());
     let server = LoopbackServer::start(served.into_iter().chain(index).chain(rows))
         .await
         .unwrap();
@@ -4561,7 +4599,7 @@ async fn repair_duplicate(repost: bool, padding: Option<usize>, size: usize, len
         panic!("only the omitted part needs repair")
     };
     assert!(patch.source.message_id.is_none());
-    assert!(payload == &posted[40_000..40_000 + size]);
+    assert!(payload == &posted[offset..offset + size]);
     let receipt = store.write(patch, payload, || false).unwrap();
     assert_eq!(db.omitted_ranges(&source).await.unwrap(), []);
     let refreshed = metadata.map(|mut meta| {
@@ -4588,6 +4626,17 @@ async fn repair_duplicate(repost: bool, padding: Option<usize>, size: usize, len
     assert_eq!(ranges.len(), 1);
     assert_eq!(ranges[0].range, patch.source.range);
     assert_eq!(ranges[0].generation, source.generation());
+    if offset == 0 {
+        check_header_retry(
+            &pool,
+            nzb::parse(xml.as_bytes()).unwrap(),
+            ranges[0],
+            &other,
+            &copies,
+            padding.is_some(),
+        )
+        .await;
+    }
     db.finish_par2(
         job.claim(),
         3,
@@ -4610,6 +4659,12 @@ async fn repair_duplicate(repost: bool, padding: Option<usize>, size: usize, len
         "{:?}",
         history.fail_message
     );
+    // Include the archive header in the posted offset. Start the seek
+    // far enough back to cross the repaired boundary inside the member.
+    let seek = if offset == 0 { size - 64 } else { offset - 1 };
+    if offset == 0 {
+        check_read(&db, Arc::clone(&pool), &bytes, seek).await;
+    }
     drop((queue, pool, store));
     db.close().await;
 
@@ -4620,6 +4675,114 @@ async fn repair_duplicate(repost: bool, padding: Option<usize>, size: usize, len
         &db,
         Store::open(&root.join("store"), 1_000_000).unwrap(),
     );
+    check_read(&db, pool, &bytes, seek).await;
+    db.close().await;
+}
+
+async fn check_header_retry(
+    pool: &Arc<Client>,
+    mut nzb: nzb::Nzb,
+    key: infinidysk_core::repair::Omitted,
+    other: &[Article],
+    copies: &[Article],
+    archive: bool,
+) {
+    use infinidysk_queue::import::{self, Imported, Rules};
+
+    let attempt = async |nzb: &nzb::Nzb, generation| {
+        import::import(
+            pool,
+            nzb,
+            "input",
+            "tv",
+            &Rules::default(),
+            None,
+            Arc::default(),
+            None,
+            Some((key.nzb, generation)),
+            true,
+            &[key],
+        )
+        .await
+    };
+    let rejected = async |nzb: &nzb::Nzb, generation| {
+        assert!(matches!(attempt(nzb, generation).await,
+            Err(import::Error::Missing(reason)) if reason.ends_with("the NZB lacks segments of this file")));
+    };
+    if archive {
+        // The subject hides the archive. Another output cannot turn a failed
+        // archive repair into a dropped sidecar and a successful import.
+        nzb.files.extend(document(&[("other.mkv", other)]).files);
+    } else {
+        // Reordering the survivors requires a second read of the displaced suffix.
+        let segments = &mut nzb.files[0].segments;
+        segments[0] = segments[1].clone();
+        segments.swap(2, 4);
+        let segments_count = segments.len();
+        rejected(&nzb, key.generation + 1).await;
+        let Ok(Imported::Files { outputs, .. }) = attempt(&nzb, key.generation).await else {
+            panic!("the committed header and reordered survivors should verify");
+        };
+        let infinidysk_core::FileMeta::Nzb(file) = &outputs[0].meta else {
+            panic!("plain file")
+        };
+        assert!(file.segments.sizes_trusted);
+        assert_eq!(file.segments.items.len(), segments_count);
+        assert_eq!(file.segments.items[0].id, "");
+        assert!(
+            file.segments.items[1..]
+                .iter()
+                .enumerate()
+                .all(|(i, s)| s.id == format!("a-{}@loopback", i + 1))
+        );
+        // After a header copy, the next listed copy of a verified part holds
+        // the same bytes at the same place. Keep the verified IDs.
+        let reordered = nzb.files[0].segments.clone();
+        let copy = |i: usize, article: &Article| {
+            let mut segment = reordered[i].clone();
+            segment.id.clone_from(&article.message_id);
+            segment
+        };
+        nzb.files[0].segments = vec![
+            reordered[0].clone(),
+            copy(0, &copies[0]),
+            copy(0, &copies[1]),
+            reordered[4].clone(),
+            reordered[3].clone(),
+            reordered[2].clone(),
+        ];
+        let Ok(Imported::Files { outputs, .. }) = attempt(&nzb, key.generation).await else {
+            panic!("a copy at a verified place should not reject the file");
+        };
+        let infinidysk_core::FileMeta::Nzb(file) = &outputs[0].meta else {
+            panic!("plain file")
+        };
+        let ids: Vec<_> = file.segments.items.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "head@test",
+                "a-1@loopback",
+                "a-2@loopback",
+                "a-3@loopback",
+                "a-4@loopback"
+            ]
+        );
+        nzb.files[0].segments = reordered;
+        nzb.files.push(nzb.files[0].clone());
+        rejected(&nzb, key.generation).await;
+        nzb.files.pop();
+    }
+    // Same length and repaired prefix, but a foreign article beyond it.
+    nzb.files[0].segments[3].id.clone_from(&other[3].message_id);
+    rejected(&nzb, key.generation).await;
+}
+
+#[allow(clippy::unwrap_used)] // A failed read fails this test.
+async fn check_read(db: &infinidysk_db::Db, pool: Arc<Client>, bytes: &[u8], seek: usize) {
+    use infinidysk_vfs::{Delivery, Origin, Vfs};
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+
     let vfs = Vfs::new(
         db.clone(),
         pool,
@@ -4647,11 +4810,12 @@ async fn repair_duplicate(repost: bool, padding: Option<usize>, size: usize, len
     let mut read = Vec::new();
     handle.read_to_end(&mut read).await.unwrap();
     assert!(read == bytes);
-    handle.seek(std::io::SeekFrom::Start(39_999)).await.unwrap();
+    handle
+        .seek(std::io::SeekFrom::Start(seek as u64))
+        .await
+        .unwrap();
     handle.read_exact(&mut read[..20_002]).await.unwrap();
-    assert!(read[..20_002] == bytes[39_999..60_001]);
-    drop((handle, vfs));
-    db.close().await;
+    assert!(read[..20_002] == bytes[seek..seek + 20_002]);
 }
 
 #[tokio::test]

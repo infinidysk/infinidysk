@@ -100,6 +100,8 @@ pub trait HandoffWriter: Send + Sync {
 /// A job to hand off, in `/content/<category>/<folder>`.
 pub struct HandoffJob<'a> {
     pub job: JobId,
+    /// The exact NZB and generation used to read committed omissions during import.
+    pub repair_source: Option<(BlobId, i64)>,
     pub category: &'a str,
     pub folder: &'a str,
     /// Media kinds the Arrs owning the category import.
@@ -257,8 +259,7 @@ enum Outcome {
         checks: Vec<Option<FirstCheck>>,
         /// Posting time, Unix seconds.
         released: Option<i64>,
-        /// The NZB found in the job's content that the files came from.
-        inner: Option<Inner>,
+        nzb: PublishedNzb,
     },
     Failed(String),
     /// Failed after the attempt replaced the queued NZB; history names the replacement.
@@ -287,6 +288,12 @@ struct Running {
 struct Inner {
     xml: Vec<u8>,
     total_bytes: u64,
+}
+
+/// An inner NZB cannot inherit the wrapper's repair identity.
+enum PublishedNzb {
+    Queued(Option<(BlobId, i64)>),
+    Inner(Inner),
 }
 
 /// Snapshot of active imports across one watchdog tick for one job.
@@ -883,9 +890,9 @@ impl Queue {
                 outputs,
                 checks,
                 released,
-                inner,
+                nzb,
             } => {
-                self.publish(job, started, outputs, &checks, released, inner)
+                self.publish(job, started, outputs, &checks, released, nzb)
                     .await
             }
             Outcome::Removed => {
@@ -932,7 +939,7 @@ impl Queue {
     }
 
     /// Writes a successful import's folder, files and history; the caller holds `serial`,
-    /// so the folder found free stays free until the write. `inner` replaces the job's NZB.
+    /// so the folder found free stays free until the write.
     async fn publish(
         &self,
         job: &QueueEntry,
@@ -940,7 +947,7 @@ impl Queue {
         outputs: Vec<Output>,
         checks: &[Option<FirstCheck>],
         released: Option<i64>,
-        inner: Option<Inner>,
+        nzb: PublishedNzb,
     ) -> Result<(), Error> {
         let content = self
             .db
@@ -953,11 +960,14 @@ impl Queue {
             let reason = "Duplicate NZB: the download folder for this NZB already exists.";
             return self.fail(job, started, reason.to_owned()).await;
         };
-        let nzb_blob = inner.as_ref().map_or(job.nzb_blob, |_| BlobId::new());
+        let (nzb_blob, repair_source) = match &nzb {
+            PublishedNzb::Queued(source) => (job.nzb_blob, *source),
+            PublishedNzb::Inner(_) => (BlobId::new(), None),
+        };
         let (items, mut blobs, files) = tree(dir, nzb_blob, released, outputs)?;
         let count = files.len();
         let mut history = history(job, started, JobStatus::Completed, None, Some(items[0].id));
-        if let Some(inner) = inner {
+        if let PublishedNzb::Inner(inner) = nzb {
             // A retry from history must not open the inner NZB's files with the wrapper's password.
             history.file_name = names::without_password(&job.file_name);
             history.nzb_blob = Some(nzb_blob);
@@ -972,6 +982,7 @@ impl Queue {
             let kinds = rules.owners.get(&job.category.to_lowercase());
             let request = HandoffJob {
                 job: job.id,
+                repair_source,
                 category: &category.name,
                 folder: &items[0].name,
                 kinds: kinds.map_or(&[], Vec::as_slice),
@@ -1104,6 +1115,10 @@ impl Queue {
             // The password in the job's name opens what the job posted, not an inner NZB's files.
             let named = names::password(&job.file_name).filter(|_| inner.is_none());
             let password = named.or_else(|| parsed.meta("password").next());
+            let repair_source = source
+                .as_ref()
+                .filter(|_| inner.is_none())
+                .map(|source| (source.nzb(), source.generation()));
             let imported = tokio::select! {
                 // A removal wins before the import sends its first request.
                 biased;
@@ -1118,10 +1133,7 @@ impl Queue {
                     password,
                     Arc::clone(progress),
                     self.verifier.get().map(|v| &**v as &dyn Verifier),
-                    source
-                        .as_ref()
-                        .filter(|_| inner.is_none())
-                        .map(|source| (source.nzb(), source.generation())),
+                    repair_source,
                     source.is_some(),
                     if inner.is_none() { &omitted } else { &[] },
                 ) => imported,
@@ -1139,7 +1151,7 @@ impl Queue {
                         outputs,
                         checks,
                         released: parsed.files.iter().filter_map(|f| f.date).min(),
-                        inner,
+                        nzb: inner.map_or(PublishedNzb::Queued(repair_source), PublishedNzb::Inner),
                     });
                 }
                 Ok(Imported::Nzb(raw)) => raw,

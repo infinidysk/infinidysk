@@ -789,19 +789,29 @@ mod tests {
         let (shard0, _lease0) = io.pick_shard();
         assert_eq!(io.stats().active_shards, 1);
 
-        // Burn ~80 ms on shard 0 so its busy ratio crosses 50% over the 40 ms window.
-        let done = shard0.handle().spawn(async {
+        // Pick while shard 0 is still busy. The test task may resume after
+        // the entire busy window has expired.
+        let runtime = Arc::clone(&io);
+        let metrics = Arc::clone(&shard0.metrics);
+        let mut done = shard0.handle().spawn(async move {
+            // A task queued before the runtime starts can run before its
+            // first unpark hook. Let the reactor wake us in that case.
+            let mut ticks = tokio::time::interval(Duration::from_millis(1));
+            while metrics.parked.load(Ordering::Relaxed) {
+                ticks.tick().await;
+            }
             let until = Instant::now() + Duration::from_millis(80);
             while Instant::now() < until {
                 std::hint::spin_loop();
             }
+            runtime.pick_shard()
         });
-        tokio::time::timeout(Duration::from_secs(5), done)
-            .await
-            .expect("burn task timed out")
-            .expect("burn task panicked");
+        let Ok(result) = tokio::time::timeout(Duration::from_secs(5), &mut done).await else {
+            done.abort();
+            panic!("burn task timed out");
+        };
+        let (shard1, _lease1) = result.expect("burn task panicked");
 
-        let (shard1, _lease1) = io.pick_shard();
         assert_eq!(io.stats().active_shards, 2);
         assert_ne!(shard0.index, shard1.index);
         io.shutdown_and_join();
@@ -994,37 +1004,26 @@ mod tests {
 
     #[tokio::test]
     async fn cool_overflow_shard_reconsolidates_final_connection_to_shard_zero() {
-        let io = Arc::new(
-            IoRuntime::new(IoRuntimeConfig {
-                min_shards: 1,
-                max_shards: 2,
-                scale_up_busy_pct: 50,
-                scale_up_window: Duration::from_millis(40),
-            })
-            .expect("start io runtime"),
-        );
+        let io = IoRuntime::new(IoRuntimeConfig {
+            min_shards: 1,
+            max_shards: 2,
+            scale_up_busy_pct: 50,
+            scale_up_window: Duration::from_millis(40),
+        })
+        .expect("start io runtime");
         let (shard0, _lease0) = io.pick_shard();
-        let done = shard0.handle().spawn(async {
-            let until = Instant::now() + Duration::from_millis(80);
-            while Instant::now() < until {
-                std::hint::spin_loop();
-            }
-        });
-        tokio::time::timeout(Duration::from_secs(5), done)
-            .await
-            .expect("burn task timed out")
-            .expect("burn task panicked");
-
-        let (shard1, _lease1) = io.pick_shard();
+        // Scale-up has its own test. Start with a single idle overflow connection.
+        let shard1 = io.try_grow(1).expect("start overflow shard");
+        let _lease1 = shard1.acquire_lease();
         assert_eq!(shard1.index, 1);
         assert_eq!(shard1.connections(), 1);
 
-        // Wait past both the 40 ms busy window and 50 ms rebalance cooldown while both shards sit idle.
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // The first migration becomes eligible one cooldown after shard creation.
+        tokio::time::sleep_until((shard1.metrics.origin + REBALANCE_COOLDOWN).into()).await;
         let (target, _target_lease) = io
             .select_rebalance_target(&shard1)
             .expect("cool overflow shard should consolidate its final connection back to shard 0");
-        assert_eq!(target.index, 0);
+        assert!(Arc::ptr_eq(&target, &shard0));
         io.shutdown_and_join();
     }
 }
