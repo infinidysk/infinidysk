@@ -270,10 +270,6 @@ async fn run(
         Some(primary),
     )
     .await;
-    // The exits, the update swap and the restart below end the process without destructors.
-    // `close` writes the queued lines on a best effort (it waits about 1.1 s at most); every
-    // line logged from here on is in the log file before the call that logs it returns.
-    logs::close();
     let exit = match served {
         Ok(exit) => exit,
         // Invalid settings are a known failure: one line, no backtrace.
@@ -295,6 +291,9 @@ async fn run(
                 eprintln!("{message}: {reason}");
             }
             failed_start(candidate.as_ref(), &error);
+            // `exit` runs no destructors: the queued lines, the warning above among them, are
+            // written here, on a best effort.
+            logs::close();
             std::process::exit(1);
         }
         Err(error) => {
@@ -310,6 +309,12 @@ async fn run(
     // Serving ended in order. Before a new version was ready, that is a stop or a restart
     // someone asked for, not a failed start.
     excuse(candidate.as_ref());
+    // The update swap and the restart below end the process without destructors. `close`
+    // comes after the start of a new version is settled, so its wait cannot run into the
+    // start timer. It writes the queued lines on a best effort (it waits about 1.1 s at
+    // most). Every line logged from here on is in the log file before the call that logs it
+    // returns; that call waits while the writer thread is still in a write.
+    logs::close();
     if exit == Exit::Update {
         let exe = exe.context("finding the binary to update")?;
         let stopping = || signalled.load(Ordering::Relaxed);
