@@ -30,7 +30,9 @@ fn epoch() -> Instant {
 
 /// Every simulated host has its own paused clock, and each starts at the real time of its
 /// creation. The epoch lies an hour before the first call in real time, so no clock of the
-/// process reads a time before it.
+/// process reads a time before it. The subtraction also works on a machine that booted
+/// less than an hour ago: an `Instant` on Unix counts signed seconds and can lie before
+/// the boot.
 #[cfg(turmoil)]
 fn epoch() -> Instant {
     let now = std::time::Instant::now();
