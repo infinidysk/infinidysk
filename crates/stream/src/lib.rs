@@ -414,8 +414,8 @@ struct Fetch {
     expect: Arc<Mutex<Option<Expect>>>,
     /// The reader has needed this fetch as its head.
     waited: bool,
-    /// A blocking refetch already replaced the scheduled primary.
-    refetched: bool,
+    /// This segment already used its one retry after a final-article transfer timeout.
+    timeout_retried: bool,
     /// Bytes of a fetch the reader was already waiting on when it started, served
     /// before the whole article is in.
     partial: Option<Partial>,
@@ -1112,7 +1112,7 @@ impl SegmentReader {
                     started: Instant::now(),
                     expect,
                     waited: false,
-                    refetched: false,
+                    timeout_retried: false,
                     partial: None,
                     urgent: None,
                     demand,
@@ -1203,7 +1203,7 @@ impl SegmentReader {
                 started: Instant::now(),
                 expect,
                 waited: false,
-                refetched: false,
+                timeout_retried: false,
                 partial,
                 urgent,
                 demand,
@@ -1321,6 +1321,7 @@ impl SegmentReader {
         cx: &mut Context<'_>,
         index: usize,
         previous: Option<Partial>,
+        timeout_retried: bool,
     ) -> Poll<io::Result<()>> {
         self.head = index;
         let gap_epoch = self.gap_epoch();
@@ -1381,7 +1382,7 @@ impl SegmentReader {
             started: Instant::now(),
             expect,
             waited: true,
-            refetched: true,
+            timeout_retried,
             partial,
             urgent: None,
             demand: Some(demand),
@@ -1703,7 +1704,7 @@ impl SegmentReader {
             gap_epoch,
             partial,
             wait,
-            refetched,
+            timeout_retried,
             ..
         } = self
             .pending
@@ -1720,11 +1721,17 @@ impl SegmentReader {
             let tail_timeout = self.head == self.end
                 && matches!(provider_error(error), Some(Error::Timeout))
                 && wait.is_some_and(|w| w.transfer_timed_out());
-            // A replacement's second transfer timeout reaches the caller, even after a pin.
-            let stale = self.gap_epoch() != gap_epoch && !(refetched && tail_timeout);
-            // Also retry failed read-ahead on demand or a stale failure after a pin.
-            if (tail_timeout && !refetched) || retry_on_demand || stale {
-                return self.refetch_head(cx, index, partial);
+            // A replacement's second transfer timeout reaches the caller, even after a
+            // pin. Only the timeout retry counts toward that limit, so an earlier demand
+            // retry (after `Closed`) still leaves it for the replacement.
+            let retry = if tail_timeout {
+                !timeout_retried || retry_on_demand
+            } else {
+                // Also retry failed read-ahead on demand or a stale failure after a pin.
+                retry_on_demand || self.gap_epoch() != gap_epoch
+            };
+            if retry {
+                return self.refetch_head(cx, index, partial, timeout_retried || tail_timeout);
             }
         }
         // A failed segment is fetched again by the next read at this position.
@@ -1744,7 +1751,9 @@ impl SegmentReader {
                 };
                 match gaps.filled(gap_epoch, index, sizes, may_repair) {
                     Ok(true) => (),
-                    Ok(false) => return self.refetch_head(cx, index, partial),
+                    Ok(false) => {
+                        return self.refetch_head(cx, index, partial, timeout_retried);
+                    }
                     Err(error) => {
                         if let Some(suppressed) = gaps.log() {
                             tracing::warn!(reason = %error, suppressed, "stopping a read over too much damage");
