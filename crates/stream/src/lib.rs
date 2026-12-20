@@ -1288,19 +1288,23 @@ impl SegmentReader {
 
     /// Partial-body progress channel for a fetch, or `(None, None)` when this reader
     /// serves only whole verified articles. On a retry after bytes were already served,
-    /// streaming stops and the prior partial state stays for the divergence check.
+    /// streaming stops and the prior partial state stays for the divergence check, also
+    /// when the reader switched to whole articles after serving them.
     fn partial_fetch(
         &self,
         armed: bool,
         previous: Option<Partial>,
     ) -> (Option<Progress>, Option<Partial>) {
-        if self.strict || self.delivery == ArticleDelivery::Whole {
+        if self.strict {
             return (None, None);
         }
         if let Some(mut old) = previous.filter(|p| !p.served.is_empty()) {
             // Compare the replacement with every byte already delivered before serving more.
             old.stopped = true;
             return (None, Some(old));
+        }
+        if self.delivery == ArticleDelivery::Whole {
+            return (None, None);
         }
         let wanted = Arc::new(AtomicBool::new(armed));
         let (tx, rx) = mpsc::unbounded_channel();
@@ -3228,5 +3232,28 @@ mod tests {
         drop(reader);
         assert_eq!(rx.try_recv(), Ok((0, Fault::Missing)));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_retry_after_switching_to_whole_articles_keeps_served_ranges() {
+        let layout = Arc::new(Layout::new(vec![Segment {
+            message_id: "whole@test".into(),
+            size: 3,
+            expect: None,
+            trusted: true,
+        }]));
+        let reader = SegmentReader::new(Arc::new(Client::new([])), layout, 1).with_whole_articles();
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut served = Partial::new(rx, Arc::new(AtomicBool::new(false)));
+        served.served.push(0..2);
+        let (progress, partial) = reader.partial_fetch(true, Some(served));
+        assert!(progress.is_none(), "whole articles stream nothing new");
+        let partial = partial.expect("served ranges stay for the divergence check");
+        assert!(partial.stopped);
+        assert_eq!(partial.served, [0..2]);
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let unserved = Partial::new(rx, Arc::new(AtomicBool::new(false)));
+        let (progress, partial) = reader.partial_fetch(true, Some(unserved));
+        assert!(progress.is_none() && partial.is_none());
     }
 }
