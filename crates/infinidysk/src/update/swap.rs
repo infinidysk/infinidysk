@@ -670,6 +670,10 @@ pub fn log_settled(marker: &Marker) {
 /// Replaces this process with `binary`, with the arguments this process got. Returns only
 /// when that fails.
 pub fn start(binary: &Path) -> io::Error {
+    // `exec` runs no destructors, so the log queue is closed first: its lines are written on
+    // a best effort, for about 1.1 s at most. A rollback can start the old binary while the
+    // queue is live.
+    crate::logs::close();
     Command::new(binary)
         .args(std::env::args_os().skip(1))
         .exec()
@@ -709,6 +713,9 @@ impl Candidate {
                 // The start still hangs, and the old binary could not be started either.
                 // Ending the process lets a supervisor start it again.
                 if watched.failed(Failure::StartTimeout, &detail) {
+                    // `exit` runs no destructors. `failed` closed the log queue before it
+                    // tried the old binary, unless the log file was opened after that.
+                    crate::logs::close();
                     std::process::exit(1);
                 }
             });
