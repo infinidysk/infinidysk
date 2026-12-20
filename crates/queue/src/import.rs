@@ -764,8 +764,15 @@ async fn plan(
             let matched = hash_16k
                 .and_then(|hash| {
                     let bytes = file.bytes();
-                    let mut matches = par2.files.iter().filter(|(_, _, f)| {
-                        f.hash_16k == hash && f.length <= bytes && f.length * 100 >= bytes * 95
+                    let mut matches = par2.files.iter().filter(|(set, _, f)| {
+                        // A short duplicate can leave the listing smaller than the
+                        // source. A committed gap and matching headers establish its length.
+                        f.hash_16k == hash
+                            && ((f.length <= bytes && f.length * 100 >= bytes * 95)
+                                || (first.as_ref().is_some_and(|b| b.file_size == f.length)
+                                    && set.is_some_and(|id| {
+                                        repairs.contains_key(&(id, f.id, f.length))
+                                    })))
                     });
                     let first = matches.next()?;
                     let others: Vec<_> = matches.collect();

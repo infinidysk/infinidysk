@@ -4407,7 +4407,13 @@ async fn repair_duplicate(repost: bool, archive: bool, size: usize) {
     use infinidysk_vfs::{Delivery, Origin, Vfs};
     use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
-    let mut bytes = data(100_000);
+    // A short tail listed twice understates the protected length on retry.
+    let length = if !archive && !repost && size == 20_000 {
+        92_000
+    } else {
+        100_000
+    };
+    let mut bytes = data(length);
     bytes[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
     let (name, posted) = if archive {
         let pack = |data: &[u8]| archive_fixture::sevenzip(&[("clip.mkv", data)]);
@@ -4417,7 +4423,7 @@ async fn repair_duplicate(repost: bool, archive: bool, size: usize) {
     } else {
         ("clip.mkv", bytes.clone())
     };
-    assert_eq!(posted.len(), 100_000);
+    assert_eq!(posted.len(), length);
     let blocks = posted
         .as_chunks::<4000>()
         .0
@@ -4441,12 +4447,18 @@ async fn repair_duplicate(repost: bool, archive: bool, size: usize) {
     }
     let index = post("p", "set.par2", &set.index, 20_000);
     let rows = post("r", "set.vol0+5.par2", &set.recovery.concat(), 20_000);
-    let xml = document_xml(&[
+    let mut xml = document_xml(&[
         (name, &listing),
         ("set.par2", &index),
         ("set.vol0+5.par2", &rows),
-    ])
-    .replace("bytes=\"1\"", &format!("bytes=\"{size}\""));
+    ]);
+    for article in listing.iter().chain(&index).chain(&rows) {
+        xml = xml.replacen(
+            "bytes=\"1\"",
+            &format!("bytes=\"{}\"", article.wire.len()),
+            1,
+        );
+    }
     let server = LoopbackServer::start(served.into_iter().chain(index).chain(rows))
         .await
         .unwrap();
@@ -4567,7 +4579,7 @@ async fn repair_duplicate(repost: bool, archive: bool, size: usize) {
         job.claim(),
         3,
         "repaired",
-        100_000,
+        i64::try_from(length).unwrap(),
         i64::try_from(size).unwrap(),
         infinidysk_db::now_ms(),
         None,
