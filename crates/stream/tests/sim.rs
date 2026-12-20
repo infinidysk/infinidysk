@@ -226,7 +226,8 @@ struct Seek {
 impl Seek {
     fn ask(&self, to: u64) {
         self.to.set(Some(to));
-        self.asked.notify_one();
+        // Only a read in flight has to wake; between reads the player finds `to`.
+        self.asked.notify_waiters();
     }
 }
 
