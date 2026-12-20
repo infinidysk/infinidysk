@@ -40,7 +40,10 @@ test("a provider that cannot be reached is refused with the reason, and can stil
 
   const checked = page.waitForResponse((answer) => new URL(answer.url()).pathname === "/api/v1/providers/check");
   await sheet.getByRole("button", { name: msg("providers.sheet.submit_add") }).click();
-  const check = (await (await checked).json()) as Schemas["ProviderCheck"];
+  const answer = await checked;
+  // 200: the server dialled the port. A provider it refuses without a connection is a 400, also with a reason.
+  expect(answer.status()).toBe(200);
+  const check = (await answer.json()) as Schemas["ProviderCheck"];
   // The server writes the reason, so the test takes it from the answer and not from the catalog.
   expect(check.error, "the check answers with a reason").toBeTruthy();
   await expect(sheet.getByRole("alert")).toContainText(msgText("providers.sheet.login_failed", { error: check.error }));

@@ -89,7 +89,8 @@ function checkUiBuild(): void {
     .flatMap((folder) => readdirSync(join(repo, "ui", folder), { recursive: true, withFileTypes: true }))
     .filter((entry) => entry.isFile())
     .map((entry) => statSync(join(entry.parentPath, entry.name)).mtimeMs);
-  const newest = Math.max(statSync(join(repo, "ui/index.html")).mtimeMs, ...sources);
+  const inputs = ["index.html", "vite.config.ts", "package-lock.json"].map((file) => statSync(join(repo, "ui", file)).mtimeMs);
+  const newest = Math.max(...inputs, ...sources);
   if (newest > statSync(index).mtimeMs) throw new Error('ui/dist is older than the UI source; run "npm run build" in ui/');
   uiChecked = true;
 }
