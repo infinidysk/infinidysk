@@ -3,7 +3,7 @@
 
 use std::error::Error;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +21,8 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    KIB, REPETITIONS, SEED, Trace, client, generate, plain, read, seek_read, usage, wait_for_idle,
+    KIB, REPETITIONS, SEED, Scratch, Trace, client, generate, plain, read, seek_read, usage,
+    wait_for_idle,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -45,14 +46,6 @@ const LIMITS: repair::Limits = repair::Limits {
     comparisons: 10_000_000,
     retained_bytes: 1_000_000,
 };
-
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// A sample task that an early error exit aborts instead of detaching.
 struct Task<T>(Option<tokio::task::JoinHandle<T>>);
@@ -193,9 +186,7 @@ pub(super) fn run(
     if selected.peek().is_none() {
         return Err(format!("no PAR2 scenario matches {filter}").into());
     }
-    let path = std::env::temp_dir().join(format!("infinidysk-par2-bench-{}", ItemId::new()));
-    std::fs::create_dir(&path)?;
-    let root = Scratch(path);
+    let root = Scratch::create(&std::env::temp_dir(), "par2")?;
     let fixture = Fixture::generate(&root.0)?;
     let mut report = Map::new();
     let mut restoration = Ok(());

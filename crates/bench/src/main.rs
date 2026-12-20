@@ -4,18 +4,22 @@
 //! `cargo run -p infinidysk-bench --release -- [--scenario <substring>] [--json <path>] [--trace]`
 //!
 //! `--trace` traces each timed read and prints where the last one stalled.
+//! `--scenario disk-` selects the disk-cache workloads documented in `disk_bench.rs`.
 
 #![allow(clippy::cast_precision_loss)] // Byte counts stay far below 2^52.
 
+mod disk_bench;
 mod repair_bench;
 mod usage;
 
 use std::error::Error;
 use std::fmt::Write as _;
 use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use infinidysk_core::ItemId;
 use infinidysk_core::trace::{Summary, Trace};
 use infinidysk_nntp::{
     Client, Credentials, Downloads, Endpoint, IoRuntime, IoRuntimeConfig, Pool, PoolConfig,
@@ -33,6 +37,27 @@ const WINDOW: Duration = Duration::from_millis(250);
 const REPETITIONS: u32 = 3;
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn create(parent: &Path, label: &str) -> std::io::Result<Self> {
+        let dir = parent.join(format!("infinidysk-{label}-bench-{}", ItemId::new()));
+        std::fs::create_dir(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            eprintln!(
+                "could not remove benchmark directory {}: {error}",
+                self.0.display()
+            );
+        }
+    }
+}
 
 /// A remote provider: slow handshakes, per-response latency, per-connection bandwidth.
 const REMOTE: Impairment = Impairment {
@@ -240,8 +265,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         .filter(|s| s.name.contains(&filter))
         .peekable();
     let seek = SEEK_SCENARIO.contains(&filter);
-    let repair_only = selected.peek().is_none() && !seek;
-    if repair_only && repair_bench::scenarios(&filter).next().is_none() {
+    let playback = selected.peek().is_some() || seek;
+    let repair = !playback && repair_bench::scenarios(&filter).next().is_some();
+    if !playback && !repair && !disk_bench::matches(&filter) {
         return Err(format!("no scenario matches {filter:?}").into());
     }
 
@@ -260,11 +286,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         .on_thread_park(move || park.on_park())
         .on_thread_unpark(move || unpark.on_unpark())
         .build()?;
-    if repair_only {
+    if !playback {
         if trace {
-            return Err("--trace is not supported by the PAR2 scenarios".into());
+            let suite = if repair { "PAR2" } else { "disk-cache" };
+            return Err(format!("--trace is not supported by the {suite} scenarios").into());
         }
-        return repair_bench::run(
+        let run = if repair {
+            repair_bench::run
+        } else {
+            disk_bench::run
+        };
+        return run(
             &filter,
             json_path.as_deref(),
             &server_rt,
