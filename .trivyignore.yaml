@@ -1,0 +1,13 @@
+# Accepted CVEs for the image scan (.github/workflows/image-scan.yml), like the waivers in
+# deny.toml. Prefer a fix: a new build of the image installs the Ubuntu security updates.
+#
+# The scan checks these rules (.github/scripts/image-scan.sh): every waiver has a `statement`
+# with the reason and an `expired_at` date at most 90 days away, so the finding comes back
+# and is judged again. Add `paths` (a file in the image) or `purls` (one package) when the
+# reason only holds for that place. No other key is allowed.
+#
+#   - id: CVE-2026-00000
+#     paths: ["usr/bin/example"]
+#     statement: the image never runs this file; the entrypoint is infinidysk
+#     expired_at: 2027-03-01
+vulnerabilities: []
