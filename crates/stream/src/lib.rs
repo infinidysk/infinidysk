@@ -3251,7 +3251,8 @@ mod tests {
         assert!(progress.is_none(), "whole articles stream nothing new");
         let partial = partial.expect("served ranges stay for the divergence check");
         assert!(partial.stopped);
-        assert_eq!(partial.served, [0..2]);
+        assert_eq!(partial.served.len(), 1);
+        assert_eq!(partial.served[0], 0..2);
         let (_tx, rx) = mpsc::unbounded_channel();
         let unserved = Partial::new(rx, Arc::new(AtomicBool::new(false)));
         let (progress, partial) = reader.partial_fetch(true, Some(unserved));
