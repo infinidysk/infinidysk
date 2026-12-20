@@ -713,6 +713,9 @@ impl Candidate {
                 // The start still hangs, and the old binary could not be started either.
                 // Ending the process lets a supervisor start it again.
                 if watched.failed(Failure::StartTimeout, &detail) {
+                    // `exit` runs no destructors. `failed` closed the log queue before it
+                    // tried the old binary, unless the log file was opened after that.
+                    crate::logs::close();
                     std::process::exit(1);
                 }
             });
