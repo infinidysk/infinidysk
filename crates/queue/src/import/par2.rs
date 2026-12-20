@@ -1,7 +1,7 @@
 //! PAR2 index files of a release: the names, sizes and hashes they give its files.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use infinidysk_core::Par2Proof;
 
@@ -18,6 +18,8 @@ use crate::nzb::Nzb;
 pub(super) struct Par2 {
     pub(super) files: Vec<(Option<infinidysk_par2::Id>, u64, infinidysk_par2::File)>,
     pub(super) parity: Vec<bool>,
+    /// Files whose interior bodies already contradict uniform placement.
+    pub(super) nonuniform: HashSet<usize>,
     /// Prefix hashes completed by reading more than one article for metadata.
     pub(super) split_hashes: HashMap<usize, infinidysk_par2::Id>,
 }
@@ -52,6 +54,7 @@ pub(super) async fn read_par2(
     let mut files: Vec<(Option<infinidysk_par2::Id>, u64, infinidysk_par2::File)> = Vec::new();
     let mut parity = vec![false; nzb.files.len()];
     let mut split_hashes = HashMap::new();
+    let mut nonuniform = HashSet::new();
     let mut seen: HashMap<_, usize> = HashMap::new();
     let (mut articles, mut bytes) = (0, 0);
     let mut skipped = Vec::new();
@@ -94,6 +97,12 @@ pub(super) async fn read_par2(
                 break;
             };
             articles += 1;
+            if segments_read + 1 < nzb.files[i].segments.len()
+                && (body.offset != (segments_read * data.len()) as u64
+                    || body.data.len() != data.len())
+            {
+                nonuniform.insert(i);
+            }
             if !reader.push_bounded(&body.data, limit) {
                 break;
             }
@@ -168,6 +177,7 @@ pub(super) async fn read_par2(
     Ok(Par2 {
         files,
         parity,
+        nonuniform,
         split_hashes,
     })
 }
