@@ -4380,21 +4380,26 @@ async fn a_repeated_or_reposted_part_leaves_only_the_real_gap() {
 
 #[tokio::test]
 async fn repaired_omission_survives_queue_retry_and_reopening_the_file() {
-    repair_duplicate(false, None, 20_000, 100_000, 40_000).await;
+    repair_duplicate(Duplicate::Repeated, None, 20_000, 100_000, 40_000).await;
     // A short tail listed twice understates the protected length on retry.
-    repair_duplicate(false, None, 20_000, 92_000, 40_000).await;
-    repair_duplicate(false, None, 8_000, 100_000, 40_000).await;
+    repair_duplicate(Duplicate::Repeated, None, 20_000, 92_000, 40_000).await;
+    repair_duplicate(Duplicate::Repeated, None, 8_000, 100_000, 40_000).await;
 }
 
 #[tokio::test]
 async fn an_omitted_first_article_supplies_the_header_on_retry() {
-    repair_duplicate(false, None, 20_000, 100_000, 0).await;
-    repair_duplicate(false, Some(0), 8_000, 100_000, 0).await;
+    repair_duplicate(Duplicate::Repeated, None, 20_000, 100_000, 0).await;
+    repair_duplicate(Duplicate::Repeated, Some(0), 8_000, 100_000, 0).await;
 }
 
 #[tokio::test]
 async fn a_repaired_repost_refreshes_the_stored_layout_and_survives_restart() {
-    repair_duplicate(true, None, 20_000, 100_000, 40_000).await;
+    repair_duplicate(Duplicate::Repost, None, 20_000, 100_000, 40_000).await;
+}
+
+#[tokio::test]
+async fn offset_verification_waits_for_repair_before_publishing_a_repost() {
+    repair_duplicate(Duplicate::VerifiedRepost, None, 20_000, 100_000, 40_000).await;
 }
 
 #[path = "support/sevenzip.rs"]
@@ -4402,16 +4407,23 @@ mod archive_fixture;
 
 #[tokio::test]
 async fn a_stored_member_reads_across_the_repaired_omission() {
-    repair_duplicate(false, Some(0), 20_000, 100_000, 40_000).await;
-    repair_duplicate(true, Some(0), 20_000, 100_000, 40_000).await;
+    repair_duplicate(Duplicate::Repeated, Some(0), 20_000, 100_000, 40_000).await;
+    repair_duplicate(Duplicate::Repost, Some(0), 20_000, 100_000, 40_000).await;
     // Reading the signature of the second member exposes the repost at
     // import. Repair must belong to the queue before any item exists.
-    repair_duplicate(true, Some(20_000), 20_000, 100_000, 40_000).await;
+    repair_duplicate(Duplicate::Repost, Some(20_000), 20_000, 100_000, 40_000).await;
 }
 
-#[allow(clippy::unwrap_used)] // Test setup and assertions shared by the three delivery cases.
+#[derive(PartialEq, Eq)]
+enum Duplicate {
+    Repeated,
+    Repost,
+    VerifiedRepost,
+}
+
+#[allow(clippy::unwrap_used)] // Test setup and assertions shared by the delivery cases.
 async fn repair_duplicate(
-    repost: bool,
+    listing_kind: Duplicate,
     padding: Option<usize>,
     size: usize,
     length: usize,
@@ -4470,7 +4482,7 @@ async fn repair_duplicate(
         .enumerate()
         .filter_map(|(i, a)| (i != gap).then_some(a))
         .collect::<Vec<_>>();
-    if repost {
+    if listing_kind != Duplicate::Repeated {
         "extra@test".clone_into(&mut listing[duplicate].message_id);
         served.push(listing[duplicate].clone());
     }
@@ -4532,6 +4544,9 @@ async fn repair_duplicate(
     install(&pool, &db, store.clone());
     let queue = Queue::new(db.clone(), Arc::clone(&pool));
     queue.enable_par2();
+    if listing_kind == Duplicate::VerifiedRepost {
+        queue.update_rules(|rules| rules.verify_article_offsets = true);
+    }
     let id = queue
         .enqueue(
             &Submission {
@@ -4545,7 +4560,7 @@ async fn repair_duplicate(
         .await
         .unwrap();
     assert!(queue.process_next().await);
-    let after_import = repost && padding.unwrap_or_default() == 0;
+    let after_import = listing_kind == Duplicate::Repost && padding.unwrap_or_default() == 0;
     let (owner, metadata) = if after_import {
         let item = db
             .item_by_path("/content/tv/input/input.mkv")

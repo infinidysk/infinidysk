@@ -5072,6 +5072,11 @@ export interface components {
              * @default 30
              */
             nzb_retention_days: number;
+            /**
+             * @description Read whole files during import to verify each article's decoded offset.
+             * @default false
+             */
+            verify_article_offsets: boolean;
         };
         QueueJob: {
             /**
@@ -5932,7 +5937,8 @@ export interface components {
              * @default {
              *       "concurrency": 2,
              *       "extra_blocklist": [],
-             *       "nzb_retention_days": 30
+             *       "nzb_retention_days": 30,
+             *       "verify_article_offsets": false
              *     }
              */
             queue: components["schemas"]["Queue"];

@@ -13,6 +13,8 @@ pub struct Queue {
     pub extra_blocklist: Vec<String>,
     /// Days an NZB is kept after nothing uses it anymore; 0 deletes it at once.
     pub nzb_retention_days: u32,
+    /// Read whole files during import to verify each article's decoded offset.
+    pub verify_article_offsets: bool,
 }
 
 impl Default for Queue {
@@ -21,6 +23,7 @@ impl Default for Queue {
             concurrency: 2,
             extra_blocklist: Vec::new(),
             nzb_retention_days: 30,
+            verify_article_offsets: false,
         }
     }
 }

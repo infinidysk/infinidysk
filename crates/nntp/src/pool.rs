@@ -809,6 +809,16 @@ pub(crate) enum Command {
     Stat,
 }
 
+/// Which results a request can add to the shared caches.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CachePolicy {
+    Normal,
+    /// Cache successful bodies, but leave misses retryable.
+    SkipMiss,
+    /// Remember misses, but keep scan bodies out of the playback cache.
+    SkipBody,
+}
+
 /// Who a request is for, so its completion lands in the right counters and trace.
 #[derive(Clone)]
 pub(crate) struct Tag {
@@ -827,8 +837,7 @@ pub(crate) struct Tag {
     pub(crate) sink: Option<Arc<OnceLock<BodySink>>>,
     /// A hedge waits for a fresh connection and avoids the stalled socket.
     pub(crate) hedge: Option<HedgeHint>,
-    /// A provider's miss is remembered, so later requests skip that provider.
-    pub(crate) remember: bool,
+    pub(crate) cache: CachePolicy,
     /// A one-time import must be able to retry after a quota reset.
     pub(crate) migration: bool,
     /// Blocking vs read-ahead priority for playback stream requests; `None` treats a
@@ -853,7 +862,7 @@ impl Tag {
         expect: None,
         sink: None,
         hedge: None,
-        remember: true,
+        cache: CachePolicy::Normal,
         migration: false,
         demand: None,
         ramping: false,
@@ -3845,7 +3854,7 @@ impl Pool {
             reply: None,
             tag: Tag {
                 workload: Workload::Queue,
-                remember: false,
+                cache: CachePolicy::SkipMiss,
                 ..Tag::UNTRACKED
             },
             started: Instant::now(),

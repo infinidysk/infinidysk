@@ -1116,7 +1116,7 @@ export function Settings() {
                         </span>
                       </span>
                     }
-                    hint={t("settings.imports.sample_hint")}
+                    hint={t("settings.imports.availability_hint")}
                     error={fieldError("health.import_check_percent")}
                   >
                     <Slider
@@ -1130,6 +1130,14 @@ export function Settings() {
                       onValueChange={([import_check_percent]) => patch("health", { import_check_percent })}
                     />
                   </Field>
+                  <Toggle
+                    id="queue-verify-article-offsets"
+                    label={label(t("settings.imports.verify_offsets"), "queue.verify_article_offsets")}
+                    hint={t("settings.imports.verify_offsets_hint")}
+                    disabled={locked("queue.verify_article_offsets")}
+                    checked={draft.queue.verify_article_offsets}
+                    onChange={(verify_article_offsets) => patch("queue", { verify_article_offsets })}
+                  />
                   <Field
                     label={label(t("settings.imports.blocklist"), "queue.extra_blocklist")}
                     hint={<Trans i18nKey="settings.imports.blocklist_hint" components={{ code: <code /> }} />}
