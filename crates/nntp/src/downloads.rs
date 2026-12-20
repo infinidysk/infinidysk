@@ -1,8 +1,21 @@
+#[cfg(all(infinidysk_loom, test))]
+use loom::sync::{
+    Mutex, MutexGuard,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, PoisonError, Weak};
+#[cfg(not(all(infinidysk_loom, test)))]
+use std::sync::{
+    Mutex, MutexGuard,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
 use tokio::sync::{Notify, oneshot};
+
+#[cfg(test)]
+#[cfg(infinidysk_loom)]
+mod loom_models;
 
 /// Request slots shared by every provider pool. A freed slot goes to the oldest stream
 /// request that a reader is blocked on, then to the oldest stream read-ahead request,
@@ -11,8 +24,6 @@ use tokio::sync::{Notify, oneshot};
 #[derive(Debug)]
 pub struct Downloads {
     lanes: Mutex<Lanes>,
-    /// Mirror of `lanes.free` so a cancelled waiter can skip locking when no slot is free.
-    free_hint: AtomicUsize,
 }
 
 /// Priority lane in [`Downloads`].
@@ -100,7 +111,12 @@ struct DemandState {
 /// Serializes [`Demand::follow`] cycle checks with linking, so two concurrent joins
 /// cannot each pass the check and close a cycle together. Unlinking never creates a
 /// cycle, so `unfollow` does not take it.
+#[cfg(not(all(infinidysk_loom, test)))]
 static FOLLOW_LINKING: Mutex<()> = Mutex::new(());
+#[cfg(all(infinidysk_loom, test))]
+loom::lazy_static! {
+    static ref FOLLOW_LINKING: Mutex<()> = Mutex::new(());
+}
 
 /// Active claim keeping a [`Demand`] in the blocking lane until dropped.
 #[derive(Debug)]
@@ -694,9 +710,11 @@ impl Drop for AcquireCancel<'_> {
         }
         if let Some(rx) = self.rx.take() {
             drop(rx);
-            if self.downloads.free_hint.load(Ordering::SeqCst) > 0 {
-                Arc::clone(self.downloads).release(0);
-            }
+            // Always under the `lanes` lock, never behind a lock-free "is a slot free"
+            // check: a `release` that runs at the same time and misses this waiter's
+            // closed receiver must be followed by this pass, or the waiter behind waits
+            // with a free slot.
+            Arc::clone(self.downloads).release(0);
         }
     }
 }
@@ -743,7 +761,6 @@ impl Downloads {
                 readahead: VecDeque::new(),
                 background: VecDeque::new(),
             }),
-            free_hint: AtomicUsize::new(permits),
         })
     }
 
@@ -758,7 +775,6 @@ impl Downloads {
         let grew = capacity > lanes.capacity || reserve < lanes.reserve;
         lanes.capacity = capacity;
         lanes.reserve = reserve;
-        self.free_hint.store(lanes.free(), Ordering::SeqCst);
         grew
     }
 
@@ -838,7 +854,6 @@ impl Downloads {
             return None;
         }
         lanes.held += weight;
-        self.free_hint.store(lanes.free(), Ordering::SeqCst);
         drop(lanes);
         Some(Permit(Some(Arc::clone(self)), weight))
     }
@@ -856,7 +871,6 @@ impl Downloads {
             return None;
         }
         lanes.held += weight;
-        self.free_hint.store(lanes.free(), Ordering::SeqCst);
         drop(lanes);
         Some(Permit(Some(Arc::clone(self)), weight))
     }
@@ -899,7 +913,6 @@ impl Downloads {
             let mut weight = lanes.clamp_weight(lane, raw_weight(lane, unramped));
             if lanes.can_admit(lane, weight) {
                 lanes.held += weight;
-                self.free_hint.store(lanes.free(), Ordering::SeqCst);
                 drop(lanes);
                 return Some(Permit(Some(Arc::clone(self)), weight));
             }
@@ -919,7 +932,6 @@ impl Downloads {
                 weight = lanes.clamp_weight(lane, active_raw);
                 if lanes.can_admit(lane, weight) {
                     lanes.held += weight;
-                    self.free_hint.store(lanes.free(), Ordering::SeqCst);
                     drop(state);
                     drop(lanes);
                     return Some(Permit(Some(Arc::clone(self)), weight));
@@ -1018,9 +1030,7 @@ impl Downloads {
             let next = {
                 let mut guard = self.lock();
                 guard.held = guard.held.saturating_sub(returned);
-                let next = guard.pop_next();
-                self.free_hint.store(guard.free(), Ordering::SeqCst);
-                next
+                guard.pop_next()
             };
             let Some((slots, tx)) = next else {
                 return;

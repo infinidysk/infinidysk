@@ -19,5 +19,8 @@ zstd.workspace = true
 [target.'cfg(turmoil)'.dependencies]
 tokio = { workspace = true, features = ["time"] }
 
+[target.'cfg(infinidysk_loom)'.dev-dependencies]
+loom.workspace = true
+
 [lints]
 workspace = true

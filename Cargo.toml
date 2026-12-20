@@ -35,6 +35,7 @@ httpdate = "1.0.3"
 infinidysk-fuse = { version = "0.14.0", features = ["tokio-runtime", "unprivileged"] }
 ipnet = "2.12.2"
 jiff = { version = "1.0.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-always"] }
+loom = "0.7.3"
 lzma-rust2 = { version = "0.26.0", default-features = false, features = ["std"] }
 md-5 = "0.11.0"
 minisign-verify = "0.3.0"
@@ -110,7 +111,7 @@ infinidysk-webdav = { path = "crates/webdav" }
 # A crate that needs `unsafe` (allocator, for glibc `malloc_trim`) opts back in with `#![allow(unsafe_code)]`.
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)', 'cfg(turmoil)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)', 'cfg(turmoil)', 'cfg(infinidysk_loom)'] }
 
 [workspace.lints.clippy]
 correctness = { level = "deny", priority = -1 }

@@ -1,10 +1,23 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+#[cfg(all(infinidysk_loom, test))]
+use loom::sync::{
+    Mutex, MutexGuard,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
+use std::sync::{Arc, PoisonError};
+#[cfg(not(all(infinidysk_loom, test)))]
+use std::sync::{
+    Mutex, MutexGuard,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use std::time::Duration;
 
 use tokio::sync::Notify;
 
 use crate::sim::Instant;
+
+#[cfg(test)]
+#[cfg(infinidysk_loom)]
+mod loom_models;
 
 /// Failures counted towards a trip must fall within this window. Exceeds
 /// `(TRIP_FAILURES - 1) * (PROVIDER_TIMEOUT + margin)` so consecutive 30 s
