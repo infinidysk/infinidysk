@@ -1717,12 +1717,13 @@ impl SegmentReader {
             // No later completion can expose a trickle at the range end. Retry a
             // transfer timeout once, even if a seek has yet to reach its first byte.
             // refetch_head keeps any served ranges for the divergence check.
-            let timed_out_tail = self.head == self.end
-                && !refetched
+            let tail_timeout = self.head == self.end
                 && matches!(provider_error(error), Some(Error::Timeout))
                 && wait.is_some_and(|w| w.transfer_timed_out());
+            // A replacement's second transfer timeout reaches the caller, even after a pin.
+            let stale = self.gap_epoch() != gap_epoch && !(refetched && tail_timeout);
             // Also retry failed read-ahead on demand or a stale failure after a pin.
-            if timed_out_tail || retry_on_demand || self.gap_epoch() != gap_epoch {
+            if (tail_timeout && !refetched) || retry_on_demand || stale {
                 return self.refetch_head(cx, index, partial);
             }
         }
