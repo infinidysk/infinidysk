@@ -796,9 +796,6 @@ fn a_slow_provider_is_demoted_and_probed_back() {
                 // The third wave started the cooldown; a slow probe would double it.
                 ask.set(Some(FAST_LINK));
                 let demoted_at = last_wave.unwrap();
-                while run.stats(PRIMARY).busy > 0 {
-                    sleep(Duration::from_millis(10)).await;
-                }
                 let from = run.started.elapsed();
                 let primary_before = run.served(PRIMARY);
                 let backup_before = run.served(BACKUP);
