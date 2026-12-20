@@ -23,7 +23,7 @@ infinidysk-stream = { workspace = true, features = ["bench"] }
 infinidysk-testkit.workspace = true
 infinidysk-vfs.workspace = true
 infinidysk-webdav.workspace = true
-nix = { workspace = true, features = ["resource"] }
+nix = { workspace = true, features = ["fs", "resource"] }
 serde_json.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["io-util", "rt-multi-thread", "sync", "time"] }
