@@ -46,9 +46,17 @@ FROM scratch AS binary
 COPY --from=build /usr/local/bin/infinidysk /infinidysk
 
 FROM ubuntu:26.04
+# `upgrade` installs the Ubuntu security updates published since the base image was built.
+# A build reuses this layer from the cache, so the packages are as old as that layer. Move
+# the date to make every later build install them again; the image scan
+# (.github/workflows/image-scan.yml) says when that is needed.
+# /usr/bin/pebble is the base image's own service manager. This image never runs it, and no
+# package owns it, so `upgrade` cannot update it.
+ARG PACKAGES_REFRESHED=2026-12-20
 RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
     && apt-get install -y --no-install-recommends ca-certificates ffmpeg fuse3 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* /usr/bin/pebble
 COPY --from=build /usr/local/bin/infinidysk /usr/local/bin/infinidysk
 # Declared after the layers above so a new commit does not rebuild them.
 ARG COMMIT=""
