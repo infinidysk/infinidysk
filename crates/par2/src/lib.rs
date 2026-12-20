@@ -2755,7 +2755,7 @@ fn build(index: &mut Index, packets: &[Packet]) {
     let packets = || packets.iter().filter(move |p| p.set == set);
     let id = |b: &[u8]| -> Option<Id> { b.get(..16)?.try_into().ok() };
 
-    // Keep the first Unicode name per file, like the first file description.
+    // Keep the first non-empty Unicode name per file, like the first file description.
     // A later repeat must not change the result when Reader drops duplicate packets.
     let mut at: HashMap<Id, (usize, bool)> = HashMap::new();
     for p in packets().filter(|p| p.kind == FILE_DESC) {
@@ -2801,16 +2801,17 @@ fn build(index: &mut Index, packets: &[Packet]) {
                 })
                 .collect();
         } else if p.kind == UNICODE_NAME && !*named {
-            *named = true;
             let units: Vec<u16> = p.body[16..]
                 .as_chunks::<2>()
                 .0
                 .iter()
                 .map(|&u| u16::from_le_bytes(u))
                 .collect();
-            String::from_utf16_lossy(&units)
-                .trim_end_matches('\0')
-                .clone_into(&mut file.name);
+            let name = String::from_utf16_lossy(&units);
+            let name = name.trim_end_matches('\0');
+            // An empty name still replaces the ASCII name, but a later usable name wins.
+            *named = !name.is_empty();
+            name.clone_into(&mut file.name);
         }
     }
     if let Some(main) = main {
@@ -2857,6 +2858,26 @@ mod tests {
         let mut reader = Reader::default();
         let mut wire = Vec::new();
         for packet in [&desc, &first, &second, &first] {
+            wire.extend_from_slice(packet);
+            reader.push(packet);
+        }
+        assert_eq!(read(&wire).files[0].name, "a");
+        assert_eq!(reader.index().files, read(&wire).files);
+    }
+
+    #[test]
+    fn later_unicode_name_replaces_an_empty_one() {
+        let set = [1; 16];
+        let mut desc_body = [0; 60];
+        desc_body[56..].copy_from_slice(b"asci");
+        let desc = valid_packet(&set, FILE_DESC, &desc_body);
+        let empty = valid_packet(&set, UNICODE_NAME, &[0; 16]);
+        let named = valid_packet(&set, UNICODE_NAME, &[&[0; 16][..], &[b'a', 0]].concat());
+        let wire = [desc.as_slice(), &empty].concat();
+        assert_eq!(read(&wire).files[0].name, "");
+        let mut reader = Reader::default();
+        let mut wire = Vec::new();
+        for packet in [&desc, &empty, &named, &empty] {
             wire.extend_from_slice(packet);
             reader.push(packet);
         }
