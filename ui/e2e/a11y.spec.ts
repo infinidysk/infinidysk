@@ -1,6 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import type { Page } from "@playwright/test";
-import { compact, expect, openNavigation, test } from "./fixtures";
+import { ADMIN, compact, expect, openAccountMenu, test } from "./fixtures";
 import { msg } from "./messages";
 import { PAGES, arrived, overflow } from "./routes";
 
@@ -75,8 +75,13 @@ for (const scheme of SCHEMES) {
       await check(route.path);
     }
     // On a narrow window the navigation, the version link and the account button are in the top bar's menu.
+    await openAccountMenu(page);
+    await expect(page.getByRole("menu")).toBeVisible();
+    await check("the open account menu");
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("menu")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: msg("layout.account.menu", { name: ADMIN.username }) })).toBeFocused();
     if (compact(page)) {
-      await openNavigation(page);
       await expect(page.getByRole("navigation", { name: msg("layout.main_nav") })).toBeVisible();
       await check("the open navigation menu");
     }
