@@ -25,6 +25,7 @@ use infinidysk_stream::{Layout, Segment, SegmentReader};
 use infinidysk_testkit::{Corpus, Impairment, LoopbackServer};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::runtime::{Builder, Runtime};
+use tokio::time;
 
 const SEED: u64 = 1025;
 const READ_SIZE: usize = 64 * 1024;
@@ -69,6 +70,13 @@ struct Scenario {
     tls: bool,
     /// Concurrent readers sharing one client pool (models multi-viewer contention).
     viewers: usize,
+    bodies: BodyCount,
+}
+
+/// Uncached readers each fetch the full corpus. Pacing and contention can trigger hedges.
+enum BodyCount {
+    Exact,
+    AtLeast,
 }
 
 const fn cold(name: &'static str, prewarm: bool, baseline_mbps: f64) -> Scenario {
@@ -85,6 +93,7 @@ const fn cold(name: &'static str, prewarm: bool, baseline_mbps: f64) -> Scenario
         baseline_mbps: Some(baseline_mbps),
         tls: false,
         viewers: 1,
+        bodies: BodyCount::AtLeast,
     }
 }
 
@@ -123,6 +132,7 @@ const fn plain(
         baseline_mbps,
         tls: false,
         viewers: 1,
+        bodies: BodyCount::Exact,
     }
 }
 
@@ -147,6 +157,11 @@ const fn sat_tls(
         baseline_mbps: None,
         tls: true,
         viewers,
+        bodies: if viewers == 1 {
+            BodyCount::Exact
+        } else {
+            BodyCount::AtLeast
+        },
     }
 }
 
@@ -220,6 +235,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
+    let mut selected = SCENARIOS
+        .iter()
+        .filter(|s| s.name.contains(&filter))
+        .peekable();
+    let seek = SEEK_SCENARIO.contains(&filter);
+    let repair_only = selected.peek().is_none() && !seek;
+    if repair_only && repair_bench::scenarios(&filter).next().is_none() {
+        return Err(format!("no scenario matches {filter:?}").into());
+    }
+
     // Separate runtimes so server pacing never competes with client tasks for workers.
     // Match the app's single-threaded primary reactor + adaptive overflow NNTP shards.
     let server_rt = Builder::new_multi_thread()
@@ -235,14 +260,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .on_thread_park(move || park.on_park())
         .on_thread_unpark(move || unpark.on_unpark())
         .build()?;
-    if filter.starts_with("par2-")
-        || (!filter.is_empty()
-            && repair_bench::scenarios(&filter).next().is_some()
-            && !SCENARIOS
-                .iter()
-                .any(|scenario| scenario.name.contains(&filter))
-            && !SEEK_SCENARIO.contains(&filter))
-    {
+    if repair_only {
         if trace {
             return Err("--trace is not supported by the PAR2 scenarios".into());
         }
@@ -257,7 +275,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut json = String::new();
     let mut shape = None;
-    for scenario in SCENARIOS.iter().filter(|s| s.name.contains(&filter)) {
+    let mut validation = Ok(());
+    for scenario in selected {
         // Scenarios sharing a shape share one corpus; they are listed together.
         let key = (scenario.articles, scenario.article_size);
         let (corpus, layout) = match &shape {
@@ -283,14 +302,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         if !json.is_empty() {
             json.push(',');
         }
-        result.write_json(scenario.name, &mut json);
+        // Keep the failing scenario's metrics and traces available for diagnosis.
+        validation = result.validate(scenario);
+        result.write_json(scenario.name, &mut json, &validation);
+        if validation.is_err() {
+            break;
+        }
     }
     if let Some(path) = json_path {
         let report =
             format!(r#"{{"schemaVersion":1,"report":"nntp-whole-path","scenarios":{{{json}}}}}"#);
         std::fs::write(path, report + "\n")?;
     }
-    if SEEK_SCENARIO.contains(filter.as_str()) {
+    validation?;
+    if seek {
         seeks(&server_rt, &client_rt, &primary)?;
     }
     Ok(())
@@ -382,11 +407,23 @@ async fn seek_read(
     Ok((ms(first.unwrap_or_default()), ms(start.elapsed())))
 }
 
+#[derive(Clone, Copy, Default)]
+struct ReadCheck {
+    matched: bool,
+    bodies: usize,
+    /// False when requests were still busy at the drain timeout, so `bodies` is unsettled.
+    settled: bool,
+}
+
+#[derive(Default)]
 struct Outcome {
     expected_bytes: usize,
     actual_bytes: usize,
-    data_match: bool,
-    body_commands: usize,
+    warmup: ReadCheck,
+    /// Completed repetitions; a drain timeout stops the run early.
+    repetitions: Vec<ReadCheck>,
+    /// Why the last recorded read did not become idle.
+    drain_error: Option<String>,
     timing: Timing,
     /// Process peak so far: compare it only across single-scenario runs.
     max_rss_bytes: u64,
@@ -413,6 +450,24 @@ fn generate(scenario: &Scenario) -> (Corpus, Arc<Layout>) {
     (corpus, Arc::new(layout))
 }
 
+/// A losing hedge may still be draining after the reader returns. Take BODY
+/// snapshots only after all requests settle, outside the measured read.
+async fn wait_for_idle(client: &Client, expected: usize, mode: &str) -> Result<(), Box<dyn Error>> {
+    time::timeout(Duration::from_secs(5), async {
+        while client.free_permits() != Some(expected) || client.stats().iter().any(|s| s.busy != 0) {
+            time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        format!(
+            "{mode} did not become idle within 5s (expected {expected} free permits, observed {:?}, {} requests busy)",
+            client.free_permits(), client.stats().iter().map(|s| s.busy).sum::<usize>()
+        )
+    })?;
+    Ok(())
+}
+
 #[allow(clippy::significant_drop_tightening)] // False positive: the client Arcs move into `read`.
 fn run(
     scenario: &Scenario,
@@ -435,7 +490,8 @@ fn run(
     client_rt.block_on(async {
         // Warmup doubles as the initial correctness run.
         let warm = client(scenario, port, primary, client_rt)?;
-        let (actual_bytes, mut data_match, _) = read_checked(
+        let permits = warm.free_permits().ok_or("no provider for permit check")?;
+        let (actual_bytes, matched, _) = read_checked(
             scenario,
             Arc::clone(&warm),
             Arc::clone(layout),
@@ -444,12 +500,23 @@ fn run(
             None,
         )
         .await?;
+        // A drain timeout is a failed sample: keep it for the report instead of returning early.
+        let mut drain_error = wait_for_idle(&warm, permits, scenario.name)
+            .await
+            .err()
+            .map(|e| e.to_string());
         let warm = scenario.warm.then_some(warm);
-        let bodies_before = server.body_commands();
+        let mut bodies_before = server.body_commands();
+        let warmup = ReadCheck {
+            matched,
+            bodies: bodies_before,
+            settled: drain_error.is_none(),
+        };
+        let mut repetitions = Vec::with_capacity(REPETITIONS as usize);
         let mut total = Timing::default();
         let mut traces = Vec::new();
         let mut io_stats = None;
-        for _ in 0..REPETITIONS {
+        while drain_error.is_none() && repetitions.len() < REPETITIONS as usize {
             let client = warm.as_ref().map_or_else(
                 || client(scenario, port, primary, client_rt),
                 |c| Ok(Arc::clone(c)),
@@ -482,20 +549,33 @@ fn run(
             };
             let delivered_bytes = corpus.data.len() * scenario.viewers.max(1);
             timing.cpu_ms_per_mb = usage::cpu_ms_since(cpu) / (delivered_bytes as f64 / 1e6);
-            data_match &= matched;
             total.add(&timing);
             io_stats = client.io_runtime_stats().map(|mut s| {
                 s.migrations = s.migrations.saturating_sub(mig_before);
                 s
             });
             traces = rep_traces.into_iter().map(|t| t.summary()).collect();
+            drain_error = wait_for_idle(&client, permits, scenario.name)
+                .await
+                .err()
+                .map(|e| e.to_string());
+            let bodies = server.body_commands();
+            repetitions.push(ReadCheck {
+                matched,
+                bodies: bodies - bodies_before,
+                settled: drain_error.is_none(),
+            });
+            bodies_before = bodies;
         }
-        total.divide(REPETITIONS);
+        if let Ok(count @ 1..) = u32::try_from(repetitions.len()) {
+            total.divide(count);
+        }
         Ok::<_, Box<dyn Error>>(Outcome {
             expected_bytes: corpus.data.len(),
             actual_bytes,
-            data_match,
-            body_commands: (server.body_commands() - bodies_before) / REPETITIONS as usize,
+            warmup,
+            repetitions,
+            drain_error,
             timing: total,
             max_rss_bytes: usage::max_rss_bytes(),
             io_stats,
@@ -799,16 +879,68 @@ impl Timing {
 }
 
 impl Outcome {
-    fn write_json(&self, name: &str, out: &mut String) {
+    fn data_match(&self) -> bool {
+        self.warmup.matched && self.repetitions.iter().all(|check| check.matched)
+    }
+
+    // Only the report averages BODY counts. Validate each read before rounding can hide errors.
+    fn body_commands(&self) -> usize {
+        self.repetitions
+            .iter()
+            .map(|check| check.bodies)
+            .sum::<usize>()
+            .checked_div(self.repetitions.len())
+            .unwrap_or_default()
+    }
+
+    fn validate(&self, scenario: &Scenario) -> Result<(), String> {
+        for (index, check) in std::iter::once(&self.warmup)
+            .chain(&self.repetitions)
+            .enumerate()
+        {
+            // Warmup always uses a single reader, even in the concurrent scenarios.
+            let readers = if index == 0 { 1 } else { scenario.viewers };
+            let expected = scenario.articles * readers;
+            let (valid, rule) = match scenario.bodies {
+                BodyCount::Exact => (check.bodies == expected, "exactly"),
+                BodyCount::AtLeast => (check.bodies >= expected, "at least"),
+            };
+            if !check.matched || !check.settled || !valid {
+                let phase = if index == 0 {
+                    "warmup".to_owned()
+                } else {
+                    format!("repetition {index}")
+                };
+                let mut error = format!(
+                    "{} {phase}: byte match={}, {} BODY commands",
+                    scenario.name, check.matched, check.bodies
+                );
+                if check.settled {
+                    let _ = write!(error, " (expected {rule} {expected})");
+                } else {
+                    let drain = self.drain_error.as_deref().unwrap_or("requests still busy");
+                    let _ = write!(error, " (unsettled; {drain})");
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn write_json(&self, name: &str, out: &mut String, validation: &Result<(), String>) {
+        let _ = write!(out, r#""{name}":{{"#);
+        if let Err(error) = validation {
+            let _ = write!(out, r#""validationError":{},"#, serde_json::json!(error));
+        }
         let t = &self.timing;
         // `sha256Match` keeps the original key; the bytes are compared directly.
         let _ = write!(
             out,
-            r#""{name}":{{"deterministic":{{"expectedBytes":{},"actualBytes":{},"sha256Match":{},"bodyCommands":{}}},"timing":{{"wallSeconds":{:.3},"throughputMbps":{:.3},"timeTo8MbMs":{:.1},"timeTo64MbMs":{:.1},"longestReadGapMs":{:.1},"p05WindowThroughputMbps":{:.3},"p50WindowThroughputMbps":{:.3},"cpuMsPerMb":{:.3},"maxRssBytes":{}}}}}"#,
+            r#""deterministic":{{"expectedBytes":{},"actualBytes":{},"sha256Match":{},"bodyCommands":{}}},"timing":{{"wallSeconds":{:.3},"throughputMbps":{:.3},"timeTo8MbMs":{:.1},"timeTo64MbMs":{:.1},"longestReadGapMs":{:.1},"p05WindowThroughputMbps":{:.3},"p50WindowThroughputMbps":{:.3},"cpuMsPerMb":{:.3},"maxRssBytes":{}}}}}"#,
             self.expected_bytes,
             self.actual_bytes,
-            self.data_match,
-            self.body_commands,
+            self.data_match(),
+            self.body_commands(),
             t.wall_seconds,
             t.throughput_mbps,
             t.time_to_8mb_ms,
@@ -845,8 +977,8 @@ fn print_line(scenario: &Scenario, result: &Outcome) {
         t.p50_window_mbps,
         t.cpu_ms_per_mb,
         result.max_rss_bytes as f64 / 1e6,
-        result.body_commands,
-        result.data_match,
+        result.body_commands(),
+        result.data_match(),
     );
 }
 
@@ -875,4 +1007,109 @@ fn print_trace(label: &str, s: &Summary) {
         s.hedges,
         s.dropped,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_read(scenario: &Scenario) -> Outcome {
+        let bytes = scenario.articles * scenario.article_size;
+        Outcome {
+            expected_bytes: bytes,
+            actual_bytes: bytes,
+            warmup: ReadCheck {
+                matched: true,
+                bodies: scenario.articles,
+                settled: true,
+            },
+            repetitions: vec![
+                ReadCheck {
+                    matched: true,
+                    bodies: scenario.articles * scenario.viewers,
+                    settled: true,
+                };
+                REPETITIONS as usize
+            ],
+            ..Outcome::default()
+        }
+    }
+
+    #[test]
+    fn an_extra_body_cannot_hide_in_the_reported_average() {
+        let scenario = plain("plain", 8, KIB, 4, 4, 32, None);
+        let mut result = valid_read(&scenario);
+        result.validate(&scenario).unwrap();
+        result.repetitions[1].bodies += 1;
+        assert_eq!(result.body_commands(), 8);
+        let validation = result.validate(&scenario);
+        let mut json = String::new();
+        result.write_json(scenario.name, &mut json, &validation);
+        let report: serde_json::Value = serde_json::from_str(&format!("{{{json}}}")).unwrap();
+        let error = report[scenario.name]["validationError"].as_str().unwrap();
+        assert_eq!(error, validation.unwrap_err());
+        assert!(
+            error.contains("repetition 2") && error.contains("9 BODY"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn paced_and_concurrent_reads_allow_extras_but_require_each_viewers_articles() {
+        for scenario in [paced("paced", 4, 20), sat_tls("concurrent", 8, KIB, 4, 2)] {
+            let mut result = valid_read(&scenario);
+            result.repetitions[0].bodies += 1;
+            result.validate(&scenario).unwrap();
+            result.repetitions[1].bodies -= 1;
+            assert!(
+                result
+                    .validate(&scenario)
+                    .unwrap_err()
+                    .contains("repetition 2")
+            );
+        }
+    }
+
+    #[test]
+    fn byte_mismatch_fails_warmup_or_any_concurrent_repetition() {
+        let scenario = sat_tls("concurrent", 8, KIB, 4, 2);
+        let mut result = valid_read(&scenario);
+        result.warmup.matched = false;
+        assert!(result.validate(&scenario).unwrap_err().contains("warmup"));
+        result.warmup.matched = true;
+        result.repetitions[1].matched = false;
+        assert!(
+            result
+                .validate(&scenario)
+                .unwrap_err()
+                .contains("repetition 2")
+        );
+        assert!(!result.data_match());
+    }
+
+    #[test]
+    fn a_drain_timeout_keeps_the_mismatched_read_in_the_report() {
+        let scenario = plain("plain", 8, KIB, 4, 4, 32, None);
+        let mut result = valid_read(&scenario);
+        result.repetitions.truncate(1);
+        result.repetitions[0] = ReadCheck {
+            matched: false,
+            bodies: 5,
+            settled: false,
+        };
+        result.drain_error = Some("plain did not become idle within 5s".to_owned());
+        assert_eq!(result.body_commands(), 5);
+        let validation = result.validate(&scenario);
+        let mut json = String::new();
+        result.write_json(scenario.name, &mut json, &validation);
+        let report: serde_json::Value = serde_json::from_str(&format!("{{{json}}}")).unwrap();
+        let error = report[scenario.name]["validationError"].as_str().unwrap();
+        assert!(
+            error.contains("repetition 1")
+                && error.contains("byte match=false")
+                && error.contains("5 BODY commands (unsettled; plain did not become idle"),
+            "{error}"
+        );
+        assert_eq!(report[scenario.name]["deterministic"]["sha256Match"], false);
+    }
 }
