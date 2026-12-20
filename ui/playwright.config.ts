@@ -3,6 +3,7 @@
 //
 //   npm run e2e                    builds the UI and the debug server, then runs every test
 //   npx playwright test <filter>   runs without building
+//   npx playwright test --project=pages --grep 'restore\.html'   one regression page
 //
 // Once per Playwright version: `npx playwright install chromium`. No test needs FUSE, a Usenet
 // provider or a database server. One run per checkout at a time: a run clears the output
@@ -37,13 +38,26 @@ export default defineConfig({
     screenshot: "only-on-failure",
   },
   projects: [
-    { name: "desktop", use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 } } },
+    {
+      name: "desktop",
+      use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 } },
+      testIgnore: /pages\.spec\.ts$/,
+    },
     {
       name: "mobile",
       // DESIGN.md › Responsive Behavior: every page works at 360px wide.
       use: { ...devices["Pixel 7"], viewport: { width: 360, height: 800 } },
       // The proof of the guard does not depend on the viewport.
-      testIgnore: /guard\.spec\.ts$/,
+      testIgnore: /(guard|pages)\.spec\.ts$/,
+    },
+    {
+      // The regression pages in `tests/*.html`, served by a Vite dev server. They need no server binary
+      // and no UI build: `npx playwright test --project=pages`.
+      name: "pages",
+      use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 } },
+      testMatch: /pages\.spec\.ts$/,
+      // One worker, so one Vite server.
+      fullyParallel: false,
     },
   ],
 });
