@@ -166,6 +166,12 @@ async fn run(
         };
         (instance, start)
     };
+    // Declared after `_instance` and before `candidate`. Locals drop in reverse order, so on
+    // every return and unwind the start of a new version is settled first, then the log
+    // queue is closed, and only then may a waiting server take the config folder. A close
+    // that ran out of time on a stalled log folder leaves the writer thread running: it may
+    // write its queued lines after that, for as long as this process lives.
+    let _logs = logs::CloseOnDrop;
     // The new version of an update, until it is ready: a start that ends early puts the
     // old version back.
     let (candidate, settled) = match start {
@@ -189,9 +195,6 @@ async fn run(
             return Err(error);
         }
     };
-    // Declared after `_instance`, so dropped before it on every return and unwind: the log
-    // queue is closed before a waiting server may take the config folder.
-    let _logs = logs::CloseOnDrop;
     let (capture, unkept) = match Capture::persisted(&boot.log_dir, (boot.uid, boot.gid)) {
         Ok(capture) => (capture, None),
         Err(error) => (Capture::MEMORY, Some(error)),
