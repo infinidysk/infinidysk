@@ -497,6 +497,14 @@ impl Vfs {
         self.metas.set_capacity(bytes);
     }
 
+    /// Reuse the importer's decoded metadata for a newly inserted blob (generation
+    /// zero). A write since publication makes the old epoch unreachable by opens.
+    pub fn cache_import(&self, id: BlobId, epoch: u64, meta: FileMeta) {
+        if epoch == self.db.blob_epoch() {
+            self.metas.insert((id, epoch), (0, Arc::new(meta)));
+        }
+    }
+
     /// Decoded file-metadata cache occupancy.
     #[must_use]
     pub fn meta_cache_stats(&self) -> MetaCacheStats {

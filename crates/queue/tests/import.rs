@@ -184,6 +184,43 @@ async fn meta(db: &Db, path: &str) -> Option<FileMeta> {
     Some(blob::decode_meta(&raw).unwrap())
 }
 
+#[tokio::test]
+async fn published_metadata_is_ready_for_open_and_expires_on_update() {
+    use tokio::io::AsyncReadExt as _;
+
+    let data = mkv(4000, 1);
+    let articles = post("c", "clip.mkv", &data, 1000);
+    let xml = nzb(&[("clip.mkv", &articles, data.len(), 1000)]);
+    let (server, queue) = setup(articles).await;
+    let db = queue.db();
+    let vfs = Arc::new(vfs_over(&[&server], db));
+    queue.set_metadata_sink({
+        let vfs = Arc::clone(&vfs);
+        move |id, epoch, meta| vfs.cache_import(id, epoch, meta)
+    });
+    assert_eq!(run(&queue, db, &xml).await.status, JobStatus::Completed);
+    assert_eq!(vfs.meta_cache_stats().items, 1);
+
+    let path = "/content/tv/job/job.mkv";
+    let (_, mut reader) = open(&vfs, path).await;
+    let mut read = Vec::new();
+    reader.read_to_end(&mut read).await.unwrap();
+    assert_eq!(read, data);
+    assert_eq!(vfs.meta_cache_stats().items, 1);
+
+    let item = db.item_by_path(path).await.unwrap().unwrap();
+    let id = item.meta_blob.unwrap();
+    let epoch = db.blob_epoch();
+    let original = meta(db, path).await.unwrap();
+    db.update_blob(id, b"invalid").await.unwrap();
+    // A delayed import notification cannot restore a stale layout.
+    vfs.cache_import(id, epoch, original);
+    assert!(matches!(
+        vfs.open_analysis(&item).await,
+        Err(infinidysk_vfs::Error::Blob(blob::Error::Header))
+    ));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn stored_rar_volumes_become_one_member() {
     let mut articles = Vec::new();
@@ -1401,6 +1438,12 @@ async fn a_job_completes_only_once_handed_off() {
     let db = queue.db().clone();
     queue.set_handoff(Arc::new(Handoffs(AtomicBool::new(true))));
 
+    let published = Arc::new(Mutex::new(Vec::new()));
+    queue.set_metadata_sink({
+        let published = Arc::clone(&published);
+        move |id, _, _| published.lock().unwrap().push(id)
+    });
+
     let job = Submission {
         file_name: "job.nzb",
         category: "tv",
@@ -1410,6 +1453,7 @@ async fn a_job_completes_only_once_handed_off() {
     let id = queue.enqueue(&job, &xml).await.unwrap();
     assert!(queue.process_next().await);
     assert_eq!(db.history_entry(id).await.unwrap(), None);
+    assert!(published.lock().unwrap().is_empty());
     let queued = db.queue().await.unwrap();
     let reason = queued[0].last_error.as_deref().unwrap();
     assert!(reason.contains("disk full"), "{reason}");
@@ -1427,6 +1471,10 @@ async fn a_job_completes_only_once_handed_off() {
         .item_by_path("/content/tv/job (2)/job.mkv")
         .await
         .unwrap();
+    assert_eq!(
+        published.lock().unwrap().as_slice(),
+        &[item.as_ref().unwrap().meta_blob.unwrap()]
+    );
     assert_eq!(
         db.handoff_item("/strm/tv/job (2)/job.mkv").await.unwrap(),
         item.map(|i| i.id)
