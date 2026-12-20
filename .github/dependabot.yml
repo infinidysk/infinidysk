@@ -71,6 +71,26 @@ updates:
     commit-message:
       prefix: build(deps)
 
+  - package-ecosystem: rust-toolchain
+    directory: /fuzz
+    labels: [dependencies, v2]
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 2
+    commit-message:
+      prefix: chore(deps)
+
+  - package-ecosystem: pip
+    directory: /.github/scripts
+    labels: [dependencies, python, v2]
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 2
+    commit-message:
+      prefix: chore(deps)
+
   - package-ecosystem: github-actions
     directory: /
     labels: [dependencies, github_actions, v2]
