@@ -297,7 +297,9 @@ function Account() {
     await client.invalidateQueries();
   };
   return (
-    <DropdownMenu>
+    // Not modal: a modal menu marks the rest of the page `aria-hidden` while its links stay focusable (axe
+    // `aria-hidden-focus`). Escape and a click outside still close it, and focus returns to the button.
+    <DropdownMenu modal={false}>
       <DropdownMenuTrigger asChild>
         <button
           type="button"
