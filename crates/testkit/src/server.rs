@@ -900,7 +900,9 @@ async fn serve<S: AsyncRead + AsyncWrite>(
             }
             "BODY" if remaining == 0 => {
                 limit.sessions.body_drops.fetch_add(1, Ordering::SeqCst);
-                return write.flush().await;
+                // Signal EOF before dropping unread pipelined commands. On macOS
+                // a bare close here can leave the client waiting for a timeout.
+                return write.shutdown().await;
             }
             "BODY" => {
                 remaining -= 1;
