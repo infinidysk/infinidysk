@@ -71,7 +71,10 @@ jobs:
     steps:
       - name: Open, refresh or close the issue
         run: |
-          number=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --label v2 --limit 100 \
+          # ponytail: reads the 1000 newest open `v2` issues from the issue list, which is
+          # always current (the search index lags). Past that number, give the issue a label
+          # of its own.
+          number=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --label v2 --limit 1000 \
             --json number,title --jq 'map(select(.title == env.ISSUE_TITLE)) | .[0].number // empty')
           if [ "$PASSED" = true ]; then
             if [ -n "$number" ]; then
