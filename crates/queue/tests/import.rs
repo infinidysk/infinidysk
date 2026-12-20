@@ -16,6 +16,9 @@ use infinidysk_stream::Fault;
 use infinidysk_testkit::{Article, LoopbackServer, placed, post};
 use simd_yenc::crc32;
 
+#[path = "import/downloads.rs"]
+mod downloads;
+
 fn fixture(path: &str) -> Vec<u8> {
     std::fs::read(format!("{}/../{path}", env!("CARGO_MANIFEST_DIR"))).expect("fixture exists")
 }
@@ -51,17 +54,28 @@ fn read_parts(meta: &FileMeta, volume: &[u8]) -> Vec<u8> {
 /// One NZB `<file>` per posted `(subject, articles, file length, article size)`, `bytes`
 /// padded like yEnc overhead.
 fn nzb(files: &[(&str, &[Article], usize, usize)]) -> Vec<u8> {
+    nzb_segments(files.iter().map(|&(subject, articles, len, size)| {
+        let segments = articles.iter().enumerate().map(move |(i, a)| {
+            let payload = size.min(len - i * size);
+            (a, payload + payload / 50 + 1)
+        });
+        (subject, segments)
+    }))
+}
+
+/// Explicit segment sizes for uneven posts and repeated NZB entries.
+fn nzb_segments<'a, S: IntoIterator<Item = (&'a Article, usize)>>(
+    files: impl IntoIterator<Item = (&'a str, S)>,
+) -> Vec<u8> {
     let mut xml = String::from("<?xml version=\"1.0\"?>\n<nzb>\n");
-    for (subject, articles, len, size) in files {
+    for (subject, segments) in files {
         write!(
             xml,
             "<file poster=\"p\" date=\"0\" subject=\"{subject}\"><groups><group>a.b</group></groups><segments>"
         )
         .unwrap();
-        for (i, a) in articles.iter().enumerate() {
+        for (i, (a, bytes)) in segments.into_iter().enumerate() {
             let id = &a.message_id;
-            let payload = (*size).min(len - i * size);
-            let bytes = payload + payload / 50 + 1;
             write!(
                 xml,
                 "<segment bytes=\"{bytes}\" number=\"{}\">{id}</segment>",
@@ -1638,8 +1652,14 @@ async fn import_with_an_early_repost(sizes: &[usize]) {
     assert_eq!(f.segments.size(), len as u64);
     // Each listed article once, the first article and the ready check. The walk finds
     // every part among the measured articles, so it asks for no other copy.
-    let bodies = server.body_commands();
-    assert!(bodies <= listed.len() + 2, "{bodies} BODY commands");
+    let mut budget = downloads::Budget::measured(&listed);
+    budget.allow(listed.last().unwrap());
+    budget.check(
+        "early repost",
+        &server,
+        listed.iter().map(|a| a.wire.len()).sum(),
+        5,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1803,8 +1823,9 @@ async fn an_nzb_in_order_imports_with_the_first_and_last_article_and_the_sample(
 }
 
 /// Imports `order` of a post of `parts` parts: an article listed twice in place of a
-/// part the NZB lacks, under part numbers that run on without a gap.
-async fn import_with_a_repeated_article(order: &[usize], parts: usize) {
+/// part the NZB lacks, under part numbers that run on without a gap. `probes`
+/// lists the posted parts the importer may ask for again to fill that gap.
+async fn import_with_a_repeated_article(order: &[usize], parts: usize, probes: &[usize]) {
     let (_, c) = distinct_parts(52, parts);
     let listed = listing(&c, order);
     let (server, queue) = setup(c.clone()).await;
@@ -1818,28 +1839,33 @@ async fn import_with_a_repeated_article(order: &[usize], parts: usize) {
         reason.contains("the NZB lacks segments"),
         "{order:?}: {reason}"
     );
-    // Each entry once, and at most one more request per entry, as for any listing that
-    // needs its articles placed.
-    let bodies = server.body_commands();
-    assert!(
-        bodies <= 2 * listed.len() + 1,
-        "{order:?}: {bodies} BODY commands"
+    // The header, each listed entry, then at most one placement probe per
+    // repeated id and one for the first part beyond the gap.
+    let mut budget = downloads::Budget::measured(&listed);
+    for &i in probes {
+        budget.allow(&c[i]);
+    }
+    budget.check(
+        "missing part",
+        &server,
+        c.iter().map(|a| a.wire.len()).sum(),
+        0,
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_article_listed_twice_before_a_lacking_part_fails_the_import() {
-    import_with_a_repeated_article(&[0, 4, 1, 3, 4], 5).await;
+    import_with_a_repeated_article(&[0, 4, 1, 3, 4], 5, &[3, 4]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_article_listed_twice_after_a_lacking_part_fails_the_import() {
-    import_with_a_repeated_article(&[0, 1, 3, 4, 4], 5).await;
+    import_with_a_repeated_article(&[0, 1, 3, 4, 4], 5, &[3, 4]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn several_articles_listed_twice_in_place_of_lacking_parts_fail_the_import() {
-    import_with_a_repeated_article(&[0, 1, 5, 3, 4, 5, 6, 8, 9, 9], 10).await;
+    import_with_a_repeated_article(&[0, 1, 5, 3, 4, 5, 6, 8, 9, 9], 10, &[3, 5, 9]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1877,11 +1903,22 @@ async fn a_part_found_under_an_article_listed_twice_on_another_provider_imports(
     let mut backup = c.clone();
     backup[4].wire.clone_from(&c[2].wire);
     let first = LoopbackServer::start(c.clone()).await.unwrap();
+    let mut fallback = downloads::Budget::default();
+    fallback.allow(&backup[3]);
+    fallback.allow(&backup[4]);
     let second = LoopbackServer::start(backup).await.unwrap();
     let queue = queue_on(&[&first, &second]).await;
     let db = queue.db().clone();
 
     let history = run(&queue, &db, &nzb(&[("Clip.mkv", &listed, 5000, 1000)])).await;
+    let posted = c.iter().map(|a| a.wire.len()).sum();
+    let mut primary = downloads::Budget::measured(&listed);
+    // Placement probes for the gap and another read of the shared id.
+    for i in [3, 4, 4] {
+        primary.allow(&c[i]);
+    }
+    primary.check("primary", &first, posted, 4);
+    fallback.check("fallback", &second, posted, 0);
     assert_eq!(
         history.status,
         JobStatus::Completed,
