@@ -4453,6 +4453,18 @@ async fn repair_duplicate(
     listing.remove(gap);
     let duplicate = gap.min(1);
     listing.insert(duplicate, parts.last().unwrap().clone());
+    // Copies of the header and the second part under other IDs.
+    let copies: Vec<_> = if offset == 0 {
+        [("head@test", &parts[0]), ("copy@test", &parts[1])]
+            .map(|(id, article)| {
+                let mut article = article.clone();
+                id.clone_into(&mut article.message_id);
+                article
+            })
+            .into()
+    } else {
+        Vec::new()
+    };
     let mut served = parts
         .into_iter()
         .enumerate()
@@ -4490,7 +4502,7 @@ async fn repair_duplicate(
     } else {
         Vec::new()
     };
-    served.extend(other.iter().cloned());
+    served.extend(other.iter().chain(&copies).cloned());
     let server = LoopbackServer::start(served.into_iter().chain(index).chain(rows))
         .await
         .unwrap();
@@ -4620,6 +4632,7 @@ async fn repair_duplicate(
             nzb::parse(xml.as_bytes()).unwrap(),
             ranges[0],
             &other,
+            &copies,
             padding.is_some(),
         )
         .await;
@@ -4671,6 +4684,7 @@ async fn check_header_retry(
     mut nzb: nzb::Nzb,
     key: infinidysk_core::repair::Omitted,
     other: &[Article],
+    copies: &[Article],
     archive: bool,
 ) {
     use infinidysk_queue::import::{self, Imported, Rules};
@@ -4721,6 +4735,40 @@ async fn check_header_retry(
                 .enumerate()
                 .all(|(i, s)| s.id == format!("a-{}@loopback", i + 1))
         );
+        // After a header copy, the next listed copy of a verified part holds
+        // the same bytes at the same place. Keep the verified IDs.
+        let reordered = nzb.files[0].segments.clone();
+        let copy = |i: usize, article: &Article| {
+            let mut segment = reordered[i].clone();
+            segment.id.clone_from(&article.message_id);
+            segment
+        };
+        nzb.files[0].segments = vec![
+            reordered[0].clone(),
+            copy(0, &copies[0]),
+            copy(0, &copies[1]),
+            reordered[4].clone(),
+            reordered[3].clone(),
+            reordered[2].clone(),
+        ];
+        let Ok(Imported::Files { outputs, .. }) = attempt(&nzb, key.generation).await else {
+            panic!("a copy at a verified place should not reject the file");
+        };
+        let infinidysk_core::FileMeta::Nzb(file) = &outputs[0].meta else {
+            panic!("plain file")
+        };
+        let ids: Vec<_> = file.segments.items.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "head@test",
+                "a-1@loopback",
+                "a-2@loopback",
+                "a-3@loopback",
+                "a-4@loopback"
+            ]
+        );
+        nzb.files[0].segments = reordered;
         nzb.files.push(nzb.files[0].clone());
         rejected(&nzb, key.generation).await;
         nzb.files.pop();
