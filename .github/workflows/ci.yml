@@ -130,6 +130,29 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+  # No release compiles the diagnostics build (README, Development), so only this job
+  # sees console-subscriber and Tokio's task instrumentation. It is `cargo check`, not
+  # Clippy: Tokio's instrumented types are larger and trip size lints in unrelated code.
+  # `--all-targets`, so the tests that exist only in this build still compile. That flag
+  # covers the packages named here and not their dependencies, so `infinidysk-nntp` is named.
+  tokio-console:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: --cfg tokio_unstable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          env-vars: CARGO_PROFILE_DEV_DEBUG RUSTFLAGS
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo check -p infinidysk -p infinidysk-nntp --features infinidysk/tokio-console --all-targets --locked
+
   test-linux:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
@@ -517,7 +540,7 @@ jobs:
   ci-gate:
     name: CI gate
     if: always()
-    needs: [changes, fmt, clippy, test-linux, test-linux-arm64, macos-check, test-macos, loom, deny, ui, helm, scripts, release-check, docker, fuzz-build]
+    needs: [changes, fmt, clippy, tokio-console, test-linux, test-linux-arm64, macos-check, test-macos, loom, deny, ui, helm, scripts, release-check, docker, fuzz-build]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

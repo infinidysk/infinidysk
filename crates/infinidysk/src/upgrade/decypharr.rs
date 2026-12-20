@@ -411,7 +411,8 @@ mod tests {
         let quotas = Quotas::load(db.clone()).await.unwrap();
         quotas.configure(&serde_json::from_value::<Vec<config::Provider>>(providers).unwrap());
         quotas.seed(&[(id, 1_000_000_000)]).await;
-        let run = || import(&db, &fixture, &vars, "/config/cache", |_| {});
+        // Tokio's task instrumentation pushes this future over Clippy's size limit.
+        let run = || Box::pin(import(&db, &fixture, &vars, "/config/cache", |_| {}));
         let error = run().await.unwrap_err();
         assert!(
             error.to_string().contains("provider was unavailable"),

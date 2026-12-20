@@ -10,6 +10,12 @@ const PLACEHOLDER: &str = "<!doctype html><title>infinidysk</title>\
 and rebuild.</p>\n";
 
 fn main() -> Result<(), Box<dyn Error>> {
+    // Without the cfg Tokio emits no task data and console-subscriber panics at start.
+    if env::var_os("CARGO_FEATURE_TOKIO_CONSOLE").is_some()
+        && env::var_os("CARGO_CFG_TOKIO_UNSTABLE").is_none()
+    {
+        return Err("the `tokio-console` feature needs RUSTFLAGS=\"--cfg tokio_unstable\"".into());
+    }
     let dist = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?).join("../../ui/dist");
     // ponytail: writes into the gitignored source tree so the embed path stays fixed; a Vite
     // build replaces the placeholder. Watching a missing path would rerun this every build.

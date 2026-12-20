@@ -424,7 +424,7 @@ impl UnreadSaver {
     pub(crate) fn start(db: Db, unread: Arc<Unread>, sessions: Arc<Sessions>) -> Self {
         let stop = CancellationToken::new();
         let shutdown = Arc::new(Shutdown::default());
-        let task = tokio::spawn({
+        let task = infinidysk_nntp::spawn_named("unread-writer", {
             let (stop, sessions, shutdown) =
                 (stop.clone(), Arc::clone(&sessions), Arc::clone(&shutdown));
             async move { write(&db, &unread, &sessions, &stop, &shutdown).await }

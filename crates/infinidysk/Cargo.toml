@@ -7,6 +7,12 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Developer diagnostics: serves task data to the tokio-console CLI. It needs
+# RUSTFLAGS="--cfg tokio_unstable" and is never part of a release build.
+# See README.md, Development.
+tokio-console = ["dep:console-subscriber", "infinidysk-nntp/tokio-console", "tokio/tracing"]
+
 [dependencies]
 anyhow.workspace = true
 argon2.workspace = true
@@ -14,6 +20,7 @@ async-trait.workspace = true
 axum = { workspace = true, features = ["form", "http1", "json", "multipart", "query", "tokio"] }
 base64.workspace = true
 bytes.workspace = true
+console-subscriber = { workspace = true, optional = true }
 flate2.workspace = true
 hmac.workspace = true
 http-body-util.workspace = true

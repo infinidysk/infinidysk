@@ -16,6 +16,10 @@ ignore = [
     # chrono, through oauth2 and openidconnect: unmaintained, not a vulnerability. We use jiff directly.
     # Remove once openidconnect drops chrono.
     { id = "RUSTSEC-2026-0543", reason = "unmaintained notice only; pulled in by openidconnect, which has no chrono-free release" },
+    # humantime, through console-subscriber: unmaintained, not a vulnerability. Only the
+    # developer diagnostics build (`tokio-console` feature) compiles it; releases never do.
+    # Remove once console-subscriber drops humantime.
+    { id = "RUSTSEC-2026-0542", reason = "unmaintained notice only; pulled in by console-subscriber, which only a developer diagnostics build compiles" },
 ]
 
 [licenses]

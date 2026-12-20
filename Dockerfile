@@ -28,16 +28,25 @@ RUN cargo chef prepare --recipe-path recipe.json
 # Dependencies build in their own layer, reused until Cargo.lock, a manifest or a vendored
 # crate changes. The recipe keeps the `[patch]` paths into vendor/ but not the crates there.
 FROM rust AS build
+# Set to 1 (`--build-arg TOKIO_CONSOLE=1`) for the developer diagnostics build: the `tokio-console`
+# feature, which needs the `tokio_unstable` cfg. Release, nightly and edge builds leave it empty.
+ARG TOKIO_CONSOLE=""
+# The steps below test for a non-empty value, so `0` or `false` would build the diagnostics build.
+RUN case "$TOKIO_CONSOLE" in ""|1) ;; *) echo "TOKIO_CONSOLE must be empty or 1, not '$TOKIO_CONSOLE'" >&2; exit 1 ;; esac
 COPY --from=plan /src/recipe.json ./
 COPY vendor/ vendor/
-RUN cargo chef cook --release --locked -p infinidysk --recipe-path recipe.json
+RUN if [ -n "$TOKIO_CONSOLE" ]; then export RUSTFLAGS="--cfg tokio_unstable"; fi \
+    && cargo chef cook --release --locked -p infinidysk ${TOKIO_CONSOLE:+--features tokio-console} \
+        --recipe-path recipe.json
 COPY . .
 COPY --from=ui /ui/dist ui/dist
 # The full commit hash, so the server can tell when `main` has moved on.
 ARG COMMIT=""
 # The name of an unreleased build (`edge-<YYYYMMDD>.<HHMM>`), shown in the UI; empty for a release.
 ARG BUILD=""
-RUN INFINIDYSK_COMMIT="$COMMIT" INFINIDYSK_BUILD="$BUILD" cargo build --release --locked -p infinidysk \
+RUN if [ -n "$TOKIO_CONSOLE" ]; then export RUSTFLAGS="--cfg tokio_unstable"; fi \
+    && INFINIDYSK_COMMIT="$COMMIT" INFINIDYSK_BUILD="$BUILD" cargo build --release --locked -p infinidysk \
+        ${TOKIO_CONSOLE:+--features tokio-console} \
     && cp target/release/infinidysk /usr/local/bin/infinidysk \
     && rm -rf target
 

@@ -969,7 +969,7 @@ impl SegmentReader {
             return;
         }
         let client = Arc::clone(&self.client);
-        tokio::spawn(async move { client.prewarm(target).await });
+        infinidysk_nntp::spawn_named("prewarm", async move { client.prewarm(target).await });
     }
 
     /// Segments to keep in flight ahead of the reader. Open-ended reads ramp smoothly with
@@ -1032,6 +1032,15 @@ impl SegmentReader {
             );
             let is_head = index == read_index;
             let ramping = !self.bounded && !is_head && self.window == WindowState::Ramping;
+            // What tokio-console calls the task: the segment a read waits for now, one ahead
+            // of it, or a segment of a strict read, which checks data instead of playing it.
+            let name = if strict {
+                "analysis-fetch"
+            } else if is_head {
+                "playback-fetch"
+            } else {
+                "prefetch"
+            };
             let (mode, demand, blocker) = if strict {
                 (Mode::Strict, None, None)
             } else if is_head {
@@ -1079,7 +1088,7 @@ impl SegmentReader {
                 self.pending.push_back(Fetch {
                     gap_epoch: hole.gap_epoch,
                     checked: false,
-                    task: FetchTask::Running(tokio::spawn(async move {
+                    task: FetchTask::Running(infinidysk_nntp::spawn_named(name, async move {
                         let started = Instant::now();
                         let (data, filled, from_provider) = fetch(
                             &client,
@@ -1146,7 +1155,7 @@ impl SegmentReader {
             self.pending.push_back(Fetch {
                 gap_epoch: hole.gap_epoch,
                 checked: false,
-                task: FetchTask::Running(tokio::spawn(async move {
+                task: FetchTask::Running(infinidysk_nntp::spawn_named(name, async move {
                     let _release_gate = release_gate;
                     if let Some(gate) = gate {
                         let _ =
@@ -1322,7 +1331,7 @@ impl SegmentReader {
         };
         let demand = Demand::read_ahead();
         let blocker = demand.block();
-        let task = tokio::spawn({
+        let task = infinidysk_nntp::spawn_named("playback-fetch", {
             let demand = demand.clone();
             async move {
                 probe.step(Step::Bypassed);
@@ -1593,7 +1602,7 @@ impl SegmentReader {
                 segment: segment_id(index),
             });
             let probe = self.probe(index, None, true);
-            self.hedge = Some(tokio::spawn(async move {
+            self.hedge = Some(infinidysk_nntp::spawn_named("hedge-fetch", async move {
                 let source = Source::Hedge {
                     cache: cache.as_ref(),
                     hint,

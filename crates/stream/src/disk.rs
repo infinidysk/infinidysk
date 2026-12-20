@@ -295,14 +295,17 @@ impl Disk {
         };
         let weak = Arc::downgrade(&disk);
         let (dir, ours) = (disk.dir.clone(), disk.tmp_suffix.clone());
-        tokio::spawn(async move {
+        infinidysk_nntp::spawn_named("disk-cache-scan", async move {
             scan(weak.clone(), dir, ours).await;
             if let Some(disk) = weak.upgrade() {
                 disk.indexing.store(false, Ordering::Release);
             }
         });
-        tokio::spawn(write_behind(Arc::downgrade(&disk), queue));
-        tokio::spawn(sweep(Arc::downgrade(&disk)));
+        infinidysk_nntp::spawn_named(
+            "disk-cache-writer",
+            write_behind(Arc::downgrade(&disk), queue),
+        );
+        infinidysk_nntp::spawn_named("disk-cache-sweep", sweep(Arc::downgrade(&disk)));
         Ok(disk)
     }
 
