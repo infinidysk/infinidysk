@@ -172,7 +172,7 @@ pub(super) async fn import(
     let imported = imported?;
     anyhow::ensure!(
         imported.retryable_failures == 0,
-        "Decypharr import paused because a provider was unavailable. Check provider settings and retry to resume after {} files",
+        "Decypharr import paused because a provider was unavailable. Check provider settings and download quotas, then retry to resume after {} files",
         imported.files
     );
     let signed = install.install_streams(db).await?;
@@ -388,6 +388,57 @@ mod tests {
         );
         saver.finish(std::time::Duration::from_secs(2)).await;
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn migration_retries_a_miss_after_the_other_provider_regains_quota() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../import/tests/fixtures/decypharr/v272");
+        let empty = LoopbackServer::start([]).await.unwrap();
+        let full = LoopbackServer::start(post("plain", "1.bin", &vec![5; 20440], 4096))
+            .await
+            .unwrap();
+        let id = Uuid::now_v7();
+        let providers = serde_json::json!([
+            {"id":Uuid::now_v7(),"name":"primary","hostname":"127.0.0.1",
+             "port":empty.addr().port(),"tls":false,"priority":0},
+            {"id":id,"name":"backup","hostname":"127.0.0.1",
+             "port":full.addr().port(),"tls":false,"priority":1,
+             "quota":{"gb":1,"period":"block"}}
+        ]);
+        let vars = [("INFINIDYSK__PROVIDERS".to_owned(), providers.to_string())];
+        let quotas = Quotas::load(db.clone()).await.unwrap();
+        quotas.configure(&serde_json::from_value::<Vec<config::Provider>>(providers).unwrap());
+        quotas.seed(&[(id, 1_000_000_000)]).await;
+        let run = || import(&db, &fixture, &vars, "/config/cache", |_| {});
+        let error = run().await.unwrap_err();
+        assert!(
+            error.to_string().contains("provider was unavailable"),
+            "{error}"
+        );
+        assert!(empty.body_commands() > 0);
+        assert_eq!(full.body_commands(), 0);
+        let state = || async {
+            db.config()
+                .await
+                .unwrap()
+                .into_iter()
+                .collect::<HashMap<_, _>>()
+        };
+        assert_eq!(state().await[DECYPHARR_STATE_KEY], "\"started\"");
+        let path = "__all__/100/1.mkv";
+        assert!(db.legacy_path(path).await.unwrap().is_none());
+
+        Quotas::load(db.clone())
+            .await
+            .unwrap()
+            .seed(&[(id, 0)])
+            .await;
+        run().await.unwrap();
+        assert!(full.body_commands() > 0);
+        assert!(db.legacy_path(path).await.unwrap().is_some());
+        assert_eq!(state().await[DECYPHARR_STATE_KEY], "\"done\"");
     }
 
     #[tokio::test]

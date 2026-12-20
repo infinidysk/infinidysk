@@ -1770,6 +1770,32 @@ async fn exhausted_provider_does_not_mask_not_found_or_corrupt_answers() {
     ));
     assert_eq!(empty.body_commands(), 1);
 
+    // Migration cannot commit a permanent skip based on that cached miss.
+    std::assert_matches!(
+        client.body(missing_id, Workload::Queue, None).await,
+        Err(Error::NotFound)
+    );
+    std::assert_matches!(
+        client.migration_body(missing_id).await,
+        Err(Error::QuotaExhausted)
+    );
+    assert_eq!(empty.body_commands(), 1);
+    assert_eq!(full.body_commands(), 0);
+
+    // A later sibling's 430 covers the exhausted provider's backbone too.
+    let mut exhausted = metered(&full, "quota", 0, &exhausted_usage);
+    exhausted.backbone = Some("shared".into());
+    let client = Client::new([
+        exhausted,
+        provider(empty.addr().port(), 1, Some("shared"), &downloads),
+    ]);
+    std::assert_matches!(
+        client.migration_body(missing_id).await,
+        Err(Error::NotFound)
+    );
+    assert_eq!(empty.body_commands(), 2);
+    assert_eq!(full.body_commands(), 0);
+
     // 2. Exhausted provider + healthy corrupt copy returns the corrupt error, not Unavailable.
     let client = Client::new([
         metered(&full, "quota", 0, &exhausted_usage),
@@ -1781,6 +1807,12 @@ async fn exhausted_provider_does_not_mask_not_found_or_corrupt_answers() {
     ));
     assert_eq!(full.body_commands(), 0);
     assert_eq!(corrupt.body_commands(), 1);
+    std::assert_matches!(
+        client.migration_body(missing_id).await,
+        Err(Error::QuotaExhausted)
+    );
+    assert_eq!(corrupt.body_commands(), 2);
+    assert_eq!(full.body_commands(), 0);
 
     // 3. Multiple exhausted providers with no healthy provider return QuotaExhausted.
     let client = Client::new([
