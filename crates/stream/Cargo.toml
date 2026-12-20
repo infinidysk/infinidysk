@@ -9,7 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
-# Expose the head-only control and observation mode to stall-bench.
+# Expose the stall controls and disk timestamp activity to the benchmark binaries.
 bench = []
 
 [dependencies]

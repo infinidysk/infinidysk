@@ -10,6 +10,7 @@
 //! The filesystem, device and any host caching underneath it can still be warm.
 //! Reads are unpaced bursts. Timings include checking the bytes against the corpus.
 //! Latencies measure a full random segment or the first byte of an open-ended seek.
+//! CPU covers the whole process. Idle memory is sampled with the cache still open.
 //! Thread, anonymous memory and arena samples use Linux procfs and are zero elsewhere.
 
 use std::error::Error;
@@ -167,15 +168,16 @@ impl Fixture {
         first.ok_or_else(|| io::Error::other("empty disk read"))
     }
 
-    /// Reader tasks can outlive a dropped seek window. They all hold a cache reference.
+    /// Reader tasks hold a cache reference. The timestamp updates they queue
+    /// can outlive even that reference and must finish before aging the files.
     async fn settle(&self, cache: &Arc<Cache>) -> Result<()> {
         time::timeout(Duration::from_secs(5), async {
-            while Arc::strong_count(cache) > 1 {
+            while Arc::strong_count(cache) > 1 || cache.disk_touches_pending() {
                 time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
-        .map_err(|_| "disk readers did not finish within 5s")?;
+        .map_err(|_| "disk readers or timestamp updates did not finish within 5s")?;
         wait_for_idle(&self.client, self.permits, "disk cache").await
     }
 
@@ -234,8 +236,7 @@ async fn open(dir: &Path) -> Result<Arc<Cache>> {
     Ok(cache)
 }
 
-/// A new path forces a fresh index and keeps late timestamp updates on the old
-/// path from touching the next pass. Flush only the benchmark's own files.
+/// A new path forces a fresh index. Flush only the benchmark's own files.
 fn age(previous: &Path, next: &Path, cold: bool) -> io::Result<()> {
     fs::rename(previous, next)?;
     let old = SystemTime::now() - Duration::from_secs(3600);
@@ -517,7 +518,7 @@ impl Trial<'_> {
                 };
                 if self.bodies() != 0 || misses != 0 || !hits_valid {
                     return Err(format!(
-                        "pass {index} of {passes}: {count} disk hits, {misses} misses, {} BODY commands since warmup",
+                        "pass {index} of {passes}: disk hits={count}, misses={misses}, BODY commands since warmup={}",
                         self.bodies()
                     ).into());
                 }

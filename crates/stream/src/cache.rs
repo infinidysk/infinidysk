@@ -408,6 +408,13 @@ impl Cache {
             .clone()
     }
 
+    /// After the benchmark's readers stop, check for detached timestamp updates.
+    #[cfg(feature = "bench")]
+    pub fn disk_touches_pending(&self) -> bool {
+        self.disk()
+            .is_some_and(|disk| Arc::strong_count(&disk.touches) > 1)
+    }
+
     /// Keeps a decoded body for later readers, unless one is held: a body no layout
     /// checked never replaces one.
     pub fn insert(&self, message_id: &str, body: &Body) {
