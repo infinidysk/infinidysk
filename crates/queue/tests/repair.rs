@@ -4380,21 +4380,21 @@ async fn a_repeated_or_reposted_part_leaves_only_the_real_gap() {
 
 #[tokio::test]
 async fn repaired_omission_survives_queue_retry_and_reopening_the_file() {
-    repair_duplicate(false, false, 20_000, 100_000, 40_000).await;
+    repair_duplicate(false, None, 20_000, 100_000, 40_000).await;
     // A short tail listed twice understates the protected length on retry.
-    repair_duplicate(false, false, 20_000, 92_000, 40_000).await;
-    repair_duplicate(false, false, 8_000, 100_000, 40_000).await;
+    repair_duplicate(false, None, 20_000, 92_000, 40_000).await;
+    repair_duplicate(false, None, 8_000, 100_000, 40_000).await;
 }
 
 #[tokio::test]
 async fn an_omitted_first_article_supplies_the_header_on_retry() {
-    repair_duplicate(false, false, 20_000, 100_000, 0).await;
-    repair_duplicate(false, true, 8_000, 100_000, 0).await;
+    repair_duplicate(false, None, 20_000, 100_000, 0).await;
+    repair_duplicate(false, Some(0), 8_000, 100_000, 0).await;
 }
 
 #[tokio::test]
 async fn a_repaired_repost_refreshes_the_stored_layout_and_survives_restart() {
-    repair_duplicate(true, false, 20_000, 100_000, 40_000).await;
+    repair_duplicate(true, None, 20_000, 100_000, 40_000).await;
 }
 
 #[path = "support/sevenzip.rs"]
@@ -4402,12 +4402,21 @@ mod archive_fixture;
 
 #[tokio::test]
 async fn a_stored_member_reads_across_the_repaired_omission() {
-    repair_duplicate(false, true, 20_000, 100_000, 40_000).await;
-    repair_duplicate(true, true, 20_000, 100_000, 40_000).await;
+    repair_duplicate(false, Some(0), 20_000, 100_000, 40_000).await;
+    repair_duplicate(true, Some(0), 20_000, 100_000, 40_000).await;
+    // Reading the signature of the second member exposes the repost at
+    // import. Repair must belong to the queue before any item exists.
+    repair_duplicate(true, Some(20_000), 20_000, 100_000, 40_000).await;
 }
 
 #[allow(clippy::unwrap_used)] // Test setup and assertions shared by the three delivery cases.
-async fn repair_duplicate(repost: bool, archive: bool, size: usize, length: usize, offset: usize) {
+async fn repair_duplicate(
+    repost: bool,
+    padding: Option<usize>,
+    size: usize,
+    length: usize,
+    offset: usize,
+) {
     use infinidysk_core::{ItemId, blob};
     use infinidysk_db::{Db, JobStatus, repair::Owner};
     use infinidysk_nntp::{RepairKey, patch::Store};
@@ -4415,8 +4424,15 @@ async fn repair_duplicate(repost: bool, archive: bool, size: usize, length: usiz
 
     let mut bytes = data(length);
     bytes[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
-    let (name, posted) = if archive {
-        let pack = |data: &[u8]| archive_fixture::sevenzip(&[("clip.mkv", data)]);
+    let (name, posted) = if let Some(padding) = padding {
+        let pad = vec![0; padding];
+        let pack = |data: &[u8]| {
+            if pad.is_empty() {
+                archive_fixture::sevenzip(&[("clip.mkv", data)])
+            } else {
+                archive_fixture::sevenzip(&[("padding.bin", &pad), ("clip.mkv", data)])
+            }
+        };
         let overhead = pack(&bytes).len() - bytes.len();
         bytes.truncate(bytes.len() - overhead);
         ("data.7z", pack(&bytes))
@@ -4448,7 +4464,7 @@ async fn repair_duplicate(repost: bool, archive: bool, size: usize, length: usiz
     }
     let index = post("p", "set.par2", &set.index, 20_000);
     let rows = post("r", "set.vol0+5.par2", &set.recovery.concat(), 20_000);
-    let subject = if archive && offset == 0 {
+    let subject = if padding.is_some() && offset == 0 {
         "source.bin"
     } else {
         name
@@ -4517,7 +4533,8 @@ async fn repair_duplicate(repost: bool, archive: bool, size: usize, length: usiz
         .await
         .unwrap();
     assert!(queue.process_next().await);
-    let (owner, metadata) = if repost {
+    let after_import = repost && padding.unwrap_or_default() == 0;
+    let (owner, metadata) = if after_import {
         let item = db
             .item_by_path("/content/tv/input/input.mkv")
             .await
@@ -4531,6 +4548,12 @@ async fn repair_duplicate(repost: bool, archive: bool, size: usize, length: usiz
         (owner, Some(blob::decode_meta(&raw).unwrap()))
     } else {
         assert!(db.history_entry(id).await.unwrap().is_none());
+        assert!(
+            db.item_by_path("/content/tv/input/input.mkv")
+                .await
+                .unwrap()
+                .is_none()
+        );
         (Owner::Queue(id), None)
     };
     let job = db
@@ -4597,7 +4620,7 @@ async fn repair_duplicate(repost: bool, archive: bool, size: usize, length: usiz
             nzb::parse(xml.as_bytes()).unwrap(),
             ranges[0],
             &other,
-            archive,
+            padding.is_some(),
         )
         .await;
     }
@@ -4613,7 +4636,7 @@ async fn repair_duplicate(repost: bool, archive: bool, size: usize, length: usiz
     )
     .await
     .unwrap();
-    if !repost {
+    if !after_import {
         assert!(queue.process_next().await);
     }
     let history = db.history_entry(id).await.unwrap().unwrap();

@@ -154,7 +154,10 @@ pub struct Queue {
     /// An inspection is running; one at a time.
     inspecting: AtomicBool,
     observer: Option<ImportObserver>,
+    metadata_sink: OnceLock<MetadataSink>,
 }
+
+type MetadataSink = Box<dyn Fn(BlobId, u64, FileMeta) + Send + Sync>;
 
 /// Told when a job lands in history; see [`Queue::with_import_observer`].
 type ImportObserver = Box<dyn Fn(JobId, JobStatus) + Send + Sync>;
@@ -355,6 +358,7 @@ impl Queue {
             par2: AtomicBool::new(false),
             inspecting: AtomicBool::new(false),
             observer: None,
+            metadata_sink: OnceLock::new(),
         }
     }
 
@@ -424,6 +428,12 @@ impl Queue {
     /// `storage` from the mount. Set once, before [`Queue::run`].
     pub fn set_handoff(&self, writer: Arc<dyn HandoffWriter>) {
         let _ = self.handoff.set(writer);
+    }
+
+    /// Pass each newly committed file's metadata to the reader cache, tagged with
+    /// the blob epoch from before publication. Set once before starting the queue.
+    pub fn set_metadata_sink(&self, sink: impl Fn(BlobId, u64, FileMeta) + Send + Sync + 'static) {
+        let _ = self.metadata_sink.set(Box::new(sink));
     }
 
     /// Enable parked imports while their original articles are reconstructed.
@@ -875,7 +885,7 @@ impl Queue {
                 released,
                 inner,
             } => {
-                self.publish(job, started, &outputs, &checks, released, inner)
+                self.publish(job, started, outputs, &checks, released, inner)
                     .await
             }
             Outcome::Removed => {
@@ -927,7 +937,7 @@ impl Queue {
         &self,
         job: &QueueEntry,
         started: Instant,
-        outputs: &[Output],
+        outputs: Vec<Output>,
         checks: &[Option<FirstCheck>],
         released: Option<i64>,
         inner: Option<Inner>,
@@ -967,10 +977,10 @@ impl Queue {
                 kinds: kinds.map_or(&[], Vec::as_slice),
                 files: files
                     .iter()
-                    .map(|&(item, i)| HandoffFile {
-                        item,
-                        path: &outputs[i].path,
-                        meta: &outputs[i].meta,
+                    .map(|file| HandoffFile {
+                        item: file.item,
+                        path: &file.output.path,
+                        meta: &file.output.meta,
                     })
                     .collect(),
             };
@@ -983,8 +993,11 @@ impl Queue {
         let blobs: Vec<(BlobId, &[u8])> = blobs.iter().map(|(id, b)| (*id, b.as_slice())).collect();
         let checks: Vec<(ItemId, FirstCheck)> = files
             .iter()
-            .filter_map(|&(item, i)| Some((item, checks.get(i)?.clone()?)))
+            .filter_map(|file| Some((file.item, checks.get(file.index)?.clone()?)))
             .collect();
+        // A health write can replace the blob as soon as finish_job commits.
+        // Never tag the original metadata with a later epoch.
+        let epoch = self.db.blob_epoch();
         let finished = self
             .db
             .finish_job(&history, &items, &blobs, &checks, handoffs)
@@ -995,6 +1008,11 @@ impl Queue {
             writer.discard(written);
         }
         if finished? {
+            if let Some(sink) = self.metadata_sink.get() {
+                for file in files {
+                    sink(file.blob, epoch, file.output.meta);
+                }
+            }
             tracing::info!(job = %job.id, files = count, "import completed");
             self.count(COMPLETED, 1);
             self.count(BYTES, history.total_bytes);
@@ -1376,8 +1394,13 @@ impl Queue {
 }
 
 type Blobs = Vec<(BlobId, Vec<u8>)>;
-/// Each file's id with the index of its output.
-type Files = Vec<(ItemId, usize)>;
+
+struct ImportedFile {
+    item: ItemId,
+    blob: BlobId,
+    index: usize,
+    output: Output,
+}
 
 /// The job directory, its subdirectories and files (parents first), metadata blobs and
 /// files; `released` is the posting time in Unix seconds.
@@ -1385,14 +1408,14 @@ fn tree(
     mut dir: Item,
     nzb: BlobId,
     released: Option<i64>,
-    outputs: &[Output],
-) -> Result<(Vec<Item>, Blobs, Files), Error> {
+    outputs: Vec<Output>,
+) -> Result<(Vec<Item>, Blobs, Vec<ImportedFile>), Error> {
     dir.nzb_blob = Some(nzb);
     let mut items = vec![dir];
     let mut dirs: HashMap<Vec<String>, usize> = HashMap::new();
     let mut blobs = Vec::with_capacity(outputs.len());
     let mut files = Vec::with_capacity(outputs.len());
-    for (index, output) in outputs.iter().enumerate() {
+    for (index, output) in outputs.into_iter().enumerate() {
         let Some((file, parents)) = output.path.split_last() else {
             continue;
         };
@@ -1422,7 +1445,12 @@ fn tree(
         item.nzb_blob = Some(nzb);
         item.release_date = released.map(|s| s.saturating_mul(1000));
         blobs.push((id, blob::encode_meta(&output.meta)?));
-        files.push((item.id, index));
+        files.push(ImportedFile {
+            item: item.id,
+            blob: id,
+            index,
+            output,
+        });
         items.push(item);
     }
     Ok((items, blobs, files))

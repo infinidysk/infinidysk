@@ -440,6 +440,12 @@ struct Bodies {
     entries: HashMap<String, Held>,
     /// Last articles whose sizes we inferred after a missing or corrupt BODY.
     unavailable_tails: HashSet<String>,
+    /// Reads through a planned layout that found only copies at another offset.
+    misplaced: HashMap<String, HashSet<u64>>,
+    /// NZB files to measure on every subsequent pass.
+    remeasure: HashSet<usize>,
+    /// A fresh random spot check must not hide a separate BODY failure.
+    other_failure: bool,
     next_sweep: usize,
 }
 
@@ -448,12 +454,41 @@ impl Default for Bodies {
         Self {
             entries: HashMap::new(),
             unavailable_tails: HashSet::new(),
+            misplaced: HashMap::new(),
+            remeasure: HashSet::new(),
+            other_failure: false,
             next_sweep: SWEEP_EVERY,
         }
     }
 }
 
 impl Bodies {
+    /// A shared ID can be correct at another offset in a different file.
+    /// Only a newly implicated file warrants another pass.
+    fn replan(&mut self, nzb: &Nzb) -> bool {
+        let before = self.remeasure.len();
+        for (i, file) in nzb.files.iter().enumerate() {
+            let Some(first) = self.entries.get(&file.segments[0].id) else {
+                continue;
+            };
+            if file.segments.iter().enumerate().any(|(index, segment)| {
+                self.misplaced
+                    .get(&segment.id)
+                    .is_some_and(|offsets| offsets.contains(&(index as u64 * first.len)))
+            }) {
+                self.remeasure.insert(i);
+            }
+        }
+        if self.remeasure.len() == before {
+            return false;
+        }
+        self.misplaced.clear();
+        self.entries.clear();
+        self.unavailable_tails.clear();
+        self.other_failure = false;
+        true
+    }
+
     fn sweep(&mut self) {
         self.entries.values_mut().for_each(Held::settle);
         let len = self.entries.len();
@@ -637,6 +672,20 @@ impl Articles for Job {
             .await;
             self.progress.answer();
             self.done(&probe);
+            // Archive and readiness reads propagate this error. A verifier's
+            // container walk can instead count the read as inconclusive.
+            if let (Err(infinidysk_nntp::Error::Placement(p)), Some(expected)) = (&body, expect)
+                && p.agree
+                && expected.offset != p.offset
+            {
+                self.bodies()
+                    .misplaced
+                    .entry(id.to_owned())
+                    .or_default()
+                    .insert(expected.offset);
+            } else if body.is_err() {
+                self.bodies().other_failure = true;
+            }
             body
         })
     }
@@ -962,6 +1011,7 @@ async fn plan(
         Step::Layouts,
         wanted.iter().filter(|&&i| inputs[i].ids.len() > 1).count() + downstream,
     );
+    let remeasure = job.bodies().remeasure.clone();
     let layouts = join_all(wanted.iter().map(|&i| {
         let job = Arc::clone(job);
         let input = &inputs[i];
@@ -972,6 +1022,7 @@ async fn plan(
             input.proof.clone(),
         );
         let gap = nzb.files[i].gap;
+        let conflict = par2.nonuniform.contains(&i) || remeasure.contains(&i);
         // RAR headers say how much of each volume the members use, so a volume cut short
         // fails when its sets are read.
         let archive = matches!(input.kind, Kind::Rar { .. });
@@ -992,7 +1043,10 @@ async fn plan(
                     _ => missing(&name),
                 });
             };
-            layout(&job, name, ids, first, proof, gap, archive, &repairs).await
+            layout(
+                &job, name, ids, first, proof, gap, conflict, archive, &repairs,
+            )
+            .await
         }
     }))
     .await;
@@ -1009,8 +1063,9 @@ async fn plan(
                 if inputs[i].kind == Kind::Plain && media::kind(&inputs[i].name).is_none() =>
             {
                 tracing::warn!(file = %inputs[i].name, reason = %error, "dropping file");
-                // Only PAR2 routing needs its reason; without it SAB history is unchanged.
-                if job.repair {
+                // Keep the cause for repair and for an inner NZB whose
+                // earlier read exposed a misplaced article.
+                if job.repair || remeasure.contains(&i) {
                     dropped_missing.get_or_insert(error);
                 }
             }
@@ -1143,8 +1198,39 @@ pub async fn import(
     repair: bool,
     omitted: &[Omitted],
 ) -> Result<Imported, Error> {
-    let started = Instant::now();
     let job = &job(client, rules, password, progress, None, source, repair);
+    // A read after layout can disprove the listed order even with unique
+    // IDs and consecutive numbers. Rebuild any archive members cut from
+    // the old layout. Each NZB file can trigger at most one more pass.
+    // ponytail: finding one reordered file per pass can make traffic quadratic.
+    // Cache measured layouts across passes if such jobs become common.
+    loop {
+        let result = attempt(job, nzb, release, category, rules, verifier, omitted).await;
+        let mut bodies = job.bodies();
+        if bodies.misplaced.is_empty() {
+            return result;
+        }
+        if let Err(error) = &result
+            && (bodies.other_failure || !matches!(error, Error::Missing(_)))
+        {
+            return result;
+        }
+        if !bodies.replan(nzb) {
+            return result.and_then(|_| Err(misplaced(release)));
+        }
+    }
+}
+
+async fn attempt(
+    job: &Arc<Job>,
+    nzb: &Nzb,
+    release: &str,
+    category: &str,
+    rules: &Rules,
+    verifier: Option<&dyn Verifier>,
+    omitted: &[Omitted],
+) -> Result<Imported, Error> {
+    let started = Instant::now();
     let mut at = Timings::default();
     let (outputs, dropped_missing) =
         plan(job, nzb, rules.check_percent, started, &mut at, omitted).await?;

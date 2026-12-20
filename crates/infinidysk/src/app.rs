@@ -538,6 +538,10 @@ pub async fn serve_with_primary(
         &settings,
     ));
     queue.set_handoff(Arc::clone(&handoff) as _);
+    queue.set_metadata_sink({
+        let vfs = Arc::clone(&vfs);
+        move |id, epoch, meta| vfs.cache_import(id, epoch, meta)
+    });
     client.set_check_streaming({
         let sessions = Arc::clone(vfs.sessions());
         move || sessions.has_open()

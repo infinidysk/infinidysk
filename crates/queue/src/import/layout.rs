@@ -17,9 +17,8 @@ use super::{CONCURRENCY, Error, First, HEAD, Held, Input, Job, Volume, lacks, mi
 /// Decoded segment sizes. Posters split files into equal parts, so the first part's size
 /// and the file size give every offset; the last segment's yEnc header confirms it. Some
 /// posters write a wrong `=ybegin size=` but right offsets: a last segment ending past it
-/// counts when the file is a RAR volume or matches its PAR2 length. `gap`: the NZB skips
-/// part numbers. A file listing an article twice is measured: the extra entry can stand
-/// where a part is lacking while the count and both ends still fit.
+/// counts when the file is a RAR volume or matches its PAR2 length. Skipped numbers, repeated
+/// IDs or a conflicting read can expose a repost even when both ends fit.
 #[allow(clippy::too_many_arguments)] // File evidence and the committed repairs for that file.
 pub(super) async fn layout(
     job: &Arc<Job>,
@@ -28,6 +27,7 @@ pub(super) async fn layout(
     first: First,
     proof: Option<Par2Proof>,
     gap: bool,
+    conflict: bool,
     archive: bool,
     repairs: &[Omitted],
 ) -> Result<Volume, Error> {
@@ -56,11 +56,12 @@ pub(super) async fn layout(
             "not trusting the listed order"
         );
     }
-    // Known short: measuring it would download every segment only to fail. A gap in the
-    // part numbers proves nothing for a repeated listing: its numbers are not the posted
-    // order, and the repeated id can hold the skipped part on another provider.
+    // Keep the early exit when both the numbering and size show a short
+    // listing. If the count fits, let the decoded offsets decide.
     let gap = gap && !repeated;
-    let mut short = gap || first.total.is_some_and(|t| u64::from(t) > n);
+    let unordered = repeated || gap || conflict;
+    let count_short = first.total.is_some_and(|t| u64::from(t) > n);
+    let mut short = (gap || count_short) && !(last.is_some() && (gap || conflict));
     let uniform = |ids: Vec<String>, last: u64| -> Vec<(String, u64)> {
         ids.into_iter()
             .zip(1..)
@@ -92,11 +93,11 @@ pub(super) async fn layout(
         // No expected offset: a wrong part must reach `measure`, not look missing.
         _ if n > 1
             && first.offset == 0
-            && (archive || proven.is_some() || (last.is_some() && !repeated)) =>
+            && (archive || proven.is_some() || (last.is_some() && !unordered)) =>
         {
             match (last, fetch(job, &ids[tail], None).await?) {
                 (Some(last), Some(b))
-                    if !repeated && b.offset == part * (n - 1) && b.data.len() as u64 == last =>
+                    if !unordered && b.offset == part * (n - 1) && b.data.len() as u64 == last =>
                 {
                     cached.push((ids[tail].clone(), last_held(b)));
                     trusted = true;
@@ -108,10 +109,19 @@ pub(super) async fn layout(
                     if !job.inspected() && !ids[tail].is_empty() {
                         job.bodies().unavailable_tails.insert(ids[tail].clone());
                     }
-                    uniform(ids, last)
+                    if unordered {
+                        // Infer only the unavailable tail. Prove every preceding byte.
+                        let prefix = |end| end == total - last;
+                        let mut sizes =
+                            measure(job, &name, &ids[..tail], prefix, false, &[]).await?;
+                        sizes.push((ids[tail].clone(), last));
+                        sizes
+                    } else {
+                        uniform(ids, last)
+                    }
                 }
                 (_, Some(b))
-                    if !repeated
+                    if !unordered
                         && b.offset == part * (n - 1)
                         && (1..=part).contains(&(b.data.len() as u64))
                         && b.offset + b.data.len() as u64 > total
@@ -125,9 +135,10 @@ pub(super) async fn layout(
                 }
                 (_, b) => {
                     if (archive || proven.is_some())
-                        && b.is_some_and(|b| b.offset + b.data.len() as u64 > total)
+                        && let Some(b) = b
+                        && b.offset + b.data.len() as u64 > total
                     {
-                        short = gap;
+                        short = gap && b.offset > part * (n - 1);
                     }
                     measure(job, &name, &ids, complete, short, &[]).await?
                 }
@@ -138,9 +149,9 @@ pub(super) async fn layout(
     for (id, held) in cached {
         job.hold(id, held);
     }
-    // A repeated listing is always measured: each place is a decoded offset. Untrusted, a
-    // read would play a copy posted elsewhere, and an id listed twice has one there.
-    let trusted = trusted || repeated;
+    // After measurement require the decoded offsets. Otherwise a read
+    // could fall back to a copy posted elsewhere.
+    let trusted = trusted || unordered;
     let prefix = proof
         .as_ref()
         .filter(|_| !repairs.is_empty() && first.len < HEAD as u64)
@@ -339,8 +350,8 @@ pub(super) async fn patch(job: &Job, name: &str, key: &Omitted) -> Result<Bytes,
 /// decoded offsets, not by the listing. Entries whose bytes others already hold (reposts,
 /// extra entries), found or missing, are dropped: SABnzbd writes articles by offset and
 /// ignores them too.
-// ponytail: downloads every body of an unevenly split file once at import; read only the
-// yEnc headers (or probe lazily while streaming) if such posts turn out to be common.
+// ponytail: uneven splits and suspect listings can cost a full file per pass.
+// Probe yEnc headers alone if these posts turn out to be common.
 async fn measure(
     job: &Arc<Job>,
     name: &str,

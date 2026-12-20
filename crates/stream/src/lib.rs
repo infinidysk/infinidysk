@@ -2739,7 +2739,6 @@ mod tests {
                 })
                 .collect(),
         ));
-        // Each of quick_cache's 4 shards gets weight_capacity / 4, so 8 * SIZE easily fits SIZE.
         let cache = Arc::new(Cache::new(true, (8 * SIZE) as u64));
         let budget = Budget::new(4 * SIZE);
 

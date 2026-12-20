@@ -43,7 +43,7 @@ pub struct File {
     pub date: Option<i64>,
     /// Segments in part-number order; gaps are allowed.
     pub segments: Vec<Segment>,
-    /// The part numbers skip some, so the NZB lacks those segments.
+    /// The listing skips part numbers. Its bytes may still cover the file.
     pub gap: bool,
 }
 
