@@ -4466,7 +4466,7 @@ async fn seeded_seeks_preserve_bytes_after_cancelling_prefetch() {
 
         // The corpus also supplies reproducible random offsets and lengths. Alternate
         // jumps with sequential reads so the window has to both reset and advance.
-        for sample in corpus.data[..96].chunks_exact(4) {
+        for sample in corpus.data[..96].as_chunks::<4>().0 {
             let start = usize::from(sample[0]) % 30 * ARTICLE_SIZE
                 + usize::from(u16::from_le_bytes([sample[1], sample[2]])) % ARTICLE_SIZE;
             reader.seek(SeekFrom::Start(start as u64)).await.unwrap();
