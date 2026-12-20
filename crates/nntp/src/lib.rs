@@ -13,6 +13,7 @@ mod missing;
 pub mod patch;
 mod pool;
 mod resolve;
+mod sim;
 mod socks;
 mod stall;
 mod stats;

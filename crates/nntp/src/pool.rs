@@ -4,7 +4,7 @@ use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use infinidysk_core::trace::{Outcome, Probe, Reason, SlotTracker, Step};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -16,6 +16,7 @@ use crate::client::{BodySink, HedgeHint};
 use crate::connection::{ConnectionStats, Link, Phase, Timing, validate_message_id};
 use crate::downloads::{self, Demand, Downloads, Lane, Permit};
 use crate::io_runtime::{IoRuntime, ShardContext, ShardLease};
+use crate::sim::Instant;
 use crate::stall::{PROMPT_REPLY, SLOW_STALL, StallAttempt, StallGuard, StallOutcome};
 use crate::stats::{PauseKind, Paused, Stats, Workload, outcome};
 use crate::{Connection, Endpoint, Error, Progress, RunBudget, Usage};
@@ -2674,7 +2675,7 @@ impl Pool {
             let wake = [
                 (now < fresh.fallback_at).then_some(fresh.fallback_at),
                 peer_wake,
-                held.map(tokio::time::Instant::from),
+                held.map(crate::sim::deadline),
                 deadline,
             ]
             .into_iter()
@@ -3079,7 +3080,7 @@ impl Pool {
             let fallback_wake = fresh.map(|f| f.fallback_at).filter(|&at| now < at);
             let bg_peer_wake = (defer_bg && bg_peer_ready.is_some()).then(|| now + BG_PEER_RECHECK);
             let wake = [
-                held.map(tokio::time::Instant::from),
+                held.map(crate::sim::deadline),
                 deadline,
                 peer_wake,
                 fallback_wake,
