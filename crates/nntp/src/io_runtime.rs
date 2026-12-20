@@ -792,17 +792,25 @@ mod tests {
         // Pick while shard 0 is still busy. The test task may resume after
         // the entire busy window has expired.
         let runtime = Arc::clone(&io);
-        let done = shard0.handle().spawn(async move {
+        let metrics = Arc::clone(&shard0.metrics);
+        let mut done = shard0.handle().spawn(async move {
+            // A task queued before the runtime starts can run before its
+            // first unpark hook. Let the reactor wake us in that case.
+            let mut ticks = tokio::time::interval(Duration::from_millis(1));
+            while metrics.parked.load(Ordering::Relaxed) {
+                ticks.tick().await;
+            }
             let until = Instant::now() + Duration::from_millis(80);
             while Instant::now() < until {
                 std::hint::spin_loop();
             }
             runtime.pick_shard()
         });
-        let (shard1, _lease1) = tokio::time::timeout(Duration::from_secs(5), done)
-            .await
-            .expect("burn task timed out")
-            .expect("burn task panicked");
+        let Ok(result) = tokio::time::timeout(Duration::from_secs(5), &mut done).await else {
+            done.abort();
+            panic!("burn task timed out");
+        };
+        let (shard1, _lease1) = result.expect("burn task panicked");
 
         assert_eq!(io.stats().active_shards, 2);
         assert_ne!(shard0.index, shard1.index);
