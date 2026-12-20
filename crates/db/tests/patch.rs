@@ -1293,7 +1293,8 @@ async fn sibling_changes_before_or_after_settlement_require_a_new_check() {
 async fn additive_migration_keeps_existing_files_and_starts_their_generation_at_zero() {
     for mut fixture in fixtures().await {
         fixture.db.close().await;
-        let old_schema = "DROP TABLE repair_bucket_inventory;
+        let old_schema = "DROP TABLE arr_link_holds;
+            DROP TABLE repair_bucket_inventory;
             DROP TABLE repair_bucket_recovery;
             DROP TABLE repair_bucket_sets;
             DROP TABLE repair_patch_copies;

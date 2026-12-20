@@ -1,6 +1,97 @@
-use infinidysk_core::{ItemId, ItemKind};
-use infinidysk_db::{Conversion, ConversionOwner, Db, Item};
+use infinidysk_core::{ItemId, ItemKind, JobId};
+use infinidysk_db::{Conversion, ConversionOwner, Db, Item, UnownedDelete};
 use uuid::Uuid;
+
+pub(super) async fn shared_link(db: &Db) {
+    let root = db
+        .item(ItemId::CONTENT)
+        .await
+        .expect("query")
+        .expect("root");
+    let category = Item::child(&root, "shared", ItemKind::Directory).expect("category");
+    let dir = Item::child(&category, "1", ItemKind::Directory).expect("directory");
+    let file = Item::child(&dir, "a.mkv", ItemKind::NzbFile).expect("file");
+    let other = Item::child(&dir, "b.mkv", ItemKind::NzbFile).expect("other file");
+    db.insert(&[category, dir.clone(), file.clone(), other.clone()], &[])
+        .await
+        .expect("insert");
+    let job = JobId::new();
+    db.stamp_jobs(&[(dir.path, job)]).await.expect("stamp job");
+    let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+    db.record_owner(a, file.id, Some(1), "/tv/a.mkv", Some(job))
+        .await
+        .expect("record owner");
+    let path = "/library/a.strm";
+    // Inventory finds the link without a download id. It cannot take over the job.
+    assert!(
+        !db.record_link_owner(b, &file, Some(2), path, None)
+            .await
+            .expect("check conflicting link")
+    );
+    assert_eq!(db.owners(b).await.expect("owners"), []);
+    let owner = db
+        .owners(a)
+        .await
+        .expect("owners")
+        .pop()
+        .expect("original owner");
+    assert_eq!(
+        db.forget_owner(a, &owner).await.expect("forget owner"),
+        Some(file.id)
+    );
+    assert!(!db.delete_unowned(file.id).await.expect("try deletion"));
+    assert_eq!(
+        db.delete_unowned_exact(dir.id, true, None)
+            .await
+            .expect("try folder deletion"),
+        UnownedDelete::Owned
+    );
+    assert_eq!(
+        db.delete_unowned_exact(file.id, false, None)
+            .await
+            .expect("try exact deletion"),
+        UnownedDelete::Owned
+    );
+
+    // Only a verified replacement may clear the hold at this path.
+    assert!(
+        !db.record_link_owner(b, &other, None, path, Some(JobId::new()))
+            .await
+            .expect("check wrong job")
+    );
+    assert!(!db.delete_unowned(file.id).await.expect("try deletion"));
+    assert!(
+        db.record_link_owner(b, &other, None, path, Some(job))
+            .await
+            .expect("record replacement")
+    );
+    assert!(
+        db.delete_unowned(file.id)
+            .await
+            .expect("delete released file")
+    );
+    assert_eq!(
+        db.owner_jobs(other.id).await.expect("owner jobs"),
+        [(b, job)]
+    );
+    let owner = db
+        .owners(b)
+        .await
+        .expect("owners")
+        .pop()
+        .expect("replacement owner");
+    assert_eq!(
+        db.forget_owner(b, &owner)
+            .await
+            .expect("forget replacement owner"),
+        Some(other.id)
+    );
+    assert!(
+        db.delete_unowned(other.id)
+            .await
+            .expect("delete replacement")
+    );
+}
 
 /// A stale rollback must leave a newer move alone. A failed rollback must
 /// leave the journal and every owner together for another attempt.

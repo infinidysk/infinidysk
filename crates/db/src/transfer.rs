@@ -78,6 +78,7 @@ pub(crate) const TABLES: &[(&str, Key)] = &[
     ("replacement_imports", Key::One("id")),
     ("replacement_reports", Key::Two("item_id", "successor")),
     ("arr_owners", Key::Two("instance_id", "item_id")),
+    ("arr_link_holds", Key::Two("instance_id", "path")),
     ("arr_events", Key::One("id")),
     ("config", Key::One("key")),
     ("accounts", Key::Two("kind", "username")),
