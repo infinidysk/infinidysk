@@ -98,6 +98,13 @@ fn main() -> Result<()> {
             _ => return Err("usage: [--scenario <substring>] [--json <path>]".into()),
         }
     }
+    let mut selected = SCENARIOS
+        .iter()
+        .filter(|s| s.contains(filter.as_str()))
+        .peekable();
+    if selected.peek().is_none() {
+        return Err(format!("no scenario matches {filter:?}").into());
+    }
     let server_rt = Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -106,7 +113,7 @@ fn main() -> Result<()> {
     let bench = setup(&server_rt, &client_rt)?;
 
     let mut json = String::new();
-    for name in SCENARIOS.iter().filter(|s| s.contains(filter.as_str())) {
+    for name in selected {
         let metrics = client_rt.block_on(run(name, &bench))?;
         let mut line = format!("{name:<24}");
         for (key, value) in &metrics {

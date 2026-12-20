@@ -180,6 +180,22 @@ pub(super) fn scenarios(filter: &str) -> impl Iterator<Item = super::Scenario> +
         })
 }
 
+async fn wait_for_permits(client: &Client, expected: usize, mode: &str) -> Result<()> {
+    time::timeout(Duration::from_secs(5), async {
+        while client.free_permits() != Some(expected) {
+            time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        format!(
+            "{mode} did not restore {expected} free permits within 5s (observed {:?})",
+            client.free_permits()
+        )
+    })?;
+    Ok(())
+}
+
 pub(super) fn run(
     filter: &str,
     json_path: Option<&str>,
@@ -196,6 +212,7 @@ pub(super) fn run(
     let root = Scratch(path);
     let fixture = Fixture::generate(&root.0)?;
     let mut report = Map::new();
+    let mut restoration = Ok(());
     for scenario in selected {
         let mode = scenario.name;
         let (playback, layout) = generate(&scenario);
@@ -210,9 +227,9 @@ pub(super) fn run(
                     .chain(articles.iter().cloned()),
                 scenario.impairment,
             ))?;
-            let metrics = client_rt.block_on(async {
+            let mut metrics = client_rt.block_on(async {
                 let client = client(&scenario, server.addr().port(), primary, client_rt)?;
-                let permits = client.free_permits();
+                let permits = client.free_permits().ok_or("no provider for permit check")?;
                 let stop = CancellationToken::new();
                 if mode.starts_with("par2-availability") {
                     let db = Db::connect("sqlite::memory:").await?;
@@ -279,13 +296,11 @@ pub(super) fn run(
                     let playback_bodies = if playing { scenario.articles } else { 0 };
                     assert!(server.body_commands() <= usize::from(!idle) * 6 + playback_bodies);
                     assert!(server.stat_commands() <= if idle { 0 } else { 122 });
-                    time::timeout(Duration::from_secs(5), async {
-                        while client.free_permits() != permits { time::sleep(Duration::from_millis(1)).await; }
-                    }).await?;
+                    restoration = wait_for_permits(&client, permits, mode).await;
                     return Ok(json!({ "availabilityMs": elapsed.as_secs_f64() * 1000.0,
                         "providerBytes": bytes, "bodyCommands": server.body_commands(), "statCommands": server.stat_commands(),
                         "playback": playback_metrics, "preemptions": preemptions,
-                        "cpuMs": usage::cpu_ms_since(cpu), "maxRssBytes": usage::max_rss_bytes(), "permitsRestored": true }));
+                        "cpuMs": usage::cpu_ms_since(cpu), "maxRssBytes": usage::max_rss_bytes() }));
                 }
                 let cpu = usage::cpu();
                 if mode == "par2-verify" {
@@ -295,14 +310,15 @@ pub(super) fn run(
                     assert_eq!(result.patches.len(), 0);
                     let seconds = started.elapsed().as_secs_f64();
                     let provider_bytes = client.stats()[0].workloads[Workload::Health as usize].bytes;
+                    let cpu_ms = usage::cpu_ms_since(cpu);
+                    restoration = wait_for_permits(&client, permits, mode).await;
                     return Ok(json!({
                         "verificationMs": seconds * 1000.0,
                         "verifiedMbPerS": result.verified_bytes as f64 / seconds / 1e6,
                         "providerBytes": provider_bytes,
                         "sourcePassEquivalent": provider_bytes as f64 / fixture.bytes.len() as f64,
                         "verifiedBytes": result.verified_bytes,
-                        "cpuMs": usage::cpu_ms_since(cpu), "maxRssBytes": usage::max_rss_bytes(),
-                        "permitsRestored": client.free_permits() == permits,
+                        "cpuMs": cpu_ms, "maxRssBytes": usage::max_rss_bytes(),
                     }));
                 }
                 let store = root.0.join("repairs");
@@ -357,9 +373,7 @@ pub(super) fn run(
                     }
                 } else { (0, 0, 0.0) };
                 let recovering = Instant::now();
-                time::timeout(Duration::from_secs(5), async {
-                    while client.free_permits() != permits { time::sleep(Duration::from_millis(1)).await; }
-                }).await?;
+                restoration = wait_for_permits(&client, permits, mode).await;
                 let stats = &client.stats()[0].workloads;
                 let repair_bytes = stats[Workload::Health as usize].bytes;
                 assert_eq!(stats[Workload::Queue as usize].bytes, 0);
@@ -374,13 +388,21 @@ pub(super) fn run(
                     "repairProviderBytes": repair_bytes, "sourcePassEquivalent": repair_bytes as f64 / fixture.bytes.len() as f64,
                     "verifiedBytes": verified, "retainedPatchBytes": stored,
                     "cpuMs": usage::cpu_ms_since(cpu), "maxRssBytes": usage::max_rss_bytes(),
-                    "permitsRestored": true, "permitDrainMs": recovering.elapsed().as_secs_f64() * 1000.0,
+                    "permitDrainMs": recovering.elapsed().as_secs_f64() * 1000.0,
                 }))
             })?;
+            // Keep the failed sample in both reports before returning the timeout.
+            metrics["permitsRestored"] = json!(restoration.is_ok());
             println!("{mode} {metrics}");
             runs.push(metrics);
+            if restoration.is_err() {
+                break;
+            }
         }
         report.insert(mode.to_owned(), Value::Array(runs));
+        if restoration.is_err() {
+            break;
+        }
     }
     if let Some(path) = json_path {
         std::fs::write(
@@ -388,7 +410,7 @@ pub(super) fn run(
             serde_json::to_vec_pretty(&json!({"seed": SEED, "scenarios": report}))?,
         )?;
     }
-    Ok(())
+    restoration
 }
 
 async fn execute(
