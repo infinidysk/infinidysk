@@ -86,6 +86,7 @@ struct Sessions {
     /// Slots taken by open connections plus closed ones not yet released.
     held_slots: AtomicUsize,
     refusals: AtomicUsize,
+    body_drops: AtomicUsize,
     limit: Mutex<SlotLimit>,
     release_delay: Mutex<Duration>,
     release_now: watch::Sender<()>,
@@ -100,6 +101,7 @@ impl Default for Sessions {
             peak_authenticated: AtomicUsize::new(0),
             held_slots: AtomicUsize::new(0),
             refusals: AtomicUsize::new(0),
+            body_drops: AtomicUsize::new(0),
             limit: Mutex::new(SlotLimit {
                 max: usize::MAX,
                 refusal: Refusal::default(),
@@ -573,6 +575,12 @@ impl LoopbackServer {
         self.bodies.load(Ordering::SeqCst)
     }
 
+    /// Connections closed by [`Self::start_dropping`] on the first BODY beyond the limit.
+    #[must_use]
+    pub fn body_drops(&self) -> usize {
+        self.acceptor.sessions.body_drops.load(Ordering::SeqCst)
+    }
+
     /// Encoded payload bytes written for all BODYs, including partial writes
     /// and drains. Excludes status lines.
     #[must_use]
@@ -863,7 +871,10 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                     }
                 }
             }
-            "BODY" if remaining == 0 => return write.flush().await,
+            "BODY" if remaining == 0 => {
+                limit.sessions.body_drops.fetch_add(1, Ordering::SeqCst);
+                return write.flush().await;
+            }
             "BODY" => {
                 remaining -= 1;
                 let nth = limit.bodies.fetch_add(1, Ordering::SeqCst);

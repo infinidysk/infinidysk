@@ -74,20 +74,30 @@ async fn pool_stays_within_limits_and_survives_cancellation() {
 
 #[tokio::test]
 async fn pool_retries_requests_lost_to_dropped_connections() {
+    // Two connections can serve only 20 of 24 requests without a drop. A third
+    // drop would need 30 replies, so two retries suffice even if both drops
+    // hit the same request.
     let corpus = Arc::new(Corpus::generate(1025, 24, ARTICLE_SIZE));
-    let server = LoopbackServer::start_dropping(corpus.articles.clone(), 5)
+    let server = LoopbackServer::start_dropping(corpus.articles.clone(), 10)
         .await
         .unwrap();
     let downloads = Downloads::new(DOWNLOADS);
     let config = PoolConfig {
-        max_connections: 4,
+        max_connections: 2,
         pipeline_depth: 4,
         idle_timeout: Duration::from_secs(5),
         min_connections: 0,
     };
     let pool = pool(&server, config, &downloads);
 
-    fetch_all(&pool, &corpus).await;
+    timeout(Duration::from_secs(10), fetch_all(&pool, &corpus))
+        .await
+        .expect("all requests should finish after the drops");
+    let drops = server.body_drops();
+    assert!(
+        (1..=2).contains(&drops),
+        "expected one or two drops, got {drops}"
+    );
     assert_eq!(downloads.available_permits(), DOWNLOADS);
 }
 
