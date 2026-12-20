@@ -1083,7 +1083,22 @@ impl Client {
         probe: Option<&Probe>,
         run: Option<&Arc<RunBudget>>,
     ) -> Result<Body, Error> {
+        self.provider_body_placed_within(message_id, workload, probe, run, None)
+            .await
+    }
+
+    /// Keep the transfer budget across providers when a repaired layout requires
+    /// a particular copy of a message ID.
+    pub async fn provider_body_placed_within(
+        &self,
+        message_id: &str,
+        workload: Workload,
+        probe: Option<&Probe>,
+        run: Option<&Arc<RunBudget>>,
+        expect: Option<Expect>,
+    ) -> Result<Body, Error> {
         let tag = Tag {
+            expect,
             workload,
             probe: probe.cloned(),
             run: run.cloned(),

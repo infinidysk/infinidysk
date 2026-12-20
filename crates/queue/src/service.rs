@@ -1053,6 +1053,11 @@ impl Queue {
                 "The NZB is missing from storage.".to_owned(),
             ));
         };
+        let omitted = if let Some(source) = source.as_ref().filter(|_| prior_success.is_some()) {
+            self.db.omitted_ranges(source).await?
+        } else {
+            Vec::new()
+        };
         let decoded =
             blocking(move || -> Result<_, Error> { Ok(nzb::parse(&blob::decode_nzb(&raw)?)?) })
                 .await;
@@ -1100,6 +1105,7 @@ impl Queue {
                         .filter(|_| inner.is_none())
                         .map(|source| (source.nzb(), source.generation())),
                     source.is_some(),
+                    if inner.is_none() { &omitted } else { &[] },
                 ) => imported,
             };
             let raw = match imported {

@@ -536,6 +536,32 @@ impl Db {
             .bind(item.0).bind(meta.0).bind(nzb.0).fetch_optional(pool).await?))
     }
 
+    /// Ranges that a queue retry must place before checking the original listing.
+    /// The reader still verifies the exact key and payload on use.
+    pub async fn omitted_ranges(&self, source: &Source) -> Result<Vec<Omitted>, Error> {
+        let rows: Vec<Row> = on!(self, pool => sqlx::query_as(concat!(columns!(), active!(),
+            "AND p.message_id IS NULL ORDER BY p.start_byte LIMIT $3"))
+            .bind(source.nzb.0).bind(source.generation)
+            .bind(i64::try_from(MAX_PATCHES + 1).expect("patch limit fits i64"))
+            .fetch_all(pool).await?);
+        if rows.len() > MAX_PATCHES {
+            return Err(Error::RepairBounds("omitted article count"));
+        }
+        rows.iter()
+            .map(|row| {
+                let patch = decode(row)?.source;
+                Ok(Omitted {
+                    nzb: source.nzb,
+                    generation: source.generation,
+                    set: patch.set,
+                    file: patch.file,
+                    range: patch.range,
+                    file_length: patch.file_length,
+                })
+            })
+            .collect()
+    }
+
     /// Exact omitted article only, never a global empty-message-ID lookup or an overlap.
     pub async fn omitted_patch(&self, key: &Omitted) -> Result<Option<Patch>, Error> {
         if key.generation < 0
