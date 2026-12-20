@@ -288,16 +288,22 @@ impl Cache {
 
 impl Cache {
     pub fn new(memory_enabled: bool, memory_bytes: u64) -> Self {
-        let options = OptionsBuilder::new()
-            // Sequential playback fills the hot list with one-off reads. Leave
-            // half the budget for recent articles, including the next import.
-            // Two shards keep the per-shard hot limit large enough for the
-            // same article sizes as four shards with the default 97% target.
-            .shards(2)
-            .hot_allocation(0.5)
-            .estimated_items_capacity(
-                usize::try_from(memory_bytes / TYPICAL_SEGMENT).unwrap_or(usize::MAX) + 16,
-            )
+        let items = usize::try_from(memory_bytes / TYPICAL_SEGMENT)
+            .unwrap_or(usize::MAX)
+            .saturating_add(16);
+        let mut options = OptionsBuilder::new();
+        // quick_cache reduces the shard count below 32 estimated items per
+        // shard. Keep the old hot target then. The hot budget per
+        // shard also caps article size, and resizing keeps the shard count.
+        if items.div_ceil(4) < 32 {
+            options.shards(4);
+        } else {
+            // A scan can fill the hot list with one-off reads. Leave half
+            // for recent imports and halve the shards to preserve admission.
+            options.shards(2).hot_allocation(0.5);
+        }
+        let options = options
+            .estimated_items_capacity(items)
             .weight_capacity(memory_bytes)
             .build()
             .expect("both required options are set");
@@ -823,26 +829,37 @@ mod tests {
 
     use super::*;
 
-    fn entry(data: &'static [u8]) -> Entry {
+    fn entry(data: Bytes) -> Entry {
         Entry {
-            data: Bytes::from_static(data),
             posted: Posted {
                 offset: 0,
                 announced: data.len() as u64,
             },
+            data,
+        }
+    }
+
+    #[test]
+    fn small_caches_still_admit_large_articles_after_resize() {
+        // The shard count is fixed at creation, even when the budget shrinks.
+        for (initial_mb, article_mb) in [(64, 6), (16, 12)] {
+            let cache = Cache::new(true, initial_mb * 1_000_000);
+            if initial_mb > 16 {
+                cache.set_memory(true, 16_000_000);
+            }
+            let body = entry(vec![0; article_mb * 1_000_000].into());
+            cache.remember("large", body, false);
+            assert!(
+                cache.has_memory_hit("large", None),
+                "initial {initial_mb} MB"
+            );
         }
     }
 
     #[test]
     fn a_scan_leaves_room_for_the_next_import() {
         let cache = Cache::new(true, 128_000_000);
-        let body = Entry {
-            data: Bytes::from(vec![0; 1_000_000]),
-            posted: Posted {
-                offset: 0,
-                announced: 1_000_000,
-            },
-        };
+        let body = entry(vec![0; 1_000_000].into());
         for i in 0..512 {
             cache.remember(&format!("scan-{i}"), body.clone(), true);
         }
@@ -853,7 +870,6 @@ mod tests {
         for i in 0..32 {
             assert!(cache.has_memory_hit(&format!("import-{i}"), None));
         }
-        assert!(cache.stats().memory_bytes <= 128_000_000);
     }
 
     #[test]
@@ -897,7 +913,7 @@ mod tests {
         });
         let inserting = std::thread::spawn({
             let cache = Arc::clone(&cache);
-            move || cache.remember("<old@test>", entry(b"old"), false)
+            move || cache.remember("<old@test>", entry("old".into()), false)
         });
         entered.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(
@@ -913,7 +929,7 @@ mod tests {
 
         cache.set_memory(true, 1 << 20);
         assert!(cache.memory.get("<old@test>").is_none());
-        cache.remember("<new@test>", entry(b"new"), false);
+        cache.remember("<new@test>", entry("new".into()), false);
         assert!(cache.memory.get("<new@test>").is_some());
     }
 

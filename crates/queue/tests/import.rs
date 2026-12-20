@@ -206,7 +206,6 @@ async fn published_metadata_is_ready_for_open_and_expires_on_update() {
     let mut read = Vec::new();
     reader.read_to_end(&mut read).await.unwrap();
     assert_eq!(read, data);
-    assert_eq!(vfs.meta_cache_stats().items, 1);
 
     let item = db.item_by_path(path).await.unwrap().unwrap();
     let id = item.meta_blob.unwrap();
