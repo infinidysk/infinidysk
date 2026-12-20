@@ -4380,13 +4380,15 @@ async fn a_repeated_or_reposted_part_leaves_only_the_real_gap() {
 
 #[tokio::test]
 async fn repaired_omission_survives_queue_retry_and_reopening_the_file() {
-    repair_duplicate(false, false, 20_000).await;
-    repair_duplicate(false, false, 8_000).await;
+    repair_duplicate(false, false, 20_000, 100_000).await;
+    // A short tail listed twice understates the protected length on retry.
+    repair_duplicate(false, false, 20_000, 92_000).await;
+    repair_duplicate(false, false, 8_000, 100_000).await;
 }
 
 #[tokio::test]
 async fn a_repaired_repost_refreshes_the_stored_layout_and_survives_restart() {
-    repair_duplicate(true, false, 20_000).await;
+    repair_duplicate(true, false, 20_000, 100_000).await;
 }
 
 #[path = "support/sevenzip.rs"]
@@ -4394,12 +4396,12 @@ mod archive_fixture;
 
 #[tokio::test]
 async fn a_stored_member_reads_across_the_repaired_omission() {
-    repair_duplicate(false, true, 20_000).await;
-    repair_duplicate(true, true, 20_000).await;
+    repair_duplicate(false, true, 20_000, 100_000).await;
+    repair_duplicate(true, true, 20_000, 100_000).await;
 }
 
 #[allow(clippy::unwrap_used)] // Test setup and assertions shared by the three delivery cases.
-async fn repair_duplicate(repost: bool, archive: bool, size: usize) {
+async fn repair_duplicate(repost: bool, archive: bool, size: usize, length: usize) {
     use infinidysk_core::{ItemId, blob};
     use infinidysk_db::{Db, JobStatus, repair::Owner};
     use infinidysk_nntp::{RepairKey, patch::Store};
@@ -4407,12 +4409,6 @@ async fn repair_duplicate(repost: bool, archive: bool, size: usize) {
     use infinidysk_vfs::{Delivery, Origin, Vfs};
     use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
-    // A short tail listed twice understates the protected length on retry.
-    let length = if !archive && !repost && size == 20_000 {
-        92_000
-    } else {
-        100_000
-    };
     let mut bytes = data(length);
     bytes[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
     let (name, posted) = if archive {

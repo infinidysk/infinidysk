@@ -774,18 +774,18 @@ async fn plan(
                                         repairs.contains_key(&(id, f.id, f.length))
                                     })))
                     });
-                    let first = matches.next()?;
+                    let candidate = matches.next()?;
                     let others: Vec<_> = matches.collect();
                     // Disagreeing candidates still name the file. A proof binds only when every
                     // candidate carries the same one, and
                     // prefix matching cannot choose between recovery sets.
                     let agreed = others
                         .iter()
-                        .all(|other| (other.1, &other.2) == (first.1, &first.2));
-                    let set = first
+                        .all(|other| (other.1, &other.2) == (candidate.1, &candidate.2));
+                    let set = candidate
                         .0
-                        .filter(|_| others.iter().all(|other| *other == first));
-                    Some((set, first.1, &first.2, agreed))
+                        .filter(|_| others.iter().all(|other| *other == candidate));
+                    Some((set, candidate.1, &candidate.2, agreed))
                 })
                 .or_else(|| {
                     let b = first.as_ref()?;

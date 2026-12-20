@@ -3405,7 +3405,7 @@ async fn sliced_repair(repost: bool) {
     let mut member = Item::child(&parent, "member.bin", ItemKind::Multipart).unwrap();
     // The worker chooses the lowest ID. This member's only listed article
     // belongs at a different offset. The whole sliced file is its sibling.
-    if member.id.0 > item.id.0 {
+    if repost && member.id.0 > item.id.0 {
         std::mem::swap(&mut item.id, &mut member.id);
     }
     f.db.insert(
@@ -3486,28 +3486,32 @@ async fn sliced_repair(repost: bool) {
     let publisher = Publisher::new(Arc::clone(&repairs), Arc::clone(&vfs)).unwrap();
     let (_arr_tx, arr) = watch::channel(vec![]);
     let (_settings_tx, settings) = watch::channel(infinidysk_health::Settings::default());
-    let health =
-        infinidysk_health::Health::new(f.db.clone(), Arc::clone(&client), arr, settings).unwrap();
-
-    f.db.request_par2(Owner::Item(item.id), false, 0)
-        .await
-        .unwrap()
-        .unwrap();
-    let job = f.db.claim_par2(1).await.unwrap().unwrap();
-    let (state, reason, _, _) = settle(
-        repairs
-            .perform(
-                &client,
-                &publisher,
-                &health,
-                &job,
-                &tokio_util::sync::CancellationToken::new(),
-                &worker::Progress::default(),
-            )
-            .await
-            .unwrap(),
+    let health = Arc::new(
+        infinidysk_health::Health::new(f.db.clone(), Arc::clone(&client), arr, settings).unwrap(),
     );
-    assert_eq!(state, 3, "repaired: {reason}");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let owner = Owner::Item(item.id);
+    f.db.request_par2(owner, false, 0).await.unwrap().unwrap();
+    let mut job = f.db.claim_par2(1).await.unwrap().unwrap();
+    if repost {
+        // A Health write after the claim invalidates the sibling snapshot.
+        f.db.update_blob(meta_id, &blob::encode_meta(&meta).unwrap())
+            .await
+            .unwrap();
+        repairs
+            .attempt(&client, &publisher, &health, &job, &cancel)
+            .await;
+        let stale = f.db.par2_result(owner, false).await.unwrap().unwrap();
+        assert_eq!((stale.state, stale.attempts), (4, 0), "{}", stale.reason);
+        assert_eq!(f.db.repair_files(None).await.unwrap(), []);
+        job = f.db.claim_par2(stale.next_at).await.unwrap().unwrap();
+        assert_eq!(job.id, stale.id);
+    }
+    repairs
+        .attempt(&client, &publisher, &health, &job, &cancel)
+        .await;
+    let saved = f.db.par2_result(owner, false).await.unwrap().unwrap();
+    assert_eq!((saved.state, saved.attempts), (3, 1), "{}", saved.reason);
     let FileMeta::Sliced(file) =
         blob::decode_meta(&f.db.blob(meta_id).await.unwrap().unwrap()).unwrap()
     else {

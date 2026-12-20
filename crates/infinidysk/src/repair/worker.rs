@@ -90,7 +90,7 @@ pub(super) enum Outcome {
     Yielded,
     /// Shutdown stopped the attempt; it resumes at once and does not count.
     Interrupted,
-    /// Another repair changed stored articles during a check of an unchanged file.
+    /// The saved articles or file metadata changed during verification.
     /// The check runs again at once and does not count.
     Restarted,
     /// A previous publication still holds an item or the last refresh slot.
@@ -144,7 +144,7 @@ impl Outcome {
             Self::Interrupted => (4, "interrupted; retrying".to_owned(), Some(now), 0),
             Self::Restarted => (
                 4,
-                "Another repair changed saved articles; checking again.".to_owned(),
+                "Saved articles or file metadata changed. Checking again.".to_owned(),
                 Some(now),
                 0,
             ),
@@ -908,10 +908,9 @@ impl Repairs {
         context.parity = None;
         drop((reader, nzb, article_hashes));
         limits.memory_bytes = limits.memory_bytes.saturating_add(released);
-        anyhow::ensure!(
-            self.db.repair_source(owner).await?.as_ref() == Some(&source),
-            unavailable("source changed during verification")
-        );
+        if self.db.repair_source(owner).await?.as_ref() != Some(&source) {
+            return Ok(Outcome::Restarted);
+        }
         if context.metadata.is_some() {
             anyhow::ensure!(
                 !covered.is_empty() && covered.iter().all(|covered| *covered),
@@ -1014,8 +1013,12 @@ impl Repairs {
             let published = publisher
                 .publish_files(source.clone(), receipts, updates, cancel)
                 .await?;
+            if !published {
+                // No part of the batch committed. A fresh claim must capture
+                // the new file generations without spending a repair attempt.
+                return Ok(Outcome::Restarted);
+            }
             progress.published.store(true, Ordering::Relaxed);
-            anyhow::ensure!(published, unavailable("source changed before publication"));
             progress.stored.fetch_add(stored_bytes, Ordering::Relaxed);
         }
         // Only offer packets after every sibling checked out and publication succeeded.
