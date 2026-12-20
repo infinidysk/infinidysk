@@ -9,7 +9,7 @@
   import "/tests/english.ts";
   import { act, createElement } from "react";
   import { createRoot } from "react-dom/client";
-  import i18n from "/src/i18n.ts";
+  import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
   const originalFetch = globalThis.fetch;
   const originalNow = Date.now;
   const check = (condition, message) => {
@@ -19,8 +19,27 @@
   let script = [];
   let polls = 0;
   let current;
+  // While set: the answers of an install on PostgreSQL, where built-in backups are unavailable.
+  let postgres = false;
   globalThis.fetch = async (request) => {
     const url = new URL(request.url);
+    if (postgres) {
+      if (url.pathname === "/api/v1/maintenance") return Response.json({ running: null, jobs: [], runs: [] });
+      if (url.pathname === "/api/v1/database") return Response.json({ backend: "postgres", env_managed: true, migration: null });
+      if (url.pathname === "/api/v1/health/par2") return Response.json({ enabled: false, pending_jobs: 0, jobs: [] });
+      if (url.pathname === "/api/v1/health/par2/bucket/estimate") return Response.json({});
+      if (url.pathname === "/api/v1/backups") {
+        return Response.json({
+          backups: [],
+          database_bytes: 0,
+          dir: "/config/backups",
+          keep: 7,
+          repair_quota_bytes: 0,
+          unavailable_reason: "built-in backups support SQLite only",
+        });
+      }
+      throw new Error(`Unexpected request: ${url.pathname}`);
+    }
     if (url.pathname === "/api/v1/status") current = script[Math.min(polls++, script.length - 1)];
     const s = current;
     if (s === "down") throw new TypeError("Failed to fetch");
@@ -35,25 +54,46 @@
   const failed = { started: 1, running: null, attempt: { id: "a1", action: "restore", state: "failed", reason: "copy failed" } };
 
   try {
-    const { InfoTip } = await import("/src/ui.tsx");
+    const { BackupsPanel } = await import("/src/backups.tsx");
     const { TooltipProvider } = await import("/src/components/ui/tooltip.tsx");
-    const { jobTips } = await import("/src/maintenance.tsx");
     globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+    postgres = true;
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } } });
     const root = createRoot(document.getElementById("root"));
     try {
-      await act(async () => root.render(
-        createElement(TooltipProvider, null,
-          createElement(InfoTip, { label: "About backups" }, i18n.t(jobTips["backup-database"]))),
-      ));
-      await act(async () => document.querySelector('[aria-label="About backups"]').click());
-      const tip = document.querySelector('[role="tooltip"]').textContent;
-      check(/stop infinidysk/i.test(tip), "PostgreSQL backups must stop infinidysk first");
-      check(tip.includes("pg_dump") && tip.includes("/config/repairs"), "Backups need the dump and repair directory");
-      check(/matched pair/i.test(tip), "Backups must keep the dump and repair directory together");
-      check(/restore both before restarting/i.test(tip), "Restore must finish before restarting");
-      check(/dump alone cannot recover/i.test(tip), "Explain the limit of a database-only restore");
+      await act(async () => {
+        root.render(
+          createElement(QueryClientProvider, { client },
+            createElement(TooltipProvider, null,
+              createElement(BackupsPanel, {
+                title: "Backups",
+                description: "Database backups",
+                value: { backup: { dir: "", keep: 7 } },
+                locked: () => false,
+                onChange: () => {},
+              }))),
+        );
+      });
+      // The queries start when the first `act` ends. This one lets their answers arrive.
+      await act(async () => new Promise(resolve => setTimeout(resolve, 100)));
+      const panel = document.getElementById("root").textContent;
+      check(panel.includes("Back up PostgreSQL by hand"), `PostgreSQL must show the steps to back up by hand, got "${panel}"`);
+      const lists = [...document.querySelectorAll("#root ol")].map(list => [...list.children].map(step => step.textContent));
+      check(lists.length === 2, `Expected a backup list and a restore list, got ${lists.length}`);
+      const [backup, restore] = lists;
+      check(/stop infinidysk/i.test(backup[0]), "PostgreSQL backups must stop infinidysk first");
+      check(backup.some(step => step.includes("pg_dump")), "Backups need the dump");
+      check(backup.some(step => step.includes("/config/repairs")), "Backups need the repair directory");
+      check(/matched pair/i.test(panel), "Backups must keep the dump and repair directory together");
+      check(/stop infinidysk/i.test(restore[0]), "A restore must stop infinidysk first");
+      const placed = restore.findIndex(step => /repair directory back in place/i.test(step));
+      const started = restore.findIndex(step => /start infinidysk again/i.test(step));
+      check(placed !== -1 && started === restore.length - 1 && placed < started, "Restore must put both back before restarting");
+      check(/dump alone cannot recover/i.test(panel), "Explain the limit of a database-only restore");
     } finally {
       await act(async () => root.unmount());
+      client.clear();
+      postgres = false;
       delete globalThis.IS_REACT_ACT_ENVIRONMENT;
     }
     const { waitForRestart } = await import("/src/settings.ts");
