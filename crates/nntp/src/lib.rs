@@ -49,6 +49,8 @@ pub use socks::Proxy;
 pub use stats::{
     LATENCY_BUCKETS, PauseKind, Paused, ProviderStats, Rescue, Workload, WorkloadStats,
 };
+#[cfg(fuzzing)]
+pub use transport::fuzz_transport;
 pub use usage::{RunBudget, Usage};
 
 /// Provider login. `Debug` never prints the password.
