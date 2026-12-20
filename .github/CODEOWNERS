@@ -13,4 +13,7 @@
 # moment, so GitHub does not request their review by itself and marks this line as an
 # error on the CODEOWNERS page; the entry is the record of who to ask.
 /ui/src/locales/de/ @darknagel
+# The secret scan's exceptions: an entry here can hide a leaked credential.
+/.gitleaks.toml @hoivikaj
+/.gitleaksignore @hoivikaj
 /.github/CODEOWNERS @hoivikaj

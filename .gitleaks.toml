@@ -1,0 +1,107 @@
+# Configuration of the secret scan (gitleaks). `.github/workflows/secret-scan.yml`
+# reads this file. To try a change locally:
+#
+#   gitleaks git --redact --config .gitleaks.toml --ignore-gitleaks-allow --log-opts="--remerge-diff --all" .
+#
+# The scan uses the rules that ship with gitleaks, and the project rules at the end of
+# this file.
+#
+# Rules for this file:
+# - Every allowlist names the one rule it applies to. No entry weakens a rule for a
+#   provider token (GitHub, OpenAI, private keys, ...).
+# - An entry that names a path also names a pattern (`condition = "AND"`). A path alone
+#   would hide every later finding in that file.
+# - A `gitleaks:allow` comment in a source file has no effect: the workflow ignores it,
+#   so every exception is in this file or in `.gitleaksignore`. Both have a code owner,
+#   who is asked to review each change.
+
+title = "infinidysk secret scan"
+
+[extend]
+useDefault = true
+
+# --- Allowlist -------------------------------------------------------------------
+
+# The convention for test data: write a fake credential as `placeholder-<name>`, in
+# lowercase letters, digits and dashes. Where the format needs hex digits, repeat
+# `0123456789abcdef`. The whole value must have one of these two forms.
+[[allowlists]]
+description = "Fake credentials that follow the test data convention"
+targetRules = ["generic-api-key"]
+regexes = [
+  '''^placeholder-[a-z0-9]+(?:-[a-z0-9]+)*$''',
+  '''^(?:0123456789abcdef)+$''',
+]
+
+# `i18nKey="queue.some_message"` reads like `key = "<secret>"` to the generic rule.
+[[allowlists]]
+description = "UI message IDs passed as the i18nKey prop"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^ui/src/.+\.tsx$''']
+regexTarget = "match"
+regexes = ['''^i18nKey=["'][a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+["']?\s*$''']
+
+# A comment that says "... API error, <word>/<word> ..." in plain English.
+[[allowlists]]
+description = "A prose comment in the release notes script"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^\.github/scripts/summarize-release-notes\.sh$''']
+regexTarget = "match"
+regexes = ['''^API error, [a-z]+/[a-z]+\s*$''']
+
+# One made-up token: five letters, a dot, seventeen more characters.
+[[allowlists]]
+description = "The fake Gotify token in the notification adapter tests"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^crates/infinidysk/src/notifications/adapters/tests\.rs$''']
+regexes = ['''^[a-z]{5}\.[A-Za-z0-9_-]{17}$''']
+
+# These files are on the `v1` branch and in the older history of `main`. Their fake
+# keys are four lowercase words joined by dashes.
+[[allowlists]]
+description = "Fake keys in the 1.x tests"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = [
+  '''^frontend/server/(?:app|backend-proxy-response|logger)\.test\.ts$''',
+  '''^tests/NzbWebDAV\.Tests/Tasks/ProgressHeartbeatTests\.cs$''',
+]
+regexes = ['''^[a-z]+(?:-[a-z0-9]+){3}$''']
+
+# --- Project rules ---------------------------------------------------------------
+# The rules that ship with gitleaks do not know these three kinds of secret.
+
+# The release signing key is a minisign secret key. Its base64 text starts with the
+# names of the signature, key derivation and checksum algorithms. A public key
+# (`release-keys/*.pub`) starts differently and does not match.
+[[rules]]
+id = "minisign-secret-key"
+description = "A minisign secret key"
+regex = '''\b((?:RWRTY0Iy|RWQAAEIy|U0xTY0Iy|U0wAAEIy)[A-Za-z0-9+/]{120,}={0,2})'''
+keywords = ["rwrty0iy", "rwqaaeiy", "u0xty0iy", "u0waaeiy"]
+
+# Anyone who has the URL can post to the channel.
+[[rules]]
+id = "discord-webhook-url"
+description = "A Discord webhook URL"
+regex = '''((?:(?:canary|ptb)\.)?discord(?:app)?\.com/api/(?:v\d+/)?webhooks/\d{17,20}/[A-Za-z0-9._-]{60,})'''
+keywords = ["/webhooks/"]
+
+# SABnzbd and the Arr applications use a 32-character hex API key, often inside a URL
+# (`...&apikey=<key>&output=json`). The generic rule misses that form, and it skips
+# about one random hex key in five because of its entropy limit.
+[[rules]]
+id = "hex-api-key"
+description = "A 32-character hex API key, also inside a URL"
+regex = '''(?i)api[_.-]?key["']?\s{0,3}[=:,]\s{0,3}["']?([0-9a-f]{32})(?:[^0-9a-f]|$)'''
+keywords = ["apikey", "api_key", "api-key", "api.key"]
+
+  [[rules.allowlists]]
+  description = "Keys that are plainly made up: one repeated character, or a counting run"
+  regexes = [
+    '''(?i)^(?:0+|1+|2+|3+|4+|5+|6+|7+|8+|9+|a+|b+|c+|d+|e+|f+)$''',
+    '''(?i)^(?:0123456789abcdef)+$''',
+  ]

@@ -113,6 +113,10 @@ Local checks verify the change. PR CI verifies the workspace.
 
 We cannot verify which media is public domain. **Never** write movie, show, episode, album, book, or release/NZB names in commits, PRs, issues, comments, code, test names, fixtures, docs, or pasted logs. Redact as `<release-name>` and describe generically ("stored RAR5 episode", "obfuscated 7z season pack").
 
+## Never commit credentials
+
+Never commit a real credential. In tests, fixtures and docs, use `placeholder-<name>`. Use lowercase letters and digits in the name. Separate words with a single dash. Where the format needs hex digits, repeat `0123456789abcdef`. The secret scan ignores inline `gitleaks:allow` comments.
+
 ## Never merge pull requests
 
 Agents never merge PRs, in this repo or any infinidysk repo: no `gh pr merge`, no UI/API merge, no auto-merge. Opening the PR and reporting its URL ends the handoff. Never force-push shared branches or amend pushed commits.
