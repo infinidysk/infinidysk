@@ -71,7 +71,7 @@ jobs:
           re_charts='^(charts/|crates/(infinidysk|db|core|nntp|webdav)/|providers/|\.github/scripts/(test-helm\.py|requirements\.txt)$|\.github/workflows/ci\.yml$)'
           re_scripts='^(\.github/scripts/|release-keys/|\.github/workflows/ci\.yml$)'
           re_docker='^(Dockerfile$|\.dockerignore$)'
-          re_fuzz='^(fuzz/|crates/(archive|nntp|par2|queue|core)/|vendor/|Cargo\.toml$|Cargo\.lock$|\.gitattributes$|\.github/workflows/ci\.yml$)'
+          re_fuzz='^(fuzz/|crates/(archive|nntp|par2|queue|core|testkit)/|vendor/|Cargo\.toml$|Cargo\.lock$|\.gitattributes$|\.github/workflows/(ci|fuzz)\.yml$)'
 
           rust=false
           deps=false
@@ -464,6 +464,25 @@ jobs:
           for target in $(cargo fuzz list); do
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=0
           done
+      - name: Fuzz each target for ten seconds
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          for target in $(cargo fuzz list); do
+            corpus="$RUNNER_TEMP/corpus/$target"
+            mkdir -p "$corpus"
+            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu \
+              "$corpus" "fuzz/corpus/$target" -- \
+              -max_total_time=10 -timeout=5 -rss_limit_mb=1024 -malloc_limit_mb=512
+          done
+      - name: Save failing inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          retention-days: 30
+          if-no-files-found: ignore
 
   ci-gate:
     name: CI gate

@@ -261,7 +261,15 @@ impl Metered {
         usage: Option<Arc<Usage>>,
         link: Arc<Link>,
     ) -> Self {
-        let tcp = TrackedTcp::new(tcp, Arc::clone(&link));
+        Self::with_tcp(TrackedTcp::new(tcp, link), tls, usage)
+    }
+
+    fn with_tcp(
+        tcp: TrackedTcp,
+        tls: Option<UnbufferedClientConnection>,
+        usage: Option<Arc<Usage>>,
+    ) -> Self {
+        let link = Arc::clone(&tcp.link);
         Self {
             tcp,
             tls: tls.map(Box::new),
@@ -1163,3 +1171,8 @@ fn drain_fatal_alert_into_tx(tls: &mut UnbufferedClientConnection, out: &mut Vec
         }
     }
 }
+
+#[cfg(fuzzing)]
+mod fuzz;
+#[cfg(fuzzing)]
+pub use fuzz::fuzz_transport;

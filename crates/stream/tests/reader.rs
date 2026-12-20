@@ -4441,3 +4441,48 @@ async fn high_rtt_loopback_ramping_caps_wire_depth_then_unlocks_full_pipeline() 
         "steady-state sequential read past 12 MB must unlock pipelining (>20 busy), got {peak_busy_steady}"
     );
 }
+
+#[tokio::test]
+async fn seeded_seeks_preserve_bytes_when_leaving_a_held_prefetch() {
+    let corpus = Corpus::generate(1025, 32, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (client, layout) = setup(&corpus, &server);
+    let (arrived, release) = server.hold_article(&corpus.articles[1].message_id);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut reader = SegmentReader::new(client, layout, 4);
+        let mut buf = vec![0; 2 * ARTICLE_SIZE];
+        reader.read_exact(&mut buf[..1]).await.unwrap();
+        assert_eq!(buf[0], corpus.data[0]);
+        arrived.await.unwrap();
+
+        // Leave the window while its second article is still in flight.
+        let far = 24 * ARTICLE_SIZE - 1;
+        reader.seek(SeekFrom::Start(far as u64)).await.unwrap();
+        reader.read_exact(&mut buf[..2]).await.unwrap();
+        assert_eq!(buf[..2], corpus.data[far..far + 2]);
+        let _ = release.send(());
+
+        // The corpus also supplies reproducible random offsets and lengths. Alternate
+        // jumps with sequential reads so the window has to both reset and advance.
+        for sample in corpus.data[..96].as_chunks::<4>().0 {
+            let start = usize::from(sample[0]) % 30 * ARTICLE_SIZE
+                + usize::from(u16::from_le_bytes([sample[1], sample[2]])) % ARTICLE_SIZE;
+            reader.seek(SeekFrom::Start(start as u64)).await.unwrap();
+            let len = (1 + usize::from(sample[3])) * 64;
+            for at in [start, start + len] {
+                reader.read_exact(&mut buf[..len]).await.unwrap();
+                assert_eq!(buf[..len], corpus.data[at..at + len], "offset {at}");
+            }
+        }
+        reader
+            .seek(SeekFrom::Start(ARTICLE_SIZE as u64))
+            .await
+            .unwrap();
+        reader.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, corpus.data[ARTICLE_SIZE..3 * ARTICLE_SIZE]);
+    })
+    .await
+    .expect("seeks and prefetch must make progress");
+}

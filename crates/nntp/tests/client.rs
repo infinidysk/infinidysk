@@ -4132,3 +4132,64 @@ async fn client_replace_propagates_io_runtime_to_new_providers() {
     assert_eq!(io.stats().shard_connections, vec![0]);
     io.shutdown();
 }
+
+#[tokio::test]
+async fn seeded_concurrent_cancellations_return_permits_and_shard_slots() {
+    use infinidysk_nntp::{IoRuntime, IoRuntimeConfig};
+
+    let corpus = Corpus::generate(1025, 16, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let downloads = Downloads::new(2);
+    let io = Arc::new(IoRuntime::new(IoRuntimeConfig::fixed(2)).unwrap());
+    tokio::time::timeout(Duration::from_secs(15), async {
+        // Use seed-1025 corpus bytes to vary which article is cancelled and how
+        // far its reply has progressed. The other request must remain readable.
+        for &sample in &corpus.data[..12] {
+            // A slow dial can pipeline the live request behind the held reply.
+            // Start each case with two idle sockets, even after a mid-body drop.
+            let client = Arc::new(Client::with_io_runtime(
+                [provider(server.addr().port(), 0, None, &downloads)],
+                Some(Arc::clone(&io)),
+            ));
+            client.prewarm(2).await;
+            assert_eq!(io.stats().shard_connections, [1, 1]);
+
+            let index = usize::from(sample) % corpus.articles.len();
+            let other = (index + 1) % corpus.articles.len();
+            let id = &corpus.articles[index].message_id;
+            let (arrived, release) = match sample % 3 {
+                0 => server.hold_article(id),
+                1 => server.hold_trailer(id),
+                _ => server.drop_midway(id),
+            };
+            let (ready, resume) = server.hold_article(&corpus.articles[other].message_id);
+            let fetch = |i: usize| {
+                let client = Arc::clone(&client);
+                let id = corpus.articles[i].message_id.clone();
+                tokio::spawn(async move { body(&client, &id).await })
+            };
+            let cancelled = fetch(index);
+            arrived.await.unwrap();
+            let live = fetch(other);
+            ready.await.unwrap();
+            assert_eq!(downloads.available_permits(), 0);
+            cancelled.abort();
+            assert!(cancelled.await.unwrap_err().is_cancelled());
+            let _ = release.send(());
+            resume.send(()).unwrap();
+            let got = live.await.unwrap().unwrap();
+            assert_eq!(
+                got.data,
+                corpus.data[other * ARTICLE_SIZE..(other + 1) * ARTICLE_SIZE]
+            );
+            client.close(Duration::from_secs(5)).await;
+            assert_eq!(downloads.available_permits(), downloads.total_permits());
+            assert_eq!(io.stats().shard_connections, [0, 0]);
+        }
+    })
+    .await
+    .expect("cancelled requests must not block the pool");
+    io.shutdown();
+}

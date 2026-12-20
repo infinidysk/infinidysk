@@ -18,7 +18,9 @@ infinidysk-archive = { path = "../crates/archive" }
 infinidysk-nntp = { path = "../crates/nntp" }
 infinidysk-par2 = { path = "../crates/par2" }
 infinidysk-queue = { path = "../crates/queue" }
+infinidysk-testkit = { path = "../crates/testkit" }
 libfuzzer-sys = "0.4"
+rustls = "0.23"
 
 # Keep sqlx-sqlite aligned with the root workspace patch; see ../vendor/README.md.
 [patch.crates-io]
@@ -55,6 +57,20 @@ bench = false
 [[bin]]
 name = "nntp_body"
 path = "fuzz_targets/nntp_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "par2_recovery"
+path = "fuzz_targets/par2_recovery.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nntp_transport"
+path = "fuzz_targets/nntp_transport.rs"
 test = false
 doc = false
 bench = false
