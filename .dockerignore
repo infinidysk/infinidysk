@@ -4,5 +4,10 @@ target
 scrap
 ui/node_modules
 ui/dist
+# The browser tests are not part of the image; a spec edit must not rebuild the UI layer.
+ui/e2e
+ui/playwright*.config.ts
+ui/test-results
+ui/playwright-report
 # minisign secret keys; never in a build context.
 *.key
