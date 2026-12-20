@@ -2,6 +2,8 @@
 # when the main ruleset requires a code-owner review.
 
 /.github/workflows/ @hoivikaj
+# Can switch a workflow audit off.
+/.github/zizmor.yml @hoivikaj
 # The release workflow runs these with the signing key.
 /.github/scripts/ @hoivikaj
 # The image scan's waivers: an entry here can hide a known CVE.
