@@ -85,7 +85,8 @@ function checkUiBuild(): void {
   const index = join(repo, "ui/dist/index.html");
   // Without a build, `cargo build` puts a page there that says so. That page loads no script.
   if (!existsSync(index) || !readFileSync(index, "utf8").includes('src="')) throw new Error('no UI build in ui/dist; run "npm run build" in ui/');
-  const sources = readdirSync(join(repo, "ui/src"), { recursive: true, withFileTypes: true })
+  const sources = ["src", "public"]
+    .flatMap((folder) => readdirSync(join(repo, "ui", folder), { recursive: true, withFileTypes: true }))
     .filter((entry) => entry.isFile())
     .map((entry) => statSync(join(entry.parentPath, entry.name)).mtimeMs);
   const newest = Math.max(statSync(join(repo, "ui/index.html")).mtimeMs, ...sources);
@@ -159,6 +160,10 @@ export async function startServer(dir: string, options: Options = {}): Promise<S
   const started = new Promise<Error | null>((done) => {
     child.once("spawn", () => done(null));
     child.once("error", done);
+  });
+  // A later `error`, for example a signal that could not be sent, must not end the worker.
+  child.on("error", (error) => {
+    if (!out.writableEnded) out.write(`${error.message}\n`);
   });
   for (const stream of [child.stdout, child.stderr]) {
     stream.on("data", (chunk: Buffer) => {

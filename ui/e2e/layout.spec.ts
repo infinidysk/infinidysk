@@ -35,10 +35,11 @@ test("the Settings navigation lists every category of the page table and opens o
     await expect(page.getByRole("option")).toHaveText(names);
     await page.getByRole("option", { name: names[1], exact: true }).click();
   } else {
-    const links = page.getByRole("navigation", { name: msg("settings.title") }).getByRole("link");
+    const categories = page.getByRole("navigation", { name: msg("settings.title") });
+    const links = categories.getByRole("link");
     await expect(links).toHaveText(names);
     expect(await links.evaluateAll((all) => all.map((link) => link.getAttribute("href")))).toEqual(SETTINGS.map((route) => route.path));
-    await links.filter({ hasText: names[1] }).click();
+    await categories.getByRole("link", { name: names[1], exact: true }).click();
   }
   await arrived(page, second);
 });

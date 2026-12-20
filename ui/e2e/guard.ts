@@ -134,9 +134,13 @@ export function api(page: Page) {
         const answer = await client[method](path, { ...options, maxRedirects: 0 });
         const body = await answer.text();
         // The client started with the browser's cookies, so what it holds now is the browser's
-        // new set: a sign-in adds the session cookie and a sign-out takes it away.
-        await context.clearCookies();
-        await context.addCookies((await client.storageState()).cookies);
+        // new set: a sign-in adds the session cookie and a sign-out takes it away. An answer
+        // that sets no cookie leaves the browser's alone, so an open page keeps its session.
+        if ("set-cookie" in answer.headers()) {
+          const { cookies } = await client.storageState();
+          await context.clearCookies();
+          await context.addCookies(cookies);
+        }
         return { status: answer.status(), headers: answer.headers(), json: () => JSON.parse(body) };
       } finally {
         await client.dispose();
