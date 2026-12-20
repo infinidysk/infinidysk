@@ -1244,9 +1244,10 @@ impl Metrics {
                 _ = tick.tick() => {}
             }
             self.refresh_slow(Instant::now()).await;
-            // After a stall the timers of this task and of the probe fire in one turn, and
-            // this task can be first in the queue. The yield lets Tokio publish busy time
-            // and run the probe first, so this sample holds the lag and the busy time of
+            // After a stall this task can run before the probe: their timers fired in one
+            // turn with this one first, or this task was already queued behind the task
+            // that stalled. The yield lets Tokio run the probe first, and in the second
+            // case publish busy time, so this sample holds the lag and the busy time of
             // that stall. A stall can also start while this task waits to run again; then
             // it yields once more. Not certain: a stall in that second wait, or a runtime
             // with several workers, can still put the lag in the next sample.
