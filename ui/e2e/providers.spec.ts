@@ -1,5 +1,6 @@
 import { type AddressInfo, createServer } from "node:net";
-import { type Schemas, expect, savedSettings, test as base } from "./fixtures";
+import { bytes } from "../src/format";
+import { type Schemas, api, expect, savedSettings, test as base } from "./fixtures";
 import { msg, msgText } from "./messages";
 import { SETTINGS, arrived } from "./routes";
 
@@ -55,4 +56,94 @@ test("a provider that cannot be reached is refused with the reason, and can stil
   expect(saved).toHaveLength(1);
   // The password comes back masked: the server never returns a secret.
   expect(saved[0]).toMatchObject({ name: "Loopback", hostname: "127.0.0.1", port, tls: false, username: "reader", password: "********" });
+});
+
+test("a speed test needs a budget and consent for the preview it submits", async ({ signedIn: page, port }) => {
+  const id = "00000000-0000-4000-8000-000000000001";
+  const provider = {
+    id,
+    name: "Loopback",
+    hostname: "127.0.0.1",
+    port,
+    enabled: false,
+    tls: false,
+    username: "reader",
+    password: "placeholder-provider",
+  };
+  const settings = await api(page).get("/api/v1/settings");
+  expect(settings.status).toBe(200);
+  const saved = await api(page).patch("/api/v1/settings", {
+    data: { revision: settings.json<Schemas["SettingsView"]>().revision, changes: { providers: [provider] } },
+  });
+  expect(saved.status).toBe(200);
+
+  // The preview can be newer than the settings page. After the 409 only its revision changes.
+  const first = "00000000-0000-4000-8000-000000000002";
+  const next = "00000000-0000-4000-8000-000000000003";
+  const starts: unknown[] = [];
+  let releaseRefresh!: () => void;
+  const refresh = new Promise<void>((resolve) => { releaseRefresh = resolve; });
+  const stale = "the settings changed after this preview was read; read it again"; // Server text.
+  await page.route("/api/v1/provider-tests", async (route) => {
+    if (starts.length) await refresh;
+    const preview: Schemas["SpeedTestPreview"] = {
+      revision: starts.length ? next : first,
+      remaining_quota_bytes: 200_000_000,
+      block_consent_required: true,
+      limit_mb_per_s: 50,
+      in_flight_bytes: 53_276_800,
+      depth: 4,
+      tested_connections: 10,
+      route: "direct",
+    };
+    return route.fulfill({ json: { job: null, speeds: {}, previews: { [id]: preview } } satisfies Schemas["TestStatus"] });
+  });
+  await page.route("/api/v1/providers/*/speed-test", (route) => {
+    const request = route.request();
+    starts.push({ method: request.method(), path: new URL(request.url()).pathname, body: request.postDataJSON() });
+    return route.fulfill({ status: 409, json: { error: stale } });
+  });
+
+  await page.goto(SETTINGS[0]!.path);
+  await page.getByRole("button", { name: msg("providers.row.speed_test", { name: provider.name }) }).click();
+  const dialog = page.getByRole("dialog");
+  const budget = dialog.getByLabel(msg("providers.test.budget"), { exact: true });
+  const block = dialog.getByRole("checkbox", { name: msg("providers.test.allow_block") });
+  const ignore = dialog.getByRole("checkbox", { name: msg("providers.test.ignore_limit") });
+  const start = dialog.getByRole("button", { name: msg("providers.test.start_speed") });
+  await expect(dialog.getByText(bytes(200_000_000), { exact: true })).toBeVisible();
+  await expect(block).not.toBeChecked();
+  await expect(ignore).not.toBeChecked();
+
+  // Leave out each required input in turn.
+  await block.check();
+  await start.click();
+  await expect(dialog.getByText(msg("providers.test.budget_invalid"))).toBeVisible();
+  await block.uncheck();
+  await budget.fill("100");
+  await expect(dialog.getByText(msg("providers.test.budget_at_most", { count: 100_000_000 }))).toBeVisible();
+  await expect(dialog.getByText(msg("providers.test.allow_block_required"))).toBeVisible();
+  await start.click();
+  expect(starts).toHaveLength(0);
+
+  await block.check();
+  await ignore.check();
+  await start.click();
+  await expect(dialog.getByRole("alert")).toHaveText(stale);
+  expect(starts).toEqual([
+    {
+      method: "POST",
+      path: `/api/v1/providers/${id}/speed-test`,
+      body: { budget_bytes: 100_000_000, allow_block: true, ignore_download_limit: true, revision: first },
+    },
+  ]);
+
+  // The rejection leaves the draft intact. Only the new revision invalidates these choices.
+  await expect(budget).toHaveValue("100");
+  await expect(block).toBeChecked();
+  await expect(ignore).toBeChecked();
+  releaseRefresh();
+  await expect(budget).toHaveValue("");
+  await expect(block).not.toBeChecked();
+  await expect(ignore).not.toBeChecked();
 });

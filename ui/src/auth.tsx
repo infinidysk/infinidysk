@@ -4,6 +4,7 @@ import { CircleAlert, Loader2, RotateCcw } from "lucide-react";
 import { Trans, useTranslation } from "react-i18next";
 import { useSearchParams } from "react-router";
 import { api, body, HttpError, type Schemas } from "./api/client";
+import { signInWait } from "./auth-throttle";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -311,16 +312,7 @@ class Throttled extends HttpError {
   }
 }
 
-/** Seconds from a `Retry-After` header (seconds or an HTTP date); `null` when absent or bad. */
-function retryAfter(value: string | null): number | null {
-  if (value === null || value.trim() === "") return null;
-  const seconds = Number(value);
-  if (Number.isFinite(seconds)) return Math.max(0, seconds);
-  const date = Date.parse(value);
-  return Number.isNaN(date) ? null : Math.max(0, (date - Date.now()) / 1000);
-}
-
-/** The sign-in or setup answer; a 429 with `Retry-After` becomes `Throttled`. */
+/** The sign-in or setup answer. A lockout longer than one second gets a countdown. */
 async function credentials(
   request: Promise<{ data?: unknown; error?: unknown; response: Response }>,
 ): Promise<unknown> {
@@ -328,12 +320,9 @@ async function credentials(
   try {
     return await body(Promise.resolve(result));
   } catch (error) {
-    const wait = retryAfter(result.response.headers.get("Retry-After"));
-    // A one-second wait is a busy or full sign-in table (or the last second of a lockout):
-    // the server's own message says which, so only a longer lockout gets the countdown.
-    if (error instanceof HttpError && error.status === 429 && wait !== null && wait > 1) {
-      throw new Throttled(error.message, wait);
-    }
+    if (!(error instanceof HttpError)) throw error;
+    const wait = signInWait(error.status, result.response.headers.get("Retry-After"), Date.now());
+    if (wait !== null) throw new Throttled(error.message, wait);
     throw error;
   }
 }

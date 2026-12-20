@@ -6,7 +6,7 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "i18n": "i18next-cli extract --ci --dry-run && i18next-cli lint",
-    "test": "node --test tests/format.test.ts tests/notifications.test.ts tests/repair-bucket.test.ts tests/par2-bucket.test.ts tests/recovery.test.ts tests/import-report.test.ts tests/speed-test.test.ts",
+    "test": "node --test tests/format.test.ts tests/notifications.test.ts tests/repair-bucket.test.ts tests/par2-bucket.test.ts tests/recovery.test.ts tests/import-report.test.ts tests/speed-test.test.ts tests/auth-throttle.test.ts",
     "e2e": "npm run build && cargo build --locked --bin infinidysk && playwright test",
     "api": "cargo run -q -p infinidysk -- openapi > openapi.json && npx -y -p typescript@5.9.3 -p openapi-typescript@7.13.0 openapi-typescript openapi.json -o src/api/schema.d.ts && rm openapi.json"
   },
