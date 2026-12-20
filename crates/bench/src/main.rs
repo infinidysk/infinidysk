@@ -411,6 +411,8 @@ async fn seek_read(
 struct ReadCheck {
     matched: bool,
     bodies: usize,
+    /// False when requests were still busy at the drain timeout, so `bodies` is unsettled.
+    settled: bool,
 }
 
 #[derive(Default)]
@@ -418,7 +420,10 @@ struct Outcome {
     expected_bytes: usize,
     actual_bytes: usize,
     warmup: ReadCheck,
-    repetitions: [ReadCheck; REPETITIONS as usize],
+    /// Completed repetitions; a drain timeout stops the run early.
+    repetitions: Vec<ReadCheck>,
+    /// Why the last recorded read did not become idle.
+    drain_error: Option<String>,
     timing: Timing,
     /// Process peak so far: compare it only across single-scenario runs.
     max_rss_bytes: u64,
@@ -495,18 +500,23 @@ fn run(
             None,
         )
         .await?;
-        wait_for_idle(&warm, permits, scenario.name).await?;
+        // A drain timeout is a failed sample: keep it for the report instead of returning early.
+        let mut drain_error = wait_for_idle(&warm, permits, scenario.name)
+            .await
+            .err()
+            .map(|e| e.to_string());
         let warm = scenario.warm.then_some(warm);
         let mut bodies_before = server.body_commands();
         let warmup = ReadCheck {
             matched,
             bodies: bodies_before,
+            settled: drain_error.is_none(),
         };
-        let mut repetitions = [ReadCheck::default(); REPETITIONS as usize];
+        let mut repetitions = Vec::with_capacity(REPETITIONS as usize);
         let mut total = Timing::default();
         let mut traces = Vec::new();
         let mut io_stats = None;
-        for check in &mut repetitions {
+        while drain_error.is_none() && repetitions.len() < REPETITIONS as usize {
             let client = warm.as_ref().map_or_else(
                 || client(scenario, port, primary, client_rt),
                 |c| Ok(Arc::clone(c)),
@@ -545,20 +555,27 @@ fn run(
                 s
             });
             traces = rep_traces.into_iter().map(|t| t.summary()).collect();
-            wait_for_idle(&client, permits, scenario.name).await?;
+            drain_error = wait_for_idle(&client, permits, scenario.name)
+                .await
+                .err()
+                .map(|e| e.to_string());
             let bodies = server.body_commands();
-            *check = ReadCheck {
+            repetitions.push(ReadCheck {
                 matched,
                 bodies: bodies - bodies_before,
-            };
+                settled: drain_error.is_none(),
+            });
             bodies_before = bodies;
         }
-        total.divide(REPETITIONS);
+        if let Ok(count @ 1..) = u32::try_from(repetitions.len()) {
+            total.divide(count);
+        }
         Ok::<_, Box<dyn Error>>(Outcome {
             expected_bytes: corpus.data.len(),
             actual_bytes,
             warmup,
             repetitions,
+            drain_error,
             timing: total,
             max_rss_bytes: usage::max_rss_bytes(),
             io_stats,
@@ -872,7 +889,8 @@ impl Outcome {
             .iter()
             .map(|check| check.bodies)
             .sum::<usize>()
-            / self.repetitions.len()
+            .checked_div(self.repetitions.len())
+            .unwrap_or_default()
     }
 
     fn validate(&self, scenario: &Scenario) -> Result<(), String> {
@@ -887,16 +905,23 @@ impl Outcome {
                 BodyCount::Exact => (check.bodies == expected, "exactly"),
                 BodyCount::AtLeast => (check.bodies >= expected, "at least"),
             };
-            if !check.matched || !valid {
+            if !check.matched || !check.settled || !valid {
                 let phase = if index == 0 {
                     "warmup".to_owned()
                 } else {
                     format!("repetition {index}")
                 };
-                return Err(format!(
-                    "{} {phase}: byte match={}, {} BODY commands (expected {rule} {expected})",
+                let mut error = format!(
+                    "{} {phase}: byte match={}, {} BODY commands",
                     scenario.name, check.matched, check.bodies
-                ));
+                );
+                if check.settled {
+                    let _ = write!(error, " (expected {rule} {expected})");
+                } else {
+                    let drain = self.drain_error.as_deref().unwrap_or("requests still busy");
+                    let _ = write!(error, " (unsettled; {drain})");
+                }
+                return Err(error);
             }
         }
         Ok(())
@@ -996,11 +1021,16 @@ mod tests {
             warmup: ReadCheck {
                 matched: true,
                 bodies: scenario.articles,
+                settled: true,
             },
-            repetitions: [ReadCheck {
-                matched: true,
-                bodies: scenario.articles * scenario.viewers,
-            }; REPETITIONS as usize],
+            repetitions: vec![
+                ReadCheck {
+                    matched: true,
+                    bodies: scenario.articles * scenario.viewers,
+                    settled: true,
+                };
+                REPETITIONS as usize
+            ],
             ..Outcome::default()
         }
     }
@@ -1055,5 +1085,31 @@ mod tests {
                 .contains("repetition 2")
         );
         assert!(!result.data_match());
+    }
+
+    #[test]
+    fn a_drain_timeout_keeps_the_mismatched_read_in_the_report() {
+        let scenario = plain("plain", 8, KIB, 4, 4, 32, None);
+        let mut result = valid_read(&scenario);
+        result.repetitions.truncate(1);
+        result.repetitions[0] = ReadCheck {
+            matched: false,
+            bodies: 5,
+            settled: false,
+        };
+        result.drain_error = Some("plain did not become idle within 5s".to_owned());
+        assert_eq!(result.body_commands(), 5);
+        let validation = result.validate(&scenario);
+        let mut json = String::new();
+        result.write_json(scenario.name, &mut json, &validation);
+        let report: serde_json::Value = serde_json::from_str(&format!("{{{json}}}")).unwrap();
+        let error = report[scenario.name]["validationError"].as_str().unwrap();
+        assert!(
+            error.contains("repetition 1")
+                && error.contains("byte match=false")
+                && error.contains("5 BODY commands (unsettled; plain did not become idle"),
+            "{error}"
+        );
+        assert_eq!(report[scenario.name]["deterministic"]["sha256Match"], false);
     }
 }
