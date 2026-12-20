@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::{
     DELETE_UNUSED_BLOB, Db, Error, Ordering, Pool, RELEASE_NZB, now_ms, on, release_nzb,
-    repair::{Owner, capture},
+    repair::{Owner, Source, capture},
 };
 
 /// Pending (queued, running and deferred) jobs, checks and repairs together. A check
@@ -703,12 +703,30 @@ impl Db {
     }
 
     /// Every file of `nzb` with stored metadata: one NZB-wide repair must cover them all.
-    pub async fn par2_files(&self, nzb: BlobId) -> Result<Vec<(ItemId, BlobId)>, Error> {
-        let rows: Vec<(Uuid, Uuid)> = on!(self, pool => sqlx::query_as("SELECT id, meta_blob FROM items WHERE nzb_blob = $1 AND kind <> 1 AND meta_blob IS NOT NULL ORDER BY id")
-            .bind(nzb.0).fetch_all(pool).await?);
+    pub async fn par2_files(
+        &self,
+        source: &Source,
+        claim: Claim,
+    ) -> Result<Vec<(ItemId, BlobId, Option<Source>)>, Error> {
+        // Verify late arrivals too, but never write a layout outside the claim.
+        // Settlement will retry when the set of files has changed.
+        let rows: Vec<(Uuid, Uuid, Option<i64>)> = on!(self, pool => sqlx::query_as(
+            "SELECT i.id, i.meta_blob, c.generation FROM items i LEFT JOIN repair_coverage c \
+             ON c.job_id = $2 AND c.item_id = i.id AND c.meta_blob = i.meta_blob \
+             WHERE i.nzb_blob = $1 AND i.kind <> 1 AND i.meta_blob IS NOT NULL ORDER BY i.id")
+            .bind(source.nzb.0).bind(claim.id).fetch_all(pool).await?);
         Ok(rows
             .into_iter()
-            .map(|(item, meta)| (ItemId(item), BlobId(meta)))
+            .map(|(id, meta, generation)| {
+                let item = ItemId(id);
+                let meta = BlobId(meta);
+                let captured = generation.map(|version| Source {
+                    owner: Owner::Item(item),
+                    metadata: Some((meta, version)),
+                    ..source.clone()
+                });
+                (item, meta, captured)
+            })
             .collect())
     }
 

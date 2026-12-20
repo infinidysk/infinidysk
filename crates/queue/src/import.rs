@@ -696,6 +696,7 @@ async fn plan(
     percent: u8,
     started: Instant,
     at: &mut Timings,
+    omitted: &[Omitted],
 ) -> Result<(Vec<Output>, Option<Error>), Error> {
     let data: Vec<_> = nzb
         .files
@@ -727,6 +728,25 @@ async fn plan(
     job.step(Step::Par2, rest);
     let par2 = read_par2(job, nzb, &firsts).await?;
     at.par2 = Some(started.elapsed());
+    // A short first article cannot identify a protected file on its own.
+    // On retry only, allow a unique candidate and check the assembled prefix
+    // against its PAR2 hash before exposing the volume.
+    let mut retry_lengths = HashMap::new();
+    let mut repairs = HashMap::new();
+    for key in omitted {
+        repairs
+            .entry((key.set, key.file, key.file_length))
+            .or_insert_with(Vec::new)
+            .push(*key);
+        retry_lengths.insert(key.file_length, 0usize);
+    }
+    if !omitted.is_empty() {
+        for first in firsts.iter().flatten() {
+            if let Some(count) = retry_lengths.get_mut(&first.file_size) {
+                *count += 1;
+            }
+        }
+    }
     let inputs: Vec<Input> = nzb
         .files
         .iter()
@@ -741,24 +761,56 @@ async fn plan(
                     par2.split_hashes.get(&i).copied()
                 }
             });
-            let matched = hash_16k.and_then(|hash| {
-                let bytes = file.bytes();
-                let mut matches = par2.files.iter().filter(|(_, _, f)| {
-                    f.hash_16k == hash && f.length <= bytes && f.length * 100 >= bytes * 95
+            let matched = hash_16k
+                .and_then(|hash| {
+                    let bytes = file.bytes();
+                    let mut matches = par2.files.iter().filter(|(set, _, f)| {
+                        // A short duplicate can leave the listing smaller than the
+                        // source. A committed gap and matching headers establish its length.
+                        f.hash_16k == hash
+                            && ((f.length <= bytes && f.length * 100 >= bytes * 95)
+                                || (first.as_ref().is_some_and(|b| b.file_size == f.length)
+                                    && set.is_some_and(|id| {
+                                        repairs.contains_key(&(id, f.id, f.length))
+                                    })))
+                    });
+                    let candidate = matches.next()?;
+                    let others: Vec<_> = matches.collect();
+                    // Disagreeing candidates still name the file. A proof binds only when every
+                    // candidate carries the same one, and
+                    // prefix matching cannot choose between recovery sets.
+                    let agreed = others
+                        .iter()
+                        .all(|other| (other.1, &other.2) == (candidate.1, &candidate.2));
+                    let set = candidate
+                        .0
+                        .filter(|_| others.iter().all(|other| *other == candidate));
+                    Some((set, candidate.1, &candidate.2, agreed))
+                })
+                .or_else(|| {
+                    let b = first.as_ref()?;
+                    if omitted.is_empty()
+                        || hash_16k.is_some()
+                        || b.offset != 0
+                        || retry_lengths.get(&b.file_size) != Some(&1)
+                    {
+                        return None;
+                    }
+                    let mut candidates = par2
+                        .files
+                        .iter()
+                        .filter(|(_, _, f)| f.length == b.file_size);
+                    let (Some((Some(set), size, f)), None) = (candidates.next(), candidates.next())
+                    else {
+                        return None;
+                    };
+                    repairs.contains_key(&(*set, f.id, f.length)).then_some((
+                        Some(*set),
+                        *size,
+                        f,
+                        true,
+                    ))
                 });
-                let first = matches.next()?;
-                let others: Vec<_> = matches.collect();
-                // Disagreeing candidates still name the file. A proof binds only when every
-                // candidate carries the same one, and
-                // prefix matching cannot choose between recovery sets.
-                let agreed = others
-                    .iter()
-                    .all(|other| (other.1, &other.2) == (first.1, &first.2));
-                let set = first
-                    .0
-                    .filter(|_| others.iter().all(|other| *other == first));
-                Some((set, first.1, &first.2, agreed))
-            });
             let name =
                 matched.map_or_else(|| file.name().to_owned(), |(_, _, f, _)| f.name.clone());
             let kind = match (names::classify(&name), first.as_ref(), head.as_deref()) {
@@ -824,6 +876,21 @@ async fn plan(
             }
         })
         .collect();
+    // A prefix can match more than one posting. Do not assign the same
+    // committed omission to whichever file happened to be listed first.
+    if !repairs.is_empty() {
+        let mut claimed = HashSet::new();
+        for &i in &wanted {
+            if let Some(proof) = &inputs[i].proof
+                && let Some(set) = proof.set_id
+            {
+                let key = (set, proof.file_id, proof.file_length);
+                if repairs.contains_key(&key) && !claimed.insert(key) {
+                    return Err(lacks(&inputs[i].name));
+                }
+            }
+        }
+    }
     // Later steps read only wanted files again.
     if wanted.len() < inputs.len() {
         let keep: HashSet<&str> = wanted.iter().map(|&i| inputs[i].ids[0].as_str()).collect();
@@ -855,6 +922,10 @@ async fn plan(
         // RAR headers say how much of each volume the members use, so a volume cut short
         // fails when its sets are read.
         let archive = matches!(input.kind, Kind::Rar { .. });
+        let repairs = proof
+            .as_ref()
+            .and_then(|p| repairs.remove(&(p.set_id?, p.file_id, p.file_length)))
+            .unwrap_or_default();
         async move {
             let Some(first) = first else {
                 // The first listed segment may be a later part: the NZB, not the
@@ -864,7 +935,7 @@ async fn plan(
                     _ => missing(&name),
                 });
             };
-            layout(&job, name, ids, first, proof, gap, archive).await
+            layout(&job, name, ids, first, proof, gap, archive, &repairs).await
         }
     }))
     .await;
@@ -978,11 +1049,13 @@ pub async fn import(
     verifier: Option<&dyn Verifier>,
     source: Option<(BlobId, i64)>,
     repair: bool,
+    omitted: &[Omitted],
 ) -> Result<Imported, Error> {
     let started = Instant::now();
     let job = &job(client, rules, password, progress, None, source, repair);
     let mut at = Timings::default();
-    let (outputs, dropped_missing) = plan(job, nzb, rules.check_percent, started, &mut at).await?;
+    let (outputs, dropped_missing) =
+        plan(job, nzb, rules.check_percent, started, &mut at, omitted).await?;
     let [firsts_at, par2_at, layouts_at, sets_at] =
         [at.headers, at.par2, at.layouts, at.archives].map(Option::unwrap_or_default);
 

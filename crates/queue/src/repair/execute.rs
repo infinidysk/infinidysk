@@ -255,11 +255,11 @@ async fn run(
             )?
             .finish(|| cancel.is_cancelled())?;
         }
-        let retained = proof_bytes(&set, &layouts)?;
+        let retained = proof_bytes(&set, &layouts, &nzb)?;
         budget.metadata(retained)?;
         let sources = layouts
             .iter()
-            .map(|layout| VerifiedSource::new(&set, layout))
+            .map(|layout| VerifiedSource::new(&set, layout, &nzb))
             .collect::<Result<Vec<_>, _>>()?;
         let verified_bytes = set.sources().iter().map(|source| source.file.length).sum();
         let captured = supplement
@@ -380,6 +380,19 @@ async fn run(
             .find(|l| l.source() == source)
             .ok_or(Error::Unavailable("source layout"))?;
         let part = &layout.articles()[article];
+        // A global message-ID patch cannot describe two different posted ranges.
+        if layout.repeated
+            && let Some(id) = &part.id
+        {
+            for (i, other) in layout.articles().iter().enumerate() {
+                budget.comparison()?;
+                if i != article && other.id.as_ref() == Some(id) {
+                    return Err(Error::Ambiguous(
+                        "replacement article has multiple posted ranges",
+                    ));
+                }
+            }
+        }
         let length = usize::try_from(part.range.end - part.range.start)
             .map_err(|_| Error::Limit("article"))?;
         budget.limits.retained_bytes = budget
@@ -683,11 +696,11 @@ async fn run(
             .checked_mul(24)
             .ok_or(Error::Limit("proof output"))?,
     )?;
-    let retained = proof_bytes(&set, &layouts)?;
+    let retained = proof_bytes(&set, &layouts, &nzb)?;
     budget.metadata(retained)?;
     let sources = layouts
         .iter()
-        .map(|layout| VerifiedSource::new(&set, layout))
+        .map(|layout| VerifiedSource::new(&set, layout, &nzb))
         .collect::<Result<Vec<_>, _>>()?;
     let captured = supplement
         .capture
@@ -705,9 +718,13 @@ async fn run(
     })
 }
 
-fn proof_bytes(set: &infinidysk_par2::RepairSet<'_>, layouts: &[Layout]) -> Result<usize, Error> {
+fn proof_bytes(
+    set: &infinidysk_par2::RepairSet<'_>,
+    layouts: &[Layout],
+    nzb: &nzb::Nzb,
+) -> Result<usize, Error> {
     layouts.iter().try_fold(0usize, |total, layout| {
-        VerifiedSource::heap_bytes(set, layout)
+        VerifiedSource::heap_bytes(set, layout, nzb)
             .and_then(|bytes| bytes.checked_add(size_of::<VerifiedSource>()))
             .and_then(|bytes| bytes.checked_add(total))
             .ok_or(Error::Limit("proof output"))
@@ -780,7 +797,12 @@ impl Fetch {
             let end = (position + self.width).min(layout.articles().len());
             let ids = layout.articles()[position..end]
                 .iter()
-                .filter_map(|article| article.id.as_deref())
+                .filter_map(|article| {
+                    article
+                        .id
+                        .as_deref()
+                        .map(|id| (id, Some(article.placement())))
+                })
                 .collect::<Vec<_>>();
             let mut bodies = budget.bodies(client, &ids).await?.into_iter();
             for index in position..end {
@@ -792,9 +814,11 @@ impl Fetch {
                             ReadError::NotFound
                             | ReadError::Yenc(_)
                             | ReadError::CrcMismatch { .. }
-                            | ReadError::TooLarge
-                            | ReadError::Placement(_),
+                            | ReadError::TooLarge,
                         )) => Ok(None),
+                        Err(Error::Source(ReadError::Placement(_))) => {
+                            Err(Error::Changed("article layout changed"))
+                        }
                         Err(error) => Err(error),
                     }
                 } else {
@@ -834,15 +858,17 @@ async fn fetch_article(
     let article = &layout.articles()[position];
     let file_length = set.sources()[layout.source()].file.length;
     let body = if let Some(id) = &article.id {
-        match budget.body(client, id).await {
+        match budget.body_at(client, id, Some(article.placement())).await {
             Ok(body) => Some(body),
             Err(Error::Source(
                 ReadError::NotFound
                 | ReadError::Yenc(_)
                 | ReadError::CrcMismatch { .. }
-                | ReadError::TooLarge
-                | ReadError::Placement(_),
+                | ReadError::TooLarge,
             )) => None,
+            Err(Error::Source(ReadError::Placement(_))) => {
+                return Err(Error::Changed("article layout changed"));
+            }
             Err(error) => return Err(error),
         }
     } else if let Some((nzb, generation)) = budget.source {

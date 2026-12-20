@@ -4,8 +4,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use infinidysk_core::repair::Omitted;
 use infinidysk_core::{ByteRange, FilePart, Par2Proof, Segment, Segments};
-use infinidysk_nntp::Body;
+use infinidysk_nntp::{Articles, Body};
 
 use super::articles::{fetch, join_all};
 use super::{Error, First, HEAD, Held, Job, Volume, lacks, missing, tail_from};
@@ -16,6 +17,7 @@ use super::{Error, First, HEAD, Held, Job, Volume, lacks, missing, tail_from};
 /// counts when the file is a RAR volume or matches its PAR2 length. `gap`: the NZB skips
 /// part numbers. A file listing an article twice is measured: the extra entry can stand
 /// where a part is lacking while the count and both ends still fit.
+#[allow(clippy::too_many_arguments)] // File evidence and the committed repairs for that file.
 pub(super) async fn layout(
     job: &Arc<Job>,
     name: String,
@@ -24,6 +26,7 @@ pub(super) async fn layout(
     proof: Option<Par2Proof>,
     gap: bool,
     archive: bool,
+    repairs: &[Omitted],
 ) -> Result<Volume, Error> {
     let n = ids.len() as u64;
     let part = first.len;
@@ -74,6 +77,11 @@ pub(super) async fn layout(
     let mut cached = Vec::new();
     let mut trusted = false;
     let sizes: Vec<(String, u64)> = match last {
+        // The original listing can still have a plausible count and both ends.
+        _ if !repairs.is_empty() => {
+            trusted = true;
+            measure(job, &name, &ids, complete, false, repairs).await?
+        }
         Some(last) if n == 1 => {
             trusted = true;
             ids.into_iter().map(|id| (id, last)).collect()
@@ -118,11 +126,11 @@ pub(super) async fn layout(
                     {
                         short = gap;
                     }
-                    measure(job, &name, &ids, complete, short).await?
+                    measure(job, &name, &ids, complete, short, &[]).await?
                 }
             }
         }
-        _ => measure(job, &name, &ids, complete, short).await?,
+        _ => measure(job, &name, &ids, complete, short, &[]).await?,
     };
     for (id, held) in cached {
         job.hold(id, held);
@@ -139,7 +147,11 @@ pub(super) async fn layout(
             fallbacks: Vec::new(),
         })
         .collect();
-    Ok(Volume::new(
+    let prefix = proof
+        .as_ref()
+        .filter(|_| !repairs.is_empty() && first.len < HEAD as u64)
+        .map(|p| p.md5_16k);
+    let volume = Volume::new(
         name,
         vec![FilePart {
             segments: Segments {
@@ -153,7 +165,14 @@ pub(super) async fn layout(
             split_after: false,
             proof,
         }],
-    ))
+    );
+    if let Some(hash) = prefix {
+        let head = volume.read(job, 0, HEAD as u64).await?;
+        if infinidysk_par2::hash_16k(&head) != hash {
+            return Err(lacks(&volume.name));
+        }
+    }
+    Ok(volume)
 }
 
 /// Sizes of unevenly split files, read from every segment's yEnc header and ordered by the
@@ -168,6 +187,7 @@ async fn measure(
     ids: &[String],
     complete: impl Fn(u64) -> bool,
     short: bool,
+    repairs: &[Omitted],
 ) -> Result<Vec<(String, u64)>, Error> {
     if short {
         return Err(lacks(name));
@@ -238,7 +258,28 @@ async fn measure(
             }
         }
         let Some((i, len)) = found else {
-            break;
+            // A committed omission has no provider ID. Accept it only between
+            // the same decoded boundaries the repair verified for this source.
+            let Some(key) = repairs.iter().find(|key| key.range.start == end) else {
+                break;
+            };
+            let boundary = unused
+                .iter()
+                .filter(|(at, entries)| **at > end && !entries.is_empty())
+                .map(|(&at, _)| at)
+                .min()
+                .unwrap_or(key.file_length);
+            if key.range.end != boundary {
+                return Err(lacks(name));
+            }
+            match job.omitted(key).await {
+                Ok(_) => {}
+                Err(infinidysk_nntp::Error::NotFound) => return Err(lacks(name)),
+                Err(error) => return Err(Error::Retry(error)),
+            }
+            sizes.push((String::new(), key.range.len()));
+            end = boundary;
+            continue;
         };
         if let Some(at) = bodies[i].and_then(|(offset, _)| unused.get_mut(&offset)) {
             at.remove(&i);

@@ -1,6 +1,7 @@
+use std::collections::HashSet;
 use std::ops::Range;
 
-use infinidysk_nntp::{Body, MAX_DECODED_LEN};
+use infinidysk_nntp::{Body, Client, Error as ReadError, Expect, MAX_DECODED_LEN};
 
 use super::{Article, Budget, Damage, Error};
 use crate::nzb;
@@ -12,6 +13,7 @@ struct Slot {
     damage: Option<Damage>,
 }
 
+#[derive(Default)]
 pub(super) struct Slots {
     parts: Vec<Slot>,
     length: Option<u64>,
@@ -80,13 +82,187 @@ fn contiguous(range: &Range<u64>, offset: u64, length: u64) -> bool {
 }
 
 impl Slots {
-    pub fn new(file: &nzb::File, budget: &mut Budget) -> Result<Self, Error> {
-        let mut slots = Self {
-            parts: Vec::new(),
-            length: None,
-            total: None,
-            ledger: Ledger::default(),
+    pub fn expect(&self, index: usize) -> Option<Expect> {
+        let range = self.parts[index].range.as_ref()?;
+        Some(Expect::exact(
+            range.start,
+            u32::try_from(range.end - range.start).ok()?,
+        ))
+    }
+
+    /// A surplus listing can hide a gap. Validate every posted part and range
+    /// before replaying the source in byte order for identity and slice checks.
+    pub async fn placed(
+        client: &Client,
+        file: &nzb::File,
+        budget: &mut Budget,
+    ) -> Result<Self, Error> {
+        use sha2::{Digest as _, Sha256};
+
+        let mut slots = Self::default();
+        let count = file.segments.len();
+        // Digest table, surplus entries and one set of probed IDs. Drop the
+        // digest table before probing. Slot and message-ID storage is separate.
+        let scratch = count
+            .checked_mul(160)
+            .ok_or(Error::Limit("placement metadata"))?;
+        budget.metadata(scratch)?;
+        let mut hashes = std::collections::HashMap::with_capacity(count);
+        let mut extra = Vec::with_capacity(count);
+        let (width, reserved) = budget.admit_reads(client, MAX_DECODED_LEN)?;
+        for chunk in file.segments.chunks(width) {
+            let ids = chunk
+                .iter()
+                .map(|s| (s.id.as_str(), None))
+                .collect::<Vec<_>>();
+            for (entry, result) in chunk.iter().zip(budget.bodies(client, &ids).await?) {
+                let body = match result {
+                    Ok(body) => body,
+                    Err(Error::Source(
+                        ReadError::NotFound
+                        | ReadError::CrcMismatch { .. }
+                        | ReadError::Yenc(_)
+                        | ReadError::TooLarge,
+                    )) => {
+                        return Err(Error::Unavailable(
+                            "cannot place an unreadable article in a reordered listing",
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                };
+                let number = body
+                    .part
+                    .filter(|&p| p != 0)
+                    .ok_or(Error::Unavailable("missing yEnc part number"))?;
+                let index = (number - 1) as usize;
+                if slots.total.is_some_and(|total| index >= total)
+                    || body.total.is_some_and(|total| number > total)
+                {
+                    return Err(Error::Unavailable("yEnc total part counts disagree"));
+                }
+                slots.grow(index + 1, budget)?;
+                if slots
+                    .expect(index)
+                    .is_some_and(|expected| !expected.admits_body(&body))
+                {
+                    return Err(Error::Unavailable(
+                        "copies of a posted part have different ranges",
+                    ));
+                }
+                slots.observe(index, &body, budget)?;
+                let hash = Sha256::digest(&body.data);
+                if let Some(previous) = hashes.insert(index, hash) {
+                    if previous != hash {
+                        return Err(Error::Unavailable("copies of a posted part disagree"));
+                    }
+                    // Prefer the correctly numbered copy. Keep both identities
+                    // until any missing offset has been tried on other providers.
+                    budget.metadata(entry.id.len())?;
+                    let mut spare = entry.id.clone();
+                    if entry.number == i64::from(number)
+                        && let Some(id) = &mut slots.parts[index].id
+                    {
+                        std::mem::swap(id, &mut spare);
+                    }
+                    extra.push((index, spare));
+                } else {
+                    budget.metadata(entry.id.len())?;
+                    slots.parts[index].id = Some(entry.id.clone());
+                }
+            }
+        }
+        drop(hashes);
+        if extra.is_empty() && slots.parts.iter().any(|slot| slot.id.is_none()) {
+            return Err(Error::Unavailable("NZB and yEnc part numbers disagree"));
+        }
+        // Providers can hold different parts under one ID. Probe only the
+        // surplus entries, once per ID for each exactly bounded gap.
+        for index in 0..slots.len() {
+            if slots.id(index).is_some() {
+                continue;
+            }
+            let range = slots.gap(
+                index,
+                slots
+                    .length
+                    .ok_or(Error::Unavailable("unknown source length"))?,
+            )?;
+            let expect = Expect::exact(
+                range.start,
+                u32::try_from(range.end - range.start).map_err(|_| Error::Limit("article"))?,
+            );
+            let mut asked = HashSet::new();
+            let mut found = None;
+            'copies: for (i, (occupied, spare)) in extra.iter().enumerate() {
+                for id in [Some(spare.as_str()), slots.id(*occupied)]
+                    .into_iter()
+                    .flatten()
+                {
+                    budget.comparison()?;
+                    if !asked.insert(id) {
+                        continue;
+                    }
+                    match budget.body_at(client, id, Some(expect)).await {
+                        Ok(body) => {
+                            found = Some((i, id != spare, body));
+                            break 'copies;
+                        }
+                        Err(Error::Source(ReadError::Placement(p))) if !p.agree => {
+                            return Err(Error::Unavailable(
+                                "provider copies disagree on placement",
+                            ));
+                        }
+                        Err(Error::Source(ReadError::Placement(_) | ReadError::NotFound)) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            if let Some((i, swap, body)) = found {
+                let (occupied, mut spare) = extra.swap_remove(i);
+                if swap && let Some(id) = &mut slots.parts[occupied].id {
+                    std::mem::swap(id, &mut spare);
+                }
+                slots.observe(index, &body, budget)?;
+                slots.parts[index].id = Some(spare);
+            }
+        }
+        for (_, id) in extra {
+            budget.refund(id.len());
+        }
+        budget.refund(reserved + scratch);
+        Ok(slots)
+    }
+
+    fn gap(&self, i: usize, length: u64) -> Result<Range<u64>, Error> {
+        let start = if i == 0 {
+            0
+        } else {
+            self.parts[i - 1]
+                .range
+                .as_ref()
+                .ok_or(Error::Unavailable(ADJACENT))?
+                .end
         };
+        let end = if let Some(next) = self.parts.get(i + 1) {
+            next.range
+                .as_ref()
+                .ok_or(Error::Unavailable(ADJACENT))?
+                .start
+        } else if self.total == Some(self.parts.len()) {
+            length
+        } else {
+            return Err(Error::Unavailable(
+                "an unavailable last article has no known end; a yEnc part count or trusted stored byte ranges are needed",
+            ));
+        };
+        if !contiguous(&(start..end), start, length) {
+            return Err(Error::Unavailable("invalid omitted article range"));
+        }
+        Ok(start..end)
+    }
+
+    pub fn new(file: &nzb::File, budget: &mut Budget) -> Result<Self, Error> {
+        let mut slots = Self::default();
         let count = file.segments.iter().try_fold(0, |count, segment| {
             let number = usize::try_from(segment.number)
                 .ok()
@@ -271,20 +447,7 @@ impl Slots {
             let range = if let Some(range) = &slot.range {
                 range.clone()
             } else {
-                let end = if let Some(next) = self.parts.get(i + 1) {
-                    next.range
-                        .as_ref()
-                        .ok_or(Error::Unavailable(ADJACENT))?
-                        .start
-                } else if self.total == Some(self.parts.len()) {
-                    // Only a validated yEnc part count proves no article follows.
-                    length
-                } else {
-                    return Err(Error::Unavailable(
-                        "an unavailable last article has no known end; a yEnc part count or trusted stored byte ranges are needed",
-                    ));
-                };
-                offset..end
+                self.gap(i, length)?
             };
             if !contiguous(&range, offset, length) {
                 return Err(Error::Unavailable(
@@ -486,7 +649,7 @@ mod tests {
         let batch = budget
             .bodies(
                 &client,
-                &[id.as_str(), "missing-batch@test", "unrelated@test"],
+                &[id.as_str(), "missing-batch@test", "unrelated@test"].map(|id| (id, None)),
             )
             .await
             .unwrap();

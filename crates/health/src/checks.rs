@@ -116,8 +116,11 @@ impl Health {
             meter: None,
         };
         let started = now_ms();
-        let (outcome, changed, head) = self
-            .released(writing, check::run(&client, &mut meta, &item.name, &opts))
+        let (outcome, changed, head, misplaced) = self
+            .released(
+                writing,
+                check::check_placement(&client, &mut meta, &item.name, &opts),
+            )
             .await;
         // Publication can change a patch without changing the metadata blob. A newer
         // write of the blob, such as a playback report, makes this check stale: skip the
@@ -262,7 +265,10 @@ impl Health {
         // A file that passes needs no repair, so the repair it had (none was asked for
         // since this check read the file) has ended.
         let passed = matches!(kept, Some(HealthResult::Healthy | HealthResult::Degraded));
-        let wants_par2 = kept == Some(HealthResult::Degraded)
+        // A shifted run can exceed playback tolerance even if only one part is
+        // absent. Start verification now. The normal confirmation deadline still applies.
+        let wants_par2 = (kept == Some(HealthResult::Degraded)
+            || (misplaced && next.state == HealthState::Suspect))
             && self.par2
             && settings.auto_repair
             && item.nzb_blob.is_some();

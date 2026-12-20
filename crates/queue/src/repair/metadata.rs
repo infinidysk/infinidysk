@@ -114,25 +114,55 @@ fn same_file(
 pub struct VerifiedSource {
     pub proof: Par2Proof,
     pub segments: Segments,
+    // Stored uniform layouts may still have the original listing at these offsets.
+    // Kept only for reordered files, never serialized.
+    listed: Vec<String>,
 }
 
 impl VerifiedSource {
+    fn original<'a>(layout: &Layout, nzb: &'a crate::nzb::Nzb) -> &'a [crate::nzb::Segment] {
+        let listed = &nzb.files[layout.file()].segments;
+        if listed.len() == layout.articles().len()
+            && listed
+                .iter()
+                .zip(layout.articles())
+                .any(|(entry, part)| part.id.as_ref() != Some(&entry.id))
+        {
+            listed
+        } else {
+            &[]
+        }
+    }
+
     /// Heap bytes `new` allocates for this layout: segment records, message IDs and the
     /// per-slice checksum vectors.
-    pub(super) fn heap_bytes(set: &RepairSet<'_>, layout: &Layout) -> Option<usize> {
+    pub(super) fn heap_bytes(
+        set: &RepairSet<'_>,
+        layout: &Layout,
+        nzb: &crate::nzb::Nzb,
+    ) -> Option<usize> {
         let slices = set.sources()[layout.source()]
             .file
             .slices
             .len()
             .checked_mul(size_of::<[u8; 16]>() + size_of::<u32>())?;
-        layout.articles().iter().try_fold(slices, |total, article| {
+        let bytes = Self::original(layout, nzb)
+            .iter()
+            .try_fold(slices, |n, s| {
+                n.checked_add(size_of::<String>())?.checked_add(s.id.len())
+            })?;
+        layout.articles().iter().try_fold(bytes, |total, article| {
             total
                 .checked_add(size_of::<Segment>())?
                 .checked_add(article.id.as_ref().map_or(0, String::len))
         })
     }
 
-    pub(super) fn new(set: &RepairSet<'_>, layout: &Layout) -> Result<Self, Error> {
+    pub(super) fn new(
+        set: &RepairSet<'_>,
+        layout: &Layout,
+        nzb: &crate::nzb::Nzb,
+    ) -> Result<Self, Error> {
         let file = &set.sources()[layout.source()].file;
         let proof = Par2Proof {
             set_id: Some(set.id()),
@@ -159,6 +189,10 @@ impl VerifiedSource {
             .collect::<Result<_, Error>>()?;
         Ok(Self {
             proof,
+            listed: Self::original(layout, nzb)
+                .iter()
+                .map(|s| s.id.clone())
+                .collect(),
             segments: Segments {
                 items,
                 sizes_trusted: true,
@@ -255,9 +289,26 @@ impl Refresh<'_> {
             })?;
             let end = start.checked_add(segments.items.len())?;
             let items = source.segments.items.get(start..end)?;
-            // Empty message IDs alone cannot identify a source.
-            (items.iter().any(|s| !s.id.is_empty())
-                && items.iter().zip(&segments.items).all(|(a, b)| a.id == b.id)
+            // A repaired member may lie entirely in the omission. Its exact
+            // set and file proof must then identify the source on a later pass.
+            let exact = (items.iter().any(|s| !s.id.is_empty())
+                || (segments.sizes_trusted
+                    && proof
+                        .as_ref()
+                        .is_some_and(|p| p.set_id.is_some() && p == &source.proof)))
+                && items.iter().zip(&segments.items).all(|(a, b)| a.id == b.id);
+            // Only replace the exact NZB sequence at the same proven boundaries.
+            // A sliced member may lie entirely inside an omitted part.
+            let listed = segments.sizes_trusted
+                && source.listed.get(start..end).is_some_and(|ids| {
+                    ids.iter()
+                        .zip(&segments.items)
+                        .zip(items)
+                        .all(|((id, old), new)| {
+                            *id == old.id && old.size == new.size && old.fallbacks.is_empty()
+                        })
+                });
+            ((exact || listed)
                 && proof.as_ref().is_none_or(|p| {
                     p.file_id == source.proof.file_id
                         && p.file_length == source.proof.file_length
@@ -294,6 +345,16 @@ impl Refresh<'_> {
             self.changed = true;
         }
         for (current, verified) in segments.items.iter_mut().zip(items) {
+            if current.id != verified.id {
+                let required = verified.id.len();
+                self.available = self.available.checked_sub(required).ok_or(Error::Memory {
+                    required,
+                    available: self.available,
+                })?;
+                let old = std::mem::replace(&mut current.id, verified.id.clone());
+                self.available = self.available.saturating_add(old.capacity());
+                self.changed = true;
+            }
             self.changed |= current.size != verified.size;
             current.size = verified.size;
         }

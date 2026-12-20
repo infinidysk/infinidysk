@@ -94,7 +94,7 @@ async fn missing_claim_coverage_rolls_back_metadata_and_articles() {
             (),
             &fixture.source,
             std::slice::from_ref(&fixture.patch),
-            Some(b"changed"),
+            vec![(fixture.source.clone(), b"changed".to_vec())],
             Vec::new(),
             Some(job.claim()),
         )
@@ -3269,6 +3269,16 @@ async fn a_backup_keeps_an_embedded_payload_when_the_store_cannot_open() {
 /// as the expected plaintext.
 #[tokio::test]
 async fn repair_restores_a_sliced_file_and_its_plaintext() {
+    sliced_repair(false).await;
+}
+
+#[tokio::test]
+async fn a_shifted_member_and_its_sibling_publish_together() {
+    sliced_repair(true).await;
+}
+
+#[allow(clippy::unwrap_used)] // Shared loopback fixture and assertions.
+async fn sliced_repair(repost: bool) {
     use infinidysk_core::crypt::{BLOCK, Cipher, Crypt, Key};
     use infinidysk_core::{Slice, SlicedFile};
     use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
@@ -3303,9 +3313,15 @@ async fn repair_restores_a_sliced_file_and_its_plaintext() {
         include_bytes!("../../tests/fixtures/repair.vol0+3.par2"),
         7000,
     );
+    let mut listed = a.clone();
+    if repost {
+        listed.remove(3);
+        listed.insert(1, a[8].clone());
+        "repost@loopback".clone_into(&mut listed[1].message_id);
+    }
     let mut xml = "<nzb>".to_owned();
     for (name, articles) in [
-        ("a.bin", &a),
+        ("a.bin", &listed),
         ("b.bin", &b),
         ("proof.par2", &index),
         ("proof.vol0+3.par2", &volume),
@@ -3362,7 +3378,7 @@ async fn repair_restores_a_sliced_file_and_its_plaintext() {
                 skip: 5,
             },
             Slice {
-                parts: vec![part(segments(&a, 100_000, 7000), 32, 100_000)],
+                parts: vec![part(segments(&listed, 100_000, 7000), 32, 100_000)],
                 crypt: Crypt {
                     key: key_a.clone(),
                     iv: iv_a,
@@ -3386,6 +3402,12 @@ async fn repair_restores_a_sliced_file_and_its_plaintext() {
     item.meta_blob = Some(meta_id);
     item.size = Some(meta.size());
     item.encrypted = true;
+    let mut member = Item::child(&parent, "member.bin", ItemKind::Multipart).unwrap();
+    // The worker chooses the lowest ID. This member's only listed article
+    // belongs at a different offset. The whole sliced file is its sibling.
+    if repost && member.id.0 > item.id.0 {
+        std::mem::swap(&mut item.id, &mut member.id);
+    }
     f.db.insert(
         &[item.clone()],
         &[
@@ -3395,12 +3417,29 @@ async fn repair_restores_a_sliced_file_and_its_plaintext() {
     )
     .await
     .unwrap();
+    let member_id = BlobId::new();
+    if repost {
+        member.nzb_blob = Some(nzb);
+        member.meta_blob = Some(member_id);
+        member.size = Some(7000);
+        let mut only = part(segments(&listed[3..4], 7000, 7000), 21_000, 28_000);
+        only.offset = 21_000;
+        let raw = blob::encode_meta(&FileMeta::Multipart(MultipartFile {
+            parts: vec![only],
+            crypt: None,
+        }))
+        .unwrap();
+        f.db.insert(&[member.clone()], &[(member_id, &raw)])
+            .await
+            .unwrap();
+    }
     // Article 3 of a.bin is only in the second slice.
     let missing_article = a[3].message_id.clone();
     let server = LoopbackServer::start(
         a.into_iter()
             .enumerate()
             .filter_map(|(i, article)| (i != 3).then_some(article))
+            .chain(repost.then(|| listed[1].clone()))
             .chain(b)
             .chain(index)
             .chain(volume),
@@ -3447,28 +3486,32 @@ async fn repair_restores_a_sliced_file_and_its_plaintext() {
     let publisher = Publisher::new(Arc::clone(&repairs), Arc::clone(&vfs)).unwrap();
     let (_arr_tx, arr) = watch::channel(vec![]);
     let (_settings_tx, settings) = watch::channel(infinidysk_health::Settings::default());
-    let health =
-        infinidysk_health::Health::new(f.db.clone(), Arc::clone(&client), arr, settings).unwrap();
-
-    f.db.request_par2(Owner::Item(item.id), false, 0)
-        .await
-        .unwrap()
-        .unwrap();
-    let job = f.db.claim_par2(1).await.unwrap().unwrap();
-    let (state, reason, _, _) = settle(
-        repairs
-            .perform(
-                &client,
-                &publisher,
-                &health,
-                &job,
-                &tokio_util::sync::CancellationToken::new(),
-                &worker::Progress::default(),
-            )
-            .await
-            .unwrap(),
+    let health = Arc::new(
+        infinidysk_health::Health::new(f.db.clone(), Arc::clone(&client), arr, settings).unwrap(),
     );
-    assert_eq!(state, 3, "repaired: {reason}");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let owner = Owner::Item(item.id);
+    f.db.request_par2(owner, false, 0).await.unwrap().unwrap();
+    let mut job = f.db.claim_par2(1).await.unwrap().unwrap();
+    if repost {
+        // A Health write after the claim invalidates the sibling snapshot.
+        f.db.update_blob(meta_id, &blob::encode_meta(&meta).unwrap())
+            .await
+            .unwrap();
+        repairs
+            .attempt(&client, &publisher, &health, &job, &cancel)
+            .await;
+        let stale = f.db.par2_result(owner, false).await.unwrap().unwrap();
+        assert_eq!((stale.state, stale.attempts), (4, 0), "{}", stale.reason);
+        assert_eq!(f.db.repair_files(None).await.unwrap(), []);
+        job = f.db.claim_par2(stale.next_at).await.unwrap().unwrap();
+        assert_eq!(job.id, stale.id);
+    }
+    repairs
+        .attempt(&client, &publisher, &health, &job, &cancel)
+        .await;
+    let saved = f.db.par2_result(owner, false).await.unwrap().unwrap();
+    assert_eq!((saved.state, saved.attempts), (3, 1), "{}", saved.reason);
     let FileMeta::Sliced(file) =
         blob::decode_meta(&f.db.blob(meta_id).await.unwrap().unwrap()).unwrap()
     else {
@@ -3478,7 +3521,15 @@ async fn repair_restores_a_sliced_file_and_its_plaintext() {
     assert!(second.proof.as_ref().unwrap().set_id.is_some());
     assert_eq!(second.segments.missing, [] as [u32; 0]);
     let patch = f.db.article_repairs(&missing_article).await.unwrap().pop();
-    assert!(patch.is_some(), "the missing article was restored");
+    if repost {
+        assert!(patch.is_none());
+        assert_eq!(second.segments.items[3].id, "");
+        let member = blob::decode_meta(&f.db.blob(member_id).await.unwrap().unwrap()).unwrap();
+        assert_eq!(member.file_parts()[0].segments.items[0].id, "");
+        assert_eq!(member.file_parts()[0].offset, 21_000);
+    } else {
+        assert!(patch.is_some(), "the missing article was restored");
+    }
 
     let node = vfs.lookup("/content/sliced.bin").await.unwrap().unwrap();
     let mut read = Vec::new();

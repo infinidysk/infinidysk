@@ -497,7 +497,7 @@ use std::ops::Range;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use futures_util::{StreamExt as _, stream};
-use infinidysk_nntp::{Body, Client, MAX_DECODED_LEN, Workload};
+use infinidysk_nntp::{Body, Client, Expect, MAX_DECODED_LEN, Workload};
 use infinidysk_par2::{File, Id, RepairSet, Verifier};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -618,6 +618,14 @@ pub struct Article {
     pub damage: Option<Damage>,
 }
 
+impl Article {
+    fn placement(&self) -> Expect {
+        let len = u32::try_from(self.range.end - self.range.start)
+            .expect("finalized article ranges fit MAX_DECODED_LEN");
+        Expect::exact(self.range.start, len)
+    }
+}
+
 #[derive(Debug)]
 pub struct Layout {
     source: usize,
@@ -625,6 +633,7 @@ pub struct Layout {
     set_id: Id,
     file_id: Id,
     articles: Vec<Article>,
+    repeated: bool,
     verified: bool,
     checked: Vec<bool>,
 }
@@ -744,7 +753,8 @@ async fn resolve_budget(
         permit = Arc::clone(&RESOLUTION).acquire_owned() =>
             permit.expect("source resolution semaphore is never closed"),
     };
-    let (sources, sources_bytes, mut budget) = snapshot(&nzb, set, limits, cancel.clone())?;
+    let (sources, repeated, sources_bytes, mut budget) =
+        snapshot(&nzb, set, limits, cancel.clone())?;
     budget.candidates = context.candidates;
     budget.probe = context.probe;
     budget.progress = context.progress;
@@ -769,6 +779,7 @@ async fn resolve_budget(
         let layouts = runtime.block_on(run(
             &client,
             &nzb.files,
+            &repeated,
             &sources,
             size,
             set_id,
@@ -777,7 +788,7 @@ async fn resolve_budget(
             &mut budget,
         ))?;
         budget.refund(early_bytes);
-        drop(sources);
+        drop((sources, repeated));
         budget.refund(sources_bytes);
         Ok((layouts, budget))
     })
@@ -851,7 +862,7 @@ impl Budget {
     async fn bodies(
         &mut self,
         client: &Client,
-        ids: &[&str],
+        ids: &[(&str, Option<Expect>)],
     ) -> Result<Vec<Result<Body, Error>>, Error> {
         self.check()?;
         let mut output = Vec::new();
@@ -866,7 +877,7 @@ impl Budget {
             // A read only charges candidate IDs, which the parent charges again once when
             // merging, so a concurrent read may check them against all of it as a lone read would.
             let available = self.limits.memory_bytes.saturating_sub(self.scratch);
-            let results = stream::iter(chunk.iter().map(|id| {
+            let results = stream::iter(chunk.iter().map(|&(id, expect)| {
                 let mut read = Self {
                     limits: Limits {
                         requests: self.limits.requests.min(1),
@@ -887,7 +898,7 @@ impl Budget {
                 };
                 async move {
                     let limits = read.limits;
-                    let result = read.body(client, id).await;
+                    let result = read.body_at(client, id, expect).await;
                     (result, read, limits)
                 }
             }))
@@ -973,11 +984,20 @@ impl Budget {
     }
 
     async fn body(&mut self, client: &Client, id: &str) -> Result<Body, Error> {
+        self.body_at(client, id, None).await
+    }
+
+    async fn body_at(
+        &mut self,
+        client: &Client,
+        id: &str,
+        expect: Option<Expect>,
+    ) -> Result<Body, Error> {
         self.check()?;
         let local = tokio::select! {
             biased;
             () = self.cancel.cancelled() => return Err(Error::Cancelled),
-            result = client.repaired(id, None) => result,
+            result = client.repaired(id, expect) => result,
         };
         // A repair that storage could not read is no evidence of loss: a provider failure
         // after it reports the outage, never a missing article.
@@ -1006,8 +1026,10 @@ impl Budget {
                     if body.data.is_empty() || body.data.len() > MAX_DECODED_LEN {
                         return Err(Error::Limit("candidate article"));
                     }
-                    self.retain_id(id.to_owned())?;
-                    return Ok(body);
+                    if expect.is_none_or(|expected| expected.admits_body(&body)) {
+                        self.retain_id(id.to_owned())?;
+                        return Ok(body);
+                    }
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -1027,7 +1049,7 @@ impl Budget {
         let result = tokio::select! {
             biased;
             () = self.cancel.cancelled() => return Err(Error::Cancelled),
-            result = client.provider_body_within(id, Workload::Health, self.probe.as_ref(), self.run.as_ref()) => result,
+            result = client.provider_body_placed_within(id, Workload::Health, self.probe.as_ref(), self.run.as_ref(), expect) => result,
         };
         // The run's limit: no verdict on the article, like the decoded-byte limit.
         if matches!(result, Err(infinidysk_nntp::Error::BudgetSpent)) {
@@ -1081,7 +1103,7 @@ fn snapshot(
     set: &RepairSet<'_>,
     limits: Limits,
     cancel: CancellationToken,
-) -> Result<(Vec<File>, usize, Budget), Error> {
+) -> Result<(Vec<File>, Vec<bool>, usize, Budget), Error> {
     let mut budget = Budget {
         limits,
         scratch: 0,
@@ -1100,20 +1122,26 @@ fn snapshot(
         .sources()
         .len()
         .checked_mul(256)
+        .and_then(|bytes| bytes.checked_add(nzb.files.len()))
         .ok_or(Error::Limit("metadata"))?;
     budget.metadata(sources_bytes)?;
-    let mut ids = HashSet::new();
+    let mut repeated = vec![false; nzb.files.len()];
+    let mut ids = std::collections::HashMap::new();
     let mut ids_bytes = 0usize;
-    for file in &nzb.files {
+    for (file_index, file) in nzb.files.iter().enumerate() {
         budget.check()?;
         for segment in &file.segments {
-            budget.metadata(32)?;
-            ids_bytes = ids_bytes.checked_add(32).ok_or(Error::Limit("metadata"))?;
+            // Borrowed ID, owner index and hash table growth.
+            budget.metadata(64)?;
+            ids_bytes = ids_bytes.checked_add(64).ok_or(Error::Limit("metadata"))?;
             ids.try_reserve(1).map_err(|_| Error::Allocation)?;
-            if !ids.insert(segment.id.as_str()) {
-                return Err(Error::Ambiguous(
-                    "article IDs must belong uniquely to one posted part",
-                ));
+            if let Some(owner) = ids.insert(segment.id.as_str(), file_index) {
+                if owner != file_index {
+                    return Err(Error::Ambiguous(
+                        "article IDs must belong uniquely to one posted file",
+                    ));
+                }
+                repeated[file_index] = true;
             }
         }
     }
@@ -1137,7 +1165,7 @@ fn snapshot(
         .iter()
         .map(|source| source.file.clone())
         .collect();
-    Ok((sources, sources_bytes, budget))
+    Ok((sources, repeated, sources_bytes, budget))
 }
 
 /// Stops source resolution once no later posting can complete the recovery set.
@@ -1403,6 +1431,8 @@ enum Observed {
     /// A layout of this protected source, whether the whole-file hash verified it, and
     /// which of its slices matched their checksums.
     Source(usize, Vec<Article>, bool, Vec<bool>),
+    /// The listed order disagrees with the posted parts. Retry once by decoded range.
+    Reorder,
     /// Not a protected source of this set.
     Other,
     /// No later posting can complete the set; resolution ends with this error.
@@ -1420,6 +1450,7 @@ fn proven(identity: &Identity<'_>, stored: Option<usize>) -> Option<usize> {
 async fn run(
     client: &Client,
     files: &[nzb::File],
+    repeated: &[bool],
     sources: &[File],
     size: usize,
     set_id: Id,
@@ -1437,22 +1468,29 @@ async fn run(
         if let Some(early) = &mut early {
             early.reading(file);
         }
-        let result = observe(
-            client,
-            candidate,
-            sources,
-            size,
-            set_id,
-            metadata,
-            early.as_mut(),
-            budget,
-        )
-        .await;
-        // Candidate buffers are gone; only successful output metadata and retained
-        // candidate IDs remain live.
-        budget.scratch(0)?;
-        budget.limits.memory_bytes = memory;
-        budget.metadata(budget.legacy_bytes - legacy)?;
+        let mut reorder = repeated[file];
+        let result = loop {
+            let result = observe(
+                client,
+                candidate,
+                sources,
+                size,
+                set_id,
+                metadata,
+                early.as_mut(),
+                budget,
+                reorder,
+            )
+            .await;
+            // Only retained candidate IDs survive a discarded observation.
+            budget.scratch(0)?;
+            budget.limits.memory_bytes = memory;
+            budget.metadata(budget.legacy_bytes - legacy)?;
+            if !matches!(result, Ok(Observed::Reorder)) || reorder {
+                break result;
+            }
+            reorder = true;
+        };
         match result {
             Ok(Observed::Source(source, articles, verified, checked)) => {
                 // A posting that passed the whole-file hash wins over one that matched
@@ -1480,6 +1518,7 @@ async fn run(
                     set_id,
                     file_id: sources[source].id,
                     articles,
+                    repeated: repeated[file],
                     verified,
                     checked,
                 });
@@ -1492,6 +1531,9 @@ async fn run(
                         return Err(Error::Limit(SLICE_LIMIT));
                     }
                 }
+            }
+            Ok(Observed::Reorder) => {
+                return Err(Error::Changed("article order changed during repair"));
             }
             Ok(Observed::Other) => {}
             Err(Error::Unavailable(message)) => reason = message,
@@ -1518,9 +1560,20 @@ async fn observe(
     metadata: Option<&infinidysk_core::FileMeta>,
     mut early: Option<&mut Early<'_>>,
     budget: &mut Budget,
+    reorder: bool,
 ) -> Result<Observed, Error> {
-    let mut slots = Slots::new(file, budget)?;
-    let stored_source = metadata::restore(metadata, &mut slots, sources, set_id, size, budget)?;
+    let mut slots = if reorder {
+        Slots::placed(client, file, budget).await?
+    } else {
+        Slots::new(file, budget)?
+    };
+    // A stored member can consist of just one shifted ID. Its old offset
+    // cannot override fresh placement. Prove reordered sources from their bytes.
+    let stored_source = if reorder {
+        None
+    } else {
+        metadata::restore(metadata, &mut slots, sources, set_id, size, budget)?
+    };
     let mut identity = Identity::new(sources, size, budget)?;
     if identity.checks_slices() {
         // Reserved before reads are admitted, so no body is fetched for a buffer that cannot fit.
@@ -1542,7 +1595,13 @@ async fn observe(
     let mut judged = (0, false);
     while at < slots.len() {
         let end = (at + width).min(slots.len());
-        let ids = (at..end).filter_map(|i| slots.id(i)).collect::<Vec<_>>();
+        let ids = (at..end)
+            .filter_map(|i| {
+                slots
+                    .id(i)
+                    .map(|id| (id, if reorder { slots.expect(i) } else { None }))
+            })
+            .collect::<Vec<_>>();
         let results = budget.bodies(client, &ids).await?;
         let mut results = results.into_iter();
         for i in at..end {
@@ -1554,6 +1613,20 @@ async fn observe(
             }
             match results.next().expect("one result per requested article") {
                 Ok(body) => {
+                    if !length_checked
+                        && !sources.iter().any(|source| source.length == body.file_size)
+                    {
+                        return Ok(Observed::Other);
+                    }
+                    length_checked = true;
+                    if !reorder
+                        && (body.part.is_some_and(|part| part as usize != i + 1)
+                            || body
+                                .total
+                                .is_some_and(|total| (total as usize) < slots.len()))
+                    {
+                        return Ok(Observed::Reorder);
+                    }
                     if let Err(error) = slots.observe(i, &body, budget) {
                         // This posting cannot give its proven source a layout. The rest
                         // of the batch is still held, so a probe needs its own allowance.
@@ -1566,13 +1639,6 @@ async fn observe(
                             return Ok(Observed::Stop(error));
                         }
                         return Err(error);
-                    }
-                    // Slots holds every later body to this length.
-                    if !length_checked {
-                        if !sources.iter().any(|source| source.length == body.file_size) {
-                            return Ok(Observed::Other);
-                        }
-                        length_checked = true;
                     }
                     identity.feed(&body, budget)?;
                     if body.offset != offset {
@@ -1613,6 +1679,9 @@ async fn observe(
                     }
                     offset = body.offset + body.data.len() as u64;
                 }
+                Err(Error::Source(infinidysk_nntp::Error::Placement(_))) => {
+                    return Err(Error::Changed("article layout changed"));
+                }
                 Err(Error::Source(infinidysk_nntp::Error::NotFound)) => {
                     slots.damage(i, Damage::Missing);
                     intact = false;
@@ -1622,8 +1691,7 @@ async fn observe(
                 Err(Error::Source(
                     infinidysk_nntp::Error::Yenc(_)
                     | infinidysk_nntp::Error::CrcMismatch { .. }
-                    | infinidysk_nntp::Error::TooLarge
-                    | infinidysk_nntp::Error::Placement(_),
+                    | infinidysk_nntp::Error::TooLarge,
                 )) => {
                     slots.damage(i, Damage::Corrupt);
                     intact = false;
@@ -1763,7 +1831,10 @@ mod tests {
             legacy_ids: std::collections::BTreeSet::new(),
             legacy_bytes: 0,
         };
-        let reads = budget.bodies(&Client::new([]), &ids).await.unwrap();
+        let reads = budget
+            .bodies(&Client::new([]), &ids.map(|id| (id, None)))
+            .await
+            .unwrap();
         assert!(reads.iter().all(Result::is_ok), "{reads:?}");
         assert_eq!(budget.limits.memory_bytes, 0);
         assert_eq!(budget.legacy_ids.len(), 2);
