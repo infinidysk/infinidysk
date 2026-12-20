@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
-use infinidysk_core::{FileMeta, ItemId, media};
+use infinidysk_core::{BlobId, FileMeta, ItemId, media};
 use infinidysk_db::{Db, Handoff};
 use infinidysk_queue::{HandoffJob, HandoffWriter, Written};
 use infinidysk_vfs::Vfs;
@@ -163,7 +163,7 @@ impl Writer {
                 let url = c.strm_url(file.item, ext);
                 (dir.join(strm), url.into_bytes(), None)
             } else if is_subtitle(name) {
-                match self.read(file.meta).await {
+                match self.read(file.meta, job.repair_source).await {
                     Ok(bytes) => {
                         let size = bytes.len() as u64;
                         (dir.join(name), bytes, Some(size))
@@ -227,12 +227,19 @@ impl Writer {
     }
 
     /// A subtitle's bytes, up to [`MAX_SUBTITLE_BYTES`].
-    async fn read(&self, meta: &FileMeta) -> Result<Vec<u8>, String> {
+    async fn read(
+        &self,
+        meta: &FileMeta,
+        source: Option<(BlobId, i64)>,
+    ) -> Result<Vec<u8>, String> {
         let size = meta.size();
         if size > MAX_SUBTITLE_BYTES {
             return Err(format!("larger than {MAX_SUBTITLE_BYTES} bytes"));
         }
-        let mut reader = self.vfs.open_meta(meta).map_err(|e| e.to_string())?;
+        let mut reader = self
+            .vfs
+            .open_meta_with_source(meta, source)
+            .map_err(|e| e.to_string())?;
         reader.set_end(size);
         let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or_default());
         reader
@@ -574,6 +581,9 @@ mod tests {
 
     #[tokio::test]
     async fn writes_strms_and_subtitles_then_removes_what_no_arr_took() {
+        use infinidysk_core::Par2Proof;
+        use infinidysk_nntp::{RepairKey, Workload};
+
         let subtitle = b"1\n00:00:01,000 --> 00:00:02,000\nhello\n".repeat(500);
         let articles = post("s", "a.en.srt", &subtitle, 4096);
         let server = LoopbackServer::start(articles.clone()).await.unwrap();
@@ -607,7 +617,7 @@ mod tests {
         .unwrap();
         let vfs = Arc::new(Vfs::new(
             db.clone(),
-            client,
+            Arc::clone(&client),
             Budget::new(1 << 20),
             0,
             "/mnt",
@@ -644,6 +654,7 @@ mod tests {
         let ids = [ItemId::new(), ItemId::new(), ItemId::new()];
         let job = || HandoffJob {
             job: JobId::new(),
+            repair_source: None,
             category: "tv",
             folder: "job",
             kinds: &[media::Kind::Video],
@@ -673,6 +684,48 @@ mod tests {
         writer.discard(&written);
         assert!(!root.exists(), "the emptied job folder goes");
         assert!(dir.join("tv").is_dir(), "the category folder stays");
+
+        // A repaired first article has no ID. Only the queued NZB and its
+        // generation can supply it before the new item has been published.
+        let source = (BlobId::new(), 7);
+        let first = client
+            .body(&articles[0].message_id, Workload::Queue, None)
+            .await
+            .unwrap();
+        client.set_repairs(Box::new(move |key| {
+            let RepairKey::Omitted(k) = key else {
+                return None;
+            };
+            if (k.nzb, k.generation) != source || k.range.start != 0 {
+                return None;
+            }
+            let body = first.clone();
+            Some(Box::pin(async move { Ok(Some(body)) }))
+        }));
+        let mut repaired = sub_meta.clone();
+        let FileMeta::Nzb(file) = &mut repaired else {
+            unreachable!()
+        };
+        file.segments.items[0].id.clear();
+        file.segments.sizes_trusted = true;
+        file.proof = Some(Par2Proof {
+            set_id: Some([1; 16]),
+            file_id: [2; 16],
+            file_length: subtitle.len() as u64,
+            slice_size: 4096,
+            slice_md5: vec![],
+            slice_crc32: vec![],
+            file_md5: [3; 16],
+            md5_16k: [4; 16],
+        });
+        let stale = (source.0, source.1 - 1);
+        assert!(writer.read(&repaired, Some(stale)).await.is_err());
+        let mut retry = job();
+        retry.repair_source = Some(source);
+        retry.files[1].meta = &repaired;
+        let written = writer.hand_off(retry).await.unwrap();
+        assert_eq!(fs::read(root.join("s1/a.en.srt")).unwrap(), subtitle);
+        writer.discard(&written);
 
         // Only what still holds what we wrote goes; the job behind these rows is gone.
         let written = writer.hand_off(job()).await.unwrap();
@@ -786,6 +839,7 @@ mod tests {
         let written = writer
             .hand_off(HandoffJob {
                 job: JobId::new(),
+                repair_source: None,
                 category: "tv",
                 folder: "job",
                 kinds: &[media::Kind::Video],

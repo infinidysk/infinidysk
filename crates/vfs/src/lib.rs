@@ -1192,7 +1192,26 @@ impl Vfs {
 
     /// Like [`open_analysis`](Self::open_analysis), but uncached, for a file not stored yet.
     pub fn open_meta(&self, meta: &FileMeta) -> Result<Reader, Error> {
-        Ok(Reader::new(meta, None, &self.client, &self.budget, None, 0, None, None)?.into_strict())
+        self.open_meta_with_source(meta, None)
+    }
+
+    /// Open an unpublished file with the NZB generation that verified its omitted articles.
+    pub fn open_meta_with_source(
+        &self,
+        meta: &FileMeta,
+        source: Option<(BlobId, i64)>,
+    ) -> Result<Reader, Error> {
+        Ok(Reader::new(
+            meta,
+            source,
+            &self.client,
+            &self.budget,
+            None,
+            0,
+            None,
+            None,
+        )?
+        .into_strict())
     }
 }
 
