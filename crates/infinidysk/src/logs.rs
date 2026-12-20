@@ -8,7 +8,7 @@ use std::io::{self, BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -189,8 +189,9 @@ struct Sink {
     dropped: ErrorCounter,
     /// The dropped-line count the last notice gave.
     noticed: AtomicUsize,
-    /// No notice before this moment, in ms since `opened`.
-    notice_after: AtomicU64,
+    /// No notice before this moment, in ms since `opened`. The thread that holds it is the
+    /// one that gives the next notice.
+    notice_after: Mutex<u64>,
     /// The start of the monotonic clock `notice_after` counts on.
     opened: Instant,
 }
@@ -257,7 +258,7 @@ impl Sink {
             dropped: sender.error_counter(),
             queue: RwLock::new(Some((guard, sender))),
             noticed: AtomicUsize::new(0),
-            notice_after: AtomicU64::new(0),
+            notice_after: Mutex::new(0),
             opened: Instant::now(),
         }))
     }
@@ -291,14 +292,15 @@ impl Sink {
     /// still writes: direct writes share the file with it (every line whole, the order by
     /// `time`; a direct write waits for the write the writer thread is in), and the lines it
     /// has not written when the process ends are lost. When the 100 ms wait runs out (a full
-    /// queue and one write over 100 ms), upstream also prints one raw line to stdout. Upgrade
-    /// path: our own channel with a flush acknowledgement.
+    /// queue and one write over 100 ms), upstream also prints one raw line to stdout, whatever
+    /// the log filter is, and `close` waits for that print when stdout blocks. Upgrade path:
+    /// our own channel with a flush acknowledgement.
     fn close(&self) {
         let mut queue = self.queue.write().unwrap_or_else(PoisonError::into_inner);
         if let Some((guard, sender)) = queue.take() {
             // Upstream prints that line with `println!`, which panics when stdout is closed.
             // The panic must not end a stop or a restart, or abort an unwind. The panic hook
-            // still prints its one line to stderr.
+            // still prints the panic to stderr, with a backtrace when `RUST_BACKTRACE` is set.
             let _ = catch_unwind(AssertUnwindSafe(|| drop(guard)));
             drop(sender);
         }
@@ -321,27 +323,18 @@ impl Sink {
         if self.dropped.dropped_lines() <= self.noticed.load(Ordering::Relaxed) {
             return None;
         }
-        let now = u64::try_from(self.opened.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let after = self.notice_after.load(Ordering::Relaxed);
-        if now < after
-            || self
-                .notice_after
-                .compare_exchange(
-                    after,
-                    now.saturating_add(NOTICE_MS),
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                )
-                .is_err()
-        {
-            return None;
-        }
-        // Read once the interval is claimed: a thread held before the claim for longer than
-        // the interval would give an old count. The counts in the notices only go up.
+        // One thread at a time, and none waits: the thread that holds the lock gives the
+        // notice. The count and the clock are read under the lock, so a thread that was held
+        // gives no old count, and the interval moves only when a notice goes out.
+        let mut after = self.notice_after.try_lock().ok()?;
         let dropped = self.dropped.dropped_lines();
-        if self.noticed.fetch_max(dropped, Ordering::Relaxed) >= dropped {
+        let now = u64::try_from(self.opened.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if now < *after || dropped <= self.noticed.load(Ordering::Relaxed) {
             return None;
         }
+        *after = now.saturating_add(NOTICE_MS);
+        self.noticed.store(dropped, Ordering::Relaxed);
+        drop(after);
         Some(Entry {
             time: now_ms(),
             level: Level::Warn,
