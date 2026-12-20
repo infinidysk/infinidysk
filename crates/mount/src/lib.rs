@@ -1144,7 +1144,7 @@ fn full_name(comm: &str, cmdline: Option<&str>) -> String {
     cmdline
         .and_then(|cmdline| cmdline.split('\0').next())
         .and_then(|argv0| argv0.rsplit('/').next())
-        .filter(|name| name.len() > prefix.len() && name.starts_with(prefix))
+        .filter(|name| !prefix.is_empty() && name.len() > prefix.len() && name.starts_with(prefix))
         .map_or_else(|| comm.trim_end().to_owned(), str::to_owned)
 }
 
@@ -2555,6 +2555,15 @@ mod tests {
         assert_eq!(
             full_name("worker-process-", Some("/bin/worker-process-\0")),
             "worker-process-"
+        );
+
+        let status = format!("Name:\t{}\nTgid:\t7\n", " ".repeat(COMM_MAX));
+        let (comm, _) = parse_status(&status).unwrap();
+        assert_eq!(comm.len(), COMM_MAX);
+        assert_eq!(
+            full_name(&comm, Some("/usr/bin/unrelated\0")),
+            "",
+            "an empty prefix cannot identify the app"
         );
     }
 
