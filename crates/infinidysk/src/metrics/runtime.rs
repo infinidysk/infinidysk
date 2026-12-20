@@ -27,28 +27,30 @@ const LAG_BUCKETS: usize = 14;
 const OVERLOAD_LAG_MS: u64 = 1000;
 const OVERLOAD_WARN_EVERY: Duration = Duration::from_mins(15);
 
-const NOTES: &str = "Load of the primary Tokio runtime, one sample per 2 s. The release build \
-    runs it on one thread (workers is 1); NNTP shards on their own threads are other \
+const NOTES: &str = "Load of the primary Tokio runtime, one sample per 2 s. The release \
+    build runs it on one thread (workers is 1); NNTP shards on their own threads are other \
     runtimes and are not counted. workers_busy_percent is the mean share of the interval \
     the worker threads spent running tasks, busiest_worker_percent the highest one (the \
     same number with one worker); null on the first sample or when the worker count \
     changed. Tokio publishes busy time when a worker parks or every 61 scheduler ticks, so \
     a value can come late and read over 100; values are not clamped. A busy share near 100 \
-    with a low lag points to a thread full of short polls. global_queue_depth counts ready \
-    tasks that another thread woke or spawned (the blocking pool, NNTP shards); the queue \
-    of tasks woken on a worker itself cannot be read. scheduler_lag_max_ms is how late a \
-    250 ms timer task ran at most since the previous sample; under about 2 ms is timer \
-    granularity. It is null when that task did not run at all since the previous sample: \
-    at start, or when two samples are under 250 ms apart. It reads high when a task blocks the runtime \
-    thread in a long poll, when many ready tasks run ahead of the timer task, or when the \
-    process is short of CPU (host load, cgroup throttling, a paused container, memory \
-    reclaim or swap). With one thread the timer task queues behind the other ready tasks, \
-    so the lag is close to what a task woken on that thread waits; a task woken from \
-    another thread can wait longer. The sampler waits too and then lets the late timer \
-    task run first, so the first sample after a stall comes late, covers a longer interval \
-    and holds the lag of that stall. With several workers a free worker runs the timer \
-    task first, so the lag can read low while another worker is blocked, and the lag of a \
-    stall can land one sample late.";
+    with a low lag is a thread that is full but still ran the timer task on time. \
+    global_queue_depth counts ready tasks that another thread woke or spawned (the \
+    blocking pool, NNTP shards); the queue of tasks woken on a worker itself cannot be \
+    read. scheduler_lag_max_ms is how late a 250 ms timer task ran at most since the \
+    previous sample; under about 2 ms is timer granularity. It is null when that task did \
+    not run at all since the previous sample: at start, or when two samples are under 250 \
+    ms apart. It reads high when a task blocks the runtime thread in a long poll, when \
+    many ready tasks run ahead of the timer task, or when the process is short of CPU \
+    (host load, cgroup throttling, a paused container, memory reclaim or swap). With one \
+    thread the timer task queues behind the other ready tasks, so the lag is close to what \
+    a task woken on that thread waits; a task woken from another thread can wait longer. \
+    The sampler waits too: when a stall runs past the time of a sample, that sample comes \
+    late and covers a longer interval. The sampler lets a late timer task run first, so \
+    that sample holds the lag of the stall; in rare timing the lag lands one sample later. \
+    With several workers a free worker runs the timer task first, so the lag can read low \
+    while another worker is blocked, and the lag of a stall lands one sample later more \
+    often.";
 
 /// The scheduler-lag probe: how late a task woken by a timer runs.
 #[derive(Default)]
@@ -468,14 +470,21 @@ mod tests {
                 async move { probe.run(cancel).await }
             });
             assert!(probed(&probe, 0).await);
-            probe.take_max();
-            let (seen, before) = (probe.count(), read().unwrap());
+            // The baseline is taken inside the blocking task, so no probe runs between
+            // it and the block. The probe is due at most 250 ms after it and cannot run
+            // before 600 ms.
+            let (seen, before) = tokio::spawn({
+                let probe = Arc::clone(&probe);
+                async move {
+                    probe.take_max();
+                    let baseline = (probe.count(), read().unwrap());
+                    std::thread::sleep(Duration::from_millis(600));
+                    baseline
+                }
+            })
+            .await
+            .unwrap();
             assert_eq!(before.workers, 1);
-
-            // The probe is due at most 250 ms after this and cannot run before 600 ms.
-            tokio::spawn(async { std::thread::sleep(Duration::from_millis(600)) })
-                .await
-                .unwrap();
             assert!(probed(&probe, seen).await);
             let lag = probe.take_max();
             assert!(lag >= Some(Duration::from_millis(300)), "{lag:?}");

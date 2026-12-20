@@ -1247,8 +1247,14 @@ impl Metrics {
             // After a stall the timers of this task and of the probe fire in one turn, and
             // this task can be first in the queue. The yield lets Tokio publish busy time
             // and run the probe first, so this sample holds the lag and the busy time of
-            // that stall. That is certain on one thread only.
+            // that stall. A stall can also start while this task waits to run again; then
+            // it yields once more. Not certain: a stall in that second wait, or a runtime
+            // with several workers, can still put the lag in the next sample.
+            let yielded = Instant::now();
             tokio::task::yield_now().await;
+            if yielded.elapsed() >= runtime::PROBE_EVERY {
+                tokio::task::yield_now().await;
+            }
             if let Some(sampled_at) = self.sample(idle_trim.as_mut()) {
                 match idle_trim::release(
                     sampled_at,
