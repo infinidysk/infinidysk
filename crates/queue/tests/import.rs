@@ -1877,6 +1877,89 @@ async fn an_nzb_in_order_imports_with_the_first_and_last_article_and_the_sample(
 }
 
 #[tokio::test]
+async fn offset_verification_finds_reposts_hidden_by_an_identical_nzb() {
+    let (data, parts) = distinct_parts(1025, 5);
+    let xml = nzb(&[("Clip.mkv", &parts, data.len(), 1000)]);
+    // Only the bodies differ. Every message ID is distinct and answers STAT.
+    for (order, complete) in [
+        ([1, 2, 3, 4, 5], true),
+        ([1, 4, 2, 3, 5], true),
+        ([1, 5, 2, 4, 5], false),
+        ([1, 2, 4, 2, 5], false),
+        ([1, 5, 2, 5, 5], false),
+    ] {
+        let mut posted = parts.clone();
+        for (article, part) in posted.iter_mut().zip(order) {
+            article.wire.clone_from(&parts[part - 1].wire);
+        }
+        let server = LoopbackServer::start(posted).await.unwrap();
+        let (queue, client) =
+            queue_budgeted(&[&server], std::path::Path::new(":memory:"), 5, 32).await;
+        let cached = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&cached);
+        client.set_sink(Box::new(move |id, _, _, _| {
+            sink.lock().unwrap().push(id.to_owned());
+        }));
+        queue.update_rules(|rules| rules.verify_article_offsets = true);
+        let history = run(&queue, queue.db(), &xml).await;
+        // Only the ordinary head and tail reads warm the playback cache.
+        assert_eq!(
+            *cached.lock().unwrap(),
+            [parts[0].message_id.clone(), parts[4].message_id.clone()]
+        );
+        if complete {
+            assert_eq!(history.status, JobStatus::Completed, "{order:?}");
+            assert_eq!(server.body_commands(), parts.len());
+            assert_eq!(
+                server.total_wire_bytes(),
+                parts.iter().map(|a| a.wire.len()).sum::<usize>()
+            );
+            assert_eq!(server.stat_commands(), parts.len());
+            let (read, faults) = read_clip(&server, queue.db()).await;
+            assert!(faults.is_empty(), "{order:?}: {faults:?}");
+            assert!(read == data, "{order:?}");
+        } else {
+            assert_eq!(history.status, JobStatus::Failed, "{order:?}");
+            assert!(
+                history
+                    .fail_message
+                    .unwrap()
+                    .contains("the NZB lacks segments")
+            );
+            assert!(meta(queue.db(), "/content/tv/job/job.mkv").await.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn offset_verification_keeps_a_swap_while_replacing_a_short_copy() {
+    use tokio::io::AsyncReadExt as _;
+
+    let (data, parts) = distinct_parts(1025, 5);
+    let xml = nzb(&[("Clip.mkv", &parts, data.len(), 1000)]);
+    let mut shifted = parts.clone();
+    shifted[1].wire.clone_from(&parts[2].wire);
+    shifted[2].wire.clone_from(&parts[1].wire);
+    // Only the backup has a full part 4. Taking its part 2 as well would
+    // lose the only copy of part 3, which the first provider serves there.
+    shifted[3] = placed(&parts[3].message_id, 4, 5, 5000, 3000, &data[3000..3500]);
+    let mut backup = parts.clone();
+    backup[2].wire.clone_from(&parts[1].wire);
+    let first = LoopbackServer::start(shifted).await.unwrap();
+    let second = LoopbackServer::start(backup).await.unwrap();
+    let servers = [&first, &second];
+    let queue = queue_on(&servers).await;
+    queue.update_rules(|rules| rules.verify_article_offsets = true);
+    let history = run(&queue, queue.db(), &xml).await;
+    assert_eq!(history.status, JobStatus::Completed);
+    let vfs = vfs_over(&servers, queue.db());
+    let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
+    let mut read = Vec::new();
+    reader.read_to_end(&mut read).await.unwrap();
+    assert!(read == data);
+}
+
+#[tokio::test]
 async fn a_metadata_read_can_disprove_a_uniform_layout() {
     // The prefix prompts a PAR2 probe, but contains no valid packet.
     let mut data = vec![0; 5000];

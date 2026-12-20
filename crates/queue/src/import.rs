@@ -92,6 +92,8 @@ fn checks(segments: usize, media: usize, percent: u8) -> usize {
 pub struct Rules {
     /// Share of segments the existence sample probes.
     pub check_percent: u8,
+    /// Verify decoded offsets even when the first and last articles fit.
+    pub verify_article_offsets: bool,
     /// Extra filename globs to drop.
     pub blocklist: Vec<String>,
     /// Media kinds the Arrs owning each lowercased category import.
@@ -102,6 +104,7 @@ impl Default for Rules {
     fn default() -> Self {
         Self {
             check_percent: media::SAMPLE_PERCENT,
+            verify_article_offsets: false,
             blocklist: Vec::new(),
             owners: HashMap::new(),
         }
@@ -505,6 +508,8 @@ struct Job {
     source: Option<(BlobId, i64)>,
     /// A PAR2 repair may follow; an inner NZB has one but no `source`.
     repair: bool,
+    /// Full offset verification applies to imports only. Dry runs keep their own budget.
+    verify_article_offsets: bool,
     requests: Semaphore,
     progress: Arc<Progress>,
     /// Extra filename globs to drop.
@@ -725,6 +730,7 @@ fn job(
         client: Arc::clone(client),
         source,
         repair,
+        verify_article_offsets: rules.verify_article_offsets && inspection.is_none(),
         requests: Semaphore::new(CONCURRENCY),
         progress,
         blocklist: rules.blocklist.clone(),
@@ -770,7 +776,17 @@ async fn plan(
         .iter()
         .filter(|f| names::classify(f.name()) != Kind::Par2)
         .collect();
-    let rest = data.iter().filter(|f| f.segments.len() > 1).count()
+    let layout_requests = |segments: usize| {
+        if job.verify_article_offsets {
+            segments.saturating_sub(1)
+        } else {
+            usize::from(segments > 1)
+        }
+    };
+    let rest = data
+        .iter()
+        .map(|f| layout_requests(f.segments.len()))
+        .sum::<usize>()
         + checks(
             data.iter().map(|f| f.segments.len()).sum(),
             data.iter()
@@ -1009,7 +1025,11 @@ async fn plan(
     let downstream = checks(wanted_segments, wanted_media, percent);
     job.step(
         Step::Layouts,
-        wanted.iter().filter(|&&i| inputs[i].ids.len() > 1).count() + downstream,
+        wanted
+            .iter()
+            .map(|&i| layout_requests(inputs[i].ids.len()))
+            .sum::<usize>()
+            + downstream,
     );
     let remeasure = job.bodies().remeasure.clone();
     let layouts = join_all(wanted.iter().map(|&i| {

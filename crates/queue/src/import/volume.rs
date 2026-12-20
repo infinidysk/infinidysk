@@ -227,13 +227,20 @@ impl Volume {
                 .entries
                 .get(&segment.id)
                 .is_some_and(|held| held.offset == at && held.data().is_some());
+        let expect = begin.map(|offset| {
+            if job.verify_article_offsets && trusted {
+                Expect::exact(offset, segment.size)
+            } else {
+                Expect::at(offset)
+            }
+        });
         let data = if job.inspected() && !cached && !segment.id.is_empty() {
             fetch(job, &segment.id, begin)
                 .await?
                 .ok_or_else(|| missing(&self.name))?
                 .data
         } else {
-            job.read(segment, begin.map(Expect::at), proof)
+            job.read(segment, expect, proof)
                 .await
                 .map_err(|error| match error {
                     infinidysk_nntp::Error::NotFound => {
