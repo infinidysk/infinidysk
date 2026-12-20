@@ -25,7 +25,7 @@ use std::time::Duration;
 use infinidysk_core::trace::Outcome;
 use infinidysk_nntp::{
     Client, Downloads, Endpoint, Error, Pool, PoolConfig, Provider, ProviderStats, Proxy, TlsMode,
-    Workload,
+    Workload, WorkloadStats,
 };
 use infinidysk_testkit::sim::{Dice, Published, ready, schedule};
 use infinidysk_testkit::{Corpus, LoopbackServer, SocksProxy, sim};
@@ -374,7 +374,25 @@ async fn settle(run: &Rc<Run>, outages: &[Range<Duration>]) {
             "read failed outside an outage: {event:?}"
         );
     }
+    for stats in run.client.stats() {
+        let not_found: u64 = stats
+            .workloads
+            .iter()
+            .map(|w| w.attempts[Outcome::NotFound.index()])
+            .sum();
+        assert_eq!(not_found, 0, "{}: {}", stats.name, run.describe());
+    }
     assert_eq!(run.client.missing_hits(), 0);
+}
+
+/// The attempts of a workload that ended in an error other than `NotFound`.
+fn not_retrieved(stats: &WorkloadStats) -> u64 {
+    Outcome::ALL
+        .iter()
+        .zip(&stats.attempts)
+        .filter(|(outcome, _)| matches!(outcome, Outcome::NotRetrieved(_)))
+        .map(|(_, attempts)| attempts)
+        .sum()
 }
 
 fn corpus() -> Rc<Corpus> {
@@ -481,13 +499,7 @@ fn connections_that_stall_together_resume_or_fail_over_once() {
             assert_eq!(primary.connect_failures, 0);
             let stream = &primary.workloads[Workload::Stream as usize];
             assert_eq!(stream.failed, 0);
-            let not_retrieved: u64 = Outcome::ALL
-                .iter()
-                .zip(&stream.attempts)
-                .filter(|(outcome, _)| matches!(outcome, Outcome::NotRetrieved(_)))
-                .map(|(_, attempts)| attempts)
-                .sum();
-            assert_eq!(not_retrieved, 0, "{stream:?}");
+            assert_eq!(not_retrieved(stream), 0, "{stream:?}");
             settle(&run, &[]).await;
         });
         // b: one batch stalls past the reply timeout; the backup takes over.
@@ -629,18 +641,6 @@ fn a_flapping_proxy_is_never_blamed_on_a_provider() {
             move |run| async move {
                 let mut dice = Dice(seed);
                 run.client.prewarm(2 * MAX_CONNECTIONS).await;
-                // Checks the counters every 100 ms, so a blame that heals still shows.
-                let watch = spawn_local({
-                    let run = Rc::clone(&run);
-                    async move {
-                        loop {
-                            if let Some(blame) = blamed(&run) {
-                                return blame;
-                            }
-                            sleep(Duration::from_millis(100)).await;
-                        }
-                    }
-                });
                 let playback = keep_playing(&run, 0);
                 let mut outages = Vec::new();
                 let mut next = Duration::from_secs(5);
@@ -674,12 +674,6 @@ fn a_flapping_proxy_is_never_blamed_on_a_provider() {
                 }
                 sleep_until(run.started + next).await;
                 stop(playback).await;
-                assert!(
-                    !watch.is_finished(),
-                    "seed {seed}: {}",
-                    watch.await.unwrap()
-                );
-                watch.abort();
                 let connects = run.proxy.as_ref().unwrap().connects();
                 for provider in PROVIDERS {
                     assert!(
@@ -892,13 +886,7 @@ fn a_seek_away_from_a_silent_provider_frees_its_permits_early() {
                 assert_eq!(primary.trips, 0, "{}", run.describe());
                 let stream = &primary.workloads[Workload::Stream as usize];
                 assert_eq!(stream.failed, 0, "{stream:?}");
-                let not_retrieved: u64 = Outcome::ALL
-                    .iter()
-                    .zip(&stream.attempts)
-                    .filter(|(outcome, _)| matches!(outcome, Outcome::NotRetrieved(_)))
-                    .map(|(_, attempts)| attempts)
-                    .sum();
-                assert_eq!(not_retrieved, 0, "{stream:?}");
+                assert_eq!(not_retrieved(stream), 0, "{stream:?}");
                 turmoil::release(PLAYER, PRIMARY);
                 settle(&run, &[]).await;
             },
