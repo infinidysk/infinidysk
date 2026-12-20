@@ -77,12 +77,13 @@ pub(super) enum Probe {
     Present,
     Missing,
     Corrupt,
+    Misplaced,
     Inconclusive(NntpError),
 }
 
 impl Probe {
     const fn damaged(&self) -> bool {
-        matches!(self, Self::Missing | Self::Corrupt)
+        matches!(self, Self::Missing | Self::Corrupt | Self::Misplaced)
     }
 }
 
@@ -95,6 +96,18 @@ pub async fn run(
     name: &str,
     opts: &Options,
 ) -> (Outcome, bool, Option<Vec<u8>>) {
+    let (outcome, changed, head, _) = check_placement(articles, meta, name, opts).await;
+    (outcome, changed, head)
+}
+
+/// Playback reports flat indices. Re-read them here against the current generation
+/// before asking PAR2 to verify a conflict in a trusted layout.
+pub(super) async fn check_placement(
+    articles: &dyn Articles,
+    meta: &mut FileMeta,
+    name: &str,
+    opts: &Options,
+) -> (Outcome, bool, Option<Vec<u8>>, bool) {
     let (segments, old_missing, old_corrupt) = flatten(meta);
     let n = segments.len();
     let sample = media::sample(n, opts.percent);
@@ -140,7 +153,10 @@ pub async fn run(
             .collect()
     };
     let missing = keep(&old_missing, |p| matches!(p, Probe::Missing));
-    let corrupt = keep(&old_corrupt, |p| matches!(p, Probe::Corrupt));
+    let misplaced = results.values().any(|p| matches!(p, Probe::Misplaced));
+    let corrupt = keep(&old_corrupt, |p| {
+        matches!(p, Probe::Corrupt | Probe::Misplaced)
+    });
     let changed = missing != old_missing || corrupt != old_corrupt;
     let damaged: Vec<usize> = results
         .iter()
@@ -164,7 +180,7 @@ pub async fn run(
     } else {
         Outcome::Healthy
     };
-    (outcome, changed, head)
+    (outcome, changed, head, misplaced)
 }
 
 /// Adds flat `missing`/`corrupt` indices to `meta`'s sets; `true` when they changed.
@@ -278,6 +294,11 @@ pub(super) async fn fetch(
         Ok(data) if trusted && data.len() != segment.size as usize => Probe::Corrupt,
         Ok(data) => return (Probe::Present, Some(data)),
         Err(NntpError::NotFound) => Probe::Missing,
+        Err(NntpError::Placement(p))
+            if trusted && p.agree && expect.is_some_and(|e| e.offset != p.offset) =>
+        {
+            Probe::Misplaced
+        }
         Err(
             NntpError::CrcMismatch { .. }
             | NntpError::Yenc(_)
@@ -415,6 +436,15 @@ mod tests {
         let expect = Some(Expect::exact(0, 1000));
         let (probe, _) = fetch(&Misplaced, &segment, expect, true, None).await;
         assert!(matches!(probe, Probe::Corrupt));
+        let (probe, _) = fetch(
+            &Misplaced,
+            &segment,
+            Some(Expect::exact(1000, 1000)),
+            true,
+            None,
+        )
+        .await;
+        assert!(matches!(probe, Probe::Misplaced));
         // Playback serves the provider's copy of an untrusted layout, so the check does.
         let (probe, data) = fetch(&Misplaced, &segment, expect, false, None).await;
         assert!(matches!(probe, Probe::Present));

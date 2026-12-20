@@ -4793,3 +4793,40 @@ async fn the_action_observer_ignores_requests_that_restart_a_file() {
     );
     assert!(signals.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a_playback_report_of_a_shifted_run_queues_one_repair_during_confirmation() {
+    let mut data = vec![1; 5 * ARTICLE];
+    data[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
+    let mut parts = post("repost", "a.mkv", &data, ARTICLE);
+    let mut extra = parts[4].clone();
+    extra.message_id = "extra@test".to_owned();
+    parts.remove(2);
+    parts.insert(1, extra);
+    let server = LoopbackServer::start(parts.clone()).await.unwrap();
+    let (db, item, _) = import(&server, &parts, data.len()).await;
+    let (calls, arr) = fake_sonarr().await;
+    let (_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings).unwrap();
+    let owner = infinidysk_db::repair::Owner::Item(item.id);
+    health.report(item.id, &[], &[1, 2]).await.unwrap();
+    assert!(health.step().await.unwrap());
+    assert!(db.par2_result(owner, false).await.unwrap().is_none());
+    assert_eq!(
+        db.health(item.id).await.unwrap().unwrap().1.state,
+        HealthState::Suspect
+    );
+
+    let health = health.with_par2();
+    let mut job = None;
+    for _ in 0..2 {
+        health.report(item.id, &[], &[1, 2]).await.unwrap();
+        assert!(health.step().await.unwrap());
+        let (_, status) = db.health(item.id).await.unwrap().unwrap();
+        assert_eq!(status.state, HealthState::Suspect);
+        let repair = db.par2_result(owner, false).await.unwrap().unwrap();
+        assert_eq!(repair.state, 0);
+        assert_eq!(*job.get_or_insert(repair.id), repair.id);
+    }
+    assert!(calls.0.lock().unwrap().is_empty());
+}

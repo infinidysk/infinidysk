@@ -383,7 +383,7 @@ impl Health {
                         None => break,
                         Some(Ok(Probe::Present)) => {}
                         Some(Ok(Probe::Missing)) => missing += 1,
-                        Some(Ok(Probe::Corrupt)) => corrupt += 1,
+                        Some(Ok(Probe::Corrupt | Probe::Misplaced)) => corrupt += 1,
                         Some(Ok(Probe::Inconclusive(error))) => return Availability::Source(error),
                         Some(Err(reason)) => return Availability::Unavailable(reason),
                     }
