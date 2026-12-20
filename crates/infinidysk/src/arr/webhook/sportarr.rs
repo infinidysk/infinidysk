@@ -310,7 +310,7 @@ async fn sportarr_imports_follow_links_without_releasing_items() {
             .await
             .is_ok()
     );
-    assert!(db.owner_instances(absent.id).await.unwrap().is_empty());
+    assert_eq!(db.owner_instances(absent.id).await.unwrap().len(), 0);
     assert!(db.item(absent.id).await.unwrap().is_some());
     deliver(&discovery, &second, absent_job).await;
     assert_eq!(
