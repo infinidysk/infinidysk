@@ -8,6 +8,8 @@ db.sqlite-shm
 db.sqlite-wal
 /ui/dist/
 /ui/node_modules/
+/ui/test-results/
+/ui/playwright-report/
 
 # Local scratch space (plans, notes, dumps); never committed.
 /scrap/
