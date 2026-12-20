@@ -73,7 +73,9 @@ async fn check_pair(
                         }
                     }
                     Some(_) => {}
-                    None if job.inspected() || ids[index].is_empty() => return Err(missing(name)),
+                    None if ids[index].is_empty() => return Err(missing(name)),
+                    // An inspection reports the miss itself, like an unavailable tail.
+                    None if job.inspected() => {}
                     None => {
                         job.bodies().unavailable_tails.insert(ids[index].clone());
                     }

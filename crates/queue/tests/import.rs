@@ -2018,6 +2018,10 @@ async fn a_missing_probe_that_only_a_blocked_member_uses_keeps_the_archive() {
     let (_server, queue) = setup(parts).await;
     let db = queue.db().clone();
     queue.update_rules(|r| r.blocklist = vec!["NOTES*".to_owned()]);
+    // An inspection keeps the archive too.
+    let report = inspect(&queue, &xml, None).await;
+    assert!(report.failure.is_none(), "{:?}", report.failure);
+    assert!(!report.files.is_empty());
     let history = run(&queue, &db, &xml).await;
     assert_eq!(
         history.status,
