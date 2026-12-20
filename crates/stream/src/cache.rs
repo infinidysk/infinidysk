@@ -289,7 +289,12 @@ impl Cache {
 impl Cache {
     pub fn new(memory_enabled: bool, memory_bytes: u64) -> Self {
         let options = OptionsBuilder::new()
-            .shards(4)
+            // Sequential playback fills the hot list with one-off reads. Leave
+            // half the budget for recent articles, including the next import.
+            // Two shards keep the per-shard hot limit large enough for the
+            // same article sizes as four shards with the default 97% target.
+            .shards(2)
+            .hot_allocation(0.5)
             .estimated_items_capacity(
                 usize::try_from(memory_bytes / TYPICAL_SEGMENT).unwrap_or(usize::MAX) + 16,
             )
@@ -826,6 +831,29 @@ mod tests {
                 announced: data.len() as u64,
             },
         }
+    }
+
+    #[test]
+    fn a_scan_leaves_room_for_the_next_import() {
+        let cache = Cache::new(true, 128_000_000);
+        let body = Entry {
+            data: Bytes::from(vec![0; 1_000_000]),
+            posted: Posted {
+                offset: 0,
+                announced: 1_000_000,
+            },
+        };
+        for i in 0..512 {
+            cache.remember(&format!("scan-{i}"), body.clone(), true);
+        }
+        // Even if they all land in the same shard, the recent articles must fit.
+        for i in 0..32 {
+            cache.remember(&format!("import-{i}"), body.clone(), false);
+        }
+        for i in 0..32 {
+            assert!(cache.has_memory_hit(&format!("import-{i}"), None));
+        }
+        assert!(cache.stats().memory_bytes <= 128_000_000);
     }
 
     #[test]
