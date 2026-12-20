@@ -10,5 +10,5 @@ mod socks;
 
 pub use corpus::{Article, Corpus, placed, post};
 pub use postgres::{FakePostgres, Login};
-pub use server::{Impairment, LoopbackServer, QuitReply, Refusal};
+pub use server::{Impairment, LoopbackServer, QuitReply, Refusal, self_signed_server_config_for};
 pub use socks::{SocksConfig, SocksProxy};
