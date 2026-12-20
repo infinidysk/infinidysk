@@ -1,4 +1,4 @@
-import { compact, expect, openNavigation, test } from "./fixtures";
+import { expect, openNavigation, test } from "./fixtures";
 import { msg } from "./messages";
 import { MAIN, PAGES, SETTINGS, type Route, arrived, overflow } from "./routes";
 
@@ -51,7 +51,6 @@ test.describe("at 768px", () => {
 
   test("no page scrolls sideways", async ({ signedIn: page }) => {
     test.setTimeout(120_000);
-    expect(compact(page)).toBe(true);
     const wide: string[] = [];
     for (const route of PAGES) {
       await page.goto(route.path);

@@ -20,5 +20,12 @@ export function msg(key: string, values: Record<string, unknown> = {}): string {
 
 /** A message a component shows through `<Trans>`, without its tags: "Type <code>x</code>" reads "Type x". */
 export function msgText(key: string, values: Record<string, unknown> = {}): string {
-  return msg(key, values).replace(/<\/?[a-z_]+ ?\/?>/g, "");
+  let text = msg(key, values);
+  let before: string;
+  // Again until nothing changes: taking a tag out of "<<b>b>" leaves a new one behind.
+  do {
+    before = text;
+    text = text.replace(/<\/?[a-z_]+ ?\/?>/g, "");
+  } while (text !== before);
+  return text;
 }

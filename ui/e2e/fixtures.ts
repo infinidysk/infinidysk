@@ -147,10 +147,12 @@ export async function openAccountMenu(page: Page, user = ADMIN.username): Promis
 /**
  * The page has its heading and no loading placeholder is left. The two attribute selectors
  * are the UI's own loading markers (`Loading` in `ui/src/ui.tsx`, `Skeleton`), not styling.
+ * Some panels load their own data after the page and say so in text only.
  */
 export async function settled(page: Page): Promise<void> {
   await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
   await expect(page.locator('[aria-busy="true"], [data-slot="skeleton"]')).toHaveCount(0);
+  await expect(page.getByText(msg("common.loading"), { exact: true })).toHaveCount(0);
 }
 
 /** Who the server says this browser is. */

@@ -29,7 +29,7 @@ test("signs in with the admin account and out again", async ({ page }) => {
 
 test("a wrong password is refused and the right one still works", async ({ page }) => {
   await page.goto("/");
-  await fillSignIn(page, "not-the-password");
+  await fillSignIn(page, "placeholder-wrong-password");
   const refused = page.waitForResponse((answer) => new URL(answer.url()).pathname === "/api/v1/auth/login");
   await signIn(page).click();
   expect((await refused).status()).toBe(401);

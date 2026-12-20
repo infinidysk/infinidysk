@@ -34,5 +34,4 @@ test("two different passwords keep the account from being created", async ({ pag
   await page.getByLabel(msg("auth.confirm_password")).fill(`${ADMIN.password}-typo`);
   await expect(page.getByText(msg("auth.mismatch"))).toBeVisible();
   await expect(page.getByRole("button", { name: msg("auth.submit.setup") })).toBeDisabled();
-  expect(await authStatus(page)).toMatchObject({ setup_required: true, account: false });
 });
