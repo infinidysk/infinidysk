@@ -776,7 +776,7 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 | Case | Presentation | Example |
 |---|---|---|
 | Nothing set up yet, and the user can act | `Empty`: dashed border, title, one-line description, and the action as an `outline` button so the header keeps the only primary | "No providers yet" · "Add a Usenet provider to start importing and streaming." · Add provider |
-| Nothing yet, and data arrives on its own (queue, health checks, logs, traces) | The same frame as the full view: table heads dimmed, one row with a title and when data will appear | "No health checks yet" · "Imported files are checked over time." |
+| Nothing yet, and data arrives on its own (queue, health checks, logs, traces) | The same frame as the full view: table heads at full strength (a dimmed head drops below 4.5:1), one row with a title and when data will appear | "No health checks yet" · "Imported files are checked over time." |
 | No results for a search or filter | The table stays; one row: "No results found", what was searched, and how to widen it (Clear filters). No hover on that row (`[&>td]:hover:bg-inherit`) | "No files match “…”" |
 | A deep link to something that no longer exists | A centered `Alert` (`max-w-md`): title, description, a button back to the parent | "Unable to find trace" · Back to System |
 
