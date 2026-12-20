@@ -414,6 +414,8 @@ struct Fetch {
     expect: Arc<Mutex<Option<Expect>>>,
     /// The reader has needed this fetch as its head.
     waited: bool,
+    /// A blocking refetch already replaced the scheduled primary.
+    refetched: bool,
     /// Bytes of a fetch the reader was already waiting on when it started, served
     /// before the whole article is in.
     partial: Option<Partial>,
@@ -1110,6 +1112,7 @@ impl SegmentReader {
                     started: Instant::now(),
                     expect,
                     waited: false,
+                    refetched: false,
                     partial: None,
                     urgent: None,
                     demand,
@@ -1200,6 +1203,7 @@ impl SegmentReader {
                 started: Instant::now(),
                 expect,
                 waited: false,
+                refetched: false,
                 partial,
                 urgent,
                 demand,
@@ -1373,6 +1377,7 @@ impl SegmentReader {
             started: Instant::now(),
             expect,
             waited: true,
+            refetched: true,
             partial,
             urgent: None,
             demand: Some(demand),
@@ -1691,20 +1696,31 @@ impl SegmentReader {
             return Poll::Pending;
         };
         let Fetch {
-            gap_epoch, partial, ..
+            gap_epoch,
+            partial,
+            wait,
+            refetched,
+            ..
         } = self
             .pending
             .pop_front()
             .expect("poll_head completed the queued head");
         self.head += 1;
-        // Retry failed read-ahead once on demand, or a stale provider failure
-        // after a pin made a new local copy available to a waiting reader.
         if let Err(error) = &result
             && !self.strict
-            && (retry_on_demand || self.gap_epoch() != gap_epoch)
             && is_transient(error)
         {
-            return self.refetch_head(cx, index, partial);
+            // No later completion can expose a trickle at the range end. Retry a
+            // transfer timeout once, even if a seek has yet to reach its first byte.
+            // refetch_head keeps any served ranges for the divergence check.
+            let timed_out_tail = self.head == self.end
+                && !refetched
+                && matches!(provider_error(error), Some(Error::Timeout))
+                && wait.is_some_and(|w| w.transfer_timed_out());
+            // Also retry failed read-ahead on demand or a stale failure after a pin.
+            if timed_out_tail || retry_on_demand || self.gap_epoch() != gap_epoch {
+                return self.refetch_head(cx, index, partial);
+            }
         }
         // A failed segment is fetched again by the next read at this position.
         let (data, from_provider) = result?;
