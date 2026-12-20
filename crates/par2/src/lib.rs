@@ -2755,7 +2755,9 @@ fn build(index: &mut Index, packets: &[Packet]) {
     let packets = || packets.iter().filter(move |p| p.set == set);
     let id = |b: &[u8]| -> Option<Id> { b.get(..16)?.try_into().ok() };
 
-    let mut at: HashMap<Id, usize> = HashMap::new();
+    // Keep the first Unicode name per file, like the first file description.
+    // A later repeat must not change the result when Reader drops duplicate packets.
+    let mut at: HashMap<Id, (usize, bool)> = HashMap::new();
     for p in packets().filter(|p| p.kind == FILE_DESC) {
         let b = p.body;
         let (Some(fid), Some(hash), Some(hash_16k), Some(length)) = (
@@ -2773,7 +2775,7 @@ fn build(index: &mut Index, packets: &[Packet]) {
             .trim_end_matches('\0')
             .to_owned();
         let length = u64::from_le_bytes(length.try_into().expect("8-byte slice"));
-        at.insert(fid, index.files.len());
+        at.insert(fid, (index.files.len(), false));
         index.files.push(File {
             id: fid,
             hash,
@@ -2784,12 +2786,10 @@ fn build(index: &mut Index, packets: &[Packet]) {
         });
     }
     for p in packets() {
-        let Some(file) = id(p.body)
-            .and_then(|fid| at.get(&fid).copied())
-            .map(|i| &mut index.files[i])
-        else {
+        let Some((i, named)) = id(p.body).and_then(|fid| at.get_mut(&fid)) else {
             continue;
         };
+        let file = &mut index.files[*i];
         if p.kind == IFSC && file.slices.is_empty() {
             file.slices = p.body[16..]
                 .as_chunks::<20>()
@@ -2800,7 +2800,8 @@ fn build(index: &mut Index, packets: &[Packet]) {
                     crc32: u32::from_le_bytes(c[16..].try_into().expect("4-byte slice")),
                 })
                 .collect();
-        } else if p.kind == UNICODE_NAME {
+        } else if p.kind == UNICODE_NAME && !*named {
+            *named = true;
             let units: Vec<u16> = p.body[16..]
                 .as_chunks::<2>()
                 .0
@@ -2844,6 +2845,23 @@ mod tests {
             &rest,
         ]
         .concat()
+    }
+
+    #[test]
+    fn first_unicode_name_wins_even_when_packets_repeat() {
+        let set = [1; 16];
+        let desc = valid_packet(&set, FILE_DESC, &[0; 56]);
+        let name = |byte| valid_packet(&set, UNICODE_NAME, &[&[0; 16][..], &[byte, 0]].concat());
+        let first = name(b'a');
+        let second = name(b'b');
+        let mut reader = Reader::default();
+        let mut wire = Vec::new();
+        for packet in [&desc, &first, &second, &first] {
+            wire.extend_from_slice(packet);
+            reader.push(packet);
+        }
+        assert_eq!(read(&wire).files[0].name, "a");
+        assert_eq!(reader.index().files, read(&wire).files);
     }
 
     fn fake_header(len: u64) -> [u8; HEADER] {
