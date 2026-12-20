@@ -1994,6 +1994,41 @@ async fn uneven_nzb_counts_do_not_force_a_scan_when_a_probe_is_missing() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_probe_that_only_a_blocked_member_uses_keeps_the_archive() {
+    let video = mkv(10_000, 1);
+    let notes = noisy_mkv(36, 5_000);
+    let chunks = [("Clip.mkv", &video), ("notes.txt", &notes)].map(|(name, data)| Chunk {
+        name,
+        total: data.len() as u64,
+        data,
+        split_before: false,
+        split_after: false,
+        service: 0,
+    });
+    let vol = rar5_volume(0, true, &chunks);
+    let mut parts = post("r", "x.rar", &vol, 1000);
+    // The notes member spans articles 11 to 14. Uneven counts select the pair
+    // 12 and 13 for a probe, and article 13 is gone from every provider.
+    let mut claims = vec![1000; parts.len()];
+    claims[12] = 1300;
+    claims[13] = 700;
+    let xml = nzb_segments([("x.rar", parts.iter().zip(claims))]);
+    parts.remove(13);
+    let (_server, queue) = setup(parts).await;
+    let db = queue.db().clone();
+    queue.update_rules(|r| r.blocklist = vec!["NOTES*".to_owned()]);
+    let history = run(&queue, &db, &xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    let job = db.item_by_path("/content/tv/job").await.unwrap().unwrap();
+    assert_eq!(db.children(job.id).await.unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn an_inner_nzb_read_exposes_a_shift_when_all_declared_sizes_match() {
     let (data, parts) = distinct_parts(1025, 100);

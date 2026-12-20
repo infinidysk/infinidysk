@@ -56,8 +56,26 @@ async fn check_pair(
     [i, j]: [usize; 2],
 ) -> Result<Option<[u64; 2]>, Error> {
     let (left, right) = tokio::try_join!(fetch(job, &ids[i], None), fetch(job, &ids[j], None))?;
-    let (Some(left), Some(right)) = (left, right) else {
-        return Err(missing(name));
+    let (left, right) = match (left, right) {
+        (Some(left), Some(right)) => (left, right),
+        probes => {
+            // A probe is speculative: the article may serve only blocked members.
+            // Keep the uniform lengths and let check_articles fail the outputs that
+            // use it. A probe that was read must still fit them.
+            for (index, body) in [(i, probes.0), (j, probes.1)] {
+                match body {
+                    Some(b) if b.offset != index as u64 * part || b.data.len() as u64 != part => {
+                        return Err(missing(name));
+                    }
+                    Some(_) => {}
+                    None if job.inspected() || ids[index].is_empty() => return Err(missing(name)),
+                    None => {
+                        job.bodies().unavailable_tails.insert(ids[index].clone());
+                    }
+                }
+            }
+            return Ok(Some([part, part]));
+        }
     };
     let start = i as u64 * part;
     let end = (j as u64 + 1) * part;
