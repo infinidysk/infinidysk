@@ -190,17 +190,10 @@ function Version() {
     : commit
       ? t("layout.version.built_after_commit", { build: status.build, version: status.version, commit })
       : t("layout.version.built_after", { build: status.build, version: status.version });
-  const name = channel
-    ? status.update
-      ? t("layout.version.link_channel_update", { channel, version: label })
-      : t("layout.version.link_channel", { channel, version: label })
-    : status.update
-      ? t("layout.version.link_update", { version: label })
-      : t("layout.version.link", { version: label });
+  // No `aria-label`: the name is the text the link shows, so the two cannot differ in any language (WCAG 2.5.3).
   return (
     <Link
       to="/system"
-      aria-label={name}
       className={cn(
         "hover:bg-sidebar-accent/60 flex items-center gap-2.5 rounded-md border px-2 py-1.5",
         // Light `warning` is below 3:1 on the sidebar; `warning-text` passes in both themes.
@@ -211,20 +204,21 @@ function Version() {
       <span className="min-w-0 flex-1">
         <span className="flex items-center gap-1.5 text-xs font-medium">
           {/* The product name is the same in every language. i18next-instrument-ignore-next-line */}
-          infinidysk
+          <span>infinidysk</span>
           {channel && <Badge variant="outline">{channel}</Badge>}
         </span>
         <span className="text-muted-foreground block truncate font-mono text-xs" title={detail}>
           {label}
         </span>
-        {/* The link's accessible name already says it, so this repeats it for sighted users only. */}
         {status.update && (
-          <span aria-hidden className="text-warning-text flex items-center gap-1 text-xs font-medium">
+          <span className="text-warning-text flex items-center gap-1 text-xs font-medium">
             <CircleArrowUp className="size-3.5 shrink-0" />
             {t("layout.version.update_available")}
           </span>
         )}
       </span>
+      {/* Where the link goes, for a screen reader: the visible text names only the version. */}
+      <span className="sr-only">{t("layout.nav.system")}</span>
     </Link>
   );
 }
@@ -312,14 +306,17 @@ function Account() {
           aria-label={menuName}
           className="hover:bg-sidebar-accent/60 aria-expanded:bg-sidebar-accent/60 flex h-8 w-full items-center gap-2 rounded-md px-2 font-medium transition-colors"
         >
+          {/* The initial is drawn by CSS, so it is no text of the button: the name must hold the visible text
+              (WCAG 2.5.3), and "A admin" is not in "admin, theme and language". */}
           <span
             aria-hidden
+            data-initial={user?.[0]}
             className={cn(
               "grid size-5 shrink-0 place-items-center rounded-full text-[0.65rem] font-medium uppercase",
-              user ? "bg-primary/15 text-primary" : "bg-foreground/10 text-muted-foreground",
+              user ? "bg-primary/15 text-primary before:content-[attr(data-initial)]" : "bg-foreground/10 text-muted-foreground",
             )}
           >
-            {user ? user[0] : <User className="size-3.5" />}
+            {!user && <User className="size-3.5" />}
           </span>
           <span className="truncate">{name}</span>
           <ChevronsUpDown aria-hidden className="text-muted-foreground ml-auto size-4 shrink-0" />

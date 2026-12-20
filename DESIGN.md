@@ -776,7 +776,7 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 | Case | Presentation | Example |
 |---|---|---|
 | Nothing set up yet, and the user can act | `Empty`: dashed border, title, one-line description, and the action as an `outline` button so the header keeps the only primary | "No providers yet" · "Add a Usenet provider to start importing and streaming." · Add provider |
-| Nothing yet, and data arrives on its own (queue, health checks, logs, traces) | The same frame as the full view: table heads dimmed, one row with a title and when data will appear | "No health checks yet" · "Imported files are checked over time." |
+| Nothing yet, and data arrives on its own (queue, health checks, logs, traces) | The same frame as the full view: table heads at full strength (a dimmed head drops below 4.5:1), one row with a title and when data will appear | "No health checks yet" · "Imported files are checked over time." |
 | No results for a search or filter | The table stays; one row: "No results found", what was searched, and how to widen it (Clear filters). No hover on that row (`[&>td]:hover:bg-inherit`) | "No files match “…”" |
 | A deep link to something that no longer exists | A centered `Alert` (`max-w-md`): title, description, a button back to the parent | "Unable to find trace" · Back to System |
 
@@ -813,7 +813,7 @@ Modals interrupt, so use them sparingly: to confirm, to collect input an action 
 - Counters beside nav items show work waiting for the user (jobs in the queue, files that need action). An item can carry a neutral and a needs-action counter side by side (Queue: jobs, then downloads that need you in the Arr).
 - Overview opens with a needs-attention list when something does (files that need action, downloads that need you in an Arr, providers with an open circuit, a paused queue, the mount down): one row per problem with a `Status` and a link to where it is fixed. It renders nothing when all is well.
 - Overview activity plots average download speed per bucket as bars stacked by workload, Playback at the bottom. The header shows what was downloaded and served, each with its fastest 2 s rate; the legend above the plot gives each workload's total and toggles it. Errors draw in a lane under the bars.
-- The live status block (files open, read rate, connections) links to Overview; the version block links to System, which holds the version card and the support pack. When an update is available it gets a `warning-text` border and an "Update available" line with `CircleArrowUp` in `text-warning-text` (light `warning` is below 3:1 on the sidebar, and an icon needs a label beside it).
+- The live status block (files open, read rate, connections) links to Overview; the version block links to System, which holds the version card and the support pack. When an update is available it gets a `warning-text` border and an "Update available" line with `CircleArrowUp` in `text-warning-text` (light `warning` is below 3:1 on the sidebar, and an icon needs a label beside it). The link has no `aria-label`: its name is the text it shows, plus an `sr-only` "System".
 - The live status block puts each value beside its label, or under it whole when it does not fit; a value never breaks mid-phrase.
 - Sub-navigation changes the URL (Supabase NavMenu): settings categories are `/settings/:category`; search and filters worth sharing live in the query string (`/explorer?search=`). Segmented controls only switch view state.
 - Detail routes start with a back link (Layout › Page anatomy).
@@ -1044,6 +1044,7 @@ Before shipping: every interactive element is keyboard-focusable; unavailable ac
 - `alt` describes image content; decorative images (the logo beside the product name) use `alt=""`.
 - Meaningful standalone icons get `aria-label`, decorative ones `aria-hidden`; never hide a focusable element.
 - Icon-only buttons and columns without a visible head get an `aria-label` or `sr-only` text.
+- A control with visible text and an `aria-label` keeps the visible text, whole and in the same order, inside that name (WCAG 2.5.3); voice control goes by what is on screen. `aria-hidden` text still counts as visible, so a decorative glyph such as the avatar initial is CSS content (`before:content-[attr(…)]`). Where the name only adds words, prefer no `aria-label` and add them as `sr-only` text.
 - Visual-only values need a text equivalent: counters `sr-only` text, progress bars `role="progressbar"` with `aria-valuenow`, charts the same numbers as text nearby.
 - Errors that appear after an action use `role="alert"` (a `destructive` `Alert` already does).
 - A test result that succeeds (Test connection, Test proxy, Send test message) appears inside an always-mounted `role="status"` element, so it is announced; its failure uses `role="alert"`.

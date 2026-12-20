@@ -79,6 +79,7 @@ toml = "1"
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
 rust-embed = { version = "8.13.0", features = ["mime-guess"] }
 tracing = "0.1"
+tracing-appender = "0.2.6"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "env-filter", "fmt", "std"] }
 turmoil = "0.7.2"
 url = "2.5.9"

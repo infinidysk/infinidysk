@@ -155,10 +155,50 @@ fn longest_run(sorted: &[usize]) -> usize {
     best
 }
 
+/// Cap on synchronous import `STAT` probes at [`SAMPLE_PERCENT`]; higher percentages scale
+/// proportionally, and 100 % stays uncapped so the first health check proves every segment.
+pub const IMPORT_SAMPLE_CAP: usize = 64;
+
 /// A health sample of `n` segments: `percent` %, at least 5, first 3 and last 2.
 #[must_use]
 pub fn sample(n: usize, percent: u8) -> Vec<usize> {
     spread(n, 3, 2, (n * usize::from(percent) / 100).max(5))
+}
+
+/// Cap on synchronous import `STAT` probes: never below [`IMPORT_SAMPLE_CAP`], scales up
+/// proportionally above [`SAMPLE_PERCENT`], and unused at or above 100 %.
+#[must_use]
+pub const fn import_sample_cap(percent: u8) -> usize {
+    let scaled = if percent > SAMPLE_PERCENT {
+        percent
+    } else {
+        SAMPLE_PERCENT
+    };
+    IMPORT_SAMPLE_CAP.saturating_mul(scaled as usize) / (SAMPLE_PERCENT as usize)
+}
+
+/// Number of segments [`import_sample`] selects for `n` segments at `percent` %.
+#[must_use]
+pub const fn import_sample_len(n: usize, percent: u8) -> usize {
+    if percent >= 100 {
+        return n;
+    }
+    let pct = n.saturating_mul(percent as usize) / 100;
+    let min_five = if pct > 5 { pct } else { 5 };
+    let cap = import_sample_cap(percent);
+    let want = if min_five < cap { min_five } else { cap };
+    if want < n { want } else { n }
+}
+
+/// A bounded existence sample of `n` segments for import: `percent` %, at least 5, capped
+/// proportionally to [`IMPORT_SAMPLE_CAP`], first 3 and last 2. At 100 %, probes every
+/// segment.
+#[must_use]
+pub fn import_sample(n: usize, percent: u8) -> Vec<usize> {
+    if percent >= 100 {
+        return (0..n).collect();
+    }
+    spread(n, 3, 2, import_sample_len(n, percent))
 }
 
 #[cfg(test)]
@@ -177,6 +217,29 @@ mod tests {
             (50, &[0, 1, 2][..], &[998, 999][..])
         );
         assert!(s.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn import_sample_caps_below_full_and_keeps_full_uncapped() {
+        assert_eq!(import_sample(0, 5), Vec::<usize>::new());
+        assert_eq!(import_sample_len(0, 5), 0);
+        assert_eq!(import_sample(4, 5), [0, 1, 2, 3]);
+        assert_eq!(import_sample_len(4, 5), 4);
+        assert_eq!(import_sample(10, 5), [0, 1, 2, 8, 9]);
+        assert_eq!(import_sample(1_000, 5), sample(1_000, 5));
+
+        let capped = import_sample(77_396, 5);
+        assert_eq!(capped.len(), IMPORT_SAMPLE_CAP);
+        assert_eq!(import_sample_len(77_396, 5), IMPORT_SAMPLE_CAP);
+        assert_eq!(&capped[..3], &[0, 1, 2]);
+        assert_eq!(&capped[capped.len() - 2..], &[77_394, 77_395]);
+        assert!(capped.windows(2).all(|w| w[0] < w[1]));
+
+        assert_eq!(import_sample(77_396, 10).len(), IMPORT_SAMPLE_CAP * 2);
+        assert_eq!(import_sample(77_396, 25).len(), IMPORT_SAMPLE_CAP * 5);
+        assert_eq!(import_sample(2_000, 100).len(), 2_000);
+        assert_eq!(import_sample_len(2_000, 100), 2_000);
+        assert_eq!(import_sample(500, 100), (0..500).collect::<Vec<_>>());
     }
 
     #[test]
