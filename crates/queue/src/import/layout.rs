@@ -297,9 +297,14 @@ pub(super) async fn recovered(
         }
         bodies.push(Some((body.offset, len)));
     }
-    let sizes = place(job, name, ids, &bodies, |n| n == length, &repairs).await?;
-    if !sizes.starts_with(&checked) {
+    let mut sizes = place(job, name, ids, &bodies, |n| n == length, &repairs).await?;
+    if sizes.len() < checked.len() || sizes.iter().zip(&checked).any(|(s, c)| s.1 != c.1) {
         return Err(lacks(name));
+    }
+    // Another ID can claim the same place as a verified one. Keep the ID
+    // whose bytes were hashed: the other was never read at that place.
+    for ((id, _), (verified, _)) in sizes.iter_mut().zip(&checked) {
+        id.clone_from(verified);
     }
     // Only a displaced suffix or another omission needs a second read.
     for (id, len) in &sizes[checked.len()..] {
