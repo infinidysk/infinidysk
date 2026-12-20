@@ -4443,7 +4443,7 @@ async fn high_rtt_loopback_ramping_caps_wire_depth_then_unlocks_full_pipeline() 
 }
 
 #[tokio::test]
-async fn seeded_seeks_preserve_bytes_after_cancelling_prefetch() {
+async fn seeded_seeks_preserve_bytes_when_leaving_a_held_prefetch() {
     let corpus = Corpus::generate(1025, 32, ARTICLE_SIZE);
     let server = LoopbackServer::start(corpus.articles.clone())
         .await
