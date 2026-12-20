@@ -13,6 +13,8 @@ export interface Route {
   title: string;
   /** A Settings category: the message ID of its own heading, under the page's. */
   section?: string;
+  /** The message ID of a button that the page draws only once its data is in, for a page with no loading marker. */
+  ready?: string;
 }
 
 export const MAIN = {
@@ -40,7 +42,8 @@ export const SETTINGS: Route[] = [
   { path: "/settings/network", title: "settings.title", section: "settings.category.network.title" },
   { path: "/settings/database", title: "settings.title", section: "settings.category.database.title" },
   { path: "/settings/backups", title: "settings.title", section: "settings.category.backups.title" },
-  { path: "/settings/maintenance", title: "settings.title", section: "settings.category.maintenance.title" },
+  // The job list is empty until the maintenance answer is in. Every job card has a Run now button.
+  { path: "/settings/maintenance", title: "settings.title", section: "settings.category.maintenance.title", ready: "maintenance.job.run_now" },
   { path: "/settings/experiments", title: "settings.title", section: "settings.category.experiments.title" },
 ];
 
@@ -55,6 +58,7 @@ export async function arrived(page: Page, route: Route): Promise<void> {
   await expect(page).toHaveURL(route.path);
   await expect(page.getByRole("heading", { level: 1, name: msg(route.title), exact: true })).toBeVisible();
   if (route.section) await expect(page.getByRole("heading", { level: 2, name: msg(route.section), exact: true })).toBeVisible();
+  if (route.ready) await expect(page.getByRole("button", { name: msg(route.ready), exact: true }).first()).toBeVisible();
   await settled(page);
 }
 
