@@ -81,10 +81,10 @@
     }
     state = "importing";
     const stages = [
-      [{ stage: "copying", done: 1200, total: 4800, skipped: 0, eta_seconds: 30 }, ["Copying 1.x PostgreSQL data", "Rows copied", "1,200", "Rows to copy", "4,800"], "25.0%"],
-      [{ stage: "checking", done: 0, total: null, skipped: 0, eta_seconds: null }, ["Checking 1.x files", "Step 1 of 4", "Counting…"], ""],
+      [{ stage: "copying", done: 1200, total: 4800, skipped: 0, eta_seconds: 30 }, ["Copying PostgreSQL data", "Rows copied", "1,200", "Rows to copy", "4,800"], "25.0%"],
+      [{ stage: "checking", done: 0, total: null, skipped: 0, eta_seconds: null }, ["Checking source files", "Step 1 of 4", "Counting…"], ""],
       [{ stage: "checking", done: 250000, total: 781067, skipped: 0, eta_seconds: 120 }, ["Files checked", "250,000", "781,067"], "32.0%"],
-      [{ stage: "checking", done: 10, total: 10, skipped: 0, eta_seconds: null }, ["Checking 1.x files", "Finishing…"], "100.0%"],
+      [{ stage: "checking", done: 10, total: 10, skipped: 0, eta_seconds: null }, ["Checking source files", "Finishing…"], "100.0%"],
       [{ stage: "directories", done: 5, total: 10, skipped: 0, eta_seconds: 10 }, ["Writing folders", "Step 2 of 4", "Folders written", "Total folders"], "50.0%"],
       [{ stage: "directories", done: 0, total: 0, skipped: 0, eta_seconds: null }, ["Writing folders", "Finishing…"], "100.0%"],
       [{ stage: "nzbs", done: 5, total: 10, skipped: 0, eta_seconds: null }, ["Step 3 of 4", "NZBs processed", "Estimating…"], "50.0%"],
@@ -137,7 +137,7 @@
           await new Promise(resolve => setTimeout(resolve, 50));
         });
         const text = document.getElementById("root").textContent;
-        check(text.includes("Upgrading from your C# install failed"), `failed: missing title in "${text}"`);
+        check(text.includes("Import failed"), `failed: missing title in "${text}"`);
         check(text.includes("Provider unreachable"), "failed: missing reason");
         check(text.includes("Retry the import"), "failed: missing retry");
         check(!document.getElementById("unsaved"), "failed: app rendered");
