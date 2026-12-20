@@ -15,7 +15,7 @@ on:
         type: string
         default: ""
       runs:
-        description: "Seeds per test binary (1-2000, default 120)"
+        description: "Seeds per test binary (1-250, default 120)"
         type: string
         default: "120"
 
@@ -51,8 +51,9 @@ jobs:
             echo "::error::seed must be a whole number of 1 to 19 digits"
             exit 1
           fi
-          if ! [[ "$RUNS_INPUT" =~ ^[1-9][0-9]{0,3}$ ]] || (( RUNS_INPUT > 2000 )); then
-            echo "::error::runs must be a whole number between 1 and 2000"
+          # About 2.5 s for one seed in both binaries on a laptop, and the job has 30 minutes.
+          if ! [[ "$RUNS_INPUT" =~ ^[1-9][0-9]{0,2}$ ]] || (( RUNS_INPUT > 250 )); then
+            echo "::error::runs must be a whole number between 1 and 250"
             exit 1
           fi
           echo "SIM_SEED=$seed" >> "$GITHUB_ENV"
