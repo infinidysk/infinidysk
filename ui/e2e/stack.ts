@@ -35,7 +35,8 @@ export interface Options {
 
 const exited = (child: ChildProcess) => child.exitCode !== null || child.signalCode !== null;
 
-// Every server this worker started and has not seen exit. A worker that ends early takes them with it.
+// Every server this worker started and has not seen exit. A worker that ends early takes them
+// with it. A worker that is killed outright runs no handler, so its servers stay: stop them by hand.
 const running = new Set<ChildProcess>();
 process.on("exit", () => {
   for (const child of running) child.kill("SIGKILL");
@@ -54,6 +55,8 @@ function environment(dir: string, admin?: Admin): Record<string, string> {
     NO_COLOR: "1",
     RUST_LOG: "info",
     RUST_BACKTRACE: "1",
+    // The browser's zone (playwright.config.ts), so the times the server prints match on every machine.
+    TZ: "UTC",
     // The owner of the log folder: this user, not the image's 1000.
     PUID: String(process.getuid?.() ?? 1000),
     PGID: String(process.getgid?.() ?? 1000),
@@ -80,7 +83,8 @@ let uiChecked = false;
 function checkUiBuild(): void {
   if (uiChecked) return;
   const index = join(repo, "ui/dist/index.html");
-  if (!existsSync(index)) throw new Error('no UI build in ui/dist; run "npm run build" in ui/');
+  // Without a build, `cargo build` puts a page there that says so. That page loads no script.
+  if (!existsSync(index) || !readFileSync(index, "utf8").includes('src="')) throw new Error('no UI build in ui/dist; run "npm run build" in ui/');
   const sources = readdirSync(join(repo, "ui/src"), { recursive: true, withFileTypes: true })
     .filter((entry) => entry.isFile())
     .map((entry) => statSync(join(entry.parentPath, entry.name)).mtimeMs);
@@ -107,7 +111,8 @@ async function ready(child: ChildProcess, printed: () => string, logPath: string
   while (Date.now() < deadline) {
     if (exited(child)) return null;
     // The port comes from this child's own output, so it cannot be another process's port.
-    const port = /listening addr=127\.0\.0\.1:(\d+)/.exec(printed())?.[1];
+    // The white space after the digits: a line that is only half read has no port yet.
+    const port = /listening addr=127\.0\.0\.1:(\d+)\s/.exec(printed())?.[1];
     if (port && (await answers(`http://127.0.0.1:${port}`, admin))) return `http://127.0.0.1:${port}`;
     await new Promise((wait) => setTimeout(wait, 50));
   }
@@ -123,10 +128,10 @@ function stop(child: ChildProcess): Promise<string | null> {
       forced = true;
       child.kill("SIGKILL");
     }, STOP_MS);
-    child.once("exit", (code) => {
+    child.once("exit", (code, signal) => {
       clearTimeout(kill);
       if (forced) done(`the server did not stop within ${STOP_MS / 1000} s and was killed`);
-      else done(code === 0 ? null : `the server exited with code ${code}`);
+      else done(code === 0 ? null : `the server exited with ${signal ? `signal ${signal}` : `code ${code}`}`);
     });
     child.kill("SIGTERM");
   });
@@ -139,21 +144,34 @@ export async function startServer(dir: string, options: Options = {}): Promise<S
   mkdirSync(join(dir, "tmp"), { recursive: true });
   const logPath = join(dir, "server.log");
   const out = createWriteStream(logPath);
-  const close = async () => {
-    out.end();
-    await finished(out);
-  };
   let printed = "";
   const child = spawn(BIN, [], { cwd: dir, env: environment(dir, options.admin), stdio: ["ignore", "pipe", "pipe"] });
   running.add(child);
   child.once("exit", () => running.delete(child));
-  child.on("error", (error) => out.write(`${error.message}\n`));
+  // `close` comes after the child is gone and its output is read to the end, so the log is whole.
+  const ended = new Promise<void>((done) => child.once("close", () => done()));
+  const close = async () => {
+    await ended;
+    out.end();
+    await finished(out);
+  };
+  // A binary that cannot be run reports `error` and never `exit`.
+  const started = new Promise<Error | null>((done) => {
+    child.once("spawn", () => done(null));
+    child.once("error", done);
+  });
   for (const stream of [child.stdout, child.stderr]) {
     stream.on("data", (chunk: Buffer) => {
       // Only the start of the output is searched for the port.
       if (printed.length < 65_536) printed += chunk.toString();
     });
     stream.pipe(out, { end: false });
+  }
+  const failure = await started;
+  if (failure) {
+    running.delete(child);
+    await close();
+    throw new Error(`cannot run the server binary: ${failure.message}`);
   }
   let url: string | null;
   try {
