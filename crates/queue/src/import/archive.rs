@@ -382,7 +382,15 @@ async fn scan_rar(
                 buf = vol.read(job, offset, len).await?;
                 at = offset;
             }
-            rar::Step::Entry(entry) => entries.push(entry),
+            rar::Step::Entry(entry) => {
+                // In RAR5, `volume.number` comes from the main header and no file header
+                // can follow a `split_after` entry in the same volume.
+                let stop = scanner.format() == Some(Format::Rar5) && entry.split_after;
+                entries.push(entry);
+                if stop {
+                    break;
+                }
+            }
             rar::Step::Key(kdf) => {
                 job.note_set(set, |s| {
                     s.rar(scanner.format());

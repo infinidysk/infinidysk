@@ -422,13 +422,11 @@ async fn archive_volumes_with_service_blocks_import_without_fetching_an_article_
             history.fail_message
         );
         assert!(meta(&db, "/content/tv/job/job.mkv").await.is_some());
-        // Each article once: the first and last for the layout, a middle one where a
-        // record header lies in it.
-        assert_eq!(
-            server.body_commands(),
-            4 * articles,
-            "{service}-byte records"
-        );
+        // First and last article of each volume for layout verification; only the final
+        // volume (`split_after == false`) scans past its member into a middle-article
+        // recovery record (300 KB).
+        let expected = 4 * 2 + usize::from(articles > 2);
+        assert_eq!(server.body_commands(), expected, "{service}-byte records");
     }
 }
 
@@ -4840,4 +4838,94 @@ async fn the_import_observer_is_not_told_of_a_retry() {
     assert!(queued[0].retry_at.is_some(), "the job waits to retry");
     assert!(queue.db().history_entry(id).await.unwrap().is_none());
     assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn import_stat_sample_is_capped_below_full_and_uncapped_at_100_percent() {
+    // 1,500 segments: uncapped 5% would issue 75 STATs; capped import sample issues 64.
+    const SEGS: usize = 1_500;
+    const SEG_LEN: usize = 100;
+    let video = mkv(SEGS * SEG_LEN, 0x22);
+    let articles = post("big", "Movie.mkv", &video, SEG_LEN);
+    let xml = nzb(&[("Movie.mkv", &articles, video.len(), SEG_LEN)]);
+
+    // Default 5%: capped at IMPORT_SAMPLE_CAP (64) STATs.
+    let (server, queue) = setup(articles.clone()).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert_eq!(server.body_commands(), 2);
+    assert_eq!(server.stat_commands(), media::IMPORT_SAMPLE_CAP);
+
+    // 100%: uncapped so first health check proves every single segment.
+    let (server, queue) = setup(articles.clone()).await;
+    queue.update_rules(|r| r.check_percent = 100);
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert_eq!(server.stat_commands(), SEGS);
+
+    // Contiguous 5% missing block in the middle is still caught by the 64-STAT cap.
+    let damaged: Vec<Article> = articles
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !(700..775).contains(i))
+        .map(|(_, a)| a.clone())
+        .collect();
+    let (_server, queue) = setup(damaged).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &xml).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    assert!(
+        history
+            .fail_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Missing articles")),
+        "{:?}",
+        history.fail_message
+    );
+
+    // Sidecar miss triggers the second pass while keeping both passes within the shared
+    // IMPORT_SAMPLE_CAP budget, dropping the dead sidecar and keeping the live sidecar.
+    let live_srt = post("ls", "Keep.srt", &[b'a'; 400], SEG_LEN);
+    let dead_srt = post("ds", "Drop.srt", &[b'b'; 400], SEG_LEN);
+    let multi_xml = nzb(&[
+        ("Movie.mkv", &articles, video.len(), SEG_LEN),
+        ("Keep.srt", &live_srt, 400, SEG_LEN),
+        ("Drop.srt", &dead_srt, 400, SEG_LEN),
+    ]);
+    // Keep Drop.srt's first and last segments (so layout succeeds) and drop its middle.
+    let hosted: Vec<Article> = [
+        articles,
+        live_srt,
+        vec![
+            dead_srt[0].clone(),
+            dead_srt[1].clone(),
+            dead_srt[3].clone(),
+        ],
+    ]
+    .concat();
+    let (server, queue) = setup(hosted).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &multi_xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert!(meta(&db, "/content/tv/job/Movie.mkv").await.is_some());
+    assert!(meta(&db, "/content/tv/job/Keep.srt").await.is_some());
+    assert!(meta(&db, "/content/tv/job/Drop.srt").await.is_none());
+    assert_eq!(server.stat_commands(), media::IMPORT_SAMPLE_CAP);
 }

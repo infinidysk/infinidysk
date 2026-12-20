@@ -84,7 +84,7 @@ const SAMPLE_FRACTION: u64 = 5;
 
 /// Requests the article sample and the media checks take.
 fn checks(segments: usize, media: usize, percent: u8) -> usize {
-    media::sample(segments, percent).len() + 2 * media
+    media::import_sample_len(segments, percent) + 2 * media
 }
 
 /// What an import checks beyond the fixed policy.
