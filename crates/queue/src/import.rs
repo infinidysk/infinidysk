@@ -438,6 +438,8 @@ struct Chain {
 /// Articles held by the job and the size at which to check for cache evictions again.
 struct Bodies {
     entries: HashMap<String, Held>,
+    /// Last articles whose sizes we inferred after a missing or corrupt BODY.
+    unavailable_tails: HashSet<String>,
     next_sweep: usize,
 }
 
@@ -445,6 +447,7 @@ impl Default for Bodies {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            unavailable_tails: HashSet::new(),
             next_sweep: SWEEP_EVERY,
         }
     }
