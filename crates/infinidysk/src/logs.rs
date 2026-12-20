@@ -6,6 +6,7 @@ use std::fmt::{Debug, Write as _};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::MetadataExt as _;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
@@ -217,8 +218,8 @@ impl io::Write for Queued {
 /// The queued lines are written on a best effort: it waits for the writer thread for about
 /// 1.1 s at most (see `Sink::close`), and the lines not written by then are lost when the
 /// process ends first. A line logged after it returns is in the file before the call that
-/// logs it returns. Does nothing before [`Capture::persisted`] ran, and nothing the second
-/// time.
+/// logs it returns; that call waits while the writer thread is still in a write. Does nothing
+/// before [`Capture::persisted`] ran, and nothing the second time.
 pub fn close() {
     if let Some(sink) = SINK.get() {
         sink.close();
@@ -288,13 +289,16 @@ impl Sink {
     /// `ponytail:` the guard waits at most 100 ms for a free slot and 1 s for the writer
     /// thread, fixed upstream. When a wait runs out, `close` returns while the writer thread
     /// still writes: direct writes share the file with it (every line whole, the order by
-    /// `time`), and the lines it has not written when the process ends are lost. When the
-    /// 100 ms wait runs out (a full queue and one write over 100 ms), upstream also prints one
-    /// raw line to stdout. Upgrade path: our own channel with a flush acknowledgement.
+    /// `time`; a direct write waits for the write the writer thread is in), and the lines it
+    /// has not written when the process ends are lost. When the 100 ms wait runs out (a full
+    /// queue and one write over 100 ms), upstream also prints one raw line to stdout. Upgrade
+    /// path: our own channel with a flush acknowledgement.
     fn close(&self) {
         let mut queue = self.queue.write().unwrap_or_else(PoisonError::into_inner);
         if let Some((guard, sender)) = queue.take() {
-            drop(guard);
+            // Upstream prints that line with `println!`, which panics when stdout is closed.
+            // The panic must not end a stop or a restart, or abort an unwind.
+            let _ = catch_unwind(AssertUnwindSafe(|| drop(guard)));
             drop(sender);
         }
         drop(queue);
@@ -307,7 +311,8 @@ impl Sink {
     /// dropped: upstream counts every failed send and does not say which. A dropped notice
     /// leaves the count above `noticed`, so the first event after [`NOTICE_MS`] makes one
     /// more; that one marks the gap in the file once the disk recovered, and its count is
-    /// high by the notices dropped, at most one per [`NOTICE_MS`] of the outage.
+    /// high by the notices dropped, at most one per [`NOTICE_MS`] of the outage. A process
+    /// that stops before that event leaves the gap in the file unmarked.
     ///
     /// `ponytail:` a writer thread that hangs forever in one write never frees a slot, so the
     /// file never gets the notice; [`LOGS`] does. Upgrade path: export the count as a metric.
@@ -331,7 +336,11 @@ impl Sink {
         {
             return None;
         }
-        self.noticed.fetch_max(dropped, Ordering::Relaxed);
+        // A thread held between the loads above for longer than the interval reads a count
+        // below the one a later notice already gave. The counts in the notices only go up.
+        if self.noticed.fetch_max(dropped, Ordering::Relaxed) >= dropped {
+            return None;
+        }
         Some(Entry {
             time: now_ms(),
             level: Level::Warn,
@@ -783,11 +792,12 @@ mod tests {
             tracing::debug!(target: OWNERSHIP_TARGET, "ownership diagnostic");
         });
         sink.close();
+        let kept = load(&dir);
         assert!(
-            load(&dir)
-                .iter()
+            kept.iter()
                 .any(|entry| entry.message == "ownership repair must not stop persistence")
         );
+        assert!(!kept.iter().any(|e| e.message == "ownership diagnostic"));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
         std::fs::remove_dir_all(dir).unwrap();
     }
