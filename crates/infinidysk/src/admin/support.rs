@@ -27,8 +27,9 @@ use crate::{metrics, quota};
 /// carry `clock`, `limits` and `coverage`; request events; `status/resources.json`;
 /// `traces/fuse-ops.json`; `generated_unix_ms`. 3: `status/memory.json` (process memory,
 /// glibc `mallinfo2`, tracked subsystems, THP state, thread names, recent idle trims) and
-/// `status/malloc-info.xml` on Linux glibc.
-const PACK_VERSION: u32 = 3;
+/// `status/malloc-info.xml` on Linux glibc. 4: `status/runtime.json` (Tokio runtime load
+/// and scheduler lag).
+const PACK_VERSION: u32 = 4;
 const MAX_NOTE_CHARS: usize = 10_000;
 const HISTORY: usize = 50;
 const WARNINGS: usize = 1000;
@@ -57,6 +58,10 @@ keeps no copy of it.
   status/resources.json  Memory evidence for the last 10 minutes, one sample per 2 s:
                          memory.current and limit, swap (read once a minute, at swap_at),
                          memory.events and memory pressure (PSI).
+  status/runtime.json    Load of the primary Tokio runtime for the last 10 minutes, one
+                         sample per 2 s: busy share of its threads, tasks, the shared
+                         queue, and how late a timer task ran. notes says what each number
+                         can miss.
   status/memory.json     Point-in-time process memory, glibc allocator stats (in_use vs
                          OS RSS), in-flight decode and cache bytes, THP state, thread
                          counts by name and recent idle memory trims.
@@ -303,6 +308,7 @@ async fn build(
         "status/resources.json",
         Ok(admin.metrics.resource_history()),
     );
+    pack.json("status/runtime.json", Ok(admin.metrics.runtime_history()));
     if let Some(memory) = pack
         .timed("status/memory.json", admin.metrics.memory_snapshot())
         .await
