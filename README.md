@@ -151,6 +151,11 @@ To see what the server's Tokio tasks are doing, build the diagnostics build and 
 ```sh
 RUSTFLAGS="--cfg tokio_unstable" INFINIDYSK_CONFIG_DIR="$PWD/scrap/config" \
     cargo run -p infinidysk --features tokio-console --target-dir target/console
+```
+
+The server stays in the foreground. Start the console in a second terminal:
+
+```sh
 tokio-console
 ```
 
