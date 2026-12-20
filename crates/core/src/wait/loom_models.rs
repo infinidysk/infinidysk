@@ -5,7 +5,8 @@
 //! one writer.
 //!
 //! Leaves out: real time (inside a model, [`now_ns`] is a tick counter), the `follow`
-//! mutex, and a second writer (the wire clock assumes one; see the doc comment on [`Wait`]).
+//! mutex, and a second writer (see [`Wait`]). The elapsed-time bound includes paced
+//! ticks. It checks for double counting, not exact exclusion of every paced tick.
 //!
 //! Run (a private cfg name, because tokio removes `tokio::net` under `--cfg loom`):
 //!

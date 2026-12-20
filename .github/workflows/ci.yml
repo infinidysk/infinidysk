@@ -248,18 +248,20 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          env-vars: CARGO_PROFILE_DEV_DEBUG
+          env-vars: CARGO_PROFILE_DEV_DEBUG RUSTFLAGS
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy -p infinidysk-core -p infinidysk-nntp --lib --profile test --locked -- -D warnings
       - name: Run the loom models
         run: |
           set -euo pipefail
           cargo test -p infinidysk-core -p infinidysk-nntp --lib --locked -- loom_models:: --color never | tee "$RUNNER_TEMP/loom.log"
-          # A renamed module makes the filter match nothing. Fail then; do not pass empty.
-          if grep -q 'test result: ok. 0 passed' "$RUNNER_TEMP/loom.log"; then
-            echo "::error::A crate ran no loom model"
-            exit 1
-          fi
+          # Both NNTP modules must run even if the filter still matches one of them.
+          for module in wait breaker downloads; do
+            if ! grep -q "^test ${module}::loom_models::.* ok$" "$RUNNER_TEMP/loom.log"; then
+              echo "::error::No loom model passed in $module"
+              exit 1
+            fi
+          done
 
   deny:
     needs: changes

@@ -1,14 +1,13 @@
 //! loom models of [`Demand`] lanes and links, and of cancelled permit waits.
 //!
-//! Covers: `blockers`, the `Demand` `state` mutex, the `lanes` mutex and their lock order
-//! (loom reports a deadlock), for `Demand::block`, `Blocker` drop, `Downloads::sync_lane`,
-//! `Demand::follow`, `FollowGuard` drop and `attach_leader_blocker`; and a cancelled front
-//! waiter (`AcquireCancel::drop`) against a `Downloads::release` that returns a slot.
+//! The models check how overlapping blockers move a queued waiter between lanes, how
+//! dropping a `FollowGuard` races with `attach_leader_blocker` on an existing follow,
+//! and how `AcquireCancel::drop` races with `Downloads::release`. Loom tracks the
+//! `blockers` atomic and the lock order of `Demand` state and `lanes`.
 //!
-//! Leaves out: the tokio `oneshot` and `Notify` (loom cannot see inside them, so it
-//! explores no interleaving there, and the `oneshot` closed flag is sequential to loom),
-//! `tokio::time::Instant`, and `Weak` / `Arc` counts (`std`, because loom's `Arc` has no
-//! `Weak`). Futures are polled by hand with a no-op waker.
+//! The models leave out concurrent `follow` calls, time and `Weak` / `Arc` counts (loom's
+//! `Arc` has no `Weak`). Loom cannot see inside tokio's `oneshot` or `Notify`, so it sees
+//! the closed flag change as a single step. Futures are polled by hand with a no-op waker.
 //!
 //! Run (a private cfg name, because tokio removes `tokio::net` under `--cfg loom`):
 //!
@@ -22,7 +21,7 @@
 
 use super::*;
 use std::pin::pin;
-use std::task::{Context, Waker};
+use std::task::{Context, Poll, Waker};
 
 /// `(blocking, readahead)` queue lengths. Copied out, so no model asserts under the lock.
 fn queued(downloads: &Downloads) -> (usize, usize) {
@@ -43,10 +42,13 @@ fn a_queued_wait_ends_in_the_lane_its_demand_asks_for() {
         assert_eq!(queued(&downloads), (1, 0));
         let promote = {
             let demand = demand.clone();
-            loom::thread::spawn(move || drop(demand.block()))
+            loom::thread::spawn(move || demand.block())
         };
         drop(first);
-        promote.join().unwrap();
+        let second = promote.join().unwrap();
+        assert!(demand.is_blocking());
+        assert_eq!(queued(&downloads), (1, 0));
+        drop(second);
         assert!(!demand.is_blocking());
         assert_eq!(queued(&downloads), (0, 1));
     });
@@ -102,10 +104,9 @@ fn cancelling_a_front_waiter_never_strands_the_waiter_behind_it() {
         let cancel = loom::thread::spawn(move || drop(heavy));
         drop(x);
         cancel.join().unwrap();
-        let served = light.as_mut().poll(&mut cx).is_ready();
-        assert!(
-            served,
-            "a free slot was not handed to the waiter behind a cancelled one"
-        );
+        let Poll::Ready(Some(permit)) = light.as_mut().poll(&mut cx) else {
+            panic!("a free slot was not handed to the waiter behind a cancelled one");
+        };
+        assert_eq!(permit.slots(), 1);
     });
 }

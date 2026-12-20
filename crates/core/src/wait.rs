@@ -147,9 +147,9 @@ const PACING: u64 = u64::MAX;
 
 /// What one segment fetch waits on now. Hedges keep none, so they never hide it.
 ///
-/// `step`, `progressed` and `pacing` must not run at the same time as each other: the wire
-/// clock assumes one writer. The fetch task writes, or the connection that serves its
-/// request while that task waits for the reply. `view` may run at any time.
+/// The wire clock requires one writer at a time across `step`, `progressed` and `pacing`.
+/// A connection can still write while draining an abandoned reply, so do not reuse
+/// its `Wait` for a new attempt until the drain finishes. `view` may run at any time.
 pub struct Wait {
     stage: AtomicU8,
     since: AtomicU64,
