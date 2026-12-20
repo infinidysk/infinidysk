@@ -20,7 +20,9 @@ use tokio::runtime::{Handle, Runtime};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
-use super::{KIB, REPETITIONS, SEED, Trace, client, generate, plain, read, seek_read, usage};
+use super::{
+    KIB, REPETITIONS, SEED, Trace, client, generate, plain, read, seek_read, usage, wait_for_idle,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -180,22 +182,6 @@ pub(super) fn scenarios(filter: &str) -> impl Iterator<Item = super::Scenario> +
         })
 }
 
-async fn wait_for_permits(client: &Client, expected: usize, mode: &str) -> Result<()> {
-    time::timeout(Duration::from_secs(5), async {
-        while client.free_permits() != Some(expected) {
-            time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .map_err(|_| {
-        format!(
-            "{mode} did not restore {expected} free permits within 5s (observed {:?})",
-            client.free_permits()
-        )
-    })?;
-    Ok(())
-}
-
 pub(super) fn run(
     filter: &str,
     json_path: Option<&str>,
@@ -296,7 +282,7 @@ pub(super) fn run(
                     let playback_bodies = if playing { scenario.articles } else { 0 };
                     assert!(server.body_commands() <= usize::from(!idle) * 6 + playback_bodies);
                     assert!(server.stat_commands() <= if idle { 0 } else { 122 });
-                    restoration = wait_for_permits(&client, permits, mode).await;
+                    restoration = wait_for_idle(&client, permits, mode).await;
                     return Ok(json!({ "availabilityMs": elapsed.as_secs_f64() * 1000.0,
                         "providerBytes": bytes, "bodyCommands": server.body_commands(), "statCommands": server.stat_commands(),
                         "playback": playback_metrics, "preemptions": preemptions,
@@ -311,7 +297,7 @@ pub(super) fn run(
                     let seconds = started.elapsed().as_secs_f64();
                     let provider_bytes = client.stats()[0].workloads[Workload::Health as usize].bytes;
                     let cpu_ms = usage::cpu_ms_since(cpu);
-                    restoration = wait_for_permits(&client, permits, mode).await;
+                    restoration = wait_for_idle(&client, permits, mode).await;
                     return Ok(json!({
                         "verificationMs": seconds * 1000.0,
                         "verifiedMbPerS": result.verified_bytes as f64 / seconds / 1e6,
@@ -373,7 +359,7 @@ pub(super) fn run(
                     }
                 } else { (0, 0, 0.0) };
                 let recovering = Instant::now();
-                restoration = wait_for_permits(&client, permits, mode).await;
+                restoration = wait_for_idle(&client, permits, mode).await;
                 let stats = &client.stats()[0].workloads;
                 let repair_bytes = stats[Workload::Health as usize].bytes;
                 assert_eq!(stats[Workload::Queue as usize].bytes, 0);

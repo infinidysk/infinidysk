@@ -25,6 +25,7 @@ use infinidysk_stream::{Layout, Segment, SegmentReader};
 use infinidysk_testkit::{Corpus, Impairment, LoopbackServer};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::runtime::{Builder, Runtime};
+use tokio::time;
 
 const SEED: u64 = 1025;
 const READ_SIZE: usize = 64 * 1024;
@@ -301,9 +302,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         if !json.is_empty() {
             json.push(',');
         }
-        result.write_json(scenario.name, &mut json);
         // Keep the failing scenario's metrics and traces available for diagnosis.
         validation = result.validate(scenario);
+        result.write_json(scenario.name, &mut json, &validation);
         if validation.is_err() {
             break;
         }
@@ -444,6 +445,24 @@ fn generate(scenario: &Scenario) -> (Corpus, Arc<Layout>) {
     (corpus, Arc::new(layout))
 }
 
+/// A losing hedge may still be draining after the reader returns. Take BODY
+/// snapshots only after all requests settle, outside the measured read.
+async fn wait_for_idle(client: &Client, expected: usize, mode: &str) -> Result<(), Box<dyn Error>> {
+    time::timeout(Duration::from_secs(5), async {
+        while client.free_permits() != Some(expected) || client.stats().iter().any(|s| s.busy != 0) {
+            time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        format!(
+            "{mode} did not become idle within 5s (expected {expected} free permits, observed {:?}, {} requests busy)",
+            client.free_permits(), client.stats().iter().map(|s| s.busy).sum::<usize>()
+        )
+    })?;
+    Ok(())
+}
+
 #[allow(clippy::significant_drop_tightening)] // False positive: the client Arcs move into `read`.
 fn run(
     scenario: &Scenario,
@@ -466,6 +485,7 @@ fn run(
     client_rt.block_on(async {
         // Warmup doubles as the initial correctness run.
         let warm = client(scenario, port, primary, client_rt)?;
+        let permits = warm.free_permits().ok_or("no provider for permit check")?;
         let (actual_bytes, matched, _) = read_checked(
             scenario,
             Arc::clone(&warm),
@@ -475,6 +495,7 @@ fn run(
             None,
         )
         .await?;
+        wait_for_idle(&warm, permits, scenario.name).await?;
         let warm = scenario.warm.then_some(warm);
         let mut bodies_before = server.body_commands();
         let warmup = ReadCheck {
@@ -518,18 +539,19 @@ fn run(
             };
             let delivered_bytes = corpus.data.len() * scenario.viewers.max(1);
             timing.cpu_ms_per_mb = usage::cpu_ms_since(cpu) / (delivered_bytes as f64 / 1e6);
-            let bodies = server.body_commands();
-            *check = ReadCheck {
-                matched,
-                bodies: bodies - bodies_before,
-            };
-            bodies_before = bodies;
             total.add(&timing);
             io_stats = client.io_runtime_stats().map(|mut s| {
                 s.migrations = s.migrations.saturating_sub(mig_before);
                 s
             });
             traces = rep_traces.into_iter().map(|t| t.summary()).collect();
+            wait_for_idle(&client, permits, scenario.name).await?;
+            let bodies = server.body_commands();
+            *check = ReadCheck {
+                matched,
+                bodies: bodies - bodies_before,
+            };
+            bodies_before = bodies;
         }
         total.divide(REPETITIONS);
         Ok::<_, Box<dyn Error>>(Outcome {
@@ -880,12 +902,16 @@ impl Outcome {
         Ok(())
     }
 
-    fn write_json(&self, name: &str, out: &mut String) {
+    fn write_json(&self, name: &str, out: &mut String, validation: &Result<(), String>) {
+        let _ = write!(out, r#""{name}":{{"#);
+        if let Err(error) = validation {
+            let _ = write!(out, r#""validationError":{},"#, serde_json::json!(error));
+        }
         let t = &self.timing;
         // `sha256Match` keeps the original key; the bytes are compared directly.
         let _ = write!(
             out,
-            r#""{name}":{{"deterministic":{{"expectedBytes":{},"actualBytes":{},"sha256Match":{},"bodyCommands":{}}},"timing":{{"wallSeconds":{:.3},"throughputMbps":{:.3},"timeTo8MbMs":{:.1},"timeTo64MbMs":{:.1},"longestReadGapMs":{:.1},"p05WindowThroughputMbps":{:.3},"p50WindowThroughputMbps":{:.3},"cpuMsPerMb":{:.3},"maxRssBytes":{}}}}}"#,
+            r#""deterministic":{{"expectedBytes":{},"actualBytes":{},"sha256Match":{},"bodyCommands":{}}},"timing":{{"wallSeconds":{:.3},"throughputMbps":{:.3},"timeTo8MbMs":{:.1},"timeTo64MbMs":{:.1},"longestReadGapMs":{:.1},"p05WindowThroughputMbps":{:.3},"p50WindowThroughputMbps":{:.3},"cpuMsPerMb":{:.3},"maxRssBytes":{}}}}}"#,
             self.expected_bytes,
             self.actual_bytes,
             self.data_match(),
@@ -986,7 +1012,12 @@ mod tests {
         result.validate(&scenario).unwrap();
         result.repetitions[1].bodies += 1;
         assert_eq!(result.body_commands(), 8);
-        let error = result.validate(&scenario).unwrap_err();
+        let validation = result.validate(&scenario);
+        let mut json = String::new();
+        result.write_json(scenario.name, &mut json, &validation);
+        let report: serde_json::Value = serde_json::from_str(&format!("{{{json}}}")).unwrap();
+        let error = report[scenario.name]["validationError"].as_str().unwrap();
+        assert_eq!(error, validation.unwrap_err());
         assert!(
             error.contains("repetition 2") && error.contains("9 BODY"),
             "{error}"
@@ -1023,8 +1054,6 @@ mod tests {
                 .unwrap_err()
                 .contains("repetition 2")
         );
-        let mut json = String::new();
-        result.write_json(scenario.name, &mut json);
-        assert!(json.contains(r#""sha256Match":false"#));
+        assert!(!result.data_match());
     }
 }
