@@ -2029,6 +2029,46 @@ async fn a_missing_probe_that_only_a_blocked_member_uses_keeps_the_archive() {
     assert_eq!(db.children(job.id).await.unwrap().len(), 1);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_surviving_probe_that_does_not_fit_is_read_from_another_provider() {
+    let video = mkv(10_000, 1);
+    let notes = noisy_mkv(36, 5_000);
+    let chunks = [("Clip.mkv", &video), ("notes.txt", &notes)].map(|(name, data)| Chunk {
+        name,
+        total: data.len() as u64,
+        data,
+        split_before: false,
+        split_after: false,
+        service: 0,
+    });
+    let vol = rar5_volume(0, true, &chunks);
+    let mut parts = post("r", "x.rar", &vol, 1000);
+    let mut claims = vec![1000; parts.len()];
+    claims[12] = 1300;
+    claims[13] = 700;
+    let xml = nzb_segments([("x.rar", parts.iter().zip(claims))]);
+    // Article 13 is gone everywhere. The primary's copy of article 12 is short;
+    // the backup's copy fits the uniform layout.
+    let backup = vec![parts[12].clone()];
+    repost_range(&mut parts, &vol, 12, 12_000..12_800);
+    parts.remove(13);
+    let server = LoopbackServer::start(parts).await.unwrap();
+    let second = LoopbackServer::start(backup).await.unwrap();
+    let queue = queue_on(&[&server, &second]).await;
+    let db = queue.db().clone();
+    queue.update_rules(|r| r.blocklist = vec!["NOTES*".to_owned()]);
+    let history = run(&queue, &db, &xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert!(second.body_commands() >= 1);
+    let job = db.item_by_path("/content/tv/job").await.unwrap().unwrap();
+    assert_eq!(db.children(job.id).await.unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn an_inner_nzb_read_exposes_a_shift_when_all_declared_sizes_match() {
     let (data, parts) = distinct_parts(1025, 100);

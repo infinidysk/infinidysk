@@ -61,11 +61,16 @@ async fn check_pair(
         probes => {
             // A probe is speculative: the article may serve only blocked members.
             // Keep the uniform lengths and let check_articles fail the outputs that
-            // use it. A probe that was read must still fit them.
+            // use it. A probe that was read must still fit them, from another
+            // provider if its first copy does not.
+            let len = u32::try_from(part).expect("MAX_DECODED_LEN fits in u32");
             for (index, body) in [(i, probes.0), (j, probes.1)] {
+                let expected = Expect::exact(index as u64 * part, len);
                 match body {
-                    Some(b) if b.offset != index as u64 * part || b.data.len() as u64 != part => {
-                        return Err(missing(name));
+                    Some(b) if !expected.admits_body(&b) => {
+                        if fetch(job, &ids[index], Some(expected)).await?.is_none() {
+                            return Err(missing(name));
+                        }
                     }
                     Some(_) => {}
                     None if job.inspected() || ids[index].is_empty() => return Err(missing(name)),
