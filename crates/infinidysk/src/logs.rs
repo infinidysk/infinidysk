@@ -217,10 +217,11 @@ impl io::Write for Queued {
 /// (`exec`, `std::process::exit`).
 ///
 /// The queued lines are written on a best effort: it waits for the writer thread for about
-/// 1.1 s at most (see `Sink::close`), and the lines not written by then are lost when the
-/// process ends first. A line logged after it returns is in the file before the call that
-/// logs it returns; that call waits while the writer thread is still in a write. Does nothing
-/// before [`Capture::persisted`] ran, and nothing the second time.
+/// 1.1 s at most, and for stdout when upstream prints that the queue stayed full (see
+/// `Sink::close`). The lines not written by then are lost when the process ends first. A
+/// line logged after it returns is in the file before the call that logs it returns; that
+/// call waits while the writer thread is still in a write. Does nothing before
+/// [`Capture::persisted`] ran, and nothing the second time.
 pub fn close() {
     if let Some(sink) = SINK.get() {
         sink.close();
@@ -323,19 +324,17 @@ impl Sink {
         if self.dropped.dropped_lines() <= self.noticed.load(Ordering::Relaxed) {
             return None;
         }
-        // One thread at a time, and none waits: the thread that holds the lock gives the
-        // notice. The count and the clock are read under the lock, so a thread that was held
-        // gives no old count, and the interval moves only when a notice goes out.
+        // One thread at a time, and none waits: a thread that finds the lock taken leaves the
+        // notice to its holder or to a later event. The count and the clock are read under
+        // the lock, so a thread that was held gives no old count, and the interval moves only
+        // when a notice goes out.
         let mut after = self.notice_after.try_lock().ok()?;
+        let elapsed = || u64::try_from(self.opened.elapsed().as_millis()).unwrap_or(u64::MAX);
         let dropped = self.dropped.dropped_lines();
-        let now = u64::try_from(self.opened.elapsed().as_millis()).unwrap_or(u64::MAX);
-        if now < *after || dropped <= self.noticed.load(Ordering::Relaxed) {
+        if elapsed() < *after || dropped <= self.noticed.load(Ordering::Relaxed) {
             return None;
         }
-        *after = now.saturating_add(NOTICE_MS);
-        self.noticed.store(dropped, Ordering::Relaxed);
-        drop(after);
-        Some(Entry {
+        let notice = Entry {
             time: now_ms(),
             level: Level::Warn,
             target: module_path!().to_owned(),
@@ -346,7 +345,13 @@ impl Sink {
             fields: format!("dropped={dropped} reason=the log folder is too slow"),
             task: None,
             run: Some(*RUN),
-        })
+        };
+        // The interval counts from a moment after the notice got its time, so the times of
+        // two notices are at least the interval apart, however long this thread was held.
+        *after = elapsed().saturating_add(NOTICE_MS);
+        self.noticed.store(dropped, Ordering::Relaxed);
+        drop(after);
+        Some(notice)
     }
 }
 
