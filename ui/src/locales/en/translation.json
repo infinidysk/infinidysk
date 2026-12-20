@@ -910,10 +910,6 @@
     "version": {
       "built_after": "{{build}}, built after {{version}}",
       "built_after_commit": "{{build}}, built after {{version}} from {{commit}}",
-      "link": "infinidysk {{version}}. System",
-      "link_channel": "infinidysk {{channel}} build {{version}}. System",
-      "link_channel_update": "infinidysk {{channel}} build {{version}}. System. Update available",
-      "link_update": "infinidysk {{version}}. System. Update available",
       "update_available": "Update available"
     }
   },
