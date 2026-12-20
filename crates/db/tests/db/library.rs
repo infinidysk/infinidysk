@@ -1,6 +1,60 @@
-use infinidysk_core::{ItemId, ItemKind};
-use infinidysk_db::{Conversion, ConversionOwner, Db, Item};
+use infinidysk_core::{ItemId, ItemKind, JobId};
+use infinidysk_db::{Conversion, ConversionOwner, Db, Item, UnownedDelete};
 use uuid::Uuid;
+
+pub(super) async fn shared_link(db: &Db) {
+    let root = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let category = Item::child(&root, "shared", ItemKind::Directory).unwrap();
+    let dir = Item::child(&category, "1", ItemKind::Directory).unwrap();
+    let file = Item::child(&dir, "a.mkv", ItemKind::NzbFile).unwrap();
+    let other = Item::child(&dir, "b.mkv", ItemKind::NzbFile).unwrap();
+    db.insert(&[category, dir.clone(), file.clone(), other.clone()], &[])
+        .await
+        .unwrap();
+    let job = JobId::new();
+    db.stamp_jobs(&[(dir.path, job)]).await.unwrap();
+    let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+    db.record_owner(a, file.id, Some(1), "/tv/a.mkv", Some(job))
+        .await
+        .unwrap();
+    let path = "/library/a.strm";
+    // Inventory finds the link without a download id. It cannot take over the job.
+    assert!(
+        !db.record_link_owner(b, &file, Some(2), path, None)
+            .await
+            .unwrap()
+    );
+    assert!(db.owners(b).await.unwrap().is_empty());
+    let owner = db.owners(a).await.unwrap().pop().unwrap();
+    assert_eq!(db.forget_owner(a, &owner).await.unwrap(), Some(file.id));
+    assert!(!db.delete_unowned(file.id).await.unwrap());
+    assert_eq!(
+        db.delete_unowned_exact(dir.id, true, None).await.unwrap(),
+        UnownedDelete::Owned
+    );
+    assert_eq!(
+        db.delete_unowned_exact(file.id, false, None).await.unwrap(),
+        UnownedDelete::Owned
+    );
+
+    // Only a verified replacement may clear the hold at this path.
+    assert!(
+        !db.record_link_owner(b, &other, None, path, Some(JobId::new()))
+            .await
+            .unwrap()
+    );
+    assert!(!db.delete_unowned(file.id).await.unwrap());
+    assert!(
+        db.record_link_owner(b, &other, None, path, Some(job))
+            .await
+            .unwrap()
+    );
+    assert!(db.delete_unowned(file.id).await.unwrap());
+    assert_eq!(db.owner_jobs(other.id).await.unwrap(), [(b, job)]);
+    let owner = db.owners(b).await.unwrap().pop().unwrap();
+    assert_eq!(db.forget_owner(b, &owner).await.unwrap(), Some(other.id));
+    assert!(db.delete_unowned(other.id).await.unwrap());
+}
 
 /// A stale rollback must leave a newer move alone. A failed rollback must
 /// leave the journal and every owner together for another attempt.

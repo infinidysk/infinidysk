@@ -15,7 +15,7 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnownedDelete {
     Removed,
-    /// An Arr owns the item or something below it; nothing went.
+    /// An Arr owns or links to the item or something below it.
     Owned,
     /// A non-recursive delete (`rmdir`) targeted a folder that still holds entries.
     NotEmpty,
@@ -63,7 +63,7 @@ fn under(folder: &str) -> String {
 }
 
 impl Db {
-    /// Deletes `id` like [`Db::delete_item`] if it exists and no Arr owns it or anything
+    /// Deletes `id` like [`Db::delete_item`] if it exists and no Arr owns or links to it or anything
     /// below it, checked in the same transaction. Returns whether it went.
     pub async fn delete_unowned(&self, id: ItemId) -> Result<bool, Error> {
         Ok(self.unowned_delete(id, true, true, None).await? == UnownedDelete::Removed)
@@ -94,12 +94,13 @@ impl Db {
     ) -> Result<UnownedDelete, Error> {
         // READ COMMITTED lets the check below see an owner or child committed while the lock waited.
         const ISOLATION: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
-        // `1` when an Arr owns `$1` or anything below it, `0` when none does; no row when
+        // `1` when an Arr owns or links to `$1` or anything below it, `0` when none does; no row when
         // `$1` does not exist.
         const CHECK_RECURSIVE: &str = "WITH RECURSIVE sub (id) AS ( \
                 SELECT id FROM items WHERE id = $1 \
                 UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
             SELECT CASE WHEN EXISTS (SELECT 1 FROM arr_owners o JOIN sub ON o.item_id = sub.id) \
+                OR EXISTS (SELECT 1 FROM arr_link_holds h JOIN sub ON h.item_id = sub.id) \
                 THEN 1 ELSE 0 END FROM items WHERE id = $1";
         // Same as `CHECK_RECURSIVE`, plus `2` when `$1` still has a direct child (`rmdir`).
         const CHECK_EXACT: &str = "WITH RECURSIVE sub (id) AS ( \
@@ -107,6 +108,7 @@ impl Db {
                 UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
             SELECT CASE \
                 WHEN EXISTS (SELECT 1 FROM arr_owners o JOIN sub ON o.item_id = sub.id) THEN 1 \
+                WHEN EXISTS (SELECT 1 FROM arr_link_holds h JOIN sub ON h.item_id = sub.id) THEN 1 \
                 WHEN EXISTS (SELECT 1 FROM items WHERE parent_id = $1) THEN 2 \
                 ELSE 0 \
             END FROM items WHERE id = $1";
@@ -252,6 +254,8 @@ impl Db {
     /// Record a library pointer and retire only the previous claim at that path.
     /// A webhook must name the job stamped on the target's download folder.
     /// A repeated delivery without a file id keeps the id learned from inventory.
+    /// A verified link blocked by another instance protects the file from deletion
+    /// without granting ownership or reporting a successful adoption.
     pub async fn record_link_owner(
         &self,
         instance: Uuid,
@@ -265,12 +269,15 @@ impl Db {
             return Ok(false);
         }
         let dir: String = item.path.split_inclusive('/').take(4).collect();
+        let verify = "SELECT d.job_id, EXISTS (SELECT 1 FROM arr_owners WHERE item_id = i.id
+                          AND instance_id <> $1 AND job_id IS NOT NULL)
+                      FROM items i LEFT JOIN items d ON d.path = $2
+                      WHERE i.id = $3 AND i.path = $4 AND (d.job_id = $5 OR $5 IS NULL)";
+        let hold = "INSERT INTO arr_link_holds (instance_id, path, item_id) VALUES ($1, $2, $3)
+                    ON CONFLICT (instance_id, path) DO UPDATE SET item_id = excluded.item_id
+                    WHERE arr_link_holds.item_id <> excluded.item_id";
         let sql = "INSERT INTO arr_owners (instance_id, item_id, file_id, path, job_id)
-                   SELECT $1, i.id, $2, $3, d.job_id FROM items i
-                   LEFT JOIN items d ON d.path = $4
-                   WHERE i.id = $5 AND i.path = $6 AND (d.job_id = $7 OR $7 IS NULL)
-                   AND NOT EXISTS (SELECT 1 FROM arr_owners WHERE item_id = i.id
-                                   AND instance_id <> $1 AND job_id IS NOT NULL)
+                   VALUES ($1, $2, $3, $4, $5)
                    ON CONFLICT (instance_id, item_id) DO UPDATE SET
                      file_id = CASE WHEN arr_owners.path = excluded.path
                                     THEN COALESCE(excluded.file_id, arr_owners.file_id)
@@ -278,11 +285,31 @@ impl Db {
                      path = excluded.path, job_id = COALESCE(excluded.job_id, arr_owners.job_id)";
         let recorded = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
+            // Serialize validation and publication with the subtree lock in unowned_delete.
+            if matches!(self.pool, Pool::Postgres(_)) {
+                sqlx::query("SELECT id FROM items WHERE id = $1 FOR UPDATE")
+                    .bind(item.id.0).execute(&mut *tx).await?;
+            }
+            let verified: Option<(Option<Uuid>, bool)> = sqlx::query_as(verify)
+                .bind(instance).bind(dir.trim_end_matches('/')).bind(item.id.0)
+                .bind(&item.path).bind(expected.map(|j| j.0))
+                .fetch_optional(&mut *tx).await?;
+            let Some((job, claimed)) = verified else {
+                tx.rollback().await?;
+                return Ok(false);
+            };
+            if claimed {
+                sqlx::query(hold).bind(instance).bind(path).bind(item.id.0)
+                    .execute(&mut *tx).await?;
+                tx.commit().await?;
+                return Ok(false);
+            }
             let done = sqlx::query(sql)
-                .bind(instance).bind(file_id).bind(path).bind(dir.trim_end_matches('/'))
-                .bind(item.id.0).bind(&item.path).bind(expected.map(|j| j.0))
+                .bind(instance).bind(item.id.0).bind(file_id).bind(path).bind(job)
                 .execute(&mut *tx).await?;
             if done.rows_affected() > 0 {
+                sqlx::query("DELETE FROM arr_link_holds WHERE instance_id = $1 AND path = $2")
+                    .bind(instance).bind(path).execute(&mut *tx).await?;
                 sqlx::query("DELETE FROM arr_owners WHERE instance_id = $1 AND path = $2 AND item_id <> $3")
                     .bind(instance).bind(path).bind(item.id.0).execute(&mut *tx).await?;
             }

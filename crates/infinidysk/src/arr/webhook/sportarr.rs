@@ -288,4 +288,33 @@ async fn sportarr_imports_follow_links_without_releasing_items() {
     second.id = Uuid::now_v7();
     deliver(&discovery, &second, job).await;
     assert_eq!(db.owners(second.id).await.unwrap().len(), 0);
+
+    // A manual delete from the downloading Arr must leave a second library's link usable.
+    let owner = Arr {
+        id: Uuid::now_v7(),
+        profile: Profile::Sonarr,
+        ..second.clone()
+    };
+    db.record_owner(owner.id, absent.id, Some(11), "/tv/a.mkv", Some(absent_job))
+        .await
+        .unwrap();
+    fs::remove_file(&path).unwrap();
+    symlink(format!("/mnt/test/{}", absent.id.ids_path()), &path).unwrap();
+    deliver(&discovery, &second, absent_job).await;
+    assert_eq!(db.owner_instances(absent.id).await.unwrap(), [owner.id]);
+    let delete = json!({"eventType":"EpisodeFileDelete", "deleteReason":"manual",
+        "episodeFile":{"id":11,"path":"/tv/a.mkv"}});
+    assert!(
+        discovery
+            .apply(&db, &owner, delete.to_string().as_bytes())
+            .await
+            .is_ok()
+    );
+    assert!(db.owner_instances(absent.id).await.unwrap().is_empty());
+    assert!(db.item(absent.id).await.unwrap().is_some());
+    deliver(&discovery, &second, absent_job).await;
+    assert_eq!(
+        db.owner_jobs(absent.id).await.unwrap(),
+        [(second.id, absent_job)]
+    );
 }
