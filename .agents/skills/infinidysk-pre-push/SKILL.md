@@ -1,26 +1,26 @@
 ---
 name: infinidysk-pre-push
-description: Ten checks to run on your own diff before `git push`, taken from the review findings that repeat across infinidysk PRs. Use before every push that changes `crates/` or `ui/`.
+description: Review your diff before every `git push` that changes `crates/` or `ui/`.
 ---
 
 # Pre-push checklist
 
-Read your diff (`git diff origin/main...HEAD`) once for each item that applies. Each item needs only the diff. Fix what you find, or state the reason in the PR description.
+Check `git diff origin/main...HEAD` against the applicable items. Use the diff alone. Fix each finding or explain it in the PR description.
 
-The list holds at most ten items. To add an item, replace the one that found the least.
+Keep the file under 700 words. Limit the list to ten checks. Replace the least useful check first.
 
 ## Rust (`crates/`)
 
-1. **Read, then write.** Find each value the diff reads and later writes back or acts on: a status, a settings snapshot, a key list, a timestamp, a `peek` before an `insert`. If an `.await` or a lock release is between the read and the write, make them one SQL statement, one `begin_write()` transaction or one exclusive guard, or compare a revision or epoch in the write. `Db::write_permit` is a shared guard. It does not exclude another writer.
-2. **Unknown is not "no".** Find each error, timeout or stall the diff turns into `false`, `None`, an empty list or a log line (`.ok()`, `unwrap_or_default()`, `flatten()`, `Err(_) => Ok(false)`). Only `NotFound` means absent. No other error may reach a step that deletes, marks a pass clean or complete, or retires a key. One failed folder, Arr instance or provider must not stop the items that do not depend on it. Text for an unknown result says "may".
-3. **Blocking work outlives its future.** For each `spawn_blocking`, and each timeout or `select!` around one, assume the caller is dropped while the closure runs. The closure owns what it needs: the permit, the lock, the cleanup guard. The next pass handles a write that lands late.
-4. **Limits before reads.** For each read of an archive, a file, child output or a request body, and each map keyed by caller input, name the byte or entry limit. The limit applies before the bytes are buffered. Every path that adds to a capped count charges the same counter.
-5. **Redaction order.** When the diff changes a redactor, or logs text from a provider, proxy or database: classify the text first, find every secret span in the original text, mask the merged spans once, truncate last. Add a test where one secret contains or overlaps another.
-6. **A test fails without its line.** For each new test, name the production line it guards. An assertion must fail when that line is removed. Do not accept `expect_err` on any error, an assertion on a value set before the step, or `<=` where the exact value is known. No fixed `sleep` to order tasks, no port freed before its use, no wait without a timeout, no dependence on `PG*` or locale variables.
+1. **Stale reads.** Trace each decision or write based on an earlier read. Across an `.await` or lock release, check what another writer can change. Use one SQL statement, one `begin_write()` transaction, an exclusive guard or a revision check in the write. `Db::write_permit` allows concurrent writers.
+2. **Hidden errors.** Trace timeouts, stalls, `.ok()`, `flatten()`, `unwrap_or_default()` and `Err(_)` to the action they allow. Path checks like `exists()` hide permission errors. Only `NotFound` means a path is absent. An unknown result must never justify deletion, key retirement or marking a pass clean or complete. Keep transient failures retryable. Continue independent folders, Arr instances and providers. Use "may" for uncertain results.
+3. **Interrupted writes.** Assume an error, cancellation or restart between dependent writes. Find the transaction that covers both or show how a retry finishes from durable state without duplicating work. A `spawn_blocking` closure can outlive its caller. It must own its permit, lock and cleanup guard. Check how the next pass handles a late write.
+4. **Input limits.** Find the byte or entry limit before buffering files, archives, child output or request bodies, or growing maps keyed by caller input. Check sizes and offsets for overflow before allocating or slicing. Bound the expanded total before each clone, repeat or range expansion. Count every path toward the same cap.
+5. **Redaction.** For redactors and provider, proxy or database logs, classify the original text. Find all secret spans, merge overlaps, mask once, then truncate. Check for a test with overlapping or nested secrets.
+6. **Test evidence.** Which assertion would fail without the guarded line? Check that the fixture reaches the guard. Rule out false passes from cache hits, fallback timeouts or unrelated errors. Assert the exact error or value when known. Bound waits, synchronize tasks without `sleep` or `yield_now`, and keep ports reserved until use. Avoid dependence on ambient `PG*` or locale variables.
 
 ## UI (`ui/`)
 
-7. **Late results.** For each `onSuccess`, `onError` and state update after an `await`, assume the user changed the selection, the draft, the dialog or the viewer before it ran. Compare the submitted snapshot, and the settings `revision`, with the current one before the handler sets state, closes a dialog or writes the query cache.
-8. **Refresh and failure paths.** For each new `useQuery` key, name what refetches it: a mutation, an entry in `ui/src/live.ts`, or the reconnect handler in `ui/src/layout.tsx`. Focus refetch is off. For each query or mutation the diff renders, find `isError` with cached data and without. The error and the last action outcome show in both branches. A changed input clears its old error.
-9. **Translations.** A `t()` value that holds server text (`error.message`, a reason, a step) becomes `Trans` with a `lang="en"` element. A `t()` result is never passed into another `t()` and never joined with a string. A message with a count has `_one` and `_other`, is called with `count`, and gets the same rounded number the page shows. Changed English text gets a new key. Only the English catalog changes.
-10. **`DESIGN.md` greps on added lines.** `h-auto`, `p-0` or a bare `text-xs` link: add a 24px hit area. An error shown after an action: `role="alert"`. `title=`: it only repeats visible text. Error or path text: `break-words`. A delete of more than one file: `TextConfirmDialog`.
+7. **Late results.** Assume responses arrive out of order. In `onSuccess`, `onError` and after `await`, compare the submitted selection, draft, dialog, viewer or settings `revision` with current state before updating it, closing a dialog or writing the query cache.
+8. **Refresh and errors.** Focus refetch is off. For each new `useQuery` key, find the mutation, live event (`ui/src/live.ts`) or reconnect handler (`ui/src/layout.tsx`) that refetches it. Check `isError` with and without cached data. Show the error and last action outcome in both cases. Clear stale errors when inputs change.
+9. **Translations.** Use whole messages. Never join fragments or insert translated labels. Mark server text with `lang="en"`. Use `Trans` to include it in a message. Give each independent count its own `_one` and `_other` forms. Pass the displayed rounded value as `count`. Feature PRs edit only the English catalog. Keep keys for wording fixes. Replace them for changed facts, numbers, actions or consequences.
+10. **`DESIGN.md` checks.** Check `h-auto`, `p-0` and small links for a 24×24px hit area. If a form or dialog stays open after failure, show the error beside its actions with `role="alert"`. Use `title` only to repeat visible content. Wrap paths and errors with `break-words` or `break-all`. Require `TextConfirmDialog` for bulk deletes.
