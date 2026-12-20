@@ -1567,7 +1567,13 @@ async fn observe(
     } else {
         Slots::new(file, budget)?
     };
-    let stored_source = metadata::restore(metadata, &mut slots, sources, set_id, size, budget)?;
+    // A stored member can consist of just one shifted ID. Its old offset
+    // cannot override fresh placement. Prove reordered sources from their bytes.
+    let stored_source = if reorder {
+        None
+    } else {
+        metadata::restore(metadata, &mut slots, sources, set_id, size, budget)?
+    };
     let mut identity = Identity::new(sources, size, budget)?;
     if identity.checks_slices() {
         // Reserved before reads are admitted, so no body is fetched for a buffer that cannot fit.

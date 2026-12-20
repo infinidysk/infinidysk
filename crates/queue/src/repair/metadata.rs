@@ -289,8 +289,13 @@ impl Refresh<'_> {
             })?;
             let end = start.checked_add(segments.items.len())?;
             let items = source.segments.items.get(start..end)?;
-            // Empty message IDs alone cannot identify a source.
-            let exact = items.iter().any(|s| !s.id.is_empty())
+            // A repaired member may lie entirely in the omission. Its exact
+            // set and file proof must then identify the source on a later pass.
+            let exact = (items.iter().any(|s| !s.id.is_empty())
+                || (segments.sizes_trusted
+                    && proof
+                        .as_ref()
+                        .is_some_and(|p| p.set_id.is_some() && p == &source.proof)))
                 && items.iter().zip(&segments.items).all(|(a, b)| a.id == b.id);
             // Only replace the exact NZB sequence at the same proven boundaries.
             // A sliced member may lie entirely inside an omitted part.

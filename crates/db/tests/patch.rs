@@ -1262,10 +1262,34 @@ async fn sibling_changes_before_or_after_settlement_require_a_new_check() {
         sibling.path = "/content/sibling.bin".into();
         let meta = BlobId::new();
         sibling.meta_blob = Some(meta);
+        let other = Owner::Item(sibling.id);
         db.insert(&[sibling], &[(meta, b"initial")]).await.unwrap();
         let id = db.request_par2(owner, false, 0).await.unwrap().unwrap();
         let job = db.claim_par2(1).await.unwrap().unwrap();
+        let original = fixture.source().await;
+        let batch = |sibling| {
+            vec![
+                (original.clone(), b"first".to_vec()),
+                (sibling, b"second".to_vec()),
+            ]
+        };
+        let patches = [patch()];
+        let stale = db.repair_source(other).await.unwrap().unwrap();
         db.update_blob(meta, b"during verification").await.unwrap();
+        assert!(
+            !db.publish_replacements(
+                (),
+                &original,
+                &patches,
+                batch(stale),
+                vec![],
+                Some(job.claim())
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(fixture.source().await, original);
+        assert_eq!(db.repair_files(None).await.unwrap(), []);
         db.finish_par2(job.claim(), 2, "", 0, 0, 2, None, 0)
             .await
             .unwrap();
@@ -1274,6 +1298,24 @@ async fn sibling_changes_before_or_after_settlement_require_a_new_check() {
             4
         );
         let job = db.claim_par2(3).await.unwrap().unwrap();
+        let fresh = db.repair_source(other).await.unwrap().unwrap();
+        // A lost commit reply can replay the identical two-file publication.
+        for _ in 0..2 {
+            assert!(
+                db.publish_replacements(
+                    (),
+                    &original,
+                    &patches,
+                    batch(fresh.clone()),
+                    vec![],
+                    Some(job.claim())
+                )
+                .await
+                .unwrap()
+            );
+        }
+        assert_eq!(db.blob(meta).await.unwrap().unwrap(), b"second");
+        assert_eq!(db.blob(fixture.meta).await.unwrap().unwrap(), b"first");
         db.finish_par2(job.claim(), 2, "", 0, 0, 4, None, 0)
             .await
             .unwrap();

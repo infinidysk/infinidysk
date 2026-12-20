@@ -650,7 +650,11 @@ impl Db {
         patches: &[Patch],
         metadata: Option<&[u8]>,
     ) -> Result<bool, Error> {
-        self.publish_replacements(guard, source, patches, metadata, Vec::new(), None)
+        let updates = metadata
+            .map(|data| (source.clone(), data.to_vec()))
+            .into_iter()
+            .collect();
+        self.publish_replacements(guard, source, patches, updates, Vec::new(), None)
             .await
     }
 
@@ -659,20 +663,19 @@ impl Db {
         guard: impl Send + 'static,
         source: &Source,
         patches: &[Patch],
-        metadata: Option<&[u8]>,
+        metadata: Vec<(Source, Vec<u8>)>,
         replacements: Vec<(infinidysk_core::PatchId, infinidysk_core::PatchId)>,
         claim: Option<Claim>,
     ) -> Result<bool, Error> {
-        if (patches.is_empty() && (metadata.is_none() || claim.is_none()))
+        if (patches.is_empty() && (metadata.is_empty() || claim.is_none()))
             || patches.len() > MAX_PATCHES
         {
             return Err(Error::RepairBounds("batch size"));
         }
         let (db, source, patches) = (self.clone(), source.clone(), patches.to_vec());
-        let metadata = metadata.map(<[u8]>::to_vec);
         owned(tokio::spawn(async move {
             let result = db
-                .write_patches(&source, &patches, metadata.as_deref(), &replacements, claim)
+                .write_patches(&source, &patches, &metadata, &replacements, claim)
                 .await;
             drop(guard);
             result
@@ -684,7 +687,7 @@ impl Db {
         &self,
         source: &Source,
         patches: &[Patch],
-        metadata: Option<&[u8]>,
+        metadata: &[(Source, Vec<u8>)],
         replacements: &[(infinidysk_core::PatchId, infinidysk_core::PatchId)],
         claim: Option<Claim>,
     ) -> Result<bool, Error> {
@@ -712,41 +715,56 @@ impl Db {
                 sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                     .execute(&mut *tx).await?;
                 sqlx::query("SET LOCAL synchronous_commit = on").execute(&mut *tx).await?;
-                let (lock, id) = match source.owner {
-                    Owner::Item(id) => ("SELECT 1 FROM items WHERE id = $1 FOR UPDATE", id.0),
-                    Owner::Queue(id) => ("SELECT 1 FROM queue WHERE id = $1 FOR UPDATE", id.0),
-                };
-                sqlx::query(lock).bind(id).execute(&mut *tx).await?;
-                // Owner first, then blobs in ID order: deletion takes the same direction.
-                sqlx::query("SELECT id FROM blobs WHERE id = $1 OR id = $2 ORDER BY id FOR UPDATE")
-                    .bind(source.nzb.0).bind(source.metadata.map(|(id, _)| id.0))
-                    .execute(&mut *tx).await?;
+                // Lock the owners before their blobs, each in stable order.
+                if let Owner::Queue(id) = source.owner {
+                    sqlx::query("SELECT id FROM queue WHERE id = $1 FOR UPDATE")
+                        .bind(id.0).execute(&mut *tx).await?;
+                }
+                sqlx::query("SELECT id FROM items WHERE nzb_blob = $1 ORDER BY id FOR UPDATE")
+                    .bind(source.nzb.0).execute(&mut *tx).await?;
+                sqlx::query("SELECT id FROM blobs WHERE id = $1 OR id IN (SELECT meta_blob FROM items WHERE nzb_blob = $1) ORDER BY id FOR UPDATE")
+                    .bind(source.nzb.0).execute(&mut *tx).await?;
             }
-            let current = capture!(&mut *tx, source.owner);
-            if current != Some(source.clone()) {
-                // An uncertain COMMIT of this batch advanced the metadata generation. A replay
-                // that finds exactly that publication succeeded; any other change refuses.
-                let mut replayed = false;
-                if let (Some(current), Some(data), Some((meta, then))) =
-                    (current, metadata, source.metadata)
-                    && current.metadata == then.checked_add(1).map(|next| (meta, next))
-                    && current == (Source { metadata: current.metadata, ..source.clone() })
-                {
-                    let stored: Option<Vec<u8>> =
-                        sqlx::query_scalar("SELECT data FROM blobs WHERE id = $1")
-                            .bind(meta.0).fetch_optional(&mut *tx).await?;
-                    replayed = stored.as_deref() == Some(data);
-                    for (patch, descriptor) in patches.iter().zip(&encoded) {
-                        if !replayed {
-                            break;
-                        }
-                        let row: Option<(Uuid, i64, Vec<u8>)> = sqlx::query_as(
-                            "SELECT nzb_blob, generation, descriptor FROM repair_patches WHERE id = $1",
-                        ).bind(patch.id.0).fetch_optional(&mut *tx).await?;
-                        replayed = row.is_some_and(|(nzb, generation, stored)| {
-                            nzb == source.nzb.0 && generation == source.generation && &stored == descriptor
-                        });
-                    }
+            // An uncertain COMMIT is a success only if every updated file and
+            // every patch already match. Never complete a mixed batch by replay.
+            if !metadata.iter().any(|(file, _)| file == source)
+                && capture!(&mut *tx, source.owner).as_ref() != Some(source)
+            {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            let mut advanced = 0;
+            for (file, data) in metadata {
+                let Some((meta, generation)) = file.metadata else {
+                    return Err(Error::RepairBounds("metadata owner"));
+                };
+                if file.nzb != source.nzb || file.generation != source.generation {
+                    return Err(Error::RepairBounds("metadata source"));
+                }
+                let current = capture!(&mut *tx, file.owner);
+                if current.as_ref() == Some(file) {
+                    continue;
+                }
+                let next = generation.checked_add(1).map(|version| (meta, version));
+                if current != Some(Source { metadata: next, ..file.clone() }) {
+                    tx.rollback().await?;
+                    return Ok(false);
+                }
+                let same: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM blobs WHERE id = $1 AND data = $2)")
+                    .bind(meta.0).bind(data).fetch_one(&mut *tx).await?;
+                if !same {
+                    tx.rollback().await?;
+                    return Ok(false);
+                }
+                advanced += 1;
+            }
+            if advanced != 0 {
+                let mut replayed = advanced == metadata.len();
+                for (patch, descriptor) in patches.iter().zip(&encoded) {
+                    if !replayed { break; }
+                    replayed = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM repair_patches WHERE id = $1 AND nzb_blob = $2 AND generation = $3 AND descriptor = $4)")
+                        .bind(patch.id.0).bind(source.nzb.0).bind(source.generation).bind(descriptor)
+                        .fetch_one(&mut *tx).await?;
                 }
                 tx.rollback().await?;
                 return Ok(replayed);
@@ -788,8 +806,8 @@ impl Db {
                     .bind(&s.message_id).bind(descriptor).execute(&mut *tx).await?;
                 inserted = true;
             }
-            if let Some(data) = metadata {
-                let changed = match (source.metadata, source.owner) {
+            for (file, data) in metadata {
+                let changed = match (file.metadata, file.owner) {
                     (Some((meta, generation)), Owner::Item(item)) => sqlx::query(REPAIRED_METADATA)
                         .bind(meta.0).bind(data).bind(generation).bind(item.0)
                         .bind(source.nzb.0).bind(source.generation)
@@ -800,16 +818,16 @@ impl Db {
                     tx.rollback().await?;
                     return Ok(false);
                 }
-            }
-            // An idempotent retry adds no bytes, so later defect evidence still stands.
-            if let (Some(claim), Some((meta, generation)), Owner::Item(item)) = (claim, source.metadata, source.owner) {
-                let matched = sqlx::query("UPDATE repair_coverage SET generation = generation + 1 WHERE job_id = $1 AND item_id = $2 AND meta_blob = $3 AND generation = $4 AND EXISTS (SELECT 1 FROM repair_jobs WHERE id = $1 AND claim_generation = $5 AND state = 1)")
-                    .bind(claim.id).bind(item.0).bind(meta.0).bind(generation).bind(claim.generation).execute(&mut *tx).await?.rows_affected();
-                if matched == 0 {
-                    tx.rollback().await?;
-                    return Ok(false);
+                if let (Some(claim), Some((meta, generation)), Owner::Item(item)) = (claim, file.metadata, file.owner) {
+                    let matched = sqlx::query("UPDATE repair_coverage SET generation = generation + 1 WHERE job_id = $1 AND item_id = $2 AND meta_blob = $3 AND generation = $4 AND EXISTS (SELECT 1 FROM repair_jobs WHERE id = $1 AND claim_generation = $5 AND state = 1)")
+                        .bind(claim.id).bind(item.0).bind(meta.0).bind(generation).bind(claim.generation).execute(&mut *tx).await?.rows_affected();
+                    if matched == 0 {
+                        tx.rollback().await?;
+                        return Ok(false);
+                    }
                 }
             }
+            // An idempotent retry adds no bytes, so later defect evidence still stands.
             if inserted {
                 sqlx::query(FORGET_DEFECTS).bind(source.nzb.0).execute(&mut *tx).await?;
             }

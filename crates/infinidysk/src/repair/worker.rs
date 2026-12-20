@@ -919,7 +919,8 @@ impl Repairs {
             );
         }
         // The job and its result belong to the whole NZB, so every file needs its proof.
-        for (item, meta) in self.db.par2_files(source.nzb()).await? {
+        let mut updates = Vec::new();
+        for (item, meta, captured) in self.db.par2_files(&source, job.claim()).await? {
             if matches!(owner, infinidysk_db::repair::Owner::Item(id) if id == item) {
                 continue;
             }
@@ -955,24 +956,43 @@ impl Repairs {
                 unavailable("file metadata exceeds the memory allowance")
             );
             let mut covered = Vec::new();
+            let mut changed = false;
             for sources in &verified_sets {
                 let spare = limits
                     .memory_bytes
                     .checked_sub(file_meta_heap_bytes(&metadata))
                     .context(unavailable("file metadata exceeds the memory allowance"))?;
-                repair::refresh_metadata_bounded(&mut metadata, sources, &mut covered, spare)
-                    .map_err(classify)?;
+                changed |=
+                    repair::refresh_metadata_bounded(&mut metadata, sources, &mut covered, spare)
+                        .map_err(classify)?;
             }
             anyhow::ensure!(
                 !covered.is_empty() && covered.iter().all(|covered| *covered),
                 unavailable("PAR2 data does not cover every file in this release")
             );
+            if changed && let Some(captured) = captured {
+                let data = blob::encode_meta(&metadata)?;
+                limits.memory_bytes = limits
+                    .memory_bytes
+                    .checked_sub(
+                        data.capacity() + size_of::<(infinidysk_db::repair::Source, Vec<u8>)>(),
+                    )
+                    .filter(|&left| left >= file_meta_heap_bytes(&metadata))
+                    .context(unavailable(
+                        "refreshed sibling metadata exceeds the memory allowance",
+                    ))?;
+                updates.push((captured, data));
+            }
         }
         drop(verified_sets);
-        let metadata = match context.metadata.as_deref() {
-            Some(metadata) if metadata_changed => Some(blob::encode_meta(metadata)?),
-            _ => None,
-        };
+        if metadata_changed && let Some(metadata) = context.metadata.as_deref() {
+            let data = blob::encode_meta(metadata)?;
+            anyhow::ensure!(
+                data.capacity() <= limits.memory_bytes,
+                unavailable("refreshed file metadata exceeds the memory allowance")
+            );
+            updates.push((source.clone(), data));
+        }
         let repaired = !pending.is_empty();
         let stored_bytes = pending.iter().map(|(_, bytes)| bytes.len() as u64).sum();
         let receipts = if repaired {
@@ -983,7 +1003,7 @@ impl Repairs {
         } else {
             Vec::new()
         };
-        if repaired || metadata.is_some() {
+        if repaired || !updates.is_empty() {
             anyhow::ensure!(
                 !cancel.is_cancelled(),
                 "repair cancelled before publication"
@@ -992,7 +1012,7 @@ impl Repairs {
             let mut publisher = publisher.clone();
             publisher.claim = Some(job.claim());
             let published = publisher
-                .publish(source.clone(), receipts, metadata, cancel)
+                .publish_files(source.clone(), receipts, updates, cancel)
                 .await?;
             progress.published.store(true, Ordering::Relaxed);
             anyhow::ensure!(published, unavailable("source changed before publication"));

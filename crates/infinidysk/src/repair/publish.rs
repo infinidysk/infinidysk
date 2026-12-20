@@ -79,8 +79,22 @@ impl Publisher {
         metadata: Option<Vec<u8>>,
         stopped: &CancellationToken,
     ) -> Result<bool> {
+        let updates = metadata
+            .map(|data| (source.clone(), data))
+            .into_iter()
+            .collect();
+        self.publish_files(source, receipts, updates, stopped).await
+    }
+
+    pub(super) async fn publish_files(
+        &self,
+        source: Source,
+        receipts: Vec<Durable>,
+        metadata: Vec<(Source, Vec<u8>)>,
+        stopped: &CancellationToken,
+    ) -> Result<bool> {
         anyhow::ensure!(
-            receipts.len() <= MAX_PATCHES && (!receipts.is_empty() || metadata.is_some()),
+            receipts.len() <= MAX_PATCHES && (!receipts.is_empty() || !metadata.is_empty()),
             "invalid repair batch size"
         );
         let (publisher, stopped) = (self.clone(), stopped.clone());
@@ -110,7 +124,7 @@ impl Publisher {
         &self,
         source: Source,
         receipts: Vec<Durable>,
-        metadata: Option<Vec<u8>>,
+        metadata: Vec<(Source, Vec<u8>)>,
         stopped: &CancellationToken,
         // Only native invalidation can report before finalization ends.
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] settle: &mut Option<
@@ -195,13 +209,7 @@ impl Publisher {
             writers = publication.writers() => writers,
             () = stopped.cancelled() => return Err(refused()),
         };
-        let commit = self.commit(
-            receipts,
-            &source,
-            &patches,
-            metadata.as_deref(),
-            &mut lifecycle,
-        );
+        let commit = self.commit(receipts, &source, &patches, metadata, &mut lifecycle);
         #[cfg(target_os = "linux")]
         if let Some(mount) = &self.mount
             && let Some(mut native) = mount.capture(&mut writers)?
@@ -263,11 +271,11 @@ impl Publisher {
         receipts: Vec<Durable>,
         source: &Source,
         patches: &[Patch],
-        metadata: Option<&[u8]>,
+        metadata: Vec<(Source, Vec<u8>)>,
         published: &mut Option<infinidysk_db::repair_jobs::Claim>,
     ) -> Result<bool> {
         let db = &self.repairs.db;
-        let coverage = self.claim.filter(|_| metadata.is_some());
+        let coverage = self.claim.filter(|_| !metadata.is_empty());
         if !patches.is_empty() || coverage.is_some() {
             let replacements = receipts
                 .iter()
@@ -286,10 +294,10 @@ impl Publisher {
             }
             return committed;
         }
-        let Some(metadata) = metadata else {
-            return Ok(true);
+        let [(_, data)] = metadata.as_slice() else {
+            anyhow::bail!("metadata batch requires a repair claim");
         };
-        db.publish_repair_metadata(source, metadata, None)
+        db.publish_repair_metadata(source, data, None)
             .await
             .context("repaired file metadata could not be published")
     }

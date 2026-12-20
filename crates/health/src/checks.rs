@@ -266,7 +266,7 @@ impl Health {
         // since this check read the file) has ended.
         let passed = matches!(kept, Some(HealthResult::Healthy | HealthResult::Degraded));
         // A shifted run can exceed playback tolerance even if only one part is
-        // absent. Verify it during the suspect interval before Arr replacement.
+        // absent. Start verification now. The normal confirmation deadline still applies.
         let wants_par2 = (kept == Some(HealthResult::Degraded)
             || (misplaced && next.state == HealthState::Suspect))
             && self.par2
