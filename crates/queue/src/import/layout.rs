@@ -91,8 +91,14 @@ pub(super) async fn layout(
                     trusted = true;
                     uniform(ids, last)
                 }
-                // The STAT check confirms the miss and drops the file.
-                (Some(last), None) if !repeated => uniform(ids, last),
+                // A tail can hold only closing headers. Keep the failed BODY probe
+                // until check_articles knows which segments the outputs use.
+                (Some(last), None) if !repeated => {
+                    if !job.inspected() && !ids[tail].is_empty() {
+                        job.bodies().unavailable_tails.insert(ids[tail].clone());
+                    }
+                    uniform(ids, last)
+                }
                 (_, Some(b))
                     if !repeated
                         && b.offset == part * (n - 1)
