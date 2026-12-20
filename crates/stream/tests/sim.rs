@@ -25,6 +25,7 @@ use infinidysk_stream::{Layout, Segment, SegmentReader};
 use infinidysk_testkit::sim::{Dice, Published, ready, schedule};
 use infinidysk_testkit::{Corpus, LoopbackServer, sim};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::Notify;
 use tokio::task::spawn_local;
 use tokio::time::{Instant, sleep, sleep_until};
 
@@ -215,25 +216,44 @@ async fn play(run: &Run, reader: &mut SegmentReader, offset: u64, len: usize) ->
     }
 }
 
+/// A seek that another task asks the player for.
+#[derive(Default)]
+struct Seek {
+    to: Cell<Option<u64>>,
+    asked: Notify,
+}
+
+impl Seek {
+    fn ask(&self, to: u64) {
+        self.to.set(Some(to));
+        self.asked.notify_one();
+    }
+}
+
 /// Plays from `offset`, where the reader is, until `until`: one segment's bytes per
-/// [`PACE`], from the start again at the end of the file. Seeks to the offset a `seek`
-/// asks for.
+/// [`PACE`], from the start again at the end of the file. A `seek` that is asked for
+/// does not wait for the read in flight, as a player's does not: the read is dropped, and
+/// the seek is played even when it comes at the very end.
 async fn keep_playing(
     run: &Run,
     reader: &mut SegmentReader,
     mut offset: u64,
     until: Instant,
-    seek: &Cell<Option<u64>>,
+    seek: &Seek,
 ) -> Vec<Played> {
     let mut played = Vec::new();
     let mut next = Instant::now();
-    while Instant::now() < until {
-        if let Some(to) = seek.take() {
+    while Instant::now() < until || seek.to.get().is_some() {
+        if let Some(to) = seek.to.take() {
             offset = to;
             reader.seek(SeekFrom::Start(offset)).await.unwrap();
         }
         let len = usize::try_from((LENGTH - offset).min(SIZE as u64)).unwrap();
-        played.push(play(run, reader, offset, len).await);
+        tokio::select! {
+            biased;
+            () = seek.asked.notified() => continue,
+            read = play(run, reader, offset, len) => played.push(read),
+        }
         offset += len as u64;
         if offset == LENGTH {
             offset = 0;
@@ -315,7 +335,7 @@ async fn faults(run: Rc<Run>, seed: u64) -> Vec<Played> {
     let windows = schedule(&mut dice, FAULT_RUN);
     let seek_in = dice.below(windows.len());
     let seek_to = u64::try_from(dice.below(SEGMENTS * SIZE)).unwrap();
-    let seek = Rc::new(Cell::new(None));
+    let seek = Rc::new(Seek::default());
     let faults = spawn_local({
         let (run, seek) = (Rc::clone(&run), Rc::clone(&seek));
         async move {
@@ -324,7 +344,7 @@ async fn faults(run: Rc<Run>, seed: u64) -> Vec<Played> {
                 fault.begin(PLAYER, PRIMARY);
                 if i == seek_in {
                     sleep(length / 2).await;
-                    seek.set(Some(seek_to));
+                    seek.ask(seek_to);
                 }
                 sleep_until(run.started + start + length).await;
                 fault.end(PLAYER, PRIMARY);
@@ -372,7 +392,8 @@ fn a_seed_replays_the_same_playback() {
     assert_eq!(first.len(), again.len());
 }
 
-/// Far above a hedge's delay: a read that waits for it shows as a failure.
+/// Far below the 10 s reply timeout: a read that waits for the silent provider shows as
+/// a failure.
 const HEDGED_WITHIN: Duration = Duration::from_secs(3);
 
 #[test]
@@ -386,7 +407,7 @@ fn a_silent_head_is_hedged_long_before_the_timeout() {
         simulate(setup, seed, move |run| async move {
             run.client.prewarm(2 * MAX_CONNECTIONS).await;
             let mut reader = run.reader();
-            let none = Cell::new(None);
+            let none = Seek::default();
             let mut played = keep_playing(
                 &run,
                 &mut reader,
@@ -395,6 +416,7 @@ fn a_silent_head_is_hedged_long_before_the_timeout() {
                 &none,
             )
             .await;
+            let won_before = run.hedges_won();
             turmoil::hold(PLAYER, PRIMARY);
             let offset = played.last().map_or(0, |p| p.offset + p.len as u64) % LENGTH;
             for read in keep_playing(
@@ -414,7 +436,7 @@ fn a_silent_head_is_hedged_long_before_the_timeout() {
                 played.push(read);
             }
             assert!(
-                run.hedges_won() > 0,
+                run.hedges_won() > won_before,
                 "seed {seed}: no hedge won: {:?}",
                 run.trace.summary()
             );
