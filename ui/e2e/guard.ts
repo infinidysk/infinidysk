@@ -33,6 +33,13 @@ async function openSink(): Promise<Sink> {
   };
 }
 
+/**
+ * The context's proxy setting: everything goes to the sink but `origin`. `<-loopback>` is
+ * named here because Chromium sends loopback addresses around a proxy unless it is told
+ * not to, and what Playwright adds by itself can be turned off with a variable.
+ */
+const around = (sink: Sink, origin: string) => ({ server: sink.proxy, bypass: `<-loopback>,${new URL(origin).host}` });
+
 /** The origin of each confined context, for `api()`. */
 const origins = new WeakMap<BrowserContext, string>();
 
@@ -87,13 +94,13 @@ export const confined = base.extend<Confined>({
 
   // Everything but `origin` goes to the sink.
   proxy: async ({ sink, origin }, use) => {
-    await use({ server: sink.proxy, bypass: new URL(origin).host });
+    await use(around(sink, origin));
   },
 
   context: async ({ context, origin, sink, strays, baseURL, proxy }, use) => {
     // `test.use({ baseURL })` or `test.use({ proxy })` in a spec would replace the two fixtures above.
     expect(baseURL, "a spec must not replace baseURL").toBe(origin);
-    expect(proxy, "a spec must not replace the proxy").toEqual({ server: sink.proxy, bypass: new URL(origin).host });
+    expect(proxy, "a spec must not replace the proxy").toEqual(around(sink, origin));
     await confine(context, origin, strays);
     await use(context);
   },
@@ -115,17 +122,20 @@ export function api(page: Page) {
   const send =
     (method: "get" | "post" | "patch") =>
     async (path: string, options: { data?: unknown } = {}): Promise<Answer> => {
-      if (!/^\/(?!\/)/.test(path)) throw new Error(`"${path}" is not a path on the test's origin`);
       const context = page.context();
       const origin = origins.get(context);
       if (!origin) throw new Error("the page is not in a confined browser context");
+      // Resolved the way the client resolves it: "//host" and "/\host" both name another host.
+      if (!path.startsWith("/") || new URL(path, origin).origin !== origin) throw new Error(`"${path}" is not a path on the test's origin`);
       // A client of its own that starts with the browser's cookies. `proxy` is named so that the
       // test's own proxy setting, the sink, is not applied to it.
       const client = await request.newContext({ baseURL: origin, proxy: undefined, storageState: await context.storageState() });
       try {
         const answer = await client[method](path, { ...options, maxRedirects: 0 });
         const body = await answer.text();
-        // A sign-in answers with the session cookie: the browser gets every cookie the answer set.
+        // The client started with the browser's cookies, so what it holds now is the browser's
+        // new set: a sign-in adds the session cookie and a sign-out takes it away.
+        await context.clearCookies();
         await context.addCookies((await client.storageState()).cookies);
         return { status: answer.status(), headers: answer.headers(), json: () => JSON.parse(body) };
       } finally {

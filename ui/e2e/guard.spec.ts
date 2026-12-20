@@ -66,6 +66,12 @@ const fetched = (url: string) =>
     () => "failed",
   );
 
+/**
+ * What the guard recorded. It waits: the browser reports a request in an event, and that
+ * event can arrive after the page's own promise has settled.
+ */
+const recorded = (strays: string[]) => expect.poll(() => strays);
+
 test.afterEach(async ({ other }) => {
   expect(other.connections(), "connections that reached the other origin").toBe(0);
   // The count is real: a request from outside the browser does reach the listener.
@@ -84,21 +90,21 @@ test("the browser reaches its own origin, and not through the sink", async ({ pa
 
 test("a page load that is redirected to another origin ends in the sink", async ({ page, other, sink, strays }) => {
   await expect(page.goto("/to-other/page")).rejects.toThrow();
-  expect(strays).toEqual([`GET ${other.url}/page`]);
+  await recorded(strays).toEqual([`GET ${other.url}/page`]);
   expect(sink.connections()).toBeGreaterThan(0);
 });
 
 test("a fetch that is redirected to another origin ends in the sink", async ({ page, other, sink, strays }) => {
   await page.goto("/");
   expect(await page.evaluate(fetched, "/to-other/data")).toBe("failed");
-  expect(strays).toEqual([`GET ${other.url}/data`]);
+  await recorded(strays).toEqual([`GET ${other.url}/data`]);
   expect(sink.connections()).toBeGreaterThan(0);
 });
 
 test("a fetch to another origin is stopped before it is sent", async ({ page, other, sink, strays }) => {
   await page.goto("/");
   expect(await page.evaluate(fetched, `${other.url}/data`)).toBe("failed");
-  expect(strays).toEqual([`GET ${other.url}/data`]);
+  await recorded(strays).toEqual([`GET ${other.url}/data`]);
   expect(sink.connections()).toBe(0);
 });
 
@@ -115,7 +121,7 @@ test("an image from another origin is stopped before it is asked for", async ({ 
     `${other.url}/pixel.png`,
   );
   expect(loaded).toBe(false);
-  expect(strays).toEqual([`GET ${other.url}/pixel.png`]);
+  await recorded(strays).toEqual([`GET ${other.url}/pixel.png`]);
   expect(sink.connections()).toBe(0);
 });
 
@@ -132,7 +138,7 @@ test("a WebSocket to another origin is closed without a connection", async ({ pa
     address,
   );
   expect(opened).toBe(false);
-  expect(strays).toEqual([`WebSocket ${address}`]);
+  await recorded(strays).toEqual([`WebSocket ${address}`]);
   expect(sink.connections()).toBe(0);
 });
 
@@ -160,11 +166,16 @@ test("the API helper returns a redirect and does not follow it", async ({ page, 
 
 test("the API helper takes a path, never an address", async ({ page, other }) => {
   await expect(api(page).get(`${other.url}/data`)).rejects.toThrow("not a path");
-  await expect(api(page).get(`//${new URL(other.url).host}/data`)).rejects.toThrow("not a path");
+  const host = new URL(other.url).host;
+  // The address parser reads a backslash as a slash and drops a tab.
+  for (const path of [`//${host}/data`, `/\\${host}/data`, `/\t/${host}/data`, "data"]) {
+    await expect(api(page).get(path)).rejects.toThrow("not a path");
+  }
 });
 
 test("the browser's own request client ends in the sink, even for its own origin", async ({ page, sink }) => {
-  // This is why specs use `api()`: `page.request` would follow a redirect to another origin.
+  // `page.request` follows redirects, so it must not get out. A spec that uses it fails on the
+  // sink's count (fixtures.ts); specs use `api()`.
   await expect(page.request.get("/data")).rejects.toThrow();
   expect(sink.connections()).toBeGreaterThan(0);
 });
