@@ -346,8 +346,8 @@ impl Sink {
             task: None,
             run: Some(*RUN),
         };
-        // The interval counts from a moment after the notice got its time, so the times of
-        // two notices are at least the interval apart, however long this thread was held.
+        // The interval counts from a moment after the notice got its time, so a thread that
+        // was held here cannot let the next notice follow early. The clock is in whole ms.
         *after = elapsed().saturating_add(NOTICE_MS);
         self.noticed.store(dropped, Ordering::Relaxed);
         drop(after);
