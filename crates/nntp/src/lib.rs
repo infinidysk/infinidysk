@@ -17,6 +17,7 @@ mod socks;
 mod stall;
 mod stats;
 mod tls;
+mod transport;
 mod usage;
 
 use std::fmt;
