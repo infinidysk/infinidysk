@@ -16,7 +16,9 @@ on:
           - nzb_parse
           - par2_scan
           - par2_packets
+          - par2_recovery
           - nntp_body
+          - nntp_transport
       duration_seconds:
         description: "Seconds to fuzz each target (1-1800, default 600)"
         type: string
@@ -44,7 +46,11 @@ jobs:
             max_len: 262144
           - target: par2_packets
             max_len: 262144
+          - target: par2_recovery
+            max_len: 10
           - target: nntp_body
+            max_len: 262144
+          - target: nntp_transport
             max_len: 262144
     runs-on: ubuntu-26.04
     timeout-minutes: 45
@@ -120,3 +126,30 @@ jobs:
           path: fuzz/artifacts/${{ matrix.target }}/
           retention-days: 30
           if-no-files-found: ignore
+
+  # A later run can miss the same input. Leave closure to the maintainer after triage.
+  issue:
+    needs: fuzz
+    if: >-
+      failure() && needs.fuzz.result == 'failure'
+      && github.event_name == 'schedule' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ISSUE_TITLE: Daily fuzzing failed
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Report the failed run
+        run: |
+          set -euo pipefail
+          number=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --label v2 --limit 1000 \
+            --json number,title --jq 'map(select(.title == env.ISSUE_TITLE)) | .[0].number // empty')
+          body="Daily fuzzing failed on main. [Check the failed jobs and download any saved inputs]($RUN_URL). Artifacts expire after 30 days."
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --label v2 --body "$body"
+          fi
