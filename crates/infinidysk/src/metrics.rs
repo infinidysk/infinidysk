@@ -1248,9 +1248,10 @@ impl Metrics {
             // turn with this one first, or this task was already queued behind the task
             // that stalled. The yield lets Tokio run the probe first, and in the second
             // case publish busy time, so this sample holds the lag and the busy time of
-            // that stall. A stall can also start while this task waits to run again; then
-            // it yields once more. Not certain: a stall in that second wait, or a runtime
-            // with several workers, can still put the lag in the next sample.
+            // that stall. A stall can also start while this task waits to run again; when
+            // that wait took one probe period (250 ms) or longer, it yields once more.
+            // Not certain: a shorter stall in the first wait, a stall in the second wait,
+            // or the multi-thread scheduler can still put the lag in the next sample.
             let yielded = Instant::now();
             tokio::task::yield_now().await;
             if yielded.elapsed() >= runtime::PROBE_EVERY {

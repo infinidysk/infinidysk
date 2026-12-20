@@ -6,8 +6,8 @@
 //! [`RuntimeSample`] per metrics sample for `status/runtime.json`.
 //!
 //! All of it reads the runtime the sampler runs in. In the release build that is the
-//! primary runtime, one thread. NNTP shards on their own threads are other runtimes and
-//! are not read.
+//! primary runtime: Tokio's `current_thread` scheduler, one thread. NNTP shards on their
+//! own threads are other runtimes and are not read.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -28,31 +28,32 @@ const OVERLOAD_LAG_MS: u64 = 1000;
 const OVERLOAD_WARN_EVERY: Duration = Duration::from_mins(15);
 
 const NOTES: &str = "Load of the primary Tokio runtime, one sample per 2 s. The release \
-    build runs it on one thread (workers is 1); NNTP shards on their own threads are other \
-    runtimes and are not counted. workers_busy_percent is the mean share of the interval \
-    the worker threads spent running tasks, busiest_worker_percent the highest one (the \
-    same number with one worker); null on the first sample or when the worker count \
-    changed. Tokio publishes busy time when a worker parks or every 61 scheduler ticks, so \
-    a value can come late and read over 100; values are not clamped. Busy time is wall \
-    time, not CPU time: time a thread is off the CPU in the middle of its work counts as \
-    busy, so CPU throttling reads as busy. A busy share near 100 with a low lag is a \
-    thread that is full but still ran the timer task on time. global_queue_depth counts \
-    the ready tasks in the shared queue; with one thread these are the tasks that another \
-    thread woke or spawned (the blocking pool, NNTP shards). The queue of tasks woken on a \
-    worker itself cannot be read. scheduler_lag_max_ms is how late a 250 ms timer task ran \
-    at most since the previous sample; under about 2 ms is timer granularity. It is null \
-    when that task did not run at all since the previous sample; that can happen at start \
-    or when two samples are under 250 ms apart. It reads high when a task blocks the \
-    runtime thread in a long poll, when many ready tasks run ahead of the timer task, or \
-    when the process is short of CPU (host load, cgroup throttling, a paused container, \
-    memory reclaim or swap). With one thread the timer task queues behind the other ready \
+    build runs it on Tokio's current_thread scheduler, one thread (workers is 1); NNTP \
+    shards on their own threads are other runtimes and are not counted. \
+    workers_busy_percent is the mean share of the interval the worker threads spent \
+    running tasks, busiest_worker_percent the highest one (the same number with one \
+    worker); null on the first sample or when the worker count changed. Tokio publishes \
+    busy time when a worker parks or every 61 scheduler ticks, so a value can come late \
+    and read over 100; values are not clamped. Busy time is wall time, not CPU time: time \
+    a thread is off the CPU in the middle of its work counts as busy, so CPU throttling \
+    reads as busy. A busy share near 100 with a low lag is a thread that is full but still \
+    ran the timer task on time. global_queue_depth counts the ready tasks in the shared \
+    queue; on the current_thread scheduler these are the tasks that another thread woke or \
+    spawned (the blocking pool, NNTP shards). The queue of tasks woken on a worker itself \
+    cannot be read. scheduler_lag_max_ms is how late a 250 ms timer task ran at most since \
+    the previous sample; under about 2 ms is timer granularity. It is null when that task \
+    recorded no timer wake since the previous sample; that can happen at start or when two \
+    samples are under 250 ms apart. It reads high when a task blocks the runtime thread in \
+    a long poll, when many ready tasks run ahead of the timer task, or when the process is \
+    short of CPU (host load, cgroup throttling, a paused container, memory reclaim or \
+    swap). On the current_thread scheduler the timer task queues behind the other ready \
     tasks, so the lag is close to what a task woken on that thread waits; a task woken \
     from another thread can wait longer. The sampler waits too: when a stall runs past the \
     time of a sample, that sample comes late and covers a longer interval. The sampler \
     lets a late timer task run first, so that sample holds the lag of the stall; in rare \
-    timing the lag lands one sample later. With several workers a free worker can run the \
-    timer task, so the lag can read low while another worker is blocked, and the lag of a \
-    stall lands one sample later more often.";
+    timing the lag lands one sample later. On the multi-thread scheduler a free worker can \
+    run the timer task, so the lag can read low while another worker is blocked, and the \
+    lag of a stall lands one sample later more often.";
 
 /// The scheduler-lag probe: how late a task woken by a timer runs.
 #[derive(Default)]
@@ -262,9 +263,10 @@ pub(super) fn write_prometheus(out: &mut String, reading: Option<&Reading>, prob
             ),
             (
                 "runtime_global_queue_depth",
-                "Ready tasks in the shared queue of the primary Tokio runtime. With one \
-                 thread these are the tasks that another thread woke or spawned; tasks \
-                 woken on the thread itself are not counted.",
+                "Ready tasks in the shared queue of the primary Tokio runtime. On the \
+                 current_thread scheduler of the release build these are the tasks that \
+                 another thread woke or spawned; tasks woken on the runtime thread itself \
+                 are not counted.",
                 r.global_queue_depth,
             ),
         ] {
