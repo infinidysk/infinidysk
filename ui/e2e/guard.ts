@@ -109,6 +109,8 @@ export const confined = base.extend<Confined>({
 export interface Answer {
   status: number;
   headers: Record<string, string>;
+  /** The body as text. */
+  text: string;
   /** The body, read as JSON. */
   json: <T = unknown>() => T;
 }
@@ -141,7 +143,7 @@ export function api(page: Page) {
           await context.clearCookies();
           await context.addCookies(cookies);
         }
-        return { status: answer.status(), headers: answer.headers(), json: () => JSON.parse(body) };
+        return { status: answer.status(), headers: answer.headers(), text: body, json: () => JSON.parse(body) };
       } finally {
         await client.dispose();
       }
