@@ -564,11 +564,17 @@ async fn missing_or_corrupt_volume_tails_used_by_media_fail_before_sampling() {
 async fn a_missing_volume_tail_can_hold_closing_bytes_but_no_media() {
     // The middle volume has a 44-byte prefix and an 8-byte end header. Move
     // the end of the member from the article boundary to one byte past it.
-    for overlap in [0, 1] {
+    for (overlap, gap) in [(0, false), (1, false), (0, true), (1, true)] {
         let video = noisy_mkv(1025, 3 * (700_000 - 44 + overlap));
         let files = obfuscated_rar5(&video);
         assert_eq!(files[1].1.len(), 700_008 + overlap);
-        let (xml, articles, _) = without_middle_tail(&files);
+        let (mut xml, articles, _) = without_middle_tail(&files);
+        if gap {
+            xml = String::from_utf8(xml)
+                .unwrap()
+                .replace(r#"number="8">v1-7@"#, r#"number="9">v1-7@"#)
+                .into_bytes();
+        }
         let (server, queue) = setup(articles).await;
         let history = run(&queue, queue.db(), &xml).await;
         if overlap == 0 {
@@ -1863,10 +1869,56 @@ async fn an_nzb_in_order_imports_with_the_first_and_last_article_and_the_sample(
     assert!(f.segments.sizes_trusted);
     // The fast path: BODY for the first and the last article, STAT for the sample.
     assert_eq!(server.body_commands(), 2);
+    assert_eq!(server.total_wire_bytes(), c[0].wire.len() + c[9].wire.len());
     assert_eq!(
         server.stat_commands(),
         media::sample(10, media::SAMPLE_PERCENT).len()
     );
+}
+
+#[tokio::test]
+async fn a_metadata_read_can_disprove_a_uniform_layout() {
+    // The prefix prompts a PAR2 probe, but contains no valid packet.
+    let mut data = vec![0; 5000];
+    data[..8].copy_from_slice(b"PAR2\0PKT");
+    let mut parts = post("d", "data.iso", &data, 1000);
+    let xml = nzb(&[("data.iso", &parts, data.len(), 1000)]);
+    parts[1].wire = parts[4].wire.clone();
+    let (_server, queue) = setup(parts).await;
+    let history = run(&queue, queue.db(), &xml).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    assert!(
+        history
+            .fail_message
+            .unwrap()
+            .contains("the NZB lacks segments")
+    );
+}
+
+#[tokio::test]
+async fn a_numbering_gap_prompts_measurement_without_rejecting_complete_data() {
+    let (data, parts) = distinct_parts(1025, 5);
+    let xml = String::from_utf8(nzb(&[("Clip.mkv", &parts, data.len(), 1000)]))
+        .unwrap()
+        .replace(r#"number="5""#, r#"number="6""#);
+    let mut repost = parts.clone();
+    repost[1].wire.clone_from(&parts[4].wire);
+    repost[2].wire.clone_from(&parts[1].wire);
+    let (_server, queue) = setup(repost).await;
+    let history = run(&queue, queue.db(), xml.as_bytes()).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    assert!(
+        history
+            .fail_message
+            .unwrap()
+            .contains("the NZB lacks segments")
+    );
+
+    let (server, queue) = setup(parts).await;
+    let history = run(&queue, queue.db(), xml.as_bytes()).await;
+    assert_eq!(history.status, JobStatus::Completed);
+    let (read, faults) = read_clip(&server, queue.db()).await;
+    assert!(read == data && faults.is_empty());
 }
 
 /// Imports `order` of a post of `parts` parts: an article listed twice in place of a
@@ -2067,7 +2119,7 @@ async fn an_nzb_file_with_an_article_listed_twice_reads_each_part_from_the_provi
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_nzb_file_with_a_repost_in_place_of_a_lacking_part_fails_when_read() {
+async fn an_inner_nzb_with_a_repost_is_measured_when_read() {
     let clip = post("c", "Clip.mkv", &mkv(200_000, 1), 1000);
     let release = nzb(&[("Clip.mkv", &clip, 200_000, 1000)]);
     let inner = post("n", "release.nzb", &release, 1000);
@@ -2085,10 +2137,7 @@ async fn an_nzb_file_with_a_repost_in_place_of_a_lacking_part_fails_when_read() 
     let history = run(&queue, &db, &outer).await;
     assert_eq!(history.status, JobStatus::Failed);
     let reason = history.fail_message.unwrap();
-    assert!(
-        reason.contains("no provider has a segment posted where the layout puts it"),
-        "{reason}"
-    );
+    assert!(reason.contains("the NZB lacks segments"), "{reason}");
 }
 
 /// Imports a post of `parts` parts whose NZB leaves out the parts in `lacking` and lists
