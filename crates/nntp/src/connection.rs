@@ -3017,16 +3017,20 @@ mod tests {
         }
 
         async fn flush_tls(&mut self) -> io::Result<()> {
+            // Coalesce all queued TLS records into a single write so multi-record flights
+            // (such as ServerFinished + half-RTT greeting + close_notify) land in one
+            // loopback segment rather than splitting across per-record syscalls.
             let mut out = Vec::new();
             while self.conn.wants_write() {
-                out.clear();
-                let n = self.conn.write_tls(&mut out)?;
-                if n == 0 {
+                if self.conn.write_tls(&mut out)? == 0 {
                     break;
                 }
-                self.tcp.write_all(&out).await?;
             }
-            self.tcp.flush().await
+            if !out.is_empty() {
+                self.tcp.write_all(&out).await?;
+                self.tcp.flush().await?;
+            }
+            Ok(())
         }
 
         async fn read_once(&mut self) -> io::Result<usize> {
@@ -3122,10 +3126,19 @@ mod tests {
                     let line: Vec<u8> = self.buf.drain(..=nl).collect();
                     return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
                 }
+                let mut eof = false;
                 loop {
                     match io::Read::read(&mut self.conn.reader(), &mut chunk) {
-                        Ok(0) => return Ok(None),
-                        Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                        Ok(0) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            self.buf.extend_from_slice(&chunk[..n]);
+                            if self.buf.contains(&b'\n') {
+                                break;
+                            }
+                        }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         Err(e) => return Err(e),
                     }
@@ -3133,7 +3146,7 @@ mod tests {
                 if self.buf.contains(&b'\n') {
                     continue;
                 }
-                if self.read_once().await? == 0 {
+                if eof || self.read_once().await? == 0 {
                     return Ok(None);
                 }
                 self.flush_tls().await?;

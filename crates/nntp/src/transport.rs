@@ -463,14 +463,19 @@ impl Metered {
                 ConnectionState::ReadTraffic(mut traffic) => {
                     let mut stopped = false;
                     let mut err_out = None;
-                    let mut total_plain = 0u64;
                     let mut consumed_total = 0usize;
                     while let Some(rec) = traffic.next_record() {
                         match rec {
                             Ok(rec) => {
                                 discard += rec.discard;
                                 let payload = rec.payload;
-                                total_plain += payload.len() as u64;
+                                account_bytes(
+                                    &self.link,
+                                    self.wait.as_ref(),
+                                    self.usage.as_ref(),
+                                    &mut self.unpaid,
+                                    payload.len() as u64,
+                                );
                                 if stopped {
                                     self.plain.extend_from_slice(payload);
                                 } else {
@@ -497,13 +502,6 @@ impl Metered {
                         self.rx_pos = 0;
                         self.rx_end = 0;
                     }
-                    account_bytes(
-                        &self.link,
-                        self.wait.as_ref(),
-                        self.usage.as_ref(),
-                        &mut self.unpaid,
-                        total_plain,
-                    );
                     if consumed_total > 0 {
                         self.consumed += consumed_total as u64;
                         if let Some(progress) = &self.diag_progress {
@@ -725,7 +723,10 @@ impl Metered {
                     "TLS connection closed",
                 ));
             }
-            TlsStatus::Closed => return self.tcp.shutdown().await,
+            TlsStatus::Closed => {
+                self.flush_tx().await?;
+                return self.tcp.shutdown().await;
+            }
             TlsStatus::Active | TlsStatus::PeerClosed => {}
         }
         if self.tls.is_some() {
