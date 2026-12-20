@@ -3,7 +3,8 @@ use std::collections::HashMap;
 
 use super::{
     Article, ItemId, JobStatus, LoopbackServer, fixture, noisy_mkv, nzb, nzb_segments, post,
-    published, rar4_set, rar5_set, read_clip, run, set_fixture_a_bin, setup, sevenzip,
+    published, rar4_set, rar5_set, read_clip, repost_range, run, set_fixture_a_bin, setup,
+    sevenzip,
 };
 
 const ARTICLE: usize = 100_000; // Longer than the head and tail kept together.
@@ -75,6 +76,7 @@ impl Budget {
 #[derive(Debug, Clone, Copy)]
 enum Change {
     Clean,
+    UnevenMiddle,
     SmallerSize,
     LargerSize,
     ExtraPartClaimed,
@@ -143,6 +145,12 @@ async fn check(format: Format, parts: usize, change: Change, failure: Option<&st
     for (i, (name, data)) in files.iter().enumerate() {
         let mut articles = post(&format!("v{i}"), name, data, ARTICLE);
         assert_eq!(articles.len(), parts);
+        if i == 1 && matches!(change, Change::UnevenMiddle) {
+            // Move just one boundary. Both ends of the volume still fit a uniform split.
+            let boundary = 3 * ARTICLE + 2000;
+            repost_range(&mut articles, data, 2, 2 * ARTICLE..boundary);
+            repost_range(&mut articles, data, 3, boundary..4 * ARTICLE);
+        }
         // Keep the complete original post as the denominator, even on a miss.
         let mut sizes: Vec<_> = articles.iter().map(|a| a.wire.len()).collect();
         posted_bytes += sizes.iter().sum::<usize>();
@@ -180,6 +188,10 @@ async fn check(format: Format, parts: usize, change: Change, failure: Option<&st
         served.extend(articles[..parts - usize::from(missing)].iter().cloned());
 
         budget.allow(&articles[0]);
+        if i == 1 && matches!(change, Change::UnevenMiddle) {
+            budget.allow(&articles[2]);
+            budget.allow(&articles[3]);
+        }
         if missing {
             // A 430 costs one command and no payload.
             budget.limits.insert(tail.message_id.clone(), 1);
@@ -251,6 +263,13 @@ async fn more_articles_per_volume_do_not_cost_more_bodies() {
         for parts in [4, 16] {
             check(format, parts, Change::Clean, None).await;
         }
+    }
+}
+
+#[tokio::test]
+async fn uneven_middle_articles_read_back_even_when_both_ends_fit() {
+    for format in [Format::SevenZip, Format::Rar5, Format::Rar4, Format::Split] {
+        check(format, PARTS, Change::UnevenMiddle, None).await;
     }
 }
 

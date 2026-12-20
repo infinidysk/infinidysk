@@ -49,11 +49,13 @@ where
         .collect()
 }
 
-/// A body, or `None` when every provider lacks it or holds it corrupt. With `begin`, an
-/// article for another part of the posted file counts as corrupt.
-pub(super) async fn fetch(job: &Job, id: &str, begin: Option<u64>) -> Result<Option<Body>, Error> {
+/// A body, or `None` when no provider has a usable copy at the requested placement.
+pub(super) async fn fetch(
+    job: &Job,
+    id: &str,
+    expect: Option<Expect>,
+) -> Result<Option<Body>, Error> {
     use infinidysk_nntp::Error as E;
-    let expect = begin.map(Expect::at);
     let (_slot, probe) = job.slot().await;
     // After the slot: only the requests in flight can pass the budget.
     job.charge()?;

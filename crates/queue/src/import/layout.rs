@@ -8,11 +8,89 @@ use bytes::Bytes;
 use futures_util::{StreamExt as _, stream};
 use infinidysk_core::repair::Omitted;
 use infinidysk_core::{ByteRange, FilePart, Par2Proof, Segment, Segments};
-use infinidysk_nntp::{Articles, Body};
+use infinidysk_nntp::{Articles, Body, Expect};
 
 use super::articles::{fetch, join_all};
 use super::par2::{Par2, proof};
 use super::{CONCURRENCY, Error, First, HEAD, Held, Input, Job, Volume, lacks, missing, tail_from};
+
+use crate::nzb;
+
+/// NZB sizes include yEnc escapes. Their variation on random data grows with
+/// the square root of the size. Allow for the spread across large postings
+/// and changes in header digits. Only decoded bodies can disprove a layout.
+// ponytail: cap speculative reads at four pairs per file. Smaller shifts or
+// inaccurate counts can hide another split until an import read reaches it.
+// Probe all yEnc ranges if they become available without full BODY transfers.
+pub(super) fn suspects(listing: &[nzb::Segment]) -> Vec<[usize; 2]> {
+    let mut pairs: Vec<[usize; 2]> = Vec::new();
+    let [_, middle @ .., _] = listing else {
+        return pairs;
+    };
+    for _ in 0..4 {
+        let rest = middle
+            .iter()
+            .zip(1..)
+            .filter(|(_, i)| !pairs.iter().any(|pair| pair.contains(i)));
+        let (Some((low, i)), Some((high, j))) = (
+            rest.clone().min_by_key(|(s, _)| s.bytes),
+            rest.max_by_key(|(s, _)| s.bytes),
+        ) else {
+            break;
+        };
+        if high.bytes - low.bytes <= (2 * high.bytes.isqrt()).max(16) {
+            break;
+        }
+        pairs.push([i.min(j), i.max(j)]);
+    }
+    pairs
+}
+
+/// Only adjacent articles can trade bytes. If distant probes disagree,
+/// measure the intervening offsets even if uniform backups exist.
+async fn check_pair(
+    job: &Job,
+    name: &str,
+    ids: &[String],
+    part: u64,
+    [i, j]: [usize; 2],
+) -> Result<Option<[u64; 2]>, Error> {
+    let (left, right) = tokio::try_join!(fetch(job, &ids[i], None), fetch(job, &ids[j], None))?;
+    let (Some(left), Some(right)) = (left, right) else {
+        return Err(missing(name));
+    };
+    let start = i as u64 * part;
+    let end = (j as u64 + 1) * part;
+    // A shift through either outer edge also moves a neighboring article.
+    // Fitting backups for this pair alone cannot place that neighbor.
+    if left.offset != start || right.offset.checked_add(right.data.len() as u64) != Some(end) {
+        return Ok(None);
+    }
+    let a = left.data.len() as u64;
+    let b = right.data.len() as u64;
+    if j != i + 1 {
+        return Ok((a == part && b == part).then_some([a, b]));
+    }
+    // Either neighbor can identify the exact span to ask another provider for.
+    let lengths = [right.offset.saturating_sub(start), a, part];
+    'boundary: for (k, &a) in lengths.iter().enumerate() {
+        if !(1..2 * part).contains(&a) || lengths[..k].contains(&a) {
+            continue;
+        }
+        let b = 2 * part - a;
+        for (index, body, offset, len) in [(i, &left, start, a), (j, &right, end - b, b)] {
+            let len = u32::try_from(len).expect("twice MAX_DECODED_LEN fits in u32");
+            let expected = Expect::exact(offset, len);
+            if !expected.admits_body(body)
+                && fetch(job, &ids[index], Some(expected)).await?.is_none()
+            {
+                continue 'boundary;
+            }
+        }
+        return Ok(Some([a, b]));
+    }
+    Ok(None)
+}
 
 /// Decoded segment sizes. Posters split files into equal parts, so the first part's size
 /// and the file size give every offset; the last segment's yEnc header confirms it. Some
@@ -24,6 +102,7 @@ pub(super) async fn layout(
     job: &Arc<Job>,
     name: String,
     ids: Vec<String>,
+    pairs: &[[usize; 2]],
     first: First,
     proof: Option<Par2Proof>,
     gap: bool,
@@ -62,11 +141,32 @@ pub(super) async fn layout(
     let unordered = repeated || gap || conflict;
     let count_short = first.total.is_some_and(|t| u64::from(t) > n);
     let mut short = (gap || count_short) && !(last.is_some() && (gap || conflict));
-    let uniform = |ids: Vec<String>, last: u64| -> Vec<(String, u64)> {
-        ids.into_iter()
-            .zip(1..)
-            .map(|(id, i)| (id, if i == n { last } else { part }))
-            .collect()
+    // A fitting tail proves the combined length of the preceding articles,
+    // but two interior lengths can change by opposite amounts.
+    let fit = async |ids: Vec<String>, last: u64, missing_tail: bool| {
+        let fallback = async || {
+            if !missing_tail {
+                return measure(job, &name, &ids, complete, false, &[]).await;
+            }
+            // Infer only the unavailable tail. Prove every preceding byte.
+            let prefix = |end| end == total - last;
+            let mut sizes = measure(job, &name, &ids[..tail], prefix, false, &[]).await?;
+            sizes.push((ids[tail].clone(), last));
+            Ok(sizes)
+        };
+        if unordered {
+            return fallback().await;
+        }
+        let mut lengths = vec![part; ids.len()];
+        lengths[tail] = last;
+        for &[i, j] in pairs {
+            let Some([a, b]) = check_pair(job, &name, &ids, part, [i, j]).await? else {
+                return fallback().await;
+            };
+            lengths[i] = a;
+            lengths[j] = b;
+        }
+        Ok(ids.into_iter().zip(lengths).collect())
     };
     // A RAR volume's last article: the headers closing the volume, from where its scan
     // resumes. Any other file's whole, since media structure reads (an MP4 `moov`) land
@@ -101,7 +201,7 @@ pub(super) async fn layout(
                 {
                     cached.push((ids[tail].clone(), last_held(b)));
                     trusted = true;
-                    uniform(ids, last)
+                    fit(ids, last, false).await?
                 }
                 // A tail can hold only closing headers. Keep the failed BODY probe
                 // until check_articles knows which segments the outputs use.
@@ -109,16 +209,7 @@ pub(super) async fn layout(
                     if !job.inspected() && !ids[tail].is_empty() {
                         job.bodies().unavailable_tails.insert(ids[tail].clone());
                     }
-                    if unordered {
-                        // Infer only the unavailable tail. Prove every preceding byte.
-                        let prefix = |end| end == total - last;
-                        let mut sizes =
-                            measure(job, &name, &ids[..tail], prefix, false, &[]).await?;
-                        sizes.push((ids[tail].clone(), last));
-                        sizes
-                    } else {
-                        uniform(ids, last)
-                    }
+                    fit(ids, last, true).await?
                 }
                 (_, Some(b))
                     if !unordered
@@ -131,7 +222,7 @@ pub(super) async fn layout(
                     let last = b.data.len() as u64;
                     cached.push((ids[tail].clone(), last_held(b)));
                     trusted = true;
-                    uniform(ids, last)
+                    fit(ids, last, false).await?
                 }
                 (_, b) => {
                     if (archive || proven.is_some())
@@ -215,7 +306,7 @@ pub(super) async fn recovered(
     let mut probes = ids.iter().take(2);
     let first = loop {
         let id = probes.next().ok_or_else(|| missing(name))?;
-        let expect = (bodies.is_empty() && input.first.is_some()).then_some(0);
+        let expect = (bodies.is_empty() && input.first.is_some()).then_some(Expect::at(0));
         if let Some(body) = fetch(job, id, expect).await? {
             break body;
         }
@@ -326,7 +417,7 @@ pub(super) async fn recovered(
                 .ok_or_else(|| lacks(name))?;
             patch(job, name, key).await?
         } else {
-            let body = fetch(job, id, Some(end))
+            let body = fetch(job, id, Some(Expect::at(end)))
                 .await?
                 .ok_or_else(|| missing(name))?;
             if body.file_size != length || body.data.len() as u64 != *len {
@@ -391,6 +482,12 @@ async fn place(
     complete: impl Fn(u64) -> bool,
     repairs: &[Omitted],
 ) -> Result<Vec<(String, u64)>, Error> {
+    // Only use neighboring offsets to resolve gaps or overlaps in a post
+    // whose decoded order matches the listing and has no omitted repairs.
+    let ordered = repairs.is_empty()
+        && bodies
+            .windows(2)
+            .all(|w| matches!(w, [Some((a, _)), Some((b, _))] if a < b));
     // The unused entries by decoded offset.
     let mut unused: HashMap<u64, BTreeSet<usize>> = HashMap::new();
     for (i, body) in bodies.iter().enumerate() {
@@ -447,7 +544,7 @@ async fn place(
                 }
             }
         }
-        let Some((i, len)) = found else {
+        let Some((i, mut len)) = found else {
             // A committed omission has no provider ID. Accept it only between
             // the same decoded boundaries the repair verified for this source.
             let Some(key) = repairs.iter().find(|key| key.range.start == end) else {
@@ -467,6 +564,19 @@ async fn place(
             end = boundary;
             continue;
         };
+        if ordered
+            && !complete(end + len)
+            && !unused.contains_key(&(end + len))
+            && let Some(Some((boundary, _))) = bodies.get(i + 1)
+            && let Some(span) = boundary.checked_sub(end)
+            && (1..=infinidysk_nntp::MAX_DECODED_LEN as u64).contains(&span)
+            && let Ok(size) = u32::try_from(span)
+            && fetch(job, &ids[i], Some(Expect::exact(end, size)))
+                .await?
+                .is_some()
+        {
+            len = span;
+        }
         if let Some(at) = bodies[i].and_then(|(offset, _)| unused.get_mut(&offset)) {
             at.remove(&i);
         }
@@ -492,7 +602,7 @@ async fn place(
 
 /// The length of a copy of article `id` posted at `offset`, from any provider.
 async fn copy_at(job: &Job, id: &str, offset: u64) -> Result<Option<u64>, Error> {
-    Ok(fetch(job, id, Some(offset))
+    Ok(fetch(job, id, Some(Expect::at(offset)))
         .await?
         .filter(|b| b.offset == offset)
         .map(|b| b.data.len() as u64))
