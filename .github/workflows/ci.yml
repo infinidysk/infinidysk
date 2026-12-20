@@ -68,7 +68,7 @@ jobs:
           re_rust='^(crates/|vendor/|providers/|release-keys/|\.cargo/|version\.txt$|CHANGELOG\.md$|(.*/)?Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|clippy\.toml$|\.github/scripts/(pack-archive|sign-archives)\.sh$|\.github/workflows/ci\.yml$)'
           re_deps='^((.*/)?Cargo\.toml$|Cargo\.lock$|deny\.toml$|\.cargo/|\.github/workflows/ci\.yml$)'
           re_ui='^(ui/|\.github/workflows/ci\.yml$)'
-          re_charts='^(charts/|crates/(infinidysk|db|core|nntp|webdav)/|providers/|\.github/scripts/test-helm\.py$|\.github/workflows/ci\.yml$)'
+          re_charts='^(charts/|crates/(infinidysk|db|core|nntp|webdav)/|providers/|\.github/scripts/(test-helm\.py|requirements\.txt)$|\.github/workflows/ci\.yml$)'
           re_scripts='^(\.github/scripts/|release-keys/|\.github/workflows/ci\.yml$)'
           re_docker='^(Dockerfile$|\.dockerignore$)'
           re_fuzz='^(fuzz/|crates/(archive|nntp|par2|queue|core)/|vendor/|Cargo\.toml$|Cargo\.lock$|\.gitattributes$|\.github/workflows/ci\.yml$)'
@@ -324,7 +324,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
-      - run: python -m pip install PyYAML==6.0.3
+      - run: python -m pip install -r .github/scripts/requirements.txt
       - run: helm lint charts/infinidysk --strict --kube-version 1.31.0
       - name: Check chart rendering
         run: python .github/scripts/test-helm.py
