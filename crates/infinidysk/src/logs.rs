@@ -297,7 +297,8 @@ impl Sink {
         let mut queue = self.queue.write().unwrap_or_else(PoisonError::into_inner);
         if let Some((guard, sender)) = queue.take() {
             // Upstream prints that line with `println!`, which panics when stdout is closed.
-            // The panic must not end a stop or a restart, or abort an unwind.
+            // The panic must not end a stop or a restart, or abort an unwind. The panic hook
+            // still prints its one line to stderr.
             let _ = catch_unwind(AssertUnwindSafe(|| drop(guard)));
             drop(sender);
         }
@@ -317,8 +318,7 @@ impl Sink {
     /// `ponytail:` a writer thread that hangs forever in one write never frees a slot, so the
     /// file never gets the notice; [`LOGS`] does. Upgrade path: export the count as a metric.
     fn notice(&self) -> Option<Entry> {
-        let dropped = self.dropped.dropped_lines();
-        if dropped <= self.noticed.load(Ordering::Relaxed) {
+        if self.dropped.dropped_lines() <= self.noticed.load(Ordering::Relaxed) {
             return None;
         }
         let now = u64::try_from(self.opened.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -336,8 +336,9 @@ impl Sink {
         {
             return None;
         }
-        // A thread held between the loads above for longer than the interval reads a count
-        // below the one a later notice already gave. The counts in the notices only go up.
+        // Read once the interval is claimed: a thread held before the claim for longer than
+        // the interval would give an old count. The counts in the notices only go up.
+        let dropped = self.dropped.dropped_lines();
         if self.noticed.fetch_max(dropped, Ordering::Relaxed) >= dropped {
             return None;
         }
