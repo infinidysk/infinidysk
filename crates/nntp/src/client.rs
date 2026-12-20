@@ -1030,6 +1030,17 @@ impl Client {
             .await
     }
 
+    /// Fetch a one-time import probe. Leave the file retryable if a quota kept
+    /// a possible copy unchecked, even when a different backbone returned 430.
+    pub async fn migration_body(&self, message_id: &str) -> Result<Body, Error> {
+        let tag = Tag {
+            workload: Workload::Queue,
+            migration: true,
+            ..Tag::UNTRACKED
+        };
+        self.body_tagged(message_id, tag).await
+    }
+
     /// [`body`](Self::body), sending decoded bytes to `progress` as they arrive once it is
     /// wanted. With `expect` (where the caller's layout puts the article), a provider
     /// serving a copy posted elsewhere counts as corrupt and the next provider is tried.
@@ -1547,6 +1558,11 @@ impl Client {
             }
             (last, _) => last,
         };
+        // A sibling may have answered after we skipped its exhausted peer.
+        let pending_quota = state
+            .migration_quotas
+            .iter()
+            .any(|backbone| backbone.is_none_or(|name| !state.missed.contains(&name)));
         // ponytail: a request that never reached a provider (all skipped) is not
         // counted; give the client its own counter if quota cut-offs need showing.
         let (error, failed_stats) = match last_error {
@@ -1554,10 +1570,13 @@ impl Client {
             Some((error, stats)) if error.is_bad_copy() && (state.skipped || state.failed) => {
                 (Error::Unavailable, Some(Arc::clone(stats)))
             }
+            Some((error, _)) if error.is_bad_copy() && pending_quota => {
+                (Error::QuotaExhausted, None)
+            }
             Some((error, stats)) => (error, Some(Arc::clone(stats))),
             None if retired => (Error::Closed, None),
             None if state.skipped => (Error::Unavailable, None),
-            None if state.quota_skipped && state.first_miss.is_none() => {
+            None if pending_quota || (state.quota_skipped && state.first_miss.is_none()) => {
                 (Error::QuotaExhausted, None)
             }
             None => (Error::NotFound, None),
@@ -1625,10 +1644,9 @@ impl Client {
                 .get_or_insert((entry.id, trace::Outcome::NotFound));
             return EntryStep::Continue;
         }
-        // Never forced: a used-up quota is the user's limit, not a fault, so
-        // skipping it does not keep a miss or a corrupt copy inconclusive.
+        // Never force a request past the user's quota.
         if entry.provider.pool.exhausted() {
-            state.quota_skipped = true;
+            state.skip_quota(req.base, backbone);
             return EntryStep::Continue;
         }
         // Never forced either: its pause, not the circuit breaker, paces logins.
@@ -1698,7 +1716,7 @@ impl Client {
             }
             Guarded::Deferred => return EntryStep::Deferred,
             Guarded::Exhausted => {
-                state.quota_skipped = true;
+                state.skip_quota(req.base, backbone);
                 return EntryStep::Continue;
             }
             // The caller's limit, not the provider's: any attempt drops unrecorded.
@@ -1833,6 +1851,9 @@ struct CascadeState<'a> {
     last_error: Option<(Error, &'a Arc<Stats>)>,
     skipped: bool,
     quota_skipped: bool,
+    /// Only migration probes need to distinguish unchecked backbones from
+    /// those covered by a sibling. A provider without a backbone stands alone.
+    migration_quotas: Vec<Option<&'a str>>,
     /// Some attempt ended in a provider failure rather than an answer.
     failed: bool,
     /// The first provider that missed or failed, for rescue counts.
@@ -1841,6 +1862,15 @@ struct CascadeState<'a> {
     missed: Vec<&'a str>,
     /// Copies posted somewhere other than the caller expects, merged across providers.
     placed: Option<(Box<Placement>, &'a Arc<Stats>)>,
+}
+
+impl<'a> CascadeState<'a> {
+    fn skip_quota(&mut self, tag: &Tag, backbone: Option<&'a str>) {
+        self.quota_skipped = true;
+        if tag.migration {
+            self.migration_quotas.push(backbone);
+        }
+    }
 }
 
 struct CascadeOutcome {

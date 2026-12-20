@@ -829,6 +829,8 @@ pub(crate) struct Tag {
     pub(crate) hedge: Option<HedgeHint>,
     /// A provider's miss is remembered, so later requests skip that provider.
     pub(crate) remember: bool,
+    /// A one-time import must be able to retry after a quota reset.
+    pub(crate) migration: bool,
     /// Blocking vs read-ahead priority for playback stream requests; `None` treats a
     /// stream request as blocking.
     pub(crate) demand: Option<Demand>,
@@ -852,6 +854,7 @@ impl Tag {
         sink: None,
         hedge: None,
         remember: true,
+        migration: false,
         demand: None,
         ramping: false,
         run: None,
