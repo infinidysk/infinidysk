@@ -10,7 +10,7 @@ use infinidysk_core::repair::Omitted;
 use infinidysk_core::{ByteRange, FilePart, Par2Proof, Segment, Segments};
 use infinidysk_nntp::{Articles, Body, Expect};
 
-use super::articles::{fetch, join_all};
+use super::articles::{fetch, join_all, position};
 use super::par2::{Par2, proof};
 use super::{CONCURRENCY, Error, First, HEAD, Held, Input, Job, Volume, lacks, missing, tail_from};
 
@@ -121,7 +121,8 @@ async fn check_pair(
 /// and the file size give every offset; the last segment's yEnc header confirms it. Some
 /// posters write a wrong `=ybegin size=` but right offsets: a last segment ending past it
 /// counts when the file is a RAR volume or matches its PAR2 length. Skipped numbers, repeated
-/// IDs or a conflicting read can expose a repost even when both ends fit.
+/// IDs or a conflicting read can expose a repost even when both ends fit. With offset
+/// verification enabled, check the interior even without those signals.
 #[allow(clippy::too_many_arguments)] // File evidence and the committed repairs for that file.
 pub(super) async fn layout(
     job: &Arc<Job>,
@@ -179,8 +180,63 @@ pub(super) async fn layout(
             sizes.push((ids[tail].clone(), last));
             Ok(sizes)
         };
-        if unordered {
+        let verify = job.verify_article_offsets && n > 2;
+        if unordered || (verify && missing_tail) {
             return fallback().await;
+        }
+        if verify {
+            // STAT cannot distinguish a repost with a new ID. Reuse both ends
+            // and place the interior by decoded offset before building outputs.
+            // ponytail: each retry reads the file again. Persist verified ranges
+            // per NZB generation if retries prove too costly.
+            let mut bodies = positions(job, &ids[1..tail]).await?;
+            bodies.insert(0, Some((0, part)));
+            bodies.push(Some((part * (n - 1), last)));
+            // A complete permutation needs no more requests. Before trying
+            // individual gaps, check the listed order in bounded batches.
+            match place(job, &name, &ids, &bodies, complete, &[], false).await {
+                Err(Error::Missing(_)) => {}
+                result => return result,
+            }
+            let len = u32::try_from(part).expect("MAX_DECODED_LEN fits in u32");
+            let disputed = (1..tail)
+                .filter(|&i| bodies[i] != Some((part * i as u64, part)))
+                .map(|i| {
+                    let (job, id) = (Arc::clone(job), ids[i].clone());
+                    async move {
+                        let expected = Expect::exact(part * i as u64, len);
+                        (i, position(&job, &id, Some(expected)).await)
+                    }
+                });
+            let mut copies = HashMap::new();
+            let mut fixed = Vec::new();
+            for (i, copy) in join_all(disputed).await {
+                if let Some((at, _)) = copy? {
+                    copies.insert(at, i);
+                } else {
+                    fixed.push(i);
+                }
+            }
+            // An ID with no listed copy must keep its decoded position. That
+            // can force another ID to keep its position too, as in a swap.
+            while let Some(i) = fixed.pop() {
+                if let Some((at, _)) = bodies[i]
+                    && let Some(j) = copies.remove(&at)
+                {
+                    fixed.push(j);
+                }
+            }
+            if !copies.is_empty() {
+                let mut fitted = bodies.clone();
+                for (at, i) in copies {
+                    fitted[i] = Some((at, part));
+                }
+                match place(job, &name, &ids, &fitted, complete, &[], false).await {
+                    Err(Error::Missing(_)) => {}
+                    result => return result,
+                }
+            }
+            return place(job, &name, &ids, &bodies, complete, &[], true).await;
         }
         let mut lengths = vec![part; ids.len()];
         lengths[tail] = last;
@@ -267,7 +323,7 @@ pub(super) async fn layout(
     }
     // After measurement require the decoded offsets. Otherwise a read
     // could fall back to a copy posted elsewhere.
-    let trusted = trusted || unordered;
+    let trusted = trusted || unordered || job.verify_article_offsets;
     let prefix = proof
         .as_ref()
         .filter(|_| !repairs.is_empty() && first.len < HEAD as u64)
@@ -424,7 +480,7 @@ pub(super) async fn recovered(
         }
         bodies.push(Some((body.offset, len)));
     }
-    let mut sizes = place(job, name, ids, &bodies, |n| n == length, &repairs).await?;
+    let mut sizes = place(job, name, ids, &bodies, |n| n == length, &repairs, true).await?;
     if sizes.len() < checked.len() || sizes.iter().zip(&checked).any(|(s, c)| s.1 != c.1) {
         return Err(lacks(name));
     }
@@ -484,19 +540,19 @@ async fn measure(
     if short {
         return Err(lacks(name));
     }
-    // Where each entry's article decodes to; `None` when no provider has a usable one.
-    let bodies = join_all(ids.iter().map(|id| {
+    let bodies = positions(job, ids).await?;
+    place(job, name, ids, &bodies, complete, repairs, true).await
+}
+
+/// Decoded offset and length per entry, or `None` when no provider has a usable copy.
+async fn positions(job: &Arc<Job>, ids: &[String]) -> Result<Vec<Option<(u64, u64)>>, Error> {
+    join_all(ids.iter().map(|id| {
         let (job, id) = (Arc::clone(job), id.clone());
-        async move {
-            fetch(&job, &id, None)
-                .await
-                .map(|b| b.map(|b| (b.offset, b.data.len() as u64)))
-        }
+        async move { position(&job, &id, None).await }
     }))
     .await
     .into_iter()
-    .collect::<Result<Vec<_>, _>>()?;
-    place(job, name, ids, &bodies, complete, repairs).await
+    .collect()
 }
 
 async fn place(
@@ -506,10 +562,12 @@ async fn place(
     bodies: &[Option<(u64, u64)>],
     complete: impl Fn(u64) -> bool,
     repairs: &[Omitted],
+    probe_copies: bool,
 ) -> Result<Vec<(String, u64)>, Error> {
     // Only use neighboring offsets to resolve gaps or overlaps in a post
     // whose decoded order matches the listing and has no omitted repairs.
-    let ordered = repairs.is_empty()
+    let ordered = probe_copies
+        && repairs.is_empty()
         && bodies
             .windows(2)
             .all(|w| matches!(w, [Some((a, _)), Some((b, _))] if a < b));
@@ -549,7 +607,8 @@ async fn place(
         // those claiming a later place alone, only the first. A miss rules an entry out
         // at this place only; it may still hold the bytes of a later one. At the file's
         // end nothing is asked unless an unused entry reaches past it.
-        if found.is_none()
+        if probe_copies
+            && found.is_none()
             && (!complete(end) || beyond(&unused, end))
             && !(end == 0 && repairs.iter().any(|k| k.range.start == 0))
         {
@@ -596,7 +655,7 @@ async fn place(
             && let Some(span) = boundary.checked_sub(end)
             && (1..=infinidysk_nntp::MAX_DECODED_LEN as u64).contains(&span)
             && let Ok(size) = u32::try_from(span)
-            && fetch(job, &ids[i], Some(Expect::exact(end, size)))
+            && position(job, &ids[i], Some(Expect::exact(end, size)))
                 .await?
                 .is_some()
         {
@@ -627,8 +686,7 @@ async fn place(
 
 /// The length of a copy of article `id` posted at `offset`, from any provider.
 async fn copy_at(job: &Job, id: &str, offset: u64) -> Result<Option<u64>, Error> {
-    Ok(fetch(job, id, Some(Expect::at(offset)))
+    Ok(position(job, id, Some(Expect::at(offset)))
         .await?
-        .filter(|b| b.offset == offset)
-        .map(|b| b.data.len() as u64))
+        .map(|(_, len)| len))
 }

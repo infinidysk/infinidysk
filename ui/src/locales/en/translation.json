@@ -2877,6 +2877,7 @@
     },
     "imports": {
       "arr_queue": "Arr queue",
+      "availability_hint": "Checks article availability before import completes. At 100%, a passed import counts as its first health check. The sample alone can miss misplaced articles.",
       "blocklist": "Blocked files",
       "blocklist_add": "Add pattern",
       "blocklist_empty": "None. Only the built-in list applies.",
@@ -2897,7 +2898,8 @@
       "retention_hint": "How long an NZB stays stored after its job and files are gone. 0 deletes it at once.",
       "retention_tip": "So the same NZB sent again reuses it. History itself is forgotten after 30 days; downloads stay.",
       "sample": "Import sample size",
-      "sample_hint": "Checked before an import completes. At 100%, a passed import counts as its first health check; the whole file is not downloaded."
+      "verify_offsets": "Verify article offsets",
+      "verify_offsets_hint": "Reads whole files before import completes to find missing parts hidden by duplicates. This slows imports and can use substantial provider quota."
     },
     "library": {
       "dirs": {

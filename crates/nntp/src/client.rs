@@ -13,8 +13,8 @@ use crate::downloads::{Demand, Downloads, Lane};
 use crate::io_runtime::{IoRuntime, IoRuntimeStats};
 use crate::missing::Missing;
 use crate::pool::{
-    Command, DisplacedHandle, Failure, FetchGuard, Guarded, Load, Ownership, Pool, ProviderSlots,
-    Tag, join_all,
+    CachePolicy, Command, DisplacedHandle, Failure, FetchGuard, Guarded, Load, Ownership, Pool,
+    ProviderSlots, Tag, join_all,
 };
 use crate::stall::StallGuard;
 use crate::stats::{self, ProviderStats, Rescue, Stats, Workload};
@@ -29,7 +29,7 @@ pub use diagnostic::{
     OpenPlan, Opening, QUIT_MAX_BYTES, Refused, Reserve, SETUP_ATTEMPT_MAX_BYTES, Sibling,
 };
 
-/// Sees every body a request returns, with the message-id, who asked, and whether the
+/// Sees bodies eligible for caching, with the message-id, who asked, and whether the
 /// caller had already left (the reply was drained to keep the connection in sync).
 pub type BodySink = Box<dyn Fn(&str, Workload, &Body, bool) + Send + Sync>;
 
@@ -1064,6 +1064,29 @@ impl Client {
         self.body_tagged(message_id, tag).await
     }
 
+    /// Scan queue articles without filling the playback cache. The initial read
+    /// includes committed repairs. A subsequent placement probe (`expect` set)
+    /// asks providers alone, since the local copy's range is already known.
+    pub async fn scan_body(
+        &self,
+        message_id: &str,
+        probe: &Probe,
+        expect: Option<Expect>,
+    ) -> Result<Body, Error> {
+        let tag = Tag {
+            workload: Workload::Queue,
+            probe: Some(probe.clone()),
+            expect,
+            cache: CachePolicy::SkipBody,
+            ..Tag::UNTRACKED
+        };
+        if expect.is_some() {
+            self.provider_body_tagged(message_id, tag).await
+        } else {
+            self.body_tagged(message_id, tag).await
+        }
+    }
+
     /// Provider-only BODY after a caller has checked repairs, or for diagnostics.
     pub async fn provider_body_with(
         &self,
@@ -1169,7 +1192,7 @@ impl Client {
             workload,
             probe: probe.cloned(),
             expect,
-            remember: false,
+            cache: CachePolicy::SkipMiss,
             ..Tag::UNTRACKED
         };
         self.body_tagged(message_id, tag).await
@@ -1269,7 +1292,7 @@ impl Client {
             }),
             // A drained duplicate never passes the reader's exact-size check.
             sink: None,
-            remember: false,
+            cache: CachePolicy::SkipMiss,
             ..Tag::UNTRACKED
         };
         let admitted = Load::acquire(&self.admitted);
@@ -1347,11 +1370,14 @@ impl Client {
 
     async fn provider_body_tagged(&self, message_id: &str, tag: Tag) -> Result<Body, Error> {
         let workload = tag.workload;
+        let cache = tag.cache;
         let body = self
             .request(Command::Body, message_id, tag)
             .await?
             .ok_or(Error::Protocol)?;
-        if let Some(sink) = self.sink.get() {
+        if cache != CachePolicy::SkipBody
+            && let Some(sink) = self.sink.get()
+        {
             sink(message_id, workload, &body, false);
         }
         Ok(body)
@@ -1708,7 +1734,7 @@ impl Client {
         let tag = Tag {
             provider: entry.id,
             stats: Some(Arc::clone(&entry.stats)),
-            sink: Some(Arc::clone(&self.sink)),
+            sink: (req.base.cache != CachePolicy::SkipBody).then(|| Arc::clone(&self.sink)),
             ..req.base.clone()
         };
         let has_peer = req.track_stall
@@ -1849,7 +1875,7 @@ impl Client {
         state.failed |= matches!(outcome, Outcome::Failure | Outcome::Fatal);
         if matches!(outcome, Outcome::Miss) {
             state.missed.extend(backbone);
-            if error.is_none() && req.base.remember {
+            if error.is_none() && req.base.cache != CachePolicy::SkipMiss {
                 self.missing.insert(group, req.message_id);
             }
         }

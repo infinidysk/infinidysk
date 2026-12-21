@@ -414,6 +414,8 @@ struct Fetch {
     expect: Arc<Mutex<Option<Expect>>>,
     /// The reader has needed this fetch as its head.
     waited: bool,
+    /// This segment already used its one retry after a final-article transfer timeout.
+    timeout_retried: bool,
     /// Bytes of a fetch the reader was already waiting on when it started, served
     /// before the whole article is in.
     partial: Option<Partial>,
@@ -1110,6 +1112,7 @@ impl SegmentReader {
                     started: Instant::now(),
                     expect,
                     waited: false,
+                    timeout_retried: false,
                     partial: None,
                     urgent: None,
                     demand,
@@ -1200,6 +1203,7 @@ impl SegmentReader {
                 started: Instant::now(),
                 expect,
                 waited: false,
+                timeout_retried: false,
                 partial,
                 urgent,
                 demand,
@@ -1284,19 +1288,23 @@ impl SegmentReader {
 
     /// Partial-body progress channel for a fetch, or `(None, None)` when this reader
     /// serves only whole verified articles. On a retry after bytes were already served,
-    /// streaming stops and the prior partial state stays for the divergence check.
+    /// streaming stops and the prior partial state stays for the divergence check, also
+    /// when the reader switched to whole articles after serving them.
     fn partial_fetch(
         &self,
         armed: bool,
         previous: Option<Partial>,
     ) -> (Option<Progress>, Option<Partial>) {
-        if self.strict || self.delivery == ArticleDelivery::Whole {
+        if self.strict {
             return (None, None);
         }
         if let Some(mut old) = previous.filter(|p| !p.served.is_empty()) {
             // Compare the replacement with every byte already delivered before serving more.
             old.stopped = true;
             return (None, Some(old));
+        }
+        if self.delivery == ArticleDelivery::Whole {
+            return (None, None);
         }
         let wanted = Arc::new(AtomicBool::new(armed));
         let (tx, rx) = mpsc::unbounded_channel();
@@ -1313,6 +1321,7 @@ impl SegmentReader {
         cx: &mut Context<'_>,
         index: usize,
         previous: Option<Partial>,
+        timeout_retried: bool,
     ) -> Poll<io::Result<()>> {
         self.head = index;
         let gap_epoch = self.gap_epoch();
@@ -1373,6 +1382,7 @@ impl SegmentReader {
             started: Instant::now(),
             expect,
             waited: true,
+            timeout_retried,
             partial,
             urgent: None,
             demand: Some(demand),
@@ -1691,20 +1701,38 @@ impl SegmentReader {
             return Poll::Pending;
         };
         let Fetch {
-            gap_epoch, partial, ..
+            gap_epoch,
+            partial,
+            wait,
+            timeout_retried,
+            ..
         } = self
             .pending
             .pop_front()
             .expect("poll_head completed the queued head");
         self.head += 1;
-        // Retry failed read-ahead once on demand, or a stale provider failure
-        // after a pin made a new local copy available to a waiting reader.
         if let Err(error) = &result
             && !self.strict
-            && (retry_on_demand || self.gap_epoch() != gap_epoch)
             && is_transient(error)
         {
-            return self.refetch_head(cx, index, partial);
+            // No later completion can expose a trickle at the range end. Retry a
+            // transfer timeout once, even if a seek has yet to reach its first byte.
+            // refetch_head keeps any served ranges for the divergence check.
+            let tail_timeout = self.head == self.end
+                && matches!(provider_error(error), Some(Error::Timeout))
+                && wait.is_some_and(|w| w.transfer_timed_out());
+            // A replacement's second transfer timeout reaches the caller, even after a
+            // pin. Only the timeout retry counts toward that limit, so an earlier demand
+            // retry (after `Closed`) still leaves it for the replacement.
+            let retry = if tail_timeout {
+                !timeout_retried || retry_on_demand
+            } else {
+                // Also retry failed read-ahead on demand or a stale failure after a pin.
+                retry_on_demand || self.gap_epoch() != gap_epoch
+            };
+            if retry {
+                return self.refetch_head(cx, index, partial, timeout_retried || tail_timeout);
+            }
         }
         // A failed segment is fetched again by the next read at this position.
         let (data, from_provider) = result?;
@@ -1723,7 +1751,9 @@ impl SegmentReader {
                 };
                 match gaps.filled(gap_epoch, index, sizes, may_repair) {
                     Ok(true) => (),
-                    Ok(false) => return self.refetch_head(cx, index, partial),
+                    Ok(false) => {
+                        return self.refetch_head(cx, index, partial, timeout_retried);
+                    }
                     Err(error) => {
                         if let Some(suppressed) = gaps.log() {
                             tracing::warn!(reason = %error, suppressed, "stopping a read over too much damage");
@@ -3212,5 +3242,29 @@ mod tests {
         drop(reader);
         assert_eq!(rx.try_recv(), Ok((0, Fault::Missing)));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_retry_after_switching_to_whole_articles_keeps_served_ranges() {
+        let layout = Arc::new(Layout::new(vec![Segment {
+            message_id: "whole@test".into(),
+            size: 3,
+            expect: None,
+            trusted: true,
+        }]));
+        let reader = SegmentReader::new(Arc::new(Client::new([])), layout, 1).with_whole_articles();
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut served = Partial::new(rx, Arc::new(AtomicBool::new(false)));
+        served.served.push(0..2);
+        let (progress, partial) = reader.partial_fetch(true, Some(served));
+        assert!(progress.is_none(), "whole articles stream nothing new");
+        let partial = partial.expect("served ranges stay for the divergence check");
+        assert!(partial.stopped);
+        assert_eq!(partial.served.len(), 1);
+        assert_eq!(partial.served[0], 0..2);
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let unserved = Partial::new(rx, Arc::new(AtomicBool::new(false)));
+        let (progress, partial) = reader.partial_fetch(true, Some(unserved));
+        assert!(progress.is_none() && partial.is_none());
     }
 }

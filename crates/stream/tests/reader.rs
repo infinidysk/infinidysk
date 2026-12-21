@@ -1109,6 +1109,49 @@ async fn a_prefetched_segment_streams_in_before_it_becomes_the_head() {
     assert!(waited < Duration::from_millis(200), "{waited:?}");
 }
 
+#[tokio::test]
+async fn a_final_article_gets_one_retry_after_a_transfer_timeout() {
+    let corpus = Corpus::generate(1025, 2, ARTICLE_SIZE);
+    let id = &corpus.articles[0].message_id;
+    for (offset, fail_again) in [(0, false), (0, true), (ARTICLE_SIZE - 1, false)] {
+        let server = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        // Keep the connection open past its timeout, below the transfer hedge delay.
+        let (arrived, _hold) = server.drop_midway(id);
+        let (client, layout) = setup_timed(&corpus, &[&server], Duration::from_millis(400));
+        let trace = Arc::new(Trace::new(256));
+        let mut reader = SegmentReader::new(client, layout, 2).with_trace(Arc::clone(&trace));
+        reader.set_end(ARTICLE_SIZE as u64);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut data = vec![0; ARTICLE_SIZE];
+            // A seek past the held prefix cannot serve anything before the retry.
+            reader.seek(SeekFrom::Start(offset as u64)).await.unwrap();
+            reader.read_exact(&mut data[offset..=offset]).await.unwrap();
+            arrived.await.unwrap();
+            let _second = fail_again.then(|| server.drop_midway(id));
+            let result = reader.read_exact(&mut data[offset + 1..]).await;
+            if fail_again {
+                let error = result.unwrap_err();
+                assert!(matches!(
+                    error
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<Arc<infinidysk_nntp::Error>>())
+                        .map(AsRef::as_ref),
+                    Some(infinidysk_nntp::Error::Timeout)
+                ));
+            } else {
+                result.unwrap();
+                assert_eq!(data[offset..], corpus.data[offset..ARTICLE_SIZE]);
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(trace.summary().hedges, 0);
+        assert_eq!(server.body_counts()[id], 2);
+    }
+}
+
 /// A connection that drops mid-body is retried on the same provider, and a read that
 /// already served the first copy's bytes continues with the retry's identical bytes.
 #[tokio::test(start_paused = true)]

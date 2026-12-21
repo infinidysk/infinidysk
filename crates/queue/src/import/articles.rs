@@ -55,12 +55,35 @@ pub(super) async fn fetch(
     id: &str,
     expect: Option<Expect>,
 ) -> Result<Option<Body>, Error> {
+    read(job, id, expect, false).await
+}
+
+/// Only offset verification skips caching these bodies, including alternate
+/// copies. The head, tail and metadata reads still warm the playback cache.
+pub(super) async fn position(
+    job: &Job,
+    id: &str,
+    expect: Option<Expect>,
+) -> Result<Option<(u64, u64)>, Error> {
+    Ok(read(job, id, expect, job.verify_article_offsets)
+        .await?
+        .map(|b| (b.offset, b.data.len() as u64)))
+}
+
+async fn read(
+    job: &Job,
+    id: &str,
+    expect: Option<Expect>,
+    scan: bool,
+) -> Result<Option<Body>, Error> {
     use infinidysk_nntp::Error as E;
     let (_slot, probe) = job.slot().await;
     // After the slot: only the requests in flight can pass the budget.
     job.charge()?;
     job.progress.request();
-    let body = if job.inspected() {
+    let body = if scan {
+        job.client.scan_body(id, &probe, expect).await
+    } else if job.inspected() {
         job.client
             .body_unremembered(id, Workload::Queue, Some(&probe), expect)
             .await
