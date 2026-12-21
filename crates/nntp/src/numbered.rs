@@ -71,9 +71,14 @@ pub(crate) enum Rule {
         count: u32,
         end: u64,
         from_start: bool,
-        complete: bool,
         uniform: bool,
-        tail_check: Option<SliceCheck>,
+        /// Known for a complete run and from PAR2. Otherwise at least `end`.
+        file_size: Option<u64>,
+        /// The PAR2 slice the article holds exactly.
+        check: Option<SliceCheck>,
+        /// With `check`, a copy numbered by slice fits too: a provider can hold
+        /// the same data split along the slices.
+        by_slice: bool,
     },
 }
 
@@ -223,30 +228,43 @@ impl Expect {
         }
         match self.rule {
             Rule::Explicit => false,
-            Rule::Slice { file_size, check } => {
-                file_size == file
-                    && part.map(u64::from) == Some(self.offset / u64::from(check.size) + 1)
-                    && total.is_none_or(|n| u64::from(n) == file.div_ceil(u64::from(check.size)))
+            Rule::Slice { .. } => {
+                self.accepts_inferred(file) && self.slice_number(part, total, file)
             }
             Rule::Run {
-                end,
-                from_start,
-                index,
-                complete,
-                ..
+                from_start, index, ..
             } => {
-                end <= file
-                    && (!complete || file == end)
-                    && (!from_start || index.checked_add(1) == part)
+                self.accepts_inferred(file)
+                    && (!from_start
+                        || index.checked_add(1) == part
+                        || self.slice_number(part, total, file))
             }
             _ => true,
         }
     }
 
+    /// Whether the numbering is that of a post split along the PAR2 slices, and
+    /// this expectation takes one.
+    fn slice_number(self, part: Option<u32>, total: Option<u32>, file: u64) -> bool {
+        let (Rule::Slice { check, .. }
+        | Rule::Run {
+            check: Some(check),
+            by_slice: true,
+            ..
+        }) = self.rule
+        else {
+            return false;
+        };
+        let width = u64::from(check.size);
+        part.map(u64::from) == Some(self.offset / width + 1)
+            && total.is_none_or(|n| u64::from(n) == file.div_ceil(width))
+    }
+
+    /// The slice every copy without a range must match, whatever its numbering.
     pub const fn check(self) -> Option<SliceCheck> {
         match self.rule {
             Rule::Slice { check, .. } => Some(check),
-            Rule::Run { tail_check, .. } => tail_check,
+            Rule::Run { check, .. } => check,
             _ => None,
         }
     }
@@ -349,26 +367,23 @@ impl Expect {
         ) else {
             return self;
         };
-        // A final article can occupy exactly the last slice even when
-        // earlier articles split the file differently. Check the whole
-        // retained run before interpreting a part number as a slice number.
-        let mut tail_check = None;
-        if let Some(p) = proof
-            && let Some(bound) = self.slice(p)
-        {
+        // A longer run is not the file this proof describes.
+        let whole = proof
+            .filter(|p| self.min_len == self.max_len && end <= p.file_length)
+            .and_then(|p| Some((p, self.slice(p)?)));
+        if let Some((p, bound)) = whole {
             let width = u64::from(p.slice_size);
+            // The whole retained run must follow the slices before their numbers
+            // are the only ones. A final article can hold exactly the last slice
+            // when earlier articles split the file differently, and a member
+            // containing only that article does not show their widths.
             if base.is_multiple_of(width)
                 && self.offset.checked_sub(base) == Some(u64::from(index) * width)
                 && length.div_ceil(width) == u64::from(count)
-                && end <= p.file_length
                 && (end == p.file_length || end.is_multiple_of(width))
+                && (base == 0 || count != 1 || end != p.file_length)
             {
-                if base == 0 || count != 1 || end != p.file_length {
-                    return bound;
-                }
-                // A member containing only the last article has no earlier
-                // widths. Keep the checksum and check the posted split below.
-                tail_check = bound.check();
+                return bound;
             }
         }
         Self {
@@ -377,9 +392,10 @@ impl Expect {
                 count,
                 end,
                 from_start: base == 0,
-                complete: tail_check.is_some(),
                 uniform: false,
-                tail_check,
+                file_size: whole.map(|(p, _)| p.file_length),
+                check: whole.and_then(|(_, bound)| bound.check()),
+                by_slice: whole.is_some(),
             },
             ..self
         }
@@ -388,8 +404,11 @@ impl Expect {
     /// A plain file cannot be a prefix of a larger volume.
     #[must_use]
     pub fn complete(mut self) -> Self {
-        if let Rule::Run { complete, .. } = &mut self.rule {
-            *complete = true;
+        if let Rule::Run { end, file_size, .. } = &mut self.rule
+            && *file_size.get_or_insert(*end) != *end
+        {
+            // The proof gives the file another size.
+            return self.explicit_only();
         }
         self
     }
@@ -420,6 +439,7 @@ impl Expect {
             count,
             end,
             from_start,
+            by_slice,
             ..
         } = self.rule
         else {
@@ -431,16 +451,16 @@ impl Expect {
         let after = u64::from(count.saturating_sub(index));
         self.accepts_inferred(file_size)
             && self.check().is_none_or(|c| c == check)
-            && (if from_start {
-                slot == u64::from(index)
-            } else {
-                slot >= u64::from(index)
-            })
-            && (if end == file_size {
-                remaining == after
-            } else {
-                remaining >= after
-            })
+            && (by_slice
+                || (if from_start {
+                    slot == u64::from(index)
+                } else {
+                    slot >= u64::from(index)
+                }) && (if end == file_size {
+                    remaining == after
+                } else {
+                    remaining >= after
+                }))
     }
 
     /// Intersection of owners' placement requirements for a shared pin.
@@ -458,55 +478,67 @@ impl Expect {
             {
                 other.rule
             }
-            (Rule::Run { .. }, Rule::Run { .. })
-                if self.complete().rule == other.complete().rule =>
-            {
-                self.complete().rule
-            }
             // Two members can retain opposite ends of the same volume.
             // Keep both bounds and require the uniform crop check even if
-            // their union happens to span the file.
+            // their union happens to span the file. A slice known to one owner
+            // is required of both, but its numbering must fit both.
             (
                 Rule::Run {
                     index: a,
                     count: na,
                     end: ea,
                     from_start: fa,
-                    complete: ca,
-                    tail_check: ta,
-                    ..
+                    uniform: ua,
+                    file_size: sa,
+                    check: ca,
+                    by_slice: za,
                 },
                 Rule::Run {
                     index: b,
                     count: nb,
                     end: eb,
                     from_start: fb,
-                    complete: cb,
-                    tail_check: tb,
-                    ..
+                    uniform: ub,
+                    file_size: sb,
+                    check: cb,
+                    by_slice: zb,
                 },
             ) => {
-                let index = a.max(b);
-                let left = na.checked_sub(a)?;
-                let right = nb.checked_sub(b)?;
-                let end = ea.max(eb);
-                if (ta.is_some() && tb.is_some() && ta != tb)
-                    || (fa && a != index)
-                    || (fb && b != index)
-                    || (ca && (ea != end || left < right))
-                    || (cb && (eb != end || right < left))
-                {
-                    return None;
-                }
-                Rule::Run {
-                    index,
-                    count: index.checked_add(left.max(right))?,
-                    end,
-                    from_start: fa || fb,
-                    complete: ca || cb,
-                    uniform: true,
-                    tail_check: ta.or(tb),
-                }
+                let run = || {
+                    let index = a.max(b);
+                    let left = na.checked_sub(a)?;
+                    let right = nb.checked_sub(b)?;
+                    let end = ea.max(eb);
+                    let file_size = sa.or(sb);
+                    if differ(sa, sb)
+                        || differ(ca, cb)
+                        || (fa && a != index)
+                        || (fb && b != index)
+                        || (sa == Some(ea) && left < right)
+                        || (sb == Some(eb) && right < left)
+                        || file_size.is_some_and(|size| end > size)
+                    {
+                        return None;
+                    }
+                    Some(Rule::Run {
+                        index,
+                        count: index.checked_add(left.max(right))?,
+                        end,
+                        from_start: fa || fb,
+                        uniform: ua || ub || (a, na, ea, fa) != (b, nb, eb, fb),
+                        file_size,
+                        check: ca.or(cb),
+                        by_slice: za && zb,
+                    })
+                };
+                // Runs that split the file differently can still both take the
+                // exact checked slice, as each does with an aligned owner.
+                let slice = || {
+                    let (file_size, check) = sa.zip(ca).or_else(|| sb.zip(cb))?;
+                    (self.accepts_slice(file_size, check) && other.accepts_slice(file_size, check))
+                        .then_some(Rule::Slice { file_size, check })
+                };
+                run().or_else(slice)?
             }
             _ => return None,
         };
@@ -516,7 +548,9 @@ impl Expect {
     pub fn accepts_inferred(self, file_size: u64) -> bool {
         match self.rule {
             Rule::Slice { file_size: f, .. } => f == file_size,
-            Rule::Run { end, complete, .. } => end <= file_size && (!complete || file_size == end),
+            Rule::Run {
+                end, file_size: f, ..
+            } => end <= file_size && f.is_none_or(|f| f == file_size),
             _ => false,
         }
     }
@@ -526,6 +560,11 @@ impl Expect {
             self.accepts_inferred(e.file_size) && self.check().is_none_or(|c| Some(c) == e.check)
         })
     }
+}
+
+/// Whether two owners know different values.
+fn differ<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if a != b)
 }
 
 impl Numbered {
@@ -549,35 +588,26 @@ impl Numbered {
         let start = e.offset;
         let f = self.file_size;
         let p = u64::from(self.part);
-        if !e.admits(start, len) || start.checked_add(len).is_none_or(|end| end > f) {
+        if !e.admits(start, len)
+            || start.checked_add(len).is_none_or(|end| end > f)
+            || !e.accepts_inferred(f)
+        {
             return false;
         }
-        if let Rule::Run {
-            tail_check: Some(check),
-            count,
-            end,
-            ..
-        } = e.rule
-        {
-            if f != end || !check.matches(&self.data) {
+        if let Some(check) = e.check() {
+            // PAR2 pads the last slice, so its checksums do not prove the length.
+            let width = u64::from(check.size);
+            if len != width.min(f - start)
+                || (len == width && self.crc != check.crc32)
+                || !check.matches(&self.data)
+            {
                 return false;
             }
-            // With a known slice number the header can omit the total.
-            // Otherwise the uniform crop check still needs the posted total.
-            if count == 1 && self.total.is_none() {
-                return start / u64::from(check.size) + 1 == p;
-            }
+        }
+        if e.slice_number(Some(self.part), self.total, f) {
+            return true;
         }
         match e.rule {
-            Rule::Slice { file_size, check } => {
-                let width = u64::from(check.size);
-                file_size == f
-                    && len == width.min(f - start)
-                    && start / width + 1 == p
-                    && self.total.is_none_or(|n| u64::from(n) == f.div_ceil(width))
-                    && (len != width || self.crc == check.crc32)
-                    && check.matches(&self.data)
-            }
             Rule::Run {
                 index,
                 count,
@@ -593,14 +623,12 @@ impl Numbered {
                 count,
                 end,
                 from_start,
-                complete,
                 ..
-            } if !complete || end == f => {
+            } => {
                 let Some(total) = self.total else {
                     return false;
                 };
-                if end > f
-                    || index >= count
+                if index >= count
                     || index >= self.part
                     || total < self.part
                     || (from_start && index + 1 != self.part)
@@ -702,5 +730,118 @@ mod tests {
         assert!(numbered(2, &[1; 8]).place(probe).is_err());
         // Off a slice boundary a copy without a range proves nothing.
         assert_eq!(Expect::at(4).or_slice(&proof), Expect::at(4));
+    }
+
+    #[test]
+    fn an_uneven_run_takes_its_own_number_or_the_whole_checked_slice() {
+        // Articles of 8, 4, 4, 8 and 3 bytes over slices of 8, 8, 8 and 3.
+        let slice = |data: &[u8]| Slice::checksum(8, data).unwrap();
+        let checks = [&[1; 8][..], &[2; 8], &[3; 8], &[4; 3]].map(slice);
+        let proof = Par2Proof {
+            set_id: Some([7; 16]),
+            file_id: [1; 16],
+            file_length: 27,
+            slice_size: 8,
+            slice_md5: checks.iter().map(|s| s.md5).collect(),
+            slice_crc32: checks.iter().map(|s| s.crc32).collect(),
+            file_md5: [0; 16],
+            md5_16k: [0; 16],
+        };
+        let place = |e: Expect, part, total, file_size, data: &[u8]| {
+            let len = data.len();
+            let placed = Numbered {
+                data: Bytes::copy_from_slice(data),
+                file_size,
+                part,
+                total,
+                provider: 0,
+                crc: slice(data).crc32,
+                stall: None,
+            }
+            .place(e);
+            // The early check on the headers never rejects a copy that fits.
+            assert!(placed.is_err() || e.allows_number(Some(part), total, file_size, len));
+            placed.ok().map(|b| b.inferred.unwrap().check.is_some())
+        };
+        let (checked, unchecked) = (Some(true), Some(false));
+        let (good, bad) = ([3; 8], [9; 8]);
+        let at = Expect::exact(16, 8);
+        let whole = at.numbered(3, 5, 0, 27, Some(&proof));
+        // Either numbering, with or without a total, only for the slice's bytes.
+        for (part, total) in [(4, Some(5)), (4, None), (3, Some(4)), (3, None)] {
+            assert_eq!(place(whole, part, total, 27, &good), checked);
+            assert_eq!(place(whole, part, total, 27, &bad), None);
+        }
+        for (part, total, size, data) in [
+            (3, Some(5), 27, good),
+            (4, Some(4), 27, good),
+            (2, Some(4), 27, good),
+            (3, Some(4), 28, good),
+            (4, Some(5), 28, good),
+        ] {
+            assert_eq!(place(whole, part, total, size, &data), None);
+        }
+        let plain = at.numbered(3, 5, 0, 27, None).complete();
+        assert_eq!(place(plain, 3, Some(4), 27, &good), None);
+        assert_eq!(place(plain, 4, Some(5), 27, &bad), unchecked);
+        // Half a slice offers no other number.
+        let half = Expect::exact(8, 4).numbered(1, 5, 0, 27, Some(&proof));
+        assert_eq!(half, Expect::exact(8, 4).numbered(1, 5, 0, 27, None));
+
+        // Members that keep opposite ends share the slice numbering, not the uneven one.
+        let left = at.numbered(3, 4, 0, 24, Some(&proof));
+        let right = at.numbered(0, 2, 16, 11, Some(&proof));
+        let aligned = at.slice(&proof).unwrap();
+        for (a, b) in [(left, right), (whole, right), (whole, aligned)] {
+            for shared in [a.shared_rule(b).unwrap(), b.shared_rule(a).unwrap()] {
+                assert_eq!(place(shared, 3, Some(4), 27, &good), checked);
+                assert_eq!(place(shared, 4, Some(5), 27, &good), None);
+            }
+        }
+        // An owner without the proof keeps the check, but not the slice numbering.
+        for shared in [whole.shared_rule(plain), plain.shared_rule(whole)] {
+            let shared = shared.unwrap();
+            assert_eq!(shared.check(), whole.check());
+            assert_eq!(place(shared, 4, Some(5), 27, &good), checked);
+            assert_eq!(place(shared, 4, None, 27, &bad), None);
+            assert_eq!(place(shared, 3, Some(4), 27, &good), None);
+        }
+        // Owners that split the file differently still share the checked slice,
+        // whichever pins first, as when an aligned owner pins before them.
+        let plain_aligned = at.numbered(2, 4, 0, 27, None).complete();
+        assert_eq!(place(plain_aligned, 3, Some(4), 27, &bad), unchecked);
+        for shared in [
+            whole.shared_rule(plain_aligned),
+            plain_aligned.shared_rule(whole),
+            whole
+                .shared_rule(aligned)
+                .and_then(|s| s.shared_rule(plain_aligned)),
+            plain_aligned
+                .shared_rule(aligned)
+                .and_then(|s| s.shared_rule(whole)),
+            whole
+                .shared_rule(plain_aligned)
+                .and_then(|s| s.shared_rule(aligned)),
+        ] {
+            assert_eq!(shared, Some(aligned));
+        }
+        assert_eq!(place(aligned, 3, Some(4), 27, &good), checked);
+        assert_eq!(place(aligned, 3, Some(4), 27, &bad), None);
+        assert_eq!(place(aligned, 4, Some(5), 27, &good), None);
+        // Owners proven by different PAR2 sets cannot share a copy.
+        let mut other = proof.clone();
+        other.slice_md5[2] = [0; 16];
+        let foreign = at.numbered(3, 5, 0, 27, Some(&other));
+        assert_eq!(whole.shared_rule(foreign), None);
+        // The last article alone has to match, by either owner's slice numbering.
+        let end = Expect::exact(24, 3);
+        let last = end.numbered(4, 5, 0, 27, Some(&proof));
+        let alone = end.numbered(0, 1, 24, 3, Some(&proof));
+        for shared in [last.shared_rule(alone), alone.shared_rule(last)] {
+            let shared = shared.unwrap();
+            assert!(shared.check().is_some());
+            assert_eq!(place(shared, 4, Some(4), 27, &[4; 3]), checked);
+            assert_eq!(place(shared, 4, Some(4), 27, &[5; 3]), None);
+        }
     }
 }

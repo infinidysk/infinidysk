@@ -2161,7 +2161,7 @@ async fn failed_replacement(scenario: Scenario) {
 
     let (articles, len) = mkv("h");
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
-    let (db, item, job) = import(&server, &articles, len).await;
+    let (db, item, job) = Box::pin(import(&server, &articles, len)).await;
     db.record_owner(
         uuid::Uuid::nil(),
         item.id,

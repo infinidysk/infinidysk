@@ -227,12 +227,16 @@ impl Volume {
             return Ok(part);
         }
         let cached = !segment.id.is_empty()
-            && job.bodies().entries.get(&segment.id).is_some_and(|held| {
-                held.offset == at
-                    && held.len == u64::from(segment.size)
-                    && held.data().is_some()
-                    && required.accepts_evidence(held.inferred)
-            });
+            && job
+                .bodies()
+                .entries
+                .get_mut(&segment.id)
+                .is_some_and(|held| {
+                    held.offset == at
+                        && held.len == u64::from(segment.size)
+                        && held.data().is_some()
+                        && held.fits(required)
+                });
         let (data, inferred) = if job.inspected() && !cached && !segment.id.is_empty() {
             let body = fetch(job, &segment.id, expect)
                 .await?

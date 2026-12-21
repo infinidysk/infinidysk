@@ -281,6 +281,26 @@ impl Held {
         }
     }
 
+    /// Whether the body fits `expect`. A whole body placed before its PAR2 slice
+    /// was known is checked against the slice once.
+    fn fits(&mut self, expect: Expect) -> bool {
+        if !expect.admits(self.offset, self.len) {
+            return false;
+        }
+        // An exact length: PAR2 pads the last slice.
+        if let Some(inferred) = &mut self.inferred
+            && inferred.check.is_none()
+            && let Some(check) = expect.check()
+            && expect.min_len == expect.max_len
+            && expect.accepts_inferred(inferred.file_size)
+            && self.head.len() as u64 == self.len
+            && check.matches(&self.head)
+        {
+            inferred.check = Some(check);
+        }
+        expect.accepts_evidence(self.inferred)
+    }
+
     /// The whole body, when it is kept.
     fn data(&self) -> Option<&Bytes> {
         (self.head.len() as u64 == self.len).then_some(&self.head)
@@ -608,17 +628,13 @@ impl Job {
         id: &str,
         expect: Option<Expect>,
     ) -> Result<(Bytes, Option<infinidysk_nntp::Inferred>), infinidysk_nntp::Error> {
-        let cached = self
-            .bodies()
-            .entries
-            .get(id)
-            .filter(|held| {
-                expect.map_or_else(
-                    || held.inferred.is_none(),
-                    |e| e.admits(held.offset, held.len) && e.accepts_evidence(held.inferred),
-                )
-            })
-            .and_then(|held| Some((held.data()?.clone(), held.inferred)));
+        let cached = self.bodies().entries.get_mut(id).and_then(|held| {
+            let fits = match expect {
+                Some(e) => held.fits(e),
+                None => held.inferred.is_none(),
+            };
+            Some((held.data().filter(|_| fits)?.clone(), held.inferred))
+        });
         if let Some(data) = &cached
             && !self
                 .client
@@ -720,7 +736,7 @@ impl Job {
             return None;
         }
         self.bodies().entries.get_mut(id).and_then(|held| {
-            if !expect.admits(held.offset, held.len) || !expect.accepts_evidence(held.inferred) {
+            if !held.fits(expect) {
                 return None;
             }
             // Read first: a body still whole serves any range.
