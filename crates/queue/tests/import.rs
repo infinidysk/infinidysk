@@ -2173,6 +2173,30 @@ async fn offset_verification_keeps_a_swap_while_replacing_a_short_copy() {
 }
 
 #[tokio::test]
+async fn copies_of_a_segment_that_disagree_fail_the_import_in_either_order() {
+    let (data, parts) = distinct_parts(1025, 5);
+    let mut changed = data.clone();
+    changed[1001] ^= 1;
+    // Both copies of the second part have a valid CRC and claim the same range.
+    let extra = post("extra", "Clip.mkv", &changed, 1000)[1].clone();
+    for (at, verify) in [(1, false), (2, false), (1, true), (2, true)] {
+        let mut listed = parts.clone();
+        listed.insert(at, extra.clone());
+        let xml = nzb(&[("Clip.mkv", &listed, 6000, 1000)]);
+        let (_server, queue) = setup(listed).await;
+        queue.update_rules(|rules| rules.verify_article_offsets = verify);
+        let history = run(&queue, queue.db(), &xml).await;
+        assert_eq!(history.status, JobStatus::Failed, "{at} {verify}");
+        assert_eq!(
+            history.fail_message.as_deref(),
+            Some("Clip.mkv: the NZB lists copies of a segment that disagree"),
+            "{at} {verify}"
+        );
+        assert_eq!(queue.db().children(ItemId::CONTENT).await.unwrap(), []);
+    }
+}
+
+#[tokio::test]
 async fn a_metadata_read_can_disprove_a_uniform_layout() {
     // The prefix prompts a PAR2 probe, but contains no valid packet.
     let mut data = vec![0; 5000];
