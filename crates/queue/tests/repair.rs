@@ -2404,6 +2404,123 @@ fn build_set(files: &[(&str, Vec<Vec<u8>>)], repeat: usize, exponents: &[u32]) -
     }
 }
 
+/// Two gaps of the same size can damage a different number of slices.
+#[tokio::test]
+async fn equal_gaps_need_different_slices_and_source_work() {
+    const BOUNDS: [usize; 7] = [0, 16_384, 16_512, 16_768, 17_024, 17_408, 20_480];
+    let blocks = data(20_480).chunks(512).map(<[u8]>::to_vec).collect();
+    let set = build_set(&[("placed.bin", blocks)], 1, &[0, 1]);
+    let original = &set.files[0];
+    let articles: Vec<_> = BOUNDS
+        .windows(2)
+        .enumerate()
+        .map(|(i, at)| {
+            infinidysk_testkit::placed(
+                &format!("gap-{i}@test"),
+                i + 1,
+                BOUNDS.len() - 1,
+                original.len(),
+                at[0],
+                &original[at[0]..at[1]],
+            )
+        })
+        .collect();
+    // Each pass processes `work` decoded bytes: every article an intact slice overlaps.
+    for (gap, slices, rows, work, bodies) in [
+        (2, 1, 1, 20_096, 15),
+        (3, 2, 1, 0, 8),
+        (3, 2, 2, 19_456, 12),
+    ] {
+        let served = articles.iter().enumerate().filter(|&(i, _)| i != gap);
+        let server = LoopbackServer::start(served.map(|(_, article)| article.clone()))
+            .await
+            .unwrap();
+        let mut reader = Reader::default();
+        reader.push(&set.index);
+        // A repeated row adds nothing.
+        reader.push(&set.recovery[0]);
+        reader.push(&set.recovery[0]);
+        if rows == 2 {
+            reader.push(&set.recovery[1]);
+        }
+        let (sender, phases) = mpsc::sync_channel(5);
+        let progress = infinidysk_queue::repair::Progress::with_observer(move |step| {
+            let entered = step.estimated_remaining_source_bytes();
+            sender
+                .try_send((entered, step))
+                .expect("each phase starts once");
+        });
+        let context = infinidysk_queue::repair::Context {
+            progress: Some(Arc::new(progress)),
+            ..infinidysk_queue::repair::Context::default()
+        };
+        let result = infinidysk_queue::repair::execute(
+            &client(&server),
+            Arc::new(document(&[("placed.bin", &articles)])),
+            Arc::new(reader),
+            set.id,
+            // One article at a time, so read-ahead cannot change the request count.
+            Limits {
+                decoded_bytes: 2 * infinidysk_nntp::MAX_DECODED_LEN as u64 - 1,
+                ..limits()
+            },
+            false,
+            context,
+            &CancellationToken::new(),
+        )
+        .await;
+        // Phase, completed units, affected slices, then the estimate on entry and at the end.
+        let mut expected = vec![
+            (Phase::Sources, 1, None, None, None),
+            (Phase::Slices, 40, None, None, None),
+            (Phase::Recovery, rows, Some(slices), None, None),
+        ];
+        if rows == slices {
+            let (_, bytes) = result
+                .expect("enough independent rows")
+                .patches
+                .into_iter()
+                .find(|(patch, _)| patch.source.range.start == BOUNDS[gap] as u64)
+                .expect("the gap is rebuilt");
+            assert_eq!(bytes, &original[BOUNDS[gap]..BOUNDS[gap + 1]]);
+            let known = Some(slices);
+            expected.extend([
+                (
+                    Phase::Reconstruction,
+                    40 - slices,
+                    known,
+                    Some(2 * work),
+                    Some(work),
+                ),
+                (Phase::Verification, 1, known, Some(work), Some(0)),
+            ]);
+        } else {
+            let error = result.err();
+            assert!(
+                matches!(
+                    error,
+                    Some(Error::Content(infinidysk_par2::Error::InsufficientRecovery))
+                ),
+                "{error:?}"
+            );
+        }
+        let seen: Vec<_> = phases
+            .try_iter()
+            .map(|(entered, step)| {
+                (
+                    step.phase(),
+                    step.completed(),
+                    step.affected_slices(),
+                    entered,
+                    step.estimated_remaining_source_bytes(),
+                )
+            })
+            .collect();
+        assert_eq!(seen, expected);
+        assert_eq!(server.body_commands(), bodies, "the estimate reads nothing");
+    }
+}
+
 /// PR 2 acceptance: realistic multi-volume reconstruction of 8 missing 8 MiB slices
 /// (64 MiB of recovery parity across 4 `.vol` files, 700 KiB articles crossing slice
 /// boundaries) succeeds inside the 256 MB budget and never re-probes non-PAR2 files.

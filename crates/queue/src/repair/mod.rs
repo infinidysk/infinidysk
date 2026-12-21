@@ -494,7 +494,7 @@ async fn read_recovery(
 
 use std::collections::HashSet;
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use futures_util::{StreamExt as _, stream};
@@ -552,6 +552,9 @@ pub struct PhaseProgress {
     total: usize,
     /// Telemetry only; no other state depends on it.
     completed: AtomicUsize,
+    affected_slices: Option<usize>,
+    /// Telemetry only, with the executor as its one writer.
+    remaining_source_bytes: Option<AtomicU64>,
 }
 
 impl PhaseProgress {
@@ -570,6 +573,28 @@ impl PhaseProgress {
     /// took. `Verification`: protected files whose complete hash matched.
     pub fn completed(&self) -> usize {
         self.completed.load(Ordering::Relaxed)
+    }
+
+    /// Slices to rebuild, corrupt ones included. `None` until every slice was checked.
+    pub const fn affected_slices(&self) -> Option<usize> {
+        self.affected_slices
+    }
+
+    /// Estimated decoded source bytes this and the later passes still process. An article
+    /// counts in full, once per pass that uses it. Read-ahead, retries, parity and wire
+    /// bytes do not count. `None` until the selected recovery rows are enough.
+    pub fn estimated_remaining_source_bytes(&self) -> Option<u64> {
+        self.remaining_source_bytes
+            .as_ref()
+            .map(|bytes| bytes.load(Ordering::Relaxed))
+    }
+
+    /// Takes one used article off the estimate.
+    fn used(&self, bytes: usize) {
+        if let Some(remaining) = &self.remaining_source_bytes {
+            let left = remaining.load(Ordering::Relaxed);
+            remaining.store(left.saturating_sub(bytes as u64), Ordering::Relaxed);
+        }
     }
 }
 
@@ -613,12 +638,20 @@ impl Progress {
     }
 
     /// Reports the start of `phase`. `None` when nothing observes it.
-    fn enter(progress: Option<&Self>, phase: Phase, total: usize) -> Option<Arc<PhaseProgress>> {
+    fn enter(
+        progress: Option<&Self>,
+        phase: Phase,
+        total: usize,
+        affected_slices: Option<usize>,
+        remaining_source_bytes: Option<u64>,
+    ) -> Option<Arc<PhaseProgress>> {
         let observer = progress?.observer.as_ref()?;
         let step = Arc::new(PhaseProgress {
             phase,
             total,
             completed: AtomicUsize::new(0),
+            affected_slices,
+            remaining_source_bytes: remaining_source_bytes.map(AtomicU64::new),
         });
         observer(Arc::clone(&step));
         Some(step)
@@ -826,7 +859,13 @@ async fn resolve_budget(
     context: Context,
     cancel: &CancellationToken,
 ) -> Result<(Vec<Layout>, Budget), Error> {
-    let step = Progress::enter(context.progress.as_deref(), Phase::Sources, nzb.files.len());
+    let step = Progress::enter(
+        context.progress.as_deref(),
+        Phase::Sources,
+        nzb.files.len(),
+        None,
+        None,
+    );
     let cancel = cancel.child_token();
     let _stop = cancel.clone().drop_guard();
     let permit = tokio::select! {
