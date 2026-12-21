@@ -4846,6 +4846,56 @@ async fn check_read(db: &infinidysk_db::Db, pool: Arc<Client>, bytes: &[u8], see
 }
 
 #[tokio::test]
+async fn a_numbered_copy_cannot_rule_out_another_providers_range() {
+    let blocks = data(20_000).chunks(4000).map(<[u8]>::to_vec).collect();
+    let set = build_set(&[("file.bin", blocks)], 1, &[]);
+    let mut reader = Reader::default();
+    reader.push(&set.index);
+    let sources = reader.repair_set(set.id).unwrap();
+    let parts = post("a", "file.bin", &set.files[0], 4000);
+    // The first copy claims an unrelated length, or duplicates part 5.
+    // Either ID in the duplicate pair can supply the bounded part 2 gap.
+    for (gap, alternate, numbered) in [(0, 0, false), (1, 1, false), (1, 4, false), (1, 4, true)] {
+        let mut served = parts.clone();
+        if gap == 0 {
+            served[0] = post("a", "file.bin", &data(20_004), 4000).remove(0);
+            infinidysk_testkit::omit_ranges(&mut served[..1]);
+        } else {
+            served[1].wire.clone_from(&parts[4].wire);
+            infinidysk_testkit::omit_ranges(&mut served[4..]);
+        }
+        let mut backup = parts[gap].clone();
+        backup.message_id.clone_from(&parts[alternate].message_id);
+        let primary = LoopbackServer::start(served).await.unwrap();
+        let mut peer = vec![backup];
+        if numbered {
+            // The spare ID also returns part 5 here. Keep searching the
+            // occupied ID for part 2, which has no explicit range either.
+            let mut duplicate = parts[4].clone();
+            duplicate.message_id.clone_from(&parts[1].message_id);
+            peer.push(duplicate);
+            infinidysk_testkit::omit_ranges(&mut peer);
+        }
+        let secondary = LoopbackServer::start(peer).await.unwrap();
+        let layouts = resolve(
+            &two_providers(&primary, &secondary),
+            &document(&[("file.bin", &parts)]),
+            &sources,
+            limits(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let articles = layouts[0].articles();
+        assert_eq!(
+            articles[gap].id.as_ref(),
+            Some(&parts[alternate].message_id)
+        );
+        assert!(articles.iter().all(|a| a.damage.is_none()));
+    }
+}
+
+#[tokio::test]
 async fn a_repeated_id_on_two_providers_can_supply_both_ranges_during_verification() {
     let mut parts = post("a", "a.bin", &data(100_000), 20_000);
     let small = post("b", "b.bin", &data(8192), 3000);

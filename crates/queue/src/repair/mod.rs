@@ -1513,10 +1513,9 @@ impl<'a> Early<'a> {
         budget.limits.decoded_bytes = decoded;
         match result {
             Ok(body) => Ok(Some(Probed::Length(body.file_size))),
-            Err(Error::Source(infinidysk_nntp::Error::NoRange(p))) => {
-                Ok(Some(Probed::Length(p.file_size)))
-            }
             Err(Error::Cancelled) => Err(Error::Cancelled),
+            // An unplaced numbered copy cannot rule out another provider's
+            // length. Leave the posting for the budgeted survivor search.
             Err(_) => Ok(Some(Probed::Unknown)),
         }
     }
@@ -1657,6 +1656,17 @@ async fn run(
     Ok(resolved.into_iter().flatten().collect())
 }
 
+fn unique_source(sources: &[File], length: Option<u64>) -> Option<usize> {
+    let mut matches = sources
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| Some(f.length) == length);
+    match (matches.next(), matches.next()) {
+        (Some((i, _)), None) => Some(i),
+        _ => None,
+    }
+}
+
 // A numbered survivor needs independent slice evidence before it can affect
 // the layout. Identity still checks the source, including any missing prefix.
 async fn survivor(
@@ -1736,19 +1746,11 @@ async fn observe(
     } else {
         metadata::restore(metadata, &mut slots, sources, set_id, size, budget)?
     };
-    let selected = stored_source.or_else(|| {
-        if !reorder {
-            return None;
-        }
-        let mut matches = sources
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| Some(f.length) == slots.length());
-        match (matches.next(), matches.next()) {
-            (Some((i, _)), None) => Some(i),
-            _ => None,
-        }
-    });
+    let selected = if reorder {
+        unique_source(sources, slots.length())
+    } else {
+        stored_source
+    };
     let mut identity = Identity::new(sources, size, budget)?;
     if identity.checks_slices() {
         // Reserved before reads are admitted, so no body is fetched for a buffer that cannot fit.
@@ -1793,12 +1795,6 @@ async fn observe(
                 continue;
             };
             let result = results.next().expect("one result per requested article");
-            if !length_checked
-                && let Err(Error::Source(infinidysk_nntp::Error::NoRange(p))) = &result
-                && !sources.iter().any(|f| f.length == p.file_size)
-            {
-                return Ok(Observed::Other);
-            }
             match survivor(client, id, slots.expect(i), result, sources, size, budget).await {
                 Ok(body) => {
                     if !length_checked

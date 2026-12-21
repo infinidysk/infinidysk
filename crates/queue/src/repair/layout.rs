@@ -9,6 +9,8 @@ use crate::nzb;
 #[derive(Clone)]
 struct Slot {
     id: Option<String>,
+    /// Only this provider's numbered copy is proven to occupy this slot.
+    numbered_provider: Option<u16>,
     range: Option<Range<u64>>,
     damage: Option<Damage>,
 }
@@ -155,6 +157,8 @@ impl Slots {
                     ));
                 }
                 slots.observe(index, &body, budget)?;
+                let mut provider = body.provider.filter(|_| body.inferred.is_some());
+                let slot = &mut slots.parts[index];
                 let hash = Sha256::digest(&body.data);
                 if let Some(previous) = hashes.insert(index, hash) {
                     if previous != hash {
@@ -165,14 +169,16 @@ impl Slots {
                     budget.metadata(entry.id.len())?;
                     let mut spare = entry.id.clone();
                     if entry.number == i64::from(number)
-                        && let Some(id) = &mut slots.parts[index].id
+                        && let Some(id) = &mut slot.id
                     {
                         std::mem::swap(id, &mut spare);
+                        std::mem::swap(&mut slot.numbered_provider, &mut provider);
                     }
-                    extra.push((index, spare, body.inferred.is_some()));
+                    extra.push((index, spare, provider));
                 } else {
                     budget.metadata(entry.id.len())?;
-                    slots.parts[index].id = Some(entry.id.clone());
+                    slot.id = Some(entry.id.clone());
+                    slot.numbered_provider = provider;
                 }
             }
         }
@@ -182,6 +188,7 @@ impl Slots {
         }
         // Providers can hold different parts under one ID. Probe only the
         // surplus entries, once per ID for each exactly bounded gap.
+        let source = super::unique_source(sources, slots.length);
         for index in 0..slots.len() {
             if slots.id(index).is_some() {
                 continue;
@@ -196,22 +203,31 @@ impl Slots {
                 range.start,
                 u32::try_from(range.end - range.start).map_err(|_| Error::Limit("article"))?,
             );
+            let expect = source
+                .and_then(|i| expect.source(&sources[i], size))
+                .unwrap_or(expect);
             let mut asked = HashSet::new();
             let mut found = None;
-            'copies: for (i, (occupied, spare, numbered)) in extra.iter().enumerate() {
-                // A checksum-verified spare is already accounted for in another slot.
-                if *numbered {
-                    continue;
-                }
-                for id in [Some(spare.as_str()), slots.id(*occupied)]
-                    .into_iter()
-                    .flatten()
-                {
+            let mut unresolved = None;
+            'copies: for (i, (occupied, spare, provider)) in extra.iter().enumerate() {
+                let slot = &slots.parts[*occupied];
+                for (id, except) in [
+                    (Some(spare.as_str()), *provider),
+                    (slot.id.as_deref(), slot.numbered_provider),
+                ] {
+                    let Some(id) = id else { continue };
                     budget.comparison()?;
                     if !asked.insert(id) {
                         continue;
                     }
-                    match budget.body_at(client, id, Some(expect)).await {
+                    let copy = if let Some(known) = except {
+                        budget
+                            .provider(client, id, Some(expect), false, &[known])
+                            .await
+                    } else {
+                        budget.body_at(client, id, Some(expect)).await
+                    };
+                    match copy {
                         Ok(body) => {
                             found = Some((i, id != spare, body));
                             break 'copies;
@@ -222,17 +238,25 @@ impl Slots {
                             ));
                         }
                         Err(Error::Source(ReadError::Placement(_) | ReadError::NotFound)) => {}
+                        // Another ID may fill the gap even if this ID has a
+                        // numbered copy we cannot place here. Never count
+                        // an unresolved search as proof of an omission.
+                        Err(error @ Error::Unavailable(_)) => unresolved = Some(error),
                         Err(error) => return Err(error),
                     }
                 }
             }
             if let Some((i, swap, body)) = found {
-                let (occupied, mut spare, _) = extra.swap_remove(i);
-                if swap && let Some(id) = &mut slots.parts[occupied].id {
+                let (occupied, mut spare, provider) = extra.swap_remove(i);
+                let slot = &mut slots.parts[occupied];
+                if swap && let Some(id) = &mut slot.id {
                     std::mem::swap(id, &mut spare);
+                    slot.numbered_provider = provider;
                 }
                 slots.observe(index, &body, budget)?;
                 slots.parts[index].id = Some(spare);
+            } else if let Some(error) = unresolved {
+                return Err(error);
             }
         }
         for (_, id, _) in extra {
@@ -319,6 +343,7 @@ impl Slots {
             length,
             Slot {
                 id: None,
+                numbered_provider: None,
                 range: None,
                 damage: Some(Damage::Omitted),
             },
