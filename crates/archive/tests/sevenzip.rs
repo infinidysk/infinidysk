@@ -3,6 +3,7 @@
 //! other 7z fixtures are `SharpCompress` test archives.
 
 use infinidysk_archive::Error;
+use infinidysk_archive::crypt::{Cipher, Kdf};
 use infinidysk_archive::sevenzip::{Entry, Reader, Step};
 use simd_yenc::crc32;
 
@@ -381,23 +382,48 @@ fn encrypted_header_limits_are_not_misreported_as_wrong_password() {
         })
     ));
 
-    // Real encrypted fixture still reports WrongPassword on a bad key.
+    // Real encrypted fixture cannot tell a bad key from damage.
     assert_eq!(
         read_encrypted(&fixture("aes-7he.7z"), 256 << 20, "nope"),
-        Err(Error::WrongPassword)
+        Err(Error::EncryptedHeader)
     );
     // Find a limit where the outer encoded header parses, a bad key still fails with
-    // WrongPassword, and the right key's CRC-verified inner header exceeds the index budget.
+    // EncryptedHeader, and the right key's CRC-verified inner header exceeds the index budget.
     let aes_7he = fixture("aes-7he.7z");
     assert_eq!(
         read_encrypted(&aes_7he, 384, "nope"),
-        Err(Error::WrongPassword)
+        Err(Error::EncryptedHeader)
     );
     assert_eq!(
         read_encrypted(&aes_7he, 384, "test"),
         Err(Error::Corrupt {
             offset: 9040,
             reason: "header too large to index",
+        })
+    );
+}
+
+#[test]
+fn a_header_without_a_checksum_is_ambiguous_until_it_parses() {
+    let packed = [0; 16];
+    let mut garbage = packed;
+    let kdf = Kdf::SevenZip {
+        salt: Vec::new(),
+        cycles: 0,
+    };
+    Cipher::new(&kdf.derive("test").unwrap().key).decrypt(&mut [0; 16], &mut garbage);
+    // One stored header block that decrypts to `garbage`, with and without its CRC.
+    let parse = |crc| {
+        let archive = encrypted_encoded_header_archive(&[0x00], &[], &packed, 16, crc);
+        read_encrypted(&archive, 4096, "test")
+    };
+    assert_eq!(parse(None), Err(Error::EncryptedHeader));
+    // A matching CRC proves the key, so the parse error stands.
+    assert_eq!(
+        parse(Some(crc32(0, &garbage))),
+        Err(Error::Corrupt {
+            offset: 32,
+            reason: "not a header",
         })
     );
 }

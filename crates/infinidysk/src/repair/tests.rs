@@ -1,3 +1,5 @@
+mod integrity;
+
 use infinidysk_core::{
     BlobId, ByteRange, FileMeta, FilePart, ItemId, ItemKind, MultipartFile, Par2Proof, PatchId,
     Segment, Segments, blob,

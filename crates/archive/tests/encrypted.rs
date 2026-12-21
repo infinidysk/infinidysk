@@ -99,15 +99,36 @@ fn rar_members_decrypt_per_volume() {
 
 #[test]
 fn wrong_passwords_are_caught_where_the_archive_allows() {
-    for name in ["aes-5.rar", "aes-5hp.rar", "aes-4hp.rar"] {
-        assert_eq!(
-            rar_member(&[name], "nope").err(),
-            Some(Error::WrongPassword),
-            "{name}"
-        );
+    for (name, error) in [
+        ("aes-5.rar", Error::WrongPassword),
+        ("aes-5hp.rar", Error::WrongPassword),
+        ("aes-4hp.rar", Error::EncryptedHeader),
+    ] {
+        assert_eq!(rar_member(&[name], "nope").err(), Some(error), "{name}");
     }
     // RAR4 file data carries no check: the caller has to look at the plaintext.
     assert_ne!(rar_member(&["aes-4.rar"], "nope").unwrap(), plain());
+}
+
+#[test]
+fn only_the_first_encrypted_rar4_header_is_ambiguous() {
+    let damaged = |at: usize| {
+        let mut vol = fixture("aes-4hp.rar");
+        vol[at] ^= 1;
+        scan(&vol, "test").err()
+    };
+    // The first header follows the signature, main header and salt. Damage to its first
+    // block garbles the length; damage to the next only fails the checksum.
+    assert_eq!(damaged(28), Some(Error::EncryptedHeader));
+    assert_eq!(damaged(44), Some(Error::EncryptedHeader));
+    // The file header proved the password before the end header at 9100.
+    assert_eq!(
+        damaged(9108),
+        Some(Error::Corrupt {
+            offset: 9100,
+            reason: "header size",
+        })
+    );
 }
 
 fn read7(archive: &[u8], password: &str) -> Result<Vec<sevenzip::Entry>, Error> {
@@ -139,8 +160,9 @@ fn sevenzip_members_decrypt_in_place() {
         out.truncate(usize::try_from(e.size).expect("fits"));
         assert_eq!(out, plain());
     }
-    assert_eq!(
-        read7(&fixture("aes-7he.7z"), "nope").err(),
-        Some(Error::WrongPassword)
-    );
+    let mut headers = fixture("aes-7he.7z");
+    assert_eq!(read7(&headers, "nope").err(), Some(Error::EncryptedHeader));
+    // The packed header follows the start header and the padded member.
+    headers[9040] ^= 1;
+    assert_eq!(read7(&headers, "test").err(), Some(Error::EncryptedHeader));
 }
