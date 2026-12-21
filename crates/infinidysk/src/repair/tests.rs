@@ -4020,6 +4020,13 @@ async fn interrupt_repair(held: HeldRead, deadline: bool) {
             .unwrap_or_else(|_| panic!("{case}: the repair never sent the held read"))
             .unwrap();
     };
+    // Only the jump itself is paused, so no liveness timeout spans it.
+    let advance = async |by: Duration| {
+        tokio::time::pause();
+        tokio::time::advance(by).await;
+        tokio::time::resume();
+    };
+    let mut time_left = Duration::from_hours(1);
 
     let (interrupted, repair) = submit("first.nzb", &first_xml).await;
     let mut changes = f.db.subscribe();
@@ -4036,6 +4043,13 @@ async fn interrupt_repair(held: HeldRead, deadline: bool) {
         // last: one pass feeds the solver, the next verifies the rebuilt files.
         assert!(reads(&missing) > 0, "{case}");
         let (scanned, scanned_last) = (reads(&intact), reads(&last));
+        if deadline && held == HeldRead::Reconstruction {
+            // A single one-hour jump would also pass with a shorter deadline. The next
+            // read proves that the repair still runs after 59 minutes.
+            let spent = Duration::from_mins(59);
+            advance(spent).await;
+            time_left -= spent;
+        }
         let passes = if held == HeldRead::Reconstruction {
             1
         } else {
@@ -4061,15 +4075,13 @@ async fn interrupt_repair(held: HeldRead, deadline: bool) {
     let sent = first_reads();
     let before = infinidysk_db::now_ms();
     let jump = if deadline {
-        Duration::from_hours(1)
+        time_left
     } else {
         f.db.cancel_par2(repair, before).await.unwrap();
         // The worker polls for a cancel every two seconds.
         Duration::from_secs(2)
     };
-    tokio::time::pause();
-    tokio::time::advance(jump).await;
-    tokio::time::resume();
+    advance(jump).await;
     let saved = settled(&f.db, &mut changes, interrupted).await;
     let after = infinidysk_db::now_ms();
     assert_eq!(
@@ -4098,7 +4110,8 @@ async fn interrupt_repair(held: HeldRead, deadline: bool) {
         assert_eq!(saved.next_at, saved.updated_at, "{case}: no retry");
     }
 
-    // The result did not need the reply. Its connection is free only once it drains.
+    // The result did not need the reply. Its permit returns only after the reply drains
+    // or the socket is discarded.
     release.send(()).unwrap();
     let verified = settled(&f.db, &mut changes, following).await;
     assert_eq!(
