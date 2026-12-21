@@ -377,7 +377,8 @@ pub struct DatabaseUnreachable(String);
 ///
 /// 1. `open`: the database, with a pending restore, the switch to PostgreSQL and the
 ///    import of a C# install. It can end `serve` before anything else starts.
-/// 2. `load_settings`.
+/// 2. `load_settings`, then the repair jobs a crash interrupted are settled, also when
+///    repairs are off.
 /// 3. `start_providers`: provider usage and its task, the NNTP client, the saved repair
 ///    articles, the task that keeps idle connections warm.
 /// 4. The database statistics task.
@@ -480,6 +481,10 @@ pub async fn serve_with_primary(
         .await
         .context("recording the running version")?;
     let (store, settings, tuning) = load_settings(&db, &overrides, &default_cache_dir).await?;
+    // Before any task can read or claim these jobs, also when repairs are off.
+    db.resume_par2(infinidysk_db::now_ms())
+        .await
+        .context("settling interrupted repair jobs")?;
 
     let Providers {
         quotas,

@@ -402,6 +402,21 @@ async fn durable_requests(db: &mut Db, url: &str) {
     assert_eq!(first, duplicate);
     assert!(!db.par2_due(9).await.unwrap());
     assert!(db.par2_due(10).await.unwrap());
+    let saved = async |db: &Db, verify| {
+        db.par2_result(Owner::Item(item.id), verify)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    // Two failed attempts leave the last one. A start keeps them spent and their cooldown.
+    for (now, spent) in [(10, 1), (11, 2)] {
+        let failed = claim(db, first, now).await;
+        deferred(db, &failed, now + 1, now + 1).await;
+        db.resume_par2(100).await.unwrap();
+        let kept = saved(db, false).await;
+        assert_eq!((kept.state, kept.attempts), (4, spent));
+        assert_eq!(kept.next_at, now + 1);
+    }
     let job = db.claim_par2(12).await.unwrap().unwrap();
     assert_eq!(job.id, first);
     assert!(
@@ -426,11 +441,86 @@ async fn durable_requests(db: &mut Db, url: &str) {
     );
     assert_eq!(db.par2_counts().await.unwrap(), vec![(1, 1, 0, 0)]);
     assert!(db.claim_par2(12).await.unwrap().is_none());
-    // The running claim must survive a restart before it resumes.
+    let check = db
+        .request_par2(Owner::Item(item.id), true, 12)
+        .await
+        .unwrap()
+        .unwrap();
+    let failed = db.claim_par2_lane(12, true, false).await.unwrap().unwrap();
+    assert_eq!(failed.id, check);
+    deferred(db, &failed, 14, 14).await;
+    let checking = db.claim_par2_lane(14, true, false).await.unwrap().unwrap();
+    db.update_availability_progress(checking.claim(), 5, 9)
+        .await
+        .unwrap();
+    // The process ends with both claims open. Only the first start afterwards settles them.
+    for start in [1_000, 2_000] {
+        db.close().await;
+        *db = Db::connect(url).await.unwrap();
+        db.resume_par2(start).await.unwrap();
+    }
+    // Failed attempts stay spent and the time spent stopped is not work.
+    for (claimed, verify, attempts, duration) in [(&job, false, 2, 3), (&checking, true, 1, 2)] {
+        let settled = saved(db, verify).await;
+        assert_eq!(
+            (settled.state, settled.attempts, settled.next_at),
+            (4, attempts, 1_000)
+        );
+        assert_eq!((settled.started_at, settled.duration_ms), (None, duration));
+        assert_eq!(settled.claim_generation, claimed.claim_generation + 1);
+        assert_eq!(settled.reason, "Interrupted when infinidysk stopped.");
+    }
+    let settled = saved(db, false).await;
+    assert_eq!(
+        (settled.transferred_bytes, settled.completed_requests),
+        (40, 12)
+    );
+    let settled = saved(db, true).await;
+    assert_eq!((settled.checked_articles, settled.total_articles), (5, 9));
+
+    // An earlier version deferred both with their claims open, and the check was
+    // cancelled long after that.
+    let checking = db
+        .claim_par2_lane(1_000, true, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let job = claim(db, first, 1_000).await;
     db.close().await;
+    let old = "UPDATE repair_jobs SET state = 4, next_at = 1001, reason = 'interrupted; retrying' WHERE state = 1";
+    if url.starts_with("sqlite:") {
+        let raw = sqlx::SqlitePool::connect(url).await.unwrap();
+        sqlx::query(old).execute(&raw).await.unwrap();
+        raw.close().await;
+    } else {
+        let raw = sqlx::PgPool::connect(url).await.unwrap();
+        sqlx::query(old).execute(&raw).await.unwrap();
+        raw.close().await;
+    }
     *db = Db::connect(url).await.unwrap();
-    db.resume_par2(13).await.unwrap();
-    let resumed = db.claim_par2(13).await.unwrap().unwrap();
+    db.cancel_par2(check, 9_000).await.unwrap();
+    db.resume_par2(9_001).await.unwrap();
+    let settled = saved(db, false).await;
+    assert_eq!(
+        (settled.state, settled.attempts, settled.next_at),
+        (4, 2, 9_001)
+    );
+    assert_eq!((settled.started_at, settled.duration_ms), (None, 3));
+    assert_eq!(settled.claim_generation, job.claim_generation + 1);
+    let cancelled = saved(db, true).await;
+    assert_eq!((cancelled.state, cancelled.attempts), (6, 2));
+    assert_eq!((cancelled.updated_at, cancelled.next_at), (9_000, 1_001));
+    assert_eq!((cancelled.started_at, cancelled.duration_ms), (None, 2));
+    assert_eq!(cancelled.claim_generation, checking.claim_generation + 1);
+    assert_eq!(cancelled.reason, "cancelled");
+    // Date the check before the results listed below.
+    db.restart_par2(check, 13).await.unwrap();
+    db.cancel_par2(check, 13).await.unwrap();
+
+    let resumed = db.claim_par2(9_001).await.unwrap().unwrap();
+    db.finish_par2(job.claim(), 3, "late completion", 999, 99, 9_002, None, 0)
+        .await
+        .unwrap();
     assert_eq!(resumed.id, first);
     assert_eq!(
         (resumed.completed_requests, resumed.missing_requests),

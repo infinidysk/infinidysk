@@ -347,10 +347,6 @@ impl Repairs {
         health: Arc<infinidysk_health::Health>,
         cancel: CancellationToken,
     ) {
-        while let Err(error) = self.db.resume_par2(now_ms()).await {
-            tracing::warn!(reason = %error, "repair requests could not be resumed");
-            tokio::select! { () = cancel.cancelled() => return, () = tokio::time::sleep(Duration::from_secs(5)) => {} }
-        }
         // A dropped worker must also release any pending kernel refreshes.
         let _stop_refresh = publisher.shutdown.clone().drop_guard();
         tokio::join!(

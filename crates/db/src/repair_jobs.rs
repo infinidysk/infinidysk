@@ -633,9 +633,24 @@ impl Db {
         self.claim_lane(now, None, false).await
     }
 
-    /// Call only at application startup, before launching the single worker.
+    /// Settles claims the last process left open. Call only at application startup, before
+    /// anything can claim or read jobs. Only an open claim has `started_at`, so running it
+    /// again changes nothing.
+    ///
+    /// An interrupted job is due now, without the attempt it spent. A cancelled one stays
+    /// cancelled. Both keep their counters. Earlier versions deferred interrupted jobs (4)
+    /// with the claim still open. Work counts up to the last saved update, except that a
+    /// cancel may have set that time long after the work stopped, so it adds none.
     pub async fn resume_par2(&self, now: i64) -> Result<(), Error> {
-        on!(self, pool => sqlx::query("UPDATE repair_jobs SET state = 4, next_at = $1, reason = 'interrupted; retrying' WHERE state = 1")
+        on!(self, pool => sqlx::query(
+            "UPDATE repair_jobs SET state = CASE WHEN state = 6 THEN 6 ELSE 4 END, \
+             claim_generation = claim_generation + 1, \
+             attempts = CASE WHEN state <> 6 AND attempts > 0 THEN attempts - 1 ELSE attempts END, \
+             next_at = CASE WHEN state = 6 THEN next_at ELSE $1 END, \
+             reason = CASE WHEN state = 6 THEN reason ELSE 'Interrupted when infinidysk stopped.' END, \
+             duration_ms = duration_ms + CASE WHEN state = 6 OR started_at IS NULL OR started_at > updated_at THEN 0 ELSE updated_at - started_at END, \
+             started_at = NULL \
+             WHERE state = 1 OR (state IN (4, 6) AND started_at IS NOT NULL)")
             .bind(now).execute(pool).await?.rows_affected());
         Ok(())
     }
