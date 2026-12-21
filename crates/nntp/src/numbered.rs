@@ -255,14 +255,20 @@ impl Expect {
             })
     }
 
+    /// Like [`Self::measures_numbered`], a placed copy numbered along the
+    /// slices fits only when it is the PAR2 slice at its start. Check the run
+    /// numbering first: the checksums are needed only when it does not fit.
     pub fn measures_body(self, b: &Body) -> bool {
-        self.measured(
-            Some(b.offset),
-            b.data.len() as u64,
-            b.file_size,
-            b.part,
-            b.total,
-        )
+        let measured = |by_slice: bool| {
+            self.measured(
+                Some(b.offset),
+                b.data.len() as u64,
+                b.file_size,
+                b.part.filter(|_| !by_slice),
+                b.total.filter(|_| !by_slice),
+            )
+        };
+        measured(false) || (self.measures_slice_body(b) && measured(true))
     }
 
     pub fn measures_numbered(self, b: &Numbered) -> bool {

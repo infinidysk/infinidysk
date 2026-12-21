@@ -380,7 +380,15 @@ pub(super) async fn layout(
                             && p.total.is_none()
                             && slot.is_some_and(|e| e.offset + p.data.len() as u64 != total);
                         let uneven = ordered && expected.is_some() && slot.is_none();
-                        let body = if ambiguous {
+                        // A copy numbered as the last slice that does not hold
+                        // it shows nothing about where the tail starts. Measure
+                        // this entry in the run instead of asking for that slice.
+                        let unproven = expected.is_none()
+                            && slot.is_some_and(|e| {
+                                e.offset + p.data.len() as u64 == total
+                                    && p.clone().place(e).is_err()
+                            });
+                        let body = if ambiguous || unproven {
                             None
                         } else if let Some(source) = proof
                             .as_ref()
@@ -797,12 +805,31 @@ async fn positions(
             part.is_none_or(|p| p as usize == i + skip + 1)
                 && total.is_none_or(|n| n as usize == count)
         };
-        let (offset, data, f, part, total) = match sample {
+        let e = Expect::at(end).measuring(i + skip, count, size, false, proof);
+        // Once earlier parts were measured in order, any other place fails
+        // the file. A copy its own slot does not hold right here can then
+        // only be this entry's copy under the run numbering: measure it.
+        let committed = numbered && ordered;
+        let sample = match sample {
+            Sample::Numbered(p) if committed => {
+                let slot = proof.and_then(|proof| p.slot(proof));
+                match slot
+                    .filter(|slot| slot.offset == end)
+                    .map(|slot| p.clone().place(slot))
+                {
+                    Some(Ok(b)) => Sample::Placed(b),
+                    _ => Sample::Numbered(p),
+                }
+            }
+            sample => sample,
+        };
+        let sample = match sample {
             // Matching ends cannot prove the interior widths. Measure
             // parts that do not cover one slice at their ordered offset.
             // A whole slice still has to pass both checksums.
             Sample::Numbered(p)
-                if (expected.is_none() && proof.and_then(|proof| p.slot(proof)).is_none())
+                if committed
+                    || (expected.is_none() && proof.and_then(|proof| p.slot(proof)).is_none())
                     || (ordered
                         && p.part as usize == i + skip + 1
                         && p.total.is_none_or(|n| n as usize == count)
@@ -811,47 +838,34 @@ async fn positions(
                             .and_then(|proof| p.slot(proof))
                             .is_none_or(|slot| slot.offset != end)) =>
             {
-                let e = Expect::at(end).measuring(i + skip, count, size, false, proof);
                 let alternate = if let Some(slot) = expected.filter(|slot| slot.offset == end) {
                     super::articles::alternate(job, &ids[i], p.provider, slot).await?
                 } else {
                     None
                 };
                 let sample = alternate.unwrap_or(Sample::Numbered(p));
-                match numbered::ordered(job, &ids[i], sample, e).await? {
-                    Sample::Placed(b) => (b.offset, b.data, b.file_size, b.part, b.total),
-                    Sample::Numbered(p) => {
-                        numbered = true;
-                        can_crop &= p.total.is_some();
-                        // A proven slice keeps its place under the slice numbering.
-                        let own =
-                            run(Some(p.part), p.total) || !e.is_some_and(|e| e.measures_slice(&p));
-                        let (part, total) = (own.then_some(p.part), p.total.filter(|_| own));
-                        (end, p.data, p.file_size, part, total)
-                    }
-                }
+                numbered::ordered(job, &ids[i], sample, e).await?
             }
-            reply => {
-                let b = match reply {
-                    Sample::Numbered(p) => {
-                        numbered::resolve(
-                            job,
-                            &ids[i],
-                            p,
-                            proof.ok_or(Error::Unresolved)?,
-                            expected,
-                        )
-                        .await?
-                    }
-                    Sample::Placed(b) => b,
-                };
-                // So does one placed directly, or posted with its range.
-                let own = run(b.part, b.total)
-                    || !Expect::at(end)
-                        .measuring(i + skip, count, size, false, proof)
-                        .is_some_and(|e| e.measures_slice_body(&b));
+            Sample::Numbered(p) => Sample::Placed(
+                numbered::resolve(job, &ids[i], p, proof.ok_or(Error::Unresolved)?, expected)
+                    .await?,
+            ),
+            placed @ Sample::Placed(_) => placed,
+        };
+        // A proven slice keeps its place under the slice numbering, whether
+        // measured here, placed directly or posted with its range.
+        let (offset, data, f, part, total) = match sample {
+            Sample::Placed(b) => {
+                let own = run(b.part, b.total) || !e.is_some_and(|e| e.measures_slice_body(&b));
                 let (part, total) = (b.part.filter(|_| own), b.total.filter(|_| own));
                 (b.offset, b.data, b.file_size, part, total)
+            }
+            Sample::Numbered(p) => {
+                numbered = true;
+                can_crop &= p.total.is_some();
+                let own = run(Some(p.part), p.total) || !e.is_some_and(|e| e.measures_slice(&p));
+                let (part, total) = (own.then_some(p.part), p.total.filter(|_| own));
+                (end, p.data, p.file_size, part, total)
             }
         };
         let len = data.len() as u64;

@@ -64,7 +64,15 @@ pub(super) async fn check_headers(
                             && (committed
                                 || part.total.is_none_or(|t| t as usize == f.slices.len())))
                 })
-                .and_then(|_| Expect::at(0).source(f, usize::try_from(*size).ok()?));
+                .and_then(|_| Expect::at(0).source(f, usize::try_from(*size).ok()?))
+                // A complete listing of more articles than slices may number
+                // a copy of the same checked bytes along the run instead.
+                .map(|e| {
+                    if committed || file.gap || n <= f.slices.len() {
+                        return e;
+                    }
+                    e.numbered(0, n, 0, f.length, super::proof(*set, *size, f).as_ref())
+                });
             options
                 .entry((f.length, hash))
                 .and_modify(|old| *old = None)
@@ -163,14 +171,26 @@ pub(super) async fn resolve(
     expected: Option<Expect>,
 ) -> Result<Body, Error> {
     let slot = part.slot(proof);
+    replace(job, id, part, slot, expected.or(slot)).await
+}
+
+/// Place `part` by `direct`, or else take another provider's copy that fits `e`.
+async fn replace(
+    job: &Job,
+    id: &str,
+    part: Box<Numbered>,
+    direct: Option<Expect>,
+    e: Option<Expect>,
+) -> Result<Body, Error> {
     let provider = part.provider;
-    if let Some(e) = slot
-        && let Ok(body) = part.place(e)
+    if let Some(direct) = direct
+        && let Ok(body) = part.place(direct)
     {
         return Ok(body);
     }
-    let e = expected.or(slot).ok_or(Error::Unresolved)?;
-    match articles::alternate(job, id, provider, e).await? {
+    // Boxed: only a copy that does not fit gets here, and callers stay small.
+    let e = e.ok_or(Error::Unresolved)?;
+    match Box::pin(articles::alternate(job, id, provider, e)).await? {
         Some(Sample::Placed(body)) => Ok(body),
         _ => Err(Error::Unresolved),
     }
@@ -230,14 +250,39 @@ pub(super) async fn measure(
     let f = first.file_size;
     // A proof for another size describes another file.
     let proof = proof.filter(|p| p.file_length == f);
-    if first.total.is_some_and(|t| t as usize != n) || ids.iter().collect::<HashSet<_>>().len() != n
-    {
-        return Err(Error::Unresolved);
-    }
     let prefix = first
         .pending
         .as_ref()
         .map_or_else(|| job.head(&ids[0]), |p| p.data.clone());
+    // A first article proven to be the first PAR2 slice may carry the
+    // slice count instead. The others still have to follow the run.
+    let sliced = |t: u32| {
+        first.offset == 0
+            && match &first.pending {
+                Some(p) => Expect::at(0)
+                    .measuring(0, n, Some(f), false, proof)
+                    .is_some_and(|e| e.measures_slice(p)),
+                // Placed with the slice's checksums, or by its posted range
+                // when the kept copy is that whole slice.
+                None => proof.is_some_and(|p| {
+                    t as usize == p.slice_md5.len()
+                        && Expect::at(0).slice(p).is_some_and(|e| {
+                            e.admits(0, first.len)
+                                && e.check().is_some_and(|check| match first.slice {
+                                    Some(slice) => slice == check,
+                                    None => {
+                                        prefix.len() as u64 == first.len && check.matches(&prefix)
+                                    }
+                                })
+                        })
+                }),
+            }
+    };
+    if first.total.is_some_and(|t| t as usize != n && !sliced(t))
+        || ids.iter().collect::<HashSet<_>>().len() != n
+    {
+        return Err(Error::Unresolved);
+    }
     let identity = (
         first.file_size,
         first.len,
@@ -257,12 +302,8 @@ pub(super) async fn measure(
         {
             let e = Expect::exact(0, u32::try_from(first.len).map_err(|_| Error::Unresolved)?)
                 .numbered(0, n, 0, f, proof);
-            First::keep(
-                job,
-                ids[0].clone(),
-                p.clone().place(e).map_err(|_| Error::Unresolved)?,
-                n,
-            );
+            let body = replace(job, &ids[0], p.clone(), Some(e), Some(e)).await?;
+            First::keep(job, ids[0].clone(), body, n);
         }
         return Ok((ids.iter().cloned().zip(sizes).collect(), can_crop));
     }
@@ -328,8 +369,9 @@ pub(super) async fn measure(
     if let Some(p) = &first.pending {
         let e = Expect::exact(0, u32::try_from(first.len).map_err(|_| Error::Unresolved)?)
             .numbered(0, n, 0, f, proof);
+        // A copy whose prefix matched can still differ later on.
         let body = if p.data.len() as u64 == first.len {
-            p.clone().place(e).map_err(|_| Error::Unresolved)?
+            replace(job, &ids[0], p.clone(), Some(e), Some(e)).await?
         } else {
             articles::fetch(job, &ids[0], Some(e))
                 .await?

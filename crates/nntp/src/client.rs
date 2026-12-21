@@ -1927,10 +1927,26 @@ impl Client {
             }
         }
         let mut expected = tag.expect;
+        // An unranged copy whose prefix matches a first slice that takes
+        // either numbering is placed by that slice below, which checks its
+        // bytes and its numbering.
+        let slotted = |p: &crate::Numbered| {
+            tag.retry.as_ref().is_some_and(|retry| {
+                retry
+                    .prefixes
+                    .get(&(p.file_size, infinidysk_par2::hash_16k(&p.data)))
+                    .copied()
+                    .flatten()
+                    .is_some_and(|e| {
+                        matches!(e.rule, crate::numbered::Rule::Run { by_slice: true, .. })
+                            && e.admits(0, p.data.len() as u64)
+                    })
+            })
+        };
         if let Some(e) = expected
             && match &result {
                 Ok(Some(b)) => !e.measures_body(b),
-                Err(Failure::Request(Error::NoRange(p))) => !e.measures_numbered(p),
+                Err(Failure::Request(Error::NoRange(p))) => !e.measures_numbered(p) && !slotted(p),
                 _ => false,
             }
         {
