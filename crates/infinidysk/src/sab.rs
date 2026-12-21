@@ -492,11 +492,12 @@ async fn add_url(state: &Sab, ctx: &Ctx, p: &Params, unread_client: bool) -> Res
     let (file_name, source) = given
         .map(|name| (name, SubmissionName::Original))
         .or_else(|| {
-            let names = fetched.as_ref().ok().map(|f| f.names.as_slice());
-            names
-                .unwrap_or_default()
+            let fetched = fetched.as_ref().ok()?;
+            fetched
+                .names
                 .iter()
-                .find_map(|(name, source)| nzb_file_name(name).ok().map(|name| (name, *source)))
+                .find_map(|name| nzb_file_name(name).ok())
+                .map(|name| (name, fetched.name_source))
         })
         .unwrap_or_else(|| {
             (

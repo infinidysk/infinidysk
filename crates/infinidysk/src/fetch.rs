@@ -22,7 +22,9 @@ const DNZB_NAME: &str = "x-dnzb-name";
 
 pub struct Fetched {
     /// Job names the response suggests, best first; see [`names`].
-    pub names: Vec<(String, SubmissionName)>,
+    pub names: Vec<String>,
+    /// A response header can repeat part of any URL in the redirect chain.
+    pub name_source: SubmissionName,
     pub body: Vec<u8>,
 }
 
@@ -46,13 +48,14 @@ impl Fetcher {
     /// Downloads `url`. The error is a reason fit for history: it never contains the URL,
     /// which may carry an indexer API key.
     pub async fn fetch(&self, url: &str) -> Result<Fetched, String> {
-        let url = Url::parse(url).map_err(|_| "The URL is not valid.".to_owned())?;
         tokio::time::timeout(TOTAL, self.follow(url))
             .await
             .unwrap_or_else(|_| Err("Fetching the NZB timed out after 60 seconds.".to_owned()))
     }
 
-    async fn follow(&self, asked: Url) -> Result<Fetched, String> {
+    async fn follow(&self, requested: &str) -> Result<Fetched, String> {
+        let mut name_source = url_name_source(requested);
+        let asked = Url::parse(requested).map_err(|_| "The URL is not valid.".to_owned())?;
         let mut url = asked.clone();
         for _ in 0..=MAX_REDIRECTS {
             allowed(&url)?;
@@ -69,6 +72,9 @@ impl Fetcher {
                     .get(LOCATION)
                     .and_then(|l| l.to_str().ok())
                     .ok_or_else(|| format!("The indexer answered {status} without a location."))?;
+                if name_source == SubmissionName::Original {
+                    name_source = url_name_source(location);
+                }
                 url = url
                     .join(location)
                     .map_err(|_| "The indexer redirected to an invalid URL.".to_owned())?;
@@ -85,7 +91,11 @@ impl Fetcher {
                 }
                 body.extend_from_slice(&chunk);
             }
-            return Ok(Fetched { names, body });
+            return Ok(Fetched {
+                names,
+                name_source,
+                body,
+            });
         }
         Err(format!(
             "The indexer redirected more than {MAX_REDIRECTS} times."
@@ -156,6 +166,19 @@ fn reason(error: &reqwest::Error) -> String {
     out
 }
 
+/// Check the raw URL because parsing a request or resolving a redirect can
+/// remove a marked segment followed by `..`. Match the URL parser's handling
+/// of ASCII tabs and newlines.
+fn url_name_source(raw: &str) -> SubmissionName {
+    let path = raw.split(['?', '#']).next().unwrap_or(raw);
+    let path = path.replace(['\t', '\r', '\n'], "");
+    if has_password_marker(&percent_encoding::percent_decode_str(&path).decode_utf8_lossy()) {
+        SubmissionName::Unverified
+    } else {
+        SubmissionName::Original
+    }
+}
+
 /// Job names the response suggests, best first: `X-DNZB-Name`, the `Content-Disposition`
 /// file name, then an NZB file name in the last path segment of the URL asked for and
 /// of the URL redirected to. Names stay raw: the caller runs each through
@@ -165,30 +188,14 @@ fn reason(error: &reqwest::Error) -> String {
 /// Two departures from SABnzbd, both on purpose: a last path segment that does not name
 /// an NZB file is never used (an opaque `/api` or an id would give many jobs one name),
 /// and nothing comes from the query string, which can carry an indexer API key.
-fn names(headers: &HeaderMap, asked: &Url, served: &Url) -> Vec<(String, SubmissionName)> {
+fn names(headers: &HeaderMap, asked: &Url, served: &Url) -> Vec<String> {
     let header = |name: &str| headers.get(name).map(header_text);
     let dnzb = header(DNZB_NAME);
     let disposition = header(CONTENT_DISPOSITION.as_str()).and_then(|v| disposition_name(&v));
-    let from_path = |url: &Url| {
-        let name = path_name(url)?;
-        // Check the discarded prefix of this candidate. Neither URLs nor
-        // their query strings need to leave the fetcher.
-        let (parent, _) = url.path().rsplit_once('/')?;
-        let parent = percent_encoding::percent_decode_str(parent).decode_utf8_lossy();
-        let source = if has_password_marker(&parent) {
-            SubmissionName::Unverified
-        } else {
-            SubmissionName::Original
-        };
-        Some((name, source))
-    };
-    [dnzb, disposition]
+    [dnzb, disposition, path_name(asked), path_name(served)]
         .into_iter()
         .flatten()
-        .map(|name| (name, SubmissionName::Original))
-        .chain(from_path(asked))
-        .chain(from_path(served))
-        .filter(|(name, _)| !name.trim().is_empty())
+        .filter(|name| !name.trim().is_empty())
         .collect()
 }
 
@@ -302,7 +309,6 @@ mod tests {
         assert_eq!(
             names(&headers, &url("http://h/c.nzb.bz2"), &url("http://h/d.nzb")),
             [" a ", "b.nzb.gz", "c.nzb.bz2", "d.nzb"]
-                .map(|name| (name.to_owned(), SubmissionName::Original))
         );
         assert_eq!(
             names(
@@ -310,27 +316,49 @@ mod tests {
                 &url("http://h/api?n=x.nzb"),
                 &url("http://h/1")
             ),
-            Vec::new()
+            Vec::<String>::new()
         );
         headers.insert(DNZB_NAME, " ".parse().expect("valid header"));
         assert_eq!(
             names(&headers, &url("http://h/1"), &url("http://h/1")),
-            [("b.nzb.gz".to_owned(), SubmissionName::Original)]
+            ["b.nzb.gz"]
         );
-        // Preserve the SAB choices, but never verify a tail detached from a
-        // password marker in the requested or redirected path.
-        assert_eq!(
-            names(
-                &headers,
-                &url("http://h/Password%3Dplaceholder-prefix/c.nzb"),
-                &url("http://h/%7B%7Bplaceholder-prefix/d.nzb"),
+    }
+
+    #[tokio::test]
+    async fn marked_urls_withhold_even_header_names_across_redirects() {
+        use axum::{Router, response::Redirect, routing::get};
+
+        let indexer = Router::new()
+            .route(
+                "/start",
+                get(|| async { Redirect::to("%7B%7Bplaceholder-prefix/../next") }),
+            )
+            .route("/next", get(|| async { Redirect::to("/job.nzb") }))
+            .route(
+                "/job.nzb",
+                get(|| async { ([(DNZB_NAME, "header")], "data") }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, indexer).await });
+
+        let fetcher = Fetcher::new().unwrap();
+        for (path, source) in [
+            (
+                "/job.nzb?password=placeholder-query",
+                SubmissionName::Original,
             ),
-            [
-                ("b.nzb.gz".to_owned(), SubmissionName::Original),
-                ("c.nzb".to_owned(), SubmissionName::Unverified),
-                ("d.nzb".to_owned(), SubmissionName::Unverified),
-            ]
-        );
+            (
+                "/download%20Password%3Dplaceholder-prefix/../job.nzb",
+                SubmissionName::Unverified,
+            ),
+            ("/start", SubmissionName::Unverified),
+        ] {
+            let fetched = fetcher.fetch(&format!("{base}{path}")).await.unwrap();
+            assert_eq!(fetched.names[0], "header");
+            assert_eq!(fetched.name_source, source, "{path}");
+        }
     }
 
     #[test]
