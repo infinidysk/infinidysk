@@ -698,30 +698,41 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
 }
 
 fn check_client(server: &infinidysk_testkit::LoopbackServer, connections: usize) -> Arc<Client> {
+    check_clients(&[server], connections)
+}
+
+/// A client whose providers are `servers`, tried in order.
+fn check_clients(
+    servers: &[&infinidysk_testkit::LoopbackServer],
+    connections: usize,
+) -> Arc<Client> {
     use infinidysk_nntp::{Endpoint, Pool, PoolConfig, Provider, TlsMode};
 
-    let endpoint = Endpoint::new(
-        "127.0.0.1",
-        server.addr().port(),
-        TlsMode::Plain,
-        None,
-        Duration::from_secs(5),
-    )
-    .unwrap();
     let config = PoolConfig {
         max_connections: connections,
         pipeline_depth: 4,
         idle_timeout: Duration::from_secs(5),
         min_connections: 0,
     };
-    let client = Client::new([Provider {
-        pool: Pool::with_own_downloads(endpoint, config).unwrap(),
-        key: "test".to_owned(),
-        name: String::new(),
-        priority: 0,
-        backbone: None,
-    }]);
-    Arc::new(client)
+    Arc::new(Client::new(servers.iter().zip(0..).map(
+        |(server, priority)| {
+            let endpoint = Endpoint::new(
+                "127.0.0.1",
+                server.addr().port(),
+                TlsMode::Plain,
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            Provider {
+                pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+                key: format!("test{priority}"),
+                name: String::new(),
+                priority,
+                backbone: None,
+            }
+        },
+    )))
 }
 
 fn check_job(client: &Arc<Client>) -> Arc<Job> {
@@ -1184,7 +1195,8 @@ fn a_dropped_file_never_overrides_a_full_disc_rejection() {
 }
 
 #[tokio::test]
-async fn join_all_admits_a_bounded_window_and_keeps_order() {
+async fn concurrent_reads_are_bounded_ordered_and_stop_when_dropped() {
+    use futures_util::StreamExt as _;
     use std::sync::atomic::AtomicUsize;
 
     struct Drops(Arc<AtomicUsize>);
@@ -1195,6 +1207,7 @@ async fn join_all_admits_a_bounded_window_and_keeps_order() {
     }
 
     fn gated(
+        ahead: bool,
         n: usize,
         started: &Arc<AtomicUsize>,
         dropped: &Arc<AtomicUsize>,
@@ -1212,7 +1225,11 @@ async fn join_all_admits_a_bounded_window_and_keeps_order() {
                 }
             })
             .collect();
-        tokio::spawn(join_all(futures))
+        if ahead {
+            tokio::spawn(articles::read_ahead(futures.into_iter()).collect())
+        } else {
+            tokio::spawn(join_all(futures))
+        }
     }
 
     async fn until(what: impl Fn() -> bool) {
@@ -1225,23 +1242,119 @@ async fn join_all_admits_a_bounded_window_and_keeps_order() {
         .expect("condition reached in time");
     }
 
-    let started = Arc::new(AtomicUsize::new(0));
-    let dropped = Arc::new(AtomicUsize::new(0));
-    let gate = Arc::new(Semaphore::new(0));
-    let task = gated(1000, &started, &dropped, &gate);
-    until(|| started.load(Ordering::SeqCst) >= WINDOW).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(started.load(Ordering::SeqCst), WINDOW);
-    gate.close();
-    assert_eq!(task.await.unwrap(), (0..1000).collect::<Vec<_>>());
+    for (ahead, limit) in [(false, WINDOW), (true, CONCURRENCY)] {
+        let started = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Semaphore::new(0));
+        let task = gated(ahead, 1000, &started, &dropped, &gate);
+        until(|| started.load(Ordering::SeqCst) >= limit).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(started.load(Ordering::SeqCst), limit);
+        gate.close();
+        assert_eq!(task.await.unwrap(), (0..1000).collect::<Vec<_>>());
 
-    let started = Arc::new(AtomicUsize::new(0));
-    let dropped = Arc::new(AtomicUsize::new(0));
-    let gate = Arc::new(Semaphore::new(0));
-    let task = gated(1000, &started, &dropped, &gate);
-    until(|| started.load(Ordering::SeqCst) >= WINDOW).await;
-    task.abort();
-    until(|| dropped.load(Ordering::SeqCst) == started.load(Ordering::SeqCst)).await;
+        let started = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Semaphore::new(0));
+        let task = gated(ahead, 1000, &started, &dropped, &gate);
+        until(|| started.load(Ordering::SeqCst) >= limit).await;
+        task.abort();
+        until(|| dropped.load(Ordering::SeqCst) == started.load(Ordering::SeqCst)).await;
+    }
+
+    let failing = [async { panic!("a read panicked") }];
+    let task = tokio::spawn(articles::read_ahead(failing.into_iter()).count());
+    let panic = task.await.unwrap_err().into_panic();
+    assert_eq!(panic.downcast_ref(), Some(&"a read panicked"));
+}
+
+#[tokio::test]
+async fn a_repaired_first_article_leaves_a_repeated_part_to_a_verified_backup() {
+    use infinidysk_testkit::{LoopbackServer, omit_ranges, post};
+
+    const PART: usize = 4096;
+    let index = include_bytes!("../../../par2/tests/fixtures/set.par2");
+    let set = infinidysk_par2::read(index);
+    let file = set.files.iter().find(|f| f.length == 100_000).unwrap();
+    let data: Vec<u8> = (0..100_000usize)
+        .map(|i| ((i * 31 + i / 251) % 256).to_le_bytes()[0])
+        .collect();
+    let mut parts = post("a", "a.bin", &data, PART);
+    omit_ranges(&mut parts);
+    let parity = post("p", "set.par2", index, index.len());
+    let listed = |subject: &str, articles: &[infinidysk_testkit::Article]| nzb::File {
+        subject: subject.into(),
+        date: None,
+        segments: articles
+            .iter()
+            .zip(1..)
+            .map(|(a, number)| nzb::Segment {
+                id: a.message_id.clone(),
+                bytes: u32::try_from(a.wire.len()).unwrap(),
+                number,
+            })
+            .collect(),
+        gap: false,
+    };
+    let nzb = Nzb {
+        files: vec![listed("a.bin", &parts), listed("set.par2", &parity)],
+        ..Nzb::default()
+    };
+    // Part one is gone everywhere. The first provider has part two under two IDs.
+    let mut served = parts[1..].to_vec();
+    served[1].wire.clone_from(&parts[1].wire);
+    let first = LoopbackServer::start(served.into_iter().chain(parity))
+        .await
+        .unwrap();
+    let second = LoopbackServer::start([parts[2].clone()]).await.unwrap();
+    let client = check_clients(&[&first, &second], 4);
+    let head = Bytes::copy_from_slice(&data[..PART]);
+    client.set_repairs(Box::new(move |key| {
+        if !matches!(key, infinidysk_nntp::RepairKey::Omitted(_)) {
+            return None;
+        }
+        let data = head.clone();
+        Some(Box::pin(async move {
+            Ok(Some(Body {
+                provider: None,
+                inferred: None,
+                announced: data.len() as u64,
+                data,
+                offset: 0,
+                file_size: 100_000,
+                part: None,
+                total: None,
+            }))
+        }))
+    }));
+    let key = Omitted {
+        nzb: BlobId::new(),
+        generation: 0,
+        set: set.set_id.unwrap(),
+        file: file.id,
+        file_length: file.length,
+        range: ByteRange {
+            start: 0,
+            end: PART as u64,
+        },
+    };
+    let source = Some((key.nzb, key.generation));
+    let rules = Rules::default();
+    let job = job(&client, &rules, None, Arc::default(), None, source, true);
+    let mut at = Timings::default();
+    let (outputs, _) = plan(&job, &nzb, 0, Instant::now(), &mut at, &[key])
+        .await
+        .unwrap();
+    let FileMeta::Nzb(file) = &outputs[0].meta else {
+        panic!("a plain file")
+    };
+    let ids: Vec<_> = file.segments.items.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids[0], "");
+    assert_eq!(
+        ids[1..],
+        parts[1..].iter().map(|a| &a.message_id).collect::<Vec<_>>()
+    );
+    assert_eq!(second.body_counts()[&parts[2].message_id], 2);
 }
 
 #[tokio::test]

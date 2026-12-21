@@ -1,13 +1,14 @@
 //! Discover headers before the PAR2 index is available. Only the numbered
 //! file path retains a provisional prefix. Other reads require placed bytes.
-use futures_util::{StreamExt as _, stream};
+use futures_util::StreamExt as _;
 use infinidysk_core::Par2Proof;
 use infinidysk_nntp::{Body, Expect, Numbered};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use super::articles::{self, Sample};
 use super::par2::Par2;
-use super::{CONCURRENCY, Error, First, HeaderFailure, Job, Nzb, missing};
+use super::{Error, First, HeaderFailure, Job, Nzb, missing};
 
 pub(super) async fn check_headers(
     job: &Job,
@@ -218,7 +219,7 @@ pub(super) struct Measurement {
 // Use each article's length once in numbered order. Multiplying by the
 // current length can silently permute a perfectly contiguous uneven file.
 pub(super) async fn measure(
-    job: &Job,
+    job: &Arc<Job>,
     name: &str,
     ids: &[String],
     first: &First,
@@ -284,9 +285,10 @@ pub(super) async fn measure(
     };
     let mut sizes = vec![(ids[0].clone(), first.len)];
     let mut end = first.len;
-    let mut reads = stream::iter(1..n - 1)
-        .map(|i| articles::discover(job, &ids[i]))
-        .buffered(CONCURRENCY);
+    let mut reads = articles::read_ahead((1..n - 1).map(|i| {
+        let (job, id) = (Arc::clone(job), ids[i].clone());
+        async move { articles::discover(&job, &id).await }
+    }));
     for (i, id) in ids.iter().enumerate().skip(1) {
         let sample = if i + 1 == n {
             last.take().ok_or(Error::Unresolved)?

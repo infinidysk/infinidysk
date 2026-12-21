@@ -10,7 +10,7 @@ use infinidysk_core::repair::Omitted;
 use infinidysk_core::{ByteRange, FilePart, Par2Proof, Segment, Segments};
 use infinidysk_nntp::{Articles, Body, Expect};
 
-use super::articles::{Placed, Sample, digest, discover, fetch, join_all, position};
+use super::articles::{Placed, Sample, digest, discover, fetch, join_all, position, read_ahead};
 use super::numbered::{self, placed};
 use super::par2::{Par2, proof};
 use super::{CONCURRENCY, Error, First, HEAD, Held, Input, Job, Volume, lacks, missing, tail_from};
@@ -259,7 +259,8 @@ pub(super) async fn layout(
             bodies.push(last_copy);
             // A complete permutation needs no more requests. Before trying
             // individual gaps, check the listed order in bounded batches.
-            match place(job, &name, &ids, &bodies, complete, &[], false).await {
+            let proof = proof.as_ref();
+            match place(job, &name, &ids, &bodies, complete, &[], proof, false).await {
                 Err(Error::Missing(_)) => {}
                 result => return result.map(|sizes| (sizes, can_crop)),
             }
@@ -269,17 +270,25 @@ pub(super) async fn layout(
                 .map(|i| {
                     let (job, id) = (Arc::clone(job), ids[i].clone());
                     let expected = Expect::exact(part * i as u64, len)
-                        .numbered(i, ids.len(), 0, total, proof.as_ref())
+                        .numbered(i, ids.len(), 0, total, proof)
                         .complete();
                     async move { (i, position(&job, &id, Some(expected)).await) }
                 });
             let mut copies = HashMap::new();
             let mut fixed = Vec::new();
+            let mut unresolved = false;
             for (i, copy) in join_all(disputed).await {
-                if let Some(copy) = copy? {
-                    copies.insert(copy.offset, (i, copy));
-                } else {
-                    fixed.push(i);
+                match copy {
+                    Ok(Some(copy)) => {
+                        copies.insert(copy.offset, (i, copy));
+                    }
+                    Ok(None) => fixed.push(i),
+                    // Only this other copy is unproven, not the one already read.
+                    Err(Error::Unresolved) if bodies[i].is_some() => {
+                        unresolved = true;
+                        fixed.push(i);
+                    }
+                    Err(error) => return Err(error),
                 }
             }
             // An ID with no listed copy must keep its decoded position. That
@@ -296,14 +305,20 @@ pub(super) async fn layout(
                 for (i, copy) in copies.into_values() {
                     fitted[i] = Some(copy);
                 }
-                match place(job, &name, &ids, &fitted, complete, &[], false).await {
+                match place(job, &name, &ids, &fitted, complete, &[], proof, false).await {
                     Err(Error::Missing(_)) => {}
                     result => return result.map(|sizes| (sizes, can_crop)),
                 }
             }
-            return place(job, &name, &ids, &bodies, complete, &[], true)
-                .await
-                .map(|s| (s, can_crop));
+            let arranged = arrange(job, &name, &ids, &bodies, complete, &[], proof, true).await;
+            return match arranged {
+                // Every article was read. A copy without a proven place could
+                // still have completed the file.
+                Err(Error::Missing(_)) if unresolved && bodies.iter().all(Option::is_some) => {
+                    Err(Error::Unresolved)
+                }
+                arranged => agreed(&name, arranged?).map(|sizes| (sizes, can_crop)),
+            };
         }
         let mut lengths = vec![part; ids.len()];
         lengths[tail] = last;
@@ -659,7 +674,9 @@ pub(super) async fn recovered(
         }));
     }
     drop(reads);
-    let (mut sizes, _) = arrange(job, name, ids, &bodies, |n| n == length, &repairs, true).await?;
+    let whole = |n| n == length;
+    let (mut sizes, _) =
+        arrange(job, name, ids, &bodies, whole, &repairs, Some(&proof), true).await?;
     if sizes.len() < checked.len() || sizes.iter().zip(&checked).any(|(s, c)| s.1 != c.1) {
         return Err(lacks(name));
     }
@@ -722,7 +739,7 @@ async fn measure(
         return Err(lacks(name));
     }
     let (bodies, can_crop) = positions(job, ids, proof, None).await?;
-    place(job, name, ids, &bodies, complete, repairs, true)
+    place(job, name, ids, &bodies, complete, repairs, proof, true)
         .await
         .map(|s| (s, can_crop))
 }
@@ -749,14 +766,15 @@ async fn positions(
             .filter(|p| p.slice_md5.len() == count)
             .and_then(|p| Expect::at((i + skip) as u64 * u64::from(p.slice_size)).slice(p))
     };
-    let mut reads = stream::iter(0..ids.len())
-        .map(|i| async move {
-            if let Some(b) = slot(i).and_then(|e| super::articles::verified(job, &ids[i], e)) {
+    let mut reads = read_ahead((0..ids.len()).map(|i| {
+        let (job, id, slot) = (Arc::clone(job), ids[i].clone(), slot(i));
+        async move {
+            if let Some(b) = slot.and_then(|e| super::articles::verified(&job, &id, e)) {
                 return Ok(Some(Sample::Placed(b)));
             }
-            discover(job, &ids[i]).await
-        })
-        .buffered(CONCURRENCY);
+            discover(&job, &id).await
+        }
+    }));
     while let Some(result) = reads.next().await {
         let i = positions.len();
         let Some(sample) = result? else {
@@ -844,6 +862,7 @@ async fn positions(
 
 /// [`arrange`], refusing a file whose surplus copies differ from the ones it uses:
 /// the listing order does not say which posting is right.
+#[allow(clippy::too_many_arguments)] // Passes all of them on to `arrange`.
 async fn place(
     job: &Job,
     name: &str,
@@ -851,9 +870,26 @@ async fn place(
     bodies: &[Option<Placed>],
     complete: impl Fn(u64) -> bool,
     repairs: &[Omitted],
+    proof: Option<&Par2Proof>,
     probe_copies: bool,
 ) -> Result<Vec<(String, u64)>, Error> {
-    let (sizes, agreed) = arrange(job, name, ids, bodies, complete, repairs, probe_copies).await?;
+    let arranged = arrange(
+        job,
+        name,
+        ids,
+        bodies,
+        complete,
+        repairs,
+        proof,
+        probe_copies,
+    );
+    agreed(name, arranged.await?)
+}
+
+fn agreed(
+    name: &str,
+    (sizes, agreed): (Vec<(String, u64)>, bool),
+) -> Result<Vec<(String, u64)>, Error> {
     if !agreed {
         return Err(Error::Missing(format!(
             "{name}: the NZB lists copies of a segment that disagree"
@@ -864,6 +900,7 @@ async fn place(
 
 /// The entries that make up the file, in decoded order, and whether every surplus
 /// decoded copy repeats the exact range and bytes of one of them.
+#[allow(clippy::too_many_arguments)] // The listing and all evidence for its places.
 async fn arrange(
     job: &Job,
     name: &str,
@@ -871,8 +908,11 @@ async fn arrange(
     bodies: &[Option<Placed>],
     complete: impl Fn(u64) -> bool,
     repairs: &[Omitted],
+    proof: Option<&Par2Proof>,
     probe_copies: bool,
 ) -> Result<(Vec<(String, u64)>, bool), Error> {
+    // Bytes without a range fill a gap only as the exact slice PAR2 has there.
+    let placeable = |e: Expect| proof.map_or(e, |p| e.or_slice(p));
     // Only use neighboring offsets to resolve gaps or overlaps in a post
     // whose decoded order matches the listing and has no omitted repairs.
     let ordered = probe_copies
@@ -898,6 +938,8 @@ async fn arrange(
     // The copies used at an offset that other entries still claimed.
     let mut contested: HashSet<Placed> = HashSet::new();
     let (mut end, mut next) = (0, 0);
+    // Whether a copy asked for the current gap could not be placed.
+    let mut unresolved = false;
     loop {
         // Unused entries from the one listed after the last used, wrapping around.
         let listed = || {
@@ -958,13 +1000,14 @@ async fn arrange(
                 if !asked.insert(ids[i].as_str()) {
                     continue;
                 }
-                match position(job, &ids[i], Some(Expect::at(end))).await {
+                match position(job, &ids[i], Some(placeable(Expect::at(end)))).await {
                     Ok(Some(copy)) => {
                         found = Some((i, copy));
                         break;
                     }
                     Ok(None) => {}
-                    Err(Error::Unresolved) if repair_error.is_some() => {}
+                    // A later entry may still have a copy for this place.
+                    Err(Error::Unresolved) => unresolved = true,
                     Err(error) => return Err(error),
                 }
             }
@@ -973,8 +1016,12 @@ async fn arrange(
             if let Some(error) = repair_error {
                 return Err(error);
             }
+            if unresolved {
+                return Err(Error::Unresolved);
+            }
             break;
         };
+        unresolved = false;
         if ordered
             && !complete(end + copy.len)
             && !unused.contains_key(&(end + copy.len))
@@ -982,9 +1029,14 @@ async fn arrange(
             && let Some(span) = after.offset.checked_sub(end)
             && (1..=infinidysk_nntp::MAX_DECODED_LEN as u64).contains(&span)
             && let Ok(size) = u32::try_from(span)
-            && let Some(fitting) = position(job, &ids[i], Some(Expect::exact(end, size))).await?
         {
-            copy = fitting;
+            match position(job, &ids[i], Some(placeable(Expect::exact(end, size)))).await {
+                Ok(Some(fitting)) => copy = fitting,
+                Ok(None) => {}
+                // Keep the copy already read. It may still complete the file.
+                Err(Error::Unresolved) => unresolved = true,
+                Err(error) => return Err(error),
+            }
         }
         if let Some(at) = bodies[i].and_then(|body| unused.get_mut(&body.offset)) {
             at.remove(&i);

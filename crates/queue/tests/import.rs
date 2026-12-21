@@ -5933,42 +5933,210 @@ async fn copies_without_ranges_are_compared_after_a_provider_fallback() {
     }
 }
 
-#[tokio::test]
-async fn offset_verification_replaces_a_repeated_part_without_a_range() {
+/// Imports [`numbered_post`] listed under one ID per entry of `primary`, which names the
+/// part each ID holds there. `backup` holds other copies as (entry, part) pairs. Returns
+/// how many bodies the backup was asked for.
+async fn import_numbered_order(
+    primary: &[usize],
+    backup: &[(usize, usize)],
+    explicit: bool,
+    verify: bool,
+) -> (infinidysk_db::HistoryEntry, usize) {
     use tokio::io::AsyncReadExt as _;
 
-    // The primary serves part two under the ID of part three as well.
-    let (data, mut parts, parity, xml) = numbered_post();
+    let (data, ranged, parity, _) = numbered_post();
+    let mut parts = ranged.clone();
     omit_ranges(&mut parts);
-    let mut wrong = parts.clone();
-    wrong[2].wire.clone_from(&parts[1].wire);
-    for found in [true, false] {
-        let first = LoopbackServer::start([wrong.clone(), parity.clone()].concat())
-            .await
-            .unwrap();
-        let second = LoopbackServer::start(found.then(|| parts[2].clone()))
-            .await
-            .unwrap();
-        let servers = [&first, &second];
-        let queue = queue_on(&servers).await;
-        queue.update_rules(|r| r.verify_article_offsets = true);
-        let history = run(&queue, queue.db(), &xml).await;
-        if !found {
-            assert_eq!(history.status, JobStatus::Failed);
-            continue;
-        }
-        assert_eq!(
-            history.status,
-            JobStatus::Completed,
-            "{:?}",
-            history.fail_message
-        );
-        assert_eq!(second.body_commands(), 1);
+    let copy = |parts: &[Article], entry: usize, part: usize| Article {
+        message_id: format!("entry{entry}@test"),
+        ..parts[part - 1].clone()
+    };
+    let listed: Vec<_> = (1..)
+        .zip(primary)
+        .map(|(entry, &part)| copy(&parts, entry, part))
+        .collect();
+    let held = if explicit { &ranged } else { &parts };
+    let backup: Vec<_> = backup.iter().map(|&(e, p)| copy(held, e, p)).collect();
+    // PAR2 names the file only when the listing is about as long as the source.
+    let sizes = (0..primary.len()).map(|i| if i < 5 { PART } else { 213 });
+    let xml = nzb_segments([
+        ("data.mkv", listed.iter().zip(sizes).collect::<Vec<_>>()),
+        (
+            "index.par2",
+            parity.iter().zip([parity[0].wire.len()]).collect(),
+        ),
+    ]);
+    let first = LoopbackServer::start([listed, parity].concat())
+        .await
+        .unwrap();
+    let second = LoopbackServer::start(backup).await.unwrap();
+    let servers = [&first, &second];
+    let queue = queue_on(&servers).await;
+    queue.update_rules(|r| r.verify_article_offsets = verify);
+    let history = run(&queue, queue.db(), &xml).await;
+    let asked = second.body_commands();
+    if history.status == JobStatus::Completed {
         let vfs = vfs_over(&servers, queue.db());
         let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
         let mut read = Vec::new();
         reader.read_to_end(&mut read).await.unwrap();
-        assert!(read == data);
+        assert!(read == data, "{primary:?} {verify}");
+    }
+    (history, asked)
+}
+
+#[tokio::test]
+async fn offset_verification_replaces_a_repeated_part_without_a_range() {
+    let swapped = [(1, 1), (2, 2), (3, 2), (4, 4), (5, 5), (6, 6)];
+    for (primary, backup, asked) in [
+        ([1, 2, 2, 4, 5, 6], &[(3, 3)][..], Some(1)),
+        // The backup has part four, but neither has part three under its own ID.
+        ([1, 3, 2, 2, 5, 6], &swapped, None),
+    ] {
+        let (history, requests) = import_numbered_order(&primary, backup, false, true).await;
+        assert_eq!(
+            history.status,
+            JobStatus::Completed,
+            "{primary:?}: {:?}",
+            history.fail_message
+        );
+        if let Some(asked) = asked {
+            assert_eq!(requests, asked);
+        }
+    }
+    // Nothing can replace the repeated part: no copy, or the same wrong one.
+    for backup in [&[][..], &[(3, 2)]] {
+        let (history, _) = import_numbered_order(&[1, 2, 2, 4, 5, 6], backup, false, true).await;
+        assert_eq!(history.status, JobStatus::Failed);
+        assert_eq!(
+            history.fail_message.as_deref(),
+            Some("Could not verify multipart article positions."),
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_gap_between_parts_without_ranges_is_filled_from_a_verified_backup() {
+    for verify in [false, true] {
+        for explicit in [false, true] {
+            // The second listing asks an entry with no other copy first.
+            for (primary, backup) in [
+                ([1, 2, 2, 4, 5, 6, 6], (3, 3)),
+                ([1, 2, 2, 2, 4, 5, 6], (4, 3)),
+            ] {
+                let (history, _) =
+                    import_numbered_order(&primary, &[backup], explicit, verify).await;
+                assert_eq!(
+                    history.status,
+                    JobStatus::Completed,
+                    "{primary:?} {explicit} {verify}: {:?}",
+                    history.fail_message
+                );
+            }
+        }
+        // A part with another number stays unplaced.
+        let (history, _) =
+            import_numbered_order(&[1, 2, 2, 4, 5, 6, 6], &[(3, 4)], false, verify).await;
+        assert_eq!(history.status, JobStatus::Failed);
+        assert_eq!(
+            history.fail_message.as_deref(),
+            Some("Could not verify multipart article positions."),
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_uneven_copy_with_a_range_fills_a_gap_in_a_file_with_par2() {
+    // Part three starts on a PAR2 slice but holds only half of it.
+    let sizes = [PART, PART, PART / 2, PART / 2, PART, 213];
+    let parts = split(&sizes);
+    let index = source_index(&mkv(sizes.iter().sum(), 1), b"a.mkv", PART as u64, true);
+    let parity = post("index", "index.par2", &index, index.len());
+    let xml = nzb_segments([
+        ("a.mkv", parts.iter().zip(sizes).collect::<Vec<_>>()),
+        ("index.par2", vec![(&parity[0], index.len())]),
+    ]);
+    let mut wrong = parts.clone();
+    wrong[2].wire.clone_from(&parts[1].wire);
+    let first = LoopbackServer::start([wrong, parity].concat())
+        .await
+        .unwrap();
+    let second = LoopbackServer::start([parts[2].clone()]).await.unwrap();
+    for verify in [false, true] {
+        let queue = queue_on(&[&first, &second]).await;
+        queue.update_rules(|r| r.verify_article_offsets = verify);
+        let history = run(&queue, queue.db(), &xml).await;
+        assert_eq!(
+            history.status,
+            JobStatus::Completed,
+            "{verify}: {:?}",
+            history.fail_message
+        );
+        let Some(FileMeta::Nzb(file)) = meta(queue.db(), "/content/tv/job/job.mkv").await else {
+            panic!("plain file")
+        };
+        let placed: Vec<_> = file
+            .segments
+            .items
+            .iter()
+            .map(|s| s.size as usize)
+            .collect();
+        assert_eq!(placed, sizes);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parts_without_ranges_fall_back_while_every_request_slot_is_wanted() {
+    // Two files read ahead at once. Each needs a second copy of an early part.
+    for indexed in [false, true] {
+        let mut listed = Vec::new();
+        let (mut primary, mut backup) = (Vec::new(), Vec::new());
+        for (seed, name) in [(1, "a.mkv"), (2, "b.mkv")] {
+            let data = noisy_mkv(seed, 40 * PART);
+            let mut parts = post(name, name, &data, PART);
+            let mut bad = parts.clone();
+            // Neither its number nor its bytes fit: with or without PAR2 this needs
+            // the backup while the parts behind it are still being read.
+            let bytes = &data[PART..2 * PART];
+            bad[1] = placed(
+                &parts[1].message_id,
+                6,
+                parts.len(),
+                data.len(),
+                PART,
+                bytes,
+            );
+            omit_ranges(&mut parts);
+            omit_ranges(&mut bad);
+            backup.extend(parts.clone());
+            primary.extend(bad);
+            listed.push((name, parts, data.len(), PART));
+            if indexed {
+                let index = source_index(&data, name.as_bytes(), PART as u64, true);
+                let index_name = if seed == 1 { "a.par2" } else { "b.par2" };
+                let articles = post(index_name, index_name, &index, index.len());
+                primary.extend(articles.clone());
+                listed.push((index_name, articles, index.len(), index.len()));
+            }
+        }
+        let xml = nzb(&listed
+            .iter()
+            .map(|(name, a, len, size)| (*name, a.as_slice(), *len, *size))
+            .collect::<Vec<_>>());
+        let first = LoopbackServer::start(primary).await.unwrap();
+        let second = LoopbackServer::start(backup).await.unwrap();
+        let queue = queue_on(&[&first, &second]).await;
+        queue.update_rules(|r| r.verify_article_offsets = indexed);
+        let import = run(&queue, queue.db(), &xml);
+        let history = tokio::time::timeout(Duration::from_secs(10), import)
+            .await
+            .unwrap_or_else(|_| panic!("the import stalled, indexed: {indexed}"));
+        assert_eq!(
+            history.status,
+            JobStatus::Completed,
+            "{indexed}: {:?}",
+            history.fail_message
+        );
     }
 }
 

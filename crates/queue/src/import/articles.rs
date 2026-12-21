@@ -3,12 +3,14 @@
 
 use std::future::Future;
 
+use futures_util::{Stream, StreamExt as _, stream};
 use infinidysk_core::trace::Probe;
 use infinidysk_nntp::{Body, Expect, Workload};
 use sha2::{Digest as _, Sha256};
 use tokio::task::JoinSet;
+use tokio_util::task::AbortOnDropHandle;
 
-use super::{Error, Job, STAT_ATTEMPTS, WINDOW};
+use super::{CONCURRENCY, Error, Job, STAT_ATTEMPTS, WINDOW};
 
 /// What placement keeps of a decoded article copy instead of its bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -63,6 +65,24 @@ where
     out.into_iter()
         .map(|v| v.expect("tasks are never aborted and panics were re-raised"))
         .collect()
+}
+
+/// Runs up to [`CONCURRENCY`] `reads` ahead, returning results in input order. Each read
+/// is its own task, so it can finish and release its request slot while the caller waits
+/// for a slot between results. Dropping the stream aborts the reads.
+pub(super) fn read_ahead<'a, F>(
+    reads: impl Iterator<Item = F> + Send + 'a,
+) -> impl Stream<Item = F::Output> + Send + 'a
+where
+    F: Future<Output: Send> + Send + 'static,
+{
+    stream::iter(reads.map(|read| AbortOnDropHandle::new(tokio::spawn(read))))
+        .buffered(CONCURRENCY)
+        .map(|joined| match joined {
+            Ok(value) => value,
+            // The handle aborts its task only when dropped, so this is a panic.
+            Err(error) => std::panic::resume_unwind(error.into_panic()),
+        })
 }
 
 /// A body, or `None` when no provider has a usable copy at the requested placement.

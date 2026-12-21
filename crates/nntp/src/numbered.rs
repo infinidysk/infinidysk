@@ -289,6 +289,17 @@ impl Expect {
         })
     }
 
+    /// Also accept a numbered copy that is exactly the PAR2 slice at this offset.
+    /// Explicit copies keep the lengths this expectation already allows.
+    #[must_use]
+    pub fn or_slice(self, proof: &Par2Proof) -> Self {
+        self.slice(proof).map_or(self, |slice| Self {
+            min_len: self.min_len,
+            max_len: self.max_len,
+            ..slice
+        })
+    }
+
     /// One aligned article in a source already selected from a repair set.
     pub fn source(self, file: &infinidysk_par2::File, size: usize) -> Option<Self> {
         let width = u64::try_from(size).ok()?;
@@ -561,6 +572,7 @@ impl Numbered {
             Rule::Slice { file_size, check } => {
                 let width = u64::from(check.size);
                 file_size == f
+                    && len == width.min(f - start)
                     && start / width + 1 == p
                     && self.total.is_none_or(|n| u64::from(n) == f.div_ceil(width))
                     && (len != width || self.crc == check.crc32)
@@ -643,5 +655,52 @@ impl Numbered {
                 check: e.check(),
             }),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_probe_takes_any_ranged_length_but_only_the_whole_slice_without_one() {
+        // Slice two ends in zeros, so PAR2's padding also matches a cut copy.
+        let slice = |data: &[u8]| Slice::checksum(8, data).unwrap();
+        let checks = [
+            slice(&[1; 8]),
+            slice(&[2, 2, 2, 2, 0, 0, 0, 0]),
+            slice(&[3]),
+        ];
+        let proof = Par2Proof {
+            set_id: Some([7; 16]),
+            file_id: [1; 16],
+            file_length: 17,
+            slice_size: 8,
+            slice_md5: checks.iter().map(|s| s.md5).collect(),
+            slice_crc32: checks.iter().map(|s| s.crc32).collect(),
+            file_md5: [0; 16],
+            md5_16k: [0; 16],
+        };
+        let probe = Expect::at(8).or_slice(&proof);
+        for len in [1, 5, 9] {
+            assert!(probe.admits(8, len));
+        }
+        assert!(!probe.admits(0, 8));
+        let numbered = |part, data: &[u8]| Numbered {
+            data: Bytes::copy_from_slice(data),
+            file_size: 17,
+            part,
+            total: Some(3),
+            provider: 0,
+            crc: slice(data).crc32,
+            stall: None,
+        };
+        let whole = [2, 2, 2, 2, 0, 0, 0, 0];
+        assert!(numbered(2, &whole).place(probe).is_ok());
+        assert!(numbered(2, &whole[..5]).place(probe).is_err());
+        assert!(numbered(3, &whole).place(probe).is_err());
+        assert!(numbered(2, &[1; 8]).place(probe).is_err());
+        // Off a slice boundary a copy without a range proves nothing.
+        assert_eq!(Expect::at(4).or_slice(&proof), Expect::at(4));
     }
 }
