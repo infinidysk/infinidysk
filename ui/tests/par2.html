@@ -88,6 +88,37 @@
         status().includes("42 provider reads finished") && status().includes("40 missing"),
         "Missing replies must show repair activity even when no body bytes arrive",
       );
+      check(!status().includes("Previous attempt"), "A first attempt has no previous reason");
+      const english = (text) =>
+        [...document.querySelectorAll('[lang="en"]')].filter((el) => el.tagName !== "HTML" && el.textContent === text);
+      const saved = "source read failed: <b>timeout</b> & <reason>closed</reason>";
+      const setFile = (view) =>
+        act(async () => client.setQueryData(["par2", "file"], { enabled: true, repair: null, verification: null, ...view }));
+      await setFile({
+        repair: { ...job, phase: "Discovering PAR2 files", reason: saved },
+        verification: {
+          ...job,
+          id: "check",
+          verify_only: true,
+          phase: "Checking article availability",
+          reason: "Waiting for playback; availability check will resume.",
+        },
+      });
+      check(english("Discovering PAR2 files").length === 1, "File details show the live repair phase as English");
+      check(english("Checking article availability").length === 1, "File details show the live check phase as English");
+      check(status().includes(`Previous attempt · ${saved}`), "A running repair labels its saved reason as the previous attempt");
+      check(english(saved).length === 1, "The server reason stays plain English text, never markup");
+      check(
+        status().includes("Previous attempt · Waiting for playback; availability check will resume."),
+        "A running check labels its saved reason as the previous attempt",
+      );
+      const refresh = "Waiting for the FUSE mount to refresh. Previous attempt · source read failed";
+      await setFile({ repair: { ...job, refresh_pending: true, phase: "Checking original NZB", reason: refresh } });
+      check(english(refresh).length === 1, "A pending refresh keeps its own wording");
+      check(status().split("Previous attempt").length === 2, "A pending refresh labels the previous attempt once");
+      await setFile({ repair: { ...job, state: "deferred", phase: "Discovering PAR2 files", reason: saved } });
+      check(english(saved).length === 1 && !status().includes("Previous attempt"), "A deferred job shows its reason as current");
+      check(!status().includes("Discovering PAR2 files"), "Only a running job shows a phase");
       fileView = { enabled: true, repair: { ...job, state: "cancelled" }, verification: null };
       await act(async () => button("Cancel").click());
       await expectRequest("DELETE /api/v1/files/file/par2", "Cancel stops this file's repair");
@@ -110,7 +141,8 @@
         jobs: [
           {
             ...job,
-            reason: "Discovering PAR2 files",
+            phase: "Discovering PAR2 files",
+            reason: "repair storage was interrupted",
             transferred_bytes: 7000,
             duration_ms: 3000,
             item_id: "item",
@@ -122,7 +154,7 @@
             verify_only: true,
             checked_articles: 40,
             total_articles: 100,
-            reason: "Checking article availability",
+            phase: "Checking article availability",
           },
         ],
         storage_used_bytes: 1000000000,
@@ -141,7 +173,27 @@
         );
       await render(form(createElement(Par2Jobs)));
       const text = () => document.body.textContent;
-      check(text().includes("Discovering PAR2 files"), "Show live worker phase");
+      check(english("Discovering PAR2 files").length === 1, "Show live worker phase");
+      check(english("Checking article availability").length === 1, "Show the live availability phase");
+      check(
+        text().includes("Previous attempt · repair storage was interrupted"),
+        "Health labels the saved reason of a running job as the previous attempt",
+      );
+      check(text().split("Previous attempt").length === 2, "A running job without a saved reason shows no previous attempt");
+      const announced = () => document.querySelector('[role="status"].sr-only').textContent;
+      const updateJob = (change) =>
+        act(async () => {
+          jobsView = { ...jobsView, jobs: [{ ...jobsView.jobs[0], ...change }, jobsView.jobs[1]] };
+          client.setQueryData(["par2-jobs"], jobsView);
+        });
+      await updateJob({ transferred_bytes: 8000, completed_requests: 43 });
+      check(announced() === "", "Counters alone are not announced");
+      await updateJob({ phase: "Saving repaired articles" });
+      check(announced().includes("Saving repaired articles"), "A new phase is announced");
+      check(
+        announced().includes("Previous attempt · repair storage was interrupted"),
+        "The announcement keeps the previous attempt apart from the phase",
+      );
       check(text().includes("40 of 100 articles checked"), "Show measured article progress");
       check(
         document.querySelector('progress[aria-label="Current job"][value]')?.value === 40,

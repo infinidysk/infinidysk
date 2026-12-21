@@ -9,7 +9,7 @@ use infinidysk_core::{BlobId, PatchId, blob, repair::Patch};
 use infinidysk_db::{
     now_ms,
     repair::MAX_PATCHES,
-    repair_jobs::{DAMAGED, EXHAUSTED, Job},
+    repair_jobs::{Claim, DAMAGED, EXHAUSTED, Job},
 };
 use infinidysk_health::{Availability, AvailabilityOptions, AvailabilityProgress};
 use infinidysk_nntp::{Client, patch};
@@ -261,7 +261,7 @@ impl Progress {
         )
     }
 
-    /// Persist live progress; a cancelled or finished claim ignores it.
+    /// Persist live counters; a cancelled or finished claim ignores them.
     async fn save(&self, db: &infinidysk_db::Db, job: &Job) {
         let claim = job.claim();
         let (checked, total) = self.articles();
@@ -274,7 +274,7 @@ impl Progress {
         }
         let (transferred, stored) = self.counters(job);
         if let Err(error) = db
-            .update_par2_progress(claim, self.current_phase(), transferred, stored, now_ms())
+            .update_par2_progress(claim, transferred, stored, now_ms())
             .await
         {
             tracing::warn!(job = %job.id, reason = %error, "repair progress could not be saved");
@@ -282,7 +282,28 @@ impl Progress {
     }
 }
 
+/// One running attempt. Its phase is live only and never saved.
+pub(super) struct Active {
+    claim: Claim,
+    progress: Progress,
+}
+
 impl Repairs {
+    /// What the attempt behind `job` does now. `None` unless `job` is running under the
+    /// exact claim its lane works on.
+    pub(super) fn live_phase(&self, job: &Job) -> Option<&'static str> {
+        if job.state != 1 {
+            return None;
+        }
+        let active = self.active[usize::from(job.verify_only)]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()?;
+        (active.claim == job.claim())
+            .then(|| active.progress.current_phase())
+            .filter(|phase| !phase.is_empty())
+    }
+
     pub async fn run(
         self: Arc<Self>,
         client: Arc<Client>,
@@ -374,9 +395,16 @@ impl Repairs {
         cancel: &CancellationToken,
     ) {
         let stopped = cancel.child_token();
-        let progress = Progress::default();
+        let active = Arc::new(Active {
+            claim: job.claim(),
+            progress: Progress::default(),
+        });
+        *self.active[usize::from(job.verify_only)]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&active);
+        let progress = &active.progress;
         let _stop = stopped.clone().drop_guard();
-        let work = self.perform(client, publisher, health, job, &stopped, &progress);
+        let work = self.perform(client, publisher, health, job, &stopped, progress);
         let deadline = tokio::time::sleep(TIMEOUT);
         tokio::pin!(work, deadline);
         // Every stop is cooperative: a publication admitted before it still reports.
@@ -417,6 +445,8 @@ impl Repairs {
             // A late result that published nothing is taken by `_ if expired` above.
             Ok(_) => Outcome::Failed("repair time limit reached".to_owned()),
         };
+        // The work is over. Saving its result can take a while and is not a phase.
+        progress.phase("");
         let failed = matches!(outcome, Outcome::Unavailable(_) | Outcome::Failed(_));
         let verified = if matches!(outcome, Outcome::Verified { .. } | Outcome::Repaired { .. }) {
             i64::try_from(progress.verified.load(Ordering::Relaxed)).unwrap_or(i64::MAX)

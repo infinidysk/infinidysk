@@ -4431,6 +4431,15 @@ export interface components {
             missing_requests: number;
             /** Format: int64 */
             next_at: number;
+            /**
+             * @description The current step of a running attempt, in English. Null when the job is not running
+             *     or its step is unknown.
+             */
+            phase?: string | null;
+            /**
+             * @description The saved result or deferral, in English. While the job runs, it is from an earlier
+             *     attempt, unless `refresh_pending` is set.
+             */
             reason: string;
             refresh_pending: boolean;
             state: string;

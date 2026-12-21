@@ -312,20 +312,20 @@ impl Db {
         )
     }
 
-    /// Persist live progress without overwriting a cancellation or completed result.
+    /// Persist live byte counters without overwriting a cancellation or completed result.
+    /// `reason` stays: it explains the last deferral until the attempt settles.
     pub async fn update_par2_progress(
         &self,
         claim: Claim,
-        phase: &str,
         transferred: i64,
         stored: i64,
         now: i64,
     ) -> Result<(), Error> {
-        if transferred < 0 || stored < 0 || phase.len() > 128 {
+        if transferred < 0 || stored < 0 {
             return Err(Error::RepairBounds("job progress"));
         }
-        on!(self, pool => sqlx::query("UPDATE repair_jobs SET reason = $2, transferred_bytes = $3, stored_bytes = $4, updated_at = $5 WHERE id = $1 AND claim_generation = $6 AND state = 1")
-            .bind(claim.id).bind(phase).bind(transferred).bind(stored).bind(now).bind(claim.generation).execute(pool).await?.rows_affected());
+        on!(self, pool => sqlx::query("UPDATE repair_jobs SET transferred_bytes = $2, stored_bytes = $3, updated_at = $4 WHERE id = $1 AND claim_generation = $5 AND state = 1")
+            .bind(claim.id).bind(transferred).bind(stored).bind(now).bind(claim.generation).execute(pool).await?.rows_affected());
         Ok(())
     }
 

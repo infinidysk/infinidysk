@@ -281,6 +281,21 @@ async fn lane_contract(db: &Db) {
         .unwrap()
         .unwrap();
     assert_eq!((manual.id, manual.attempts), (yielded.id, 1));
+    db.update_par2_progress(manual.claim(), 4096, 0, 1003)
+        .await
+        .unwrap();
+    let running = db
+        .par2_jobs()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|job| job.id == manual.id)
+        .unwrap();
+    assert_eq!(running.transferred_bytes, 4096);
+    assert_eq!(
+        running.reason, "waiting",
+        "a progress heartbeat must keep the reason for the last deferral"
+    );
     let before = db
         .par2_counts()
         .await
@@ -393,7 +408,7 @@ async fn durable_requests(db: &mut Db, url: &str) {
         db.par2_due(9).await.unwrap(),
         "running even if time moved back"
     );
-    db.update_par2_progress(job.claim(), "Discovering PAR2 files", 40, 0, 13)
+    db.update_par2_progress(job.claim(), 40, 0, 13)
         .await
         .unwrap();
     db.update_par2_requests(job.claim(), 12, 10).await.unwrap();
@@ -447,10 +462,12 @@ async fn durable_requests(db: &mut Db, url: &str) {
     db.cancel_unpublished_par2(first, 17, Some(resumed.claim()))
         .await
         .unwrap();
-    db.update_par2_progress(restarted.claim(), "Late progress", 999, 0, 18)
+    db.update_par2_progress(restarted.claim(), 999, 0, 18)
         .await
         .unwrap();
-    assert_eq!(db.par2_jobs().await.unwrap()[0].reason, "cancelled");
+    let cancelled = &db.par2_jobs().await.unwrap()[0];
+    assert_eq!(cancelled.reason, "cancelled");
+    assert_eq!(cancelled.transferred_bytes, 0);
     db.finish_par2(
         restarted.claim(),
         3,
@@ -741,7 +758,7 @@ async fn stale_claims(db: &Db) {
     db.yield_par2(old.claim(), old.attempts, "stale", 999, 99, 13, 13)
         .await
         .unwrap();
-    db.update_par2_progress(old.claim(), "stale", 999, 99, 13)
+    db.update_par2_progress(old.claim(), 999, 99, 13)
         .await
         .unwrap();
     db.update_par2_requests(old.claim(), 999, 99).await.unwrap();
@@ -772,7 +789,7 @@ async fn stale_claims(db: &Db) {
         ),
         (0, 0, 0)
     );
-    db.update_par2_progress(current.claim(), "current", 42, 0, 14)
+    db.update_par2_progress(current.claim(), 42, 0, 14)
         .await
         .unwrap();
     db.finish_par2(current.claim(), 2, "verified", 42, 0, 15, None, 0)
