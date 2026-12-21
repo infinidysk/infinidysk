@@ -15,7 +15,7 @@ use infinidysk_health::{Availability, AvailabilityOptions, AvailabilityProgress}
 use infinidysk_nntp::{Client, patch};
 use infinidysk_queue::{
     nzb,
-    repair::{self, Limits},
+    repair::{self, Limits, Phase},
 };
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
@@ -194,16 +194,27 @@ pub(super) struct Progress {
 
 impl Default for Progress {
     fn default() -> Self {
+        let phase = Arc::new(Mutex::new(""));
+        let slot = Arc::clone(&phase);
+        let requests = repair::Progress::with_observer(move |step| {
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = match step {
+                Phase::Sources => "Checking source files",
+                Phase::Slices => "Checking source slices",
+                Phase::Recovery => "Selecting PAR2 recovery rows",
+                Phase::Reconstruction => "Reconstructing damaged slices",
+                Phase::Verification => "Verifying complete files",
+            };
+        });
         Self {
             memory: MEMORY_BYTES,
             store_bytes: STORE_BYTES,
-            phase: Arc::new(Mutex::new("")),
+            phase,
             watch: Arc::default(),
             stored: AtomicU64::default(),
             verified: AtomicU64::default(),
             published: AtomicBool::default(),
             availability: Arc::default(),
-            requests: Arc::default(),
+            requests: Arc::new(requests),
         }
     }
 }
@@ -832,7 +843,7 @@ impl Repairs {
             .filter(|p| !p.stopped_early())
             .and_then(|_| archive.batch(&self.capture_slot, &sets));
         for set in sets {
-            progress.phase("Verifying source files and reconstructing damage");
+            progress.phase("Preparing PAR2 set");
             let supplement = repair::Supplement {
                 recovery: archive.recovery(&self.db, &source, set),
                 capture: copies
@@ -852,6 +863,7 @@ impl Repairs {
             )
             .await
             .map_err(classify)?;
+            progress.phase("Preparing repair results");
             limits = result.remaining;
             if let Some(captured) = result.captured
                 && let Some(batch) = copies.as_mut()
@@ -1025,7 +1037,7 @@ impl Repairs {
         let repaired = !pending.is_empty();
         let stored_bytes = pending.iter().map(|(_, bytes)| bytes.len() as u64).sum();
         let receipts = if repaired {
-            progress.phase("Saving repaired articles");
+            progress.phase("Staging repaired articles");
             self.stage(pending, source.nzb(), progress.store_bytes, cancel)
                 .await
                 .inspect_err(|error| self.remember_shortfall(job, error))?
@@ -1037,7 +1049,11 @@ impl Repairs {
                 !cancel.is_cancelled(),
                 "repair cancelled before publication"
             );
-            progress.phase("Publishing repaired articles");
+            progress.phase(if repaired {
+                "Publishing repaired articles"
+            } else {
+                "Publishing file metadata"
+            });
             let mut publisher = publisher.clone();
             publisher.claim = Some(job.claim());
             let published = publisher
@@ -1051,6 +1067,7 @@ impl Repairs {
             progress.published.store(true, Ordering::Relaxed);
             progress.stored.fetch_add(stored_bytes, Ordering::Relaxed);
         }
+        progress.phase("Finishing PAR2 job");
         // Only offer packets after every sibling checked out and publication succeeded.
         // The writer checks ownership again, and never holds up the import.
         super::bucket::kept::Batch::offer(copies, &self.db, &source, cancel);
