@@ -3466,6 +3466,83 @@ async fn a_proxy_patch_changes_only_the_proxy_and_refuses_a_stale_revision() {
     server.await.unwrap().unwrap();
 }
 
+/// PAR2 is off on a fresh install, but queued jobs can still be cancelled, by file or by
+/// job ID. A cancel stops only the chosen job, and a repeated cancel is accepted.
+#[tokio::test]
+async fn queued_par2_jobs_stay_cancellable_with_par2_off() {
+    use infinidysk_core::BlobId;
+    use infinidysk_db::{Db, repair::Owner};
+
+    let home = ShutdownTempDir::new("par2-cancel");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (addr, cancel, server, database_url) = launch_at(
+            home.0.join("app.sqlite"),
+            None,
+            [
+                ("INFINIDYSK__MOUNT__FUSE", "false".to_owned()),
+                ("INFINIDYSK__HEALTH__ENABLED", "false".to_owned()),
+                ("INFINIDYSK__UPDATE__CHECK", "false".to_owned()),
+            ],
+            false,
+        )
+        .await;
+        // Answering means the server finished its migrations.
+        let (code, body) = send(addr, &admin_request("GET", "/api/v1/health/par2", "")).await;
+        assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+        let par2: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(par2["enabled"], false);
+
+        let db = Db::connect(&database_url).await.unwrap();
+        let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        for (name, verify, by_job) in [
+            ("repair-by-file.bin", false, false),
+            ("verify-by-file.bin", true, false),
+            ("repair-by-job.bin", false, true),
+            ("verify-by-job.bin", true, true),
+        ] {
+            let mut item = Item::child(&content, name, ItemKind::NzbFile).unwrap();
+            let (nzb, meta) = (BlobId::new(), BlobId::new());
+            item.nzb_blob = Some(nzb);
+            item.meta_blob = Some(meta);
+            let id = item.id;
+            let owner = Owner::Item(id);
+            db.insert(&[item], &[(nzb, b"nzb"), (meta, b"meta")])
+                .await
+                .unwrap();
+            let target = db.request_par2(owner, verify, 10).await.unwrap().unwrap();
+            let other = db.request_par2(owner, !verify, 10).await.unwrap().unwrap();
+            let path = match (by_job, verify) {
+                (true, _) => format!("/api/v1/health/par2-jobs/{target}"),
+                (false, false) => format!("/api/v1/files/{id}/par2"),
+                (false, true) => format!("/api/v1/files/{id}/verify"),
+            };
+            let delete = admin_request("DELETE", &path, "");
+
+            // Before the cancel, after it, and after a repeat.
+            for (state, reason) in [(0, ""), (6, "cancelled"), (6, "cancelled")] {
+                if state == 6 {
+                    let code = status(addr, &delete).await;
+                    assert_eq!(code, "HTTP/1.1 204 No Content", "{name}");
+                }
+                let job = db.par2_result(owner, verify).await.unwrap().unwrap();
+                assert_eq!((job.id, job.state), (target, state), "{name}");
+                assert_eq!(job.reason, reason, "{name}");
+                assert_eq!((job.attempts, job.started_at), (0, None), "{name}");
+                let job = db.par2_result(owner, !verify).await.unwrap().unwrap();
+                assert_eq!((job.id, job.state), (other, 0), "{name}");
+                assert_eq!(job.updated_at, 10, "{name}");
+                assert_eq!((job.attempts, job.started_at), (0, None), "{name}");
+            }
+        }
+
+        db.close().await;
+        cancel.cancel();
+        server.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 /// Adds `n` files that need action in one download folder, oldest first.
 async fn files_that_need_action(db: &infinidysk_db::Db, n: i64) -> Vec<ItemId> {
     use infinidysk_db::{HealthState, HealthStatus, Recheck};
