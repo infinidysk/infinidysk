@@ -9,7 +9,7 @@ import { ago, bytes, duration, num, stamp } from "./format";
 import type { MessageKey } from "./i18n";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { ConfirmButton, Failure, Loading, Status, type Tone } from "./ui";
+import { ConfirmButton, Failure, InfoTip, Loading, Status, type Tone } from "./ui";
 import {
   type Access,
   type BucketStatus,
@@ -207,17 +207,20 @@ function JobProgress({ job }: { job: Schemas["Par2Job"] }) {
         <span>
           {job.verify_only
             ? t("par2.progress.read_for_checks", { size: transferred })
-            : t("par2.progress.from_providers", { size: transferred })}
+            : t("par2.progress.decoded_from_providers", { size: transferred })}
         </span>
       )}
       {job.verify_only && job.total_articles > 0 && (
         <span>{t("par2.progress.articles_checked", { count: job.total_articles, checked: job.checked_articles })}</span>
       )}
       {!job.verify_only && job.completed_requests > 0 && (
-        <span>
-          {t("par2.progress.provider_reads", { count: job.completed_requests })} ·{" "}
-          {t("par2.progress.missing", { count: job.missing_requests })}
-        </span>
+        <>
+          <span className="flex items-center gap-1.5">
+            {t("par2.progress.read_requests", { count: job.completed_requests })}
+            <InfoTip label={t("par2.progress.read_requests_about")}>{t("par2.progress.read_requests_tip")}</InfoTip>
+          </span>
+          <span>{t("par2.progress.misses", { count: job.missing_requests })}</span>
+        </>
       )}
       {job.stored_bytes > 0 && <span>{t("par2.progress.saved", { size: bytes(job.stored_bytes) })}</span>}
       {job.verified_bytes > 0 && <span>{t("par2.progress.verified", { size: bytes(job.verified_bytes) })}</span>}
