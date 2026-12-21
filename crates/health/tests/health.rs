@@ -30,12 +30,16 @@ use tokio::sync::{Notify, watch};
 const ARTICLE: usize = 16 << 10;
 
 fn client(server: &LoopbackServer) -> Arc<Client> {
+    client_with_timeout(server, Duration::from_secs(5))
+}
+
+fn client_with_timeout(server: &LoopbackServer, timeout: Duration) -> Arc<Client> {
     let endpoint = Endpoint::new(
         "127.0.0.1",
         server.addr().port(),
         TlsMode::Plain,
         None,
-        Duration::from_secs(5),
+        timeout,
     )
     .unwrap();
     let config = PoolConfig {
@@ -1253,6 +1257,160 @@ async fn a_repair_waiting_on_the_arr_lets_compaction_pause_writes() {
     assert!(repair.await.unwrap());
     let (_, status) = db.health(item.id).await.unwrap().unwrap();
     assert_eq!(status.state, HealthState::Hidden);
+}
+
+/// Only one PAR2 repair runs at a time. The Arr repair of another file still hides that
+/// file and requests its search while a provider reply holds the PAR2 repair up. The
+/// replacement download itself is not part of this test.
+#[tokio::test]
+async fn an_arr_search_progresses_while_an_unrelated_par2_repair_waits_on_a_provider() {
+    use infinidysk_db::repair::Owner;
+    use infinidysk_queue::repair;
+
+    // Bounds a hang; no assertion depends on how fast a step is.
+    const LIVENESS: Duration = Duration::from_secs(30);
+
+    // The two files the PAR2 fixture protects. The provider lost one article of the first.
+    let data: Vec<u8> = (0..100_000_usize)
+        .map(|i| ((i * 31 + i / 251) % 256).to_le_bytes()[0])
+        .collect();
+    let mut a = post("par2-a", "a.bin", &data, 7000);
+    let b = post("par2-b", "b.bin", &data[..8192], 3000);
+    let mut damaged_nzb = String::from("<nzb>");
+    for (name, articles) in [("a.bin", &a), ("b.bin", &b)] {
+        write!(damaged_nzb, "<file subject=\"{name}\"><segments>").unwrap();
+        for (i, article) in articles.iter().enumerate() {
+            write!(
+                damaged_nzb,
+                "<segment bytes=\"{}\" number=\"{}\">{}</segment>",
+                article.wire.len(),
+                i + 1,
+                article.message_id
+            )
+            .unwrap();
+        }
+        damaged_nzb.push_str("</segments></file>");
+    }
+    damaged_nzb.push_str("</nzb>");
+
+    let (articles, len) = mkv("arr-owned");
+    let held = a[0].message_id.clone();
+    let missing = a.remove(3);
+    let server = LoopbackServer::start(a.into_iter().chain(b).chain(articles.iter().cloned()))
+        .await
+        .unwrap();
+    // The reply timer is a third of this, so the held request outlasts `LIVENESS`.
+    let client = client_with_timeout(&server, Duration::from_mins(5));
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    let queue = Queue::new(db.clone(), Arc::clone(&client));
+    let (item, job) = import_through(&queue, &db, &articles, len, "a.mkv").await;
+    db.record_owner(
+        uuid::Uuid::nil(),
+        item.id,
+        Some(7),
+        "/tv/Show/S01E01.strm",
+        Some(job),
+    )
+    .await
+    .unwrap();
+
+    // The damaged NZB waits in the queue with its repair claimed, as the worker leaves it.
+    let submission = Submission {
+        file_name: "damaged.nzb",
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    let damaged = Owner::Queue(
+        queue
+            .enqueue(&submission, damaged_nzb.as_bytes())
+            .await
+            .unwrap(),
+    );
+    db.request_par2(damaged, false, 0).await.unwrap().unwrap();
+    db.claim_par2_lane(0, false, false).await.unwrap().unwrap();
+
+    let (log, arr) = fake_sonarr().await;
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), Arc::clone(&client), arr, settings)
+        .unwrap()
+        .with_gates(move || !queue.active().is_empty(), || false)
+        .with_par2()
+        .with_arr_wait(Duration::ZERO);
+
+    let mut reader = infinidysk_par2::Reader::default();
+    reader.push(include_bytes!("../../par2/tests/fixtures/set.par2"));
+    reader.push(include_bytes!("../../par2/tests/fixtures/set.vol0+3.par2"));
+    let set = reader.sets()[0];
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (arrived, release) = server.hold_article(&held);
+    let mut execution = std::pin::pin!(repair::execute(
+        &client,
+        Arc::new(infinidysk_queue::nzb::parse(damaged_nzb.as_bytes()).unwrap()),
+        Arc::new(reader),
+        set,
+        repair::Limits {
+            requests: 1000,
+            decoded_bytes: 512_000_000,
+            memory_bytes: 64_000_000,
+            comparisons: 1_000_000,
+            retained_bytes: 1_000_000,
+        },
+        false,
+        repair::Context::default(),
+        &cancel,
+    ));
+    let while_held = async {
+        arrived.await.unwrap();
+        let status = repair_once(&db, &health, item.id).await;
+        assert_eq!(status.state, HealthState::Hidden);
+        let searches = log
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| *call == "POST /api/v3/command")
+            .count();
+        assert_eq!(searches, 1, "the Arr is asked to search once");
+        assert!(
+            db.par2_result(Owner::Item(item.id), false)
+                .await
+                .unwrap()
+                .is_none(),
+            "the Arr takes the request, so PAR2 is not asked"
+        );
+        assert_eq!(
+            db.par2_result(damaged, false).await.unwrap().unwrap().state,
+            1,
+            "the PAR2 repair is still claimed"
+        );
+        assert_eq!(
+            server.body_counts()[&held],
+            1,
+            "the first request is still held; a timeout would have sent another"
+        );
+    };
+    tokio::select! {
+        biased;
+        result = &mut execution => {
+            panic!("the PAR2 repair ended while its article was held: {:?}", result.err());
+        }
+        done = tokio::time::timeout(LIVENESS, while_held) => {
+            done.expect("the Arr search is requested while the PAR2 repair waits");
+        }
+    }
+
+    release.send(()).unwrap();
+    let repaired = tokio::time::timeout(LIVENESS, execution)
+        .await
+        .expect("the PAR2 repair continues once the provider answers")
+        .unwrap();
+    let (_, bytes) = repaired
+        .patches
+        .iter()
+        .find(|(patch, _)| patch.source.message_id.as_ref() == Some(&missing.message_id))
+        .expect("the missing article is rebuilt");
+    assert_eq!(bytes, &data[21_000..28_000]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
