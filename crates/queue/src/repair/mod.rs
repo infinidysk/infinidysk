@@ -687,6 +687,8 @@ pub enum Error {
     Unavailable(&'static str),
     #[error("source changed during repair: {0}")]
     Changed(&'static str),
+    #[error("source changed during repair: {}", .0.pass.reason())]
+    Lost(Loss),
     #[error("ambiguous source identity: {0}")]
     Ambiguous(&'static str),
     #[error("source provider read failed")]
@@ -712,6 +714,36 @@ impl From<infinidysk_par2::Error> for Error {
             },
             infinidysk_par2::Error::Cancelled => Self::Cancelled,
             error => Self::Content(error),
+        }
+    }
+}
+
+/// A posted article this execution had already read, from a provider or a local repair,
+/// that every eligible provider then reported missing. A corrupt copy, an inconclusive
+/// answer, a local repair that could not be read or a lost local replacement of an
+/// omitted article is never a loss.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loss {
+    pub pass: Pass,
+    pub set: Id,
+    /// The protected source; with `range` it names one article of the resolved layout.
+    pub file: Id,
+    /// The whole article's range in the source.
+    pub range: Range<u64>,
+}
+
+/// The pass over verified slices that found a [`Loss`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pass {
+    Reconstruction,
+    Verification,
+}
+
+impl Pass {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::Reconstruction => "another article became unavailable",
+            Self::Verification => "an article disappeared during final verification",
         }
     }
 }
@@ -986,6 +1018,19 @@ impl Budget {
         client: &Client,
         ids: &[(&str, Option<Expect>)],
     ) -> Result<Vec<Result<Body, Error>>, Error> {
+        self.read_bodies(client, ids, false).await
+    }
+
+    /// `strict` is for rereads of verified slices: a miss or bad copy is
+    /// [`PartialQuota`](infinidysk_nntp::Error::PartialQuota) while a provider skipped for
+    /// its quota may still hold the article, and a miss is
+    /// [`Repair`](infinidysk_nntp::Error::Repair) when a local copy could not be used.
+    async fn read_bodies(
+        &mut self,
+        client: &Client,
+        ids: &[(&str, Option<Expect>)],
+        strict: bool,
+    ) -> Result<Vec<Result<Body, Error>>, Error> {
         self.check()?;
         let mut output = Vec::new();
         let mut at = 0;
@@ -1020,7 +1065,7 @@ impl Budget {
                 };
                 async move {
                     let limits = read.limits;
-                    let result = read.body_at(client, id, expect).await;
+                    let result = read.read_body(client, id, expect, strict).await;
                     (result, read, limits)
                 }
             }))
@@ -1115,6 +1160,16 @@ impl Budget {
         id: &str,
         expect: Option<Expect>,
     ) -> Result<Body, Error> {
+        self.read_body(client, id, expect, false).await
+    }
+
+    async fn read_body(
+        &mut self,
+        client: &Client,
+        id: &str,
+        expect: Option<Expect>,
+        strict: bool,
+    ) -> Result<Body, Error> {
         self.check()?;
         let local = tokio::select! {
             biased;
@@ -1124,12 +1179,17 @@ impl Budget {
         // A repair that storage could not read is no evidence of loss: a provider failure
         // after it reports the outage, never a missing article.
         let mut outage = false;
+        // Why a strict read could not use a local copy that may still hold the article.
+        let mut unread = None;
         match local {
             Ok(Some(body)) => return Ok(body),
             Ok(None) => {}
             // A damaged local repair must not hide a provider's copy of this article.
             Err(error) => {
                 outage = matches!(error, infinidysk_nntp::Error::RepairUnavailable);
+                if strict && let infinidysk_nntp::Error::Repair(reason) = error {
+                    unread = Some(reason);
+                }
                 tracing::debug!(reason = %error, "a stored repair cannot be read; asking providers");
             }
         }
@@ -1152,10 +1212,16 @@ impl Budget {
                         self.retain_id(id.to_owned())?;
                         return Ok(body);
                     }
+                    if strict {
+                        unread = unread.or(Some("posted range differs from the requested article"));
+                    }
                 }
                 Ok(None) => {}
                 Err(error) => {
                     outage |= matches!(error, infinidysk_nntp::Error::RepairUnavailable);
+                    if strict && let infinidysk_nntp::Error::Repair(reason) = error {
+                        unread = unread.or(Some(reason));
+                    }
                     tracing::debug!(reason = %error, "a legacy repair cannot be read; asking providers");
                 }
             }
@@ -1168,21 +1234,38 @@ impl Budget {
         if self.limits.decoded_bytes < MAX_DECODED_LEN as u64 {
             return Err(Error::Limit("decoded byte"));
         }
+        let (probe, run) = (self.probe.as_ref(), self.run.as_ref());
+        let read = async {
+            if strict {
+                client.repair_body(id, probe, run, expect).await
+            } else {
+                client
+                    .provider_body_placed_within(id, Workload::Health, probe, run, expect)
+                    .await
+            }
+        };
         let result = tokio::select! {
             biased;
             () = self.cancel.cancelled() => return Err(Error::Cancelled),
-            result = client.provider_body_placed_within(id, Workload::Health, self.probe.as_ref(), self.run.as_ref(), expect) => result,
+            result = read => result,
         };
         // The run's limit: no verdict on the article, like the decoded-byte limit.
         if matches!(result, Err(infinidysk_nntp::Error::BudgetSpent)) {
             return Err(Error::Limit("provider download"));
         }
+        let missing = matches!(result, Err(infinidysk_nntp::Error::NotFound));
+        let unread = unread.filter(|_| missing);
         if let Some(progress) = &self.progress {
-            progress.finish(!outage && matches!(result, Err(infinidysk_nntp::Error::NotFound)));
+            progress.finish(missing && !outage && unread.is_none());
         }
         let bytes = match &result {
             Ok(body) => body.data.len().min(MAX_DECODED_LEN),
             Err(infinidysk_nntp::Error::NotFound) => 0,
+            Err(infinidysk_nntp::Error::PartialQuota(answer))
+                if matches!(**answer, infinidysk_nntp::Error::NotFound) =>
+            {
+                0
+            }
             Err(_) => MAX_DECODED_LEN,
         };
         self.limits.decoded_bytes = self
@@ -1203,7 +1286,7 @@ impl Budget {
             Error::Source(if outage {
                 infinidysk_nntp::Error::RepairUnavailable
             } else {
-                error
+                unread.map_or(error, infinidysk_nntp::Error::Repair)
             })
         })
     }

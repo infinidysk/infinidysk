@@ -1,6 +1,7 @@
 //! Bounded streaming passes over complete protected sources; never uses playback filler.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
 use infinidysk_core::{
@@ -15,8 +16,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::archive::{self, ArchivedRecovery, Capture, Captured};
 use super::{
-    Budget, Context, Error, Layout, Limits, Phase, PhaseProgress, Progress, VerifiedSource,
-    complete, read_recovery, resolve_budget,
+    Budget, Context, Damage, Error, Layout, Limits, Loss, Pass, Phase, PhaseProgress, Progress,
+    VerifiedSource, complete, read_recovery, resolve_budget,
 };
 use crate::nzb;
 
@@ -342,6 +343,7 @@ async fn run(
     budget.metadata(MAX_DECODED_LEN)?;
     let mut fetching = Fetch {
         width: 1,
+        strict: false,
         source: usize::MAX,
         ready: VecDeque::new(),
         measured: None,
@@ -372,7 +374,7 @@ async fn run(
                 &mut fetching,
             )
             .await?
-            .is_some_and(|bytes| input.checksum.matches(set.slice_size() as u64, &bytes))
+            .is_ok_and(|bytes| input.checksum.matches(set.slice_size() as u64, &bytes))
             {
                 continue;
             }
@@ -397,6 +399,8 @@ async fn run(
     }
     complete(step.as_deref(), inputs.len());
     fetching.ready.clear();
+    // Passes 3 and 4 read only slices that already matched their checksums.
+    fetching.strict = true;
     budget.refund(MAX_DECODED_LEN);
     cached = None;
     budget.refund(cached_article);
@@ -618,7 +622,7 @@ async fn run(
                 &mut fetching,
             )
             .await?
-            .ok_or(Error::Changed("another article became unavailable"))?;
+            .map_err(|unread| unread.late(id, Pass::Reconstruction))?;
             solver
                 .feed(index, &bytes, || cancel.is_cancelled())
                 .map_err(|error| {
@@ -671,6 +675,7 @@ async fn run(
                 let body = fetching
                     .body(client, &set, layout, position, &mut budget)
                     .await?
+                    .ok()
                     .ok_or(Error::Unavailable(
                         "complete source verification could not read an article",
                     ))?;
@@ -709,9 +714,7 @@ async fn run(
                     &mut fetching,
                 )
                 .await?
-                .ok_or(Error::Changed(
-                    "an article disappeared during final verification",
-                ))?;
+                .map_err(|unread| unread.late(id, Pass::Verification))?;
                 &fresh
             };
             verifier.push(bytes, || cancel.is_cancelled())?;
@@ -799,6 +802,30 @@ fn proof_bytes(
     })
 }
 
+/// The article that left a slice unread, and why.
+struct Unread {
+    file: Id,
+    range: Range<u64>,
+    damage: Damage,
+}
+
+impl Unread {
+    /// The error for a slice this execution had already verified.
+    fn late(self, set: Id, pass: Pass) -> Error {
+        match self.damage {
+            Damage::Missing => Error::Lost(Loss {
+                pass,
+                set,
+                file: self.file,
+                range: self.range,
+            }),
+            Damage::Corrupt => Error::Changed("an article read earlier is now corrupt"),
+            Damage::Omitted => Error::Changed("a local replacement read earlier is gone"),
+        }
+    }
+}
+
+/// The inner error is damage in the slice; the outer one ends the execution.
 async fn slice(
     client: &Client,
     set: &RepairSet<'_>,
@@ -807,7 +834,7 @@ async fn slice(
     budget: &mut Budget,
     cached: &mut Option<(usize, usize, Body)>,
     fetching: &mut Fetch,
-) -> Result<Option<Vec<u8>>, Error> {
+) -> Result<Result<Vec<u8>, Unread>, Error> {
     let (source, range) = set
         .source(index)
         .ok_or(Error::Unavailable("source slice"))?;
@@ -825,8 +852,15 @@ async fn slice(
             .as_ref()
             .is_none_or(|(file, part, _)| *file != source || *part != position)
         {
-            let Some(body) = fetching.body(client, set, layout, position, budget).await? else {
-                return Ok(None);
+            let body = match fetching.body(client, set, layout, position, budget).await? {
+                Ok(body) => body,
+                Err(damage) => {
+                    return Ok(Err(Unread {
+                        file: layout.file_id(),
+                        range: layout.articles()[position].range.clone(),
+                        damage,
+                    }));
+                }
             };
             *cached = Some((source, position, body));
         }
@@ -834,13 +868,19 @@ async fn slice(
         data.extend_from_slice(&body.data[range]);
         fetching.used(source, position, body.data.len());
     }
-    Ok(Some(data))
+    Ok(Ok(data))
 }
+
+/// One article: its body, the damage that hides it, or an error that is no verdict on it.
+type Read = Result<Result<Body, Damage>, Error>;
 
 struct Fetch {
     width: usize,
+    /// See [`Budget::read_bodies`].
+    strict: bool,
     source: usize,
-    ready: VecDeque<(usize, Result<Option<Body>, Error>)>,
+    /// Reads ahead of the slice pass. Their damage and errors count only once consumed.
+    ready: VecDeque<(usize, Read)>,
     /// The pass whose source estimate follows the articles it uses.
     measured: Option<Arc<PhaseProgress>>,
     /// Source and position of the last article counted. A pass uses articles in order, so
@@ -870,7 +910,7 @@ impl Fetch {
         layout: &Layout,
         position: usize,
         budget: &mut Budget,
-    ) -> Result<Option<Body>, Error> {
+    ) -> Read {
         budget.check()?;
         if self.source == layout.source() {
             while self.ready.front().is_some_and(|(next, _)| *next < position) {
@@ -892,47 +932,54 @@ impl Fetch {
                         .map(|id| (id, Some(article.placement())))
                 })
                 .collect::<Vec<_>>();
-            let mut bodies = budget.bodies(client, &ids).await?.into_iter();
+            let mut bodies = budget
+                .read_bodies(client, &ids, self.strict)
+                .await?
+                .into_iter();
             for index in position..end {
-                let article = &layout.articles()[index];
-                let body = if article.id.is_some() {
-                    match bodies.next().expect("one result per requested article") {
-                        Ok(body) => Ok(Some(body)),
+                let read = match layout.articles()[index].id.as_deref() {
+                    Some(id) => match bodies.next().expect("one result per requested article") {
+                        Ok(body) => Ok(Ok(body)),
+                        // An empty ID names no posted article, so nothing was asked.
+                        Err(Error::Source(ReadError::NotFound)) if id.is_empty() => {
+                            Ok(Err(Damage::Omitted))
+                        }
+                        Err(Error::Source(ReadError::NotFound)) => Ok(Err(Damage::Missing)),
                         Err(Error::Source(
-                            ReadError::NotFound
-                            | ReadError::Yenc(_)
+                            ReadError::Yenc(_)
                             | ReadError::CrcMismatch { .. }
                             | ReadError::TooLarge,
-                        )) => Ok(None),
+                        )) => Ok(Err(Damage::Corrupt)),
                         Err(Error::Source(ReadError::Placement(_))) => {
                             Err(Error::Changed("article layout changed"))
                         }
                         Err(error) => Err(error),
-                    }
-                } else {
-                    Ok(None)
+                    },
+                    None => Ok(Err(Damage::Omitted)),
                 };
-                self.ready.push_back((index, body));
+                self.ready.push_back((index, read));
             }
         }
-        let (_, body) = self
+        let (_, read) = self
             .ready
             .pop_front()
             .expect("requested article queued above");
         let article = &layout.articles()[position];
-        let body = if article.id.is_none() {
-            fetch_article(client, set, layout, position, budget).await?
+        let read = if article.id.is_none() {
+            fetch_article(client, set, layout, position, budget)
+                .await?
+                .ok_or(Damage::Omitted)
         } else {
-            body?
+            read?
         };
-        if body.as_ref().is_some_and(|body| {
+        if read.as_ref().is_ok_and(|body| {
             body.offset != article.range.start
                 || body.data.len() as u64 != article.range.end - article.range.start
                 || body.file_size != set.sources()[layout.source()].file.length
         }) {
             return Err(Error::Changed("article layout changed"));
         }
-        Ok(body)
+        Ok(read)
     }
 }
 

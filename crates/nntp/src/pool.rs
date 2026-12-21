@@ -838,8 +838,9 @@ pub(crate) struct Tag {
     /// A hedge waits for a fresh connection and avoids the stalled socket.
     pub(crate) hedge: Option<HedgeHint>,
     pub(crate) cache: CachePolicy,
-    /// A one-time import must be able to retry after a quota reset.
-    pub(crate) migration: bool,
+    /// A provider skipped for its quota leaves a miss inconclusive, unless a backbone
+    /// sibling answered for it.
+    pub(crate) strict_quota: bool,
     /// Blocking vs read-ahead priority for playback stream requests; `None` treats a
     /// stream request as blocking.
     pub(crate) demand: Option<Demand>,
@@ -863,7 +864,7 @@ impl Tag {
         sink: None,
         hedge: None,
         cache: CachePolicy::Normal,
-        migration: false,
+        strict_quota: false,
         demand: None,
         ramping: false,
         run: None,

@@ -93,6 +93,11 @@ pub enum Error {
     /// Every provider that could still have the article has used up its download quota.
     #[error("all providers have used up their download quota")]
     QuotaExhausted,
+    /// The answer some provider gave, a miss or a bad copy, while another that may have
+    /// the article was skipped for its quota. Inconclusive, so neither
+    /// [`is_bad_copy`](Self::is_bad_copy) nor a miss. Only [`Client::repair_body`] reports it.
+    #[error("{0}, but a provider over its download quota was not asked")]
+    PartialQuota(Box<Self>),
     /// The request's [`RunBudget`] cannot cover another transfer. The caller's limit,
     /// never a verdict on the article or a provider fault.
     #[error("the run's provider download budget is spent")]

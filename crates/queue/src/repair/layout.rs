@@ -730,5 +730,17 @@ mod tests {
                 [id.clone(), "missing@test".to_owned()]
             );
         }
+        // On a reread, a provider miss does not outweigh the repair that could not be read.
+        let reread = [(id.as_str(), None), ("missing@test", None)];
+        let reread = budget.read_bodies(&client, &reread, true).await.unwrap();
+        assert!(matches!(
+            reread.as_slice(),
+            [
+                Ok(_),
+                Err(Error::Source(infinidysk_nntp::Error::Repair(
+                    "stored article is missing or corrupt"
+                ))),
+            ]
+        ));
     }
 }

@@ -1430,6 +1430,7 @@ fn classify(error: repair::Error) -> anyhow::Error {
         repair::Error::Archive(_) => Blocked::Storage.into(),
         repair::Error::Source(_)
         | repair::Error::Changed(_)
+        | repair::Error::Lost(_)
         | repair::Error::Worker(_)
         | repair::Error::Cancelled => anyhow::Error::new(error),
         error => unavailable(error.to_string()).into(),
