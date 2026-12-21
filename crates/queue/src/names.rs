@@ -266,7 +266,7 @@ fn stem(file_name: &str) -> &str {
 }
 
 /// Braces delimit a password even when it contains a separator. For an unbounded
-/// password, a slash delimits a legacy directory. WebDAV permits literal backslashes.
+/// password, a slash delimits a legacy directory. `WebDAV` permits literal backslashes.
 fn split_password(base: &str) -> (&str, Option<&str>) {
     let base = match base.len().checked_sub(4) {
         Some(cut)
@@ -278,12 +278,12 @@ fn split_password(base: &str) -> (&str, Option<&str>) {
         }
         _ => base,
     };
-    // Skip closed markers in parent directories, keeping any literal
-    // opening braces inside the password itself.
+    // A closed marker anywhere in a directory component belongs to that
+    // directory. Keep separators inside the final password intact.
     let start = base
-        .rfind("}}/")
-        .max(base.rfind("}}\\"))
-        .map_or(0, |i| i + 3);
+        .rsplit_once(['/', '\\'])
+        .and_then(|(parent, _)| parent.rfind("}}"))
+        .map_or(0, |at| at + 2);
     let found = match base[start..].find("{{").map(|i| i + start) {
         Some(at) if base.ends_with("}}") && base.len() >= at + 4 => {
             Some((at, &base[at + 2..base.len() - 2]))
@@ -350,7 +350,7 @@ mod tests {
         assert_eq!(job_name("a.b - Password=s3cret.nzb"), "a.b");
         assert_eq!(password("a.b - Password=s3cret.nzb"), Some("s3cret"));
         assert_eq!(password("a.b{{}}.nzb"), None);
-        let path = r"dir{{tag}}\batch{{placeholder-password}}.nzb";
+        let path = r"dir{{tag}} suffix\batch{{placeholder-password}}.nzb";
         assert_eq!(report_name(path), "batch");
         assert_eq!(password(path), Some("placeholder-password"));
         assert_eq!(job_name("dir password=placeholder-dir/batch.nzb"), "batch");

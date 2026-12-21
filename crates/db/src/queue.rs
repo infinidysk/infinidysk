@@ -205,6 +205,18 @@ impl Db {
             .collect())
     }
 
+    /// A job parked for repair can hold an inner NZB in place of its submission.
+    /// The queue keeps the submission hash, but the replacement blob does not.
+    pub async fn jobs_without_original_nzb(&self) -> Result<Vec<JobId>, Error> {
+        let ids: Vec<Uuid> = on!(self, pool => sqlx::query_scalar(
+            "SELECT q.id FROM queue q WHERE NOT EXISTS \
+             (SELECT 1 FROM blobs b WHERE b.id = q.nzb_blob AND b.content_hash = q.content_hash)",
+        )
+        .fetch_all(pool)
+        .await?);
+        Ok(ids.into_iter().map(JobId).collect())
+    }
+
     pub async fn set_content_hash(&self, id: JobId, hash: &str) -> Result<(), Error> {
         on!(self, pool => {
             sqlx::query("UPDATE queue SET content_hash = $2 WHERE id = $1")

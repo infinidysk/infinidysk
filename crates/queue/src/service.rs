@@ -2,7 +2,7 @@
 //! `/content/<category>/<job>`.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -156,6 +156,8 @@ pub struct Queue {
     /// An inspection is running; one at a time.
     inspecting: AtomicBool,
     observer: Option<ImportObserver>,
+    /// Fixed at startup. An older promotion may already have lost its password markers.
+    unverified_names: OnceLock<HashSet<JobId>>,
     metadata_sink: OnceLock<MetadataSink>,
 }
 
@@ -406,6 +408,7 @@ impl Queue {
             par2: AtomicBool::new(false),
             inspecting: AtomicBool::new(false),
             observer: None,
+            unverified_names: OnceLock::new(),
             metadata_sink: OnceLock::new(),
         }
     }
@@ -425,11 +428,18 @@ impl Queue {
 
     fn observe(&self, history: &HistoryEntry, result: Result<usize, &'static str>) {
         if let Some(observer) = &self.observer {
-            // Legacy job names can contain password fragments. The filename
-            // still has the original markers, or was cleaned for an inner NZB.
+            let name = if self
+                .unverified_names
+                .get()
+                .is_some_and(|ids| ids.contains(&history.id))
+            {
+                "Unnamed NZB".to_owned()
+            } else {
+                names::report_name(&history.file_name)
+            };
             observer(ImportReport {
                 id: history.id,
-                name: &names::report_name(&history.file_name),
+                name: &name,
                 category: &history.category,
                 total_bytes: history.total_bytes,
                 result,
@@ -520,6 +530,10 @@ impl Queue {
             .iter()
             .any(|(k, v)| k == PAUSED_KEY && v == "true");
         self.paused.store(paused, Ordering::Relaxed);
+        if self.observer.is_some() {
+            let ids = self.db.jobs_without_original_nzb().await?;
+            let _ = self.unverified_names.set(ids.into_iter().collect());
+        }
         for (id, nzb_blob) in self.db.unhashed_jobs().await? {
             let hash = match self.db.blob(nzb_blob).await? {
                 Some(raw) => {

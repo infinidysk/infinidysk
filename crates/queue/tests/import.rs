@@ -3193,6 +3193,7 @@ async fn repair_of_a_damaged_inner_nzb_keeps_the_inner_source_and_password() {
         .await
         .unwrap();
     let original = db.queue().await.unwrap()[0].nzb_blob;
+    assert_eq!(db.jobs_without_original_nzb().await.unwrap(), []);
     assert!(queue.process_next().await);
     let pending = db.queue().await.unwrap();
     assert_eq!(pending.len(), 1, "damaged inner content waits for repair");
@@ -3214,6 +3215,18 @@ async fn repair_of_a_damaged_inner_nzb_keeps_the_inner_source_and_password() {
         !queue.process_next().await,
         "parked work waits for its retry time"
     );
+
+    // On restart the wrapper is gone. Its original name cannot be verified.
+    db.cancel_par2(repair.id, infinidysk_db::now_ms())
+        .await
+        .unwrap();
+    let (queue, seen) = observed(queue);
+    queue.restore().await.unwrap();
+    assert!(queue.process_next().await);
+    let reports = seen.lock().unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].0, id);
+    assert_eq!(reports[0].1, "Unnamed NZB");
 }
 
 #[tokio::test]
