@@ -160,7 +160,8 @@ fn slack_escapes_control_characters() {
     assert_eq!(
         body_json(&request),
         json!({
-            "text": ":warning: *Repair &lt;done&gt; &amp; \"ok\"*\nLine one\nLine two",
+            "text": ":warning: Repair &lt;done&gt; &amp; \"ok\"\nLine one\nLine two",
+            "mrkdwn": false,
             "unfurl_links": false,
             "unfurl_media": false,
         })

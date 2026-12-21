@@ -502,13 +502,8 @@ pub async fn serve_with_primary(
     notifications.configure(&settings.notification_destinations);
     let queue_events = Arc::clone(&notifications);
     let queue = Arc::new(
-        Queue::new(db.clone(), Arc::clone(&client)).with_import_observer(move |job, status| {
-            let event = match status {
-                infinidysk_db::JobStatus::Failed => config::NotificationEvent::ImportFailed,
-                infinidysk_db::JobStatus::Completed => config::NotificationEvent::ImportCompleted,
-            };
-            queue_events.emit(event, job.0);
-        }),
+        Queue::new(db.clone(), Arc::clone(&client))
+            .with_import_observer(move |job| queue_events.emit_import(job)),
     );
     queue.restore().await.context("loading the queue pause")?;
     queue.set_concurrency(settings.queue.concurrency.into());
@@ -561,6 +556,7 @@ pub async fn serve_with_primary(
     );
     let categories = Arc::clone(&discovery);
     let health_events = Arc::clone(&notifications);
+    let health_queue = Arc::clone(&queue);
     let health = Health::new(db.clone(), Arc::clone(&client), arr_rx, health_rx)
         .context("setting up health checks")?
         .with_action_observer(move |item, actionable| {
@@ -569,7 +565,7 @@ pub async fn serve_with_primary(
             } else {
                 config::NotificationEvent::HealthRecovered
             };
-            health_events.emit(event, item.0);
+            health_events.emit_file(event, item.id.0, health_queue.file_report_name(item));
         })
         .with_category_owner(move |arr, folder| categories.owns_folder(arr, folder));
     let (health, busy) = gate_health(health, &queue, &vfs, analyzes, boot);

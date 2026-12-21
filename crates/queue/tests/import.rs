@@ -11,6 +11,7 @@ use infinidysk_core::{FileMeta, ItemId, blob, media};
 use infinidysk_db::{Db, Handoff, JobStatus};
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_queue::import::{self, Inspection};
+use infinidysk_queue::service::SubmissionName;
 use infinidysk_queue::{HandoffJob, HandoffWriter, Queue, Submission, Written};
 use infinidysk_stream::Fault;
 use infinidysk_testkit::{Article, LoopbackServer, placed, post};
@@ -2172,6 +2173,30 @@ async fn offset_verification_keeps_a_swap_while_replacing_a_short_copy() {
 }
 
 #[tokio::test]
+async fn copies_of_a_segment_that_disagree_fail_the_import_in_either_order() {
+    let (data, parts) = distinct_parts(1025, 5);
+    let mut changed = data.clone();
+    changed[1001] ^= 1;
+    // Both copies of the second part have a valid CRC and claim the same range.
+    let extra = post("extra", "Clip.mkv", &changed, 1000)[1].clone();
+    for (at, verify) in [(1, false), (2, false), (1, true), (2, true)] {
+        let mut listed = parts.clone();
+        listed.insert(at, extra.clone());
+        let xml = nzb(&[("Clip.mkv", &listed, 6000, 1000)]);
+        let (_server, queue) = setup(listed).await;
+        queue.update_rules(|rules| rules.verify_article_offsets = verify);
+        let history = run(&queue, queue.db(), &xml).await;
+        assert_eq!(history.status, JobStatus::Failed, "{at} {verify}");
+        assert_eq!(
+            history.fail_message.as_deref(),
+            Some("Clip.mkv: the NZB lists copies of a segment that disagree"),
+            "{at} {verify}"
+        );
+        assert_eq!(queue.db().children(ItemId::CONTENT).await.unwrap(), []);
+    }
+}
+
+#[tokio::test]
 async fn a_metadata_read_can_disprove_a_uniform_layout() {
     // The prefix prompts a PAR2 probe, but contains no valid packet.
     let mut data = vec![0; 5000];
@@ -3214,6 +3239,56 @@ async fn repair_of_a_damaged_inner_nzb_keeps_the_inner_source_and_password() {
         !queue.process_next().await,
         "parked work waits for its retry time"
     );
+
+    // On restart the wrapper is gone. Its original name cannot be verified.
+    db.cancel_par2(repair.id, infinidysk_db::now_ms())
+        .await
+        .unwrap();
+    let (queue, seen) = observed(queue);
+    queue.restore().await.unwrap();
+    assert!(queue.process_next().await);
+    let reports = seen.lock().unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].0, id);
+    assert_eq!(reports[0].1, "Unnamed NZB");
+}
+
+#[tokio::test]
+async fn an_ambiguous_inner_header_keeps_the_wrapper_for_sab_retry() {
+    let archive = fixture("archive/tests/fixtures/aes-4hp.rar");
+    let mut articles = post("ambiguous-inner", "pack.rar", &archive, 1000);
+    let release = String::from_utf8(nzb(&[("pack.rar", &articles, archive.len(), 1000)]))
+        .unwrap()
+        .replacen(
+            "<nzb>",
+            "<nzb><head><meta type=\"password\">placeholder-wrong</meta></head>",
+            1,
+        );
+    let outer = wrap("ambiguous-wrapper", release.as_bytes(), &mut articles);
+    let (_server, queue) = setup(articles).await;
+    queue.enable_par2();
+    let db = queue.db();
+
+    let first = run(&queue, db, &outer).await;
+    assert!(db.par2_jobs().await.unwrap().is_empty());
+    let id = queue.retry(first.id).await.unwrap();
+    let queued = db.queue().await.unwrap()[0].nzb_blob;
+    let queued = db.blob(queued).await.unwrap().unwrap();
+    assert_eq!(blob::decode_nzb(&queued).unwrap(), outer);
+    assert!(queue.process_next().await);
+    let retried = db.history_entry(id).await.unwrap().unwrap();
+
+    for history in [first, retried] {
+        assert_eq!(history.status, JobStatus::Failed);
+        assert_eq!(
+            history.fail_message.as_deref(),
+            Some("pack.rar: wrong archive password, or the encrypted header is damaged.")
+        );
+        let stored = db.blob(history.nzb_blob.unwrap()).await.unwrap().unwrap();
+        assert_eq!(blob::decode_nzb(&stored).unwrap(), outer);
+    }
+    assert!(db.par2_jobs().await.unwrap().is_empty());
+    assert_eq!(db.children(ItemId::CONTENT).await.unwrap(), []);
 }
 
 #[tokio::test]
@@ -3374,6 +3449,7 @@ async fn a_retried_inner_nzb_opens_with_its_own_password() {
     let mut articles = packed;
     let outer = wrap("n", release.as_bytes(), &mut articles);
     let (_server, queue) = setup(articles).await;
+    let (queue, seen) = observed(queue);
     let db = queue.db().clone();
     for file_name in ["job{{wrong}}.nzb", "job{{2024}} - password=wrong.nzb"] {
         let job = Submission {
@@ -3394,6 +3470,7 @@ async fn a_retried_inner_nzb_opens_with_its_own_password() {
         );
         db.delete_item(history.download_dir.unwrap()).await.unwrap();
 
+        assert_eq!(seen.lock().unwrap().last().unwrap().1, "job");
         let id = queue.retry(id).await.unwrap();
         assert!(queue.process_next().await);
         let history = db.history_entry(id).await.unwrap().unwrap();
@@ -3403,6 +3480,7 @@ async fn a_retried_inner_nzb_opens_with_its_own_password() {
             "{file_name} retried: {:?}",
             history.fail_message
         );
+        assert_eq!(seen.lock().unwrap().last().unwrap().1, "Unnamed NZB");
         db.delete_item(history.download_dir.unwrap()).await.unwrap();
     }
 }
@@ -5307,14 +5385,18 @@ async fn inner_nzb_wrapper_ignores_disguised_par2() {
     );
 }
 
-type Results = Arc<Mutex<Vec<(infinidysk_core::JobId, JobStatus)>>>;
+type Results = Arc<Mutex<Vec<(infinidysk_core::JobId, String, Result<usize, &'static str>)>>>;
 
 /// A queue whose import observer records every call, in order.
 fn observed(queue: Queue) -> (Queue, Results) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let queue = queue.with_import_observer({
         let seen = Arc::clone(&seen);
-        move |job, status| seen.lock().unwrap().push((job, status))
+        move |job| {
+            seen.lock()
+                .unwrap()
+                .push((job.id, job.name.to_owned(), job.result));
+        }
     });
     (queue, seen)
 }
@@ -5338,15 +5420,19 @@ async fn the_import_observer_hears_each_committed_result_once() {
         post_processing: 0,
     };
 
-    let Err(infinidysk_queue::service::Error::Invalid { job: refused, .. }) =
-        queue.enqueue(&submit("broken.nzb"), b"not an nzb").await
+    let Err(infinidysk_queue::service::Error::Invalid { job: refused, .. }) = queue
+        .enqueue(&submit("broken{{placeholder-password}}.nzb"), b"not an nzb")
+        .await
     else {
         panic!("an invalid NZB is refused");
     };
     let id = queue.enqueue(&submit("good.nzb"), &good_xml).await.unwrap();
     let again = queue.enqueue(&submit("good.nzb"), &good_xml).await.unwrap();
     assert_eq!(again, id, "the duplicate returns the queued job");
-    assert_eq!(*seen.lock().unwrap(), [(refused, JobStatus::Failed)]);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [(refused, "broken".into(), Err("The NZB could not be read."))]
+    );
 
     assert!(queue.process_next().await);
     let failing = queue
@@ -5359,9 +5445,13 @@ async fn the_import_observer_hears_each_committed_result_once() {
     assert_eq!(
         *seen.lock().unwrap(),
         [
-            (refused, JobStatus::Failed),
-            (id, JobStatus::Completed),
-            (failing, JobStatus::Failed),
+            (refused, "broken".into(), Err("The NZB could not be read.")),
+            (id, "good".into(), Ok(1)),
+            (
+                failing,
+                "compressed".into(),
+                Err("The archive format cannot be streamed.")
+            ),
         ]
     );
     let db = queue.db();
@@ -5373,6 +5463,42 @@ async fn the_import_observer_hears_each_committed_result_once() {
         db.history_entry(failing).await.unwrap().unwrap().status,
         JobStatus::Failed
     );
+
+    // Deobfuscation copies the job name to the video. The same basename
+    // can come from a verified submission or from part of a password.
+    let first = db
+        .item_by_path("/content/tv/good/good.mkv")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(queue.file_report_name(&first), "good.mkv");
+    queue
+        .enqueue(
+            &submit(r"job Password=placeholder-prefix\good.nzb"),
+            &good_xml,
+        )
+        .await
+        .unwrap();
+    assert!(queue.process_next().await);
+    let second = db
+        .item_by_path("/content/tv/good (2)/good.mkv")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(seen.lock().unwrap().last().unwrap().1, "Unnamed NZB");
+    assert_eq!(queue.file_report_name(&second), "Unnamed file");
+    assert_eq!(queue.file_report_name(&first), "good.mkv");
+
+    // A decoded WebDAV separator can leave the marker in the category.
+    let mut split = submit("part.nzb");
+    split.category = "job Password=placeholder-prefix";
+    let refused = queue
+        .refuse(&split, 0, "unavailable".into(), SubmissionName::Original)
+        .await
+        .unwrap();
+    let report = seen.lock().unwrap().pop().unwrap();
+    assert_eq!(report.0, refused);
+    assert_eq!(report.1, "Unnamed NZB");
 }
 
 #[tokio::test(flavor = "multi_thread")]

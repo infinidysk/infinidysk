@@ -10,6 +10,8 @@ use std::io::Read as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 
+use infinidysk_core::format_decimal_bytes;
+
 use super::appendstore::{StoreIndex, read_value_from};
 use super::apply::{Candidate, Manifest};
 use super::codec::{self, DecodeError};
@@ -1005,29 +1007,6 @@ fn split_two(rest: Option<&str>) -> Option<(&str, &str)> {
     Some((folder, file))
 }
 
-/// Formats decimal byte sizes (KB = 10^3, MB = 10^6, GB = 10^9, TB = 10^12).
-fn format_decimal_bytes(bytes: u64) -> String {
-    const KB: u64 = 1_000;
-    const MB: u64 = 1_000_000;
-    const GB: u64 = 1_000_000_000;
-    const TB: u64 = 1_000_000_000_000;
-
-    let (unit, label) = if bytes >= TB {
-        (TB, "TB")
-    } else if bytes >= GB {
-        (GB, "GB")
-    } else if bytes >= MB {
-        (MB, "MB")
-    } else if bytes >= KB {
-        (KB, "KB")
-    } else {
-        return format!("{bytes} B");
-    };
-    let whole = bytes / unit;
-    let tenths = (bytes % unit) / (unit / 10);
-    format!("{whole}.{tenths} {label}")
-}
-
 impl fmt::Display for Survey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "Decypharr install")?;
@@ -1248,15 +1227,6 @@ impl fmt::Display for Survey {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn decimal_byte_formatting_uses_base_10_units() {
-        assert_eq!(format_decimal_bytes(999), "999 B");
-        assert_eq!(format_decimal_bytes(1_500), "1.5 KB");
-        assert_eq!(format_decimal_bytes(2_500_000), "2.5 MB");
-        assert_eq!(format_decimal_bytes(1_200_000_000), "1.2 GB");
-        assert_eq!(format_decimal_bytes(3_400_000_000_000), "3.4 TB");
-    }
 
     #[test]
     fn safe_component_allows_backslash_and_rejects_traversal() {

@@ -1,14 +1,18 @@
 //! Each destination worker makes one attempt at a time, so the destination limit bounds
 //! concurrent requests. A stalled endpoint never blocks another destination.
+use std::fmt::Write as _;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
+use infinidysk_core::format_decimal_bytes;
+use infinidysk_queue::{names, service::ImportReport};
+use serde::Serialize;
 use serde_json::json;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::adapters::{Destination, Message, Outcome, Severity};
+use super::adapters::{Destination, Message, Outcome, Severity, clip};
 use super::transport::Transport;
 use crate::config::{NotificationDestination, NotificationEvent};
 
@@ -55,7 +59,9 @@ impl Delivery {
         } else {
             None
         };
-        Ok(self.attempt(destination, &Notice::new(None, 1)).await)
+        Ok(self
+            .attempt(destination, &Notice::new(None, &Summary::new(1)))
+            .await)
     }
 
     pub(super) async fn acquire_slot(&self, service: &Destination) -> Option<SemaphorePermit<'_>> {
@@ -112,8 +118,206 @@ pub(super) fn outcome(
     }
 }
 
-/// A retry keeps the same id, signed timestamp and bytes. No paths, names or diagnostic
-/// strings cross this boundary, even in the machine-readable webhook.
+// Leave space for the count and overflow line on Pushover (1024 bytes).
+const SHOWN: usize = 3;
+const LINE_BYTES: usize = 300;
+
+#[derive(Clone)]
+pub(super) enum Detail {
+    Import(Import),
+    File(String),
+    Provider(String),
+}
+
+impl Detail {
+    pub(super) fn file(name: &str) -> Self {
+        // This is a stored POSIX basename. Duplicate suffixes can extend
+        // a queue name, and migrated files can have literal backslashes.
+        let name = if name.is_empty()
+            || name.len() > 255
+            || name.contains('/')
+            || name.starts_with('\\')
+            || name.contains(":\\")
+            || names::has_password_marker(name)
+        {
+            "Unnamed file".into()
+        } else {
+            name.replace(char::is_control, " ")
+        };
+        Self::File(name)
+    }
+
+    pub(super) fn provider(name: &str) -> Self {
+        // Display names can contain punctuation such as "Primary / EU".
+        // Don't forward a connection URL or pasted user:password@host.
+        let name = if name.len() > 255
+            || name.trim().is_empty()
+            || name.trim_start().starts_with(['/', '\\'])
+            || name.contains("://")
+            || (name.contains(':') && name.contains('@'))
+            || names::has_password_marker(name)
+        {
+            "A provider".into()
+        } else {
+            name.trim().replace(char::is_control, " ")
+        };
+        Self::Provider(name)
+    }
+}
+
+/// Only these fields may leave the server. Keep raw NZB names and errors in History.
+#[derive(Clone, Serialize)]
+pub(super) struct Import {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    category: Option<String>,
+    total_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+}
+
+/// Skip unexpected legacy paths and names that still carry a password marker.
+fn label(value: &str) -> Option<String> {
+    if value.len() > names::MAX_NAME
+        || value.contains(['/', '\\'])
+        || names::has_password_marker(value)
+    {
+        return None;
+    }
+    names::sanitize(value)
+}
+
+impl From<ImportReport<'_>> for Import {
+    fn from(job: ImportReport<'_>) -> Self {
+        Self {
+            name: label(job.name).unwrap_or_else(|| "Unnamed NZB".into()),
+            category: label(job.category),
+            total_bytes: job.total_bytes,
+            files: job.result.ok(),
+            reason: job.result.err(),
+        }
+    }
+}
+
+impl Import {
+    fn details(&self, budget: usize) -> String {
+        let mut details = Vec::new();
+        if self.total_bytes > 0 {
+            details.push(format_decimal_bytes(self.total_bytes));
+        }
+        if let Some(files) = self.files {
+            details.push(file_count(files));
+        }
+        if let Some(reason) = self.reason {
+            details.push(reason.to_owned());
+        }
+        if let Some(category) = &self.category {
+            // Keep the start of the category visible even with a long failure reason.
+            let reserved = details.iter().map(|s| s.len() + " · ".len()).sum();
+            details.insert(
+                0,
+                clip(category, budget.saturating_sub(reserved).max(24)).into_owned(),
+            );
+        }
+        details.join(" · ")
+    }
+
+    fn line(&self) -> String {
+        let budget = LINE_BYTES - " — ".len();
+        let detail = self.details(budget.saturating_sub(self.name.len()));
+        let name = clip(&self.name, budget.saturating_sub(detail.len()));
+        format!("{name} — {detail}")
+    }
+}
+
+fn file_count(files: usize) -> String {
+    let unit = if files == 1 { "file" } else { "files" };
+    format!("{files} {unit}")
+}
+
+#[derive(Default, Serialize)]
+pub(super) struct Summary {
+    pub count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    imports: Vec<Import>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    files: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
+}
+
+impl Summary {
+    pub(super) fn new(count: usize) -> Self {
+        Self {
+            count,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn add(&mut self, detail: Detail) {
+        self.count += 1;
+        match detail {
+            Detail::Import(import) => self.imports.push(import),
+            Detail::File(name) => self.files.push(name),
+            Detail::Provider(name) => self.provider = Some(name),
+        }
+    }
+
+    fn listed(&self, mut body: String, lines: impl Iterator<Item = impl AsRef<str>>) -> String {
+        for line in lines.take(SHOWN) {
+            let _ = write!(body, "\n• {}", clip(line.as_ref(), LINE_BYTES));
+        }
+        if self.count > SHOWN {
+            let _ = write!(body, "\n… and {} more", self.count - SHOWN);
+        }
+        body
+    }
+
+    fn health_body(&self, needed: bool) -> String {
+        if let [name] = self.files.as_slice() {
+            return if needed {
+                format!("{name}\nOpen Health for details.")
+            } else {
+                format!("{name}\nThis file passed its health check.")
+            };
+        }
+        let heading = if needed {
+            format!(
+                "{} files need attention. Open Health for details.",
+                self.count
+            )
+        } else {
+            format!("{} files passed their health checks.", self.count)
+        };
+        self.listed(heading, self.files.iter())
+    }
+
+    fn import_body(&self, completed: bool) -> String {
+        if self.imports.is_empty() {
+            return "Open History for details.".into();
+        }
+        if let [job] = self.imports.as_slice() {
+            let mut body = job.name.clone();
+            let details = job.details(LINE_BYTES);
+            if !details.is_empty() {
+                let _ = write!(body, "\n{details}");
+            }
+            return body;
+        }
+        let body = if completed {
+            let files = self.imports.iter().filter_map(|job| job.files).sum();
+            format!("{} imported from {} NZBs.", file_count(files), self.count)
+        } else {
+            format!("{} imports failed.", self.count)
+        };
+        self.listed(body, self.imports.iter().map(Import::line))
+    }
+}
+
+/// A retry keeps the same id, signed timestamp and bytes. Paths and diagnostic
+/// strings never cross this boundary, even in the machine-readable webhook.
 pub(super) struct Notice {
     title: &'static str,
     body: String,
@@ -124,54 +328,36 @@ pub(super) struct Notice {
 }
 
 impl Notice {
-    pub(super) fn new(event: Option<NotificationEvent>, count: usize) -> Self {
+    pub(super) fn new(event: Option<NotificationEvent>, summary: &Summary) -> Self {
         use NotificationEvent as E;
+        let provider = summary.provider.as_deref().unwrap_or("A provider");
         let (title, body, severity) = match event {
-            Some(E::ImportFailed) => (
-                "Import failed",
-                if count == 1 {
-                    "An import failed. Open History for details.".into()
-                } else {
-                    format!("{count} imports failed. Open History for details.")
-                },
-                Severity::Error,
-            ),
+            Some(E::ImportFailed) => ("Import failed", summary.import_body(false), Severity::Error),
             Some(E::ImportCompleted) => (
                 "Import completed",
-                if count == 1 {
-                    "An import finished. Open History for details.".into()
-                } else {
-                    format!("{count} imports finished. Open History for details.")
-                },
+                summary.import_body(true),
                 Severity::Success,
             ),
             Some(E::ActionNeeded) => (
                 "Manual intervention required",
-                if count == 1 {
-                    "A file needs attention. Open Health for details.".into()
-                } else {
-                    format!("{count} files need attention. Open Health for details.")
-                },
+                summary.health_body(true),
                 Severity::Warning,
             ),
             Some(E::HealthRecovered) => (
                 "File recovered",
-                if count == 1 {
-                    "A file that needed attention passed its health check.".into()
-                } else {
-                    format!("{count} files that needed attention passed their health checks.")
-                },
+                summary.health_body(false),
                 Severity::Success,
             ),
             Some(E::ProviderUnavailable) => (
                 "Provider unavailable",
-                "A provider has been unavailable for five minutes. Open Providers for details."
-                    .into(),
+                format!(
+                    "{provider} has been unavailable for five minutes. Open Providers for details."
+                ),
                 Severity::Error,
             ),
             Some(E::ProviderRecovered) => (
                 "Provider recovered",
-                "A provider is available again.".into(),
+                format!("{provider} is available again."),
                 Severity::Success,
             ),
             None => (
@@ -185,7 +371,7 @@ impl Notice {
         let name = event.map_or_else(|| json!("notification.test"), |kind| json!(kind));
         let json = json!({
             "version": 1, "id": id, "timestamp": timestamp, "event": name,
-            "title": title, "message": body, "severity": severity, "data": {"count": count}
+            "title": title, "message": body, "severity": severity, "data": summary
         })
         .to_string()
         .into_bytes();
@@ -224,6 +410,70 @@ mod tests {
             token: "a".repeat(30),
             user_key: "u".repeat(30),
         }
+    }
+
+    #[test]
+    fn grouped_imports_keep_the_size_and_count_when_the_category_is_long() {
+        let name = "a".repeat(names::MAX_NAME);
+        let category = "é".repeat(names::MAX_NAME / 2);
+        let job = Import::from(ImportReport {
+            id: infinidysk_core::JobId::new(),
+            name: &name,
+            category: &category,
+            total_bytes: 1_200_000_000,
+            result: Ok(12),
+        });
+        let line = job.line();
+        assert!(line.len() <= LINE_BYTES);
+        assert!(line.starts_with(&name));
+        assert!(line.ends_with("… · 1.2 GB · 12 files"));
+        assert_eq!(job.category.as_ref(), Some(&category));
+    }
+
+    #[test]
+    fn file_paths_and_provider_credentials_stay_out_of_chat_and_webhooks() {
+        assert!(label("placeholder-password}}").is_none());
+        let mut files = Summary::default();
+        files.add(Detail::file("/folder/file.mkv"));
+        let file = Notice::new(Some(NotificationEvent::ActionNeeded), &files);
+        assert_eq!(file.body, "Unnamed file\nOpen Health for details.");
+        assert_eq!(json!(files)["files"], json!(["Unnamed file"]));
+
+        for name in [
+            "placeholder-user:placeholder-password@example.com",
+            "Primary PASSWORD=placeholder-password",
+        ] {
+            let mut providers = Summary::default();
+            providers.add(Detail::provider(name));
+            let provider = Notice::new(Some(NotificationEvent::ProviderRecovered), &providers);
+            assert_eq!(provider.body, "A provider is available again.");
+            assert_eq!(json!(providers)["provider"], "A provider");
+        }
+    }
+
+    #[test]
+    fn discord_shows_literal_import_names_and_file_counts() {
+        let discord = Destination::Discord {
+            url: "https://discord.com/api/webhooks/1/placeholder-token".into(),
+        };
+        let mut summary = Summary::default();
+        summary.add(Detail::Import(Import::from(ImportReport {
+            id: infinidysk_core::JobId::new(),
+            name: "job__01__ @everyone",
+            category: "tv",
+            total_bytes: 1_200_000_000,
+            result: Ok(1),
+        })));
+        let notice = Notice::new(Some(NotificationEvent::ImportCompleted), &summary);
+        let request = discord.prepare(&notice.message()).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(body["embeds"][0]["title"], "Import completed");
+        assert_eq!(
+            body["embeds"][0]["description"],
+            "job\\_\\_01\\_\\_ @everyone\ntv · 1.2 GB · 1 file"
+        );
+        assert_eq!(json!(summary)["imports"][0]["name"], "job__01__ @everyone");
     }
 
     #[tokio::test]
