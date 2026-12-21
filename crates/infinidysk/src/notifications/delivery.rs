@@ -120,6 +120,7 @@ pub(super) fn outcome(
 
 // Leave space for the count and overflow line on Pushover (1024 bytes).
 const SHOWN: usize = 3;
+const LINE_BYTES: usize = 300;
 
 #[derive(Clone)]
 pub(super) enum Detail {
@@ -189,18 +190,33 @@ impl From<ImportReport<'_>> for Import {
 }
 
 impl Import {
-    fn details(&self) -> String {
+    fn details(&self, budget: usize) -> String {
         let mut details = Vec::new();
-        if let Some(category) = &self.category {
-            details.push(category.clone());
-        }
         if self.total_bytes > 0 {
             details.push(format_decimal_bytes(self.total_bytes));
         }
         if let Some(files) = self.files {
             details.push(file_count(files));
         }
+        if let Some(category) = &self.category {
+            let reserved = details.iter().map(|s| s.len() + " · ".len()).sum();
+            details.insert(
+                0,
+                clip(category, budget.saturating_sub(reserved)).into_owned(),
+            );
+        }
         details.join(" · ")
+    }
+
+    fn line(&self) -> String {
+        // Even a maximum-length name leaves room for the size and file count.
+        let budget = LINE_BYTES - " — ".len();
+        let detail = self.reason.map_or_else(
+            || self.details(budget.saturating_sub(self.name.len())),
+            str::to_owned,
+        );
+        let name = clip(&self.name, budget.saturating_sub(detail.len()));
+        format!("{name} — {detail}")
     }
 }
 
@@ -239,7 +255,7 @@ impl Summary {
 
     fn listed(&self, mut body: String, lines: impl Iterator<Item = impl AsRef<str>>) -> String {
         for line in lines.take(SHOWN) {
-            let _ = write!(body, "\n• {}", clip(line.as_ref(), 300));
+            let _ = write!(body, "\n• {}", clip(line.as_ref(), LINE_BYTES));
         }
         if self.count > SHOWN {
             let _ = write!(body, "\n… and {} more", self.count - SHOWN);
@@ -272,7 +288,7 @@ impl Summary {
         }
         if let [job] = self.imports.as_slice() {
             let mut body = job.name.clone();
-            let details = job.details();
+            let details = job.details(LINE_BYTES);
             if !details.is_empty() {
                 let _ = write!(body, "\n{details}");
             }
@@ -287,13 +303,7 @@ impl Summary {
         } else {
             format!("{} imports failed.", self.count)
         };
-        self.listed(
-            body,
-            self.imports.iter().map(|job| {
-                let detail = job.reason.map_or_else(|| job.details(), str::to_owned);
-                format!("{} — {detail}", job.name)
-            }),
-        )
+        self.listed(body, self.imports.iter().map(Import::line))
     }
 }
 
@@ -391,6 +401,24 @@ mod tests {
             token: "a".repeat(30),
             user_key: "u".repeat(30),
         }
+    }
+
+    #[test]
+    fn grouped_imports_keep_the_size_and_count_when_the_category_is_long() {
+        let name = "a".repeat(names::MAX_NAME);
+        let category = "é".repeat(names::MAX_NAME / 2);
+        let job = Import::from(ImportReport {
+            id: infinidysk_core::JobId::new(),
+            name: &name,
+            category: &category,
+            total_bytes: 1_200_000_000,
+            result: Ok(12),
+        });
+        let line = job.line();
+        assert!(line.len() <= LINE_BYTES);
+        assert!(line.starts_with(&name));
+        assert!(line.ends_with("… · 1.2 GB · 12 files"));
+        assert_eq!(job.category.as_ref(), Some(&category));
     }
 
     #[test]
