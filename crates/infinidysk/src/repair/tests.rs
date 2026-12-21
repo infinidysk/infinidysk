@@ -96,7 +96,15 @@ async fn missing_claim_coverage_rolls_back_metadata_and_articles() {
             std::slice::from_ref(&fixture.patch),
             vec![(fixture.source.clone(), b"changed".to_vec())],
             Vec::new(),
-            Some(job.claim()),
+            Some(infinidysk_db::repair_jobs::Settlement {
+                claim: job.claim(),
+                reason: "",
+                verified: 0,
+                transferred: 0,
+                stored: 0,
+                completed_requests: 0,
+                missing_requests: 0,
+            }),
         )
         .await
         .unwrap();
@@ -444,7 +452,7 @@ async fn durable_worker_recovers_a_missing_article_and_upgrades_existing_proofs(
         .unwrap_err();
     assert!(error.to_string().contains("memory"), "{error}");
     assert_eq!(f.db.article_repairs(&missing_article).await.unwrap(), []);
-    let (state, reason, retry, outcome) = settle(
+    let (state, ..) = settle(
         repairs
             .perform(
                 &client,
@@ -458,18 +466,19 @@ async fn durable_worker_recovers_a_missing_article_and_upgrades_existing_proofs(
             .unwrap(),
     );
     assert_eq!(state, 3);
-    f.db.finish_par2(
-        repair_job.claim(),
-        state,
-        &reason,
-        0,
-        0,
-        infinidysk_db::now_ms(),
-        retry,
-        outcome,
-    )
-    .await
-    .unwrap();
+    // The worker saved its own result with the patch; nothing else completes this claim.
+    let saved =
+        f.db.par2_result(Owner::Queue(importing), false)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(saved.claim(), repair_job.claim());
+    // Rebuilding 21000..28000 recovers the 4096-byte slices over 20480..28672, which touch
+    // three posted articles of 7000 bytes.
+    assert_eq!((saved.state, saved.stored_bytes), (3, 3 * 7_000));
+    assert!(saved.verified_bytes > 0);
+    assert!(saved.transferred_bytes > 0);
+    assert!(saved.completed_requests > 0);
     assert!(queue.process_next().await);
     let imported = f.db.history_entry(importing).await.unwrap().unwrap();
     assert_eq!(
@@ -494,7 +503,7 @@ async fn durable_worker_recovers_a_missing_article_and_upgrades_existing_proofs(
     f.db.request_par2(Owner::Item(sibling.id), true, infinidysk_db::now_ms() - 1)
         .await
         .unwrap();
-    let (state, reason, retry, outcome) = settle(
+    let (state, ..) = settle(
         repairs
             .perform(
                 &client,
@@ -530,18 +539,14 @@ async fn durable_worker_recovers_a_missing_article_and_upgrades_existing_proofs(
             .as_ref(),
         &data(100_000)[21_000..28_000]
     );
-    f.db.finish_par2(
-        job.claim(),
-        state,
-        &reason,
-        0,
-        0,
-        infinidysk_db::now_ms(),
-        retry,
-        outcome,
-    )
-    .await
-    .unwrap();
+    // The sibling added after the claim needs a fresh pass.
+    let saved =
+        f.db.par2_result(Owner::Item(item.id), false)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(saved.claim(), job.claim());
+    assert_eq!((saved.state, saved.attempts), (4, 0));
     let other_owner =
         f.db.par2_owner(BlobId(repair_job.nzb_blob.unwrap()))
             .await

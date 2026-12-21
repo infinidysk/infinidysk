@@ -7,6 +7,7 @@ use infinidysk_core::{
 use infinidysk_db::{
     Db, Error, Item, QueueEntry,
     repair::{MAX_PATCHES, Owner, Source},
+    repair_jobs::{Claim, Settlement},
 };
 use sqlx::{AssertSqlSafe, Connection as _, PgConnection, PgPool, SqliteConnection};
 
@@ -895,27 +896,43 @@ async fn concurrent_publications_choose_one_immutable_article() {
     }
 }
 
+const fn settlement(claim: Claim) -> Settlement {
+    Settlement {
+        claim,
+        reason: "hash only",
+        verified: 1,
+        transferred: 2,
+        stored: 3,
+        completed_requests: 5,
+        missing_requests: 4,
+    }
+}
+
+fn queue_entry() -> QueueEntry {
+    QueueEntry {
+        id: JobId::new(),
+        created_at: 1,
+        file_name: "input.nzb".into(),
+        job_name: "input".into(),
+        category: String::new(),
+        priority: 0,
+        post_processing: 3,
+        nzb_blob: BlobId::new(),
+        nzb_size: 3,
+        total_bytes: 100,
+        paused: false,
+        retry_at: None,
+        attempts: 0,
+        stuck_count: 0,
+        last_error: None,
+        content_hash: Some("wrapper".into()),
+    }
+}
+
 #[tokio::test]
 async fn queued_sources_publish_before_import_and_stop_when_the_job_disappears() {
     for fixture in fixtures().await {
-        let job = QueueEntry {
-            id: JobId::new(),
-            created_at: 1,
-            file_name: "input.nzb".into(),
-            job_name: "input".into(),
-            category: String::new(),
-            priority: 0,
-            post_processing: 3,
-            nzb_blob: BlobId::new(),
-            nzb_size: 3,
-            total_bytes: 100,
-            paused: false,
-            retry_at: None,
-            attempts: 0,
-            stuck_count: 0,
-            last_error: None,
-            content_hash: Some("wrapper".into()),
-        };
+        let job = queue_entry();
         fixture.db.enqueue(&job, b"nzb").await.unwrap();
         let source = fixture
             .db
@@ -1089,6 +1106,19 @@ async fn commit_failure_rolls_back_every_reference_and_retry_stays_safe() {
                 .await
                 .is_err()
         );
+        let owner = Owner::Item(fixture.file.id);
+        fixture.db.request_par2(owner, false, 0).await.unwrap();
+        let job = fixture.db.claim_par2(1).await.unwrap().unwrap();
+        let result = Some(settlement(job.claim()));
+        assert!(
+            fixture
+                .db
+                .publish_replacements((), &source, &patches, vec![], vec![], result)
+                .await
+                .is_err()
+        );
+        let saved = fixture.db.par2_result(owner, false).await.unwrap().unwrap();
+        assert_eq!((saved.state, saved.transferred_bytes), (1, 0));
         let range = ByteRange { start: 0, end: 100 };
         assert_eq!(
             fixture
@@ -1283,21 +1313,40 @@ async fn sibling_changes_before_or_after_settlement_require_a_new_check() {
                 &patches,
                 batch(stale),
                 vec![],
-                Some(job.claim())
+                Some(settlement(job.claim()))
             )
             .await
             .unwrap()
         );
         assert_eq!(fixture.source().await, original);
         assert_eq!(db.repair_files(None).await.unwrap(), []);
-        db.finish_par2(job.claim(), 2, "", 0, 0, 2, None, 0)
+        // Valid articles alone still publish; the changed sibling defers the claim, keeps
+        // its import waiting and refunds the attempt.
+        let waiting = queue_entry();
+        db.enqueue(&waiting, b"nzb").await.unwrap();
+        let share =
+            "UPDATE queue SET nzb_blob = (SELECT nzb_blob FROM items WHERE name = 'source.bin')";
+        fixture.execute(share, share).await;
+        db.retry_job_after_par2(waiting.id, id, i64::MAX, "waiting for repair")
             .await
             .unwrap();
-        assert_eq!(
-            db.par2_result(owner, false).await.unwrap().unwrap().state,
-            4
-        );
-        let job = db.claim_par2(3).await.unwrap().unwrap();
+        let parked = async || db.queue().await.unwrap()[0].retry_at;
+        let article = [range_patch(10, 20)];
+        // The deferred claim needs a fresh pass, so its replay is no success.
+        for published in [true, false] {
+            let result = Some(settlement(job.claim()));
+            assert_eq!(
+                db.publish_replacements((), &original, &article, vec![], vec![], result)
+                    .await
+                    .unwrap(),
+                published
+            );
+            assert_eq!(db.repair_files(None).await.unwrap(), article);
+            let deferred = db.par2_result(owner, false).await.unwrap().unwrap();
+            assert_eq!((deferred.state, deferred.attempts), (4, 0));
+        }
+        assert_eq!(parked().await, Some(i64::MAX));
+        let job = db.claim_par2(i64::MAX).await.unwrap().unwrap();
         let fresh = db.repair_source(other).await.unwrap().unwrap();
         // A lost commit reply can replay the identical two-file publication.
         for _ in 0..2 {
@@ -1308,7 +1357,7 @@ async fn sibling_changes_before_or_after_settlement_require_a_new_check() {
                     &patches,
                     batch(fresh.clone()),
                     vec![],
-                    Some(job.claim())
+                    Some(settlement(job.claim()))
                 )
                 .await
                 .unwrap()
@@ -1316,13 +1365,11 @@ async fn sibling_changes_before_or_after_settlement_require_a_new_check() {
         }
         assert_eq!(db.blob(meta).await.unwrap().unwrap(), b"second");
         assert_eq!(db.blob(fixture.meta).await.unwrap().unwrap(), b"first");
-        db.finish_par2(job.claim(), 2, "", 0, 0, 4, None, 0)
-            .await
-            .unwrap();
         assert_eq!(
             db.par2_result(owner, false).await.unwrap().unwrap().state,
-            2
+            3
         );
+        assert_eq!(parked().await, None);
         db.update_blob(meta, b"after settlement").await.unwrap();
         assert!(db.par2_result(owner, false).await.unwrap().is_none());
         assert_eq!(db.request_par2(owner, false, 5).await.unwrap(), Some(id));
@@ -2013,6 +2060,207 @@ async fn a_replay_after_an_uncertain_commit_finds_exactly_its_own_publication() 
         assert!(
             !publish(vec![first], b"repaired").await.unwrap(),
             "a later metadata write is not this publication"
+        );
+        fixture.close().await;
+    }
+}
+
+/// The reply is discarded and the process stops before anything else is saved.
+#[tokio::test]
+async fn a_publication_settles_its_claim_even_when_the_reply_is_lost() {
+    for (patched, refreshed) in [(true, false), (false, true), (true, true)] {
+        for mut fixture in fixtures().await {
+            let db = &fixture.db;
+            let waiting = queue_entry();
+            // Articles alone repair a parked import; metadata needs a file.
+            let owner = if refreshed {
+                Owner::Item(fixture.file.id)
+            } else {
+                db.enqueue(&waiting, b"nzb").await.unwrap();
+                Owner::Queue(waiting.id)
+            };
+            let id = db.request_par2(owner, false, 1).await.unwrap().unwrap();
+            if !refreshed {
+                db.retry_job_after_par2(waiting.id, id, i64::MAX, "waiting for repair")
+                    .await
+                    .unwrap();
+            }
+            let started = infinidysk_db::now_ms();
+            let job = db.claim_par2(started).await.unwrap().unwrap();
+            let source = db.repair_source(owner).await.unwrap().unwrap();
+            let patches: Vec<_> = patched.then(patch).into_iter().collect();
+            let metadata = refreshed
+                .then(|| (source.clone(), b"repaired".to_vec()))
+                .into_iter()
+                .collect();
+            let checks = db
+                .health(fixture.file.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+                .repair_request;
+            let _ = db
+                .publish_replacements(
+                    (),
+                    &source,
+                    &patches,
+                    metadata,
+                    vec![],
+                    Some(settlement(job.claim())),
+                )
+                .await;
+            let mut settled = None;
+            for _ in 0..2 {
+                fixture.db.close().await;
+                fixture.db = Db::connect(&fixture.url).await.unwrap();
+                let db = &fixture.db;
+                db.resume_par2(infinidysk_db::now_ms()).await.unwrap();
+                assert!(
+                    db.claim_par2(i64::MAX).await.unwrap().is_none(),
+                    "no second attempt"
+                );
+                // Late writes of the lost attempt.
+                db.update_par2_progress(job.claim(), "late", 0, 0, 0)
+                    .await
+                    .unwrap();
+                db.finish_par2(job.claim(), 5, "late failure", 0, 0, 0, None, 0)
+                    .await
+                    .unwrap();
+                db.cancel_par2(id, 0).await.unwrap();
+                let saved = db.par2_result(owner, false).await.unwrap().unwrap();
+                assert_eq!(saved.claim(), job.claim());
+                assert_eq!(
+                    (saved.state, saved.attempts, saved.outcome),
+                    (if patched { 3 } else { 2 }, 1, 0)
+                );
+                assert_eq!(saved.started_at, None);
+                assert_eq!(saved.reason, "hash only");
+                assert_eq!(
+                    (
+                        saved.verified_bytes,
+                        saved.transferred_bytes,
+                        saved.stored_bytes
+                    ),
+                    (1, 2, 3)
+                );
+                assert_eq!((saved.completed_requests, saved.missing_requests), (5, 4));
+                assert!(saved.updated_at >= started);
+                assert_eq!(saved.duration_ms, saved.updated_at - started);
+                assert_eq!(*settled.get_or_insert(saved.updated_at), saved.updated_at);
+                assert_eq!(db.repair_files(None).await.unwrap(), patches);
+                if refreshed {
+                    assert_eq!(db.blob(fixture.meta).await.unwrap().unwrap(), b"repaired");
+                    let file = db.health(fixture.file.id).await.unwrap().unwrap().1;
+                    assert_eq!(file.repair_request, checks + 1, "one health check");
+                } else {
+                    let queue = db.queue().await.unwrap();
+                    assert_eq!(queue[0].retry_at, None, "the parked import is due");
+                }
+            }
+            fixture.close().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_the_running_claim_of_the_same_repair_publishes_and_replays_its_batch() {
+    for fixture in fixtures().await {
+        let db = &fixture.db;
+        let owner = Owner::Item(fixture.file.id);
+        let source = fixture.source().await;
+        let first = patch();
+        let publish = async |source: &Source, patches: &[Patch], claim| {
+            let result = Some(settlement(claim));
+            db.publish_replacements((), source, patches, vec![], vec![], result)
+                .await
+                .unwrap()
+        };
+        // A check never publishes articles.
+        db.request_par2(owner, true, 0).await.unwrap().unwrap();
+        let check = db.claim_par2(1).await.unwrap().unwrap().claim();
+        assert!(!publish(&source, slice::from_ref(&first), check).await);
+        db.finish_par2(check, 2, "", 0, 0, 1, None, 0)
+            .await
+            .unwrap();
+
+        let id = db.request_par2(owner, false, 0).await.unwrap().unwrap();
+        let cancelled = db.claim_par2(1).await.unwrap().unwrap().claim();
+        db.cancel_par2(id, 1).await.unwrap();
+        assert!(!publish(&source, slice::from_ref(&first), cancelled).await);
+        db.restart_par2(id, 1).await.unwrap();
+        let running = db.claim_par2(1).await.unwrap().unwrap().claim();
+        assert!(!publish(&source, slice::from_ref(&first), cancelled).await);
+
+        // This claim repairs another NZB.
+        let elsewhere = queue_entry();
+        db.enqueue(&elsewhere, b"nzb").await.unwrap();
+        let other = db
+            .repair_source(Owner::Queue(elsewhere.id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!publish(&other, slice::from_ref(&first), running).await);
+        assert_eq!(db.repair_files(None).await.unwrap(), []);
+        assert_eq!(
+            db.par2_result(owner, false).await.unwrap().unwrap().state,
+            1
+        );
+
+        assert!(publish(&source, slice::from_ref(&first), running).await);
+        let checks = db
+            .health(fixture.file.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .repair_request;
+        assert!(
+            publish(&source, slice::from_ref(&first), running).await,
+            "exact replay"
+        );
+        let mixed = [first.clone(), range_patch(10, 20)];
+        assert!(!publish(&source, &mixed, running).await);
+        assert!(!publish(&source, slice::from_ref(&first), cancelled).await);
+        assert_eq!(
+            db.repair_files(None).await.unwrap(),
+            slice::from_ref(&first)
+        );
+        assert_eq!(
+            db.health(fixture.file.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+                .repair_request,
+            checks,
+            "a replay writes nothing"
+        );
+
+        // A later claim that published nothing takes no credit for the saved patch.
+        db.restart_par2(id, 1).await.unwrap();
+        let later = db.claim_par2(1).await.unwrap().unwrap().claim();
+        db.finish_par2(later, 2, "", 0, 0, 1, None, 0)
+            .await
+            .unwrap();
+        let saved = db.par2_result(owner, false).await.unwrap().unwrap();
+        assert_eq!((saved.claim(), saved.state), (later, 2));
+        assert!(!publish(&source, slice::from_ref(&first), later).await);
+
+        // Another writer's identical metadata must not leave a running claim unsettled.
+        db.restart_par2(id, 1).await.unwrap();
+        let running = db.claim_par2(1).await.unwrap().unwrap().claim();
+        assert!(
+            db.publish_repair_metadata(&source, b"same", None)
+                .await
+                .unwrap()
+        );
+        let same = vec![(source.clone(), b"same".to_vec())];
+        let result = Some(settlement(running));
+        assert!(
+            !db.publish_replacements((), &source, &[], same, vec![], result)
+                .await
+                .unwrap()
         );
         fixture.close().await;
     }
