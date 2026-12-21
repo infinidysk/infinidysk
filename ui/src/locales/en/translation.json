@@ -2015,6 +2015,7 @@
       "source_set": "Source set / import {{id}}",
       "title": "Article checks and repairs"
     },
+    "previous_attempt": "Previous attempt · <reason>{{reason}}</reason>",
     "progress": {
       "articles_checked_one": "{{checked, number}} of {{count, number}} articles checked",
       "articles_checked_other": "{{checked, number}} of {{count, number}} articles checked",

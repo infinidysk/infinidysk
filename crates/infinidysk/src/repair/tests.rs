@@ -408,7 +408,7 @@ async fn durable_worker_recovers_a_missing_article_and_upgrades_existing_proofs(
         )
         .with_repair_publisher(),
     );
-    let publisher = Publisher::new(Arc::clone(&repairs), vfs).unwrap();
+    let publisher = Publisher::new(Arc::clone(&repairs), Arc::clone(&vfs)).unwrap();
     let (_arr_tx, arr) = watch::channel(vec![]);
     let (_settings_tx, settings) = watch::channel(infinidysk_health::Settings::default());
     let health =
@@ -715,26 +715,41 @@ async fn durable_worker_recovers_a_missing_article_and_upgrades_existing_proofs(
         Arc::new(health),
         stop.clone(),
     ));
-    tokio::time::timeout(Duration::from_secs(8), async {
+    let shown = async || {
+        let status = api::par2_status(&repairs, &vfs, item.id.0)
+            .await
+            .ok()
+            .unwrap();
+        serde_json::to_value(status).unwrap()["verification"].take()
+    };
+    let current = tokio::time::timeout(Duration::from_secs(8), async {
         loop {
-            let current =
-                f.db.par2_result(Owner::Item(item.id), true)
-                    .await
-                    .unwrap()
-                    .unwrap();
-            if current.state == 1
-                && current.reason == "Checking article availability"
-                && current.checked_articles > 0
-            {
-                break;
+            let current = shown().await;
+            if current["checked_articles"].as_i64() > Some(0) {
+                break current;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("live phase and article progress are saved before completion");
+    .expect("article progress is saved before completion");
+    assert_eq!(current["state"], "running");
+    assert_eq!(current["phase"], "Checking article availability");
+    assert_eq!(current["reason"], "", "the live phase is not saved");
     // The worker must not poll between the cancel and the restart.
     let gate = repairs.poll_gate.lock().await;
+    let mut other =
+        f.db.par2_result(Owner::Item(item.id), true)
+            .await
+            .unwrap()
+            .unwrap();
+    other.claim_generation += 1;
+    let view = serde_json::to_value(api::job_status(&repairs, &vfs, other)).unwrap();
+    assert_eq!(view["state"], "running");
+    assert!(
+        view["phase"].is_null(),
+        "another claim never shows this attempt's phase"
+    );
     f.db.cancel_par2(verification, infinidysk_db::now_ms())
         .await
         .unwrap();
@@ -746,11 +761,20 @@ async fn durable_worker_recovers_a_missing_article_and_upgrades_existing_proofs(
             .find(|job| job.id == verification)
             .unwrap()
             .claim();
+    let cancelled = shown().await;
+    assert_eq!(cancelled["state"], "cancelled");
+    assert!(cancelled["phase"].is_null(), "a cancelled job has no phase");
     // A restart before the worker polls requeues the job; this attempt still stops.
     f.db.restart_par2(verification, infinidysk_db::now_ms())
         .await
         .unwrap();
     assert!(f.db.par2_cancelled(running_claim).await.unwrap());
+    let restarted = shown().await;
+    assert_eq!(restarted["state"], "queued");
+    assert!(
+        restarted["phase"].is_null(),
+        "the stopping attempt's phase does not move to the new request"
+    );
     let claim = async || {
         f.db.par2_jobs()
             .await
@@ -789,6 +813,7 @@ async fn durable_worker_recovers_a_missing_article_and_upgrades_existing_proofs(
     .expect("a restarted check runs again");
     stop.cancel();
     running.await.unwrap();
+    drop(vfs);
     drop(repairs);
     drop(client);
     f.close().await;
@@ -1424,7 +1449,7 @@ async fn publication_refresh_blocks_manual_repair_but_preserves_result_and_verif
     );
     let saved = f.db.par2_result(owner, false).await.unwrap().unwrap();
     assert_eq!((saved.id, saved.state, saved.attempts), (job.id, 3, 1));
-    let view = serde_json::to_value(api::job_status(&vfs, saved)).unwrap();
+    let view = serde_json::to_value(api::job_status(&repairs, &vfs, saved)).unwrap();
     assert_eq!(view["refresh_pending"], true);
     assert_eq!(view["state"], "repaired");
     assert_eq!(
@@ -1433,13 +1458,26 @@ async fn publication_refresh_blocks_manual_repair_but_preserves_result_and_verif
     );
     let mut hash_only = f.db.par2_result(owner, false).await.unwrap().unwrap();
     hash_only.reason = "No slice checksums.".into();
-    let view = serde_json::to_value(api::job_status(&vfs, hash_only)).unwrap();
+    let view = serde_json::to_value(api::job_status(&repairs, &vfs, hash_only)).unwrap();
     assert_eq!(
         view["reason"],
         "Repair saved. Waiting for the FUSE mount to refresh. No slice checksums."
     );
+    let mut running = f.db.par2_result(owner, false).await.unwrap().unwrap();
+    running.state = 1;
+    running.reason = "source read failed".into();
+    let view = serde_json::to_value(api::job_status(&repairs, &vfs, running)).unwrap();
+    assert_eq!(view["refresh_pending"], true);
+    assert_eq!(view["state"], "running");
+    assert_eq!(
+        view["reason"],
+        "Waiting for the FUSE mount to refresh. Previous attempt · source read failed"
+    );
     // File details keep reporting the refresh, also when stale coverage hides the job.
-    let status = api::par2_status(&f.db, &vfs, item.id.0).await.ok().unwrap();
+    let status = api::par2_status(&repairs, &vfs, item.id.0)
+        .await
+        .ok()
+        .unwrap();
     assert_eq!(
         serde_json::to_value(status).unwrap()["refresh_pending"],
         true
@@ -1448,7 +1486,7 @@ async fn publication_refresh_blocks_manual_repair_but_preserves_result_and_verif
     failed.state = 5;
     failed.outcome = infinidysk_db::repair_jobs::EXHAUSTED;
     failed.reason = "Commit error".into();
-    let view = serde_json::to_value(api::job_status(&vfs, failed)).unwrap();
+    let view = serde_json::to_value(api::job_status(&repairs, &vfs, failed)).unwrap();
     assert_eq!(view["refresh_pending"], true);
     assert_eq!(view["state"], "failed");
     assert_eq!(
@@ -1462,7 +1500,10 @@ async fn publication_refresh_blocks_manual_repair_but_preserves_result_and_verif
     refresh.await.unwrap();
     drop(writers);
     drop(publication);
-    let status = api::par2_status(&f.db, &vfs, item.id.0).await.ok().unwrap();
+    let status = api::par2_status(&repairs, &vfs, item.id.0)
+        .await
+        .ok()
+        .unwrap();
     assert_eq!(
         serde_json::to_value(status).unwrap()["refresh_pending"],
         false
