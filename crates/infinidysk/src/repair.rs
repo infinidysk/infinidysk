@@ -68,6 +68,9 @@ pub struct Repairs {
     /// Catalog scans started, so tests can prove reads do not rescan.
     #[cfg(test)]
     scans: std::sync::atomic::AtomicUsize,
+    /// Notified when staging is about to wait for `lifecycle`, before it writes anything.
+    #[cfg(test)]
+    staging: Notify,
     /// Set when repair cleanup or eviction paused to protect an unreadable rollback database.
     cleanup_pause: Mutex<Option<storage::CleanupPause>>,
     /// Set when an operator retires a rollback database so cleanup runs promptly.
@@ -130,6 +133,8 @@ fn install_with(
         refresh: Arc::new(tokio::sync::Mutex::new(())),
         #[cfg(test)]
         scans: std::sync::atomic::AtomicUsize::new(0),
+        #[cfg(test)]
+        staging: Notify::new(),
         cleanup_pause: Mutex::new(None),
         cleanup_due: AtomicBool::new(false),
         cleanup_wake: Arc::new(Notify::new()),
