@@ -1016,7 +1016,9 @@ async fn arrange(
             if let Some(error) = repair_error {
                 return Err(error);
             }
-            if unresolved {
+            // With an article lost, a rejected copy says nothing: PAR2 can still
+            // restore the lost one.
+            if unresolved && bodies.iter().all(Option::is_some) {
                 return Err(Error::Unresolved);
             }
             break;

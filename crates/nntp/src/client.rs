@@ -1109,8 +1109,9 @@ impl Client {
     }
 
     /// Scan queue articles without filling the playback cache. The initial read
-    /// includes committed repairs. A subsequent placement probe (`expect` set)
-    /// asks providers alone, since the local copy's range is already known.
+    /// (no `expect`, or [`Expect::discovery`]) includes committed repairs. A
+    /// subsequent placement probe asks providers alone, since the local copy's
+    /// range is already known.
     pub async fn scan_body(
         &self,
         message_id: &str,
@@ -1124,10 +1125,10 @@ impl Client {
             cache: CachePolicy::SkipBody,
             ..Tag::UNTRACKED
         };
-        if expect.is_some() {
-            self.provider_body_tagged(message_id, tag).await
-        } else {
+        if expect.is_none_or(|e| e == Expect::discovery()) {
             self.body_tagged(message_id, tag).await
+        } else {
+            self.provider_body_tagged(message_id, tag).await
         }
     }
 

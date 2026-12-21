@@ -4409,6 +4409,13 @@ async fn offset_verification_waits_for_repair_before_publishing_a_repost() {
     repair_duplicate(Duplicate::VerifiedRepost, None, 20_000, 100_000, 40_000).await;
 }
 
+#[tokio::test]
+async fn offset_verification_reads_the_repair_of_a_listed_article() {
+    for kind in [Duplicate::Missing, Duplicate::NumberedMissing] {
+        repair_duplicate(kind, None, 20_000, 100_000, 40_000).await;
+    }
+}
+
 #[path = "support/sevenzip.rs"]
 mod archive_fixture;
 
@@ -4427,6 +4434,9 @@ enum Duplicate {
     Numbered,
     Repost,
     VerifiedRepost,
+    // The listing is complete, but no provider has one article.
+    Missing,
+    NumberedMissing,
 }
 
 #[allow(clippy::unwrap_used)] // Test setup and assertions shared by the delivery cases.
@@ -4460,22 +4470,28 @@ async fn repair_duplicate(
         ("clip.mkv", bytes.clone())
     };
     assert_eq!(posted.len(), length);
-    let blocks = posted
-        .as_chunks::<4000>()
-        .0
-        .iter()
-        .map(|block| block.to_vec())
-        .collect();
+    let missing = matches!(
+        listing_kind,
+        Duplicate::Missing | Duplicate::NumberedMissing
+    );
+    // An article without a range is placed around a gap only as a whole slice.
+    let slice = if missing { size } else { 4000 };
+    let blocks = posted.chunks_exact(slice).map(<[u8]>::to_vec).collect();
     let set = build_set(&[(name, blocks)], 1, &[0, 1, 2, 3, 4]);
     let mut parts = post("a", name, &posted, size);
-    if listing_kind == Duplicate::Numbered {
+    if matches!(
+        listing_kind,
+        Duplicate::Numbered | Duplicate::NumberedMissing
+    ) {
         infinidysk_testkit::omit_ranges(&mut parts);
     }
     let mut listing = parts.clone();
     let gap = offset / size;
-    listing.remove(gap);
     let duplicate = gap.min(1);
-    listing.insert(duplicate, parts.last().unwrap().clone());
+    if !missing {
+        listing.remove(gap);
+        listing.insert(duplicate, parts.last().unwrap().clone());
+    }
     // Copies of the header and the second part under other IDs.
     let copies: Vec<_> = if offset == 0 {
         [("head@test", &parts[0]), ("copy@test", &parts[1])]
@@ -4538,24 +4554,27 @@ async fn repair_duplicate(
     let install = |client: &Client, db: &Db, store: Store| {
         let db = db.clone();
         client.set_repairs(Box::new(move |key| {
-            let RepairKey::Omitted(key) = key else {
-                return None;
-            };
-            let (db, store, key) = (db.clone(), store.clone(), *key);
-            Some(Box::pin(async move {
-                Ok(db
-                    .omitted_patch(&key)
-                    .await
-                    .unwrap()
-                    .map(|patch| store.read(&patch).unwrap()))
-            }))
+            let (db, store) = (db.clone(), store.clone());
+            Some(match key {
+                RepairKey::Omitted(&key) => Box::pin(async move {
+                    let patch = db.omitted_patch(&key).await.unwrap();
+                    Ok(patch.map(|patch| store.read(&patch).unwrap()))
+                }),
+                RepairKey::Article(id) => {
+                    let id = id.to_owned();
+                    Box::pin(async move {
+                        let patches = db.article_repairs(&id).await.unwrap();
+                        Ok(patches.first().map(|patch| store.read(patch).unwrap()))
+                    })
+                }
+            })
         }));
     };
     let pool = client(&server);
     install(&pool, &db, store.clone());
     let queue = Queue::new(db.clone(), Arc::clone(&pool));
     queue.enable_par2();
-    if listing_kind == Duplicate::VerifiedRepost {
+    if missing || listing_kind == Duplicate::VerifiedRepost {
         queue.update_rules(|rules| rules.verify_article_offsets = true);
     }
     let id = queue
@@ -4622,9 +4641,12 @@ async fn repair_duplicate(
     .await
     .unwrap();
     let [(patch, payload)] = &result.patches[..] else {
-        panic!("only the omitted part needs repair")
+        panic!("only one part needs repair")
     };
-    assert!(patch.source.message_id.is_none());
+    assert_eq!(
+        patch.source.message_id,
+        missing.then(|| listing[gap].message_id.clone())
+    );
     assert!(payload == &posted[offset..offset + size]);
     let receipt = store.write(patch, payload, || false).unwrap();
     assert_eq!(db.omitted_ranges(&source).await.unwrap(), []);
@@ -4649,9 +4671,11 @@ async fn repair_duplicate(
         .unwrap()
     );
     let ranges = db.omitted_ranges(&source).await.unwrap();
-    assert_eq!(ranges.len(), 1);
-    assert_eq!(ranges[0].range, patch.source.range);
-    assert_eq!(ranges[0].generation, source.generation());
+    assert_eq!(ranges.len(), usize::from(!missing));
+    if let [range] = &ranges[..] {
+        assert_eq!(range.range, patch.source.range);
+        assert_eq!(range.generation, source.generation());
+    }
     if offset == 0 {
         check_header_retry(
             &pool,
