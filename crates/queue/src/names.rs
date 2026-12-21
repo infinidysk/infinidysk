@@ -229,12 +229,36 @@ pub fn password(file_name: &str) -> Option<&str> {
 
 /// `file_name` without directories and password.
 pub fn without_password(file_name: &str) -> String {
+    format!("{}.nzb", password_free_stem(file_name))
+}
+
+/// Archive password markers must be checked before discarding any part of a path.
+pub fn has_password_marker(value: &str) -> bool {
+    value.contains("{{") || value.contains("}}") || value.to_ascii_lowercase().contains("password=")
+}
+
+/// Only the original submission can tell us if a separator falls inside a
+/// password. In that case the last component may itself be a password fragment.
+pub(super) fn report_name(file_name: &str) -> Option<String> {
+    if let Some((parent, _)) = file_name.rsplit_once(['/', '\\'])
+        && has_password_marker(parent)
+    {
+        return None;
+    }
+    let stem = password_free_stem(file_name);
+    if has_password_marker(stem) {
+        return None;
+    }
+    sanitize(stem)
+}
+
+fn password_free_stem(file_name: &str) -> &str {
     let mut base = split_password(file_name).0;
     // A name can carry both markers; strip until none parses.
     loop {
         let next = split_password(base).0;
         if next == base {
-            return format!("{base}.nzb");
+            return base;
         }
         base = next;
     }
@@ -316,6 +340,23 @@ mod tests {
         assert_eq!(job_name("a.b - Password=s3cret.nzb"), "a.b");
         assert_eq!(password("a.b - Password=s3cret.nzb"), Some("s3cret"));
         assert_eq!(password("a.b{{}}.nzb"), None);
+        for path in [
+            r"dir{{tag}} suffix\batch{{placeholder-password}}.nzb",
+            r"dir Password=placeholder-dir\batch Password=placeholder-password.nzb",
+        ] {
+            assert_eq!(password(path), Some("placeholder-password"));
+            assert_eq!(job_name(path), "batch");
+            assert_eq!(report_name(path), None);
+        }
+        assert_eq!(report_name(r"batch{{placeholder\password}}.nzb"), None);
+        assert_eq!(
+            report_name("batch Password=placeholder/password{{2024}}.nzb"),
+            None
+        );
+        assert_eq!(
+            report_name("dir/batch{{2024}} - password=placeholder-password.nzb").as_deref(),
+            Some("batch")
+        );
         assert_eq!(without_password("dir/a.b{{pw}}.NZB"), "a.b.nzb");
         assert_eq!(without_password("a{{2024}} - password=x.nzb"), "a.nzb");
         assert_eq!(

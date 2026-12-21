@@ -32,6 +32,10 @@ pub enum Error {
     Signature,
     #[error("wrong archive password")]
     WrongPassword,
+    /// The first encrypted RAR4 header or the encrypted 7z header does not decode. Neither
+    /// format has a password check, so bad ciphertext looks the same as a wrong password.
+    #[error("wrong archive password or damaged encrypted header")]
+    EncryptedHeader,
     #[error("header checksum mismatch at offset {0}")]
     HeaderCrc(u64),
     #[error("corrupt header at offset {offset}: {reason}")]

@@ -11,7 +11,7 @@ use infinidysk_db::{
     Db, Error, Item,
     repair::{Owner, Source},
     repair_bucket::{
-        Articles, Binding, Detach, Estimate, Mode, Object, RecoverySaved, SavedSet, Summary,
+        Articles, Binding, Detach, Estimate, Mode, Object, RecoverySaved, SavedSet, Stored, Summary,
     },
 };
 use sqlx::{AssertSqlSafe, Connection as _, PgConnection, PgPool, SqliteConnection};
@@ -114,10 +114,13 @@ impl Fixture {
     }
 }
 
-async fn fixtures() -> Vec<Fixture> {
+async fn sqlite_fixture() -> Fixture {
     let path = std::env::temp_dir().join(format!("infinidysk-bucket-{}.sqlite", ItemId::new()));
-    let mut fixtures =
-        vec![Fixture::open(format!("sqlite:{}", path.display()), None, Some(path)).await];
+    Fixture::open(format!("sqlite:{}", path.display()), None, Some(path)).await
+}
+
+async fn fixtures() -> Vec<Fixture> {
+    let mut fixtures = vec![sqlite_fixture().await];
     if let Ok(url) = std::env::var("INFINIDYSK_TEST_POSTGRES_URL") {
         let admin = PgPool::connect(&url).await.expect("test setup");
         let name = format!("infinidysk_bucket_{}", ItemId::new().0.simple());
@@ -165,6 +168,36 @@ fn object(kind: &str, seed: u8) -> Object {
         key,
         sha256,
         encoded_bytes: 100 + u64::from(seed),
+    }
+}
+
+const fn stored(objects: u64, encoded_bytes: u64) -> Stored {
+    Stored {
+        objects,
+        encoded_bytes,
+    }
+}
+
+/// Plans `repair`'s copy as `object` and, when `verified`, confirms it.
+async fn copy(db: &Db, binding: &Binding, repair: &Patch, object: &Object, verified: bool) {
+    let work = db
+        .pending_patch_copies(binding, None, 0, 10)
+        .await
+        .expect("test setup")
+        .into_iter()
+        .find(|w| w.patch.id == repair.id)
+        .expect("pending");
+    assert!(
+        db.plan_patch_copy(binding, &work, object)
+            .await
+            .expect("test setup")
+    );
+    if verified {
+        assert!(
+            db.confirm_patch_copy(binding, &work, object, 5)
+                .await
+                .expect("test setup")
+        );
     }
 }
 
@@ -1011,6 +1044,11 @@ async fn indexes_and_recovery_need_a_live_source_and_stay_bounded() {
             (1, 15, 15),
             "packets at the earlier destination stay"
         );
+        assert_eq!(
+            db.unreferenced_bucket_history().await.unwrap(),
+            Some(stored(1, 141)),
+            "only the quarantined packet"
+        );
         let off = db
             .revise_repair_bucket(&paused, Mode::Off)
             .await
@@ -1115,4 +1153,163 @@ async fn upgrading_keeps_existing_repairs_local_and_rollback_scans_readable() {
         }
         f.close().await;
     }
+}
+
+/// Runs once on rows the writes recorded and once on rows the migration backfilled.
+#[tokio::test]
+async fn history_keeps_verified_keys_after_their_last_reference() {
+    for backfill in [false, true] {
+        for mut f in fixtures().await {
+            assert_eq!(f.db.unreferenced_bucket_history().await.unwrap(), None);
+            // A second NZB whose repair encodes to the same shared object.
+            let root = f.db.item(ItemId::CONTENT).await.unwrap().unwrap();
+            let mut other = Item::child(&root, "other.bin", ItemKind::NzbFile).unwrap();
+            let (nzb, meta) = (BlobId::new(), BlobId::new());
+            other.nzb_blob = Some(nzb);
+            other.meta_blob = Some(meta);
+            f.db.insert(&[other.clone()], &[(nzb, b"nzb"), (meta, b"meta")])
+                .await
+                .unwrap();
+            let owner = Owner::Item(other.id);
+            let other_source = f.db.repair_source(owner).await.unwrap().unwrap();
+            let (first, planned, twin) =
+                (patch(0, "a@test"), patch(3, "b@test"), patch(0, "c@test"));
+            let source = f.publish(&[first.clone(), planned.clone()]).await;
+            assert!(
+                f.db.publish_patches((), &other_source, std::slice::from_ref(&twin))
+                    .await
+                    .unwrap()
+            );
+
+            let active = bind(&f.db, A).await;
+            let (shared, index) = (object("v1/patch/", 1), object("v1/index/", 3));
+            copy(&f.db, &active, &first, &shared, true).await;
+            copy(&f.db, &active, &twin, &shared, true).await;
+            copy(&f.db, &active, &planned, &object("v1/patch/", 2), false).await;
+            assert!(
+                f.db.save_bucket_index(&active, &source, SET, SLICE, &index, 5)
+                    .await
+                    .unwrap()
+            );
+            let rejected = object("v1/index/", 9);
+            assert!(matches!(
+                f.db.save_bucket_index(&active, &source, SET, SLICE, &rejected, 5)
+                    .await,
+                Err(Error::RepairConflict)
+            ));
+            let packet = object("v1/recovery/", 4);
+            assert_eq!(
+                f.db.save_bucket_recovery(&active, &source, SET, SLICE, 0, &packet, 5)
+                    .await
+                    .unwrap(),
+                RecoverySaved::Saved
+            );
+
+            if backfill {
+                f.db.close().await;
+                f.execute(
+                    "DROP TABLE repair_bucket_history; \
+                     DELETE FROM _sqlx_migrations WHERE version = 30;",
+                )
+                .await;
+                f.db = Db::connect(&f.url).await.unwrap();
+                f.db.set_nzb_retention_days(0);
+            }
+            let db = &f.db;
+            let unreferenced = async || db.unreferenced_bucket_history().await.unwrap();
+            assert_eq!(unreferenced().await, Some(stored(0, 0)));
+            db.delete_item(f.file.id).await.unwrap();
+            assert_eq!(
+                unreferenced().await,
+                Some(stored(2, 207)),
+                "the index and packet; the other NZB shares the patch and one was never verified"
+            );
+            assert_eq!(db.bucket_summary().await.unwrap().patches, stored(1, 101));
+            db.evict_patch(twin.id).await.unwrap();
+            assert_eq!(unreferenced().await, Some(stored(3, 308)));
+
+            // The key comes back: an unverified plan already references it again.
+            let again = patch(0, "c@test");
+            let other_source = db.repair_source(owner).await.unwrap().unwrap();
+            assert!(
+                db.publish_patches((), &other_source, std::slice::from_ref(&again))
+                    .await
+                    .unwrap()
+            );
+            copy(db, &active, &again, &shared, false).await;
+            assert_eq!(unreferenced().await, Some(stored(2, 207)));
+
+            // Another destination has its own history, even for the same key.
+            assert_eq!(
+                db.detach_repair_bucket(&active).await.unwrap(),
+                Detach::Detached
+            );
+            assert_eq!(unreferenced().await, None);
+            let moved = bind(db, B).await;
+            assert!(
+                db.save_bucket_index(&moved, &other_source, SET, SLICE, &index, 6)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(unreferenced().await, Some(stored(0, 0)));
+            db.delete_item(other.id).await.unwrap();
+            assert_eq!(unreferenced().await, Some(stored(1, 103)));
+            assert_eq!(
+                db.detach_repair_bucket(&moved).await.unwrap(),
+                Detach::Detached
+            );
+            bind(db, A).await;
+            assert_eq!(unreferenced().await, Some(stored(3, 308)));
+            f.close().await;
+        }
+    }
+}
+
+/// Why the dry run never authorizes a deletion: a saved copy still needs the packets.
+#[tokio::test]
+async fn a_saved_copy_can_reference_what_the_live_catalog_no_longer_does() {
+    let f = sqlite_fixture().await;
+    let active = bind(&f.db, A).await;
+    let source = f.source().await;
+    let (index, packet) = (object("v1/index/", 3), object("v1/recovery/", 4));
+    assert!(
+        f.db.save_bucket_index(&active, &source, SET, SLICE, &index, 5)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        f.db.save_bucket_recovery(&active, &source, SET, SLICE, 0, &packet, 5)
+            .await
+            .unwrap(),
+        RecoverySaved::Saved
+    );
+    let path = std::env::temp_dir().join(format!("infinidysk-bucket-{}.sqlite", ItemId::new()));
+    f.db.backup_into(&path, || false).await.unwrap();
+    f.db.delete_item(f.file.id).await.unwrap();
+    assert_eq!(
+        f.db.unreferenced_bucket_history().await.unwrap(),
+        Some(stored(2, 207))
+    );
+
+    let url = format!("sqlite:{}", path.display());
+    let saved = Fixture {
+        db: Db::connect(&url).await.unwrap(),
+        url,
+        file: f.file.clone(),
+        postgres: None,
+        path: Some(path),
+    };
+    assert_eq!(
+        saved.db.unreferenced_bucket_history().await.unwrap(),
+        Some(stored(0, 0))
+    );
+    let sets = saved
+        .db
+        .bucket_sets(source.nzb(), source.generation())
+        .await
+        .unwrap();
+    assert_eq!(sets[0].index, index);
+    assert_eq!(sets[0].recovery[0].object, packet);
+    saved.close().await;
+    f.close().await;
 }

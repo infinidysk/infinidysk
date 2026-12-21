@@ -49,7 +49,7 @@ impl ProviderAlerts {
                 continue;
             };
             if let Some(event) = self.observe_provider(id, p, now) {
-                notifications.emit(event, id);
+                notifications.emit_provider(event, id, &p.name);
             }
         }
     }
@@ -115,6 +115,30 @@ impl ProviderAlerts {
 }
 
 #[cfg(test)]
+pub(super) fn blocked_provider(id: Uuid) -> ProviderStats {
+    ProviderStats {
+        id: 1,
+        key: id.to_string(),
+        name: "Primary / EU".into(),
+        priority: 0,
+        live: 1,
+        busy: 0,
+        active: 0,
+        max_connections: 1,
+        pipeline_depth: 1,
+        connections: vec![],
+        connecting: 0,
+        connect_failures: 0,
+        trips: 1,
+        open_for: Some(Duration::from_secs(30)),
+        connected: true,
+        connect_error: None,
+        paused: None,
+        workloads: Default::default(),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -123,26 +147,7 @@ mod tests {
         let mut alerts = ProviderAlerts::default();
         let id = Uuid::new_v4();
         let start = Instant::now();
-        let mut provider = ProviderStats {
-            id: 1,
-            key: id.to_string(),
-            name: "primary".into(),
-            priority: 0,
-            live: 1,
-            busy: 0,
-            active: 0,
-            max_connections: 1,
-            pipeline_depth: 1,
-            connections: vec![],
-            connecting: 0,
-            connect_failures: 0,
-            trips: 1,
-            open_for: Some(Duration::from_secs(30)),
-            connected: true,
-            connect_error: None,
-            paused: None,
-            workloads: Default::default(),
-        };
+        let mut provider = blocked_provider(id);
         for minute in 0..=5 {
             assert_eq!(
                 alerts.observe_provider(id, &provider, start + Duration::from_mins(minute)),
