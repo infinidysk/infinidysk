@@ -1425,6 +1425,69 @@ async fn publication_refreshes_an_open_reader_after_draining_observations() {
 }
 
 #[tokio::test]
+async fn stopping_a_publication_that_waits_for_readers_publishes_nothing_and_allows_a_retry() {
+    use tokio::io::AsyncReadExt;
+    let f = Fixture::new().await;
+    let (repairs, vfs, mut reader) = delivery(&f).await;
+    let item =
+        f.db.item_by_path("/content/source.bin")
+            .await
+            .unwrap()
+            .unwrap();
+    let fence = vfs.read_fence(item.id);
+    let before = fence.version();
+    let lease = fence.try_read().unwrap();
+    let publisher = Publisher::new(Arc::clone(&repairs), vfs).unwrap();
+    let stage = || {
+        repairs
+            .store(1_000_000)
+            .unwrap()
+            .write(&f.patch, DATA, || false)
+            .unwrap()
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let stop = tokio_util::sync::CancellationToken::new();
+        let (stopped, ()) = tokio::join!(
+            publisher.publish(f.source.clone(), vec![stage()], None, &stop),
+            async {
+                // New reads fail once the publication queues its writer behind `lease`.
+                while fence.try_read().is_ok() {
+                    let visible = f.db.article_repairs("repair@loopback").await.unwrap();
+                    assert_eq!(visible, []);
+                }
+                stop.cancel();
+            }
+        );
+        assert_eq!(
+            stopped.unwrap_err().to_string(),
+            "repair stopped before publication"
+        );
+        let visible = f.db.article_repairs("repair@loopback").await.unwrap();
+        assert_eq!(visible, []);
+        assert!(
+            before.try_read().is_some(),
+            "a stopped publication keeps the original reader valid"
+        );
+        drop(lease);
+
+        let running = tokio_util::sync::CancellationToken::new();
+        assert!(
+            publisher
+                .publish(f.source.clone(), vec![stage()], None, &running)
+                .await
+                .unwrap()
+        );
+        assert!(!before.is_current());
+        let mut data = vec![0; DATA.len()];
+        reader.read_exact(&mut data).await.unwrap();
+        assert_eq!(data, DATA);
+    })
+    .await
+    .expect("the publication stops, then the retry finishes");
+    f.close().await;
+}
+
+#[tokio::test]
 async fn publication_refresh_blocks_manual_repair_but_preserves_result_and_verification() {
     let f = Fixture::new().await;
     let (repairs, vfs, _reader) = delivery(&f).await;
