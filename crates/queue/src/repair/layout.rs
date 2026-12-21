@@ -118,20 +118,23 @@ impl Slots {
                 .map(|s| (s.id.as_str(), None))
                 .collect::<Vec<_>>();
             for (entry, result) in chunk.iter().zip(budget.bodies(client, &ids).await?) {
-                let body = match super::survivor(result, sources, size, budget) {
-                    Ok(body) => body,
-                    Err(Error::Source(
-                        ReadError::NotFound
-                        | ReadError::CrcMismatch { .. }
-                        | ReadError::Yenc(_)
-                        | ReadError::TooLarge,
-                    )) => {
-                        return Err(Error::Unavailable(
-                            "cannot place an unreadable article in a reordered listing",
-                        ));
-                    }
-                    Err(error) => return Err(error),
-                };
+                let body =
+                    match super::survivor(client, &entry.id, None, result, sources, size, budget)
+                        .await
+                    {
+                        Ok(body) => body,
+                        Err(Error::Source(
+                            ReadError::NotFound
+                            | ReadError::CrcMismatch { .. }
+                            | ReadError::Yenc(_)
+                            | ReadError::TooLarge,
+                        )) => {
+                            return Err(Error::Unavailable(
+                                "cannot place an unreadable article in a reordered listing",
+                            ));
+                        }
+                        Err(error) => return Err(error),
+                    };
                 let number = body
                     .part
                     .filter(|&p| p != 0)

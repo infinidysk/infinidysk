@@ -4390,7 +4390,7 @@ async fn repaired_omission_survives_queue_retry_and_reopening_the_file() {
 
 #[tokio::test]
 async fn numbered_survivors_repair_an_omitted_first_article() {
-    repair_duplicate(Duplicate::Repeated, None, 4000, 20_000, 0).await;
+    repair_duplicate(Duplicate::Numbered, None, 4000, 20_000, 0).await;
 }
 
 #[tokio::test]
@@ -4424,6 +4424,7 @@ async fn a_stored_member_reads_across_the_repaired_omission() {
 #[derive(PartialEq, Eq)]
 enum Duplicate {
     Repeated,
+    Numbered,
     Repost,
     VerifiedRepost,
 }
@@ -4467,13 +4468,8 @@ async fn repair_duplicate(
         .collect();
     let set = build_set(&[(name, blocks)], 1, &[0, 1, 2, 3, 4]);
     let mut parts = post("a", name, &posted, size);
-    if size == 4000 {
-        for part in &mut parts {
-            let start = part.wire.iter().position(|&b| b == 10).unwrap() + 1;
-            assert!(part.wire[start..].starts_with(b"=ypart "));
-            let n = part.wire[start..].iter().position(|&b| b == 10).unwrap();
-            part.wire.drain(start..=start + n);
-        }
+    if listing_kind == Duplicate::Numbered {
+        infinidysk_testkit::omit_ranges(&mut parts);
     }
     let mut listing = parts.clone();
     let gap = offset / size;
@@ -4497,7 +4493,7 @@ async fn repair_duplicate(
         .enumerate()
         .filter_map(|(i, a)| (i != gap).then_some(a))
         .collect::<Vec<_>>();
-    if listing_kind != Duplicate::Repeated {
+    if matches!(listing_kind, Duplicate::Repost | Duplicate::VerifiedRepost) {
         "extra@test".clone_into(&mut listing[duplicate].message_id);
         served.push(listing[duplicate].clone());
     }

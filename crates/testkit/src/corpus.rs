@@ -16,6 +16,24 @@ pub struct Article {
     pub wire: Vec<u8>,
 }
 
+/// Remove the byte ranges from generated multipart articles, keeping numbering and CRCs.
+pub fn omit_ranges(parts: &mut [Article]) {
+    for part in parts {
+        let start = part
+            .wire
+            .iter()
+            .position(|&c| c == b'\n')
+            .expect("test article has a yEnc header")
+            + 1;
+        assert!(part.wire[start..].starts_with(b"=ypart "));
+        let n = part.wire[start..]
+            .iter()
+            .position(|&c| c == b'\n')
+            .expect("test article has a range line");
+        part.wire.drain(start..=start + n);
+    }
+}
+
 impl Corpus {
     /// Generates `article_count` articles of `article_size` bytes from `seed`.
     ///

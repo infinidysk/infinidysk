@@ -549,10 +549,8 @@ async fn a_reader_with_another_expectation_is_not_failed_by_a_shared_fetch() {
 #[tokio::test]
 async fn an_unplaced_copy_is_private_to_legacy_playback_and_never_a_gap() {
     let (data, mut parts) = file(2);
+    infinidysk_testkit::omit_ranges(&mut parts[1..]);
     let wire = &mut parts[1].wire;
-    let start = wire.iter().position(|&b| b == 10).unwrap() + 1;
-    let n = wire[start..].iter().position(|&b| b == 10).unwrap();
-    wire.drain(start..=start + n);
     // A valid CRC and wrong part number. Another provider has no copy.
     let i = wire.windows(6).position(|w| w == b"part=2").unwrap();
     wire[i + 5] = b'1';

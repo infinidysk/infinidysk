@@ -57,7 +57,15 @@ async fn check_pair(
     [i, j]: [usize; 2],
     proof: Option<&Par2Proof>,
 ) -> Result<Option<[u64; 2]>, Error> {
-    let (left, right) = tokio::try_join!(placed(job, &ids[i], proof), placed(job, &ids[j], proof))?;
+    let read = |index: usize| {
+        placed(
+            job,
+            &ids[index],
+            proof,
+            proof.and_then(|p| Expect::at(index as u64 * part).slice(p)),
+        )
+    };
+    let (left, right) = tokio::try_join!(read(i), read(j))?;
     let (left, right) = match (left, right) {
         (Some(left), Some(right)) => (left, right),
         probes => {
@@ -178,6 +186,13 @@ pub(super) async fn layout(
     let mut short = (gap || count_short) && !(last.is_some() && (gap || conflict));
     // A fitting tail proves the combined length of the preceding articles,
     // but two interior lengths can change by opposite amounts.
+    let aligned = proof.as_ref().filter(|p| {
+        p.file_length == total
+            && p.slice_md5.len() == ids.len()
+            && Expect::exact(0, u32::try_from(part).unwrap_or_default())
+                .slice(p)
+                .is_some()
+    });
     let fit = async |ids: Vec<String>, last: u64, missing_tail: bool| {
         let fallback = async || {
             if !missing_tail {
@@ -185,10 +200,10 @@ pub(super) async fn layout(
             }
             // Infer only the unavailable tail. Prove every preceding byte.
             let prefix = |end| end == total - last;
-            let mut sizes =
+            let (mut sizes, can_crop) =
                 measure(job, &name, &ids[..tail], prefix, false, &[], proof.as_ref()).await?;
             sizes.push((ids[tail].clone(), last));
-            Ok(sizes)
+            Ok((sizes, can_crop))
         };
         let verify = job.verify_article_offsets && n > 2;
         if unordered || (verify && missing_tail) {
@@ -199,7 +214,7 @@ pub(super) async fn layout(
             // and place the interior by decoded offset before building outputs.
             // ponytail: each retry reads the file again. Persist verified ranges
             // per NZB generation if retries prove too costly.
-            let mut bodies = positions(
+            let (mut bodies, can_crop) = positions(
                 job,
                 &ids[1..tail],
                 proof.as_ref(),
@@ -212,7 +227,7 @@ pub(super) async fn layout(
             // individual gaps, check the listed order in bounded batches.
             match place(job, &name, &ids, &bodies, complete, &[], false).await {
                 Err(Error::Missing(_)) => {}
-                result => return result,
+                result => return result.map(|sizes| (sizes, can_crop)),
             }
             let len = u32::try_from(part).expect("MAX_DECODED_LEN fits in u32");
             let disputed = (1..tail)
@@ -249,24 +264,26 @@ pub(super) async fn layout(
                 }
                 match place(job, &name, &ids, &fitted, complete, &[], false).await {
                     Err(Error::Missing(_)) => {}
-                    result => return result,
+                    result => return result.map(|sizes| (sizes, can_crop)),
                 }
             }
-            return place(job, &name, &ids, &bodies, complete, &[], true).await;
+            return place(job, &name, &ids, &bodies, complete, &[], true)
+                .await
+                .map(|s| (s, can_crop));
         }
         let mut lengths = vec![part; ids.len()];
         lengths[tail] = last;
         for &[i, j] in pairs {
-            let [a, b] = match check_pair(job, &name, &ids, part, [i, j], proof.as_ref()).await {
+            let [a, b] = match check_pair(job, &name, &ids, part, [i, j], aligned).await {
                 Ok(Some(pair)) => pair,
-                Err(Error::Unresolved) if proof.is_none() => return fallback().await,
+                Err(Error::Unresolved) if aligned.is_none() => return fallback().await,
                 Ok(None) => return fallback().await,
                 Err(e) => return Err(e),
             };
             lengths[i] = a;
             lengths[j] = b;
         }
-        Ok(ids.into_iter().zip(lengths).collect())
+        Ok((ids.into_iter().zip(lengths).collect(), true))
     };
     // A RAR volume's last article: the headers closing the volume, from where its scan
     // resumes. Any other file's whole, since media structure reads (an MP4 `moov`) land
@@ -284,7 +301,7 @@ pub(super) async fn layout(
     };
     let mut cached = Vec::new();
     let mut trusted = false;
-    let sizes: Vec<(String, u64)> = match last {
+    let (sizes, can_crop) = match last {
         // The original listing can still have a plausible count and both ends.
         _ if !repairs.is_empty() => {
             trusted = true;
@@ -292,7 +309,7 @@ pub(super) async fn layout(
         }
         Some(last) if n == 1 => {
             trusted = true;
-            ids.into_iter().map(|id| (id, last)).collect()
+            (ids.into_iter().map(|id| (id, last)).collect(), true)
         }
         // No expected offset: a wrong part must reach `measure`, not look missing.
         _ if n > 1
@@ -305,12 +322,14 @@ pub(super) async fn layout(
                 {
                     Some(Sample::Placed(b)) => Some(b),
                     Some(Sample::Numbered(p)) => {
-                        if let Some(proof) = proof.as_ref().filter(|proof| {
-                            p.slot(proof).is_some()
-                                || last
-                                    .is_some_and(|l| Expect::at(total - l).slice(proof).is_some())
-                        }) {
-                            let body = numbered::resolve(job, &ids[tail], p, proof).await?;
+                        if let Some(proof) = proof
+                            .as_ref()
+                            .filter(|proof| p.slot(proof).is_some() || aligned.is_some())
+                        {
+                            let expected =
+                                aligned.and_then(|p| Expect::at(part * (n - 1)).slice(p));
+                            let body =
+                                numbered::resolve(job, &ids[tail], p, proof, expected).await?;
                             if !job.inspected() {
                                 job.client.remember_verified(&ids[tail], &body);
                             }
@@ -340,6 +359,12 @@ pub(super) async fn layout(
                     if !job.inspected() && !ids[tail].is_empty() {
                         job.bodies().unavailable_tails.insert(ids[tail].clone());
                     }
+                    trusted = aligned.is_some()
+                        && job
+                            .bodies()
+                            .entries
+                            .get(&ids[0])
+                            .is_some_and(|b| b.inferred.is_some());
                     fit(ids, last, true).await?
                 }
                 (_, Some(b))
@@ -381,7 +406,10 @@ pub(super) async fn layout(
         .as_ref()
         .filter(|_| !repairs.is_empty() && first.len < HEAD as u64)
         .map(|p| p.md5_16k);
-    let volume = volume(name, sizes, trusted, proof);
+    let volume = Volume {
+        can_crop,
+        ..volume(name, sizes, trusted, proof)
+    };
     if let Some(hash) = prefix {
         let head = volume.read(job, 0, HEAD as u64).await?;
         if infinidysk_par2::hash_16k(&head) != hash {
@@ -431,7 +459,7 @@ pub(super) async fn recovered(
     input: &Input,
     par2: &Par2,
     omitted: &[Omitted],
-    first_missing: bool,
+    failure: &mut Option<super::HeaderFailure>,
 ) -> Result<(Volume, Vec<u8>), Error> {
     let name = &input.name;
     let ids = &input.ids;
@@ -439,12 +467,34 @@ pub(super) async fn recovered(
     // for the posted size without scanning an unrelated expired listing.
     let mut bodies = Vec::with_capacity(ids.len());
     let mut probes = ids.iter().take(2);
-    if first_missing {
+    if input.first.is_none() && failure.is_none() {
         probes.next();
         bodies.push(None);
     }
+    let mut saved = match failure {
+        Some(super::HeaderFailure::Later(part)) => part.take().map(Sample::Numbered),
+        _ => input.first.as_ref().and_then(|h| {
+            if let Some(p) = &h.pending {
+                return (p.data.len() as u64 == h.len).then(|| Sample::Numbered(p.clone()));
+            }
+            let data = job.head(&ids[0]);
+            (data.len() as u64 == h.len).then_some(Sample::Placed(Body {
+                data,
+                offset: h.offset,
+                file_size: h.file_size,
+                provider: h.provider,
+                total: h.total,
+                part: Some(1),
+                announced: h.len,
+                inferred: job.bodies().entries.get(&ids[0])?.inferred,
+            }))
+        }),
+    };
     let first = loop {
         let id = probes.next().ok_or_else(|| missing(name))?;
+        if let Some(body) = saved.take() {
+            break body;
+        }
         if let Some(body) = discover(job, id).await? {
             break body;
         }
@@ -488,7 +538,19 @@ pub(super) async fn recovered(
         return Err(lacks(name));
     }
     let proof = proof(Some(*set), *size, file).ok_or_else(|| lacks(name))?;
-    let first = first.resolve(Some(&proof))?;
+    let first = match first {
+        Sample::Placed(b) => b,
+        Sample::Numbered(p) => {
+            numbered::resolve(
+                job,
+                &ids[bodies.len()],
+                p,
+                &proof,
+                Expect::at(begin).slice(&proof),
+            )
+            .await?
+        }
+    };
     let repairs: Vec<_> = omitted
         .iter()
         .copied()
@@ -512,7 +574,7 @@ pub(super) async fn recovered(
     // body, even for a listing that is entirely out of order.
     let mut end = begin;
     let rest = stream::iter(bodies.len() + 1..ids.len())
-        .map(|i| placed(job, &ids[i], Some(&proof)))
+        .map(|i| placed(job, &ids[i], Some(&proof), None))
         .buffered(CONCURRENCY);
     let mut reads = stream::once(std::future::ready(Ok(Some(first))))
         .chain(rest)
@@ -600,12 +662,14 @@ async fn measure(
     short: bool,
     repairs: &[Omitted],
     proof: Option<&Par2Proof>,
-) -> Result<Vec<(String, u64)>, Error> {
+) -> Result<(Vec<(String, u64)>, bool), Error> {
     if short {
         return Err(lacks(name));
     }
-    let bodies = positions(job, ids, proof, None).await?;
-    place(job, name, ids, &bodies, complete, repairs, true).await
+    let (bodies, can_crop) = positions(job, ids, proof, None).await?;
+    place(job, name, ids, &bodies, complete, repairs, true)
+        .await
+        .map(|s| (s, can_crop))
 }
 
 /// Decoded offset and length per entry, or `None` when no provider has a usable copy.
@@ -615,10 +679,7 @@ async fn positions(
     proof: Option<&Par2Proof>,
     // When checking only the interior, both ends have already been read.
     interior: Option<(u64, u64, u64)>,
-) -> Result<Vec<Option<(u64, u64)>>, Error> {
-    let mut reads = stream::iter(0..ids.len())
-        .map(|i| discover(job, &ids[i]))
-        .buffered(CONCURRENCY);
+) -> Result<(Vec<Option<(u64, u64)>>, bool), Error> {
     let mut positions = Vec::with_capacity(ids.len());
     let mut numbered = false;
     let mut ordered = true;
@@ -626,6 +687,21 @@ async fn positions(
     let mut end = interior.map_or(0, |(at, _, _)| at);
     let skip = usize::from(interior.is_some());
     let count = ids.len() + 2 * skip;
+    let mut width = interior.map(|(w, _, _)| w);
+    let mut can_crop = true;
+    let slot = |i: usize| {
+        proof
+            .filter(|p| p.slice_md5.len() == count)
+            .and_then(|p| Expect::at((i + skip) as u64 * u64::from(p.slice_size)).slice(p))
+    };
+    let mut reads = stream::iter(0..ids.len())
+        .map(|i| async move {
+            if let Some(b) = slot(i).and_then(|e| super::articles::verified(job, &ids[i], e)) {
+                return Ok(Some(Sample::Placed(b)));
+            }
+            discover(job, &ids[i]).await
+        })
+        .buffered(CONCURRENCY);
     while let Some(result) = reads.next().await {
         let i = positions.len();
         let Some(sample) = result? else {
@@ -633,23 +709,35 @@ async fn positions(
             positions.push(None);
             continue;
         };
+        let expected = slot(i)
+            .filter(|_| proof.is_some_and(|p| width.is_none_or(|w| w == u64::from(p.slice_size))));
         let (offset, len, f, part, total) = match sample {
             Sample::Numbered(p)
-                if proof.is_none_or(|p| p.set_id.is_none() || p.slice_md5.is_empty()) =>
+                if expected.is_none() && proof.and_then(|proof| p.slot(proof)).is_none() =>
             {
                 numbered = true;
+                can_crop &= p.total.is_some();
                 (end, p.data.len() as u64, p.file_size, Some(p.part), p.total)
             }
             reply => {
                 let b = match reply {
                     Sample::Numbered(p) => {
-                        numbered::resolve(job, &ids[i], p, proof.ok_or(Error::Unresolved)?).await?
+                        numbered::resolve(
+                            job,
+                            &ids[i],
+                            p,
+                            proof.ok_or(Error::Unresolved)?,
+                            expected,
+                        )
+                        .await?
                     }
                     Sample::Placed(b) => b,
                 };
                 (b.offset, b.data.len() as u64, b.file_size, b.part, b.total)
             }
         };
+        let w = *width.get_or_insert(len);
+        can_crop &= len == w || (i + skip + 1 == count && len <= w);
         ordered &= offset == end
             && len != 0
             && *size.get_or_insert(f) == f
@@ -668,7 +756,7 @@ async fn positions(
     {
         return Err(Error::Unresolved);
     }
-    Ok(positions)
+    Ok((positions, !numbered || can_crop))
 }
 
 async fn place(

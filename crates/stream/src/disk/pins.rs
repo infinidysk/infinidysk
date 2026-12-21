@@ -244,7 +244,7 @@ impl Disk {
             let a = distinct
                 .entry(key(&article.id))
                 .or_insert_with(|| article.clone());
-            if a.id != article.id {
+            if a.id != article.id || a.expect.shared_rule(article.expect).is_none() {
                 return Err(PinError::Conflict);
             }
             a.expect = overlap(a.expect, article.expect)?;

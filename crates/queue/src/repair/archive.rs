@@ -534,7 +534,13 @@ async fn collect(
         let mut previous = None;
         let mut run = crate::repair::PacketRun::default();
         for segment in &file.segments {
-            if previous.is_some_and(|number: i64| segment.number != number.saturating_add(1)) {
+            if classified && !parity {
+                break;
+            }
+            let reply = budget.body(client, &segment.id).await;
+            if run.split(&reply)
+                || previous.is_some_and(|number: i64| segment.number != number.saturating_add(1))
+            {
                 run = crate::repair::PacketRun::default();
                 end_volume(reader, budget, charged)?;
                 classified |= !head.is_empty();
@@ -544,25 +550,24 @@ async fn collect(
             if classified && !parity {
                 break;
             }
-            let (bytes, _starts) =
-                match run.read(budget.body(client, &segment.id).await, segment.number) {
-                    Ok(body) => body,
-                    Err(Error::Source(
-                        infinidysk_nntp::Error::NotFound
-                        | infinidysk_nntp::Error::Yenc(_)
-                        | infinidysk_nntp::Error::TooLarge
-                        | infinidysk_nntp::Error::CrcMismatch { .. }
-                        | infinidysk_nntp::Error::Placement(_)
-                        | infinidysk_nntp::Error::Unresolved,
-                    )) => {
-                        run = crate::repair::PacketRun::default();
-                        end_volume(reader, budget, charged)?;
-                        classified |= !head.is_empty();
-                        head.clear();
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
+            let (bytes, _starts) = match run.read(reply, segment.number) {
+                Ok(body) => body,
+                Err(Error::Source(
+                    infinidysk_nntp::Error::NotFound
+                    | infinidysk_nntp::Error::Yenc(_)
+                    | infinidysk_nntp::Error::TooLarge
+                    | infinidysk_nntp::Error::CrcMismatch { .. }
+                    | infinidysk_nntp::Error::Placement(_)
+                    | infinidysk_nntp::Error::Unresolved,
+                )) => {
+                    run = crate::repair::PacketRun::default();
+                    end_volume(reader, budget, charged)?;
+                    classified |= !head.is_empty();
+                    head.clear();
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let data = bytes.as_ref();
             if !parity && !classified {
                 let needed = MAGIC.len() - head.len();

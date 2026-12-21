@@ -13,7 +13,7 @@ use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, T
 use infinidysk_queue::import::{self, Inspection};
 use infinidysk_queue::{HandoffJob, HandoffWriter, Queue, Submission, Written};
 use infinidysk_stream::Fault;
-use infinidysk_testkit::{Article, LoopbackServer, placed, post};
+use infinidysk_testkit::{Article, LoopbackServer, omit_ranges, placed, post};
 use simd_yenc::crc32;
 
 #[path = "import/downloads.rs"]
@@ -5504,15 +5504,6 @@ fn source_index(payload: &[u8], file_name: &[u8], size: u64, checks: bool) -> Ve
         outer_par2.extend(par2_packet(set_id, b"PAR 2.0\0IFSC\0\0\0\0", &slices));
     }
     outer_par2
-}
-
-fn omit_ranges(parts: &mut [Article]) {
-    for part in parts {
-        let start = part.wire.iter().position(|&c| c == b'\n').unwrap() + 1;
-        assert!(part.wire[start..].starts_with(b"=ypart "));
-        let n = part.wire[start..].iter().position(|&c| c == b'\n').unwrap();
-        part.wire.drain(start..=start + n);
-    }
 }
 
 const PART: usize = 16384;

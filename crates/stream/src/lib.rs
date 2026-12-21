@@ -728,6 +728,7 @@ impl SegmentReader {
             end => self.layout.locate(end - 1) + 1,
         };
         if self.early_target().is_some_and(|target| target >= self.end) {
+            self.reap_early(None);
             self.cancel_early();
         }
     }
@@ -878,6 +879,7 @@ impl SegmentReader {
     /// Drops fetches before `index`, or all of them when `index` is outside the window.
     fn align(&mut self, index: usize) {
         if self.early_target().is_some_and(|target| target < index) {
+            self.reap_early(None);
             self.cancel_early();
         }
         if index < self.head || index > self.next {
@@ -916,7 +918,7 @@ impl SegmentReader {
                 Some(Ok(_)) => return,
                 None => {
                     if let FetchTask::Running(task) = fetch.task {
-                        if streamed {
+                        if streamed && fetch.rescue_error.is_none() {
                             self.detach_for_crc(task, index, fetch.gap_epoch);
                         } else {
                             task.abort();
@@ -2057,6 +2059,7 @@ impl AsyncSeek for SegmentReader {
             if let Some(target) = self.early_target()
                 && (pos >= self.layout.len() || self.layout.locate(pos) != target)
             {
+                self.reap_early(None);
                 self.cancel_early();
             }
             self.continuing = None;

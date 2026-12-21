@@ -302,9 +302,8 @@ impl Held {
     }
 }
 
-#[derive(Clone, Copy)]
 enum HeaderFailure {
-    Later,
+    Later(Option<Box<infinidysk_nntp::Numbered>>),
     Unresolved,
 }
 
@@ -462,7 +461,7 @@ struct Chain {
 
 /// Articles held by the job and the size at which to check for cache evictions again.
 struct Bodies {
-    followed: HashSet<(String, u64)>,
+    followed: HashMap<(String, Expect), Option<articles::Sample>>,
     measured: HashMap<Vec<String>, numbered::Measurement>,
     pending_bytes: usize,
     entries: HashMap<String, Held>,
@@ -480,7 +479,7 @@ struct Bodies {
 impl Default for Bodies {
     fn default() -> Self {
         Self {
-            followed: HashSet::new(),
+            followed: HashMap::new(),
             measured: HashMap::new(),
             pending_bytes: 0,
             entries: HashMap::new(),
@@ -494,6 +493,14 @@ impl Default for Bodies {
 }
 
 impl Bodies {
+    fn reserve_pending(&mut self, len: usize) -> bool {
+        if self.pending_bytes + len > PAR2_TOTAL_BYTES {
+            return false;
+        }
+        self.pending_bytes += len;
+        true
+    }
+
     /// A shared ID can be correct at another offset in a different file.
     /// Only a newly implicated file warrants another pass.
     fn replan(&mut self, nzb: &Nzb) -> bool {
@@ -516,7 +523,12 @@ impl Bodies {
         self.measured
             .retain(|ids, _| !ids.iter().any(|id| self.misplaced.contains_key(id)));
         self.misplaced.clear();
-        self.pending_bytes = 0;
+        self.pending_bytes = self
+            .followed
+            .values()
+            .flatten()
+            .map(articles::Sample::len)
+            .sum();
         self.entries.clear();
         self.unavailable_tails.clear();
         self.other_failure = false;
@@ -838,6 +850,7 @@ async fn plan(
             percent,
         );
     job.step(Step::Headers, nzb.files.len() + rest);
+    let repairing_header = omitted.iter().any(|k| k.range.start == 0);
     let (mut firsts, mut failures): (Vec<_>, Vec<_>) = join_all(nzb.files.iter().map(|f| {
         let (job, id, n) = (Arc::clone(job), f.segments[0].id.clone(), f.segments.len());
         async move {
@@ -845,19 +858,17 @@ async fn plan(
             let first = match articles::sample(&job, &id, Some(Expect::header()), false).await {
                 Ok(Some(Sample::Placed(body))) => Some(First::keep(&job, id, body, n)),
                 Ok(Some(Sample::Numbered(part))) if part.part > 1 => {
-                    return Ok((None, Some(HeaderFailure::Later)));
+                    let saved = (repairing_header && job.bodies().reserve_pending(part.data.len()))
+                        .then_some(part);
+                    return Ok((None, Some(HeaderFailure::Later(saved))));
                 }
                 Ok(Some(Sample::Numbered(mut part))) => {
                     // Retain the payload only within the pending budget. A
                     // prefix suffices for naming until we know the slice.
                     let len = part.data.len();
-                    let mut bodies = job.bodies();
-                    if bodies.pending_bytes + len <= PAR2_TOTAL_BYTES {
-                        bodies.pending_bytes += len;
-                    } else if len > HEAD {
+                    if !job.bodies().reserve_pending(len) && len > HEAD {
                         part.data = Bytes::copy_from_slice(&part.data[..HEAD]);
                     }
-                    drop(bodies);
                     Some(First {
                         provider: Some(part.provider),
                         offset: 0,
@@ -869,7 +880,7 @@ async fn plan(
                     })
                 }
                 Ok(None) => None,
-                Err(Error::Missing(_)) => return Ok((None, Some(HeaderFailure::Later))),
+                Err(Error::Missing(_)) => return Ok((None, Some(HeaderFailure::Later(None)))),
                 Err(Error::Unresolved) => return Ok((None, Some(HeaderFailure::Unresolved))),
                 Err(e) => return Err(e),
             };
@@ -1035,14 +1046,7 @@ async fn plan(
             }
             // A blocked subject may hide wanted media. Preserve transient
             // errors before filtering and leave missing sidecars to layout.
-            let result = match layout::recovered(
-                job,
-                input,
-                &par2,
-                omitted,
-                input.first.is_none() && failures[i].is_none(),
-            )
-            .await
+            let result = match layout::recovered(job, input, &par2, omitted, &mut failures[i]).await
             {
                 Ok((volume, head)) => {
                     input.name.clone_from(&volume.name);
@@ -1147,14 +1151,14 @@ async fn plan(
             .and_then(|p| repairs.remove(&(p.set_id?, p.file_id, p.file_length)))
             .unwrap_or_default();
         let recovered = recovered.remove(&i);
-        let failure = failures[i];
+        let failure = failures[i].take();
         async move {
             if let Some(result) = recovered {
                 return result;
             }
             let Some(first) = first else {
                 match failure {
-                    Some(HeaderFailure::Later) => return Err(lacks(&name)),
+                    Some(HeaderFailure::Later(_)) => return Err(lacks(&name)),
                     Some(HeaderFailure::Unresolved) => return Err(Error::Unresolved),
                     None => {}
                 }

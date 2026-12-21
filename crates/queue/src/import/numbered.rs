@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::articles::{self, Sample};
 use super::par2::Par2;
-use super::{CONCURRENCY, Error, First, HEAD, HeaderFailure, Job, Nzb, missing};
+use super::{CONCURRENCY, Error, First, HeaderFailure, Job, Nzb, missing};
 
 pub(super) async fn check_headers(
     job: &Job,
@@ -18,72 +18,46 @@ pub(super) async fn check_headers(
 ) -> Result<(), Error> {
     for (i, first) in firsts.iter_mut().enumerate() {
         let Some(head) = first else { continue };
-        if par2.parity[i] || par2.files.is_empty() {
+        let Some(part) = &head.pending else { continue };
+        if par2.parity[i] {
             continue;
         }
         let file = &nzb.files[i];
         let id = &file.segments[0].id;
-        let len = head.len;
-        let prefix = (
-            head.file_size,
-            infinidysk_par2::hash_16k(
-                &head
-                    .pending
-                    .as_ref()
-                    .map_or_else(|| job.head(id), |p| p.data.clone()),
-            ),
-        );
+        let n = file.segments.len();
+        let prefix = (head.file_size, infinidysk_par2::hash_16k(&part.data));
         let mut options = HashMap::new();
         let bytes = file.bytes();
-        if len >= HEAD as u64 || len == head.file_size {
-            for (set, size, f) in &par2.files {
-                if f.length != head.file_size
-                    || f.length > bytes
-                    || u128::from(f.length) * 100 < u128::from(bytes) * 95
-                {
-                    continue;
-                }
-                let check = set.and_then(|_| {
-                    Expect::exact(0, u32::try_from(len).ok()?)
-                        .source(f, usize::try_from(*size).ok()?)
-                });
-                options
-                    .entry((f.length, f.hash_16k))
-                    .and_modify(|old| *old = None)
-                    .or_insert(check);
+        for (set, size, f) in &par2.files {
+            if f.length > bytes || u128::from(f.length) * 100 < u128::from(bytes) * 95 {
+                continue;
             }
+            let check = set
+                .filter(|_| f.slices.len() == n || head.len == *size)
+                .and_then(|_| Expect::at(0).source(f, usize::try_from(*size).ok()?));
+            options
+                .entry((f.length, f.hash_16k))
+                .and_modify(|old| *old = None)
+                .or_insert(check);
         }
         let bound = options.get(&prefix).copied().flatten();
         let speculative = !options.is_empty() && !options.contains_key(&prefix);
-        if !speculative && (bound.is_none() || head.pending.is_none()) {
+        let disputed = part.total.is_some_and(|t| t as usize != n) && bound.is_none() && !file.gap;
+        if !speculative && !disputed && bound.is_none() {
             continue;
         }
-        let Some(provider) = head.provider else {
-            continue;
-        };
-        let valid = head.pending.as_ref().and_then(|part| {
-            bound.and_then(|e| {
-                if part.data.len() as u64 != len {
-                    return None;
-                }
-                part.clone().place(e).ok()
-            })
-        });
-        let selected = if let Some(body) = valid {
+        let whole = part.data.len() as u64 == head.len;
+        let selected = if let Some(body) = bound
+            .filter(|_| whole)
+            .and_then(|e| part.clone().place(e).ok())
+        {
             Some(Sample::Placed(body))
         } else {
-            let skip = if head
-                .pending
-                .as_ref()
-                .is_none_or(|p| p.data.len() as u64 == len)
-            {
-                provider
-            } else {
-                u16::MAX
-            };
+            let skip = if whole { part.provider } else { u16::MAX };
             match articles::alternate(job, id, skip, Expect::header(), options).await {
                 Ok(reply) => reply,
                 Err(Error::Unresolved) => None,
+                Err(Error::Retry(_)) if speculative && !disputed => None,
                 Err(e) => return Err(e),
             }
         };
@@ -92,18 +66,17 @@ pub(super) async fn check_headers(
                 if !job.inspected() {
                     job.client.remember_verified(id, &body);
                 }
-                *first = Some(First::keep(job, id.clone(), body, file.segments.len()));
+                *first = Some(First::keep(job, id.clone(), body, n));
             }
-            Some(Sample::Numbered(other)) => {
-                let part = other;
+            Some(Sample::Numbered(part)) if part.part == 1 => {
                 head.provider = Some(part.provider);
                 head.len = part.data.len() as u64;
                 head.file_size = part.file_size;
                 head.total = part.total;
                 head.pending = Some(part);
             }
-            None if speculative => {}
-            None => {
+            _ if speculative && !disputed => {}
+            _ => {
                 *first = None;
                 failures[i] = Some(HeaderFailure::Unresolved);
             }
@@ -119,12 +92,16 @@ pub(super) async fn resolve(
     id: &str,
     part: Box<Numbered>,
     proof: &Par2Proof,
+    expected: Option<Expect>,
 ) -> Result<Body, Error> {
-    let e = part.slot(proof).ok_or(Error::Unresolved)?;
+    let slot = part.slot(proof);
     let provider = part.provider;
-    if let Ok(body) = part.place(e) {
+    if let Some(e) = slot
+        && let Ok(body) = part.place(e)
+    {
         return Ok(body);
     }
+    let e = expected.or(slot).ok_or(Error::Unresolved)?;
     match articles::alternate(job, id, provider, e, HashMap::new()).await? {
         Some(Sample::Placed(body)) => Ok(body),
         _ => Err(Error::Unresolved),
@@ -135,14 +112,70 @@ pub(super) async fn placed(
     job: &Job,
     id: &str,
     proof: Option<&Par2Proof>,
+    expected: Option<Expect>,
 ) -> Result<Option<Body>, Error> {
     match articles::discover(job, id).await? {
         Some(Sample::Numbered(p)) => Ok(Some(
-            resolve(job, id, p, proof.ok_or(Error::Unresolved)?).await?,
+            resolve(job, id, p, proof.ok_or(Error::Unresolved)?, expected).await?,
         )),
         Some(Sample::Placed(b)) => Ok(Some(b)),
         None => Ok(None),
     }
+}
+
+// Check both endpoints before opening the window of interior reads.
+async fn ordered(
+    job: &Job,
+    ids: &[String],
+    i: usize,
+    sample: Sample,
+    f: u64,
+    at: u64,
+    early: bool,
+) -> Result<Sample, Error> {
+    let n = ids.len();
+    let valid = |s: &Sample| {
+        let (size, part, total, start) = match s {
+            Sample::Placed(b) => (b.file_size, b.part, b.total, Some(b.offset)),
+            Sample::Numbered(p) => (p.file_size, Some(p.part), p.total, None),
+        };
+        size == f
+            && part.is_none_or(|p| p as usize == i + 1)
+            && total.is_none_or(|t| t as usize == n)
+            && start.is_none_or(|a| {
+                if early {
+                    a >= at && a.checked_add(s.len() as u64) == Some(f)
+                } else {
+                    a == at
+                }
+            })
+            && s.len() > 0
+            && at.checked_add(s.len() as u64).is_some_and(|end| {
+                if early {
+                    end <= f && f - end >= (n - 2) as u64
+                } else if i + 1 == n {
+                    end == f
+                } else {
+                    end < f
+                }
+            })
+    };
+    if valid(&sample) {
+        return Ok(sample);
+    }
+    let Sample::Numbered(p) = sample else {
+        return Err(Error::Unresolved);
+    };
+    articles::alternate(
+        job,
+        &ids[i],
+        p.provider,
+        Expect::discovery(),
+        HashMap::new(),
+    )
+    .await?
+    .filter(valid)
+    .ok_or(Error::Unresolved)
 }
 
 // Scoped to a single queue attempt. A conflicting read invalidates its file.
@@ -200,16 +233,25 @@ pub(super) async fn measure(
         return Ok((ids.iter().cloned().zip(sizes).collect(), can_crop));
     }
     let mut can_crop = first.pending.as_ref().is_none_or(|p| p.total.is_some());
-    let mut last = None;
+    let mut last = if n > 1 {
+        let sample = match tail {
+            Some(p) => Sample::Numbered(p),
+            None => articles::discover(job, &ids[n - 1])
+                .await?
+                .ok_or_else(|| missing(name))?,
+        };
+        Some(ordered(job, ids, n - 1, sample, f, first.len, n > 2).await?)
+    } else {
+        None
+    };
     let mut sizes = vec![(ids[0].clone(), first.len)];
     let mut end = first.len;
-    let through = n - usize::from(tail.is_some());
-    let mut reads = stream::iter(1..through)
+    let mut reads = stream::iter(1..n - 1)
         .map(|i| articles::discover(job, &ids[i]))
         .buffered(CONCURRENCY);
     for (i, id) in ids.iter().enumerate().skip(1) {
-        let sample = if i == through {
-            Sample::Numbered(tail.clone().ok_or(Error::Unresolved)?)
+        let sample = if i + 1 == n {
+            last.take().ok_or(Error::Unresolved)?
         } else {
             reads
                 .next()
@@ -217,33 +259,10 @@ pub(super) async fn measure(
                 .ok_or(Error::Unresolved)??
                 .ok_or_else(|| missing(name))?
         };
-        let len = match &sample {
-            Sample::Placed(b)
-                if b.file_size == f
-                    && b.offset == end
-                    && b.part.is_none_or(|p| p as usize == i + 1)
-                    && b.total.is_none_or(|t| t as usize == n) =>
-            {
-                b.data.len()
-            }
-            Sample::Numbered(b)
-                if b.file_size == f
-                    && b.part as usize == i + 1
-                    && b.total.is_none_or(|t| t as usize == n) =>
-            {
-                can_crop &= b.total.is_some();
-                b.data.len()
-            }
-            _ => return Err(Error::Unresolved),
-        };
-        if len == 0 {
-            return Err(Error::Unresolved);
-        }
-        end = end
-            .checked_add(len as u64)
-            .filter(|&e| e <= f)
-            .ok_or(Error::Unresolved)?;
-        let len = len as u64;
+        let sample = ordered(job, ids, i, sample, f, end, false).await?;
+        can_crop &= !matches!(&sample, Sample::Numbered(p) if p.total.is_none());
+        let len = sample.len() as u64;
+        end += len;
         can_crop &= if i + 1 < n {
             len == first.len
         } else {

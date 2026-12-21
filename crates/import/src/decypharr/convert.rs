@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use infinidysk_core::{ByteRange, FileMeta, FilePart, MultipartFile, NzbFile, Segment, Segments};
-use infinidysk_nntp::Client;
+use infinidysk_nntp::{Client, Error as ReadError, Expect};
 
 use super::codec::NzbFileMeta;
 use super::meta::{self, Run, Skip, ValidSeg};
@@ -41,7 +41,9 @@ use ConversionError::Invalid;
 /// Keep only geometry, never a file's worth of decoded bodies.
 #[derive(Clone, Copy)]
 struct Article {
-    offset: u64,
+    offset: Option<u64>,
+    part: Option<u32>,
+    total: Option<u32>,
     len: u32,
     file_size: u64,
 }
@@ -61,28 +63,41 @@ impl<'a> Probes<'a, '_> {
             return Err(ConversionError::ProbeLimit);
         }
         *self.fetched += 1;
-        let body = probe::article(self.client, id)
+        let article = match self
+            .client
+            .migration_probe(id, Some(Expect::discovery()))
             .await
-            .map_err(|error| match error {
-                infinidysk_nntp::Error::NotFound => ConversionError::MissingArticle,
-                _ if probe::is_provider_error(&error) => ConversionError::Provider,
-                _ => Invalid("probe article could not be decoded"),
-            })?;
-        let len = u32::try_from(body.data.len()).map_err(|_| Invalid("probe article too large"))?;
-        if len == 0
-            || body.announced != u64::from(len)
-            || body
-                .offset
-                .checked_add(u64::from(len))
-                .is_none_or(|end| end > body.file_size)
         {
+            Ok(b)
+                if b.announced == b.data.len() as u64
+                    && b.offset
+                        .checked_add(b.announced)
+                        .is_some_and(|end| end <= b.file_size) =>
+            {
+                Article {
+                    offset: Some(b.offset),
+                    part: b.part,
+                    total: b.total,
+                    file_size: b.file_size,
+                    len: u32::try_from(b.data.len())
+                        .map_err(|_| Invalid("probe article too large"))?,
+                }
+            }
+            Err(ReadError::NoRange(p)) => Article {
+                offset: None,
+                part: Some(p.part),
+                total: p.total,
+                file_size: p.file_size,
+                len: u32::try_from(p.data.len()).map_err(|_| Invalid("probe article too large"))?,
+            },
+            Err(ReadError::NotFound) => return Err(ConversionError::MissingArticle),
+            Err(e) if probe::is_provider_error(&e) => return Err(ConversionError::Provider),
+            Err(_) => return Err(Invalid("probe article could not be decoded")),
+            Ok(_) => return Err(Invalid("probe article disagrees with its yEnc headers")),
+        };
+        if article.len == 0 {
             return Err(Invalid("probe article disagrees with its yEnc headers"));
         }
-        let article = Article {
-            offset: body.offset,
-            len,
-            file_size: body.file_size,
-        };
         self.articles.insert(id, article);
         Ok(article)
     }
@@ -98,8 +113,13 @@ impl<'a> Probes<'a, '_> {
         let first = &run[0];
         let (last, body) = run.split_last().expect("validated runs are nonempty");
         let tail = self.get(last.id).await?;
+        let mut numbered = tail.offset.is_none();
+        let tail_at = tail
+            .offset
+            .or_else(|| tail.file_size.checked_sub(u64::from(tail.len)))
+            .ok_or(Invalid("invalid tail length"))?;
         let tail_end = if plain {
-            if tail.offset + u64::from(tail.len) != tail.file_size {
+            if tail_at + u64::from(tail.len) != tail.file_size {
                 return Err(Invalid("plain post does not cover the posted file"));
             }
             u64::from(tail.len)
@@ -114,9 +134,9 @@ impl<'a> Probes<'a, '_> {
 
         // If the tail disproves a uniform estimate, the measured head alone
         // cannot establish the remaining boundaries.
-        let measure_all = measure_all
-            || (plain
-                && (body.len() as u64).checked_mul(u64::from(first.bytes)) != Some(tail.offset));
+        let mut measure_all = measure_all
+            || numbered
+            || (plain && (body.len() as u64).checked_mul(u64::from(first.bytes)) != Some(tail_at));
         if measure_all && run.len() > MAX_PROBES {
             return Err(ConversionError::ProbeLimit);
         }
@@ -125,10 +145,13 @@ impl<'a> Probes<'a, '_> {
                 (0, first.bytes)
             } else {
                 let head = self.get(first.id).await?;
-                if head.file_size != tail.file_size || (plain && head.offset != 0) {
+                measure_all |= head.offset.is_none();
+                if head.file_size != tail.file_size
+                    || (plain && head.offset.is_some_and(|at| at != 0))
+                {
                     return Err(Invalid("inconsistent posted article headers"));
                 }
-                (head.offset, head.len)
+                (head.offset.unwrap_or(0), head.len)
             };
         let mut segments = Segments {
             sizes_trusted: true,
@@ -136,10 +159,21 @@ impl<'a> Probes<'a, '_> {
         };
         segments.items.reserve(run.len());
         let mut at = offset;
-        for seg in body {
+        let fits = |a: Article, i: usize| {
+            a.part.is_none_or(|p| p as usize == i + 1)
+                && a.total.is_none_or(|t| t as usize == run.len())
+        };
+        let mut ordered = offset == 0
+            && tail_at + u64::from(tail.len) == tail.file_size
+            && fits(tail, body.len());
+        for (i, seg) in body.iter().enumerate() {
             let size = if measure_all {
                 let article = self.get(seg.id).await?;
-                if article.offset != at || article.file_size != tail.file_size {
+                numbered |= article.offset.is_none();
+                ordered &= fits(article, i);
+                if article.offset.is_some_and(|start| start != at)
+                    || article.file_size != tail.file_size
+                {
                     return Err(Invalid("inconsistent posted article headers"));
                 }
                 article.len
@@ -156,7 +190,18 @@ impl<'a> Probes<'a, '_> {
                 .ok_or(Invalid("article offset overflow"))?;
             segments.items.push(segment(seg, size));
         }
-        if at != tail.offset {
+        if numbered
+            && (!ordered
+                || run
+                    .iter()
+                    .map(|s| s.id)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    != run.len())
+        {
+            return Err(Invalid("inconsistent numbered article headers"));
+        }
+        if at != tail_at {
             return Err(Invalid(if plain {
                 "plain post does not cover the posted file"
             } else {
@@ -168,7 +213,7 @@ impl<'a> Probes<'a, '_> {
             segments,
             offset,
             offset + first.data_start,
-            tail.offset + tail_end,
+            tail_at + tail_end,
         ))
     }
 }

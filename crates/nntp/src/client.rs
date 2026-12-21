@@ -1046,7 +1046,10 @@ impl Client {
                 workload: Workload::Queue,
                 probe: Some(probe.clone()),
                 expect: Some(expect),
-                retry: Some(Arc::new(Alternates { except, prefixes })),
+                retry: Some(Arc::new(Alternates {
+                    except: vec![except],
+                    prefixes,
+                })),
                 cache: CachePolicy::SkipBody,
                 ..Tag::UNTRACKED
             },
@@ -1064,7 +1067,17 @@ impl Client {
     /// Fetch a one-time import probe. Leave the file retryable if a quota kept
     /// a possible copy unchecked, even when a different backbone returned 430.
     pub async fn migration_body(&self, message_id: &str) -> Result<Body, Error> {
+        self.migration_probe(message_id, None).await
+    }
+
+    /// Opt into discovery only when the importer can verify a complete run.
+    pub async fn migration_probe(
+        &self,
+        message_id: &str,
+        expect: Option<Expect>,
+    ) -> Result<Body, Error> {
         let tag = Tag {
+            expect,
             workload: Workload::Queue,
             migration: true,
             ..Tag::UNTRACKED
@@ -1148,7 +1161,7 @@ impl Client {
         probe: Option<&Probe>,
         run: Option<&Arc<RunBudget>>,
     ) -> Result<Body, Error> {
-        self.provider_body_placed_within(message_id, workload, probe, run, None)
+        self.provider_body_placed_within(message_id, workload, probe, run, None, &[])
             .await
     }
 
@@ -1161,8 +1174,15 @@ impl Client {
         probe: Option<&Probe>,
         run: Option<&Arc<RunBudget>>,
         expect: Option<Expect>,
+        except: &[u16],
     ) -> Result<Body, Error> {
         let tag = Tag {
+            retry: (!except.is_empty()).then(|| {
+                Arc::new(Alternates {
+                    except: except.to_vec(),
+                    prefixes: HashMap::new(),
+                })
+            }),
             expect,
             workload,
             probe: probe.cloned(),
@@ -1671,7 +1691,19 @@ impl Client {
             } else if state.quota_skipped {
                 Error::QuotaExhausted
             } else {
-                unplaced
+                match (&unplaced, &state.placed) {
+                    (Error::NoRange(p), Some((b, _)))
+                        if !b.agree
+                            || b.offset == 0
+                            || b.part != Some(p.part)
+                            || b.total != p.total
+                            || b.file_size != p.file_size
+                            || b.decoded.unwrap_or(b.len) != p.data.len() as u64 =>
+                    {
+                        Error::Unresolved
+                    }
+                    _ => unplaced,
+                }
             };
             return CascadeOutcome {
                 result: Err(error),
@@ -1762,7 +1794,7 @@ impl Client {
             .base
             .retry
             .as_ref()
-            .is_some_and(|r| r.except == entry.id)
+            .is_some_and(|r| r.except.contains(&entry.id))
         {
             return EntryStep::Continue;
         }
@@ -1918,10 +1950,20 @@ impl Client {
                 part.provider = entry.id;
                 match expected.map(|e| e.rule) {
                     Some(Rule::Header) if part.part != 1 => {
-                        state.unplaced.get_or_insert(Error::NoRange(part));
+                        match &state.unplaced {
+                            None => state.unplaced = Some(Error::NoRange(part)),
+                            Some(Error::NoRange(old))
+                                if old.part == part.part
+                                    && old.total == part.total
+                                    && old.file_size == part.file_size
+                                    && old.data.len() == part.data.len() => {}
+                            _ => state.unplaced = Some(Error::Unresolved),
+                        }
                         return EntryStep::Attempted;
                     }
-                    Some(Rule::Discover | Rule::Header | Rule::Compatibility) => {
+                    Some(
+                        Rule::Discover | Rule::DiscoverAt | Rule::Header | Rule::Compatibility,
+                    ) => {
                         return EntryStep::Done(Err(Error::NoRange(part)));
                     }
                     _ => {
@@ -2023,7 +2065,7 @@ impl Client {
 }
 
 pub(crate) struct Alternates {
-    except: u16,
+    except: Vec<u16>,
     prefixes: HashMap<(u64, [u8; 16]), Option<Expect>>,
 }
 

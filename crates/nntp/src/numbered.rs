@@ -53,6 +53,7 @@ pub struct Inferred {
 pub(crate) enum Rule {
     Explicit,
     Discover,
+    DiscoverAt,
     Header,
     Compatibility,
     Slice {
@@ -76,6 +77,16 @@ impl Expect {
             ..Self::at(0)
         }
     }
+    /// Keep the known span for explicit replies while repair checks numbered
+    /// candidates against all the remaining source descriptions.
+    #[must_use]
+    pub const fn discover_at(self) -> Self {
+        Self {
+            rule: Rule::DiscoverAt,
+            ..self
+        }
+    }
+
     #[must_use]
     pub const fn header() -> Self {
         Self {
@@ -269,41 +280,53 @@ impl Expect {
         spans
     }
 
+    fn accepts_slice(self, file_size: u64, check: SliceCheck) -> bool {
+        let Rule::Run {
+            index,
+            count,
+            end,
+            from_start,
+            ..
+        } = self.rule
+        else {
+            return false;
+        };
+        let width = u64::from(check.size);
+        let slot = self.offset / width;
+        let remaining = file_size.div_ceil(width).saturating_sub(slot);
+        let after = u64::from(count.saturating_sub(index));
+        self.accepts_inferred(file_size)
+            && (if from_start {
+                slot == u64::from(index)
+            } else {
+                slot >= u64::from(index)
+            })
+            && (if end == file_size {
+                remaining == after
+            } else {
+                remaining >= after
+            })
+    }
+
     /// Intersection of owners' placement requirements for a shared pin.
     pub fn shared_rule(mut self, other: Self) -> Option<Self> {
         self.rule = match (self.rule, other.rule) {
             (a, b) if a == b => a,
             (Rule::Explicit, _) | (_, Rule::Explicit) => Rule::Explicit,
-            (Rule::Slice { file_size, .. }, Rule::Run { .. })
-                if other.accepts_inferred(file_size) =>
+            (Rule::Slice { file_size, check }, Rule::Run { .. })
+                if other.accepts_slice(file_size, check) =>
             {
                 self.rule
             }
-            (Rule::Run { .. }, Rule::Slice { file_size, .. })
-                if self.accepts_inferred(file_size) =>
+            (Rule::Run { .. }, Rule::Slice { file_size, check })
+                if self.accepts_slice(file_size, check) =>
             {
                 other.rule
             }
-            (
-                Rule::Run {
-                    end: a,
-                    complete: ca,
-                    ..
-                },
-                Rule::Run {
-                    end: b,
-                    complete: cb,
-                    ..
-                },
-            ) => {
-                if (ca && !other.accepts_inferred(a)) || (cb && !self.accepts_inferred(b)) {
-                    return None;
-                }
-                if ca || (!cb && a >= b) {
-                    self.rule
-                } else {
-                    other.rule
-                }
+            (Rule::Run { .. }, Rule::Run { .. })
+                if self.complete().rule == other.complete().rule =>
+            {
+                self.complete().rule
             }
             _ => return None,
         };

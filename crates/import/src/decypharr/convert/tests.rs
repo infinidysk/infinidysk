@@ -293,35 +293,44 @@ async fn variable_articles_play_across_measured_plain_and_archive_boundaries() {
     let data = Corpus::generate(10, 4, P).data;
     let data = &data[..3 * P + 1000];
     let edges = [0, P, 2 * P + 104, 3 * P, data.len()];
-    let articles = edges.windows(2).enumerate().map(|(i, w)| {
-        placed(
-            &format!("a-{i}@loopback"),
-            i + 1,
-            4,
-            data.len(),
-            w[0],
-            &data[w[0]..w[1]],
-        )
-    });
-    let server = LoopbackServer::start(articles).await.unwrap();
-    for (kind, start, end, sizes) in [
-        ("rar", 100, 401, [4096, 4200, 3992]),
-        ("media", 0, 1000, [4096, 4200, 3992]),
-        ("media", 0, 1000, [4000; 3]),
-    ] {
-        let source = file(
-            kind,
-            &[
-                (1, "a-0", start, sizes[0] - start),
-                (2, "a-1", 0, sizes[1]),
-                (3, "a-2", 0, sizes[2]),
-                (4, "a-3", 0, end),
-            ],
-        );
-        let meta = convert(&source, &loopback_client(&server)).await.unwrap();
-        let start = usize::try_from(start).unwrap();
-        let end = 3 * P + usize::try_from(end).unwrap();
-        playback(&server, &meta, &data[start..end], &[edges[2] - start]).await;
+    let mut articles: Vec<_> = edges
+        .windows(2)
+        .enumerate()
+        .map(|(i, w)| {
+            placed(
+                &format!("a-{i}@loopback"),
+                i + 1,
+                4,
+                data.len(),
+                w[0],
+                &data[w[0]..w[1]],
+            )
+        })
+        .collect();
+    for numbered in [false, true] {
+        if numbered {
+            infinidysk_testkit::omit_ranges(&mut articles);
+        }
+        let server = LoopbackServer::start(articles.clone()).await.unwrap();
+        for (kind, start, end, sizes) in [
+            ("rar", 100, 401, [4096, 4200, 3992]),
+            ("media", 0, 1000, [4096, 4200, 3992]),
+            ("media", 0, 1000, [4000; 3]),
+        ] {
+            let source = file(
+                kind,
+                &[
+                    (1, "a-0", start, sizes[0] - start),
+                    (2, "a-1", 0, sizes[1]),
+                    (3, "a-2", 0, sizes[2]),
+                    (4, "a-3", 0, end),
+                ],
+            );
+            let meta = convert(&source, &loopback_client(&server)).await.unwrap();
+            let start = usize::try_from(start).unwrap();
+            let end = 3 * P + usize::try_from(end).unwrap();
+            playback(&server, &meta, &data[start..end], &[edges[2] - start]).await;
+        }
     }
 }
 

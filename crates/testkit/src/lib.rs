@@ -12,7 +12,7 @@ mod server;
 pub mod sim;
 mod socks;
 
-pub use corpus::{Article, Corpus, placed, post};
+pub use corpus::{Article, Corpus, omit_ranges, placed, post};
 pub use postgres::{FakePostgres, Login};
 pub use server::{Impairment, LoopbackServer, QuitReply, Refusal, self_signed_server_config_for};
 pub use socks::{SocksConfig, SocksProxy};

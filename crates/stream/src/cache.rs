@@ -445,8 +445,11 @@ impl Cache {
                     // A concurrent geometry-only read cannot weaken an accepted slice.
                     if old.posted.offset != entry.posted.offset
                         || old.data.len() != entry.data.len()
-                        || entry.posted.inferred.is_none_or(|i| i.check.is_some())
-                        || old.posted.inferred.is_some_and(|i| i.check.is_none())
+                        || entry.posted.inferred.is_none()
+                        || old.posted.inferred.is_some_and(|i| {
+                            i.check.is_none()
+                                || entry.posted.inferred.is_some_and(|new| new.check.is_some())
+                        })
                     {
                         *old = entry.clone();
                     }

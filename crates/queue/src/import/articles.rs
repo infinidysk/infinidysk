@@ -70,21 +70,17 @@ pub(super) async fn position(
         .map(|b| (b.offset, b.data.len() as u64)))
 }
 
+#[derive(Clone)]
 pub(super) enum Sample {
     Placed(Body),
     Numbered(Box<infinidysk_nntp::Numbered>),
 }
 
 impl Sample {
-    pub(super) fn resolve(self, proof: Option<&infinidysk_core::Par2Proof>) -> Result<Body, Error> {
+    pub(super) fn len(&self) -> usize {
         match self {
-            Self::Placed(body) => Ok(body),
-            Self::Numbered(part) => {
-                let slot = proof
-                    .and_then(|proof| part.slot(proof))
-                    .ok_or(Error::Unresolved)?;
-                part.place(slot).map_err(|_| Error::Unresolved)
-            }
+            Self::Placed(b) => b.data.len(),
+            Self::Numbered(p) => p.data.len(),
         }
     }
 }
@@ -148,6 +144,24 @@ pub(super) async fn sample(
     classify(job, id, body)
 }
 
+/// Only reuse a winning alternate when it satisfies this particular slice.
+pub(super) fn verified(job: &Job, id: &str, expect: Expect) -> Option<Body> {
+    expect.check()?;
+    let bodies = job.bodies();
+    if bodies.followed.is_empty() {
+        return None;
+    }
+    let prior = bodies
+        .followed
+        .get(&(id.to_owned(), expect))
+        .or_else(|| bodies.followed.get(&(id.to_owned(), Expect::header())))?;
+    let Sample::Placed(body) = prior.as_ref()?.clone() else {
+        return None;
+    };
+    drop(bodies);
+    (expect.admits_body(&body) && expect.accepts_evidence(body.inferred)).then_some(body)
+}
+
 pub(super) async fn alternate(
     job: &Job,
     id: &str,
@@ -155,8 +169,29 @@ pub(super) async fn alternate(
     expect: Expect,
     prefixes: std::collections::HashMap<(u64, [u8; 16]), Option<Expect>>,
 ) -> Result<Option<Sample>, Error> {
-    if !job.bodies().followed.insert((id.to_owned(), expect.offset)) {
-        return Err(Error::Unresolved);
+    let key = (id.to_owned(), expect);
+    let previous = job.bodies().followed.get(&key).cloned();
+    if let Some(previous) = previous {
+        // An ID can be shared by listings with different candidate sources.
+        return Ok(previous.filter(|sample| {
+            if prefixes.is_empty() {
+                return true;
+            }
+            let (size, data, inferred) = match sample {
+                Sample::Placed(b) => (b.file_size, &b.data, b.inferred),
+                Sample::Numbered(p) => (p.file_size, &p.data, None),
+            };
+            prefixes
+                .get(&(size, infinidysk_par2::hash_16k(data)))
+                .is_some_and(|slot| {
+                    slot.is_none_or(|e| {
+                        matches!(sample, Sample::Placed(_)) && e.accepts_evidence(inferred)
+                    })
+                })
+        }));
+    }
+    if let Some(b) = verified(job, id, expect) {
+        return Ok(Some(Sample::Placed(b)));
     }
     let (_slot, probe) = job.slot().await;
     job.charge()?;
@@ -167,7 +202,26 @@ pub(super) async fn alternate(
         .await;
     job.progress.answer();
     job.done(&probe);
-    classify(job, id, result)
+    // Excluding a provider can never prove that the ID is missing.
+    let sample = match result {
+        Err(infinidysk_nntp::Error::NotFound | infinidysk_nntp::Error::Unresolved) => None,
+        other => classify(job, id, other)?,
+    };
+    let mut bodies = job.bodies();
+    if bodies.reserve_pending(sample.as_ref().map_or(0, Sample::len)) {
+        bodies.followed.insert(key, sample.clone());
+        drop(bodies);
+        if let Some(Sample::Placed(b)) = &sample {
+            job.hold(
+                id.to_owned(),
+                super::Held {
+                    inferred: b.inferred,
+                    ..super::Held::whole(b.offset, b.data.clone())
+                },
+            );
+        }
+    }
+    Ok(sample)
 }
 
 fn classify(
