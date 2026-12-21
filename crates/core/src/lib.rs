@@ -62,6 +62,30 @@ pub fn experiment(name: &str) -> bool {
     experiments().iter().any(|on| on == name)
 }
 
+/// Formats decimal byte sizes (KB = 10^3, MB = 10^6, GB = 10^9, TB = 10^12).
+#[must_use]
+pub fn format_decimal_bytes(bytes: u64) -> String {
+    const KB: u64 = 1_000;
+    const MB: u64 = 1_000_000;
+    const GB: u64 = 1_000_000_000;
+    const TB: u64 = 1_000_000_000_000;
+
+    let (unit, label) = if bytes >= TB {
+        (TB, "TB")
+    } else if bytes >= GB {
+        (GB, "GB")
+    } else if bytes >= MB {
+        (MB, "MB")
+    } else if bytes >= KB {
+        (KB, "KB")
+    } else {
+        return format!("{bytes} B");
+    };
+    let whole = bytes / unit;
+    let tenths = (bytes % unit) / (unit / 10);
+    format!("{whole}.{tenths} {label}")
+}
+
 macro_rules! id {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
@@ -190,6 +214,15 @@ impl ByteRange {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decimal_byte_formatting_uses_base_10_units() {
+        assert_eq!(format_decimal_bytes(999), "999 B");
+        assert_eq!(format_decimal_bytes(1_500), "1.5 KB");
+        assert_eq!(format_decimal_bytes(2_500_000), "2.5 MB");
+        assert_eq!(format_decimal_bytes(1_200_000_000), "1.2 GB");
+        assert_eq!(format_decimal_bytes(3_400_000_000_000), "3.4 TB");
+    }
 
     #[test]
     fn ids_paths_round_trip_only_in_their_own_spelling() {

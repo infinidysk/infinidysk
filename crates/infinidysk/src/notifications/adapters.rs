@@ -306,7 +306,7 @@ impl Destination {
                 json!({
                     "embeds": [{
                         "title": title,
-                        "description": clip(message.body, 4000),
+                        "description": clip(&escape_discord(message.body), 4000),
                         "color": severity.discord_color(),
                         "timestamp": format!("{timestamp:.3}"),
                     }],
@@ -317,11 +317,12 @@ impl Destination {
             }
             Self::Slack { .. } => json!({
                 "text": format!(
-                    "{} *{}*\n{}",
+                    "{} {}\n{}",
                     severity.slack_emoji(),
                     escape_slack(&title),
                     escape_slack(&clip(message.body, 3000)),
                 ),
+                "mrkdwn": false,
                 "unfurl_links": false,
                 "unfurl_media": false,
             })
@@ -960,7 +961,7 @@ fn is_url_safe(value: &str, min: usize, max: usize) -> bool {
 /// Cuts `text` to at most `max_bytes` UTF-8 bytes on a character boundary,
 /// ending in `…` when cut. A byte limit is never looser than a service's
 /// character or UTF-16 limit of the same number.
-fn clip(text: &str, max_bytes: usize) -> Cow<'_, str> {
+pub(super) fn clip(text: &str, max_bytes: usize) -> Cow<'_, str> {
     if text.len() <= max_bytes {
         return Cow::Borrowed(text);
     }
@@ -1001,6 +1002,21 @@ fn ntfy_body(topic: &str, title: &str, body: &str, severity: Severity) -> Vec<u8
         }
     }
     best
+}
+
+/// Keep punctuation in user-supplied names literal in embed descriptions.
+fn escape_discord(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(
+            c,
+            '\\' | '*' | '_' | '~' | '`' | '|' | '[' | ']' | '#' | '>' | '<'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Slack's control characters. Markdown marks like `*` stay as typed.
