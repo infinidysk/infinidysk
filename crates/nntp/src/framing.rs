@@ -528,10 +528,11 @@ impl BodyFramer {
                     )
                 }))
         {
-            self.state = State::Drain {
-                error: Some(Error::Unresolved),
-            };
-            return Advance::more(used);
+            // We may be in the middle of a payload line. Keep the decoder's
+            // dot-stuffing state until it finds a control line or terminator.
+            body.wrong = true;
+            body.sink.with(Vec::clear);
+            body.len = 0;
         }
         if body.len > max_decoded_len {
             self.state = State::Finished;
@@ -663,7 +664,11 @@ impl BodyFramer {
         // Rest of a `=y…` line; data resumes at a line start.
         body.decoder = DecoderState::default();
         let next = if body.wrong {
-            if line.starts_with(b"end") {
+            if !body.explicit && body.header.multipart() {
+                State::Drain {
+                    error: Some(Error::Unresolved),
+                }
+            } else if line.starts_with(b"end") {
                 State::Drain {
                     error: Some(placement_error(
                         body.header,
@@ -1075,6 +1080,12 @@ mod tests {
 
     #[test]
     fn missing_ranges_are_private_and_split_headers_cannot_relabel_payload() {
+        // When a buffer ends before this literal dot, the dot is still
+        // payload. Draining must leave the next pipelined reply intact.
+        let wire = b"222 0 <req@test>\r\n=ybegin part=2 total=2 line=128 size=8 name=a\r\nkkk.\r\n=yend size=4\r\n.\r\n";
+        let (result, used) = drive(wire, 3, Some(Expect::exact(4, 4)), 32);
+        assert!(matches!(result, Err(Error::Unresolved)));
+        assert_eq!(used, wire.len());
         for chunk in [1, 2, 7, 1024] {
             let decode = |fields: &str, lines: &str| {
                 let wire = format!(

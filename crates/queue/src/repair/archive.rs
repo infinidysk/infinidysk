@@ -534,13 +534,13 @@ async fn collect(
         let mut previous = None;
         let mut run = crate::repair::PacketRun::default();
         for segment in &file.segments {
-            if classified && !parity {
+            let gap =
+                previous.is_some_and(|number: i64| segment.number != number.saturating_add(1));
+            if !parity && (classified || (gap && !head.is_empty())) {
                 break;
             }
             let reply = budget.body(client, &segment.id).await;
-            if run.split(&reply)
-                || previous.is_some_and(|number: i64| segment.number != number.saturating_add(1))
-            {
+            if gap || run.split(&reply) {
                 run = crate::repair::PacketRun::default();
                 end_volume(reader, budget, charged)?;
                 classified |= !head.is_empty();

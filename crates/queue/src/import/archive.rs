@@ -578,7 +578,15 @@ pub(super) fn expand(job: &Arc<Job>, outputs: Vec<Output>, level: usize) -> Outp
                 out.push(o);
                 continue;
             }
-            let volume = Volume::of(o.path.join("/"), &o.meta);
+            let mut volume = Volume::of(o.path.join("/"), &o.meta);
+            // The outer archive can retain a whole numbered run even when
+            // the inner member would discard the evidence for its offsets.
+            volume.can_crop = !volume.parts.iter().any(|p| {
+                p.segments
+                    .items
+                    .first()
+                    .is_some_and(|s| job.bodies().keep_whole.contains(&s.id))
+            });
             // A RAR volume must carry the signature; 7z continuation volumes have none.
             let key = match key {
                 Some((0, set, n)) => {

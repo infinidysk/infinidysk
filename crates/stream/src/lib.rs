@@ -1639,6 +1639,7 @@ impl SegmentReader {
                 expect: ExpectPolicy::Fixed(head_expect),
                 ..hole
             };
+            self.reap_early(None);
             self.cancel_early();
             tracing::debug!(segment = index, "hedging slow segment");
             self.note(Event::Hedge {

@@ -300,17 +300,13 @@ pub(super) async fn layout(
         Held { inferred, ..held }
     };
     let mut cached = Vec::new();
-    let mut trusted = false;
+    let mut trusted = true;
     let (sizes, can_crop) = match last {
         // The original listing can still have a plausible count and both ends.
         _ if !repairs.is_empty() => {
-            trusted = true;
             measure(job, &name, &ids, complete, false, repairs, proof.as_ref()).await?
         }
-        Some(last) if n == 1 => {
-            trusted = true;
-            (ids.into_iter().map(|id| (id, last)).collect(), true)
-        }
+        Some(last) if n == 1 => (ids.into_iter().map(|id| (id, last)).collect(), true),
         // No expected offset: a wrong part must reach `measure`, not look missing.
         _ if n > 1
             && first.offset == 0
@@ -350,7 +346,6 @@ pub(super) async fn layout(
                     if !unordered && b.offset == part * (n - 1) && b.data.len() as u64 == last =>
                 {
                     cached.push((ids[tail].clone(), last_held(b)));
-                    trusted = true;
                     fit(ids, last, false).await?
                 }
                 // A tail can hold only closing headers. Keep the failed BODY probe
@@ -377,7 +372,6 @@ pub(super) async fn layout(
                     tracing::debug!(target: "infinidysk_queue::import", file = name, claimed = total, "posted size disproved");
                     let last = b.data.len() as u64;
                     cached.push((ids[tail].clone(), last_held(b)));
-                    trusted = true;
                     fit(ids, last, false).await?
                 }
                 (_, b) => {
@@ -391,10 +385,7 @@ pub(super) async fn layout(
                 }
             }
         }
-        _ => {
-            trusted = true;
-            measure(job, &name, &ids, complete, short, &[], proof.as_ref()).await?
-        }
+        _ => measure(job, &name, &ids, complete, short, &[], proof.as_ref()).await?,
     };
     for (id, held) in cached {
         job.hold(id, held);
@@ -715,9 +706,18 @@ async fn positions(
             Sample::Numbered(p)
                 if expected.is_none() && proof.and_then(|proof| p.slot(proof)).is_none() =>
             {
-                numbered = true;
-                can_crop &= p.total.is_some();
-                (end, p.data.len() as u64, p.file_size, Some(p.part), p.total)
+                let e =
+                    Expect::at(end).measuring(i + skip, count, size.unwrap_or(p.file_size), false);
+                match numbered::ordered(job, &ids[i], Sample::Numbered(p), e).await? {
+                    Sample::Placed(b) => {
+                        (b.offset, b.data.len() as u64, b.file_size, b.part, b.total)
+                    }
+                    Sample::Numbered(p) => {
+                        numbered = true;
+                        can_crop &= p.total.is_some();
+                        (end, p.data.len() as u64, p.file_size, Some(p.part), p.total)
+                    }
+                }
             }
             reply => {
                 let b = match reply {

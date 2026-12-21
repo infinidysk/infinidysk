@@ -15,6 +15,7 @@ pub(super) async fn check_headers(
     par2: &Par2,
     firsts: &mut [Option<First>],
     failures: &mut [Option<HeaderFailure>],
+    omitted: &[super::Omitted],
 ) -> Result<(), Error> {
     for (i, first) in firsts.iter_mut().enumerate() {
         let Some(head) = first else { continue };
@@ -28,8 +29,16 @@ pub(super) async fn check_headers(
         let prefix = (head.file_size, infinidysk_par2::hash_16k(&part.data));
         let mut options = HashMap::new();
         let bytes = file.bytes();
+        let mut repaired = false;
         for (set, size, f) in &par2.files {
-            if f.length > bytes || u128::from(f.length) * 100 < u128::from(bytes) * 95 {
+            let committed = f.length == head.file_size
+                && omitted
+                    .iter()
+                    .any(|k| Some(k.set) == *set && k.file == f.id && k.file_length == f.length);
+            repaired |= committed && (head.len < super::HEAD as u64 || f.hash_16k == prefix.1);
+            if !committed
+                && (f.length > bytes || u128::from(f.length) * 100 < u128::from(bytes) * 95)
+            {
                 continue;
             }
             let check = set
@@ -40,9 +49,16 @@ pub(super) async fn check_headers(
                 .and_modify(|old| *old = None)
                 .or_insert(check);
         }
-        let bound = options.get(&prefix).copied().flatten();
-        let speculative = !options.is_empty() && !options.contains_key(&prefix);
-        let disputed = part.total.is_some_and(|t| t as usize != n) && bound.is_none() && !file.gap;
+        // Equal article and slice counts do not establish equal widths.
+        // A short first copy may still have an aligned backup.
+        let candidate = options.get(&prefix).copied().flatten();
+        let bound = candidate.filter(|e| e.admits(0, head.len));
+        let speculative =
+            candidate != bound || (!options.is_empty() && !options.contains_key(&prefix));
+        let disputed = part.total.is_some_and(|t| t as usize != n)
+            && bound.is_none()
+            && !file.gap
+            && !repaired;
         if !speculative && !disputed && bound.is_none() {
             continue;
         }
@@ -54,7 +70,14 @@ pub(super) async fn check_headers(
             Some(Sample::Placed(body))
         } else {
             let skip = if whole { part.provider } else { u16::MAX };
-            match articles::alternate(job, id, skip, Expect::header(), options).await {
+            let expected = if disputed {
+                Expect::at(0)
+                    .measuring(0, n, head.file_size, false)
+                    .ok_or(Error::Unresolved)?
+            } else {
+                Expect::header()
+            };
+            match articles::alternate(job, id, skip, expected, options).await {
                 Ok(reply) => reply,
                 Err(Error::Unresolved) => None,
                 Err(Error::Retry(_)) if speculative && !disputed => None,
@@ -75,7 +98,7 @@ pub(super) async fn check_headers(
                 head.total = part.total;
                 head.pending = Some(part);
             }
-            _ if speculative && !disputed => {}
+            _ if bound.is_none() => {}
             _ => {
                 *first = None;
                 failures[i] = Some(HeaderFailure::Unresolved);
@@ -123,59 +146,22 @@ pub(super) async fn placed(
     }
 }
 
-// Check both endpoints before opening the window of interior reads.
-async fn ordered(
+pub(super) async fn ordered(
     job: &Job,
-    ids: &[String],
-    i: usize,
+    id: &str,
     sample: Sample,
-    f: u64,
-    at: u64,
-    early: bool,
+    expected: Option<Expect>,
 ) -> Result<Sample, Error> {
-    let n = ids.len();
-    let valid = |s: &Sample| {
-        let (size, part, total, start) = match s {
-            Sample::Placed(b) => (b.file_size, b.part, b.total, Some(b.offset)),
-            Sample::Numbered(p) => (p.file_size, Some(p.part), p.total, None),
-        };
-        size == f
-            && part.is_none_or(|p| p as usize == i + 1)
-            && total.is_none_or(|t| t as usize == n)
-            && start.is_none_or(|a| {
-                if early {
-                    a >= at && a.checked_add(s.len() as u64) == Some(f)
-                } else {
-                    a == at
-                }
-            })
-            && s.len() > 0
-            && at.checked_add(s.len() as u64).is_some_and(|end| {
-                if early {
-                    end <= f && f - end >= (n - 2) as u64
-                } else if i + 1 == n {
-                    end == f
-                } else {
-                    end < f
-                }
-            })
-    };
-    if valid(&sample) {
-        return Ok(sample);
+    let e = expected.ok_or(Error::Unresolved)?;
+    match &sample {
+        Sample::Placed(b) if !e.measures_body(b) => Err(Error::Unresolved),
+        Sample::Numbered(p) if !e.measures_numbered(p) => {
+            articles::alternate(job, id, p.provider, e, HashMap::new())
+                .await?
+                .ok_or(Error::Unresolved)
+        }
+        _ => Ok(sample),
     }
-    let Sample::Numbered(p) = sample else {
-        return Err(Error::Unresolved);
-    };
-    articles::alternate(
-        job,
-        &ids[i],
-        p.provider,
-        Expect::discovery(),
-        HashMap::new(),
-    )
-    .await?
-    .filter(valid)
-    .ok_or(Error::Unresolved)
 }
 
 // Scoped to a single queue attempt. A conflicting read invalidates its file.
@@ -240,7 +226,15 @@ pub(super) async fn measure(
                 .await?
                 .ok_or_else(|| missing(name))?,
         };
-        Some(ordered(job, ids, n - 1, sample, f, first.len, n > 2).await?)
+        Some(
+            ordered(
+                job,
+                &ids[n - 1],
+                sample,
+                Expect::at(first.len).measuring(n - 1, n, f, n > 2),
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -259,7 +253,7 @@ pub(super) async fn measure(
                 .ok_or(Error::Unresolved)??
                 .ok_or_else(|| missing(name))?
         };
-        let sample = ordered(job, ids, i, sample, f, end, false).await?;
+        let sample = ordered(job, id, sample, Expect::at(end).measuring(i, n, f, false)).await?;
         can_crop &= !matches!(&sample, Sample::Numbered(p) if p.total.is_none());
         let len = sample.len() as u64;
         end += len;

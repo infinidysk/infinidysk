@@ -461,6 +461,8 @@ struct Chain {
 
 /// Articles held by the job and the size at which to check for cache evictions again.
 struct Bodies {
+    /// Starts of numbered runs that must retain every segment through nested expansion.
+    keep_whole: HashSet<String>,
     followed: HashMap<(String, Expect), Option<articles::Sample>>,
     measured: HashMap<Vec<String>, numbered::Measurement>,
     pending_bytes: usize,
@@ -479,6 +481,7 @@ struct Bodies {
 impl Default for Bodies {
     fn default() -> Self {
         Self {
+            keep_whole: HashSet::new(),
             followed: HashMap::new(),
             measured: HashMap::new(),
             pending_bytes: 0,
@@ -530,6 +533,7 @@ impl Bodies {
             .map(articles::Sample::len)
             .sum();
         self.entries.clear();
+        self.keep_whole.clear();
         self.unavailable_tails.clear();
         self.other_failure = false;
         true
@@ -897,7 +901,7 @@ async fn plan(
     job.step(Step::Par2, rest);
     let par2 = read_par2(job, nzb, &firsts).await?;
     at.par2 = Some(started.elapsed());
-    numbered::check_headers(job, nzb, &par2, &mut firsts, &mut failures).await?;
+    numbered::check_headers(job, nzb, &par2, &mut firsts, &mut failures, omitted).await?;
     // A short first article cannot identify a protected file on its own.
     // On retry only, allow a unique candidate and check the assembled prefix
     // against its PAR2 hash before exposing the volume.
@@ -1177,6 +1181,9 @@ async fn plan(
     for (&i, layout) in wanted.iter().zip(layouts) {
         match layout {
             Ok(volume) => {
+                if !volume.can_crop {
+                    job.bodies().keep_whole.insert(inputs[i].ids[0].clone());
+                }
                 volumes.insert(i, volume);
             }
             // A sidecar may go missing; media files and archive volumes fail the release.

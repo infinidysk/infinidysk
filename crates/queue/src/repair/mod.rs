@@ -252,13 +252,13 @@ async fn read_volumes(
         let start = reader.buffered();
         for segment in &file.segments {
             // A part missing from the NZB is a gap: packets must not span it.
-            if classified && !parity {
+            let gap =
+                previous.is_some_and(|number: i64| segment.number != number.saturating_add(1));
+            if !parity && (classified || (gap && !head.is_empty())) {
                 break;
             }
             let reply = budget.body(client, &segment.id).await;
-            if run.split(&reply)
-                || previous.is_some_and(|number: i64| segment.number != number.saturating_add(1))
-            {
+            if gap || run.split(&reply) {
                 run = crate::repair::PacketRun::default();
                 end_volume(&mut reader, budget, &mut charged)?;
                 classified |= !head.is_empty();
@@ -417,13 +417,13 @@ async fn read_recovery(
         let mut previous = None;
         let mut run = crate::repair::PacketRun::default();
         for segment in &file.segments {
-            if classified && !parity {
+            let gap =
+                previous.is_some_and(|number: i64| segment.number != number.saturating_add(1));
+            if !parity && (classified || (gap && !head.is_empty())) {
                 break;
             }
             let reply = budget.body(client, &segment.id).await;
-            if run.split(&reply)
-                || previous.is_some_and(|number: i64| segment.number != number.saturating_add(1))
-            {
+            if gap || run.split(&reply) {
                 run = crate::repair::PacketRun::default();
                 let res = collector.end_volume(rank, &cancelled);
                 settle_bytes(collector.retained_bytes(), budget, &mut charged)?;

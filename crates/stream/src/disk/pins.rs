@@ -578,6 +578,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restore_members_sharing_an_unfilled_boundary_article() {
+        let dir = std::env::temp_dir().join(format!("pin-{}", infinidysk_core::ItemId::new()));
+        let disk = Disk::open(dir.clone(), 1 << 20, 3600).await.unwrap();
+        let span = Expect::exact(4, 4);
+        let mut a = article("a");
+        a.expect = span.numbered(1, 2, 0, 8, None);
+        let first = disk
+            .reserve(std::slice::from_ref(&a), PinMode::Restore)
+            .await
+            .unwrap();
+        let mut b = a.clone();
+        b.expect = span.numbered(0, 2, 4, 8, None);
+        let second = disk.reserve(&[b], PinMode::Restore).await.unwrap();
+        let required = first.required(&a.id).unwrap();
+        assert!(!required.accepts_inferred(8));
+        assert!(required.accepts_inferred(12));
+        drop(second);
+        assert_eq!(first.required(&a.id), Some(a.expect));
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn stronger_owner_invalidates_inferred_pin_even_if_it_leaves() {
         let dir = std::env::temp_dir().join(format!("pin-{}", infinidysk_core::ItemId::new()));
         let disk = Disk::open(dir.clone(), 1 << 20, 3600).await.unwrap();

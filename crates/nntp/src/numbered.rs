@@ -54,6 +54,12 @@ pub(crate) enum Rule {
     Explicit,
     Discover,
     DiscoverAt,
+    Measure {
+        part: u32,
+        count: u32,
+        file_size: u64,
+        early_tail: bool,
+    },
     Header,
     Compatibility,
     Slice {
@@ -66,6 +72,7 @@ pub(crate) enum Rule {
         end: u64,
         from_start: bool,
         complete: bool,
+        uniform: bool,
     },
 }
 
@@ -105,8 +112,101 @@ impl Expect {
         matches!(self.rule, Rule::Compatibility)
     }
     pub(crate) const fn any_offset(self) -> bool {
-        matches!(self.rule, Rule::Discover | Rule::Compatibility)
+        matches!(
+            self.rule,
+            Rule::Discover
+                | Rule::Compatibility
+                | Rule::Measure {
+                    early_tail: true,
+                    ..
+                }
+        )
     }
+    /// During measurement, check the numbering on every alternate before
+    /// accepting discovery bytes. The tail can precede the interior reads.
+    pub fn measuring(
+        self,
+        index: usize,
+        count: usize,
+        file_size: u64,
+        early_tail: bool,
+    ) -> Option<Self> {
+        let part = u32::try_from(index).ok()?.checked_add(1)?;
+        let count = u32::try_from(count).ok()?;
+        Some(Self {
+            rule: Rule::Measure {
+                part,
+                count,
+                file_size,
+                early_tail,
+            },
+            ..self
+        })
+    }
+
+    fn measured(
+        self,
+        start: Option<u64>,
+        len: u64,
+        file: u64,
+        number: Option<u32>,
+        total: Option<u32>,
+    ) -> bool {
+        let Rule::Measure {
+            part,
+            count,
+            file_size,
+            early_tail,
+        } = self.rule
+        else {
+            return true;
+        };
+        if file_size != file
+            || number.is_some_and(|p| p != part)
+            || total.is_some_and(|n| n != count)
+            || len == 0
+            || part > count
+        {
+            return false;
+        }
+        if early_tail {
+            // There must be room for at least a byte per interior part.
+            return file.checked_sub(len).is_some_and(|at| {
+                start.is_none_or(|a| a == at)
+                    && at.saturating_sub(self.offset) >= u64::from(count.saturating_sub(2))
+                    && at >= self.offset
+            });
+        }
+        start.is_none_or(|at| at == self.offset)
+            && self.offset.checked_add(len).is_some_and(|end| {
+                if part == count {
+                    end == file
+                } else {
+                    file.saturating_sub(end) >= u64::from(count - part)
+                }
+            })
+    }
+
+    pub fn measures_body(self, b: &Body) -> bool {
+        self.measured(
+            Some(b.offset),
+            b.data.len() as u64,
+            b.file_size,
+            b.part,
+            b.total,
+        )
+    }
+
+    pub fn measures_numbered(self, b: &Numbered) -> bool {
+        self.measured(
+            None,
+            b.data.len() as u64,
+            b.file_size,
+            Some(b.part),
+            b.total,
+        )
+    }
+
     // Only called after payload begins. Before that, a split explicit range can
     // still override the part number, including an incorrect one.
     pub(crate) fn allows_number(
@@ -246,6 +346,7 @@ impl Expect {
                 end,
                 from_start: base == 0,
                 complete: false,
+                uniform: false,
             },
             ..self
         }
@@ -328,6 +429,47 @@ impl Expect {
             {
                 self.complete().rule
             }
+            // Two members can retain opposite ends of the same volume.
+            // Keep both bounds and require the uniform crop check even if
+            // their union happens to span the file.
+            (
+                Rule::Run {
+                    index: a,
+                    count: na,
+                    end: ea,
+                    from_start: fa,
+                    complete: ca,
+                    ..
+                },
+                Rule::Run {
+                    index: b,
+                    count: nb,
+                    end: eb,
+                    from_start: fb,
+                    complete: cb,
+                    ..
+                },
+            ) => {
+                let index = a.max(b);
+                let left = na.checked_sub(a)?;
+                let right = nb.checked_sub(b)?;
+                let end = ea.max(eb);
+                if (fa && a != index)
+                    || (fb && b != index)
+                    || (ca && (ea != end || left < right))
+                    || (cb && (eb != end || right < left))
+                {
+                    return None;
+                }
+                Rule::Run {
+                    index,
+                    count: index.checked_add(left.max(right))?,
+                    end,
+                    from_start: fa || fb,
+                    complete: ca || cb,
+                    uniform: true,
+                }
+            }
             _ => return None,
         };
         Some(self)
@@ -386,6 +528,7 @@ impl Numbered {
                 count,
                 end,
                 from_start,
+                uniform: false,
                 ..
             } if end == f && from_start => {
                 index.checked_add(1) == Some(self.part) && self.total.is_none_or(|n| n == count)
@@ -395,8 +538,9 @@ impl Numbered {
                 count,
                 end,
                 from_start,
-                complete: false,
-            } => {
+                complete,
+                ..
+            } if !complete || end == f => {
                 let Some(total) = self.total else {
                     return false;
                 };
@@ -405,6 +549,7 @@ impl Numbered {
                     || index >= self.part
                     || total < self.part
                     || (from_start && index + 1 != self.part)
+                    || (from_start && end == f && count != total)
                     || count - index > total - self.part + 1
                 {
                     return false;

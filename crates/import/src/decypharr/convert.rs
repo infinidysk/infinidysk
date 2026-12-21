@@ -145,6 +145,9 @@ impl<'a> Probes<'a, '_> {
                 (0, first.bytes)
             } else {
                 let head = self.get(first.id).await?;
+                if head.offset.is_none() && run.len() > MAX_PROBES {
+                    return Err(ConversionError::ProbeLimit);
+                }
                 measure_all |= head.offset.is_none();
                 if head.file_size != tail.file_size
                     || (plain && head.offset.is_some_and(|at| at != 0))

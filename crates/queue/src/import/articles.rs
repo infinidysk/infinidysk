@@ -181,13 +181,13 @@ pub(super) async fn alternate(
                 Sample::Placed(b) => (b.file_size, &b.data, b.inferred),
                 Sample::Numbered(p) => (p.file_size, &p.data, None),
             };
-            prefixes
-                .get(&(size, infinidysk_par2::hash_16k(data)))
-                .is_some_and(|slot| {
-                    slot.is_none_or(|e| {
-                        matches!(sample, Sample::Placed(_)) && e.accepts_evidence(inferred)
-                    })
-                })
+            let Some(slot) = prefixes.get(&(size, infinidysk_par2::hash_16k(data))) else {
+                return expect != Expect::header();
+            };
+            slot.is_none_or(|e| {
+                !e.admits(0, data.len() as u64)
+                    || (matches!(sample, Sample::Placed(_)) && e.accepts_evidence(inferred))
+            })
         }));
     }
     if let Some(b) = verified(job, id, expect) {

@@ -1925,6 +1925,16 @@ impl Client {
             }
         }
         let mut expected = tag.expect;
+        if let Some(e) = expected
+            && match &result {
+                Ok(Some(b)) => !e.measures_body(b),
+                Err(Failure::Request(Error::NoRange(p))) => !e.measures_numbered(p),
+                _ => false,
+            }
+        {
+            state.unplaced = Some(Error::Unresolved);
+            return EntryStep::Attempted;
+        }
         if let Some(retry) = &tag.retry
             && !retry.prefixes.is_empty()
         {
@@ -1934,12 +1944,21 @@ impl Client {
                 _ => None,
             };
             if let Some((data, size)) = data {
-                let Some(slot) = retry.prefixes.get(&(size, infinidysk_par2::hash_16k(data)))
-                else {
-                    state.unplaced = Some(Error::Unresolved);
-                    return EntryStep::Attempted;
-                };
-                expected = slot.or(expected);
+                let slot = retry.prefixes.get(&(size, infinidysk_par2::hash_16k(data)));
+                // A prefix search requires a match. When resolving a disputed
+                // count, unrelated indexes cannot veto an ordered candidate,
+                // but a matching, aligned slice still has to verify.
+                if expected == Some(Expect::header()) {
+                    let Some(slot) = slot else {
+                        state.unplaced = Some(Error::Unresolved);
+                        return EntryStep::Attempted;
+                    };
+                    expected = slot.or(expected);
+                } else if let Some(Some(e)) = slot
+                    && e.admits(0, data.len() as u64)
+                {
+                    expected = Some(*e);
+                }
             }
         }
         // A cleanly decoded, unranged reply is evidence only. Keep looking
@@ -1962,7 +1981,11 @@ impl Client {
                         return EntryStep::Attempted;
                     }
                     Some(
-                        Rule::Discover | Rule::DiscoverAt | Rule::Header | Rule::Compatibility,
+                        Rule::Discover
+                        | Rule::DiscoverAt
+                        | Rule::Measure { .. }
+                        | Rule::Header
+                        | Rule::Compatibility,
                     ) => {
                         return EntryStep::Done(Err(Error::NoRange(part)));
                     }
