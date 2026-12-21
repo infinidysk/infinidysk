@@ -200,13 +200,18 @@ impl Expect {
     /// placed with, or by its bytes when its range was posted.
     pub fn measures_slice_body(self, b: &Body) -> bool {
         self.staged(b.data.len() as u64, b.file_size)
-            .is_some_and(|slice| {
-                slice.admits_body(b)
-                    && slice.slice_number(b.part, b.total, b.file_size)
-                    && slice.check().is_some_and(|check| match b.inferred {
-                        Some(inferred) => inferred.check == Some(check),
-                        None => check.matches(&b.data),
-                    })
+            .is_some_and(|slice| slice.holds_body(b))
+    }
+
+    /// Whether a placed copy is exactly the checked slice this expects,
+    /// numbered along the slices.
+    pub(crate) fn holds_body(self, b: &Body) -> bool {
+        self.admits_body(b)
+            && self.accepts_inferred(b.file_size)
+            && self.slice_number(b.part, b.total, b.file_size)
+            && self.check().is_some_and(|check| match b.inferred {
+                Some(inferred) => inferred.check == Some(check),
+                None => check.matches(&b.data),
             })
     }
 

@@ -380,20 +380,16 @@ pub(super) async fn layout(
                             && p.total.is_none()
                             && slot.is_some_and(|e| e.offset + p.data.len() as u64 != total);
                         let uneven = ordered && expected.is_some() && slot.is_none();
-                        // A copy numbered as the last slice that does not hold
-                        // it shows nothing about where the tail starts. Measure
-                        // this entry in the run instead of asking for that slice.
-                        let unproven = expected.is_none()
-                            && slot.is_some_and(|e| {
-                                e.offset + p.data.len() as u64 == total
-                                    && p.clone().place(e).is_err()
-                            });
-                        let body = if ambiguous || unproven {
+                        let body = if ambiguous {
                             None
-                        } else if let Some(source) = proof
-                            .as_ref()
-                            .filter(|_| expected.is_some() || slot.is_some())
+                        } else if expected.is_none()
+                            && let Some(slot) = slot
                         {
+                            // A copy that does not hold the slice its number
+                            // names shows nothing about where the tail starts.
+                            // Measure this entry in the run instead.
+                            p.place(slot).ok()
+                        } else if let Some(source) = proof.as_ref().filter(|_| expected.is_some()) {
                             match numbered::resolve(job, &ids[tail], p, source, expected).await {
                                 Ok(body) => Some(body),
                                 Err(Error::Unresolved) if uneven => None,
@@ -846,10 +842,31 @@ async fn positions(
                 let sample = alternate.unwrap_or(Sample::Numbered(p));
                 numbered::ordered(job, &ids[i], sample, e).await?
             }
-            Sample::Numbered(p) => Sample::Placed(
-                numbered::resolve(job, &ids[i], p, proof.ok_or(Error::Unresolved)?, expected)
-                    .await?,
-            ),
+            Sample::Numbered(p) => {
+                let proof = proof.ok_or(Error::Unresolved)?;
+                let slot = p.slot(proof).filter(|_| ordered && expected.is_none());
+                match slot.map(|slot| (slot, p.clone().place(slot))) {
+                    Some((_, Ok(b))) => Sample::Placed(b),
+                    // A copy that fails its own slot cannot restrict the retry
+                    // to it. Ask for a valid copy of a slot elsewhere first, as
+                    // a surplus entry repeats it, and then measure this entry
+                    // in the run. Measuring at the slot covers both numberings.
+                    Some((slot, Err(_))) => {
+                        let elsewhere = if slot.offset == end {
+                            None
+                        } else {
+                            super::articles::alternate(job, &ids[i], p.provider, slot).await?
+                        };
+                        match elsewhere {
+                            Some(b @ Sample::Placed(_)) => b,
+                            _ => numbered::ordered(job, &ids[i], Sample::Numbered(p), e).await?,
+                        }
+                    }
+                    None => {
+                        Sample::Placed(numbered::resolve(job, &ids[i], p, proof, expected).await?)
+                    }
+                }
+            }
             placed @ Sample::Placed(_) => placed,
         };
         // A proven slice keeps its place under the slice numbering, whether
@@ -861,9 +878,11 @@ async fn positions(
                 (b.offset, b.data, b.file_size, part, total)
             }
             Sample::Numbered(p) => {
-                numbered = true;
                 can_crop &= p.total.is_some();
                 let own = run(Some(p.part), p.total) || !e.is_some_and(|e| e.measures_slice(&p));
+                // A copy that is the checked slice here is placed by its
+                // checksums. Only the run numbering commits to the run order.
+                numbered |= own;
                 let (part, total) = (own.then_some(p.part), p.total.filter(|_| own));
                 (end, p.data, p.file_size, part, total)
             }
