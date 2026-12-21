@@ -73,7 +73,8 @@ pub struct Repairs {
     staging: Notify,
     /// Set when repair cleanup or eviction paused to protect an unreadable rollback database.
     cleanup_pause: Mutex<Option<storage::CleanupPause>>,
-    /// Set when an operator retires a rollback database so cleanup runs promptly.
+    /// Set when files may have become unused, or staging needs their room, so cleanup
+    /// runs promptly.
     cleanup_due: AtomicBool,
     cleanup_wake: Arc<Notify>,
     /// A publication while copying is busy leaves one wake for the next pass.
@@ -234,10 +235,15 @@ impl Repairs {
     /// Asks the repair worker to recheck rollback copies and clean up unused repairs soon,
     /// and idle trim to free room for staging without waiting out its pause.
     pub fn wake_cleanup(&self) {
-        self.cleanup_due.store(true, Ordering::Release);
-        self.cleanup_wake.notify_one();
+        self.wake_local_cleanup();
         self.trim_urgent.store(true, Ordering::Release);
         self.trim_wake.notify_one();
+    }
+
+    /// Asks only the repair worker to clean up unused repairs soon.
+    fn wake_local_cleanup(&self) {
+        self.cleanup_due.store(true, Ordering::Release);
+        self.cleanup_wake.notify_one();
     }
 
     pub(super) fn take_cleanup_wake(&self) -> bool {

@@ -160,6 +160,10 @@ fn restore_room_needs_consent_and_space_on_each_volume() {
     // One volume: the staged copy and the repairs share it, with one reserve.
     let error = restore_room(on(1, 6 * GB), on(1, 6 * GB), need, quota, false).unwrap_err();
     assert!(error.starts_with("The database folder"), "{error}");
+    assert!(
+        error.ends_with("Free up space on the disk that holds the database folder."),
+        "{error}"
+    );
     assert!(restore_room(on(1, 7 * GB), on(1, 7 * GB), need, quota, false).is_ok());
     // Two volumes: each holds its part plus its own reserve.
     assert!(restore_room(on(1, 4 * GB), on(2, 4 * GB), need, quota, false).is_ok());

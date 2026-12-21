@@ -436,7 +436,7 @@ pub(super) fn restore_room(
     Ok(())
 }
 
-const DB_ADVICE: &str = "Delete the undo copy or free some space.";
+const DB_ADVICE: &str = "Free up space on the disk that holds the database folder.";
 pub(crate) const REPAIR_ADVICE: &str = "Free some space on its disk.";
 
 /// Backups to delete so `keep` scheduled and manual ones remain: unpinned, kind

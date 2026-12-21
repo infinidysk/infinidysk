@@ -70,7 +70,7 @@ pub(super) async fn key(job: &Job, name: &str, kdf: &Kdf) -> Result<Derived, Err
                 })
                 .await
                 {
-                    Ok(derived) => derived.map_err(|e| archive_error(name, &e)),
+                    Ok(derived) => derived.map_err(|e| archive_error(job, name, &e)),
                     Err(e) => Err(failed(format!("{name}: key derivation failed: {e}"))),
                 }
             }
@@ -365,7 +365,7 @@ async fn scan_rar(
     loop {
         match scanner
             .next(at, &buf)
-            .map_err(|e| archive_error(&vol.name, &e))?
+            .map_err(|e| archive_error(job, &vol.name, &e))?
         {
             rar::Step::Need { offset, len } => {
                 // Volumes may end without an end-of-archive header.
@@ -407,10 +407,22 @@ async fn scan_rar(
     Ok((vol, header, entries))
 }
 
-fn archive_error(name: &str, error: &infinidysk_archive::Error) -> Error {
+fn archive_error(job: &Job, name: &str, error: &infinidysk_archive::Error) -> Error {
     match error {
         infinidysk_archive::Error::WrongPassword => {
             Error::Password(format!("{name}: wrong archive password."))
+        }
+        // Only PAR2 can tell a damaged header from a wrong password, so let a repair check
+        // the posted bytes when one may follow. An inner NZB has no queued source of its own:
+        // its repair would replace the wrapper, and an ambiguous failure cannot justify that.
+        infinidysk_archive::Error::EncryptedHeader => {
+            let reason =
+                format!("{name}: wrong archive password, or the encrypted header is damaged.");
+            if job.repair && job.source.is_some() {
+                failed(reason)
+            } else {
+                Error::Password(reason)
+            }
         }
         other => failed(format!("{name}: {other}")),
     }
@@ -445,7 +457,7 @@ pub(super) async fn sevenzip_set(
         // A wrong password fails the header decode; 7z keys take any password.
         match reader
             .next(at, &buf)
-            .map_err(|e| archive_error(&name, &e))
+            .map_err(|e| archive_error(job, &name, &e))
             .inspect_err(|error| job.lock(set, error))?
         {
             sevenzip::Step::Need { offset, len } => {

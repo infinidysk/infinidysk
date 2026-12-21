@@ -193,7 +193,7 @@ pub struct FileCoverage {
     pub last_verified_at: Option<i64>,
 }
 
-/// Distinct referenced objects and their encoded size.
+/// Distinct objects and their encoded size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stored {
     pub objects: u64,
@@ -265,6 +265,7 @@ macro_rules! live_patch {
 // After the macros they use.
 mod collection;
 mod estimate;
+mod history;
 mod inventory;
 
 pub use collection::{Candidate, CollectionEstimate, CollectionPage, Cursor, Phase};
@@ -782,6 +783,10 @@ impl Db {
                 .bind(work.patch.id.0).bind(work.nzb.0).bind(work.generation)
                 .bind(&binding.destination[..]).bind(&object.key).bind(&object.sha256[..]).bind(size)
                 .bind(verified_at).execute(&mut *tx).await?.rows_affected();
+            if changed > 0 {
+                sqlx::query(history::RECORD).bind(&binding.destination[..]).bind(&object.key).bind(size)
+                    .execute(&mut *tx).await?;
+            }
             tx.commit().await?;
             changed
         });
@@ -909,6 +914,8 @@ impl Db {
                         .bind(size).bind(verified_at).execute(&mut *tx).await?;
                 }
             }
+            sqlx::query(history::RECORD).bind(&binding.destination[..]).bind(&object.key).bind(size)
+                .execute(&mut *tx).await?;
             tx.commit().await?;
         });
         Ok(true)
@@ -991,6 +998,8 @@ impl Db {
                         .execute(&mut *tx).await?;
                 }
             }
+            sqlx::query(history::RECORD).bind(&binding.destination[..]).bind(&object.key).bind(size)
+                .execute(&mut *tx).await?;
             tx.commit().await?;
         });
         Ok(RecoverySaved::Saved)
