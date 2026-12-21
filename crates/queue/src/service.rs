@@ -1650,19 +1650,28 @@ fn tree(
 /// The job folder in `/content/<category>/<job>/…` and the file can each
 /// have their own duplicate suffix. Sidecars can have multiple extensions.
 fn uses_job_name(file: &Item) -> bool {
+    fn without_duplicate(name: &str, max: u32) -> Option<&str> {
+        let (stem, digits) = name.strip_suffix(')')?.rsplit_once(" (")?;
+        if digits.starts_with(['0', '+']) {
+            return None;
+        }
+        (2..=max).contains(&digits.parse().ok()?).then_some(stem)
+    }
+
     let Some(folder) = file.path.split('/').nth(3) else {
         return false;
     };
-    let stem = folder
-        .rsplit_once(" (")
-        .filter(|(_, n)| {
-            n.strip_suffix(')')
-                .is_some_and(|n| n.parse::<u32>().is_ok())
-        })
-        .map_or(folder, |(stem, _)| stem);
-    file.name
-        .strip_prefix(stem)
-        .is_some_and(|s| s.starts_with('.') || s.starts_with(" ("))
+    let duplicate = file
+        .name
+        .rsplit_once('.')
+        .and_then(|(stem, _)| without_duplicate(stem, u32::MAX));
+    let matches = |job: &str| {
+        file.name
+            .strip_prefix(job)
+            .is_some_and(|s| s.starts_with('.'))
+            || duplicate == Some(job)
+    };
+    matches(folder) || without_duplicate(folder, MAX_DUPLICATES).is_some_and(matches)
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
