@@ -716,19 +716,27 @@ function JobAnnouncement({ job }: { job: Schemas["Par2Job"] }) {
   );
 }
 
-/** What an announcement compares: a job is announced when its state, phase or reason changes, not its counters. */
-const announced = (job: Schemas["Par2Job"]) =>
-  JSON.stringify([job.verify_only, job.state, job.phase ?? null, job.reason ?? null]);
+/** What an announcement compares first: a job's state or reason, not its phase or counters. */
+const settled = (job: Schemas["Par2Job"]) => JSON.stringify([job.verify_only, job.state, job.reason ?? null]);
 
-/** The latest listed job whose state, phase or reason changed, for a polite live region. */
+/**
+ * The first listed job whose state or reason changed, for a polite live region. A phase-only change is announced
+ * only when no job's state or reason changed, so a phase step never hides another job's failure.
+ */
 function useJobAnnouncement(jobs?: Schemas["Par2Job"][]) {
   const [seen, setSeen] = useState(jobs);
   const [changed, setChanged] = useState<Schemas["Par2Job"]>();
   if (jobs !== seen) {
     setSeen(jobs);
-    const before = new Map(seen?.map((job) => [job.id, announced(job)]));
-    const next = jobs?.find((job) => before.has(job.id) && before.get(job.id) !== announced(job));
-    if (next) setChanged(next);
+    const before = new Map(seen?.map((job) => [job.id, job]));
+    const pairs = (jobs ?? []).flatMap((job) => {
+      const old = before.get(job.id);
+      return old ? [{ old, job }] : [];
+    });
+    const next =
+      pairs.find(({ old, job }) => settled(old) !== settled(job)) ??
+      pairs.find(({ old, job }) => (old.phase ?? null) !== (job.phase ?? null));
+    if (next) setChanged(next.job);
   }
   return changed;
 }
