@@ -21,7 +21,7 @@ use steps::Steps;
 
 pub(super) const CHUNK: usize = 64 * 1024;
 
-/// Default repair store size; full stores evict the least recently read repairs.
+/// Default local repair store limit, including temporary writes.
 pub const CAPACITY_BYTES: u64 = 4_000_000_000;
 
 #[derive(Debug, thiserror::Error)]
@@ -205,9 +205,9 @@ impl Store {
         result
     }
 
-    /// Make room for a `needed`-byte write, least recently read first. `remove` drops the
-    /// reference, live or not, and returns a guard that lives through the unlink; `None`
-    /// keeps the file. Unpublished receipts are never evicted. Returns the files removed.
+    /// Make room for a `needed`-byte write, least recently read first. `remove` rechecks
+    /// eligibility and returns a guard that lives through the unlink. `None` keeps the
+    /// file. Unpublished receipts are never evicted. Returns the number of files removed.
     pub fn evict<G>(
         &self,
         needed: u64,
