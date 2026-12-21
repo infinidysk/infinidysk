@@ -513,8 +513,9 @@ impl BodyFramer {
             used > 0 || !matches!(end, DecodeEnd::None),
             "decode_incremental stalled with non-empty spare capacity"
         );
-        if matches!(end, DecodeEnd::None)
-            && !body.explicit
+        // A single decode can return both payload and a control line or
+        // terminator. Apply the same placement check to the last bytes.
+        if !body.explicit
             && body.header.multipart()
             && body.len != 0
             && (body.header.malformed
@@ -1082,10 +1083,19 @@ mod tests {
     fn missing_ranges_are_private_and_split_headers_cannot_relabel_payload() {
         // When a buffer ends before this literal dot, the dot is still
         // payload. Draining must leave the next pipelined reply intact.
-        let wire = b"222 0 <req@test>\r\n=ybegin part=2 total=2 line=128 size=8 name=a\r\nkkk.\r\n=yend size=4\r\n.\r\n";
-        let (result, used) = drive(wire, 3, Some(Expect::exact(4, 4)), 32);
-        assert!(matches!(result, Err(Error::Unresolved)));
-        assert_eq!(used, wire.len());
+        for trailer in ["", "=yend size=4\r\n"] {
+            let wire = format!(
+                "222 0 <req@test>\r\n=ybegin part=2 total=2 line=128 size=8 name=a\r\nkkk.\r\n{trailer}.\r\n"
+            );
+            for chunk in [3, wire.len()] {
+                let (result, used) = drive(wire.as_bytes(), chunk, Some(Expect::exact(4, 4)), 32);
+                assert!(
+                    matches!(result, Err(Error::Unresolved)),
+                    "{chunk}: {result:?}"
+                );
+                assert_eq!(used, wire.len());
+            }
+        }
         for chunk in [1, 2, 7, 1024] {
             let decode = |fields: &str, lines: &str| {
                 let wire = format!(
