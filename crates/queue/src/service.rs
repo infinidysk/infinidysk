@@ -284,7 +284,7 @@ impl From<import::Error> for ImportFailure {
             import::Error::Password(_) => "The archive password is missing or incorrect.",
             import::Error::Unsupported(_) => "The archive format cannot be streamed.",
             import::Error::Unrepairable(_) => "No supported content could be imported.",
-            _ => "Open History for details.",
+            _ => "The import failed. Open History for details.",
         };
         Self {
             message: error.to_string(),
@@ -425,15 +425,11 @@ impl Queue {
 
     fn observe(&self, history: &HistoryEntry, result: Result<usize, &'static str>) {
         if let Some(observer) = &self.observer {
-            // Older queue rows split paths before stripping the password.
-            // Recompute those labels from the original filename.
-            let name = history
-                .file_name
-                .contains(['/', '\\'])
-                .then(|| names::job_name(&history.file_name));
+            // Legacy job names can contain password fragments. The filename
+            // still has the original markers, or was cleaned for an inner NZB.
             observer(ImportReport {
                 id: history.id,
-                name: name.as_deref().unwrap_or(&history.job_name),
+                name: &names::report_name(&history.file_name),
                 category: &history.category,
                 total_bytes: history.total_bytes,
                 result,
@@ -905,7 +901,10 @@ impl Queue {
                     .unwrap_or("unknown");
                 tracing::error!(job = %job.id, panic = message, "import crashed");
                 let _serial = self.serial.lock().await;
-                let reason = "internal error while importing".into();
+                let reason = ImportFailure {
+                    message: "internal error while importing".into(),
+                    reason: "Internal error while importing.",
+                };
                 match self.fail(&job, started, reason).await {
                     Ok(()) => true,
                     Err(error) => {
