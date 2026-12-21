@@ -136,7 +136,7 @@ impl Reader {
                 }
                 State::Packed { folder, .. } => {
                     // Validate unencrypted outer-header metadata and resource limits before
-                    // asking for a key or decrypting, so they never turn into WrongPassword.
+                    // asking for a key or decrypting, so they never turn into EncryptedHeader.
                     let plan = prepare_decode(&folder, bytes.len(), offset, self.limit)?;
                     let key = match aes(&folder, offset)? {
                         None => None,
@@ -154,20 +154,20 @@ impl Reader {
                         }
                     };
                     let decoded = match run_decode(&plan, &folder, bytes, offset, key.as_ref()) {
-                        // A wrong key decrypts to garbage.
+                        // A wrong key or damaged ciphertext decrypts to garbage.
                         Err(Error::Corrupt { .. } | Error::HeaderCrc(_)) if key.is_some() => {
-                            return Err(Error::WrongPassword);
+                            return Err(Error::EncryptedHeader);
                         }
                         decoded => decoded?,
                     };
                     let header = match parse(&decoded, offset, self.limit) {
-                        // Without a folder CRC, a wrong key on an uncompressed header only
+                        // Without a folder CRC, garbage from an uncompressed header only
                         // surfaces during parse. When folder.crc already matched, the key
                         // is verified and parse/index-limit errors stand on their own.
                         Err(Error::Corrupt { .. } | Error::HeaderCrc(_))
                             if key.is_some() && folder.crc.is_none() =>
                         {
-                            return Err(Error::WrongPassword);
+                            return Err(Error::EncryptedHeader);
                         }
                         parsed => parsed?,
                     };

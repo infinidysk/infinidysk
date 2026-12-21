@@ -1,3 +1,5 @@
+mod integrity;
+
 use infinidysk_core::{
     BlobId, ByteRange, FileMeta, FilePart, ItemId, ItemKind, MultipartFile, Par2Proof, PatchId,
     Segment, Segments, blob,
@@ -2370,8 +2372,8 @@ async fn unrelated_articles_skip_reader_admission_once_the_catalog_is_known() {
     f.close().await;
 }
 
-/// Stores the fixture's repair and a second one written after it, then reads the
-/// second first, so read order and write order pick different victims.
+/// Publishes the fixture's repair and a second one written after it, then reads the
+/// first, so the second is the least recently read. Staging must keep both.
 /// Returns the second patch and the store's usage with both.
 async fn two_read_repairs(f: &Fixture, repairs: &Repairs) -> (Patch, u64) {
     let mut stale = f.patch.clone();
@@ -2410,61 +2412,183 @@ async fn two_read_repairs(f: &Fixture, repairs: &Repairs) -> (Patch, u64) {
     (stale, store.used_bytes().unwrap())
 }
 
+/// The reason names the limit, never a rollback copy: one may not exist or protect nothing.
+fn assert_local_limit(error: &anyhow::Error) {
+    assert_eq!(
+        error.downcast_ref::<worker::Unavailable>().unwrap().0,
+        "this batch does not fit within the 4 GB local repair store limit. Only unused repair files can be removed."
+    );
+}
+
 #[tokio::test]
-async fn staging_evicts_the_least_recently_read_repair_to_make_room() {
+async fn failed_local_staging_keeps_the_only_repair_on_reopen() {
+    use tokio::io::AsyncReadExt as _;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    for retire in [false, true] {
+        let mut f = Fixture::new().await;
+        f.publish().await;
+        let (repairs, vfs, mut reader) = delivery(&f).await;
+        if retire {
+            let undo = f.root.join("data.sqlite.before-restore");
+            f.db.backup_into(&undo, || false).await.unwrap();
+            assert_eq!(
+                repairs.rollback_patches(&cancel).await.unwrap(),
+                Some(vec![f.patch.id])
+            );
+            std::fs::remove_file(undo).unwrap();
+        }
+
+        // The older file is live. Only the newer, unreferenced file can make room.
+        let store = repairs.store(u64::MAX).unwrap();
+        let mut next = f.patch.clone();
+        next.id = PatchId::new();
+        next.source.message_id = Some("second@loopback".into());
+        let spare = Patch {
+            id: PatchId::new(),
+            ..next.clone()
+        };
+        drop(store.write(&spare, DATA, || false).unwrap());
+        std::fs::File::open(f.root.join("repairs").join(format!("{}.patch", f.patch.id)))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        let epochs = (f.db.repair_epoch(), f.db.blob_epoch());
+        let full = store.used_bytes().unwrap();
+        let error = repairs
+            .stage(vec![(next.clone(), vec![0; DATA.len()])], full, &cancel)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("payload checksum"), "{error:#}");
+        assert!(store.read(&spare).is_err());
+
+        // One byte short, with no unused files left. Keep the open reader and catalog.
+        let error = repairs
+            .stage(vec![(next, DATA.to_vec())], full - 1, &cancel)
+            .await
+            .unwrap_err();
+        assert_local_limit(&error);
+        assert_eq!(repairs.cleanup_pause(), None);
+        let mut bytes = [0; DATA.len()];
+        reader.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(bytes, DATA, "open reader after a failed write");
+        assert_eq!((f.db.repair_epoch(), f.db.blob_epoch()), epochs);
+        assert_eq!(
+            store.used_bytes().unwrap(),
+            Store::charge(&f.patch).unwrap()
+        );
+        drop((reader, vfs, store, repairs));
+
+        f.db.close().await;
+        f.db = Db::connect(&crate::app::sqlite_url(&f.root.join("data.sqlite")))
+            .await
+            .unwrap();
+        assert_eq!(
+            f.db.repair_files(None).await.unwrap(),
+            std::slice::from_ref(&f.patch)
+        );
+        let client = f.client();
+        let body = client
+            .body("repair@loopback", Workload::Stream, None)
+            .await
+            .unwrap();
+        assert_eq!(body.data.as_ref(), DATA);
+        assert_eq!(body.offset, f.patch.source.range.start);
+        drop(client);
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn local_staging_requests_cleanup_after_item_deletion() {
     let f = Fixture::new().await;
-    let client = Client::new([]);
-    let repairs = install(&client, f.db.clone(), f.root.join("repairs"));
-    let (stale, used) = two_read_repairs(&f, &repairs).await;
+    f.publish().await;
+    let (repairs, vfs, reader) = delivery(&f).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    // The last idle pass ran while the item still owned the repair.
+    assert_eq!(repairs.cleanup(&vfs, &cancel).await.unwrap(), 0);
+    drop(reader);
+    let item =
+        f.db.item_by_path("/content/source.bin")
+            .await
+            .unwrap()
+            .unwrap();
+    f.db.delete_item(item.id).await.unwrap();
+    // NZB retention keeps the reference, and the deletion asks for no cleanup.
+    let live = std::slice::from_ref(&f.patch);
+    assert_eq!(f.db.repair_files(None).await.unwrap(), live);
+    assert!(!repairs.take_cleanup_wake());
+
     let mut next = f.patch.clone();
     next.id = PatchId::new();
-    // Room for the new article once either file goes, not before.
-    // The repair being staged belongs to another NZB.
-    let receipts = repairs
-        .stage(
-            vec![(next.clone(), DATA.to_vec())],
-            BlobId::new(),
-            Store::charge(&next).unwrap() + used - 1,
-            &tokio_util::sync::CancellationToken::new(),
-        )
+    next.source.message_id = Some("second@loopback".into());
+    let batch = vec![(next, DATA.to_vec())];
+    let capacity = repairs.used_bytes().await.unwrap();
+    let error = repairs
+        .stage(batch.clone(), capacity, &cancel)
         .await
-        .unwrap();
+        .unwrap_err();
+    let woke = repairs.take_cleanup_wake();
+    assert!(!repairs.trim_urgent.load(Ordering::Acquire));
+    assert!(error.is::<worker::Unavailable>(), "{error:#}");
+    assert_eq!(f.db.repair_files(None).await.unwrap(), live);
+
+    // Cleanup alone makes the identical request fit.
+    assert_eq!(repairs.cleanup(&vfs, &cancel).await.unwrap(), 1);
+    assert_eq!(f.db.repair_files(None).await.unwrap(), []);
+    let receipts = repairs.stage(batch, capacity, &cancel).await.unwrap();
     assert_eq!(receipts.len(), 1);
-    assert_eq!(f.db.article_repairs("stale@loopback").await.unwrap(), []);
-    assert_eq!(
-        f.db.article_repairs("repair@loopback").await.unwrap(),
-        std::slice::from_ref(&f.patch)
-    );
-    let store = repairs.store(u64::MAX).unwrap();
-    assert!(store.read(&stale).is_err(), "the evicted file is removed");
-    assert_eq!(store.read(&f.patch).unwrap().data.as_ref(), DATA);
-    assert_eq!(store.read(&next).unwrap().data.as_ref(), DATA);
-    drop((receipts, store, repairs));
+    assert!(woke, "the refused batch left cleanup to the hourly pass");
+    drop((receipts, repairs, vfs));
     f.close().await;
 }
 
 #[tokio::test]
-async fn staging_never_evicts_repairs_the_same_nzb_still_needs() {
+async fn local_staging_checks_peak_space_before_writing_the_first_article() {
     let f = Fixture::new().await;
-    let client = Client::new([]);
-    let repairs = install(&client, f.db.clone(), f.root.join("repairs"));
+    let (repairs, vfs, reader) = delivery(&f).await;
+    drop(reader);
     let (stale, used) = two_read_repairs(&f, &repairs).await;
     let mut next = f.patch.clone();
     next.id = PatchId::new();
     next.source.message_id = Some("next@loopback".into());
-    let needed = Store::charge(&next).unwrap();
+    let mut last = next.clone();
+    last.id = PatchId::new();
+    last.source.set = [3; 16];
+    last.source.message_id = Some("last@loopback".into());
+    let full = used + Store::charge(&next).unwrap() + Store::charge(&last).unwrap();
+    let batch = vec![(next, DATA.to_vec()), (last, DATA.to_vec())];
+    let cancel = tokio_util::sync::CancellationToken::new();
+    // Cleanup cannot help a batch larger than the whole store.
     let error = repairs
-        .stage(
-            vec![(next, DATA.to_vec())],
-            f.source.nzb(),
-            // Room only through eviction.
-            needed + used - 1,
-            &tokio_util::sync::CancellationToken::new(),
-        )
+        .stage(batch.clone(), full - used - 1, &cancel)
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("exceed"), "{error:#}");
+    assert_local_limit(&error);
+    assert!(!repairs.take_cleanup_wake());
+    let error = repairs
+        .stage(batch.clone(), full - 1, &cancel)
+        .await
+        .unwrap_err();
+    assert!(error.is::<worker::Unavailable>(), "{error:#}");
     let store = repairs.store(u64::MAX).unwrap();
+    assert_eq!(store.used_bytes().unwrap(), used);
+    assert!(batch.iter().all(|(patch, _)| store.read(patch).is_err()));
+    let receipts = repairs.stage(batch, full, &cancel).await.unwrap();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(store.used_bytes().unwrap(), full);
+    assert_eq!(repairs.cleanup(&vfs, &cancel).await.unwrap(), 0);
+    let publisher = Publisher::new(Arc::clone(&repairs), Arc::clone(&vfs)).unwrap();
+    let stopped = cancel.child_token();
+    stopped.cancel();
+    let error = publisher
+        .publish(f.source.clone(), receipts, None, &stopped)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "repair stopped before publication");
+    assert_eq!(repairs.cleanup(&vfs, &cancel).await.unwrap(), 2);
+    assert_eq!(store.used_bytes().unwrap(), used);
+    assert_eq!(f.db.article_repairs("next@loopback").await.unwrap(), []);
+    assert_eq!(f.db.article_repairs("last@loopback").await.unwrap(), []);
     assert_eq!(store.read(&stale).unwrap().data.as_ref(), DATA);
     assert_eq!(store.read(&f.patch).unwrap().data.as_ref(), DATA);
     assert_eq!(
@@ -2508,12 +2632,7 @@ async fn a_rebuilt_copy_is_unreadable_until_publication() {
             "the published descriptor is staged again"
         );
         let receipts = repairs
-            .stage(
-                kept,
-                f.source.nzb(),
-                1_000_000,
-                &tokio_util::sync::CancellationToken::new(),
-            )
+            .stage(kept, 1_000_000, &tokio_util::sync::CancellationToken::new())
             .await
             .unwrap();
         assert!(repairs.store(u64::MAX).unwrap().read(&current).is_err());
@@ -2566,14 +2685,9 @@ async fn replacing_a_damaged_repair_evicts_nothing_for_its_own_bytes() {
         .unpublished(&f.source, vec![(f.patch.clone(), DATA.to_vec())])
         .await
         .unwrap();
-    // A full store: only eviction of the other NZB's repair would make new room.
+    // The damaged payload alone must make enough room for its replacement.
     let receipts = repairs
-        .stage(
-            kept,
-            BlobId::new(),
-            used,
-            &tokio_util::sync::CancellationToken::new(),
-        )
+        .stage(kept, used, &tokio_util::sync::CancellationToken::new())
         .await
         .unwrap();
     assert_eq!(receipts.len(), 1);
@@ -2601,7 +2715,6 @@ async fn staging_keeps_every_repair_when_the_rollback_database_is_unreadable() {
     let error = repairs
         .stage(
             vec![(next, DATA.to_vec())],
-            BlobId::new(),
             // Room only through eviction.
             needed + used - 1,
             &tokio_util::sync::CancellationToken::new(),
@@ -2634,14 +2747,8 @@ async fn failed_staging_with_an_empty_undo_copy_keeps_live_repairs() {
     let mut next = f.patch.clone();
     next.id = PatchId::new();
     let cancel = tokio_util::sync::CancellationToken::new();
-    let stage = |capacity| {
-        repairs.stage(
-            vec![(next.clone(), vec![0; DATA.len()])],
-            BlobId::new(),
-            capacity,
-            &cancel,
-        )
-    };
+    let stage =
+        |capacity| repairs.stage(vec![(next.clone(), vec![0; DATA.len()])], capacity, &cancel);
 
     // A newer unreferenced file can make room. Fail the write after eviction.
     let mut spare = f.patch.clone();
@@ -2654,7 +2761,7 @@ async fn failed_staging_with_an_empty_undo_copy_keeps_live_repairs() {
     assert!(store.read(&spare).is_err());
     // Only live files remain. Refuse the whole batch before attempting the write.
     let error = stage(used).await.unwrap_err();
-    assert!(error.to_string().contains("rollback"), "{error:#}");
+    assert_local_limit(&error);
     assert_eq!(store.used_bytes().unwrap(), used);
     assert_eq!(store.read(&f.patch).unwrap().data.as_ref(), DATA);
     drop((store, repairs));
@@ -2680,11 +2787,9 @@ async fn a_bound_bucket_lets_staging_reclaim_only_unused_files_and_defers_the_re
     let cancel = tokio_util::sync::CancellationToken::new();
     let mut next = f.patch.clone();
     next.id = PatchId::new();
-    // Another NZB's article. Unbound, the least recently read live repair would go.
     let receipts = repairs
         .stage(
             vec![(next, DATA.to_vec())],
-            BlobId::new(),
             store.used_bytes().unwrap(),
             &cancel,
         )
@@ -2699,12 +2804,7 @@ async fn a_bound_bucket_lets_staging_reclaim_only_unused_files_and_defers_the_re
     for capacity in [full, full / 2] {
         assert!(!repairs.take_cleanup_wake());
         let error = repairs
-            .stage(
-                vec![(extra.clone(), DATA.to_vec())],
-                BlobId::new(),
-                capacity,
-                &cancel,
-            )
+            .stage(vec![(extra.clone(), DATA.to_vec())], capacity, &cancel)
             .await
             .unwrap_err();
         assert_eq!(worker::blocked(&error), Some(Blocked::Uploads), "{error:#}");
@@ -2750,7 +2850,7 @@ async fn a_known_shortfall_defers_without_reading_the_source_until_something_cha
     let mut next = f.patch.clone();
     next.id = PatchId::new();
     let shortfall = repairs
-        .stage(vec![(next, DATA.to_vec())], BlobId::new(), full, &cancel)
+        .stage(vec![(next, DATA.to_vec())], full, &cancel)
         .await
         .unwrap_err();
     let item =
@@ -2831,19 +2931,17 @@ async fn staging_and_cleanup_keep_the_union_of_cutover_and_undo_repairs() {
                 (next.clone(), DATA.to_vec()),
                 (extra.clone(), DATA.to_vec()),
             ],
-            BlobId::new(),
             store.used_bytes().unwrap(),
             &cancel,
         )
         .await
         .unwrap_err();
-    assert!(full.to_string().contains("rollback"));
+    assert_local_limit(&full);
     assert_eq!(store.read(&spare).unwrap().data.as_ref(), DATA);
     assert!(store.read(&next).is_err() && store.read(&extra).is_err());
     let receipts = repairs
         .stage(
             vec![(next.clone(), DATA.to_vec())],
-            BlobId::new(),
             store.used_bytes().unwrap(),
             &cancel,
         )

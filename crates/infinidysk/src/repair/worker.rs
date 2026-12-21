@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
-use infinidysk_core::{BlobId, PatchId, blob, repair::Patch};
+use infinidysk_core::{BlobId, blob, repair::Patch};
 use infinidysk_db::{
     now_ms,
     repair::MAX_PATCHES,
@@ -17,16 +17,15 @@ use infinidysk_queue::{
     nzb,
     repair::{self, Limits},
 };
-use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 
-use super::{Blocked, Publisher, READERS, Repairs};
+use super::{Blocked, Publisher, Repairs};
 
 /// Health policy §7.2: three attempts, six hours apart.
 const ATTEMPTS: i32 = 3;
 const COOLDOWN_MS: i64 = 6 * 3_600_000;
-/// Health policy §7.3: least recently read repairs make room for new ones.
-pub(super) const STORE_BYTES: u64 = 4_000_000_000;
+/// Health policy §7.3: includes staged files awaiting publication.
+pub(super) const STORE_BYTES: u64 = patch::CAPACITY_BYTES;
 const CHECK_CONCURRENCY: usize = 64;
 pub(super) const MEMORY_BYTES: usize = 256_000_000;
 /// Fixed framing reserve covering worker tasks, DB handles, and small per-job structures
@@ -47,7 +46,7 @@ const fn hash_reason(hash_only: bool) -> &'static str {
     if hash_only { HASH_ONLY } else { "" }
 }
 
-/// Retrying cannot help: content, metadata, ownership or a fixed limit.
+/// Ends the job with no automatic retry: content, metadata, ownership or a fixed limit.
 #[derive(Debug, thiserror::Error)]
 #[error("repair unavailable: {0}")]
 pub(super) struct Unavailable(pub(super) String);
@@ -763,7 +762,7 @@ impl Repairs {
         let discovery_context = context.clone();
         let decoded_bytes = TRANSFER_BYTES.saturating_sub(progress.transferred());
         let total_memory = progress.memory;
-        // Eviction makes room before writes, so the whole store is the allowance.
+        // The store size bounds the output. Staging checks the room actually available.
         let retained_bytes = progress.store_bytes;
         progress.phase("Checking original NZB");
         let phase = Arc::clone(&progress.phase);
@@ -999,7 +998,7 @@ impl Repairs {
         let stored_bytes: u64 = pending.iter().map(|(_, bytes)| bytes.len() as u64).sum();
         let receipts = if repaired {
             progress.phase("Saving repaired articles");
-            self.stage(pending, source.nzb(), progress.store_bytes, cancel)
+            self.stage(pending, progress.store_bytes, cancel)
                 .await
                 .inspect_err(|error| self.remember_shortfall(job, error))?
         } else {
@@ -1091,13 +1090,11 @@ impl Repairs {
         Ok(fresh)
     }
 
-    /// Write one set's articles, evicting least recently read repairs of other NZBs for room.
-    /// With a rollback copy or a bucket binding in any mode, remove only unused files. A
-    /// bound store too full for the batch returns a [`Shortfall`] and wakes a cleanup pass.
+    /// Stage the whole batch without dropping any live repair. Only unused files
+    /// can make room before publication. A bound store can also wait for idle trim.
     pub(super) async fn stage(
         self: &Arc<Self>,
         patches: Vec<(Patch, Vec<u8>)>,
-        nzb: BlobId,
         capacity: u64,
         cancel: &CancellationToken,
     ) -> Result<Vec<patch::Durable>> {
@@ -1139,13 +1136,6 @@ impl Repairs {
             } else {
                 (None, None)
             };
-            // A failed write or refused publication cannot undo an earlier live eviction.
-            // With a saved database or a bound bucket, even off, paused or unreachable,
-            // reclaim only files outside every catalog. Idle eviction alone frees live
-            // copies, after checking the bucket copy.
-            let live = retained.is_none() && binding.is_none();
-            let eligible =
-                |owner: Option<BlobId>| owner.is_none() || (live && owner != Some(nzb));
             let full = || -> anyhow::Error {
                 if let Some(binding) = &binding {
                     // Removing files that became unused may already make room.
@@ -1156,11 +1146,16 @@ impl Repairs {
                     }
                     .into();
                 }
-                unavailable(if retained.is_none() {
-                    "repaired articles exceed the repair store"
-                } else {
-                    "the repair store is full. A rollback copy is present, so only unused repairs can be removed"
-                }).into()
+                if needed <= capacity {
+                    // Only idle cleanup can check delivery pins and remove references
+                    // left after deletion.
+                    repairs.wake_local_cleanup();
+                }
+                unavailable(
+                    "this batch does not fit within the 4 GB local repair store limit. \
+                     Only unused repair files can be removed.",
+                )
+                .into()
             };
             match store.evict(
                 needed,
@@ -1170,10 +1165,10 @@ impl Repairs {
                     }
                     runtime
                         .block_on(repairs.db.patch_nzb(id))
-                        .map(eligible)
+                        .map(|owner| owner.is_none())
                         .map_err(|_| patch::Error::Integrity("repair references cannot be read"))
                 },
-                |id| repairs.evict(&runtime, id, eligible, &stopped),
+                |id| runtime.block_on(repairs.guard_unused_patch(id, &stopped)),
                 || stopped.is_cancelled(),
             ) {
                 Err(patch::Error::Capacity) => return Err(full()),
@@ -1201,50 +1196,6 @@ impl Repairs {
                 .collect()
         })
         .await?
-    }
-
-    /// Blocking: drop one stored repair's reference. Admitted readers finish before the
-    /// reference goes. Recheck the owner against the same rule used to plan the batch.
-    fn evict(
-        &self,
-        runtime: &tokio::runtime::Handle,
-        id: PatchId,
-        eligible: impl Fn(Option<BlobId>) -> bool,
-        cancel: &CancellationToken,
-    ) -> Result<Option<OwnedSemaphorePermit>, patch::Error> {
-        runtime.block_on(async {
-            let owner = self
-                .db
-                .patch_nzb(id)
-                .await
-                .map_err(|_| patch::Error::Integrity("repair references cannot be read"))?;
-            if !eligible(owner) {
-                return Ok(None);
-            }
-            let readers = tokio::select! {
-                readers = Arc::clone(&self.readers)
-                    .acquire_many_owned(u32::try_from(READERS).expect("32 readers fit u32")) => {
-                    readers.map_err(|_| patch::Error::Recovery)?
-                }
-                () = cancel.cancelled() => return Err(patch::Error::Cancelled),
-            };
-            // A cancelled attempt writes nothing, so it must not drop a repair for room.
-            if cancel.is_cancelled() {
-                return Err(patch::Error::Cancelled);
-            }
-            if owner.is_none() {
-                return Ok(Some(readers));
-            }
-            let items = self
-                .db
-                .evict_patch(id)
-                .await
-                .map_err(|_| patch::Error::Integrity("repair references cannot be updated"))?;
-            for (item, path) in items {
-                tracing::info!(item = %item.0, path, "evicted a stored repair to make room; the file will be checked again");
-            }
-            Ok(Some(readers))
-        })
     }
 }
 
