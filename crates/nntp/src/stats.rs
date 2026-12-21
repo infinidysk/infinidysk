@@ -199,6 +199,7 @@ pub struct Rescue {
 pub(crate) const fn outcome(error: &Error) -> Outcome {
     let reason = match error {
         Error::NotFound => return Outcome::NotFound,
+        Error::NoRange(_) => return Outcome::Retrieved,
         Error::Timeout => Reason::Timeout,
         Error::AuthRejected { .. } => Reason::Auth,
         // A refused connection, like the provider hanging up.
@@ -220,6 +221,7 @@ pub(crate) const fn outcome(error: &Error) -> Outcome {
         | Error::InvalidArgument(_)
         | Error::Repair(_)
         | Error::DamagedRepair(_)
+        | Error::Unresolved
         | Error::RepairUnavailable => Reason::Other,
     };
     Outcome::NotRetrieved(reason)

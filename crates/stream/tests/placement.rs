@@ -48,7 +48,7 @@ fn layout(sizes: &[u32], trusted: bool, data: std::ops::Range<u64>) -> Arc<Layou
         sizes_trusted: trusted,
         ..Segments::default()
     };
-    let expects = Expect::for_run(&segments, 0, data);
+    let expects = Expect::for_layout(&segments, 0, data, None, true);
     Arc::new(Layout::new(
         segments
             .items
@@ -431,6 +431,8 @@ async fn a_cached_copy_with_the_expected_decoded_length_is_reused() {
 /// A body to keep in a cache, posted at `offset` and announcing its own length.
 fn kept(offset: u64, data: bytes::Bytes) -> infinidysk_nntp::Body {
     infinidysk_nntp::Body {
+        provider: None,
+        inferred: None,
         announced: data.len() as u64,
         data,
         offset,
@@ -487,6 +489,8 @@ async fn a_repair_that_misses_an_untrusted_guess_plays_when_no_provider_has_the_
                     file_size: 9000,
                     part: Some(1),
                     total: Some(9),
+                    provider: None,
+                    inferred: None,
                     announced: 900,
                 }))
             }) as _
@@ -540,4 +544,31 @@ async fn a_reader_with_another_expectation_is_not_failed_by_a_shared_fetch() {
         data,
         "the copy the first passed over fits the second"
     );
+}
+
+#[tokio::test]
+async fn an_unplaced_copy_is_private_to_legacy_playback_and_never_a_gap() {
+    let (data, mut parts) = file(2);
+    let wire = &mut parts[1].wire;
+    let start = wire.iter().position(|&b| b == 10).unwrap() + 1;
+    let n = wire[start..].iter().position(|&b| b == 10).unwrap();
+    wire.drain(start..=start + n);
+    // A valid CRC and wrong part number. Another provider has no copy.
+    let i = wire.windows(6).position(|w| w == b"part=2").unwrap();
+    wire[i + 5] = b'1';
+    let first = LoopbackServer::start(parts).await.unwrap();
+    let second = LoopbackServer::start([]).await.unwrap();
+    let client = client(&[&first, &second]);
+    let cache = Arc::new(Cache::new(true, 1 << 20));
+    let legacy = layout(&[1000; 2], false, 0..2000);
+    assert_eq!(read_cached(&client, &legacy, &cache).await, data);
+    let (report, seen) = reports();
+    let mut reader = SegmentReader::new(client, layout(&[1000; 2], true, 0..2000), 1)
+        .with_cache(cache)
+        .with_report(report);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.unwrap_err();
+    assert!(seen.lock().unwrap().is_empty());
+    assert_eq!(&bytes, &data[..SIZE]);
+    assert!(first.body_counts()[&id(1)] >= 3);
 }

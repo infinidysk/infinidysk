@@ -30,13 +30,14 @@ mod articles;
 mod check;
 mod inspect;
 mod layout;
+mod numbered;
 mod outputs;
 mod par2;
 mod progress;
 mod volume;
 
 use archive::{expand, rar_set, sevenzip_set};
-use articles::{fetch, join_all};
+use articles::join_all;
 use check::{check_articles, media_outputs, ready, verify};
 use layout::layout;
 use outputs::{filter, name, require};
@@ -170,6 +171,8 @@ pub enum Error {
     /// A capability or configuration failure that PAR2 cannot fix.
     #[error("{0}")]
     Unrepairable(String),
+    #[error("Could not verify multipart article positions.")]
+    Unresolved,
     /// An inspection reached one of its limits; an import has none.
     #[error("{0}")]
     Limit(&'static str),
@@ -222,6 +225,7 @@ struct Input {
 /// What a job keeps of an article body: all of it, or its first bytes and its last ones,
 /// where archive headers and the edges of members lie.
 struct Held {
+    inferred: Option<infinidysk_nntp::Inferred>,
     /// Where yEnc places the body in its posted file. An id listed twice can name another
     /// part on another provider, so a body serves only this place.
     offset: u64,
@@ -246,6 +250,7 @@ impl Held {
     /// and those from `tail` on.
     fn cut(offset: u64, data: Bytes, head: usize, tail: usize) -> Self {
         let mut held = Self {
+            inferred: None,
             offset,
             len: data.len() as u64,
             cut: head..tail.min(data.len()),
@@ -297,9 +302,17 @@ impl Held {
     }
 }
 
+#[derive(Clone, Copy)]
+enum HeaderFailure {
+    Later,
+    Unresolved,
+}
+
 /// A file's first article: where yEnc places it. The job keeps its bytes.
 #[derive(Clone)]
 struct First {
+    provider: Option<u16>,
+    pending: Option<Box<infinidysk_nntp::Numbered>>,
     offset: u64,
     file_size: u64,
     total: Option<u32>,
@@ -323,8 +336,16 @@ impl First {
             }
             _ => Held::whole(body.offset, body.data),
         };
-        job.hold(id, held);
+        job.hold(
+            id,
+            Held {
+                inferred: body.inferred,
+                ..held
+            },
+        );
         Self {
+            provider: body.provider,
+            pending: None,
             offset: body.offset,
             file_size: body.file_size,
             total: body.total,
@@ -417,6 +438,7 @@ fn scan(head: &[u8]) -> Option<Scan> {
 /// A file read through its segments: a posted file, or an archive member that is itself
 /// an archive.
 struct Volume {
+    can_crop: bool,
     name: String,
     parts: Vec<FilePart>,
     /// Where each part's bytes start in the volume.
@@ -440,6 +462,9 @@ struct Chain {
 
 /// Articles held by the job and the size at which to check for cache evictions again.
 struct Bodies {
+    followed: HashSet<(String, u64)>,
+    measured: HashMap<Vec<String>, numbered::Measurement>,
+    pending_bytes: usize,
     entries: HashMap<String, Held>,
     /// Last articles and pair probes whose sizes we inferred after a missing or corrupt BODY.
     unavailable_tails: HashSet<String>,
@@ -455,6 +480,9 @@ struct Bodies {
 impl Default for Bodies {
     fn default() -> Self {
         Self {
+            followed: HashSet::new(),
+            measured: HashMap::new(),
+            pending_bytes: 0,
             entries: HashMap::new(),
             unavailable_tails: HashSet::new(),
             misplaced: HashMap::new(),
@@ -485,7 +513,10 @@ impl Bodies {
         if self.remeasure.len() == before {
             return false;
         }
+        self.measured
+            .retain(|ids, _| !ids.iter().any(|id| self.misplaced.contains_key(id)));
         self.misplaced.clear();
+        self.pending_bytes = 0;
         self.entries.clear();
         self.unavailable_tails.clear();
         self.other_failure = false;
@@ -528,6 +559,70 @@ struct Job {
 }
 
 impl Job {
+    async fn load(
+        &self,
+        id: &str,
+        expect: Option<Expect>,
+    ) -> Result<(Bytes, Option<infinidysk_nntp::Inferred>), infinidysk_nntp::Error> {
+        let cached = self
+            .bodies()
+            .entries
+            .get(id)
+            .filter(|held| {
+                expect.map_or_else(
+                    || held.inferred.is_none(),
+                    |e| e.admits(held.offset, held.len) && e.accepts_evidence(held.inferred),
+                )
+            })
+            .and_then(|held| Some((held.data()?.clone(), held.inferred)));
+        if let Some(data) = &cached
+            && !self
+                .client
+                .may_repair(infinidysk_nntp::RepairKey::Article(id))
+        {
+            return Ok(data.clone());
+        }
+        let (_slot, probe) = self.slot().await;
+        self.progress.request();
+        let body = async {
+            if let Some(data) = cached {
+                let repair = self.client.repaired(id, None).await?;
+                return Ok(repair
+                    .filter(|b| expect.is_none_or(|e| e.admits_body(b)))
+                    .map_or(data, |b| (b.data, b.inferred)));
+            }
+            let body = if self.inspected() {
+                self.client
+                    .body_unremembered(id, Workload::Queue, Some(&probe), expect)
+                    .await?
+            } else {
+                self.client
+                    .body_with(id, Workload::Queue, Some(&probe), None, expect)
+                    .await?
+            };
+            Ok((body.data, body.inferred))
+        }
+        .await;
+        self.progress.answer();
+        self.done(&probe);
+        // Archive and readiness reads propagate this error. A verifier's
+        // container walk can instead count the read as inconclusive.
+        if let (Err(infinidysk_nntp::Error::Placement(p)), Some(expected)) = (&body, expect)
+            && p.agree
+            && (expected.offset != p.offset
+                || p.decoded.is_some_and(|len| !expected.admits(p.offset, len)))
+        {
+            self.bodies()
+                .misplaced
+                .entry(id.to_owned())
+                .or_default()
+                .insert(expected.offset);
+        } else if body.is_err() {
+            self.bodies().other_failure = true;
+        }
+        body
+    }
+
     fn blocks(&self, name: &str) -> bool {
         names::is_blocked(name, &self.blocklist)
     }
@@ -573,7 +668,7 @@ impl Job {
 
     /// Bytes `range` of article `id` posted at `offset` and its decoded length, when the
     /// job keeps them and no repair may replace the article.
-    fn held(&self, id: &str, offset: u64, range: Range<u64>) -> Option<(Vec<u8>, u64)> {
+    fn held(&self, id: &str, expect: Expect, range: Range<u64>) -> Option<(Vec<u8>, u64)> {
         if self
             .client
             .may_repair(infinidysk_nntp::RepairKey::Article(id))
@@ -581,7 +676,7 @@ impl Job {
             return None;
         }
         self.bodies().entries.get_mut(id).and_then(|held| {
-            if held.offset != offset {
+            if !expect.admits(held.offset, held.len) || !expect.accepts_evidence(held.inferred) {
                 return None;
             }
             // Read first: a body still whole serves any range.
@@ -639,61 +734,7 @@ impl Articles for Job {
     }
 
     fn body<'a>(&'a self, id: &'a str, expect: Option<Expect>) -> ArticleFuture<'a, Bytes> {
-        Box::pin(async move {
-            let cached = self
-                .bodies()
-                .entries
-                .get(id)
-                .filter(|held| expect.is_none_or(|e| e.admits(held.offset, held.len)))
-                .and_then(Held::data)
-                .cloned();
-            if let Some(data) = &cached
-                && !self
-                    .client
-                    .may_repair(infinidysk_nntp::RepairKey::Article(id))
-            {
-                return Ok(data.clone());
-            }
-            let (_slot, probe) = self.slot().await;
-            self.progress.request();
-            let body = async {
-                if let Some(data) = cached {
-                    let repair = self.client.repaired(id, None).await?;
-                    return Ok(repair
-                        .filter(|b| expect.is_none_or(|e| e.admits_body(b)))
-                        .map_or(data, |b| b.data));
-                }
-                let body = if self.inspected() {
-                    self.client
-                        .body_unremembered(id, Workload::Queue, Some(&probe), expect)
-                        .await?
-                } else {
-                    self.client
-                        .body_with(id, Workload::Queue, Some(&probe), None, expect)
-                        .await?
-                };
-                Ok(body.data)
-            }
-            .await;
-            self.progress.answer();
-            self.done(&probe);
-            // Archive and readiness reads propagate this error. A verifier's
-            // container walk can instead count the read as inconclusive.
-            if let (Err(infinidysk_nntp::Error::Placement(p)), Some(expected)) = (&body, expect)
-                && p.agree
-                && (expected.offset != p.offset
-                    || p.decoded.is_some_and(|len| !expected.admits(p.offset, len)))
-            {
-                self.bodies()
-                    .misplaced
-                    .entry(id.to_owned())
-                    .or_default()
-                    .insert(expected.offset);
-            } else if body.is_err() {
-                self.bodies().other_failure = true;
-            }
-            body
-        })
+        Box::pin(async move { self.load(id, expect).await.map(|(data, _)| data) })
     }
 
     fn repair_source(&self) -> Option<(BlobId, i64)> {
@@ -797,21 +838,55 @@ async fn plan(
             percent,
         );
     job.step(Step::Headers, nzb.files.len() + rest);
-    let firsts = join_all(nzb.files.iter().map(|f| {
+    let (mut firsts, mut failures): (Vec<_>, Vec<_>) = join_all(nzb.files.iter().map(|f| {
         let (job, id, n) = (Arc::clone(job), f.segments[0].id.clone(), f.segments.len());
         async move {
-            let body = fetch(&job, &id, Some(Expect::at(0))).await?;
-            Ok::<_, Error>(body.map(|body| First::keep(&job, id, body, n)))
+            use articles::Sample;
+            let first = match articles::sample(&job, &id, Some(Expect::header()), false).await {
+                Ok(Some(Sample::Placed(body))) => Some(First::keep(&job, id, body, n)),
+                Ok(Some(Sample::Numbered(part))) if part.part > 1 => {
+                    return Ok((None, Some(HeaderFailure::Later)));
+                }
+                Ok(Some(Sample::Numbered(mut part))) => {
+                    // Retain the payload only within the pending budget. A
+                    // prefix suffices for naming until we know the slice.
+                    let len = part.data.len();
+                    let mut bodies = job.bodies();
+                    if bodies.pending_bytes + len <= PAR2_TOTAL_BYTES {
+                        bodies.pending_bytes += len;
+                    } else if len > HEAD {
+                        part.data = Bytes::copy_from_slice(&part.data[..HEAD]);
+                    }
+                    drop(bodies);
+                    Some(First {
+                        provider: Some(part.provider),
+                        offset: 0,
+                        file_size: part.file_size,
+                        total: part.total,
+                        len: len as u64,
+                        resume: None,
+                        pending: Some(part),
+                    })
+                }
+                Ok(None) => None,
+                Err(Error::Missing(_)) => return Ok((None, Some(HeaderFailure::Later))),
+                Err(Error::Unresolved) => return Ok((None, Some(HeaderFailure::Unresolved))),
+                Err(e) => return Err(e),
+            };
+            Ok::<_, Error>((first, None))
         }
     }))
     .await
     .into_iter()
-    .collect::<Result<Vec<_>, _>>()?;
+    .collect::<Result<Vec<_>, _>>()?
+    .into_iter()
+    .unzip();
     at.headers = Some(started.elapsed());
 
     job.step(Step::Par2, rest);
     let par2 = read_par2(job, nzb, &firsts).await?;
     at.par2 = Some(started.elapsed());
+    numbered::check_headers(job, nzb, &par2, &mut firsts, &mut failures).await?;
     // A short first article cannot identify a protected file on its own.
     // On retry only, allow a unique candidate and check the assembled prefix
     // against its PAR2 hash before exposing the volume.
@@ -837,7 +912,11 @@ async fn plan(
         .zip(firsts)
         .enumerate()
         .map(|(i, (file, first))| {
-            let head = first.as_ref().map(|_| job.head(&file.segments[0].id));
+            let head = first.as_ref().map(|b| {
+                b.pending
+                    .as_ref()
+                    .map_or_else(|| job.head(&file.segments[0].id), |p| p.data.clone())
+            });
             let hash_16k = first.as_ref().zip(head.as_ref()).and_then(|(b, head)| {
                 if b.offset == 0 && (b.len >= HEAD as u64 || b.len == b.file_size) {
                     Some(infinidysk_par2::hash_16k(head))
@@ -948,12 +1027,23 @@ async fn plan(
                 p.set_id
                     .is_some_and(|set| headers.contains_key(&(set, p.file_id, p.file_length)))
             });
-            if input.kind == Kind::Par2 || (input.first.is_some() && !claims_header) {
+            if input.kind == Kind::Par2
+                || matches!(failures[i], Some(HeaderFailure::Unresolved))
+                || (input.first.is_some() && !claims_header)
+            {
                 continue;
             }
             // A blocked subject may hide wanted media. Preserve transient
             // errors before filtering and leave missing sidecars to layout.
-            let result = match layout::recovered(job, input, &par2, omitted).await {
+            let result = match layout::recovered(
+                job,
+                input,
+                &par2,
+                omitted,
+                input.first.is_none() && failures[i].is_none(),
+            )
+            .await
+            {
                 Ok((volume, head)) => {
                     input.name.clone_from(&volume.name);
                     input.kind = match names::classify(&input.name) {
@@ -971,7 +1061,7 @@ async fn plan(
                     input.source = NameSource::Par2;
                     Ok(volume)
                 }
-                Err(error @ Error::Missing(_)) => Err(error),
+                Err(error @ (Error::Missing(_) | Error::Unresolved)) => Err(error),
                 Err(error) => return Err(error),
             };
             recovered.insert(i, result);
@@ -1057,17 +1147,18 @@ async fn plan(
             .and_then(|p| repairs.remove(&(p.set_id?, p.file_id, p.file_length)))
             .unwrap_or_default();
         let recovered = recovered.remove(&i);
+        let failure = failures[i];
         async move {
             if let Some(result) = recovered {
                 return result;
             }
             let Some(first) = first else {
-                // The first listed segment may be a later part: the NZB, not the
-                // providers, lacks the start of the file.
-                return Err(match fetch(&job, &ids[0], None).await? {
-                    Some(b) if b.offset != 0 => lacks(&name),
-                    _ => missing(&name),
-                });
+                match failure {
+                    Some(HeaderFailure::Later) => return Err(lacks(&name)),
+                    Some(HeaderFailure::Unresolved) => return Err(Error::Unresolved),
+                    None => {}
+                }
+                return Err(missing(&name));
             };
             layout(
                 &job, name, ids, &pairs, first, proof, gap, conflict, archive, &repairs,
@@ -1085,7 +1176,7 @@ async fn plan(
                 volumes.insert(i, volume);
             }
             // A sidecar may go missing; media files and archive volumes fail the release.
-            Err(error @ Error::Missing(_))
+            Err(error @ (Error::Missing(_) | Error::Unresolved))
                 if inputs[i].kind == Kind::Plain && media::kind(&inputs[i].name).is_none() =>
             {
                 tracing::warn!(file = %inputs[i].name, reason = %error, "dropping file");

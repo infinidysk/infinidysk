@@ -408,6 +408,7 @@ impl Pins {
                 if matches!(
                     e,
                     PinError::Missing
+                        | PinError::Unresolved
                         | PinError::Conflict
                         | PinError::Placement(_)
                         | PinError::Capacity { disk: false, .. }

@@ -246,12 +246,14 @@ async fn read_volumes(
         // Leading bytes while they are still a prefix of the packet magic.
         let mut head = Vec::new();
         let mut previous = None;
+        let mut run = crate::repair::PacketRun::default();
         // The set this file's packets belong to; another set's metadata must not
         // end its read or stand in for its index.
         let start = reader.buffered();
         for segment in &file.segments {
             // A part missing from the NZB is a gap: packets must not span it.
             if previous.is_some_and(|number: i64| segment.number != number.saturating_add(1)) {
+                run = crate::repair::PacketRun::default();
                 end_volume(&mut reader, budget, &mut charged)?;
                 classified |= !head.is_empty();
                 at_file_start = false;
@@ -261,33 +263,36 @@ async fn read_volumes(
             if classified && !parity {
                 break;
             }
-            let body = match budget.body(client, &segment.id).await {
-                Ok(body) => body,
-                Err(Error::Limit(_)) if probe => {
-                    found_files.stopped_early = true;
-                    return Ok((reader, found_files));
-                }
-                Err(Error::Source(
-                    infinidysk_nntp::Error::NotFound
-                    | infinidysk_nntp::Error::Yenc(_)
-                    | infinidysk_nntp::Error::TooLarge
-                    | infinidysk_nntp::Error::CrcMismatch { .. }
-                    | infinidysk_nntp::Error::Placement(_),
-                )) => {
-                    end_volume(&mut reader, budget, &mut charged)?;
-                    classified |= !head.is_empty();
-                    at_file_start = false;
-                    head.clear();
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            let data = body.data.as_ref();
+            let (bytes, starts) =
+                match run.read(budget.body(client, &segment.id).await, segment.number) {
+                    Ok(body) => body,
+                    Err(Error::Limit(_)) if probe => {
+                        found_files.stopped_early = true;
+                        return Ok((reader, found_files));
+                    }
+                    Err(Error::Source(
+                        infinidysk_nntp::Error::NotFound
+                        | infinidysk_nntp::Error::Yenc(_)
+                        | infinidysk_nntp::Error::TooLarge
+                        | infinidysk_nntp::Error::CrcMismatch { .. }
+                        | infinidysk_nntp::Error::Placement(_)
+                        | infinidysk_nntp::Error::Unresolved,
+                    )) => {
+                        run = crate::repair::PacketRun::default();
+                        end_volume(&mut reader, budget, &mut charged)?;
+                        classified |= !head.is_empty();
+                        at_file_start = false;
+                        head.clear();
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+            let data = bytes.as_ref();
             if !parity && !classified {
                 // Only an uninterrupted prefix beginning at byte 0 of the file can prove
                 // the posting is not PAR2; a missing or skipped first article leaves it
                 // uncertain so supplemental recovery may still inspect it later.
-                let contiguous_start = at_file_start && body.offset == head.len() as u64;
+                let contiguous_start = at_file_start && (!head.is_empty() || starts);
                 // The magic may split across consecutive articles; `head` stays shorter than it.
                 let needed = MAGIC.len() - head.len();
                 let take = data.len().min(needed);
@@ -405,8 +410,10 @@ async fn read_recovery(
         let mut classified = false;
         let mut head = Vec::new();
         let mut previous = None;
+        let mut run = crate::repair::PacketRun::default();
         for segment in &file.segments {
             if previous.is_some_and(|number: i64| segment.number != number.saturating_add(1)) {
+                run = crate::repair::PacketRun::default();
                 let res = collector.end_volume(rank, &cancelled);
                 settle_bytes(collector.retained_bytes(), budget, &mut charged)?;
                 res?;
@@ -420,28 +427,31 @@ async fn read_recovery(
             if classified && !parity {
                 break;
             }
-            let body = match budget.body(client, &segment.id).await {
-                Ok(body) => body,
-                Err(Error::Source(
-                    infinidysk_nntp::Error::NotFound
-                    | infinidysk_nntp::Error::Yenc(_)
-                    | infinidysk_nntp::Error::TooLarge
-                    | infinidysk_nntp::Error::CrcMismatch { .. }
-                    | infinidysk_nntp::Error::Placement(_),
-                )) => {
-                    let res = collector.end_volume(rank, &cancelled);
-                    settle_bytes(collector.retained_bytes(), budget, &mut charged)?;
-                    res?;
-                    if rank.full() {
-                        break 'files;
+            let (bytes, _starts) =
+                match run.read(budget.body(client, &segment.id).await, segment.number) {
+                    Ok(body) => body,
+                    Err(Error::Source(
+                        infinidysk_nntp::Error::NotFound
+                        | infinidysk_nntp::Error::Yenc(_)
+                        | infinidysk_nntp::Error::TooLarge
+                        | infinidysk_nntp::Error::CrcMismatch { .. }
+                        | infinidysk_nntp::Error::Placement(_)
+                        | infinidysk_nntp::Error::Unresolved,
+                    )) => {
+                        run = crate::repair::PacketRun::default();
+                        let res = collector.end_volume(rank, &cancelled);
+                        settle_bytes(collector.retained_bytes(), budget, &mut charged)?;
+                        res?;
+                        if rank.full() {
+                            break 'files;
+                        }
+                        classified |= !head.is_empty();
+                        head.clear();
+                        continue;
                     }
-                    classified |= !head.is_empty();
-                    head.clear();
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            let data = body.data.as_ref();
+                    Err(error) => return Err(error),
+                };
+            let data = bytes.as_ref();
             if !parity && !classified {
                 let needed = MAGIC.len() - head.len();
                 let take = data.len().min(needed);
@@ -1049,7 +1059,7 @@ impl Budget {
         let result = tokio::select! {
             biased;
             () = self.cancel.cancelled() => return Err(Error::Cancelled),
-            result = client.provider_body_placed_within(id, Workload::Health, self.probe.as_ref(), self.run.as_ref(), expect) => result,
+            result = client.provider_body_placed_within(id, Workload::Health, self.probe.as_ref(), self.run.as_ref(), expect.or_else(||Some(Expect::discovery()))) => result,
         };
         // The run's limit: no verdict on the article, like the decoded-byte limit.
         if matches!(result, Err(infinidysk_nntp::Error::BudgetSpent)) {
@@ -1060,6 +1070,7 @@ impl Budget {
         }
         let bytes = match &result {
             Ok(body) => body.data.len().min(MAX_DECODED_LEN),
+            Err(infinidysk_nntp::Error::NoRange(p)) => p.data.len().min(MAX_DECODED_LEN),
             Err(infinidysk_nntp::Error::NotFound) => 0,
             Err(_) => MAX_DECODED_LEN,
         };
@@ -1068,7 +1079,7 @@ impl Budget {
             .decoded_bytes
             .checked_sub(bytes as u64)
             .ok_or(Error::Limit("decoded byte"))?;
-        if result.is_ok() {
+        if result.is_ok() || matches!(result, Err(infinidysk_nntp::Error::NoRange(_))) {
             self.network_bytes += bytes as u64;
         }
         if result
@@ -1078,12 +1089,75 @@ impl Budget {
             return Err(Error::Source(infinidysk_nntp::Error::TooLarge));
         }
         result.map_err(|error| {
-            Error::Source(if outage {
-                infinidysk_nntp::Error::RepairUnavailable
-            } else {
-                error
-            })
+            if matches!(error, infinidysk_nntp::Error::Unresolved) && !outage {
+                return Error::Unavailable("Could not verify multipart article positions.");
+            }
+            Error::Source(
+                if outage && !matches!(error, infinidysk_nntp::Error::NoRange(_)) {
+                    infinidysk_nntp::Error::RepairUnavailable
+                } else {
+                    error
+                },
+            )
         })
+    }
+}
+
+// PAR2 packets provide their own integrity checks. A missing part or a
+// numbering discontinuity must end the current packet before feeding more bytes.
+#[derive(Default)]
+struct PacketRun {
+    file: Option<u64>,
+    total: Option<u32>,
+    next: Option<u64>,
+}
+
+impl PacketRun {
+    fn read(
+        &mut self,
+        result: Result<Body, Error>,
+        number: i64,
+    ) -> Result<(bytes::Bytes, bool), Error> {
+        let (data, size, part, total, start) = match result {
+            Ok(b) => (b.data, b.file_size, b.part, b.total, Some(b.offset)),
+            Err(Error::Source(infinidysk_nntp::Error::NoRange(p))) => {
+                (p.data, p.file_size, Some(p.part), p.total, None)
+            }
+            Err(e) => return Err(e),
+        };
+        // Some indexes are split across independent single-article posts.
+        if start == Some(0)
+            && total.unwrap_or(1) == 1
+            && part.unwrap_or(1) == 1
+            && size == data.len() as u64
+        {
+            *self = Self::default();
+            return Ok((data, true));
+        }
+        let bad = || Error::Source(infinidysk_nntp::Error::Unresolved);
+        if self.file.is_some_and(|f| f != size)
+            || self.total.zip(total).is_some_and(|(a, b)| a != b)
+            || (start.is_none() && part.map(i64::from) != Some(number))
+        {
+            return Err(bad());
+        }
+        let begin = start.or(self.next).or_else(|| (number == 1).then_some(0));
+        if self.next.zip(start).is_some_and(|(a, b)| a != b) {
+            return Err(bad());
+        }
+        self.file = Some(size);
+        self.total = self.total.or(total);
+        if let Some(at) = begin {
+            let end = at
+                .checked_add(data.len() as u64)
+                .filter(|end| *end <= size)
+                .ok_or_else(bad)?;
+            if start.is_none() && self.total.is_some() && self.total == part && end != size {
+                return Err(bad());
+            }
+            self.next = Some(end);
+        }
+        Ok((data, begin == Some(0)))
     }
 }
 
@@ -1409,6 +1483,9 @@ impl<'a> Early<'a> {
         budget.limits.decoded_bytes = decoded;
         match result {
             Ok(body) => Ok(Some(Probed::Length(body.file_size))),
+            Err(Error::Source(infinidysk_nntp::Error::NoRange(p))) => {
+                Ok(Some(Probed::Length(p.file_size)))
+            }
             Err(Error::Cancelled) => Err(Error::Cancelled),
             Err(_) => Ok(Some(Probed::Unknown)),
         }
@@ -1550,6 +1627,44 @@ async fn run(
     Ok(resolved.into_iter().flatten().collect())
 }
 
+// A numbered survivor needs independent slice evidence before it can affect
+// the layout. Identity still checks the source, including any missing prefix.
+fn survivor(
+    result: Result<Body, Error>,
+    sources: &[File],
+    size: usize,
+    budget: &mut Budget,
+) -> Result<Body, Error> {
+    let Err(Error::Source(infinidysk_nntp::Error::NoRange(part))) = result else {
+        return result;
+    };
+    let unknown = || Error::Unavailable("Could not verify multipart article positions.");
+    let start = u64::from(part.part - 1)
+        .checked_mul(size as u64)
+        .ok_or_else(unknown)?;
+    let expect = Expect::exact(
+        start,
+        u32::try_from(part.data.len()).map_err(|_| unknown())?,
+    );
+    let mut found = None;
+    for file in sources {
+        budget.comparison()?;
+        if file.length != part.file_size {
+            continue;
+        }
+        if let Some(e) = expect.source(file, size)
+            && e.check().is_some_and(|c| c.matches(&part.data))
+        {
+            if found.is_some_and(|old| old != e) {
+                return Err(Error::Ambiguous("numbered slice has conflicting sources"));
+            }
+            found = Some(e);
+        }
+    }
+    part.place(found.ok_or_else(unknown)?)
+        .map_err(|_| unknown())
+}
+
 #[allow(clippy::too_many_arguments)] // Independent resolution inputs plus the optional early stop.
 async fn observe(
     client: &Client,
@@ -1563,7 +1678,7 @@ async fn observe(
     reorder: bool,
 ) -> Result<Observed, Error> {
     let mut slots = if reorder {
-        Slots::placed(client, file, budget).await?
+        Slots::placed(client, file, sources, size, budget).await?
     } else {
         Slots::new(file, budget)?
     };
@@ -1574,6 +1689,19 @@ async fn observe(
     } else {
         metadata::restore(metadata, &mut slots, sources, set_id, size, budget)?
     };
+    let selected = stored_source.or_else(|| {
+        if !reorder {
+            return None;
+        }
+        let mut matches = sources
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| Some(f.length) == slots.length());
+        match (matches.next(), matches.next()) {
+            (Some((i, _)), None) => Some(i),
+            _ => None,
+        }
+    });
     let mut identity = Identity::new(sources, size, budget)?;
     if identity.checks_slices() {
         // Reserved before reads are admitted, so no body is fetched for a buffer that cannot fit.
@@ -1597,9 +1725,14 @@ async fn observe(
         let end = (at + width).min(slots.len());
         let ids = (at..end)
             .filter_map(|i| {
-                slots
-                    .id(i)
-                    .map(|id| (id, if reorder { slots.expect(i) } else { None }))
+                slots.id(i).map(|id| {
+                    let expected = slots.expect(i).map(|e| {
+                        selected
+                            .and_then(|source| e.source(&sources[source], size))
+                            .unwrap_or(e)
+                    });
+                    (id, expected)
+                })
             })
             .collect::<Vec<_>>();
         let results = budget.bodies(client, &ids).await?;
@@ -1611,7 +1744,12 @@ async fn observe(
                 prefix.clear();
                 continue;
             }
-            match results.next().expect("one result per requested article") {
+            match survivor(
+                results.next().expect("one result per requested article"),
+                sources,
+                size,
+                budget,
+            ) {
                 Ok(body) => {
                     if !length_checked
                         && !sources.iter().any(|source| source.length == body.file_size)
@@ -1680,6 +1818,9 @@ async fn observe(
                     offset = body.offset + body.data.len() as u64;
                 }
                 Err(Error::Source(infinidysk_nntp::Error::Placement(_))) => {
+                    if !reorder {
+                        return Ok(Observed::Reorder);
+                    }
                     return Err(Error::Changed("article layout changed"));
                 }
                 Err(Error::Source(infinidysk_nntp::Error::NotFound)) => {
@@ -1799,6 +1940,8 @@ mod tests {
             matches!(key, RepairKey::Article(_)).then(|| {
                 Box::pin(async {
                     Ok(Some(Body {
+                        provider: None,
+                        inferred: None,
                         announced: 1,
                         data: bytes::Bytes::from_static(b"x"),
                         offset: 0,

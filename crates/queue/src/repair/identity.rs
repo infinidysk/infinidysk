@@ -245,6 +245,8 @@ mod tests {
 
     fn body(data: &'static [u8]) -> Body {
         Body {
+            provider: None,
+            inferred: None,
             announced: data.len() as u64,
             data: data.into(),
             offset: 0,

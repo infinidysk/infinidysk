@@ -53,6 +53,8 @@ fn parse_header(header: &[u8], length: usize) -> io::Result<Header> {
 fn body(header: &[u8], bytes: Vec<u8>) -> io::Result<Body> {
     let header = parse_header(header, bytes.len())?;
     Ok(Body {
+        provider: None,
+        inferred: None,
         announced: bytes.len() as u64,
         data: bytes.into(),
         offset: header.part_offset,

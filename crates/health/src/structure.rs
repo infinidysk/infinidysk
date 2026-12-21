@@ -116,6 +116,7 @@ pub async fn walk(
 
 /// One run of the logical file, served by a run of posted segments.
 struct Span<'a> {
+    complete: bool,
     /// Logical offset where the run starts.
     start: u64,
     len: u64,
@@ -167,6 +168,7 @@ impl<'a> Bytes<'a> {
             if len > 0 {
                 let next_raw = raw_len.checked_add(len)?;
                 spans.push(Span {
+                    complete: matches!(meta, FileMeta::Nzb(_)),
                     start: raw_len,
                     len,
                     segments,
@@ -306,7 +308,23 @@ impl<'a> Bytes<'a> {
             };
             let segment = segment.clone();
             let proof = span.proof;
-            let data = self.segment(flat, &segment, begin, proof).await?;
+            let expect = if span.segments.sizes_trusted {
+                Expect::exact(begin, segment.size).numbered(
+                    flat - span.base,
+                    span.segments.items.len(),
+                    span.offset,
+                    span.segments.size(),
+                    proof,
+                )
+            } else {
+                Expect::at(begin)
+            };
+            let expect = if span.complete {
+                expect.complete()
+            } else {
+                expect
+            };
+            let data = self.segment(flat, &segment, expect, proof).await?;
             let within = usize::try_from(posted - begin).unwrap_or(usize::MAX);
             let left = usize::try_from(span_end - posted).unwrap_or(usize::MAX);
             let take = (n - out.len()).min(data.len() - within).min(left);
@@ -318,11 +336,11 @@ impl<'a> Bytes<'a> {
         &mut self,
         flat: usize,
         segment: &Segment,
-        begin: u64,
+        expect: Expect,
         proof: Option<&Par2Proof>,
     ) -> Result<&[u8], String> {
         if self.held.as_ref().is_none_or(|(held, _)| *held != flat) {
-            self.held = Some((flat, fetch(self.articles, segment, begin, proof).await?));
+            self.held = Some((flat, fetch(self.articles, segment, expect, proof).await?));
         }
         Ok(&self.held.as_ref().expect("held set above").1)
     }
@@ -332,10 +350,10 @@ impl<'a> Bytes<'a> {
 async fn fetch(
     articles: &dyn Articles,
     segment: &Segment,
-    begin: u64,
+    expect: Expect,
     proof: Option<&Par2Proof>,
 ) -> Result<Vec<u8>, String> {
-    let error = match articles.read(segment, Some(Expect::at(begin)), proof).await {
+    let error = match articles.read(segment, Some(expect), proof).await {
         Ok(data) if data.len() == segment.size as usize => return Ok(data.into()),
         Ok(_) => "decoded size differs from the layout".to_owned(),
         Err(e) => e.to_string(),
@@ -1171,6 +1189,8 @@ mod tests {
             };
             Some(Box::pin(async move {
                 Ok(Some(Body {
+                    provider: None,
+                    inferred: None,
                     announced: data.len() as u64,
                     data: data.into(),
                     offset: 100,

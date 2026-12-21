@@ -95,6 +95,8 @@ impl Slots {
     pub async fn placed(
         client: &Client,
         file: &nzb::File,
+        sources: &[infinidysk_par2::File],
+        size: usize,
         budget: &mut Budget,
     ) -> Result<Self, Error> {
         use sha2::{Digest as _, Sha256};
@@ -116,7 +118,7 @@ impl Slots {
                 .map(|s| (s.id.as_str(), None))
                 .collect::<Vec<_>>();
             for (entry, result) in chunk.iter().zip(budget.bodies(client, &ids).await?) {
-                let body = match result {
+                let body = match super::survivor(result, sources, size, budget) {
                     Ok(body) => body,
                     Err(Error::Source(
                         ReadError::NotFound
@@ -164,7 +166,7 @@ impl Slots {
                     {
                         std::mem::swap(id, &mut spare);
                     }
-                    extra.push((index, spare));
+                    extra.push((index, spare, body.inferred.is_some()));
                 } else {
                     budget.metadata(entry.id.len())?;
                     slots.parts[index].id = Some(entry.id.clone());
@@ -193,7 +195,11 @@ impl Slots {
             );
             let mut asked = HashSet::new();
             let mut found = None;
-            'copies: for (i, (occupied, spare)) in extra.iter().enumerate() {
+            'copies: for (i, (occupied, spare, numbered)) in extra.iter().enumerate() {
+                // A checksum-verified spare is already accounted for in another slot.
+                if *numbered {
+                    continue;
+                }
                 for id in [Some(spare.as_str()), slots.id(*occupied)]
                     .into_iter()
                     .flatten()
@@ -218,7 +224,7 @@ impl Slots {
                 }
             }
             if let Some((i, swap, body)) = found {
-                let (occupied, mut spare) = extra.swap_remove(i);
+                let (occupied, mut spare, _) = extra.swap_remove(i);
                 if swap && let Some(id) = &mut slots.parts[occupied].id {
                     std::mem::swap(id, &mut spare);
                 }
@@ -226,7 +232,7 @@ impl Slots {
                 slots.parts[index].id = Some(spare);
             }
         }
-        for (_, id) in extra {
+        for (_, id, _) in extra {
             budget.refund(id.len());
         }
         budget.refund(reserved + scratch);
@@ -523,6 +529,8 @@ mod tests {
 
     fn body(part: u32, total: Option<u32>, file_size: u64) -> Body {
         Body {
+            provider: None,
+            inferred: None,
             announced: 10,
             data: vec![0; 10].into(),
             offset: u64::from(part - 1) * 10,

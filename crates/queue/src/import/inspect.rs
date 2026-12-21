@@ -247,7 +247,7 @@ impl Failure {
             Error::Password(_) => FailureKind::Password,
             Error::Unsupported(_) => FailureKind::Unsupported,
             Error::Limit(_) => FailureKind::Limit,
-            Error::Failed(_) | Error::Unrepairable(_) => FailureKind::Other,
+            Error::Unresolved | Error::Failed(_) | Error::Unrepairable(_) => FailureKind::Other,
         };
         Self {
             kind,
@@ -981,6 +981,8 @@ mod tests {
             let data = copy.clone();
             Some(Box::pin(async move {
                 Ok(Some(Body {
+                    provider: None,
+                    inferred: None,
                     announced: data.len() as u64,
                     file_size: data.len() as u64,
                     data,

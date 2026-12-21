@@ -26,6 +26,7 @@ pub(super) fn reason(error: &PinError) -> &'static str {
             "Release other pins or increase the disk cache size."
         }
         PinError::Capacity { disk: true, .. } => "Free space on the disk cache volume.",
+        PinError::Unresolved => "Could not verify article position.",
         PinError::Missing => {
             "Some articles are missing or damaged. Check the file before retrying."
         }
@@ -46,7 +47,9 @@ fn refused(error: &PinError) -> Response {
     let (status, code) = match error {
         PinError::Disabled => (StatusCode::CONFLICT, "disabled"),
         PinError::Indexing => (StatusCode::SERVICE_UNAVAILABLE, "indexing"),
-        PinError::Conflict | PinError::Placement(_) => (StatusCode::CONFLICT, "placement"),
+        PinError::Unresolved | PinError::Conflict | PinError::Placement(_) => {
+            (StatusCode::CONFLICT, "placement")
+        }
         PinError::Capacity { disk: false, .. } => (StatusCode::CONFLICT, "cache_limit"),
         PinError::Capacity { disk: true, .. } => (StatusCode::CONFLICT, "disk_space"),
         PinError::Missing => (StatusCode::CONFLICT, "needs_repair"),

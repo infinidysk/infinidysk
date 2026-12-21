@@ -41,6 +41,8 @@ async fn an_omitted_repair_must_match_its_exact_posted_range_and_file_length() {
         client.set_repairs(Box::new(move |_| {
             Some(Box::pin(async move {
                 Ok(Some(Body {
+                    provider: None,
+                    inferred: None,
                     announced: data.len() as u64,
                     data: bytes::Bytes::from_static(data),
                     offset,
@@ -143,6 +145,8 @@ async fn repaired_bodies_and_effective_stat_use_no_provider_or_download_permit()
         matches!(id, infinidysk_nntp::RepairKey::Article("repair@loopback")).then(|| {
             Box::pin(async {
                 Ok(Some(infinidysk_nntp::Body {
+                    provider: None,
+                    inferred: None,
                     announced: 8,
                     data: bytes::Bytes::from_static(b"repaired"),
                     offset: 100,

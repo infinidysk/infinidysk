@@ -44,12 +44,14 @@ pub enum PinError {
     },
     Unavailable,
     Missing,
+    Unresolved,
     Provider,
 }
 
 pub(super) struct Protected {
     pub entry: Option<Entry>,
     pub verified: bool,
+    pub(super) evidence: Option<infinidysk_nntp::Inferred>,
     first: Expect,
     shared: Vec<Expect>,
     pub(super) bytes: u64,
@@ -62,7 +64,7 @@ fn overlap(mut a: Expect, b: Expect) -> Result<Expect, PinError> {
     if a.offset != b.offset || a.min_len > a.max_len {
         return Err(PinError::Conflict);
     }
-    Ok(a)
+    Ok(a.shared_rule(b).unwrap_or_else(|| a.explicit_only()))
 }
 
 impl Protected {
@@ -70,7 +72,7 @@ impl Protected {
         self.shared.iter().fold(self.first, |mut e, other| {
             e.min_len = e.min_len.max(other.min_len);
             e.max_len = e.max_len.min(other.max_len);
-            e
+            e.shared_rule(*other).unwrap_or_else(|| e.explicit_only())
         })
     }
 }
@@ -209,12 +211,16 @@ impl Disk {
             .and_then(|mut file| file.read_exact(&mut header))
             .is_err()
             || header[..4] != *super::MAGIC
-            || header[4..6] != super::VERSION.to_le_bytes()
+            || !matches!(
+                u16::from_le_bytes([header[4], header[5]]),
+                super::VERSION | super::INFERRED
+            )
         {
             return false;
         }
-        let offset = super::posted_from_header(&header).offset;
-        article.expect.admits(offset, payload) && required.is_none_or(|e| e.admits(offset, payload))
+        let posted = super::posted_from_header(&header);
+        posted.possible(Some(article.expect), payload)
+            && required.is_none_or(|e| posted.possible(Some(e), payload))
     }
 
     pub(crate) async fn reserve(
@@ -262,6 +268,11 @@ impl Disk {
         for (&k, a) in &distinct {
             if let Some(p) = index.pins.get(&k) {
                 let required = overlap(p.required(), a.expect)?;
+                if p.required().shared_rule(a.expect).is_none()
+                    && (!p.verified || p.evidence.is_some())
+                {
+                    return Err(PinError::Conflict);
+                }
                 let payload = p.bytes - (HEADER + a.id.len()) as u64;
                 if p.verified && !required.admits(required.offset, payload) {
                     return Err(PinError::Conflict);
@@ -294,6 +305,10 @@ impl Disk {
             keys.push((k, a.expect));
             if let Some(p) = index.pins.get_mut(&k) {
                 p.shared.push(a.expect);
+                if p.verified && !p.required().accepts_evidence(p.evidence) {
+                    p.verified = false;
+                    self.damage.fetch_add(1, Ordering::Release);
+                }
                 p.bytes = p.bytes.max(a.bytes(None));
             } else {
                 let entry = index.entries.remove(&k);
@@ -306,6 +321,7 @@ impl Disk {
                         shared: Vec::new(),
                         bytes: a.bytes(entry.as_ref()),
                         verified: false,
+                        evidence: None,
                     },
                 );
             }
@@ -353,13 +369,26 @@ impl Disk {
             // replace it with a body that fits every current owner.
             Err(_) => return Ok(false),
         };
+        let required = self
+            .lock()
+            .pins
+            .get(&k)
+            .ok_or(PinError::Conflict)?
+            .required();
+        let copy = copy.and_then(|(data, mut posted)| {
+            posted
+                .verify(Some(required), &data)
+                .then_some((data, posted))
+        });
         // Another owner may have joined or left during the read.
         let valid = {
             let mut index = self.lock();
             let pin = index.pins.get_mut(&k).ok_or(PinError::Conflict)?;
             let required = pin.required();
-            let valid = copy
-                .is_some_and(|(data, posted)| required.admits(posted.offset, data.len() as u64));
+            let valid = copy.is_some_and(|(data, posted)| {
+                pin.evidence = posted.inferred;
+                posted.fits(Some(required), data.len() as u64)
+            });
             pin.verified = valid;
             drop(index);
             valid
@@ -444,6 +473,7 @@ mod tests {
         let a = article("a");
         let b = article("b");
         let posted = Posted {
+            inferred: None,
             offset: 0,
             announced: 4,
         };
@@ -520,6 +550,7 @@ mod tests {
         let limit = ordinary.bytes(None) + pinned.bytes(None);
         let disk = Disk::open(dir.clone(), limit, 3600).await.unwrap();
         let posted = Posted {
+            inferred: None,
             offset: 0,
             announced: 4,
         };
@@ -543,6 +574,39 @@ mod tests {
             "the pin's bytes were already charged when it was reserved"
         );
         assert_eq!(disk.stats().items, 2);
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stronger_owner_invalidates_inferred_pin_even_if_it_leaves() {
+        let dir = std::env::temp_dir().join(format!("pin-{}", infinidysk_core::ItemId::new()));
+        let disk = Disk::open(dir.clone(), 1 << 20, 3600).await.unwrap();
+        let strict = article("a");
+        let mut geometry = strict.clone();
+        geometry.expect = geometry.expect.numbered(0, 2, 0, 8, None);
+        let first = disk
+            .reserve(std::slice::from_ref(&geometry), PinMode::Restore)
+            .await
+            .unwrap();
+        let posted = Posted {
+            offset: 0,
+            announced: 8,
+            inferred: Some(infinidysk_nntp::Inferred {
+                file_size: 8,
+                check: None,
+            }),
+        };
+        disk.write_pin(&geometry, posted, Bytes::from_static(b"abcd"))
+            .await
+            .unwrap();
+        assert!(first.intact());
+        let before = disk.damage.load(Ordering::Acquire);
+        let second = disk.reserve(&[strict], PinMode::Restore).await.unwrap();
+        assert!(!second.intact());
+        drop(second);
+        assert!(!first.intact());
+        assert!(disk.damage.load(Ordering::Acquire) > before);
+        assert!(disk.verify(&geometry).await.unwrap());
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 
@@ -601,6 +665,7 @@ mod tests {
             .await
             .unwrap();
         let posted = Posted {
+            inferred: None,
             offset: 0,
             announced: 4,
         };

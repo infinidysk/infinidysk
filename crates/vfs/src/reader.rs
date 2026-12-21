@@ -71,6 +71,7 @@ impl Reader {
                     0..file.segments.size(),
                     file.proof.as_ref(),
                     source,
+                    true,
                 )?;
                 Self::Segments(reader(segments, omitted)?)
             }
@@ -135,6 +136,7 @@ fn parts_reader<'a>(
             part.data.start..part.data.end,
             part.proof.as_ref(),
             source,
+            false,
         )?;
     }
     Ok(Spans { starts, ats, len })
@@ -176,6 +178,7 @@ fn prefetch(read_ahead: u64, size: u64, floor: Option<usize>) -> usize {
 
 /// Stream segments; `offset` is where the first starts in its posted file and `data` is
 /// the posted bytes read from them, so each segment knows where its article is posted.
+#[allow(clippy::too_many_arguments)] // The posted run and its enclosing file determine placement.
 fn append_layout(
     layout: &mut Vec<Segment>,
     omitted: &mut Vec<(usize, Omitted)>,
@@ -184,8 +187,9 @@ fn append_layout(
     data: Range<u64>,
     proof: Option<&Par2Proof>,
     source: Option<(BlobId, i64)>,
+    complete: bool,
 ) -> Result<(), Error> {
-    let expects = Expect::for_run(segments, at, data);
+    let expects = Expect::for_layout(segments, at, data, proof, complete);
     for (s, expect) in segments.items.iter().zip(expects) {
         let end = at
             .checked_add(u64::from(s.size))
@@ -765,7 +769,13 @@ impl crate::Vfs {
             if !run.segments.missing.is_empty() || !run.segments.corrupt.is_empty() {
                 return Ok(None);
             }
-            let expects = Expect::for_run(run.segments, run.offset, run.data.clone());
+            let expects = Expect::for_layout(
+                run.segments,
+                run.offset,
+                run.data.clone(),
+                run.proof,
+                matches!(&*opening.meta, FileMeta::Nzb(_)),
+            );
             let mut at = run.offset;
             for (segment, expected) in run.segments.items.iter().zip(expects) {
                 let start = at;

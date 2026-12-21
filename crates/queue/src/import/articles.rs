@@ -70,13 +70,54 @@ pub(super) async fn position(
         .map(|b| (b.offset, b.data.len() as u64)))
 }
 
+pub(super) enum Sample {
+    Placed(Body),
+    Numbered(Box<infinidysk_nntp::Numbered>),
+}
+
+impl Sample {
+    pub(super) fn resolve(self, proof: Option<&infinidysk_core::Par2Proof>) -> Result<Body, Error> {
+        match self {
+            Self::Placed(body) => Ok(body),
+            Self::Numbered(part) => {
+                let slot = proof
+                    .and_then(|proof| part.slot(proof))
+                    .ok_or(Error::Unresolved)?;
+                part.place(slot).map_err(|_| Error::Unresolved)
+            }
+        }
+    }
+}
+
 async fn read(
     job: &Job,
     id: &str,
     expect: Option<Expect>,
     scan: bool,
 ) -> Result<Option<Body>, Error> {
-    use infinidysk_nntp::Error as E;
+    match sample(job, id, expect, scan).await? {
+        Some(Sample::Placed(body)) => Ok(Some(body)),
+        Some(Sample::Numbered(_)) => Err(Error::Unresolved),
+        None => Ok(None),
+    }
+}
+
+pub(super) async fn discover(job: &Job, id: &str) -> Result<Option<Sample>, Error> {
+    sample(
+        job,
+        id,
+        Some(Expect::discovery()),
+        job.verify_article_offsets,
+    )
+    .await
+}
+
+pub(super) async fn sample(
+    job: &Job,
+    id: &str,
+    expect: Option<Expect>,
+    scan: bool,
+) -> Result<Option<Sample>, Error> {
     let (_slot, probe) = job.slot().await;
     // After the slot: only the requests in flight can pass the budget.
     job.charge()?;
@@ -94,11 +135,57 @@ async fn read(
     };
     job.progress.answer();
     job.done(&probe);
+    if expect == Some(Expect::header())
+        && let Err(infinidysk_nntp::Error::Placement(p)) = &body
+    {
+        // The cascade already checked every provider for a start.
+        return Err(if p.agree && p.offset != 0 {
+            super::lacks(id)
+        } else {
+            Error::Unresolved
+        });
+    }
+    classify(job, id, body)
+}
+
+pub(super) async fn alternate(
+    job: &Job,
+    id: &str,
+    provider: u16,
+    expect: Expect,
+    prefixes: std::collections::HashMap<(u64, [u8; 16]), Option<Expect>>,
+) -> Result<Option<Sample>, Error> {
+    if !job.bodies().followed.insert((id.to_owned(), expect.offset)) {
+        return Err(Error::Unresolved);
+    }
+    let (_slot, probe) = job.slot().await;
+    job.charge()?;
+    job.progress.request();
+    let result = job
+        .client
+        .alternate(id, &probe, provider, expect, prefixes)
+        .await;
+    job.progress.answer();
+    job.done(&probe);
+    classify(job, id, result)
+}
+
+fn classify(
+    job: &Job,
+    id: &str,
+    body: Result<Body, infinidysk_nntp::Error>,
+) -> Result<Option<Sample>, Error> {
+    use infinidysk_nntp::Error as E;
     match body {
         Ok(body) => {
             job.received(body.data.len())?;
-            Ok(Some(body))
+            Ok(Some(Sample::Placed(body)))
         }
+        Err(E::NoRange(part)) => {
+            job.received(part.data.len())?;
+            Ok(Some(Sample::Numbered(part)))
+        }
+        Err(E::Unresolved) => Err(Error::Unresolved),
         Err(E::NotFound) => {
             job.missed(id);
             Ok(None)

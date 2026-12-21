@@ -15,6 +15,8 @@ pub(crate) const fn is_provider_error(error: &Error) -> bool {
             | Error::CrcMismatch { .. }
             | Error::TooLarge
             | Error::Placement(_)
+            | Error::Unresolved
+            | Error::NoRange(_)
             | Error::InvalidArgument(_)
     )
 }

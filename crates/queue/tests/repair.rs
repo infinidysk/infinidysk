@@ -1196,6 +1196,8 @@ async fn legacy_candidates_become_patches_only_after_complete_par2_verification(
         }
         Some(Box::pin(async {
             Ok(Some(infinidysk_nntp::Body {
+                provider: None,
+                inferred: None,
                 announced: 7_000,
                 data: data(100_000)[21_000..28_000].to_vec().into(),
                 offset: 21_000,
@@ -4387,6 +4389,11 @@ async fn repaired_omission_survives_queue_retry_and_reopening_the_file() {
 }
 
 #[tokio::test]
+async fn numbered_survivors_repair_an_omitted_first_article() {
+    repair_duplicate(Duplicate::Repeated, None, 4000, 20_000, 0).await;
+}
+
+#[tokio::test]
 async fn an_omitted_first_article_supplies_the_header_on_retry() {
     repair_duplicate(Duplicate::Repeated, None, 20_000, 100_000, 0).await;
     repair_duplicate(Duplicate::Repeated, Some(0), 8_000, 100_000, 0).await;
@@ -4459,7 +4466,15 @@ async fn repair_duplicate(
         .map(|block| block.to_vec())
         .collect();
     let set = build_set(&[(name, blocks)], 1, &[0, 1, 2, 3, 4]);
-    let parts = post("a", name, &posted, size);
+    let mut parts = post("a", name, &posted, size);
+    if size == 4000 {
+        for part in &mut parts {
+            let start = part.wire.iter().position(|&b| b == 10).unwrap() + 1;
+            assert!(part.wire[start..].starts_with(b"=ypart "));
+            let n = part.wire[start..].iter().position(|&b| b == 10).unwrap();
+            part.wire.drain(start..=start + n);
+        }
+    }
     let mut listing = parts.clone();
     let gap = offset / size;
     listing.remove(gap);
@@ -4829,8 +4844,9 @@ async fn check_read(db: &infinidysk_db::Db, pool: Arc<Client>, bytes: &[u8], see
         .seek(std::io::SeekFrom::Start(seek as u64))
         .await
         .unwrap();
-    handle.read_exact(&mut read[..20_002]).await.unwrap();
-    assert!(read[..20_002] == bytes[seek..seek + 20_002]);
+    let span = (bytes.len() - seek).min(20_002);
+    handle.read_exact(&mut read[..span]).await.unwrap();
+    assert!(read[..span] == bytes[seek..seek + span]);
 }
 
 #[tokio::test]

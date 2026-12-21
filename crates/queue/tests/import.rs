@@ -5186,36 +5186,10 @@ async fn unrelated_par_files_and_invalid_par2_headers_are_preserved() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn protected_source_file_starting_with_par2_magic_is_preserved() {
-    use md5::Digest as _;
-
     // The protected file's own payload is valid PAR2 data, described under a non-`.par2` name.
     let payload = fixture("par2/tests/fixtures/set.par2");
-    let hash_full: [u8; 16] = md5::Md5::digest(&payload).into();
-    let hash_16k = infinidysk_par2::hash_16k(&payload);
     let len = payload.len() as u64;
-    let file_name = b"fixture.bin";
-    let mut id_input = Vec::new();
-    id_input.extend_from_slice(&hash_16k);
-    id_input.extend_from_slice(&len.to_le_bytes());
-    id_input.extend_from_slice(file_name);
-    let file_id: [u8; 16] = md5::Md5::digest(&id_input).into();
-
-    let mut main_body = Vec::new();
-    main_body.extend_from_slice(&4096u64.to_le_bytes());
-    main_body.extend_from_slice(&1u32.to_le_bytes());
-    main_body.extend_from_slice(&file_id);
-    let set_id: [u8; 16] = md5::Md5::digest(&main_body).into();
-
-    let mut desc_body = Vec::new();
-    desc_body.extend_from_slice(&file_id);
-    desc_body.extend_from_slice(&hash_full);
-    desc_body.extend_from_slice(&hash_16k);
-    desc_body.extend_from_slice(&len.to_le_bytes());
-    desc_body.extend_from_slice(file_name);
-    desc_body.resize(desc_body.len().next_multiple_of(4), 0);
-
-    let mut outer_par2 = par2_packet(set_id, b"PAR 2.0\0Main\0\0\0\0", &main_body);
-    outer_par2.extend_from_slice(&par2_packet(set_id, b"PAR 2.0\0FileDesc", &desc_body));
+    let outer_par2 = source_index(&payload, b"fixture.bin", 4096, false);
 
     let (report, history, db) = inspect_then_import(&[
         ("0123abcdef", payload.clone()),
@@ -5489,4 +5463,244 @@ async fn import_stat_sample_is_capped_below_full_and_uncapped_at_100_percent() {
     assert!(meta(&db, "/content/tv/job/Keep.srt").await.is_some());
     assert!(meta(&db, "/content/tv/job/Drop.srt").await.is_none());
     assert_eq!(server.stat_commands(), media::IMPORT_SAMPLE_CAP);
+}
+
+fn source_index(payload: &[u8], file_name: &[u8], size: u64, checks: bool) -> Vec<u8> {
+    use md5::Digest as _;
+    let hash_full: [u8; 16] = md5::Md5::digest(payload).into();
+    let hash_16k = infinidysk_par2::hash_16k(payload);
+    let len = payload.len() as u64;
+
+    let mut id_input = Vec::new();
+    id_input.extend_from_slice(&hash_16k);
+    id_input.extend_from_slice(&len.to_le_bytes());
+    id_input.extend_from_slice(file_name);
+    let file_id: [u8; 16] = md5::Md5::digest(&id_input).into();
+
+    let mut main_body = Vec::new();
+    main_body.extend_from_slice(&size.to_le_bytes());
+    main_body.extend_from_slice(&1u32.to_le_bytes());
+    main_body.extend_from_slice(&file_id);
+    let set_id: [u8; 16] = md5::Md5::digest(&main_body).into();
+
+    let mut desc_body = Vec::new();
+    desc_body.extend_from_slice(&file_id);
+    desc_body.extend_from_slice(&hash_full);
+    desc_body.extend_from_slice(&hash_16k);
+    desc_body.extend_from_slice(&len.to_le_bytes());
+    desc_body.extend_from_slice(file_name);
+    desc_body.resize(desc_body.len().next_multiple_of(4), 0);
+
+    let mut outer_par2 = par2_packet(set_id, b"PAR 2.0\0Main\0\0\0\0", &main_body);
+    outer_par2.extend_from_slice(&par2_packet(set_id, b"PAR 2.0\0FileDesc", &desc_body));
+
+    if checks {
+        let mut slices = file_id.to_vec();
+        for chunk in payload.chunks(usize::try_from(size).unwrap()) {
+            let slice = infinidysk_par2::Slice::checksum(size, chunk).unwrap();
+            slices.extend(slice.md5);
+            slices.extend(slice.crc32.to_le_bytes());
+        }
+        outer_par2.extend(par2_packet(set_id, b"PAR 2.0\0IFSC\0\0\0\0", &slices));
+    }
+    outer_par2
+}
+
+fn omit_ranges(parts: &mut [Article]) {
+    for part in parts {
+        let start = part.wire.iter().position(|&c| c == b'\n').unwrap() + 1;
+        assert!(part.wire[start..].starts_with(b"=ypart "));
+        let n = part.wire[start..].iter().position(|&c| c == b'\n').unwrap();
+        part.wire.drain(start..=start + n);
+    }
+}
+
+const PART: usize = 16384;
+
+fn numbered_post() -> (Vec<u8>, Vec<Article>, Vec<Article>, Vec<u8>) {
+    let mut data: Vec<_> = (0..PART * 5 + 213)
+        .map(|i| ((i * 31 + i / 251) % 256).to_le_bytes()[0])
+        .collect();
+    data[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
+    let index = source_index(&data, b"data.mkv", PART as u64, true);
+    let parts = post("main", "data.mkv", &data, PART);
+    let parity = post("index", "index.par2", &index, index.len());
+    let xml = nzb(&[
+        ("\"data.mkv\"", &parts, data.len(), PART),
+        ("\"index.par2\"", &parity, index.len(), index.len()),
+    ]);
+    (data, parts, parity, xml)
+}
+
+#[tokio::test]
+async fn numbered_import_uses_the_same_proof_and_requests_as_explicit_ranges() {
+    let (_, mut parts, parity, xml) = numbered_post();
+    let mut control = None;
+    for omit in [false, true] {
+        if omit {
+            omit_ranges(&mut parts);
+        }
+        let (server, queue) = setup([parts.clone(), parity.clone()].concat()).await;
+        let history = run(&queue, queue.db(), &xml).await;
+        assert_eq!(
+            history.status,
+            JobStatus::Completed,
+            "{:?}",
+            history.fail_message
+        );
+        let path = format!(
+            "/content/tv/job/{}",
+            names_in(queue.db(), "/content/tv/job").await[0]
+        );
+        let Some(FileMeta::Nzb(file)) = meta(queue.db(), &path).await else {
+            panic!("expected a file")
+        };
+        assert!(file.segments.sizes_trusted);
+        assert_eq!(file.proof.as_ref().unwrap().slice_md5.len(), parts.len());
+        assert_eq!(server.body_commands(), 3);
+        let result = (file, server.stat_commands(), server.body_counts());
+        if let Some(original) = &control {
+            assert_eq!(&result, original);
+        } else {
+            control = Some(result);
+        }
+    }
+}
+
+#[tokio::test]
+async fn numbered_playback_after_switching_providers() {
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+    let (data, mut parts, parity, xml) = numbered_post();
+    let (_server, queue) = setup([parts.clone(), parity].concat()).await;
+    let history = run(&queue, queue.db(), &xml).await;
+    assert_eq!(history.status, JobStatus::Completed);
+    omit_ranges(&mut parts);
+    let other = LoopbackServer::start(parts).await.unwrap();
+    let vfs = vfs_on(&other, queue.db());
+    let path = format!(
+        "/content/tv/job/{}",
+        names_in(queue.db(), "/content/tv/job").await[0]
+    );
+    let (_, mut reader) = open(&vfs, &path).await;
+    for at in [PART - 17, PART * 3 + 10, data.len() - 64] {
+        reader
+            .seek(std::io::SeekFrom::Start(at as u64))
+            .await
+            .unwrap();
+        let mut buf = [0; 64];
+        reader.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, data[at..at + 64]);
+    }
+}
+
+#[tokio::test]
+async fn numbered_uneven_run_is_measured_once_and_read_in_order() {
+    use tokio::io::AsyncReadExt as _;
+    for sizes in [
+        &[2000, 3000, 1000, 2000][..],
+        &[2000, 2000, 2000, 2000, 2000],
+    ] {
+        let mut parts = split(sizes);
+        omit_ranges(&mut parts);
+        let xml = nzb_segments([("a.mkv", parts.iter().zip(sizes.iter().copied()))]);
+        let (server, queue) = setup(parts).await;
+        let history = run(&queue, queue.db(), &xml).await;
+        assert_eq!(
+            history.status,
+            JobStatus::Completed,
+            "{:?}",
+            history.fail_message
+        );
+        assert_eq!(
+            server.body_commands(),
+            sizes.len(),
+            "{:?}",
+            server.body_counts()
+        );
+        let path = "/content/tv/job/job.mkv";
+        let Some(FileMeta::Nzb(file)) = meta(queue.db(), path).await else {
+            panic!("plain file")
+        };
+        assert!(file.segments.sizes_trusted);
+        assert_eq!(
+            file.segments
+                .items
+                .iter()
+                .map(|s| s.size as usize)
+                .collect::<Vec<_>>(),
+            sizes
+        );
+        let vfs = vfs_on(&server, queue.db());
+        let (_, mut reader) = open(&vfs, path).await;
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).await.unwrap();
+        assert!(data == mkv(sizes.iter().sum(), 1));
+    }
+}
+
+#[tokio::test]
+async fn numbered_corruption_with_valid_yenc_crc_only_retries_that_id() {
+    for at in [0, 2, 5] {
+        let (data, mut parts, parity, xml) = numbered_post();
+        omit_ranges(&mut parts);
+        for explicit in [false, true] {
+            let mut good = post("main", "data.mkv", &data, PART);
+            if !explicit {
+                omit_ranges(&mut good);
+            }
+            let mut primary = parts.clone();
+            let mut bad = data[at * PART..data.len().min((at + 1) * PART)].to_vec();
+            bad[12] ^= 1;
+            primary[at] = placed(
+                &parts[at].message_id,
+                at + 1,
+                parts.len(),
+                data.len(),
+                at * PART,
+                &bad,
+            );
+            omit_ranges(&mut primary[at..=at]);
+            let first = LoopbackServer::start(primary.into_iter().chain(parity.clone()))
+                .await
+                .unwrap();
+            let second = LoopbackServer::start(good).await.unwrap();
+            let queue = queue_on(&[&first, &second]).await;
+            queue.update_rules(|r| r.verify_article_offsets = at == 2);
+            let history = run(&queue, queue.db(), &xml).await;
+            assert_eq!(
+                history.status,
+                JobStatus::Completed,
+                "{:?}",
+                history.fail_message
+            );
+            assert_eq!(second.body_commands(), 1, "{at}");
+            assert_eq!(second.body_counts()[&parts[at].message_id], 1);
+            assert_eq!(first.body_counts()[&parts[at].message_id], 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn numbered_bad_tail_fails_without_repair_or_a_gap_search() {
+    let (data, mut parts, parity, xml) = numbered_post();
+    let tail = parts.len() - 1;
+    parts[tail] = placed(
+        &parts[tail].message_id,
+        tail + 1,
+        parts.len(),
+        data.len(),
+        tail * PART,
+        &[0; 213],
+    );
+    omit_ranges(&mut parts);
+    let (server, queue) = setup([parts, parity].concat()).await;
+    let history = run(&queue, queue.db(), &xml).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    assert!(
+        history
+            .fail_message
+            .unwrap()
+            .contains("Could not verify multipart article positions")
+    );
+    assert_eq!(server.body_commands(), 3);
 }

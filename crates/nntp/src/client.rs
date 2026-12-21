@@ -1030,6 +1030,37 @@ impl Client {
             .await
     }
 
+    /// One follow-up pass after discovery rejected a provider. A prefix
+    /// identifies a possible first slice only after the index has been read.
+    pub async fn alternate(
+        &self,
+        id: &str,
+        probe: &Probe,
+        except: u16,
+        expect: Expect,
+        prefixes: HashMap<(u64, [u8; 16]), Option<Expect>>,
+    ) -> Result<Body, Error> {
+        self.provider_body_tagged(
+            id,
+            Tag {
+                workload: Workload::Queue,
+                probe: Some(probe.clone()),
+                expect: Some(expect),
+                retry: Some(Arc::new(Alternates { except, prefixes })),
+                cache: CachePolicy::SkipBody,
+                ..Tag::UNTRACKED
+            },
+        )
+        .await
+    }
+
+    /// Warm the normal queue sink after private discovery verified a copy.
+    pub fn remember_verified(&self, id: &str, body: &Body) {
+        if let Some(sink) = self.sink.get() {
+            sink(id, Workload::Queue, body, false);
+        }
+    }
+
     /// Fetch a one-time import probe. Leave the file retryable if a quota kept
     /// a possible copy unchecked, even when a different backbone returned 430.
     pub async fn migration_body(&self, message_id: &str) -> Result<Body, Error> {
@@ -1301,7 +1332,13 @@ impl Client {
         let id = message_id.to_owned();
         Some(async move {
             let _admitted = admitted;
-            let result = rx.await.map_err(|_| Error::Closed)?;
+            let result = match rx.await.map_err(|_| Error::Closed)? {
+                Err(Error::NoRange(candidate)) => {
+                    Ok(Some(candidate.place(expect.ok_or(Error::Unresolved)?)?))
+                }
+                Err(Error::Unresolved) => return Err(Error::Unresolved),
+                other => other,
+            };
             let outcome = match &result {
                 Ok(Some(_)) => Outcome::Success,
                 Ok(None) | Err(Error::NotFound) => Outcome::Miss,
@@ -1363,6 +1400,7 @@ impl Client {
         self.provider_body_tagged(message_id, tag)
             .await
             .map_err(|error| match local {
+                _ if matches!(error, Error::NoRange(_) | Error::Unresolved) => error,
                 Some(Error::DamagedRepair(_)) if health => error,
                 other => other.unwrap_or(error),
             })
@@ -1489,7 +1527,11 @@ impl Client {
                 Err(error)
                     if retired
                         && moves >= MAX_RETIRE_MOVES
-                        && (error.is_bad_copy() || matches!(error, Error::NotFound)) =>
+                        && (error.is_bad_copy()
+                            || matches!(
+                                error,
+                                Error::NotFound | Error::Unresolved | Error::NoRange(_)
+                            )) =>
                 {
                     Err(Error::Unavailable)
                 }
@@ -1623,6 +1665,20 @@ impl Client {
             }
             state.skipped = false;
         }
+        if let Some(unplaced) = state.unplaced {
+            let error = if state.skipped || state.failed {
+                Error::Unavailable
+            } else if state.quota_skipped {
+                Error::QuotaExhausted
+            } else {
+                unplaced
+            };
+            return CascadeOutcome {
+                result: Err(error),
+                failed_stats: None,
+                retired,
+            };
+        }
         // A misplaced copy outranks another provider's corrupt one: it is the evidence
         // that the layout and the provider disagree.
         let last_error = match (state.last_error, state.placed) {
@@ -1702,6 +1758,14 @@ impl Client {
         req: &CascadeReq<'_>,
         state: &mut CascadeState<'a>,
     ) -> EntryStep {
+        if req
+            .base
+            .retry
+            .as_ref()
+            .is_some_and(|r| r.except == entry.id)
+        {
+            return EntryStep::Continue;
+        }
         if entry.provider.pool.is_closing() {
             return EntryStep::Retired;
         }
@@ -1828,6 +1892,53 @@ impl Client {
                 );
             }
         }
+        let mut expected = tag.expect;
+        if let Some(retry) = &tag.retry
+            && !retry.prefixes.is_empty()
+        {
+            let data = match &result {
+                Ok(Some(b)) => Some((&b.data, b.file_size)),
+                Err(Failure::Request(Error::NoRange(p))) => Some((&p.data, p.file_size)),
+                _ => None,
+            };
+            if let Some((data, size)) = data {
+                let Some(slot) = retry.prefixes.get(&(size, infinidysk_par2::hash_16k(data)))
+                else {
+                    state.unplaced = Some(Error::Unresolved);
+                    return EntryStep::Attempted;
+                };
+                expected = slot.or(expected);
+            }
+        }
+        // A cleanly decoded, unranged reply is evidence only. Keep looking
+        // on this backbone too, without recording a miss or breaker failure.
+        let result = match result {
+            Err(Failure::Request(Error::NoRange(mut part))) => {
+                use crate::numbered::Rule;
+                part.provider = entry.id;
+                match expected.map(|e| e.rule) {
+                    Some(Rule::Header) if part.part != 1 => {
+                        state.unplaced.get_or_insert(Error::NoRange(part));
+                        return EntryStep::Attempted;
+                    }
+                    Some(Rule::Discover | Rule::Header | Rule::Compatibility) => {
+                        return EntryStep::Done(Err(Error::NoRange(part)));
+                    }
+                    _ => {
+                        let Some(body) = expected.and_then(|e| part.place(e).ok()) else {
+                            state.unplaced = Some(Error::Unresolved);
+                            return EntryStep::Attempted;
+                        };
+                        Ok(Some(body))
+                    }
+                }
+            }
+            Err(Failure::Request(Error::Unresolved)) => {
+                state.unplaced = Some(Error::Unresolved);
+                return EntryStep::Attempted;
+            }
+            other => other,
+        };
         let (outcome, mut error) = match result {
             // No slot in time, or a failed SOCKS5 proxy, says nothing about the
             // provider: the attempt drops unrecorded. A pause paces its own logins.
@@ -1839,7 +1950,10 @@ impl Client {
             Err(Failure::Request(Error::Closed)) if entry.provider.pool.is_closing() => {
                 return EntryStep::Retired;
             }
-            Ok(body) => {
+            Ok(mut body) => {
+                if let Some(copy) = &mut body {
+                    copy.provider = Some(entry.id);
+                }
                 // Only a delivered body proves the provider fully healthy.
                 attempt.finish(if body.is_some() {
                     Outcome::Success
@@ -1908,6 +2022,11 @@ impl Client {
     }
 }
 
+pub(crate) struct Alternates {
+    except: u16,
+    prefixes: HashMap<(u64, [u8; 16]), Option<Expect>>,
+}
+
 struct CascadeReq<'a> {
     command: Command,
     message_id: &'a str,
@@ -1921,6 +2040,8 @@ struct CascadeReq<'a> {
 
 #[derive(Default)]
 struct CascadeState<'a> {
+    // An unresolved copy takes precedence over a confirmed later part.
+    unplaced: Option<Error>,
     last_error: Option<(Error, &'a Arc<Stats>)>,
     skipped: bool,
     quota_skipped: bool,

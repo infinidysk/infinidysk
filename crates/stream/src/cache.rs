@@ -47,14 +47,19 @@ impl Entry {
             data: body.data.clone(),
             posted: Posted {
                 offset: body.offset,
-                announced: body.announced,
+                announced: if body.offset == 0 && body.inferred.is_none() {
+                    body.announced.min(body.data.len() as u64)
+                } else {
+                    body.announced
+                },
+                inferred: body.inferred,
             },
         }
     }
 
     /// Check placement against the decoded bytes kept in the cache.
     fn fits(&self, expect: Option<Expect>) -> bool {
-        expect.is_none_or(|expect| expect.admits(self.posted.offset, self.data.len() as u64))
+        self.posted.fits(expect, self.data.len() as u64)
     }
 }
 
@@ -274,7 +279,9 @@ impl Cache {
                 )
                 .await
                 .map_err(|e| {
-                    if matches!(e, Error::NotFound) || e.is_bad_copy() {
+                    if matches!(e, Error::Unresolved | Error::NoRange(_)) {
+                        PinError::Unresolved
+                    } else if matches!(e, Error::NotFound) || e.is_bad_copy() {
                         PinError::Missing
                     } else {
                         PinError::Provider
@@ -432,7 +439,21 @@ impl Cache {
             #[cfg(test)]
             self.paused();
             if replace {
-                self.memory.insert(message_id.into(), entry);
+                use quick_cache::sync::{EntryAction, EntryResult};
+                let key: Arc<str> = message_id.into();
+                if let EntryResult::Vacant(v) = self.memory.entry(&key, None, |_, old| {
+                    // A concurrent geometry-only read cannot weaken an accepted slice.
+                    if old.posted.offset != entry.posted.offset
+                        || old.data.len() != entry.data.len()
+                        || entry.posted.inferred.is_none_or(|i| i.check.is_some())
+                        || old.posted.inferred.is_some_and(|i| i.check.is_none())
+                    {
+                        *old = entry.clone();
+                    }
+                    EntryAction::Retain(())
+                }) {
+                    let _ = v.insert(entry);
+                }
             } else {
                 // Insert-if-absent in one step: a checked insert that lands first wins.
                 let key: Arc<str> = message_id.into();
@@ -536,7 +557,7 @@ impl Cache {
             }
             self.bypass(message_id, &entry, expect, Tier::Memory);
         }
-        let (flight, joined) = self.flight(
+        let (flight, joined, private) = self.flight(
             client,
             message_id,
             priority,
@@ -550,6 +571,11 @@ impl Cache {
             follow,
         }) = joined
         else {
+            if let Some(mut private) = private
+                && let Ok(unplaced) = private.try_recv()
+            {
+                return Err(unplaced);
+            }
             let (entry, from_disk) = landed?;
             if from_disk {
                 self.served(&self.disk_hits, &entry.data, Tier::Disk, probe);
@@ -581,7 +607,11 @@ impl Cache {
             // A fetch with another expectation may have rejected a copy that fits this
             // one, as misplaced or behind a provider that failed after it. Only a miss
             // everywhere holds for every expectation.
-            Err(error) if theirs != expect && !matches!(*error, Error::NotFound) => {
+            Err(error)
+                if (theirs.is_some_and(Expect::is_compatibility)
+                    && matches!(*error, Error::Unresolved))
+                    || (theirs != expect && !matches!(*error, Error::NotFound)) =>
+            {
                 leave(probe);
                 let fetched = self
                     .direct(
@@ -679,7 +709,11 @@ impl Cache {
         expect: Option<Expect>,
         probe: Option<&Probe>,
         progress: Option<Progress>,
-    ) -> (Flight, Option<Joined>) {
+    ) -> (
+        Flight,
+        Option<Joined>,
+        Option<tokio::sync::oneshot::Receiver<Arc<Error>>>,
+    ) {
         let workload = priority.workload();
         let mut inflight = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((generation, flight, leader, leader_demand, theirs)) = inflight
@@ -713,6 +747,7 @@ impl Cache {
                     expect: theirs,
                     follow,
                 }),
+                None,
             );
         }
         inflight.generation += 1;
@@ -732,13 +767,21 @@ impl Cache {
             probe.cloned(),
             priority.clone(),
         );
+        // Legacy bytes never become a shared result. Only the caller that
+        // initiated the flight gets the receiver. Joining readers go direct.
+        let (send, private) = if expect.is_some_and(Expect::is_compatibility) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let flight = async move {
             let mut passed_over = false;
             if let Some(disk) = cache.disk()
                 && let Some((data, posted)) = disk.get(&landing.key, probe.as_ref()).await
             {
-                let entry = Entry { data, posted };
-                if entry.fits(expect) {
+                let mut entry = Entry { data, posted };
+                if entry.posted.verify(expect, &entry.data) {
                     // Only a checked hit replaces what a concurrent fetch kept meanwhile.
                     cache.remember(&landing.key, entry.clone(), expect.is_some());
                     return Ok((entry, true));
@@ -760,6 +803,14 @@ impl Cache {
                 })
                 .await;
             drop(landing);
+            if let Err(err) = &body
+                && matches!(**err, Error::NoRange(_))
+            {
+                if let Some(tx) = send {
+                    let _ = tx.send(Arc::clone(err));
+                }
+                return Err(Arc::new(Error::Unresolved));
+            }
             Ok((body?, false))
         }
         .boxed()
@@ -778,7 +829,7 @@ impl Cache {
             );
         }
         drop(inflight);
-        (flight, None)
+        (flight, None, private)
     }
 }
 
@@ -839,6 +890,7 @@ mod tests {
     fn entry(data: Bytes) -> Entry {
         Entry {
             posted: Posted {
+                inferred: None,
                 offset: 0,
                 announced: data.len() as u64,
             },
@@ -892,11 +944,11 @@ mod tests {
                 demand: Demand::read_ahead(),
                 ramping: false,
             };
-            let (original, joined) = flight(&bg);
+            let (original, joined, _) = flight(&bg);
             assert!(joined.is_none());
-            let (follower, joined) = flight(&bg);
+            let (follower, joined, _) = flight(&bg);
             assert!(joined.is_some(), "background readers still share");
-            let (playback, joined) = flight(&stream);
+            let (playback, joined, _) = flight(&stream);
             assert!(joined.is_none(), "playback replaces the background flight");
             drop((original, follower));
             assert!(

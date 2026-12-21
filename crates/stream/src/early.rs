@@ -40,7 +40,7 @@ struct Race {
     // Each fetch owns a distinct Wait, even after seeking back to the same index.
     generation: Arc<Wait>,
     expect: Option<Expect>,
-    task: JoinHandle<Result<(Body, Held), Rescue>>,
+    task: JoinHandle<Result<(Body, Held), (Rescue, bool)>>,
 }
 
 impl Drop for Race {
@@ -351,13 +351,22 @@ impl SegmentReader {
             task: infinidysk_nntp::spawn_named("read-ahead-hedge", async move {
                 let body = tokio::time::timeout_at(deadline, reply)
                     .await
-                    .map_err(|_| Rescue::Expired)?
-                    .map_err(|_| Rescue::Failed)?;
+                    .map_err(|_| (Rescue::Expired, false))?
+                    .map_err(|e| {
+                        (
+                            Rescue::Failed,
+                            matches!(
+                                e,
+                                infinidysk_nntp::Error::Unresolved
+                                    | infinidysk_nntp::Error::NoRange(_)
+                            ),
+                        )
+                    })?;
                 // This path never streams, retries placement, fills, pads or truncates.
                 if body.data.len() != bytes as usize
                     || expect.is_some_and(|e| !e.admits_body(&body))
                 {
-                    return Err(Rescue::Failed);
+                    return Err((Rescue::Failed, false));
                 }
                 Ok((body, held))
             }),
@@ -419,13 +428,14 @@ impl SegmentReader {
         };
         let checked = race.expect.is_some();
         self.early.active = None;
-        match result.unwrap_or(Err(Rescue::Failed)) {
+        match result.unwrap_or(Err((Rescue::Failed, false))) {
             Ok((body, held)) => {
                 if let Some(cache) = &self.cache {
                     cache.early_winner(&self.layout.segments[target].message_id, &body, checked);
                 }
                 primary.task.abort();
                 primary.failed = None;
+                primary.rescue_error = None;
                 // Only a prefix already read is needed for the divergence check.
                 if primary
                     .partial
@@ -444,7 +454,12 @@ impl SegmentReader {
                 });
                 self.record_rescue(target, Rescue::Won);
             }
-            Err(outcome) => self.record_rescue(target, outcome),
+            Err((outcome, uncertain)) => {
+                if uncertain {
+                    primary.rescue_error = Some(Arc::new(infinidysk_nntp::Error::Unresolved));
+                }
+                self.record_rescue(target, outcome);
+            }
         }
     }
 }
@@ -528,7 +543,7 @@ mod tests {
                 expect: None,
                 task: tokio::spawn(async move {
                     held.await.unwrap();
-                    Err(Rescue::Failed)
+                    Err((Rescue::Failed, false))
                 }),
             });
             assert!(

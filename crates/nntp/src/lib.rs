@@ -10,6 +10,7 @@ mod downloads;
 pub mod framing;
 mod io_runtime;
 mod missing;
+mod numbered;
 pub mod patch;
 mod pool;
 mod resolve;
@@ -45,6 +46,7 @@ pub use connection::{
 };
 pub use downloads::{Blocker, Demand, Downloads, FollowGuard};
 pub use io_runtime::{IoRuntime, IoRuntimeConfig, IoRuntimeStats, PrimaryHooks};
+pub use numbered::{Inferred, Numbered, SliceCheck};
 pub use pool::{Completion, DialFailure, DialProblem, Goodbye, Pool, PoolConfig};
 pub use socks::Proxy;
 pub use stats::{
@@ -132,6 +134,11 @@ pub enum Error {
     Yenc(&'static str),
     #[error("yEnc CRC mismatch (expected {expected:08x}, got {actual:08x})")]
     CrcMismatch { expected: u32, actual: u32 },
+    /// Clean wire completion. Only discovery and private legacy reads may take the bytes.
+    #[error("multipart article has no byte range")]
+    NoRange(Box<Numbered>),
+    #[error("could not verify multipart article position")]
+    Unresolved,
     /// The provider's copy is posted somewhere other than the caller's layout expects.
     #[error(
         "article is posted at offset {} with {} bytes, not where the layout expects it",
@@ -243,6 +250,8 @@ impl Error {
             _ => matches!(
                 self,
                 Self::NotFound
+                    | Self::NoRange(_)
+                    | Self::Unresolved
                     | Self::InvalidArgument(_)
                     | Self::Yenc(_)
                     | Self::CrcMismatch { .. }

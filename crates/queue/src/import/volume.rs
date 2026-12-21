@@ -24,6 +24,7 @@ impl Volume {
             .collect();
         Self {
             name,
+            can_crop: true,
             parts,
             starts,
             crypt: None,
@@ -170,16 +171,25 @@ impl Volume {
         let mut out = Vec::new();
         for (part, range) in self.overlaps(offset..end) {
             let mut at = part.offset;
-            for segment in &part.segments.items {
+            for (i, segment) in part.segments.items.iter().enumerate() {
                 let next = at
                     .checked_add(u64::from(segment.size))
                     .ok_or_else(|| failed("segment range overflow"))?;
                 if next > range.start && at < range.end {
                     let from = range.start.max(at) - at;
                     let to = range.end.min(next) - at;
-                    let trusted = part.segments.sizes_trusted;
+                    let mut expect = Expect::exact(at, segment.size);
+                    if part.segments.sizes_trusted {
+                        expect = expect.numbered(
+                            i,
+                            part.segments.items.len(),
+                            part.offset,
+                            part.segments.size(),
+                            part.proof.as_ref(),
+                        );
+                    }
                     out.extend(
-                        self.segment(job, segment, at, trusted, part.proof.as_ref(), from..to)
+                        self.segment(job, segment, expect, part.proof.as_ref(), from..to)
                             .await?,
                     );
                 }
@@ -197,8 +207,7 @@ impl Volume {
         &self,
         job: &Job,
         segment: &Segment,
-        at: u64,
-        trusted: bool,
+        required: Expect,
         proof: Option<&Par2Proof>,
         range: Range<u64>,
     ) -> Result<Vec<u8>, Error> {
@@ -209,49 +218,59 @@ impl Volume {
         };
         // A body posted elsewhere is never the bytes this place needs, trusted sizes or
         // not: an id listed twice can name another part on another provider in each place.
-        let expect = (trusted || !segment.id.is_empty()).then_some(Expect::exact(at, segment.size));
+        let at = required.offset;
+        let expect = Some(required);
         if !segment.id.is_empty()
-            && let Some((part, len)) = job.held(&segment.id, at, range.clone())
+            && let Some((part, len)) = job.held(&segment.id, required, range.clone())
             && len == u64::from(segment.size)
         {
             return Ok(part);
         }
         let cached = !segment.id.is_empty()
             && job.bodies().entries.get(&segment.id).is_some_and(|held| {
-                held.offset == at && held.len == u64::from(segment.size) && held.data().is_some()
+                held.offset == at
+                    && held.len == u64::from(segment.size)
+                    && held.data().is_some()
+                    && required.accepts_evidence(held.inferred)
             });
-        let data = if job.inspected() && !cached && !segment.id.is_empty() {
-            fetch(job, &segment.id, expect)
+        let (data, inferred) = if job.inspected() && !cached && !segment.id.is_empty() {
+            let body = fetch(job, &segment.id, expect)
                 .await?
-                .ok_or_else(|| missing(&self.name))?
-                .data
+                .ok_or_else(|| missing(&self.name))?;
+            (body.data, body.inferred)
         } else {
-            job.read(segment, expect, proof)
-                .await
-                .map_err(|error| match error {
-                    infinidysk_nntp::Error::NotFound => {
-                        job.missed(&segment.id);
-                        missing(&self.name)
-                    }
-                    infinidysk_nntp::Error::CrcMismatch { .. }
-                    | infinidysk_nntp::Error::Yenc(_)
-                    | infinidysk_nntp::Error::TooLarge
-                    | infinidysk_nntp::Error::InvalidArgument(_) => missing(&self.name),
-                    // Every copy is posted at another place: the layout or the NZB is
-                    // wrong, not the providers.
-                    infinidysk_nntp::Error::Placement(placement) => {
-                        tracing::debug!(
-                            target: "infinidysk_queue::import",
-                            file = %self.name,
-                            expected_offset = at,
-                            offset = placement.offset,
-                            len = placement.len,
-                            "no copy of a segment is posted where the layout puts it"
-                        );
-                        misplaced(&self.name)
-                    }
-                    error => Error::Retry(error),
-                })?
+            if segment.id.is_empty() {
+                job.read(segment, expect, proof).await.map(|d| (d, None))
+            } else {
+                job.load(&segment.id, expect).await
+            }
+            .map_err(|error| match error {
+                infinidysk_nntp::Error::NotFound => {
+                    job.missed(&segment.id);
+                    missing(&self.name)
+                }
+                infinidysk_nntp::Error::CrcMismatch { .. }
+                | infinidysk_nntp::Error::Yenc(_)
+                | infinidysk_nntp::Error::TooLarge
+                | infinidysk_nntp::Error::InvalidArgument(_) => missing(&self.name),
+                // Every copy is posted at another place: the layout or the NZB is
+                // wrong, not the providers.
+                infinidysk_nntp::Error::Placement(placement) => {
+                    tracing::debug!(
+                        target: "infinidysk_queue::import",
+                        file = %self.name,
+                        expected_offset = at,
+                        offset = placement.offset,
+                        len = placement.len,
+                        "no copy of a segment is posted where the layout puts it"
+                    );
+                    misplaced(&self.name)
+                }
+                infinidysk_nntp::Error::Unresolved | infinidysk_nntp::Error::NoRange(_) => {
+                    Error::Unresolved
+                }
+                error => Error::Retry(error),
+            })?
         };
         if data.len() as u64 != u64::from(segment.size) {
             return Err(failed(format!(
@@ -272,7 +291,13 @@ impl Volume {
                 Some((offset, _)) if offset != at => {}
                 held => {
                     let cut = held.map_or(0..0, |(_, cut)| cut);
-                    job.hold(segment.id.clone(), Held::cut(at, data, cut.start, cut.end));
+                    job.hold(
+                        segment.id.clone(),
+                        Held {
+                            inferred,
+                            ..Held::cut(at, data, cut.start, cut.end)
+                        },
+                    );
                 }
             }
         }
@@ -336,7 +361,7 @@ impl Volume {
         }
         let pieces: Vec<_> = self.overlaps(range).collect();
         let count = pieces.len();
-        Ok(pieces
+        pieces
             .into_iter()
             .enumerate()
             .map(|(i, (part, range))| {
@@ -353,7 +378,12 @@ impl Volume {
                     }
                     at = next;
                 }
-                FilePart {
+                // ponytail: arbitrary crops of uneven numbered posts need original
+                // part coordinates in a future metadata version.
+                if !self.can_crop && (first != Some(0) || last + 1 != part.segments.items.len()) {
+                    return Err(Error::Unresolved);
+                }
+                Ok(FilePart {
                     segments: Segments {
                         items: part.segments.items[first.unwrap_or(last)..=last].to_vec(),
                         sizes_trusted: part.segments.sizes_trusted,
@@ -367,8 +397,8 @@ impl Volume {
                     },
                     split_after: split_after || i + 1 < count,
                     proof: part.proof.clone(),
-                }
+                })
             })
-            .collect())
+            .collect()
     }
 }

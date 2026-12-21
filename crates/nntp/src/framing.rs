@@ -74,12 +74,52 @@ pub struct BodyFramer {
 
 #[derive(Clone, Copy)]
 struct BeginHeader {
+    malformed: bool,
     file_size: u64,
     part: Option<u32>,
     total: Option<u32>,
 }
 
+impl BeginHeader {
+    fn parse(line: &[u8], file_size: u64) -> Self {
+        let mut header = Self {
+            file_size,
+            part: None,
+            total: None,
+            malformed: false,
+        };
+        for field in line
+            .trim_ascii_end()
+            .split(|&b| b == b' ')
+            .take_while(|token| !token.starts_with(b"name="))
+        {
+            let (raw, slot) = if let Some(raw) = field.strip_prefix(b"part=") {
+                (raw, &mut header.part)
+            } else if let Some(raw) = field.strip_prefix(b"total=") {
+                (raw, &mut header.total)
+            } else {
+                continue;
+            };
+            match std::str::from_utf8(raw)
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                Some(n) if n > 0 && slot.is_none_or(|old| old == n) => *slot = Some(n),
+                _ => header.malformed = true,
+            }
+        }
+        header
+    }
+
+    fn multipart(self) -> bool {
+        self.malformed
+            || self.total.is_some_and(|n| n > 1)
+            || (self.part.is_some() && !(self.part == Some(1) && self.total == Some(1)))
+    }
+}
+
 struct BodyState {
+    explicit: bool,
     header: BeginHeader,
     offset: u64,
     expected: usize,
@@ -176,7 +216,10 @@ impl BodyFramer {
         let (State::Body(body) | State::ControlLine(body)) = &self.state else {
             return 0;
         };
-        if body.wrong || self.misplaced(body.offset, body.expected) {
+        if (!body.explicit && body.header.multipart())
+            || body.wrong
+            || self.misplaced(body.offset, body.expected)
+        {
             return 0;
         }
         body.len
@@ -297,11 +340,7 @@ impl BodyFramer {
             Action::MissingYbegin
         } else if line.starts_with(b"=ybegin ") {
             match field::<u64>(line, b"size") {
-                Some(file_size) => Action::Begin(BeginHeader {
-                    file_size,
-                    part: field::<u32>(line, b"part"),
-                    total: field::<u32>(line, b"total"),
-                }),
+                Some(file_size) => Action::Begin(BeginHeader::parse(line, file_size)),
                 None => Action::MissingSize,
             }
         } else {
@@ -341,12 +380,13 @@ impl BodyFramer {
         // Avoid pre-allocating `file_size` (up to 32 MiB) when a multipart `=ypart ` line
         // was split across read boundaries; the control-line handler allocates `fits` once
         // `=ypart` is parsed.
-        let initial_cap = if header.part.is_none() {
+        let initial_cap = if !header.multipart() && header.part.is_none() {
             expected.min(self.max_decoded_len) + DECODE_SLACK
         } else {
             0
         };
         self.state = State::Body(BodyState {
+            explicit: false,
             header,
             offset: 0,
             expected,
@@ -398,6 +438,7 @@ impl BodyFramer {
         }
         let initial_cap = expected.min(self.max_decoded_len) + DECODE_SLACK;
         self.state = State::Body(BodyState {
+            explicit: true,
             header,
             offset,
             expected,
@@ -421,17 +462,19 @@ impl BodyFramer {
             self.state = State::Finished;
             return Advance::done(0, false, Err(Error::TooLarge));
         }
-        let wrong_offset = expect.is_some_and(|e| e.offset != body.offset);
+        let wrong_offset = (body.explicit || !body.header.multipart())
+            && expect.is_some_and(|e| !e.any_offset() && e.offset != body.offset);
         let (used, end) = body.sink.with(|data| {
             if data.capacity() == data.len() {
-                let extra = if !body.checked && body.header.part.is_some() {
-                    DECODE_SLACK
-                } else {
-                    let room = max_decoded_len
-                        .saturating_sub(data.len())
-                        .saturating_add(DECODE_SLACK);
-                    READ_BUFFER_LEN.min(room)
-                };
+                let extra =
+                    if !body.checked && (body.header.part.is_some() || body.header.multipart()) {
+                        DECODE_SLACK
+                    } else {
+                        let room = max_decoded_len
+                            .saturating_sub(data.len())
+                            .saturating_add(DECODE_SLACK);
+                        READ_BUFFER_LEN.min(room)
+                    };
                 // `reserve` may double past the limit; grow the same way, but never
                 // beyond the limit plus the slack that lets the trailer be recognized.
                 let needed = data.len().saturating_add(extra);
@@ -448,6 +491,15 @@ impl BodyFramer {
             if !body.checked && data.len() > decoded {
                 body.checked = true;
                 body.wrong = wrong_offset;
+                if body.header.multipart()
+                    && !body.explicit
+                    && let Some(e) = expect.filter(|e| e.min_len == e.max_len)
+                    && e.max_len as usize <= max_decoded_len
+                {
+                    data.reserve_exact(
+                        (e.max_len as usize + DECODE_SLACK).saturating_sub(data.len()),
+                    );
+                }
             }
             // Before anything of it is published: `checked` is set by the first
             // decoded byte, and nothing is published before that.
@@ -461,6 +513,26 @@ impl BodyFramer {
             used > 0 || !matches!(end, DecodeEnd::None),
             "decode_incremental stalled with non-empty spare capacity"
         );
+        if matches!(end, DecodeEnd::None)
+            && !body.explicit
+            && body.header.multipart()
+            && body.len != 0
+            && (body.header.malformed
+                || body.header.part.is_none()
+                || expect.is_some_and(|e| {
+                    !e.allows_number(
+                        body.header.part,
+                        body.header.total,
+                        body.header.file_size,
+                        body.len,
+                    )
+                }))
+        {
+            self.state = State::Drain {
+                error: Some(Error::Unresolved),
+            };
+            return Advance::more(used);
+        }
         if body.len > max_decoded_len {
             self.state = State::Finished;
             return Advance::done(used, false, Err(Error::TooLarge));
@@ -476,7 +548,7 @@ impl BodyFramer {
                 let State::Body(body) = std::mem::replace(&mut self.state, State::Finished) else {
                     unreachable!("checked above");
                 };
-                let result = self.finish_article(body);
+                let result = self.finish_article(body, false, None);
                 Advance::done(used, false, result)
             }
             DecodeEnd::Control => {
@@ -489,7 +561,52 @@ impl BodyFramer {
         }
     }
 
-    fn finish_article(&self, body: BodyState) -> Result<Body, Error> {
+    fn finish_article(
+        &self,
+        body: BodyState,
+        trailer: bool,
+        posted: Option<u32>,
+    ) -> Result<Body, Error> {
+        if let Some(expected) = posted
+            && expected != body.crc
+        {
+            return Err(Error::CrcMismatch {
+                expected,
+                actual: body.crc,
+            });
+        }
+        if !body.explicit && body.header.multipart() {
+            let BeginHeader {
+                file_size,
+                part,
+                total,
+                malformed,
+            } = body.header;
+            let Some(part) = part else {
+                return Err(Error::Unresolved);
+            };
+            let len = body.len as u64;
+            if malformed
+                || len == 0
+                || len > file_size
+                || total.is_some_and(|n| n < part)
+                || file_size - len < u64::from(total.unwrap_or(part) - 1)
+            {
+                return Err(Error::Unresolved);
+            }
+            if !trailer && len < file_size {
+                return Err(Error::Yenc("article ended before its announced size"));
+            }
+            return Err(Error::NoRange(Box::new(crate::Numbered {
+                data: body.sink.finish(),
+                part,
+                total,
+                file_size,
+                crc: body.crc,
+                provider: 0,
+                stall: None,
+            })));
+        }
         if body.wrong || (!body.checked && self.wrong_offset(body.offset)) {
             return Err(placement_error(
                 body.header,
@@ -499,7 +616,7 @@ impl BodyFramer {
             ));
         }
         // Without `=yend`, only the length shows the article is whole.
-        if body.len < body.expected {
+        if !trailer && body.len < body.expected {
             return Err(Error::Yenc("article ended before its announced size"));
         }
         if self.misplaced(body.offset, body.len) {
@@ -511,6 +628,8 @@ impl BodyFramer {
             ));
         }
         Ok(Body {
+            provider: None,
+            inferred: None,
             data: body.sink.finish(),
             offset: body.offset,
             file_size: body.header.file_size,
@@ -558,10 +677,21 @@ impl BodyFramer {
             }
         } else if line.starts_with(b"part ") {
             match parse_ypart(line) {
+                Some((begin, len))
+                    if body.explicit && (begin, len) != (body.offset, body.expected) =>
+                {
+                    State::Drain {
+                        error: Some(Error::Yenc("conflicting =ypart")),
+                    }
+                }
+                Some(_) if !body.explicit && body.len != 0 => State::Drain {
+                    error: Some(Error::Yenc("late =ypart")),
+                },
                 Some((begin, len)) if self.wrong_offset(begin) => State::Drain {
                     error: Some(placement_error(body.header, begin, len, None)),
                 },
                 Some((begin, len)) => {
+                    body.explicit = true;
                     (body.offset, body.expected) = (begin, len);
                     let fits = len.min(self.max_decoded_len) + DECODE_SLACK;
                     body.sink.with(|data| {
@@ -572,7 +702,7 @@ impl BodyFramer {
                     body.checked = true;
                     State::Body(body)
                 }
-                None if !body.checked => State::Drain {
+                None if !body.explicit => State::Drain {
                     error: Some(Error::Yenc("invalid =ypart")),
                 },
                 None => {
@@ -653,60 +783,12 @@ impl BodyFramer {
         else {
             unreachable!("checked by caller");
         };
-        if !body.checked && self.wrong_offset(body.offset) {
-            return Advance::done(
-                consumed,
-                false,
-                Err(placement_error(
-                    body.header,
-                    body.offset,
-                    body.expected,
-                    None,
-                )),
-            );
-        }
-        if let Some(expected_crc) = posted
-            && expected_crc != body.crc
-        {
-            return Advance::done(
-                consumed,
-                false,
-                Err(Error::CrcMismatch {
-                    expected: expected_crc,
-                    actual: body.crc,
-                }),
-            );
-        }
-        // SABnzbd keeps an article whose decoded length differs from its
-        // headers; only a caller's layout makes that length wrong.
-        if self.misplaced(body.offset, body.len) {
-            return Advance::done(
-                consumed,
-                false,
-                Err(placement_error(
-                    body.header,
-                    body.offset,
-                    body.expected,
-                    Some(body.len),
-                )),
-            );
-        }
-        Advance::done(
-            consumed,
-            false,
-            Ok(Body {
-                data: body.sink.finish(),
-                offset: body.offset,
-                file_size: body.header.file_size,
-                part: body.header.part,
-                total: body.header.total,
-                announced: body.expected as u64,
-            }),
-        )
+        Advance::done(consumed, false, self.finish_article(body, true, posted))
     }
 
     fn wrong_offset(&self, offset: u64) -> bool {
-        self.expect.is_some_and(|expect| expect.offset != offset)
+        self.expect
+            .is_some_and(|expect| !expect.any_offset() && expect.offset != offset)
     }
 
     fn misplaced(&self, offset: u64, len: usize) -> bool {
@@ -988,6 +1070,68 @@ mod tests {
             if let FrameStep::Done(res) = adv.step {
                 return (res, pos);
             }
+        }
+    }
+
+    #[test]
+    fn missing_ranges_are_private_and_split_headers_cannot_relabel_payload() {
+        for chunk in [1, 2, 7, 1024] {
+            let decode = |fields: &str, lines: &str| {
+                let wire = format!(
+                    "222 0 <req@test>\r\n=ybegin {fields} line=128 size=8 name=a\r\n{lines}=yend size=4\r\n.\r\n"
+                );
+                let (result, n) = drive(wire.as_bytes(), chunk, Some(Expect::discovery()), 32);
+                assert_eq!(n, wire.len());
+                result
+            };
+            let fields = "part=2 total=2";
+            let range = "=ypart begin=5 end=8\r\n";
+            let payload = "kkkk\r\n";
+            for malformed in [
+                "part=x",
+                "part=0",
+                "part=2 total=x",
+                "total=2",
+                "part=2 total=1",
+                "part=2 part=1",
+            ] {
+                assert!(matches!(decode(malformed, payload), Err(Error::Unresolved)));
+            }
+            for numbering in [fields, "part=2"] {
+                let Err(Error::NoRange(p)) = decode(numbering, payload) else {
+                    panic!("missing range")
+                };
+                let e = Expect::exact(4, 4);
+                assert!(p.clone().place(e).is_err());
+                assert_eq!(
+                    p.clone()
+                        .place(e.numbered(1, 2, 0, 8, None))
+                        .unwrap()
+                        .offset,
+                    4
+                );
+                assert_eq!(
+                    p.place(e.numbered(0, 1, 4, 4, None)).is_ok(),
+                    numbering == fields
+                );
+            }
+            let b = decode(fields, &format!("{range}{range}{payload}")).unwrap();
+            assert_eq!(b.offset, 4);
+            assert!(b.inferred.is_none());
+            assert_eq!(
+                decode(fields, &format!("=ypart begin=1 end=4\r\n{payload}"))
+                    .unwrap()
+                    .offset,
+                0
+            );
+            assert!(matches!(
+                decode(fields, &format!("{payload}{range}")),
+                Err(Error::Yenc(_))
+            ));
+            assert!(matches!(
+                decode(fields, &format!("{range}=ypart begin=1 end=4\r\n{payload}")),
+                Err(Error::Yenc(_))
+            ));
         }
     }
 

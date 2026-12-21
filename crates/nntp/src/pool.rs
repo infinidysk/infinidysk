@@ -822,6 +822,7 @@ pub(crate) enum CachePolicy {
 /// Who a request is for, so its completion lands in the right counters and trace.
 #[derive(Clone)]
 pub(crate) struct Tag {
+    pub(crate) retry: Option<Arc<crate::client::Alternates>>,
     pub(crate) workload: Workload,
     pub(crate) provider: u16,
     pub(crate) stats: Option<Arc<Stats>>,
@@ -852,6 +853,7 @@ pub(crate) struct Tag {
 
 impl Tag {
     pub(crate) const UNTRACKED: Self = Self {
+        retry: None,
         workload: Workload::Stream,
         provider: 0,
         stats: None,
@@ -1034,7 +1036,7 @@ impl Request {
 
     fn answer(
         mut self,
-        result: Reply,
+        mut result: Reply,
         decode: Duration,
         reply_wait: Option<Duration>,
         drain_cut: bool,
@@ -1051,6 +1053,7 @@ impl Request {
         let replied = reply_wait.is_some();
         let bytes = match &result {
             Ok(Some(body)) => u32::try_from(body.data.len()).unwrap_or(u32::MAX),
+            Err(Error::NoRange(part)) => u32::try_from(part.data.len()).unwrap_or(u32::MAX),
             _ => 0,
         };
         let left = reply.as_ref().is_none_or(oneshot::Sender::is_closed);
@@ -1079,7 +1082,17 @@ impl Request {
             if self.command == Command::Body && self.tag.workload == Workload::Stream {
                 let stalled = reply_wait.is_some_and(|w| w >= SLOW_STALL);
                 let slow = reply_wait.is_some_and(|w| w >= PROMPT_REPLY);
-                match &result {
+                match &mut result {
+                    Err(Error::NoRange(part)) => {
+                        if stalled {
+                            Some(StallOutcome::Timeout)
+                        } else if slow {
+                            Some(StallOutcome::Slow)
+                        } else {
+                            part.stall.clone_from(&self.tag.stall);
+                            None
+                        }
+                    }
                     Ok(Some(_)) => Some(if stalled {
                         StallOutcome::Timeout
                     } else if slow {

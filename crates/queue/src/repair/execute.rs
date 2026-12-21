@@ -798,10 +798,17 @@ impl Fetch {
             let ids = layout.articles()[position..end]
                 .iter()
                 .filter_map(|article| {
-                    article
-                        .id
-                        .as_deref()
-                        .map(|id| (id, Some(article.placement())))
+                    article.id.as_deref().map(|id| {
+                        (
+                            id,
+                            Some(
+                                article
+                                    .placement()
+                                    .source(&set.sources()[layout.source()].file, set.slice_size())
+                                    .unwrap_or_else(|| article.placement()),
+                            ),
+                        )
+                    })
                 })
                 .collect::<Vec<_>>();
             let mut bodies = budget.bodies(client, &ids).await?.into_iter();
@@ -858,7 +865,19 @@ async fn fetch_article(
     let article = &layout.articles()[position];
     let file_length = set.sources()[layout.source()].file.length;
     let body = if let Some(id) = &article.id {
-        match budget.body_at(client, id, Some(article.placement())).await {
+        match budget
+            .body_at(
+                client,
+                id,
+                Some(
+                    article
+                        .placement()
+                        .source(&set.sources()[layout.source()].file, set.slice_size())
+                        .unwrap_or_else(|| article.placement()),
+                ),
+            )
+            .await
+        {
             Ok(body) => Some(body),
             Err(Error::Source(
                 ReadError::NotFound

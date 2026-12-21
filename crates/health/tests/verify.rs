@@ -459,6 +459,8 @@ async fn verifies_existing_content_with_a_scoped_omitted_article() {
         file_length: data.len() as u64,
     };
     let body = Body {
+        provider: None,
+        inferred: None,
         announced: ARTICLE as u64,
         data: bytes::Bytes::copy_from_slice(&data[ARTICLE..2 * ARTICLE]),
         offset: key.range.start,

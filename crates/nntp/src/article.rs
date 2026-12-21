@@ -136,6 +136,10 @@ impl Drop for DecodingBuffer {
 /// A decoded yEnc article body.
 #[derive(Debug, Clone)]
 pub struct Body {
+    /// Serving provider when known. Local repairs have no provider.
+    pub provider: Option<u16>,
+    /// Evidence for a position derived without a posted byte range.
+    pub inferred: Option<crate::Inferred>,
     pub data: Bytes,
     /// Zero-based offset of `data` within the file.
     pub offset: u64,
@@ -153,6 +157,7 @@ pub struct Body {
 /// What the caller's layout says about an article, checked against its yEnc headers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Expect {
+    pub(crate) rule: crate::numbered::Rule,
     /// Zero-based offset the article must be posted at.
     pub offset: u64,
     /// Fewest bytes the article may hold.
@@ -166,6 +171,7 @@ impl Expect {
     #[must_use]
     pub const fn at(offset: u64) -> Self {
         Self {
+            rule: crate::numbered::Rule::Explicit,
             offset,
             min_len: 0,
             max_len: u32::MAX,
@@ -176,6 +182,7 @@ impl Expect {
     #[must_use]
     pub const fn exact(offset: u64, len: u32) -> Self {
         Self {
+            rule: crate::numbered::Rule::Explicit,
             offset,
             min_len: len,
             max_len: len,
@@ -187,6 +194,7 @@ impl Expect {
     #[must_use]
     pub const fn at_least(offset: u64, len: u32) -> Self {
         Self {
+            rule: crate::numbered::Rule::Explicit,
             offset,
             min_len: len,
             max_len: u32::MAX,
@@ -196,7 +204,9 @@ impl Expect {
     /// Whether an article posted at `offset` holding `len` bytes is the one expected.
     #[must_use]
     pub fn admits(&self, offset: u64, len: u64) -> bool {
-        offset == self.offset && (u64::from(self.min_len)..=u64::from(self.max_len)).contains(&len)
+        self.any_offset()
+            || (offset == self.offset
+                && (u64::from(self.min_len)..=u64::from(self.max_len)).contains(&len))
     }
 
     /// Whether a body is the one expected.

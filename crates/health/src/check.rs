@@ -211,7 +211,8 @@ pub(super) fn flatten(meta: &FileMeta) -> (Vec<Placed<'_>>, BTreeSet<usize>, BTr
         missing.extend(part.missing.iter().filter_map(flat));
         corrupt.extend(part.corrupt.iter().filter_map(flat));
         // Invalid posted offsets are kept for the read to reject.
-        let expects = Expect::for_run(part, start, data);
+        let expects =
+            Expect::for_layout(part, start, data, proof, matches!(meta, FileMeta::Nzb(_)));
         all.extend(
             part.items
                 .iter()
@@ -285,8 +286,16 @@ pub(super) async fn fetch(
     // An untrusted layout's guess is only a preference. Playback plays a copy, or a local
     // repair, that fits nowhere, so the check reads it again without the guess.
     let read = match articles.read(segment, expect, proof).await {
-        Err(NntpError::Placement(_) | NntpError::Repair(_)) if !trusted => {
-            articles.read(segment, None, proof).await
+        Err(NntpError::Placement(_) | NntpError::Repair(_) | NntpError::Unresolved)
+            if !trusted && expect.and_then(Expect::check).is_none() =>
+        {
+            match articles
+                .read(segment, Some(Expect::compatibility()), proof)
+                .await
+            {
+                Err(NntpError::NoRange(p)) => Ok(p.data),
+                read => read,
+            }
         }
         read => read,
     };
@@ -408,7 +417,7 @@ mod tests {
 
         fn body<'a>(&'a self, _: &'a str, expect: Option<Expect>) -> ArticleFuture<'a, Bytes> {
             Box::pin(async move {
-                match expect {
+                match expect.filter(|e| !e.is_compatibility()) {
                     Some(_) => Err(NntpError::Placement(Box::new(infinidysk_nntp::Placement {
                         offset: 0,
                         len: 900,
@@ -461,7 +470,7 @@ mod tests {
 
         fn body<'a>(&'a self, _: &'a str, expect: Option<Expect>) -> ArticleFuture<'a, Bytes> {
             Box::pin(async move {
-                match expect {
+                match expect.filter(|e| !e.is_compatibility()) {
                     Some(_) => Err(NntpError::Repair(
                         "posted range differs from the requested article",
                     )),

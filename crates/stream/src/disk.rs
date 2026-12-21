@@ -24,6 +24,8 @@ const MAGIC: &[u8; 4] = b"IDSC";
 /// dropped when read, which
 /// also drops wrong articles cached before bodies were checked against their layout.
 const VERSION: u16 = 2;
+// v3 uses the final word for the volume size. Slice checks are repeated on reload.
+const INFERRED: u16 = 3;
 /// Magic, version, id length, data length, CRC32, posted offset, announced length. The
 /// CRC covers every byte of the file but itself.
 const HEADER: usize = 4 + 2 + 2 + 4 + 4 + 8 + 8;
@@ -34,6 +36,52 @@ pub(crate) struct Posted {
     pub(crate) offset: u64,
     /// Bytes the headers announce, which can differ from the body's length.
     pub(crate) announced: u64,
+    pub(crate) inferred: Option<infinidysk_nntp::Inferred>,
+}
+
+impl Posted {
+    fn possible(self, expect: Option<infinidysk_nntp::Expect>, len: u64) -> bool {
+        if let Some(e) = self.inferred {
+            return expect.is_some_and(|r| {
+                r.min_len == r.max_len
+                    && r.admits(self.offset, len)
+                    && r.accepts_inferred(e.file_size)
+            });
+        }
+        expect.is_none_or(|e| e.admits(self.offset, len))
+            && !(self.offset == 0 && self.announced > len)
+    }
+
+    pub(crate) fn fits(self, expect: Option<infinidysk_nntp::Expect>, len: u64) -> bool {
+        self.possible(expect, len) && expect.is_none_or(|r| r.accepts_evidence(self.inferred))
+    }
+
+    // Only a complete, CRC-checked disk entry reaches here. A v2 record at zero
+    // with an oversized claim may predate the distinction between absent and zero.
+    pub(crate) fn verify(&mut self, expect: Option<infinidysk_nntp::Expect>, data: &[u8]) -> bool {
+        let len = data.len() as u64;
+        if self.inferred.is_none() && self.offset == 0 && self.announced > len {
+            if expect.and_then(infinidysk_nntp::Expect::check).is_none() {
+                return false;
+            }
+            self.inferred = Some(infinidysk_nntp::Inferred {
+                file_size: self.announced,
+                check: None,
+            });
+        }
+        if !self.possible(expect, len) {
+            return false;
+        }
+        if let Some(e) = &mut self.inferred
+            && let Some(check) = expect.and_then(infinidysk_nntp::Expect::check)
+        {
+            if !check.matches(data) {
+                return false;
+            }
+            e.check = Some(check);
+        }
+        true
+    }
 }
 /// Writes waiting for the writer; more are dropped, the cache is best effort.
 const QUEUED_WRITES: usize = 64;
@@ -385,6 +433,7 @@ impl Disk {
         }
     }
 
+    #[allow(clippy::result_large_err)] // A full channel returns the pending write for retry without allocating per article.
     fn queue(
         &self,
         message_id: &str,
@@ -630,12 +679,22 @@ fn encode(message_id: &str, posted: Posted, data: &[u8]) -> Option<Vec<u8>> {
     let data_len = u32::try_from(data.len()).ok()?;
     let mut file = Vec::with_capacity(HEADER + message_id.len() + data.len());
     file.extend_from_slice(MAGIC);
-    file.extend_from_slice(&VERSION.to_le_bytes());
+    let version = if posted.inferred.is_some() {
+        INFERRED
+    } else {
+        VERSION
+    };
+    file.extend_from_slice(&version.to_le_bytes());
     file.extend_from_slice(&id_len.to_le_bytes());
     file.extend_from_slice(&data_len.to_le_bytes());
     file.extend_from_slice(&[0; 4]);
     file.extend_from_slice(&posted.offset.to_le_bytes());
-    file.extend_from_slice(&posted.announced.to_le_bytes());
+    file.extend_from_slice(
+        &posted
+            .inferred
+            .map_or(posted.announced, |e| e.file_size)
+            .to_le_bytes(),
+    );
     file.extend_from_slice(message_id.as_bytes());
     file.extend_from_slice(data);
     let crc = checksum(&file);
@@ -660,6 +719,10 @@ fn posted_from_header(header: &[u8]) -> Posted {
     Posted {
         offset: u64_at(16),
         announced: u64_at(24),
+        inferred: (header[4..6] == INFERRED.to_le_bytes()).then(|| infinidysk_nntp::Inferred {
+            file_size: u64_at(24),
+            check: None,
+        }),
     }
 }
 
@@ -676,7 +739,7 @@ fn decode(file: Vec<u8>, message_id: &str) -> Result<(Bytes, Posted), Unreadable
         return Err(Damaged("not a cache file"));
     }
     let version = u16::from_le_bytes([low, high]);
-    if version != VERSION {
+    if !matches!(version, VERSION | INFERRED) {
         return Err(Unreadable::Version(version));
     }
     let (header, rest) = file.split_at_checked(HEADER).ok_or(Damaged("truncated"))?;
@@ -839,7 +902,7 @@ impl Disk {
                     return Err(PinError::Conflict);
                 }
                 let required = p.required();
-                if !required.admits(write.posted.offset, write.data.len() as u64) {
+                if !write.posted.fits(Some(required), write.data.len() as u64) {
                     return Err(PinError::Placement(required));
                 }
                 if p.verified {
@@ -910,8 +973,10 @@ impl Disk {
             index.insert(key, Entry { bytes, used: now() });
             if let Some(p) = index.pins.get_mut(&key) {
                 p.verified = pin
-                    && p.required()
-                        .admits(write.posted.offset, write.data.len() as u64);
+                    && write
+                        .posted
+                        .fits(Some(p.required()), write.data.len() as u64);
+                p.evidence = write.posted.inferred;
                 // A shorter replacement frees space only after the rename.
                 let excess = p.bytes - bytes;
                 p.bytes = bytes;
@@ -947,7 +1012,43 @@ mod tests {
     use super::*;
 
     const fn posted(offset: u64, announced: u64) -> Posted {
-        Posted { offset, announced }
+        Posted {
+            offset,
+            announced,
+            inferred: None,
+        }
+    }
+
+    #[test]
+    fn inferred_records_recheck_the_required_slice_after_restart() {
+        let proof = infinidysk_core::Par2Proof {
+            set_id: Some([1; 16]),
+            file_length: 8,
+            slice_size: 4,
+            slice_md5: vec![[0; 16]; 2],
+            slice_crc32: vec![0; 2],
+            file_id: [0; 16],
+            file_md5: [0; 16],
+            md5_16k: [0; 16],
+        };
+        let expected = infinidysk_nntp::Expect::exact(0, 4);
+        let geometry = expected.numbered(0, 2, 0, 8, None);
+        let checked = expected.slice(&proof).unwrap();
+        let mut saved = posted(0, 8);
+        let data = b"body";
+        assert!(!saved.verify(Some(geometry), data), "ambiguous version 2");
+        saved.inferred = Some(infinidysk_nntp::Inferred {
+            file_size: 8,
+            check: checked.check(),
+        });
+        let wire = encode("a", saved, data).unwrap();
+        assert_eq!(wire.len(), HEADER + 1 + data.len());
+        assert_eq!(wire[4], 3);
+        let (bytes, mut restored) = decode(wire, "a").unwrap();
+        assert!(restored.fits(Some(geometry), 4));
+        assert!(!restored.fits(Some(expected), 4));
+        assert!(!restored.verify(Some(checked), &bytes));
+        assert!(!restored.fits(Some(checked), 4));
     }
 
     #[test]

@@ -152,6 +152,8 @@ async fn omitted_articles_keep_separate_source_keys_and_never_use_an_empty_id_ca
         };
         Some(Box::pin(async {
             Ok(Some(Body {
+                provider: None,
+                inferred: None,
                 announced: data.len() as u64,
                 data: bytes::Bytes::from_static(data),
                 offset: 100,
@@ -205,6 +207,8 @@ async fn a_repaired_article_is_never_padded_to_fit_stale_layout_sizes() {
     client.set_repairs(Box::new(|_| {
         Some(Box::pin(async {
             Ok(Some(infinidysk_nntp::Body {
+                provider: None,
+                inferred: None,
                 announced: 3,
                 data: bytes::Bytes::from_static(b"abc"),
                 offset: 0,
@@ -249,6 +253,8 @@ async fn repaired_articles_beat_cached_bytes_and_known_holes_in_order() {
         let (client, layout) = setup(&corpus, &server);
         let id = corpus.articles[MISSING].message_id.clone();
         let body = infinidysk_nntp::Body {
+            provider: None,
+            inferred: None,
             announced: ARTICLE_SIZE as u64,
             data: bytes::Bytes::copy_from_slice(
                 &corpus.data[MISSING * ARTICLE_SIZE..(MISSING + 1) * ARTICLE_SIZE],
@@ -1551,6 +1557,8 @@ async fn a_repair_storage_outage_serves_providers_and_never_fills_or_reports_a_h
 /// A body to keep in a cache, posted at `offset` and announcing its own length.
 fn kept(offset: u64, data: bytes::Bytes) -> infinidysk_nntp::Body {
     infinidysk_nntp::Body {
+        provider: None,
+        inferred: None,
         announced: data.len() as u64,
         data,
         offset,

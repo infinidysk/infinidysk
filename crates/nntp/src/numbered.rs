@@ -1,0 +1,424 @@
+//! Placement of multipart posts without an explicit yEnc byte range.
+//! A decoded candidate has no offset. Only a verified range can turn it into a Body.
+
+use crate::{Body, Error, Expect, MAX_DECODED_LEN};
+use bytes::Bytes;
+use infinidysk_core::{Par2Proof, Segments};
+use infinidysk_par2::Slice;
+
+#[derive(Clone)]
+pub struct Numbered {
+    pub data: Bytes,
+    pub file_size: u64,
+    pub part: u32,
+    pub total: Option<u32>,
+    pub provider: u16,
+    pub(crate) crc: u32,
+    pub(crate) stall: Option<crate::stall::StallAttempt>,
+}
+
+impl std::fmt::Debug for Numbered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Numbered")
+            .field("part", &self.part)
+            .field("len", &self.data.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SliceCheck {
+    size: u32,
+    md5: [u8; 16],
+    crc32: u32,
+}
+
+impl SliceCheck {
+    pub fn matches(self, data: &[u8]) -> bool {
+        Slice {
+            md5: self.md5,
+            crc32: self.crc32,
+        }
+        .matches(self.size.into(), data)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Inferred {
+    pub file_size: u64,
+    pub check: Option<SliceCheck>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Rule {
+    Explicit,
+    Discover,
+    Header,
+    Compatibility,
+    Slice {
+        file_size: u64,
+        check: SliceCheck,
+    },
+    Run {
+        index: u32,
+        count: u32,
+        end: u64,
+        from_start: bool,
+        complete: bool,
+    },
+}
+
+impl Expect {
+    #[must_use]
+    pub const fn discovery() -> Self {
+        Self {
+            rule: Rule::Discover,
+            ..Self::at(0)
+        }
+    }
+    #[must_use]
+    pub const fn header() -> Self {
+        Self {
+            rule: Rule::Header,
+            ..Self::at(0)
+        }
+    }
+    #[must_use]
+    pub const fn compatibility() -> Self {
+        Self {
+            rule: Rule::Compatibility,
+            ..Self::at(0)
+        }
+    }
+    pub const fn is_compatibility(self) -> bool {
+        matches!(self.rule, Rule::Compatibility)
+    }
+    pub(crate) const fn any_offset(self) -> bool {
+        matches!(self.rule, Rule::Discover | Rule::Compatibility)
+    }
+    // Only called after payload begins. Before that, a split explicit range can
+    // still override the part number, including an incorrect one.
+    pub(crate) fn allows_number(
+        self,
+        part: Option<u32>,
+        total: Option<u32>,
+        file: u64,
+        len: usize,
+    ) -> bool {
+        if len > self.max_len as usize {
+            return false;
+        }
+        match self.rule {
+            Rule::Explicit => false,
+            Rule::Slice { file_size, check } => {
+                file_size == file
+                    && part.map(u64::from) == Some(self.offset / u64::from(check.size) + 1)
+                    && total.is_none_or(|n| u64::from(n) == file.div_ceil(u64::from(check.size)))
+            }
+            Rule::Run {
+                end,
+                from_start,
+                index,
+                complete,
+                ..
+            } => {
+                end <= file
+                    && (!complete || file == end)
+                    && (!from_start || index.checked_add(1) == part)
+            }
+            _ => true,
+        }
+    }
+
+    pub const fn check(self) -> Option<SliceCheck> {
+        if let Rule::Slice { check, .. } = self.rule {
+            Some(check)
+        } else {
+            None
+        }
+    }
+    #[must_use]
+    pub const fn explicit_only(self) -> Self {
+        Self {
+            rule: Rule::Explicit,
+            ..self
+        }
+    }
+
+    /// Bind a whole, independently identified PAR2 slice, including a padded tail.
+    #[must_use]
+    pub fn slice(self, proof: &Par2Proof) -> Option<Self> {
+        proof.set_id?;
+        let size = u64::from(proof.slice_size);
+        let file_size = proof.file_length;
+        if size == 0
+            || size > MAX_DECODED_LEN as u64
+            || !self.offset.is_multiple_of(size)
+            || self.offset >= file_size
+            || file_size.div_ceil(size) != proof.slice_md5.len() as u64
+            || proof.slice_md5.len() != proof.slice_crc32.len()
+        {
+            return None;
+        }
+        let index = usize::try_from(self.offset / size).ok()?;
+        let len = (file_size - self.offset).min(size);
+        if !self.admits(self.offset, len) {
+            return None;
+        }
+        let check = SliceCheck {
+            size: proof.slice_size,
+            md5: *proof.slice_md5.get(index)?,
+            crc32: *proof.slice_crc32.get(index)?,
+        };
+        Some(Self {
+            rule: Rule::Slice { file_size, check },
+            ..Self::exact(self.offset, u32::try_from(len).ok()?)
+        })
+    }
+
+    /// One aligned article in a source already selected from a repair set.
+    pub fn source(self, file: &infinidysk_par2::File, size: usize) -> Option<Self> {
+        let width = u64::try_from(size).ok()?;
+        if size == 0
+            || size > MAX_DECODED_LEN
+            || !self.offset.is_multiple_of(width)
+            || self.offset >= file.length
+            || file.length.div_ceil(width) != file.slices.len() as u64
+        {
+            return None;
+        }
+        let slice = file
+            .slices
+            .get(usize::try_from(self.offset / width).ok()?)?;
+        let len = width.min(file.length - self.offset);
+        if !self.admits(self.offset, len) {
+            return None;
+        }
+        let check = SliceCheck {
+            size: u32::try_from(size).ok()?,
+            md5: slice.md5,
+            crc32: slice.crc32,
+        };
+        Some(Self {
+            rule: Rule::Slice {
+                file_size: file.length,
+                check,
+            },
+            ..Self::exact(self.offset, u32::try_from(len).ok()?)
+        })
+    }
+
+    /// The retained run may omit either end of an archive volume.
+    #[must_use]
+    pub fn numbered(
+        self,
+        index: usize,
+        count: usize,
+        base: u64,
+        length: u64,
+        proof: Option<&Par2Proof>,
+    ) -> Self {
+        if let Some(bound) = proof.and_then(|p| self.slice(p)) {
+            return bound;
+        }
+        let (Ok(index), Ok(count), Some(end)) = (
+            u32::try_from(index),
+            u32::try_from(count),
+            base.checked_add(length),
+        ) else {
+            return self;
+        };
+        Self {
+            rule: Rule::Run {
+                index,
+                count,
+                end,
+                from_start: base == 0,
+                complete: false,
+            },
+            ..self
+        }
+    }
+
+    /// A plain file cannot be a prefix of a larger volume.
+    #[must_use]
+    pub fn complete(mut self) -> Self {
+        if let Rule::Run { complete, .. } = &mut self.rule {
+            *complete = true;
+        }
+        self
+    }
+
+    pub fn for_layout(
+        segments: &Segments,
+        offset: u64,
+        data: std::ops::Range<u64>,
+        proof: Option<&Par2Proof>,
+        complete: bool,
+    ) -> Vec<Option<Self>> {
+        let mut spans = Self::for_run(segments, offset, data);
+        if segments.sizes_trusted {
+            let length = segments.size();
+            for (i, e) in spans.iter_mut().enumerate() {
+                *e = e.map(|x| {
+                    let placed = x.numbered(i, segments.items.len(), offset, length, proof);
+                    if complete { placed.complete() } else { placed }
+                });
+            }
+        }
+        spans
+    }
+
+    /// Intersection of owners' placement requirements for a shared pin.
+    pub fn shared_rule(mut self, other: Self) -> Option<Self> {
+        self.rule = match (self.rule, other.rule) {
+            (a, b) if a == b => a,
+            (Rule::Explicit, _) | (_, Rule::Explicit) => Rule::Explicit,
+            (Rule::Slice { file_size, .. }, Rule::Run { .. })
+                if other.accepts_inferred(file_size) =>
+            {
+                self.rule
+            }
+            (Rule::Run { .. }, Rule::Slice { file_size, .. })
+                if self.accepts_inferred(file_size) =>
+            {
+                other.rule
+            }
+            (
+                Rule::Run {
+                    end: a,
+                    complete: ca,
+                    ..
+                },
+                Rule::Run {
+                    end: b,
+                    complete: cb,
+                    ..
+                },
+            ) => {
+                if (ca && !other.accepts_inferred(a)) || (cb && !self.accepts_inferred(b)) {
+                    return None;
+                }
+                if ca || (!cb && a >= b) {
+                    self.rule
+                } else {
+                    other.rule
+                }
+            }
+            _ => return None,
+        };
+        Some(self)
+    }
+
+    pub fn accepts_inferred(self, file_size: u64) -> bool {
+        match self.rule {
+            Rule::Slice { file_size: f, .. } => f == file_size,
+            Rule::Run { end, complete, .. } => end <= file_size && (!complete || file_size == end),
+            _ => false,
+        }
+    }
+
+    pub fn accepts_evidence(self, evidence: Option<Inferred>) -> bool {
+        evidence.is_none_or(|e| {
+            self.accepts_inferred(e.file_size) && self.check().is_none_or(|c| Some(c) == e.check)
+        })
+    }
+}
+
+impl Numbered {
+    /// A missing range is eligible for a single-slice check only when
+    /// the claimed part count and its actual length fit this description.
+    pub fn slot(&self, proof: &Par2Proof) -> Option<Expect> {
+        let offset =
+            u64::from(self.part.checked_sub(1)?).checked_mul(u64::from(proof.slice_size))?;
+        let e = Expect::exact(offset, u32::try_from(self.data.len()).ok()?).slice(proof)?;
+        (self.file_size == proof.file_length
+            && self
+                .total
+                .is_none_or(|n| n as usize == proof.slice_md5.len()))
+        .then_some(e)
+    }
+
+    /// Stored starts are independent evidence. Uniformity is only used to check
+    /// a clipped span, never to compute the order of an uneven file.
+    fn fits(&self, e: Expect) -> bool {
+        let len = self.data.len() as u64;
+        let start = e.offset;
+        let f = self.file_size;
+        let p = u64::from(self.part);
+        if !e.admits(start, len) || start.checked_add(len).is_none_or(|end| end > f) {
+            return false;
+        }
+        match e.rule {
+            Rule::Slice { file_size, check } => {
+                let width = u64::from(check.size);
+                file_size == f
+                    && start / width + 1 == p
+                    && self.total.is_none_or(|n| u64::from(n) == f.div_ceil(width))
+                    && (len != width || self.crc == check.crc32)
+                    && check.matches(&self.data)
+            }
+            Rule::Run {
+                index,
+                count,
+                end,
+                from_start,
+                ..
+            } if end == f && from_start => {
+                index.checked_add(1) == Some(self.part) && self.total.is_none_or(|n| n == count)
+            }
+            Rule::Run {
+                index,
+                count,
+                end,
+                from_start,
+                complete: false,
+            } => {
+                let Some(total) = self.total else {
+                    return false;
+                };
+                if end > f
+                    || index >= count
+                    || index >= self.part
+                    || total < self.part
+                    || (from_start && index + 1 != self.part)
+                    || count - index > total - self.part + 1
+                {
+                    return false;
+                }
+                let n = u64::from(total);
+                if p == n {
+                    p > 1
+                        && start + len == f
+                        && start.is_multiple_of(n - 1)
+                        && start / (n - 1) >= len
+                } else {
+                    (p - 1) * len == start && (n - 1) * len < f && f <= n * len
+                }
+            }
+            _ => false,
+        }
+    }
+
+    pub fn place(self, e: Expect) -> Result<Body, Error> {
+        if !self.fits(e) {
+            return Err(Error::Unresolved);
+        }
+        if let Some(stall) = self.stall {
+            stall.finish(crate::stall::StallOutcome::PromptSuccess);
+        }
+        Ok(Body {
+            provider: Some(self.provider),
+            offset: e.offset,
+            data: self.data,
+            part: Some(self.part),
+            total: self.total,
+            file_size: self.file_size,
+            announced: self.file_size,
+            inferred: Some(Inferred {
+                file_size: self.file_size,
+                check: e.check(),
+            }),
+        })
+    }
+}

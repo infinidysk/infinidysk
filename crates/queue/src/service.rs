@@ -1158,6 +1158,9 @@ impl Queue {
                 }
                 Ok(Imported::Nzb(raw)) => raw,
                 Err(import::Error::Retry(error)) => return Ok(Outcome::Retry(error.to_string())),
+                Err(error @ import::Error::Unresolved) => {
+                    return Ok(Outcome::Failed(error.to_string()));
+                }
                 Err(
                     import::Error::Unrepairable(reason)
                     | import::Error::Password(reason)

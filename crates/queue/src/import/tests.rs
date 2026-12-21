@@ -412,7 +412,9 @@ async fn articles_the_segment_cache_holds_are_not_copied_until_it_lets_go() {
     assert_eq!(server.body_commands(), 6);
     // A read of one article cuts that one only.
     assert_eq!(
-        job.held(later, 0, 0..8).unwrap().0,
+        job.held(later, infinidysk_nntp::Expect::at(0), 0..8)
+            .unwrap()
+            .0,
         vols[1].1[..8],
         "served from the kept start"
     );
@@ -561,6 +563,8 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
                 return Err(infinidysk_nntp::Error::Repair("stored article is corrupt"));
             }
             Ok(Some(Body {
+                provider: None,
+                inferred: None,
                 announced: data.len() as u64,
                 data: Bytes::from_static(data),
                 offset,
@@ -845,6 +849,8 @@ async fn a_wide_sample_still_bounds_local_repair_reads() {
             Some(Box::pin(async move {
                 let _permit = gate.acquire().await.unwrap();
                 Ok(Some(infinidysk_nntp::Body {
+                    provider: None,
+                    inferred: None,
                     announced: 1,
                     data: Bytes::from_static(&[1]),
                     offset: 0,

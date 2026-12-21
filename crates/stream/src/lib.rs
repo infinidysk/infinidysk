@@ -409,6 +409,8 @@ struct Fetch {
     checked: bool,
     /// Primary error deferred during a race and whether it still gets a demand retry.
     failed: Option<(io::Error, bool)>,
+    // Applies only to this fetch generation. A rescue could not establish position.
+    rescue_error: Option<Arc<Error>>,
     started: Instant,
     /// Active placement expectation of this head attempt, reused by its hedge.
     expect: Arc<Mutex<Option<Expect>>>,
@@ -892,10 +894,10 @@ impl SegmentReader {
             }
         }
         while self.head < index {
+            self.drop_hedge();
             if let Some(fetch) = self.pending.pop_front() {
                 self.cancel(fetch, self.head);
             }
-            self.drop_hedge();
             self.head += 1;
         }
     }
@@ -925,6 +927,7 @@ impl SegmentReader {
             }
         };
         if !self.strict
+            && fetch.rescue_error.is_none()
             && let Some(error) = provider_error(&error).filter(|e| is_gap(e))
         {
             let hole = self.hole(index, fetch.gap_epoch);
@@ -1109,6 +1112,7 @@ impl SegmentReader {
                         ))
                     })),
                     failed: None,
+                    rescue_error: None,
                     started: Instant::now(),
                     expect,
                     waited: false,
@@ -1200,6 +1204,7 @@ impl SegmentReader {
                     ))
                 })),
                 failed: None,
+                rescue_error: None,
                 started: Instant::now(),
                 expect,
                 waited: false,
@@ -1231,11 +1236,12 @@ impl SegmentReader {
     }
 
     fn abort_all(&mut self) {
+        self.reap_early(None);
         self.cancel_early();
+        self.drop_hedge();
         for (i, fetch) in std::mem::take(&mut self.pending).into_iter().enumerate() {
             self.cancel(fetch, self.head + i);
         }
-        self.drop_hedge();
         self.acquired = None;
         self.head_gate = None;
         self.clear_head();
@@ -1245,6 +1251,11 @@ impl SegmentReader {
     /// the gap policy to the reader.
     fn settle(&self, error: io::Error, gap_epoch: u64) -> io::Result<Fetched> {
         let gap_error = provider_error(&error).filter(|e| !self.strict && is_gap(e));
+        if gap_error.is_some()
+            && let Some(cause) = self.pending.front().and_then(|h| h.rescue_error.clone())
+        {
+            return Err(io::Error::other(cause));
+        }
         let Some(gap_error) = gap_error else {
             return Err(error);
         };
@@ -1258,7 +1269,18 @@ impl SegmentReader {
     }
 
     fn drop_hedge(&mut self) {
-        if let Some(hedge) = self.hedge.take() {
+        if let Some(mut hedge) = self.hedge.take() {
+            use futures_util::FutureExt as _;
+            if hedge.is_finished()
+                && let Some(Ok(Err(error))) = (&mut hedge).now_or_never()
+                && matches!(
+                    provider_error(&error),
+                    Some(Error::Unresolved | Error::NoRange(_))
+                )
+                && let Some(head) = self.pending.front_mut()
+            {
+                head.rescue_error = Some(Arc::new(Error::Unresolved));
+            }
             hedge.abort();
         }
         self.recheck_at = None;
@@ -1379,6 +1401,7 @@ impl SegmentReader {
             task: FetchTask::Running(task),
             checked: true,
             failed: None,
+            rescue_error: None,
             started: Instant::now(),
             expect,
             waited: true,
@@ -1447,7 +1470,15 @@ impl SegmentReader {
                 }
                 // A failed hedge leaves the head fetch to finish on its own (or lets the
                 // check below settle a head that already failed).
-                Poll::Ready(_) => {
+                Poll::Ready(result) => {
+                    if let Ok(Err(error)) = result
+                        && matches!(
+                            provider_error(&error),
+                            Some(Error::Unresolved | Error::NoRange(_))
+                        )
+                    {
+                        head.rescue_error = Some(Arc::new(Error::Unresolved));
+                    }
                     self.hedge = None;
                     self.hedge_after = Some(now + self.hedge_delay());
                 }
@@ -2108,7 +2139,7 @@ enum Source<'a> {
 enum ExpectPolicy {
     /// Head fetch: resolves from the layout and current [`Gaps`] after admission/budget
     /// waits, and publishes the active expectation so a later hedge matches it (including
-    /// after an untrusted as-posted retry drops the expectation to `None`).
+    /// after an untrusted retry drops the guessed offset).
     Head(Arc<Mutex<Option<Expect>>>),
     /// Fixed expectation, used by speculative hedges to mirror the active head request.
     Fixed(Option<Expect>),
@@ -2121,7 +2152,8 @@ impl ExpectPolicy {
                 // An untrusted layout's guess is checked until the file has shown it is wrong.
                 let expect = segment
                     .expect
-                    .filter(|_| segment.trusted || gaps.is_none_or(|gaps| gaps.validates(index)));
+                    .filter(|_| segment.trusted || gaps.is_none_or(|gaps| gaps.validates(index)))
+                    .or_else(|| (!segment.trusted).then(Expect::compatibility));
                 *slot.lock().unwrap_or_else(PoisonError::into_inner) = expect;
                 expect
             }
@@ -2254,16 +2286,25 @@ async fn fetch(
                 Ok((data, false, from_provider))
             }
             // No provider has a copy that fits an untrusted guess: play one as posted.
-            Err(error) if allow_unplaced => match &*error {
-                Error::Placement(placement) => {
-                    unresolved(segment, hole, expect, placement);
-                    hole.expect.set(None);
-                    request(client, source, id, &priority, None, probe, resend)
-                        .await
-                        .map(|(data, from_provider)| (data, true, from_provider))
+            Err(error) if allow_unplaced && !expect.is_some_and(Expect::is_compatibility) => {
+                match &*error {
+                    Error::Placement(_) | Error::Unresolved
+                        if expect.and_then(Expect::check).is_none() =>
+                    {
+                        if let Error::Placement(placement) = &*error {
+                            unresolved(segment, hole, expect, placement);
+                        } else if let Some(gaps) = &hole.gaps {
+                            gaps.unresolved(hole.index);
+                        }
+                        let retry = Some(Expect::compatibility());
+                        hole.expect.set(retry);
+                        request(client, source, id, &priority, retry, probe, resend)
+                            .await
+                            .map(|(data, from_provider)| (data, true, from_provider))
+                    }
+                    _ => Err(error),
                 }
-                _ => Err(error),
-            },
+            }
             body => body.map(|(data, from_provider)| (data, false, from_provider)),
         }
     };
@@ -2278,25 +2319,28 @@ async fn fetch(
                 if let Some(wait) = probe.and_then(|p| p.wait.as_ref()) {
                     wait.leave();
                 }
-                let expect = expect.filter(|_| !explained);
+                let expect = if explained {
+                    Some(Expect::compatibility())
+                } else {
+                    expect
+                };
                 hole.expect.set(expect);
-                match priority
-                    .provider_body(client, id, probe, None, expect)
-                    .await
-                {
-                    // As above: no copy fits an untrusted guess, so play one as posted.
-                    Err(Error::Placement(placement)) if allow_unplaced => {
-                        unresolved(segment, hole, expect, &placement);
-                        hole.expect.set(None);
-                        priority
-                            .provider_body(client, id, probe, None, None)
+                match request(client, Source::Direct, id, &priority, expect, probe, None).await {
+                    Err(err)
+                        if allow_unplaced
+                            && matches!(*err, Error::Placement(_) | Error::Unresolved)
+                            && !expect.is_some_and(Expect::is_compatibility) =>
+                    {
+                        if let Error::Placement(p) = &*err {
+                            unresolved(segment, hole, expect, p);
+                        }
+                        let retry = Some(Expect::compatibility());
+                        hole.expect.set(retry);
+                        request(client, Source::Direct, id, &priority, retry, probe, None)
                             .await
-                            .map(|body| (body.data, true, true))
-                            .map_err(Arc::new)
+                            .map(|(data, _)| (data, true, true))
                     }
-                    body => body
-                        .map(|body| (body.data, explained, true))
-                        .map_err(Arc::new),
+                    body => body.map(|(data, _)| (data, explained, true)),
                 }
             }
             body => body,
@@ -2304,7 +2348,15 @@ async fn fetch(
         let (data, explained, from_provider) = match body.map_err(io::Error::other) {
             Ok(body) => body,
             // A provider outage stays transient, so read-ahead still refetches.
-            Err(error) if is_transient(&error) => return Err(error),
+            Err(error)
+                if is_transient(&error)
+                    || matches!(
+                        provider_error(&error),
+                        Some(Error::Unresolved | Error::NoRange(_))
+                    ) =>
+            {
+                return Err(error);
+            }
             Err(error) => match as_posted {
                 Some(data) if !hole.speculative => {
                     if let Some(gaps) = &hole.gaps {
@@ -2403,7 +2455,7 @@ async fn request(
     probe: Option<&Probe>,
     progress: Option<Progress>,
 ) -> Result<(Bytes, bool), Arc<Error>> {
-    match source {
+    let result = match source {
         Source::Direct => priority
             .provider_body(client, id, probe, progress.as_ref(), expect)
             .await
@@ -2423,7 +2475,16 @@ async fn request(
             .await
             .map(|body| (body.data, true))
             .map_err(Arc::new),
+    };
+    // Only the initiating, non-speculative compatibility reader may take these bytes.
+    if expect.is_some_and(Expect::is_compatibility)
+        && !matches!(source, Source::Hedge { .. })
+        && let Err(err) = &result
+        && let Error::NoRange(p) = &**err
+    {
+        return Ok((p.data.clone(), true));
     }
+    result
 }
 
 /// No provider has a copy of an untrusted segment posted where the layout guesses: the
@@ -2553,6 +2614,8 @@ mod tests {
                 file_size: 3,
                 part: None,
                 total: None,
+                provider: None,
+                inferred: None,
                 announced: 3,
             },
         );
@@ -2792,6 +2855,8 @@ mod tests {
                 file_size: (2 * SIZE) as u64,
                 part: Some(1),
                 total: Some(2),
+                provider: None,
+                inferred: None,
                 announced: SIZE as u64,
             },
         );
