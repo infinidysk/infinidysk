@@ -1287,7 +1287,8 @@ mod tests {
         for name in &names {
             app.emit_file(Event::ActionNeeded, Uuid::new_v4(), name);
         }
-        app.emit_file(Event::HealthRecovered, Uuid::new_v4(), "recovered.mkv");
+        let recovered = format!(r"{}\part (2).mkv", "a".repeat(230));
+        app.emit_file(Event::HealthRecovered, Uuid::new_v4(), &recovered);
         for (event, count) in [("health.action_needed", 200), ("health.recovered", 1)] {
             let body = timeout(Duration::from_secs(2), responses.recv())
                 .await
@@ -1302,10 +1303,10 @@ mod tests {
                     "200 files need attention. Open Health for details.\n• file-1.mkv\n• file-2.mkv\n• file-3.mkv\n… and 197 more"
                 );
             } else {
-                assert_eq!(body["data"]["files"], serde_json::json!(["recovered.mkv"]));
+                assert_eq!(body["data"]["files"], serde_json::json!([recovered]));
                 assert_eq!(
                     body["message"],
-                    "recovered.mkv\nThis file passed its health check."
+                    format!("{recovered}\nThis file passed its health check.")
                 );
             }
         }
@@ -1440,7 +1441,7 @@ mod tests {
         assert!(imports[4].get("files").is_none());
         assert_eq!(
             body["message"],
-            "5 imports failed.\n• job 1 — Missing articles.\n• Unnamed NZB — Missing articles.\n• job 2 — Missing articles.\n… and 2 more"
+            "5 imports failed.\n• job 1 — tv · 1.2 GB · Missing articles.\n• Unnamed NZB — tv · 1.2 GB · Missing articles.\n• job 2 — tv · 1.2 GB · Missing articles.\n… and 2 more"
         );
         assert!(!raw.contains("placeholder-password"));
         let retry = timeout(Duration::from_secs(5), received.recv())

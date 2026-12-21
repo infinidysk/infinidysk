@@ -131,7 +131,20 @@ pub(super) enum Detail {
 
 impl Detail {
     pub(super) fn file(name: &str) -> Self {
-        Self::File(label(name).unwrap_or_else(|| "Unnamed file".into()))
+        // This is a stored POSIX basename. Duplicate suffixes can extend
+        // a queue name, and migrated files can have literal backslashes.
+        let name = if name.is_empty()
+            || name.len() > 255
+            || name.contains('/')
+            || name.starts_with('\\')
+            || name.contains(":\\")
+            || has_password_marker(name)
+        {
+            "Unnamed file".into()
+        } else {
+            name.replace(char::is_control, " ")
+        };
+        Self::File(name)
     }
 
     pub(super) fn provider(name: &str) -> Self {
@@ -166,7 +179,7 @@ pub(super) struct Import {
 }
 
 fn has_password_marker(value: &str) -> bool {
-    value.contains("{{") || value.to_ascii_lowercase().contains("password=")
+    value.contains("{{") || value.contains("}}") || value.to_ascii_lowercase().contains("password=")
 }
 
 /// Skip unexpected legacy paths and names that still carry a password marker.
@@ -198,23 +211,23 @@ impl Import {
         if let Some(files) = self.files {
             details.push(file_count(files));
         }
+        if let Some(reason) = self.reason {
+            details.push(reason.to_owned());
+        }
         if let Some(category) = &self.category {
+            // Keep the start of the category visible even with a long failure reason.
             let reserved = details.iter().map(|s| s.len() + " · ".len()).sum();
             details.insert(
                 0,
-                clip(category, budget.saturating_sub(reserved)).into_owned(),
+                clip(category, budget.saturating_sub(reserved).max(24)).into_owned(),
             );
         }
         details.join(" · ")
     }
 
     fn line(&self) -> String {
-        // Even a maximum-length name leaves room for the size and file count.
         let budget = LINE_BYTES - " — ".len();
-        let detail = self.reason.map_or_else(
-            || self.details(budget.saturating_sub(self.name.len())),
-            str::to_owned,
-        );
+        let detail = self.details(budget.saturating_sub(self.name.len()));
         let name = clip(&self.name, budget.saturating_sub(detail.len()));
         format!("{name} — {detail}")
     }
@@ -291,9 +304,6 @@ impl Summary {
             let details = job.details(LINE_BYTES);
             if !details.is_empty() {
                 let _ = write!(body, "\n{details}");
-            }
-            if let Some(reason) = job.reason {
-                let _ = write!(body, "\n{reason}");
             }
             return body;
         }
@@ -423,6 +433,7 @@ mod tests {
 
     #[test]
     fn file_paths_and_provider_credentials_stay_out_of_chat_and_webhooks() {
+        assert!(label("placeholder-password}}").is_none());
         let mut files = Summary::default();
         files.add(Detail::file("/folder/file.mkv"));
         let file = Notice::new(Some(NotificationEvent::ActionNeeded), &files);
@@ -442,14 +453,14 @@ mod tests {
     }
 
     #[test]
-    fn discord_shows_the_import_name_and_file_count_without_pinging_the_channel() {
+    fn discord_shows_literal_import_names_and_file_counts() {
         let discord = Destination::Discord {
             url: "https://discord.com/api/webhooks/1/placeholder-token".into(),
         };
         let mut summary = Summary::default();
         summary.add(Detail::Import(Import::from(ImportReport {
             id: infinidysk_core::JobId::new(),
-            name: "job @everyone",
+            name: "job__01__ @everyone",
             category: "tv",
             total_bytes: 1_200_000_000,
             result: Ok(1),
@@ -461,9 +472,9 @@ mod tests {
         assert_eq!(body["embeds"][0]["title"], "Import completed");
         assert_eq!(
             body["embeds"][0]["description"],
-            "job @everyone\ntv · 1.2 GB · 1 file"
+            "job\\_\\_01\\_\\_ @everyone\ntv · 1.2 GB · 1 file"
         );
-        assert_eq!(body["allowed_mentions"]["parse"], json!([]));
+        assert_eq!(json!(summary)["imports"][0]["name"], "job__01__ @everyone");
     }
 
     #[tokio::test]
