@@ -16,6 +16,7 @@ use axum::{Form, Json};
 use infinidysk_core::{JobId, name::fold};
 use infinidysk_db::{HistoryEntry, HistoryQuery, JobStatus, QueueEntry, now_ms};
 use infinidysk_queue::import::Snapshot;
+use infinidysk_queue::service::SubmissionName;
 use infinidysk_queue::{Queue, Submission, service};
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
@@ -488,15 +489,22 @@ async fn add_url(state: &Sab, ctx: &Ctx, p: &Params, unread_client: bool) -> Res
     // An explicit `nzbname` wins; then the first name the response suggests that is
     // valid. An invalid suggestion is skipped, never an error. SABnzbd falls back to the
     // URL's file name; we name the job by time instead (see `fetch::names`).
-    let file_name = given
+    let (file_name, source) = given
+        .map(|name| (name, SubmissionName::Original))
         .or_else(|| {
-            let names = fetched.as_ref().ok().map(|f| f.names.as_slice());
-            names
-                .unwrap_or_default()
+            let fetched = fetched.as_ref().ok()?;
+            fetched
+                .names
                 .iter()
                 .find_map(|name| nzb_file_name(name).ok())
+                .map(|name| (name, fetched.name_source))
         })
-        .unwrap_or_else(|| format!("Unnamed NZB {}.nzb", now_ms()));
+        .unwrap_or_else(|| {
+            (
+                format!("Unnamed NZB {}.nzb", now_ms()),
+                SubmissionName::Unverified,
+            )
+        });
     let job = Submission {
         file_name: &file_name,
         category: &category,
@@ -508,10 +516,10 @@ async fn add_url(state: &Sab, ctx: &Ctx, p: &Params, unread_client: bool) -> Res
         Ok(fetched) => {
             state
                 .queue
-                .enqueue_with_unread_consent(&job, fetched.body, unread_client)
+                .enqueue_with_unread_consent(&job, fetched.body, unread_client, source)
                 .await
         }
-        Err(reason) => state.queue.refuse(&job, 0, reason).await,
+        Err(reason) => state.queue.refuse(&job, 0, reason, source).await,
     };
     drop(writing);
     let id = match queued {
