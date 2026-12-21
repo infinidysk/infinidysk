@@ -195,7 +195,8 @@ pub(super) async fn layout(
     let gap = gap && !repeated;
     let unordered = repeated || gap || conflict;
     if first.pending.is_some() && repairs.is_empty() {
-        let (sizes, can_crop) = numbered::measure(job, &name, &ids, &first, None).await?;
+        let (sizes, can_crop) =
+            numbered::measure(job, &name, &ids, &first, None, proof.as_ref()).await?;
         return Ok(Volume {
             can_crop,
             ..volume(name, sizes, true, proof)
@@ -391,8 +392,15 @@ pub(super) async fn layout(
                                 Err(e) => return Err(e),
                             }
                         } else {
-                            let (sizes, can_crop) =
-                                numbered::measure(job, &name, &ids, &first, Some(p)).await?;
+                            let (sizes, can_crop) = numbered::measure(
+                                job,
+                                &name,
+                                &ids,
+                                &first,
+                                Some(p),
+                                proof.as_ref(),
+                            )
+                            .await?;
                             return Ok(Volume {
                                 can_crop,
                                 ..volume(name, sizes, true, proof)
@@ -784,6 +792,11 @@ async fn positions(
         };
         let expected = slot(i)
             .filter(|_| proof.is_some_and(|p| width.is_none_or(|w| w == u64::from(p.slice_size))));
+        // Whether a copy carries the run's numbering for this entry.
+        let run = |part: Option<u32>, total: Option<u32>| {
+            part.is_none_or(|p| p as usize == i + skip + 1)
+                && total.is_none_or(|n| n as usize == count)
+        };
         let (offset, data, f, part, total) = match sample {
             // Matching ends cannot prove the interior widths. Measure
             // parts that do not cover one slice at their ordered offset.
@@ -798,7 +811,7 @@ async fn positions(
                             .and_then(|proof| p.slot(proof))
                             .is_none_or(|slot| slot.offset != end)) =>
             {
-                let e = Expect::at(end).measuring(i + skip, count, size, false);
+                let e = Expect::at(end).measuring(i + skip, count, size, false, proof);
                 let alternate = if let Some(slot) = expected.filter(|slot| slot.offset == end) {
                     super::articles::alternate(job, &ids[i], p.provider, slot).await?
                 } else {
@@ -810,7 +823,11 @@ async fn positions(
                     Sample::Numbered(p) => {
                         numbered = true;
                         can_crop &= p.total.is_some();
-                        (end, p.data, p.file_size, Some(p.part), p.total)
+                        // A proven slice keeps its place under the slice numbering.
+                        let own =
+                            run(Some(p.part), p.total) || !e.is_some_and(|e| e.measures_slice(&p));
+                        let (part, total) = (own.then_some(p.part), p.total.filter(|_| own));
+                        (end, p.data, p.file_size, part, total)
                     }
                 }
             }
@@ -828,17 +845,19 @@ async fn positions(
                     }
                     Sample::Placed(b) => b,
                 };
-                (b.offset, b.data, b.file_size, b.part, b.total)
+                // So does one placed directly, or posted with its range.
+                let own = run(b.part, b.total)
+                    || !Expect::at(end)
+                        .measuring(i + skip, count, size, false, proof)
+                        .is_some_and(|e| e.measures_slice_body(&b));
+                let (part, total) = (b.part.filter(|_| own), b.total.filter(|_| own));
+                (b.offset, b.data, b.file_size, part, total)
             }
         };
         let len = data.len() as u64;
         let w = *width.get_or_insert(len);
         can_crop &= len == w || (i + skip + 1 == count && len <= w);
-        ordered &= offset == end
-            && len != 0
-            && *size.get_or_insert(f) == f
-            && part.is_none_or(|p| p as usize == i + skip + 1)
-            && total.is_none_or(|n| n as usize == count);
+        ordered &= offset == end && len != 0 && *size.get_or_insert(f) == f && run(part, total);
         end = end.checked_add(len).ok_or(Error::Unresolved)?;
         if numbered && !ordered {
             return Err(Error::Unresolved);

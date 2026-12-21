@@ -59,6 +59,9 @@ pub(crate) enum Rule {
         count: u32,
         file_size: Option<u64>,
         early_tail: bool,
+        /// The whole PAR2 slice where a copy must start: its start, the
+        /// file size and the check.
+        slice: Option<(u64, u64, SliceCheck)>,
     },
     Header,
     Compatibility,
@@ -130,24 +133,81 @@ impl Expect {
     }
     /// During measurement, check the numbering on every alternate before
     /// accepting discovery bytes. The tail can precede the interior reads.
+    /// A copy that is a whole PAR2 slice where it must start must match it.
     pub fn measuring(
         self,
         index: usize,
         count: usize,
         file_size: Option<u64>,
         early_tail: bool,
+        proof: Option<&Par2Proof>,
     ) -> Option<Self> {
         let part = u32::try_from(index).ok()?.checked_add(1)?;
         let count = u32::try_from(count).ok()?;
+        let slice = proof
+            .filter(|p| file_size.is_none_or(|f| f == p.file_length))
+            .and_then(|p| {
+                // A tail measured early can only be whole at the last slice.
+                let width = u64::from(p.slice_size);
+                let at = if early_tail {
+                    p.file_length.checked_sub(1)?.checked_div(width)? * width
+                } else {
+                    self.offset
+                };
+                match Self::at(at).slice(p)?.rule {
+                    Rule::Slice { file_size, check } => Some((at, file_size, check)),
+                    _ => None,
+                }
+            });
         Some(Self {
             rule: Rule::Measure {
                 part,
                 count,
                 file_size,
                 early_tail,
+                slice,
             },
             ..self
         })
+    }
+
+    /// The PAR2 slice a measured copy holds whole at its start.
+    fn staged(self, len: u64, file: u64) -> Option<Self> {
+        let Rule::Measure {
+            slice: Some((at, file_size, check)),
+            ..
+        } = self.rule
+        else {
+            return None;
+        };
+        if file != file_size || len != u64::from(check.size).min(file_size - at) {
+            return None;
+        }
+        Some(Self {
+            rule: Rule::Slice { file_size, check },
+            ..Self::exact(at, u32::try_from(len).ok()?)
+        })
+    }
+
+    /// Whether a measured copy is the PAR2 slice at its start, numbered
+    /// along the slices instead of the run.
+    pub fn measures_slice(self, b: &Numbered) -> bool {
+        self.staged(b.data.len() as u64, b.file_size)
+            .is_some_and(|slice| b.fits(slice))
+    }
+
+    /// [`Self::measures_slice`] for a placed copy: proven by the check it was
+    /// placed with, or by its bytes when its range was posted.
+    pub fn measures_slice_body(self, b: &Body) -> bool {
+        self.staged(b.data.len() as u64, b.file_size)
+            .is_some_and(|slice| {
+                slice.admits_body(b)
+                    && slice.slice_number(b.part, b.total, b.file_size)
+                    && slice.check().is_some_and(|check| match b.inferred {
+                        Some(inferred) => inferred.check == Some(check),
+                        None => check.matches(&b.data),
+                    })
+            })
     }
 
     fn measured(
@@ -163,6 +223,7 @@ impl Expect {
             count,
             file_size,
             early_tail,
+            ..
         } = self.rule
         else {
             return true;
@@ -205,12 +266,19 @@ impl Expect {
     }
 
     pub fn measures_numbered(self, b: &Numbered) -> bool {
+        // Check the bytes once: a staged slice must hold, and then
+        // [`Self::measures_slice`] only depends on its numbering.
+        let by_slice = match self.staged(b.data.len() as u64, b.file_size) {
+            Some(slice) if !b.holds(slice) => return false,
+            Some(slice) => slice.slice_number(Some(b.part), b.total, b.file_size),
+            None => false,
+        };
         self.measured(
             None,
             b.data.len() as u64,
             b.file_size,
-            Some(b.part),
-            b.total,
+            (!by_slice).then_some(b.part),
+            b.total.filter(|_| !by_slice),
         )
     }
 
@@ -491,7 +559,7 @@ impl Expect {
                     uniform: ua,
                     file_size: sa,
                     check: ca,
-                    by_slice: za,
+                    ..
                 },
                 Rule::Run {
                     index: b,
@@ -501,9 +569,18 @@ impl Expect {
                     uniform: ub,
                     file_size: sb,
                     check: cb,
-                    by_slice: zb,
+                    ..
                 },
             ) => {
+                // Both owners must take the checked slice before either
+                // numbering is shared, whichever pins first.
+                let checked = sa
+                    .zip(ca)
+                    .or_else(|| sb.zip(cb))
+                    .filter(|&(file_size, check)| {
+                        self.accepts_slice(file_size, check)
+                            && other.accepts_slice(file_size, check)
+                    });
                 let run = || {
                     let index = a.max(b);
                     let left = na.checked_sub(a)?;
@@ -528,16 +605,12 @@ impl Expect {
                         uniform: ua || ub || (a, na, ea, fa) != (b, nb, eb, fb),
                         file_size,
                         check: ca.or(cb),
-                        by_slice: za && zb,
+                        by_slice: checked.is_some(),
                     })
                 };
                 // Runs that split the file differently can still both take the
                 // exact checked slice, as each does with an aligned owner.
-                let slice = || {
-                    let (file_size, check) = sa.zip(ca).or_else(|| sb.zip(cb))?;
-                    (self.accepts_slice(file_size, check) && other.accepts_slice(file_size, check))
-                        .then_some(Rule::Slice { file_size, check })
-                };
+                let slice = || checked.map(|(file_size, check)| Rule::Slice { file_size, check });
                 run().or_else(slice)?
             }
             _ => return None,
@@ -594,15 +667,8 @@ impl Numbered {
         {
             return false;
         }
-        if let Some(check) = e.check() {
-            // PAR2 pads the last slice, so its checksums do not prove the length.
-            let width = u64::from(check.size);
-            if len != width.min(f - start)
-                || (len == width && self.crc != check.crc32)
-                || !check.matches(&self.data)
-            {
-                return false;
-            }
+        if !self.holds(e) {
+            return false;
         }
         if e.slice_number(Some(self.part), self.total, f) {
             return true;
@@ -649,6 +715,18 @@ impl Numbered {
             }
             _ => false,
         }
+    }
+
+    /// Whether the copy is exactly the slice the expectation checks, if any.
+    fn holds(&self, e: Expect) -> bool {
+        e.check().is_none_or(|check| {
+            // PAR2 pads the last slice, so its checksums do not prove the length.
+            let len = self.data.len() as u64;
+            let width = u64::from(check.size);
+            len == width.min(self.file_size.saturating_sub(e.offset))
+                && (len != width || self.crc == check.crc32)
+                && check.matches(&self.data)
+        })
     }
 
     fn accepted(&self) {
@@ -828,6 +906,23 @@ mod tests {
         assert_eq!(place(aligned, 3, Some(4), 27, &good), checked);
         assert_eq!(place(aligned, 3, Some(4), 27, &bad), None);
         assert_eq!(place(aligned, 4, Some(5), 27, &good), None);
+        // An owner of the far end without the proof takes the checked slice
+        // too, so the slice numbering stays, whichever pins first.
+        let tail_plain = at.numbered(0, 2, 16, 11, None);
+        for shared in [
+            whole.shared_rule(tail_plain),
+            tail_plain.shared_rule(whole),
+            whole
+                .shared_rule(tail_plain)
+                .and_then(|s| s.shared_rule(aligned)),
+            whole
+                .shared_rule(aligned)
+                .and_then(|s| s.shared_rule(tail_plain)),
+        ] {
+            let shared = shared.unwrap();
+            assert_eq!(place(shared, 3, Some(4), 27, &good), checked);
+            assert_eq!(place(shared, 3, Some(4), 27, &bad), None);
+        }
         // Owners proven by different PAR2 sets cannot share a copy.
         let mut other = proof.clone();
         other.slice_md5[2] = [0; 16];
@@ -837,7 +932,13 @@ mod tests {
         let end = Expect::exact(24, 3);
         let last = end.numbered(4, 5, 0, 27, Some(&proof));
         let alone = end.numbered(0, 1, 24, 3, Some(&proof));
-        for shared in [last.shared_rule(alone), alone.shared_rule(last)] {
+        let plain_alone = end.numbered(0, 1, 24, 3, None);
+        for shared in [
+            last.shared_rule(alone),
+            alone.shared_rule(last),
+            last.shared_rule(plain_alone),
+            plain_alone.shared_rule(last),
+        ] {
             let shared = shared.unwrap();
             assert!(shared.check().is_some());
             assert_eq!(place(shared, 4, Some(4), 27, &[4; 3]), checked);

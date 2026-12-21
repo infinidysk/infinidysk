@@ -6093,63 +6093,73 @@ async fn a_verified_slice_with_another_number_fills_an_uneven_file_and_plays() {
         ([PART, PART, PART, PART / 2, PART / 2, 213], 2),
         ([PART, PART / 2, PART / 2, PART, PART, 213], 3),
     ] {
-        let mut parts = split(&sizes);
-        let data = mkv(sizes.iter().sum(), 1);
-        let index = source_index(&data, b"a.mkv", PART as u64, true);
-        let parity = post("index", "index.par2", &index, index.len());
-        let xml = nzb_segments([
-            ("a.mkv", parts.iter().zip(sizes).collect::<Vec<_>>()),
-            ("index.par2", vec![(&parity[0], index.len())]),
-        ]);
-        let id = parts[entry].message_id.clone();
-        let mut backup = [placed(
-            &id,
-            3,
-            5,
-            data.len(),
-            2 * PART,
-            &data[2 * PART..3 * PART],
-        )];
-        omit_ranges(&mut backup);
-        parts[entry].wire = parts[entry - 1].wire.clone();
-        let first = LoopbackServer::start([parts, parity].concat())
-            .await
-            .unwrap();
-        let second = LoopbackServer::start(backup).await.unwrap();
-        // A changed copy whose number fits the run, with its total or none.
-        let mut bytes = data[2 * PART..3 * PART].to_vec();
-        bytes[40] ^= 1;
-        let mut changed = Vec::new();
-        for total in [&b" total=6"[..], b""] {
-            let mut copy = [placed(&id, entry + 1, 6, data.len(), 2 * PART, &bytes)];
-            omit_ranges(&mut copy);
-            let [mut copy] = copy;
-            let at = copy.wire.windows(8).position(|w| w == b" total=6").unwrap();
-            copy.wire.splice(at..at + 8, total.iter().copied());
-            changed.push(LoopbackServer::start([copy]).await.unwrap());
-        }
-        for verify in [false, true] {
-            let queue = queue_on(&[&first, &second]).await;
-            queue.update_rules(|r| r.verify_article_offsets = verify);
-            let history = run(&queue, queue.db(), &xml).await;
-            assert_eq!(
-                history.status,
-                JobStatus::Completed,
-                "{entry} {verify}: {:?}",
-                history.fail_message
-            );
-            let vfs = vfs_over(&[&first, &second], queue.db());
-            let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
-            let mut read = Vec::new();
-            tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut read)
+        // Ranges on every copy, on none, or missing from the wrong one.
+        for omit in [0..0, 0..sizes.len(), entry..entry + 1] {
+            let mut parts = split(&sizes);
+            let data = mkv(sizes.iter().sum(), 1);
+            let index = source_index(&data, b"a.mkv", PART as u64, true);
+            let parity = post("index", "index.par2", &index, index.len());
+            let xml = nzb_segments([
+                ("a.mkv", parts.iter().zip(sizes).collect::<Vec<_>>()),
+                ("index.par2", vec![(&parity[0], index.len())]),
+            ]);
+            let id = parts[entry].message_id.clone();
+            let mut backup = [placed(
+                &id,
+                3,
+                5,
+                data.len(),
+                2 * PART,
+                &data[2 * PART..3 * PART],
+            )];
+            omit_ranges(&mut backup);
+            parts[entry].wire = parts[entry - 1].wire.clone();
+            omit_ranges(&mut parts[omit]);
+            let first = LoopbackServer::start([parts, parity].concat())
                 .await
-                .unwrap_or_else(|e| panic!("{entry} {verify}: {e}"));
-            assert!(read == data, "{entry} {verify}");
-            for bad in &changed {
-                let vfs = vfs_over(&[&first, bad], queue.db());
+                .unwrap();
+            let second = LoopbackServer::start(backup).await.unwrap();
+            // A changed copy whose number fits the run, with its total or none.
+            let mut bytes = data[2 * PART..3 * PART].to_vec();
+            bytes[40] ^= 1;
+            let mut changed = Vec::new();
+            for total in [&b" total=6"[..], b""] {
+                let mut copy = [placed(&id, entry + 1, 6, data.len(), 2 * PART, &bytes)];
+                omit_ranges(&mut copy);
+                let [mut copy] = copy;
+                let at = copy.wire.windows(8).position(|w| w == b" total=6").unwrap();
+                copy.wire.splice(at..at + 8, total.iter().copied());
+                changed.push(LoopbackServer::start([copy]).await.unwrap());
+            }
+            for verify in [false, true] {
+                let queue = queue_on(&[&first, &second]).await;
+                queue.update_rules(|r| r.verify_article_offsets = verify);
+                let history = run(&queue, queue.db(), &xml).await;
+                assert_eq!(
+                    history.status,
+                    JobStatus::Completed,
+                    "{entry} {verify}: {:?}",
+                    history.fail_message
+                );
+                let vfs = vfs_over(&[&first, &second], queue.db());
                 let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
-                let read = tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut Vec::new()).await;
-                assert!(read.is_err(), "{entry} {verify}: served a changed copy");
+                let mut read = Vec::new();
+                tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut read)
+                    .await
+                    .unwrap_or_else(|e| panic!("{entry} {verify}: {e}"));
+                assert!(read == data, "{entry} {verify}");
+                for bad in &changed {
+                    let vfs = vfs_over(&[&first, bad], queue.db());
+                    let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
+                    let read =
+                        tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut Vec::new()).await;
+                    assert!(read.is_err(), "{entry} {verify}: served a changed copy");
+                    // Nor does the import measure the file with it.
+                    let queue = queue_on(&[&first, bad]).await;
+                    queue.update_rules(|r| r.verify_article_offsets = verify);
+                    let history = run(&queue, queue.db(), &xml).await;
+                    assert_eq!(history.status, JobStatus::Failed, "{entry} {verify}");
+                }
             }
         }
     }

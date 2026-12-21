@@ -93,7 +93,7 @@ pub(super) async fn check_headers(
             let skip = if whole { part.provider } else { u16::MAX };
             let expected = if disputed {
                 Expect::at(0)
-                    .measuring(0, n, None, false)
+                    .measuring(0, n, None, false, None)
                     .ok_or(Error::Unresolved)?
             } else {
                 Expect::header()
@@ -224,9 +224,12 @@ pub(super) async fn measure(
     ids: &[String],
     first: &First,
     tail: Option<Box<Numbered>>,
+    proof: Option<&Par2Proof>,
 ) -> Result<(Vec<(String, u64)>, bool), Error> {
     let n = ids.len();
     let f = first.file_size;
+    // A proof for another size describes another file.
+    let proof = proof.filter(|p| p.file_length == f);
     if first.total.is_some_and(|t| t as usize != n) || ids.iter().collect::<HashSet<_>>().len() != n
     {
         return Err(Error::Unresolved);
@@ -253,7 +256,7 @@ pub(super) async fn measure(
             && p.data.len() as u64 == first.len
         {
             let e = Expect::exact(0, u32::try_from(first.len).map_err(|_| Error::Unresolved)?)
-                .numbered(0, n, 0, f, None);
+                .numbered(0, n, 0, f, proof);
             First::keep(
                 job,
                 ids[0].clone(),
@@ -276,7 +279,7 @@ pub(super) async fn measure(
                 job,
                 &ids[n - 1],
                 sample,
-                Expect::at(first.len).measuring(n - 1, n, Some(f), n > 2),
+                Expect::at(first.len).measuring(n - 1, n, Some(f), n > 2, proof),
             )
             .await?,
         )
@@ -303,7 +306,7 @@ pub(super) async fn measure(
             job,
             id,
             sample,
-            Expect::at(end).measuring(i, n, Some(f), false),
+            Expect::at(end).measuring(i, n, Some(f), false, proof),
         )
         .await?;
         can_crop &= !matches!(&sample, Sample::Numbered(p) if p.total.is_none());
@@ -324,7 +327,7 @@ pub(super) async fn measure(
     }
     if let Some(p) = &first.pending {
         let e = Expect::exact(0, u32::try_from(first.len).map_err(|_| Error::Unresolved)?)
-            .numbered(0, n, 0, f, None);
+            .numbered(0, n, 0, f, proof);
         let body = if p.data.len() as u64 == first.len {
             p.clone().place(e).map_err(|_| Error::Unresolved)?
         } else {
@@ -340,7 +343,7 @@ pub(super) async fn measure(
     if let Some(sample) = last {
         let len = sizes[n - 1].1;
         let e = Expect::exact(f - len, u32::try_from(len).map_err(|_| Error::Unresolved)?)
-            .numbered(n - 1, n, 0, f, None);
+            .numbered(n - 1, n, 0, f, proof);
         let body = match sample {
             Sample::Placed(b) => b,
             Sample::Numbered(p) => p.place(e).map_err(|_| Error::Unresolved)?,
