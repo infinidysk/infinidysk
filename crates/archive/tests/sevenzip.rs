@@ -405,17 +405,18 @@ fn encrypted_header_limits_are_not_misreported_as_wrong_password() {
 
 #[test]
 fn a_header_without_a_checksum_is_ambiguous_until_it_parses() {
+    const PASSWORD: &str = "placeholder-header";
     let packed = [0; 16];
     let mut garbage = packed;
     let kdf = Kdf::SevenZip {
         salt: Vec::new(),
         cycles: 0,
     };
-    Cipher::new(&kdf.derive("test").unwrap().key).decrypt(&mut [0; 16], &mut garbage);
+    Cipher::new(&kdf.derive(PASSWORD).unwrap().key).decrypt(&mut [0; 16], &mut garbage);
     // One stored header block that decrypts to `garbage`, with and without its CRC.
     let parse = |crc| {
         let archive = encrypted_encoded_header_archive(&[0x00], &[], &packed, 16, crc);
-        read_encrypted(&archive, 4096, "test")
+        read_encrypted(&archive, 4096, PASSWORD)
     };
     assert_eq!(parse(None), Err(Error::EncryptedHeader));
     // A matching CRC proves the key, so the parse error stands.

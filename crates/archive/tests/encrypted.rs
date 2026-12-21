@@ -7,6 +7,8 @@ use infinidysk_archive::crypt::{Cipher, Encryption};
 use infinidysk_archive::{Error, rar, sevenzip};
 
 const LONG: &str = "correct-horse-battery-staple-0123456789";
+/// Opens none of the fixtures.
+const WRONG_PASSWORD: &str = "placeholder-wrong";
 
 fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(format!(
@@ -104,10 +106,14 @@ fn wrong_passwords_are_caught_where_the_archive_allows() {
         ("aes-5hp.rar", Error::WrongPassword),
         ("aes-4hp.rar", Error::EncryptedHeader),
     ] {
-        assert_eq!(rar_member(&[name], "nope").err(), Some(error), "{name}");
+        assert_eq!(
+            rar_member(&[name], WRONG_PASSWORD).err(),
+            Some(error),
+            "{name}"
+        );
     }
     // RAR4 file data carries no check: the caller has to look at the plaintext.
-    assert_ne!(rar_member(&["aes-4.rar"], "nope").unwrap(), plain());
+    assert_ne!(rar_member(&["aes-4.rar"], WRONG_PASSWORD).unwrap(), plain());
 }
 
 #[test]
@@ -161,7 +167,10 @@ fn sevenzip_members_decrypt_in_place() {
         assert_eq!(out, plain());
     }
     let mut headers = fixture("aes-7he.7z");
-    assert_eq!(read7(&headers, "nope").err(), Some(Error::EncryptedHeader));
+    assert_eq!(
+        read7(&headers, WRONG_PASSWORD).err(),
+        Some(Error::EncryptedHeader)
+    );
     // The packed header follows the start header and the padded member.
     headers[9040] ^= 1;
     assert_eq!(read7(&headers, "test").err(), Some(Error::EncryptedHeader));
