@@ -311,6 +311,7 @@ enum HeaderFailure {
 #[derive(Clone)]
 struct First {
     provider: Option<u16>,
+    slice: Option<infinidysk_nntp::SliceCheck>,
     pending: Option<Box<infinidysk_nntp::Numbered>>,
     offset: u64,
     file_size: u64,
@@ -344,6 +345,7 @@ impl First {
         );
         Self {
             provider: body.provider,
+            slice: body.inferred.and_then(|i| i.check),
             pending: None,
             offset: body.offset,
             file_size: body.file_size,
@@ -875,6 +877,7 @@ async fn plan(
                     }
                     Some(First {
                         provider: Some(part.provider),
+                        slice: None,
                         offset: 0,
                         file_size: part.file_size,
                         total: part.total,
@@ -1154,6 +1157,8 @@ async fn plan(
             .as_ref()
             .and_then(|p| repairs.remove(&(p.set_id?, p.file_id, p.file_length)))
             .unwrap_or_default();
+        let proof = proof.or_else(|| numbered::short_listing(input, &par2));
+        let provisional = input.proof.is_none() && proof.is_some();
         let recovered = recovered.remove(&i);
         let failure = failures[i].take();
         async move {
@@ -1168,10 +1173,16 @@ async fn plan(
                 }
                 return Err(missing(&name));
             };
-            layout(
+            let mut volume = layout(
                 &job, name, ids, &pairs, first, proof, gap, conflict, archive, &repairs,
             )
-            .await
+            .await?;
+            if provisional {
+                // The first slice only helped locate a possible omission.
+                // Only a matched source can supply a persistent proof.
+                volume.parts[0].proof = None;
+            }
+            Ok(volume)
         }
     }))
     .await;

@@ -1763,6 +1763,7 @@ async fn observe(
     let mut prefix = Vec::new();
     let mut verifier = None;
     let mut intact = true;
+    let mut numbered_slices = true;
     let mut length_checked = false;
     let mut offset = 0;
     let mut at = 0;
@@ -1827,6 +1828,9 @@ async fn observe(
                         }
                         return Err(error);
                     }
+                    numbered_slices &= body.inferred.is_some_and(|e| e.check.is_some())
+                        && body.total.is_none()
+                        && body.data.len() == size;
                     identity.feed(&body, budget)?;
                     if body.offset != offset {
                         intact = false;
@@ -1934,7 +1938,22 @@ async fn observe(
     let verified = verifier
         .is_some_and(|verifier| intact && verifier.finish(|| budget.cancel.is_cancelled()).is_ok());
     budget.check()?;
-    let articles = match slots.finish(sources[source].length) {
+    // A missing last entry leaves no gap in the NZB numbering. Restore
+    // exactly one trailing range only after identifying the source and
+    // checking every preceding numbered article against its own slice.
+    let length = sources[source].length;
+    let n = slots.len();
+    if intact
+        && numbered_slices
+        && n > 0
+        && checked.len() == n + 1
+        && checked[..n].iter().all(|&ok| ok)
+        && (1..=size as u64).contains(&length.saturating_sub(offset))
+    {
+        slots.grow(n + 1, budget)?;
+        slots.remember(n, offset..length)?;
+    }
+    let articles = match slots.finish(length) {
         Ok(articles) => articles,
         Err(error) => {
             // Identity is settled even when the first article was unavailable. No body

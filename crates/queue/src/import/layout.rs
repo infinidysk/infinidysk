@@ -60,9 +60,19 @@ async fn check_pair(
     let (left, right) = tokio::try_join!(discover(job, &ids[i]), discover(job, &ids[j]))?;
     // A short or long numbered part can move the start of the other
     // probe. Establish both starts before applying any slice checks.
-    if [&left, &right].into_iter().any(|probe| {
-        matches!(probe, Some(Sample::Numbered(p)) if proof.is_none() || p.data.len() as u64 != part)
-    }) {
+    let probes = [(i, &left), (j, &right)];
+    if probes
+        .iter()
+        .any(|(_, p)| matches!(p, Some(Sample::Numbered(_))))
+        && (proof.is_none()
+            || probes.into_iter().any(|(index, p)| match p {
+                Some(Sample::Numbered(p)) => p.data.len() as u64 != part,
+                Some(Sample::Placed(b)) => {
+                    b.offset != index as u64 * part || b.data.len() as u64 != part
+                }
+                None => false,
+            }))
+    {
         return Ok(None);
     }
     let read = |index: usize, sample| {
@@ -326,28 +336,47 @@ pub(super) async fn layout(
                 {
                     Some(Sample::Placed(b)) => Some(b),
                     Some(Sample::Numbered(p)) => {
-                        if let Some(proof) = proof.as_ref().filter(|proof| {
-                            // Without a posted total the last article can
-                            // look like a nonfinal slice of another split.
-                            aligned.is_some()
-                                || p.slot(proof).is_some_and(|slot| {
-                                    unordered
-                                        || u64::from(p.part) != n
-                                        || p.total.is_some()
-                                        || slot.offset + p.data.len() as u64 == proof.file_length
-                                })
-                        }) {
-                            let expected =
-                                aligned.and_then(|p| Expect::at(part * (n - 1)).slice(p));
-                            let body =
-                                numbered::resolve(job, &ids[tail], p, proof, expected).await?;
+                        let expected = aligned.and_then(|p| Expect::at(part * (n - 1)).slice(p));
+                        let slot = proof.as_ref().and_then(|proof| p.slot(proof));
+                        let ordered = !unordered
+                            && u64::from(p.part) == n
+                            && p.total.is_none_or(|count| u64::from(count) == n)
+                            && p.file_size == total;
+                        // The apparent tail may be an interior slice of a
+                        // short listing or the end of a different split.
+                        // Check its start against the preceding lengths.
+                        let ambiguous = ordered
+                            && p.total.is_none()
+                            && slot.is_some_and(|e| e.offset + p.data.len() as u64 != total);
+                        let uneven = ordered && expected.is_some() && slot.is_none();
+                        let body = if ambiguous {
+                            None
+                        } else if let Some(source) = proof
+                            .as_ref()
+                            .filter(|_| expected.is_some() || slot.is_some())
+                        {
+                            match numbered::resolve(job, &ids[tail], p, source, expected).await {
+                                Ok(body) => Some(body),
+                                Err(Error::Unresolved) if uneven => None,
+                                Err(e) => return Err(e),
+                            }
+                        } else {
+                            let (sizes, can_crop) =
+                                numbered::measure(job, &name, &ids, &first, Some(p)).await?;
+                            return Ok(Volume {
+                                can_crop,
+                                ..volume(name, sizes, true, proof)
+                            });
+                        };
+                        if let Some(body) = body {
                             if !job.inspected() {
                                 job.client.remember_verified(&ids[tail], &body);
                             }
                             Some(body)
                         } else {
                             let (sizes, can_crop) =
-                                numbered::measure(job, &name, &ids, &first, Some(p)).await?;
+                                measure(job, &name, &ids, complete, false, &[], proof.as_ref())
+                                    .await?;
                             return Ok(Volume {
                                 can_crop,
                                 ..volume(name, sizes, true, proof)
@@ -369,12 +398,7 @@ pub(super) async fn layout(
                     if !job.inspected() && !ids[tail].is_empty() {
                         job.bodies().unavailable_tails.insert(ids[tail].clone());
                     }
-                    trusted = aligned.is_some()
-                        && job
-                            .bodies()
-                            .entries
-                            .get(&ids[0])
-                            .is_some_and(|b| b.inferred.is_some());
+                    trusted = aligned.is_some() && first.slice.is_some();
                     fit(ids, last, true).await?
                 }
                 (_, Some(b))

@@ -38,8 +38,7 @@ pub(super) async fn check_headers(
             repaired |= committed && (head.len < super::HEAD as u64 || f.hash_16k == prefix.1);
             // An omission can understate the file size. For a first
             // article shorter than 16,384 bytes, compare its complete slice.
-            let gap = file.gap
-                && f.slices.len() > n
+            let gap = f.slices.len() > n
                 && f.length == head.file_size
                 && head.len == *size
                 && part.total.is_none_or(|t| t as usize == f.slices.len());
@@ -59,10 +58,10 @@ pub(super) async fn check_headers(
                 .filter(|_| {
                     // One matching boundary cannot identify the split of an
                     // uneven file. A repair can account for missing entries.
-                    gap || f.slices.len() == n
+                    f.slices.len() == n
                         || (head.len == *size
                             && (committed
-                                || part.total.is_some_and(|t| t as usize == f.slices.len())))
+                                || part.total.is_none_or(|t| t as usize == f.slices.len())))
                 })
                 .and_then(|_| Expect::at(0).source(f, usize::try_from(*size).ok()?));
             options
@@ -127,6 +126,33 @@ pub(super) async fn check_headers(
         }
     }
     Ok(())
+}
+
+/// An omitted tail can put the listing below the size filter or leave
+/// less than a full prefix. Use a unique verified first slice to check
+/// the other positions, without assigning the source name or identity.
+pub(super) fn short_listing(input: &super::Input, par2: &Par2) -> Option<Par2Proof> {
+    let first = input.first.as_ref()?;
+    let check = first.slice?;
+    if first.len.checked_mul(input.ids.len() as u64)? >= first.file_size {
+        return None;
+    }
+    let mut candidates = par2.files.iter().filter(|(set, size, f)| {
+        set.is_some()
+            && f.length == first.file_size
+            && *size == first.len
+            && f.slices.len() == input.ids.len() + 1
+            && usize::try_from(*size)
+                .ok()
+                .and_then(|w| Expect::at(0).source(f, w))
+                .and_then(Expect::check)
+                == Some(check)
+    });
+    let (set, size, file) = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    super::proof(*set, *size, file)
 }
 
 /// Discover the actual slot even on a reordered post. If it needs a proof,
