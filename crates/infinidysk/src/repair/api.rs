@@ -14,6 +14,7 @@ use infinidysk_db::{
     repair::Owner,
     repair_jobs::{DAMAGED, EXHAUSTED, Job},
 };
+use infinidysk_queue::repair::{Phase, PhaseProgress};
 use infinidysk_vfs::Vfs;
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -22,6 +23,50 @@ use uuid::Uuid;
 use crate::admin::{Admin, ApiError, Fail};
 use coverage::{BucketStorage, RepairCoverage};
 
+/// What a step of a running repair counts.
+#[derive(Clone, Copy, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Par2ProgressUnit {
+    /// Files the NZB lists that were examined as candidates. Not verified sources: the
+    /// list also holds parity and unprotected files.
+    PostedFiles,
+    /// Slices of the protected files checked, good or damaged.
+    Slices,
+    /// Independent recovery rows accepted, of those the damaged slices need.
+    RecoveryRows,
+    /// Intact slices fed to the solver.
+    InputSlices,
+    /// Protected files whose complete hash matched.
+    VerifiedFiles,
+}
+
+/// How far the current step of a running repair got. It covers this step of the current
+/// PAR2 set only, never the whole job.
+#[derive(Serialize, ToSchema)]
+pub struct Par2Progress {
+    unit: Par2ProgressUnit,
+    completed: usize,
+    /// Always above zero.
+    total: usize,
+}
+
+impl Par2Progress {
+    /// `None` when the step has nothing to count.
+    fn of(step: &PhaseProgress) -> Option<Self> {
+        (step.total() > 0).then(|| Self {
+            unit: match step.phase() {
+                Phase::Sources => Par2ProgressUnit::PostedFiles,
+                Phase::Slices => Par2ProgressUnit::Slices,
+                Phase::Recovery => Par2ProgressUnit::RecoveryRows,
+                Phase::Reconstruction => Par2ProgressUnit::InputSlices,
+                Phase::Verification => Par2ProgressUnit::VerifiedFiles,
+            },
+            completed: step.completed(),
+            total: step.total(),
+        })
+    }
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct Par2Job {
     id: Uuid,
@@ -29,6 +74,8 @@ pub struct Par2Job {
     /// The current step of a running attempt, in English. Null when the job is not running
     /// or its step is unknown.
     phase: Option<&'static str>,
+    /// Counts of the step in `phase`. Null when the step has no known count.
+    progress: Option<Par2Progress>,
     /// The saved result or deferral, in English. While the job runs, it is from an earlier
     /// attempt, unless `refresh_pending` is set.
     reason: String,
@@ -67,6 +114,7 @@ impl From<Job> for Par2Job {
                 _ => "failed",
             },
             phase: None,
+            progress: None,
             reason: job.reason,
             refresh_pending: false,
             attempts: job.attempts,
@@ -98,10 +146,13 @@ const WAITING: &str = "Waiting for the FUSE mount to refresh.";
 // An uncertain commit also needs invalidation. Preserve its error and never
 // describe a failed attempt as a saved repair.
 pub(super) fn job_status(repairs: &super::Repairs, vfs: &Vfs, job: Job) -> Par2Job {
-    let phase = repairs.live_phase(&job);
+    let live = repairs.live_phase(&job);
     let nzb = job.nzb_blob;
     let mut view = Par2Job::from(job);
-    view.phase = phase;
+    if let Some(live) = live {
+        view.phase = Some(live.label);
+        view.progress = live.step.as_deref().and_then(Par2Progress::of);
+    }
     if !view.verify_only && nzb.is_some_and(|id| vfs.repair_refresh_pending(BlobId(id))) {
         view.refresh_pending = true;
         if matches!(view.state, "verified" | "repaired") {

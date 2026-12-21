@@ -130,6 +130,28 @@
       await setFile({ repair: { ...job, state: "deferred", phase: "Discovering PAR2 files", reason: saved } });
       check(english(saved).length === 1 && !status().includes("Previous attempt"), "A deferred job shows its reason as current");
       check(!status().includes("Discovering PAR2 files"), "Only a running job shows a phase");
+      const step = (phase, unit, completed, total) => ({ phase, progress: { unit, completed, total } });
+      for (const [change, label] of [
+        [step("Checking source files", "posted_files", 0, 4), "0 of 4 posted files examined"],
+        [step("Checking source slices", "slices", 12, 27), "12 of 27 slices checked"],
+        [step("Selecting PAR2 recovery rows", "recovery_rows", 1, 1), "1 of 1 independent recovery row selected"],
+        [step("Reconstructing damaged slices", "input_slices", 1300, 2600), "1,300 of 2,600 intact slices used"],
+        [step("Verifying complete files", "verified_files", 1, 2), "1 of 2 files verified"],
+      ]) {
+        await setFile({ repair: { ...job, ...change } });
+        check(status().includes(label), `File details count the current step: ${label}`);
+        check(english(change.phase).length === 1, "The phase stays apart from its count");
+      }
+      for (const [change, reason] of [
+        [step("Checking source slices", "future_unit", 12, 27), "an unknown unit"],
+        [step("Checking source slices", "slices", 0, 0), "a zero total"],
+        [step("Checking source slices", "slices", 28, 27), "a count over its total"],
+        [{ ...step("Checking source slices", "slices", 12, 27), state: "deferred" }, "a job that is not running"],
+      ]) {
+        await setFile({ repair: { ...job, ...change } });
+        check(!/\d of \d/.test(status()), `Show no step count for ${reason}`);
+      }
+      await setFile({ repair: { ...job, state: "deferred", reason: saved } });
       fileView = { enabled: true, repair: { ...job, state: "cancelled" }, verification: null };
       await act(async () => button("Cancel").click());
       await expectRequest("DELETE /api/v1/files/file/par2", "Cancel stops this file's repair");
@@ -204,8 +226,21 @@
         });
       await updateJob({ transferred_bytes: 8000, completed_requests: 43 });
       check(announced() === "", "Counters alone are not announced");
-      await updateJob({ phase: "Saving repaired articles" });
-      check(announced().includes("Saving repaired articles"), "A new phase is announced");
+      await updateJob(step("Reconstructing damaged slices", "input_slices", 0, 26));
+      check(text().includes("0 of 26 intact slices used"), "Health counts the current step from zero");
+      const entered = announced();
+      check(entered.includes("Reconstructing damaged slices"), "A counted phase is announced");
+      check(!entered.includes("0 of 26"), "The announcement leaves the count out");
+      await updateJob({ progress: { unit: "input_slices", completed: 13, total: 26 } });
+      check(text().includes("13 of 26 intact slices used"), "Health shows the partial count");
+      check(announced() === entered, "A step count alone is not announced");
+      check(
+        document.querySelectorAll('progress[aria-label="Current job"][value]').length === 1,
+        "The repair bar stays indeterminate while its step has a count",
+      );
+      await updateJob({ phase: "Staging repaired articles", progress: null });
+      check(!text().includes("intact slices used"), "The next step without a count clears the old one");
+      check(announced().includes("Staging repaired articles"), "A new phase is announced");
       check(
         announced().includes("Previous attempt · repair storage was interrupted"),
         "The announcement keeps the previous attempt apart from the phase",

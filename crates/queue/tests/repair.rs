@@ -6,7 +6,7 @@ use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, T
 use infinidysk_par2::Reader;
 use infinidysk_queue::{
     nzb,
-    repair::{Damage, Error, Limits, Phase, resolve},
+    repair::{Damage, Error, Limits, Phase, PhaseProgress, resolve},
 };
 use infinidysk_testkit::{Article, LoopbackServer, post};
 use tokio_util::sync::CancellationToken;
@@ -43,16 +43,28 @@ fn document_xml(files: &[(&str, &[Article])]) -> String {
 }
 
 /// A context that records the phases of one execution, which has at most five.
-fn recorded() -> (infinidysk_queue::repair::Context, mpsc::Receiver<Phase>) {
+fn recorded() -> (
+    infinidysk_queue::repair::Context,
+    mpsc::Receiver<Arc<PhaseProgress>>,
+) {
     let (sender, phases) = mpsc::sync_channel(5);
-    let progress = infinidysk_queue::repair::Progress::with_observer(move |phase| {
-        sender.try_send(phase).expect("each phase starts once");
+    let progress = infinidysk_queue::repair::Progress::with_observer(move |step| {
+        assert_eq!(step.completed(), 0, "a phase starts with nothing completed");
+        sender.try_send(step).expect("each phase starts once");
     });
     let context = infinidysk_queue::repair::Context {
         progress: Some(Arc::new(progress)),
         ..infinidysk_queue::repair::Context::default()
     };
     (context, phases)
+}
+
+/// Each entered phase in order, with its final completed count and total.
+fn counts(phases: &mpsc::Receiver<Arc<PhaseProgress>>) -> Vec<(Phase, usize, usize)> {
+    phases
+        .try_iter()
+        .map(|step| (step.phase(), step.completed(), step.total()))
+        .collect()
 }
 
 struct Cleanup(std::path::PathBuf);
@@ -167,7 +179,7 @@ async fn healthy_verification_reads_each_posted_article_once() {
         expected,
         "layout discovery, slice checks and file hashing must share the same bytes"
     );
-    assert_eq!(phases.try_iter().collect::<Vec<_>>(), [Phase::Sources]);
+    assert_eq!(counts(&phases), [(Phase::Sources, 2, 2)]);
 }
 
 #[tokio::test]
@@ -456,13 +468,13 @@ async fn recovery_rows_read_during_discovery_repair_after_the_volume_disappears(
         .expect("the missing article is rebuilt");
     assert_eq!(bytes, &original[1024..2048]);
     assert_eq!(
-        phases.try_iter().collect::<Vec<_>>(),
+        counts(&phases),
         [
-            Phase::Sources,
-            Phase::Slices,
-            Phase::Recovery,
-            Phase::Reconstruction,
-            Phase::Verification,
+            (Phase::Sources, 4, 4),
+            (Phase::Slices, 27, 27),
+            (Phase::Recovery, 1, 1),
+            (Phase::Reconstruction, 26, 26),
+            (Phase::Verification, 2, 2),
         ]
     );
 }
@@ -4981,8 +4993,12 @@ async fn a_repost_cannot_cover_conflicting_bytes_or_insufficient_parity() {
                 "{error:?}"
             );
             assert_eq!(
-                phases.try_iter().collect::<Vec<_>>(),
-                [Phase::Sources, Phase::Slices, Phase::Recovery],
+                counts(&phases),
+                [
+                    (Phase::Sources, 2, 2),
+                    (Phase::Slices, 27, 27),
+                    (Phase::Recovery, 3, 6),
+                ],
                 "too few rows never start a reconstruction"
             );
         }

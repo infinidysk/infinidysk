@@ -15,7 +15,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::archive::{self, ArchivedRecovery, Capture, Captured};
 use super::{
-    Budget, Context, Error, Layout, Limits, Phase, VerifiedSource, read_recovery, resolve_budget,
+    Budget, Context, Error, Layout, Limits, Phase, Progress, VerifiedSource, complete,
+    read_recovery, resolve_budget,
 };
 use crate::nzb;
 
@@ -229,14 +230,9 @@ async fn run(
     };
     let parity_files = context.parity.clone();
     let progress = context.progress.clone();
-    let enter = |phase| {
-        if let Some(progress) = &progress {
-            progress.enter(phase);
-        }
-    };
+    let enter = |phase, total| Progress::enter(progress.as_deref(), phase, total);
     // Verification reports every damaged slice; only a repair can stop at the limit.
     let limit = (!verify_only).then_some(MAX_MISSING_SLICES);
-    enter(Phase::Sources);
     let (layouts, mut budget) = resolve_budget(
         client,
         Arc::clone(&nzb),
@@ -284,7 +280,7 @@ async fn run(
             captured,
         });
     }
-    enter(Phase::Slices);
+    let step = enter(Phase::Slices, set.inputs().map_or(0, <[_]>::len));
     let inputs = set.inputs().ok_or(Error::Unavailable("slice checksums"))?;
     let cached_article = usize::try_from(
         layouts
@@ -314,6 +310,7 @@ async fn run(
     let mut damaged = BTreeSet::new();
     let mut cached = None;
     for (index, input) in inputs.iter().enumerate() {
+        complete(step.as_deref(), index);
         let (source, _) = set
             .source(index)
             .ok_or(Error::Unavailable("source slice"))?;
@@ -357,6 +354,7 @@ async fn run(
             }
         }
     }
+    complete(step.as_deref(), inputs.len());
     fetching.ready.clear();
     budget.refund(MAX_DECODED_LEN);
     cached = None;
@@ -461,7 +459,7 @@ async fn run(
     if missing.is_empty() {
         budget.metadata(cached_article)?;
     } else {
-        enter(Phase::Recovery);
+        let step = enter(Phase::Recovery, missing.len());
         // Buffered rows may be fewer than the missing slices, or enough in number but
         // dependent over them; either way read only the remaining needed rows.
         let rank_bytes =
@@ -485,6 +483,7 @@ async fn run(
                 }
             }
         }
+        complete(step.as_deref(), owned_rows.len());
         let mut outage = false;
         if !rank.full()
             && let Some(kept) = &supplement.recovery
@@ -499,6 +498,7 @@ async fn run(
                 &mut budget,
             )
             .await?;
+            complete(step.as_deref(), owned_rows.len());
         }
         if !rank.full() {
             let (extra_rows, extra_bytes) = read_recovery(
@@ -529,6 +529,7 @@ async fn run(
             }
             owned_rows.extend(extra_rows);
             owned_bytes += extra_bytes;
+            complete(step.as_deref(), owned_rows.len());
         }
         if outage && !rank.full() {
             return Err(Error::Archive(
@@ -546,7 +547,8 @@ async fn run(
             budget.available().saturating_add(owned_bytes),
             || cancel.is_cancelled(),
         )?;
-        enter(Phase::Reconstruction);
+        let step = enter(Phase::Reconstruction, inputs.len() - missing.len());
+        let mut fed = 0;
         let solver_overhead = solver.workspace_bytes().saturating_sub(owned_bytes);
         budget.metadata(solver_overhead)?;
         let (width, fetch_reserved) = budget.admit_reads(client, 0)?;
@@ -575,6 +577,8 @@ async fn run(
                         error.into()
                     }
                 })?;
+            fed += 1;
+            complete(step.as_deref(), fed);
         }
         fetching.ready.clear();
         fetching.width = 1;
@@ -584,7 +588,7 @@ async fn run(
         recovered = finished.into();
         recovered_bytes = owned_bytes;
     }
-    enter(Phase::Verification);
+    let step = enter(Phase::Verification, set.sources().len());
     let pass4_extra_peak = pass4_peak.saturating_sub(recovered_bytes);
     let (width, fetch_reserved) = budget.admit_reads(client, pass4_extra_peak)?;
     fetching.width = width;
@@ -684,6 +688,7 @@ async fn run(
             }
         }
         verified_bytes += verifier.finish(|| cancel.is_cancelled())?.bytes;
+        complete(step.as_deref(), source_idx + 1);
     }
     fetching.ready.clear();
     drop(cached);
