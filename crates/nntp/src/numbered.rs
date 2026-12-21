@@ -611,13 +611,25 @@ impl Numbered {
         }
     }
 
+    fn accepted(&self) {
+        if let Some(stall) = &self.stall {
+            stall.finish(crate::stall::StallOutcome::PromptSuccess);
+        }
+    }
+
+    /// Only the initiating legacy reader can accept unplaced bytes.
+    /// They must stay out of shared playback and cache entries.
+    #[must_use]
+    pub fn compatibility_bytes(&self) -> Bytes {
+        self.accepted();
+        self.data.clone()
+    }
+
     pub fn place(self, e: Expect) -> Result<Body, Error> {
         if !self.fits(e) {
             return Err(Error::Unresolved);
         }
-        if let Some(stall) = self.stall {
-            stall.finish(crate::stall::StallOutcome::PromptSuccess);
-        }
+        self.accepted();
         Ok(Body {
             provider: Some(self.provider),
             offset: e.offset,

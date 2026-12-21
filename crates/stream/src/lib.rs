@@ -2486,7 +2486,7 @@ async fn request(
         && let Err(err) = &result
         && let Error::NoRange(p) = &**err
     {
-        return Ok((p.data.clone(), true));
+        return Ok((p.compatibility_bytes(), true));
     }
     result
 }

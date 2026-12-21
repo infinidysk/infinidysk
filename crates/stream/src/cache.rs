@@ -442,13 +442,15 @@ impl Cache {
                 use quick_cache::sync::{EntryAction, EntryResult};
                 let key: Arc<str> = message_id.into();
                 if let EntryResult::Vacant(v) = self.memory.entry(&key, None, |_, old| {
-                    // A concurrent geometry-only read cannot weaken an accepted slice.
+                    // Preserve a stronger check only for the same file and range.
                     if old.posted.offset != entry.posted.offset
                         || old.data.len() != entry.data.len()
                         || entry.posted.inferred.is_none()
                         || old.posted.inferred.is_some_and(|i| {
                             i.check.is_none()
-                                || entry.posted.inferred.is_some_and(|new| new.check.is_some())
+                                || entry.posted.inferred.is_some_and(|new| {
+                                    new.file_size != i.file_size || new.check.is_some()
+                                })
                         })
                     {
                         *old = entry.clone();

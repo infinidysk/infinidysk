@@ -1369,7 +1369,8 @@ impl Client {
             if attempt.finish(outcome) {
                 stats.tripped();
             }
-            let body = result?.ok_or(Error::Protocol)?;
+            let mut body = result?.ok_or(Error::Protocol)?;
+            body.provider = Some(provider);
             if let Some(sink) = sink.get() {
                 sink(&id, Workload::Stream, &body, false);
             }
