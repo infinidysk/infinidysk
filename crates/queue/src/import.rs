@@ -323,6 +323,25 @@ struct First {
 }
 
 impl First {
+    fn numbered(mut part: Box<infinidysk_nntp::Numbered>, retained: bool) -> Self {
+        // Preserve the decoded length for measurement. Only a reserved
+        // payload can be kept whole until the PAR2 index is available.
+        let len = part.data.len();
+        if !retained && len > HEAD {
+            part.data = Bytes::copy_from_slice(&part.data[..HEAD]);
+        }
+        Self {
+            provider: Some(part.provider),
+            slice: None,
+            offset: 0,
+            file_size: part.file_size,
+            total: part.total,
+            len: len as u64,
+            resume: None,
+            pending: Some(part),
+        }
+    }
+
     /// Hands article `id`, the first of `segments`, to the job: whole, or for a later RAR
     /// volume posted in several articles only the bytes later steps read, its headers. A
     /// volume posted in one keeps it whole: its end is read too.
@@ -868,23 +887,9 @@ async fn plan(
                         .then_some(part);
                     return Ok((None, Some(HeaderFailure::Later(saved))));
                 }
-                Ok(Some(Sample::Numbered(mut part))) => {
-                    // Retain the payload only within the pending budget. A
-                    // prefix suffices for naming until we know the slice.
-                    let len = part.data.len();
-                    if !job.bodies().reserve_pending(len) && len > HEAD {
-                        part.data = Bytes::copy_from_slice(&part.data[..HEAD]);
-                    }
-                    Some(First {
-                        provider: Some(part.provider),
-                        slice: None,
-                        offset: 0,
-                        file_size: part.file_size,
-                        total: part.total,
-                        len: len as u64,
-                        resume: None,
-                        pending: Some(part),
-                    })
+                Ok(Some(Sample::Numbered(part))) => {
+                    let retained = job.bodies().reserve_pending(part.data.len());
+                    Some(First::numbered(part, retained))
                 }
                 Ok(None) => None,
                 Err(Error::Missing(_)) => return Ok((None, Some(HeaderFailure::Later(None)))),

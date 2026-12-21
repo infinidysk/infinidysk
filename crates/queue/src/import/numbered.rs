@@ -97,8 +97,12 @@ pub(super) async fn check_headers(
             } else {
                 Expect::header()
             };
-            match articles::alternate(job, id, skip, expected, options).await {
-                Ok(reply) => reply,
+            match articles::search(job, id, skip, expected, options).await {
+                Ok((Some(Sample::Numbered(part)), retained)) if part.part == 1 => {
+                    *head = First::numbered(part, retained);
+                    continue;
+                }
+                Ok((reply, _)) => reply,
                 Err(Error::Unresolved) => None,
                 Err(Error::Retry(_)) if speculative && !disputed => None,
                 Err(e) => return Err(e),
@@ -110,13 +114,6 @@ pub(super) async fn check_headers(
                     job.client.remember_verified(id, &body);
                 }
                 *first = Some(First::keep(job, id.clone(), body, n));
-            }
-            Some(Sample::Numbered(part)) if part.part == 1 => {
-                head.provider = Some(part.provider);
-                head.len = part.data.len() as u64;
-                head.file_size = part.file_size;
-                head.total = part.total;
-                head.pending = Some(part);
             }
             _ if bound.is_none() => {}
             _ => {
@@ -172,7 +169,7 @@ pub(super) async fn resolve(
         return Ok(body);
     }
     let e = expected.or(slot).ok_or(Error::Unresolved)?;
-    match articles::alternate(job, id, provider, e, HashMap::new()).await? {
+    match articles::alternate(job, id, provider, e).await? {
         Some(Sample::Placed(body)) => Ok(body),
         _ => Err(Error::Unresolved),
     }
@@ -206,7 +203,7 @@ pub(super) async fn ordered(
         Sample::Numbered(p) if !e.measures_numbered(p) => p.provider,
         _ => return Ok(sample),
     };
-    articles::alternate(job, id, provider, e, HashMap::new())
+    articles::alternate(job, id, provider, e)
         .await?
         .ok_or(Error::Unresolved)
 }

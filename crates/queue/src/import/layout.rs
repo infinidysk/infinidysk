@@ -761,8 +761,7 @@ async fn positions(
             {
                 let e = Expect::at(end).measuring(i + skip, count, size, false);
                 let alternate = if let Some(slot) = expected.filter(|slot| slot.offset == end) {
-                    super::articles::alternate(job, &ids[i], p.provider, slot, HashMap::new())
-                        .await?
+                    super::articles::alternate(job, &ids[i], p.provider, slot).await?
                 } else {
                     None
                 };

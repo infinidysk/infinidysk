@@ -167,16 +167,28 @@ pub(super) async fn alternate(
     id: &str,
     provider: u16,
     expect: Expect,
-    prefixes: std::collections::HashMap<(u64, [u8; 16]), Option<Expect>>,
 ) -> Result<Option<Sample>, Error> {
+    let (sample, _) = search(job, id, provider, expect, std::collections::HashMap::new()).await?;
+    Ok(sample)
+}
+
+/// The second result says whether the job has reserved the full sample.
+pub(super) async fn search(
+    job: &Job,
+    id: &str,
+    provider: u16,
+    expect: Expect,
+    prefixes: std::collections::HashMap<(u64, [u8; 16]), Option<Expect>>,
+) -> Result<(Option<Sample>, bool), Error> {
+    let filtered = !prefixes.is_empty();
     let key = (id.to_owned(), expect);
     let previous = job.bodies().followed.get(&key).cloned();
     if let Some(previous) = previous {
         // An ID can be shared by listings with different candidate sources.
-        return Ok(previous.filter(|sample| {
-            if prefixes.is_empty() {
-                return true;
-            }
+        if !filtered {
+            return Ok((previous, true));
+        }
+        if let Some(hit) = previous.filter(|sample| {
             let (size, data, inferred) = match sample {
                 Sample::Placed(b) => (b.file_size, &b.data, b.inferred),
                 Sample::Numbered(p) => (p.file_size, &p.data, None),
@@ -185,13 +197,15 @@ pub(super) async fn alternate(
                 return expect != Expect::header();
             };
             slot.is_none_or(|e| {
-                !e.admits(0, data.len() as u64)
+                (expect != Expect::header() && !e.admits(0, data.len() as u64))
                     || (matches!(sample, Sample::Placed(_)) && e.accepts_evidence(inferred))
             })
-        }));
+        }) {
+            return Ok((Some(hit), true));
+        }
     }
     if let Some(b) = verified(job, id, expect) {
-        return Ok(Some(Sample::Placed(b)));
+        return Ok((Some(Sample::Placed(b)), true));
     }
     let (_slot, probe) = job.slot().await;
     job.charge()?;
@@ -208,7 +222,9 @@ pub(super) async fn alternate(
         other => classify(job, id, other)?,
     };
     let mut bodies = job.bodies();
-    if bodies.reserve_pending(sample.as_ref().map_or(0, Sample::len)) {
+    let retained = bodies.reserve_pending(sample.as_ref().map_or(0, Sample::len));
+    // A filtered miss says nothing about a different set of sources.
+    if retained && (sample.is_some() || !filtered) {
         bodies.followed.insert(key, sample.clone());
         drop(bodies);
         if let Some(Sample::Placed(b)) = &sample {
@@ -221,7 +237,7 @@ pub(super) async fn alternate(
             );
         }
     }
-    Ok(sample)
+    Ok((sample, retained))
 }
 
 fn classify(

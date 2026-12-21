@@ -736,6 +736,33 @@ fn check_job(client: &Arc<Client>) -> Arc<Job> {
     )
 }
 
+#[tokio::test]
+async fn alternate_headers_recheck_the_source_and_share_the_pending_limit() {
+    let data = vec![42; 4 * HEAD];
+    let mut parts = infinidysk_testkit::post("header", "file.bin", &data, 2 * HEAD);
+    infinidysk_testkit::omit_ranges(&mut parts);
+    let id = parts[0].message_id.clone();
+    let server = infinidysk_testkit::LoopbackServer::start(parts)
+        .await
+        .unwrap();
+    let job = check_job(&check_client(&server, 1));
+    let search = |hash| {
+        let options = HashMap::from([((data.len() as u64, hash), None)]);
+        articles::search(&job, &id, u16::MAX, Expect::header(), options)
+    };
+    let hash = infinidysk_par2::hash_16k(&data);
+    assert!(search([0; 16]).await.unwrap().0.is_none());
+    job.bodies().pending_bytes = PAR2_TOTAL_BYTES;
+    let (Some(articles::Sample::Numbered(part)), retained) = search(hash).await.unwrap() else {
+        panic!("a different source matches the same ID");
+    };
+    let first = First::numbered(part, retained);
+    assert_eq!(first.len, (2 * HEAD) as u64);
+    assert_eq!(first.pending.unwrap().data.len(), HEAD);
+    assert!(job.bodies().followed.is_empty());
+    assert_eq!(server.body_commands(), 2);
+}
+
 fn sample_output(prefix: &str, count: usize) -> Output {
     Output {
         path: vec!["media.mkv".to_owned()],
