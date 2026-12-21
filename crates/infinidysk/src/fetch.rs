@@ -5,7 +5,7 @@
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use infinidysk_queue::nzb::MAX_NZB;
+use infinidysk_queue::{names::has_password_marker, nzb::MAX_NZB, service::SubmissionName};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{CONTENT_DISPOSITION, HeaderMap, HeaderValue, LOCATION};
 use reqwest::{Client, Url, redirect};
@@ -23,6 +23,8 @@ const DNZB_NAME: &str = "x-dnzb-name";
 pub struct Fetched {
     /// Job names the response suggests, best first; see [`names`].
     pub names: Vec<String>,
+    /// A response header can repeat part of any URL in the redirect chain.
+    pub name_source: SubmissionName,
     pub body: Vec<u8>,
 }
 
@@ -46,13 +48,14 @@ impl Fetcher {
     /// Downloads `url`. The error is a reason fit for history: it never contains the URL,
     /// which may carry an indexer API key.
     pub async fn fetch(&self, url: &str) -> Result<Fetched, String> {
-        let url = Url::parse(url).map_err(|_| "The URL is not valid.".to_owned())?;
         tokio::time::timeout(TOTAL, self.follow(url))
             .await
             .unwrap_or_else(|_| Err("Fetching the NZB timed out after 60 seconds.".to_owned()))
     }
 
-    async fn follow(&self, asked: Url) -> Result<Fetched, String> {
+    async fn follow(&self, requested: &str) -> Result<Fetched, String> {
+        let mut name_source = url_name_source(requested);
+        let asked = Url::parse(requested).map_err(|_| "The URL is not valid.".to_owned())?;
         let mut url = asked.clone();
         for _ in 0..=MAX_REDIRECTS {
             allowed(&url)?;
@@ -69,6 +72,9 @@ impl Fetcher {
                     .get(LOCATION)
                     .and_then(|l| l.to_str().ok())
                     .ok_or_else(|| format!("The indexer answered {status} without a location."))?;
+                if name_source == SubmissionName::Original {
+                    name_source = url_name_source(location);
+                }
                 url = url
                     .join(location)
                     .map_err(|_| "The indexer redirected to an invalid URL.".to_owned())?;
@@ -85,7 +91,11 @@ impl Fetcher {
                 }
                 body.extend_from_slice(&chunk);
             }
-            return Ok(Fetched { names, body });
+            return Ok(Fetched {
+                names,
+                name_source,
+                body,
+            });
         }
         Err(format!(
             "The indexer redirected more than {MAX_REDIRECTS} times."
@@ -154,6 +164,19 @@ fn reason(error: &reqwest::Error) -> String {
     }
     out.push('.');
     out
+}
+
+/// Check the raw URL because parsing a request or resolving a redirect can
+/// remove a marked segment followed by `..`. Match the URL parser's handling
+/// of ASCII tabs and newlines.
+fn url_name_source(raw: &str) -> SubmissionName {
+    let path = raw.split(['?', '#']).next().unwrap_or(raw);
+    let path = path.replace(['\t', '\r', '\n'], "");
+    if has_password_marker(&percent_encoding::percent_decode_str(&path).decode_utf8_lossy()) {
+        SubmissionName::Unverified
+    } else {
+        SubmissionName::Original
+    }
 }
 
 /// Job names the response suggests, best first: `X-DNZB-Name`, the `Content-Disposition`
@@ -300,6 +323,42 @@ mod tests {
             names(&headers, &url("http://h/1"), &url("http://h/1")),
             ["b.nzb.gz"]
         );
+    }
+
+    #[tokio::test]
+    async fn marked_urls_withhold_even_header_names_across_redirects() {
+        use axum::{Router, response::Redirect, routing::get};
+
+        let indexer = Router::new()
+            .route(
+                "/start",
+                get(|| async { Redirect::to("%7B%7Bplaceholder-prefix/../next") }),
+            )
+            .route("/next", get(|| async { Redirect::to("/job.nzb") }))
+            .route(
+                "/job.nzb",
+                get(|| async { ([(DNZB_NAME, "header")], "data") }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, indexer).await });
+
+        let fetcher = Fetcher::new().unwrap();
+        for (path, source) in [
+            (
+                "/job.nzb?password=placeholder-query",
+                SubmissionName::Original,
+            ),
+            (
+                "/download%20Password%3Dplaceholder-prefix/../job.nzb",
+                SubmissionName::Unverified,
+            ),
+            ("/start", SubmissionName::Unverified),
+        ] {
+            let fetched = fetcher.fetch(&format!("{base}{path}")).await.unwrap();
+            assert_eq!(fetched.names[0], "header");
+            assert_eq!(fetched.name_source, source, "{path}");
+        }
     }
 
     #[test]
