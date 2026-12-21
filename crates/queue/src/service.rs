@@ -425,9 +425,15 @@ impl Queue {
 
     fn observe(&self, history: &HistoryEntry, result: Result<usize, &'static str>) {
         if let Some(observer) = &self.observer {
+            // Older queue rows split paths before stripping the password.
+            // Recompute those labels from the original filename.
+            let name = history
+                .file_name
+                .contains(['/', '\\'])
+                .then(|| names::job_name(&history.file_name));
             observer(ImportReport {
                 id: history.id,
-                name: &history.job_name,
+                name: name.as_deref().unwrap_or(&history.job_name),
                 category: &history.category,
                 total_bytes: history.total_bytes,
                 result,

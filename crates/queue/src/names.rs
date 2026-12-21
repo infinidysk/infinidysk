@@ -241,8 +241,9 @@ pub fn without_password(file_name: &str) -> String {
 }
 
 /// The file name without directories, `.nzb` and password, and the password.
-fn split_password(file_name: &str) -> (&str, Option<&str>) {
-    let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
+fn split_password(base: &str) -> (&str, Option<&str>) {
+    // A password can itself contain a path separator. Remove it before
+    // taking the last component so no part of the password becomes the name.
     let base = match base.len().checked_sub(4) {
         Some(cut)
             if base
@@ -262,13 +263,14 @@ fn split_password(file_name: &str) -> (&str, Option<&str>) {
             .find("password=")
             .map(|at| (at, &base[at + 9..])),
     };
-    match found {
+    let (name, password) = match found {
         Some((at, pw)) => (
             base[..at].trim_end_matches(|c: char| c == '-' || c.is_whitespace()),
             Some(pw).filter(|pw| !pw.is_empty()),
         ),
         None => (base, None),
-    }
+    };
+    (name.rsplit(['/', '\\']).next().unwrap_or(name), password)
 }
 
 #[cfg(test)]
@@ -316,6 +318,20 @@ mod tests {
         assert_eq!(job_name("a.b - Password=s3cret.nzb"), "a.b");
         assert_eq!(password("a.b - Password=s3cret.nzb"), Some("s3cret"));
         assert_eq!(password("a.b{{}}.nzb"), None);
+        for (raw, pw) in [
+            (
+                r"dir/batch{{placeholder\password}}.nzb",
+                r"placeholder\password",
+            ),
+            (
+                "dir/batch Password=placeholder/password.nzb",
+                "placeholder/password",
+            ),
+        ] {
+            assert_eq!(job_name(raw), "batch");
+            assert_eq!(password(raw), Some(pw));
+            assert_eq!(without_password(raw), "batch.nzb");
+        }
         assert_eq!(without_password("dir/a.b{{pw}}.NZB"), "a.b.nzb");
         assert_eq!(without_password("a{{2024}} - password=x.nzb"), "a.nzb");
         assert_eq!(
