@@ -229,7 +229,16 @@ impl Scanner {
         if self.decrypted {
             self.corrupt(reason)
         } else {
-            Error::WrongPassword
+            self.undecodable()
+        }
+    }
+
+    /// The first encrypted header did not decode. RAR4 cannot tell a wrong key from
+    /// damaged ciphertext.
+    const fn undecodable(&self) -> Error {
+        match self.format {
+            Some(Format::Rar4) => Error::EncryptedHeader,
+            _ => Error::WrongPassword,
         }
     }
 
@@ -241,7 +250,7 @@ impl Scanner {
                 Ok(parsed)
             }
             Err(Error::HeaderCrc(_) | Error::Corrupt { .. }) if !self.decrypted => {
-                Err(Error::WrongPassword)
+                Err(self.undecodable())
             }
             Err(error) => Err(error),
         }

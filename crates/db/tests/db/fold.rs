@@ -128,7 +128,7 @@ async fn names_written_before_the_folded_columns_are_folded_on_upgrade() {
     db.close().await;
     let pool = sqlx::SqlitePool::connect(&url).await.expect("open");
     sqlx::raw_sql(
-        "DROP TABLE arr_link_holds; \
+        "DROP TABLE repair_bucket_history; DROP TABLE arr_link_holds; \
          DROP TABLE repair_bucket_inventory; DROP TABLE repair_bucket_recovery; DROP TABLE repair_bucket_sets; \
          DROP TABLE repair_patch_copies; DROP TABLE repair_bucket; \
          DROP TABLE cache_pins; DROP TABLE legacy_job_ids; DROP TABLE legacy_paths; DROP TABLE replacement_reports; DROP TABLE replacement_imports; DROP TABLE replacement_results; DROP TABLE replacement_media; DROP TABLE replacement_attempts; DROP TABLE unlinked_files; \

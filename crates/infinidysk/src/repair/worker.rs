@@ -42,7 +42,7 @@ const AVAILABLE: &str =
 const HASH_ONLY: &str =
     "Whole-file hashes matched. Some files have no slice checksums for locating damage.";
 
-/// Retrying cannot help: content, metadata, ownership or a fixed limit.
+/// Ends the job with no automatic retry: content, metadata, ownership or a fixed limit.
 #[derive(Debug, thiserror::Error)]
 #[error("repair unavailable: {0}")]
 pub(super) struct Unavailable(pub(super) String);
@@ -759,7 +759,7 @@ impl Repairs {
         let discovery_context = context.clone();
         let decoded_bytes = TRANSFER_BYTES.saturating_sub(progress.transferred());
         let total_memory = progress.memory;
-        // Eviction makes room before writes, so the whole store is the allowance.
+        // The store size bounds the output. Staging checks the room actually available.
         let retained_bytes = progress.store_bytes;
         progress.phase("Checking original NZB");
         let phase = Arc::clone(&progress.phase);
@@ -1134,11 +1134,16 @@ impl Repairs {
                     }
                     .into();
                 }
-                unavailable(if retained.is_none() {
-                    "repaired articles exceed the repair store"
-                } else {
-                    "the repair store is full. A rollback copy is present, so only unused repairs can be removed"
-                }).into()
+                if needed <= capacity {
+                    // Only idle cleanup can check delivery pins and remove references
+                    // left after deletion.
+                    repairs.wake_local_cleanup();
+                }
+                unavailable(
+                    "this batch does not fit within the 4 GB local repair store limit. \
+                     Only unused repair files can be removed.",
+                )
+                .into()
             };
             match store.evict(
                 needed,

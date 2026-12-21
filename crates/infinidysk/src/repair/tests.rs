@@ -1,3 +1,5 @@
+mod integrity;
+
 use infinidysk_core::{
     BlobId, ByteRange, FileMeta, FilePart, ItemId, ItemKind, MultipartFile, Par2Proof, PatchId,
     Segment, Segments, blob,
@@ -2365,8 +2367,8 @@ async fn unrelated_articles_skip_reader_admission_once_the_catalog_is_known() {
     f.close().await;
 }
 
-/// Stores the fixture's repair and a second one written after it, then reads the
-/// second first, so read order and write order pick different victims.
+/// Publishes the fixture's repair and a second one written after it, then reads the
+/// first, so the second is the least recently read. Staging must keep both.
 /// Returns the second patch and the store's usage with both.
 async fn two_read_repairs(f: &Fixture, repairs: &Repairs) -> (Patch, u64) {
     let mut stale = f.patch.clone();
@@ -2403,6 +2405,14 @@ async fn two_read_repairs(f: &Fixture, repairs: &Repairs) -> (Patch, u64) {
         "a read makes a repair the newest"
     );
     (stale, store.used_bytes().unwrap())
+}
+
+/// The reason names the limit, never a rollback copy: one may not exist or protect nothing.
+fn assert_local_limit(error: &anyhow::Error) {
+    assert_eq!(
+        error.downcast_ref::<worker::Unavailable>().unwrap().0,
+        "this batch does not fit within the 4 GB local repair store limit. Only unused repair files can be removed."
+    );
 }
 
 #[tokio::test]
@@ -2451,10 +2461,7 @@ async fn failed_local_staging_keeps_the_only_repair_on_reopen() {
             .stage(vec![(next, DATA.to_vec())], full - 1, &cancel)
             .await
             .unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<worker::Unavailable>().unwrap().0,
-            "repaired articles exceed the repair store"
-        );
+        assert_local_limit(&error);
         assert_eq!(repairs.cleanup_pause(), None);
         let mut bytes = [0; DATA.len()];
         reader.read_exact(&mut bytes).await.unwrap();
@@ -2487,6 +2494,50 @@ async fn failed_local_staging_keeps_the_only_repair_on_reopen() {
 }
 
 #[tokio::test]
+async fn local_staging_requests_cleanup_after_item_deletion() {
+    let f = Fixture::new().await;
+    f.publish().await;
+    let (repairs, vfs, reader) = delivery(&f).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    // The last idle pass ran while the item still owned the repair.
+    assert_eq!(repairs.cleanup(&vfs, &cancel).await.unwrap(), 0);
+    drop(reader);
+    let item =
+        f.db.item_by_path("/content/source.bin")
+            .await
+            .unwrap()
+            .unwrap();
+    f.db.delete_item(item.id).await.unwrap();
+    // NZB retention keeps the reference, and the deletion asks for no cleanup.
+    let live = std::slice::from_ref(&f.patch);
+    assert_eq!(f.db.repair_files(None).await.unwrap(), live);
+    assert!(!repairs.take_cleanup_wake());
+
+    let mut next = f.patch.clone();
+    next.id = PatchId::new();
+    next.source.message_id = Some("second@loopback".into());
+    let batch = vec![(next, DATA.to_vec())];
+    let capacity = repairs.used_bytes().await.unwrap();
+    let error = repairs
+        .stage(batch.clone(), capacity, &cancel)
+        .await
+        .unwrap_err();
+    let woke = repairs.take_cleanup_wake();
+    assert!(!repairs.trim_urgent.load(Ordering::Acquire));
+    assert!(error.is::<worker::Unavailable>(), "{error:#}");
+    assert_eq!(f.db.repair_files(None).await.unwrap(), live);
+
+    // Cleanup alone makes the identical request fit.
+    assert_eq!(repairs.cleanup(&vfs, &cancel).await.unwrap(), 1);
+    assert_eq!(f.db.repair_files(None).await.unwrap(), []);
+    let receipts = repairs.stage(batch, capacity, &cancel).await.unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert!(woke, "the refused batch left cleanup to the hourly pass");
+    drop((receipts, repairs, vfs));
+    f.close().await;
+}
+
+#[tokio::test]
 async fn local_staging_checks_peak_space_before_writing_the_first_article() {
     let f = Fixture::new().await;
     let (repairs, vfs, reader) = delivery(&f).await;
@@ -2502,6 +2553,13 @@ async fn local_staging_checks_peak_space_before_writing_the_first_article() {
     let full = used + Store::charge(&next).unwrap() + Store::charge(&last).unwrap();
     let batch = vec![(next, DATA.to_vec()), (last, DATA.to_vec())];
     let cancel = tokio_util::sync::CancellationToken::new();
+    // Cleanup cannot help a batch larger than the whole store.
+    let error = repairs
+        .stage(batch.clone(), full - used - 1, &cancel)
+        .await
+        .unwrap_err();
+    assert_local_limit(&error);
+    assert!(!repairs.take_cleanup_wake());
     let error = repairs
         .stage(batch.clone(), full - 1, &cancel)
         .await
@@ -2698,7 +2756,7 @@ async fn failed_staging_with_an_empty_undo_copy_keeps_live_repairs() {
     assert!(store.read(&spare).is_err());
     // Only live files remain. Refuse the whole batch before attempting the write.
     let error = stage(used).await.unwrap_err();
-    assert!(error.to_string().contains("rollback"), "{error:#}");
+    assert_local_limit(&error);
     assert_eq!(store.used_bytes().unwrap(), used);
     assert_eq!(store.read(&f.patch).unwrap().data.as_ref(), DATA);
     drop((store, repairs));
@@ -2873,7 +2931,7 @@ async fn staging_and_cleanup_keep_the_union_of_cutover_and_undo_repairs() {
         )
         .await
         .unwrap_err();
-    assert!(full.to_string().contains("rollback"));
+    assert_local_limit(&full);
     assert_eq!(store.read(&spare).unwrap().data.as_ref(), DATA);
     assert!(store.read(&next).is_err() && store.read(&extra).is_err());
     let receipts = repairs

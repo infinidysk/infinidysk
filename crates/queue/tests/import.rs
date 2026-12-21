@@ -773,6 +773,27 @@ async fn rar_volumes_whose_posts_claim_wrong_sizes_import() {
     assert_eq!(history.status, JobStatus::Failed);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn offset_verification_accepts_a_volume_claiming_less_than_its_last_article() {
+    let vol = &rar5_set("Clip.mkv", &mkv(10_000, 5), 1)[0];
+    let mut articles = post("v", "x.rar", vol, 3000);
+    for (i, a) in articles.iter_mut().enumerate() {
+        let line = a.wire.iter().position(|&b| b == b'\n').unwrap();
+        let claim = format!("=ybegin part={} line=128 size=10 name=x.rar\r\n", i + 1);
+        a.wire.splice(..=line, claim.into_bytes());
+    }
+    let xml = nzb(&[("x.rar", &articles, vol.len(), 3000)]);
+    let (_server, queue) = setup(articles).await;
+    queue.update_rules(|r| r.verify_article_offsets = true);
+    let history = run(&queue, queue.db(), &xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+}
+
 /// Posts `data` as one file named `name` and imports it alone.
 async fn import_one(name: &str, data: &[u8]) -> (LoopbackServer, Db, infinidysk_db::HistoryEntry) {
     let articles = post("o", name, data, 16 << 10);
@@ -2173,6 +2194,30 @@ async fn offset_verification_keeps_a_swap_while_replacing_a_short_copy() {
 }
 
 #[tokio::test]
+async fn copies_of_a_segment_that_disagree_fail_the_import_in_either_order() {
+    let (data, parts) = distinct_parts(1025, 5);
+    let mut changed = data.clone();
+    changed[1001] ^= 1;
+    // Both copies of the second part have a valid CRC and claim the same range.
+    let extra = post("extra", "Clip.mkv", &changed, 1000)[1].clone();
+    for (at, verify) in [(1, false), (2, false), (1, true), (2, true)] {
+        let mut listed = parts.clone();
+        listed.insert(at, extra.clone());
+        let xml = nzb(&[("Clip.mkv", &listed, 6000, 1000)]);
+        let (_server, queue) = setup(listed).await;
+        queue.update_rules(|rules| rules.verify_article_offsets = verify);
+        let history = run(&queue, queue.db(), &xml).await;
+        assert_eq!(history.status, JobStatus::Failed, "{at} {verify}");
+        assert_eq!(
+            history.fail_message.as_deref(),
+            Some("Clip.mkv: the NZB lists copies of a segment that disagree"),
+            "{at} {verify}"
+        );
+        assert_eq!(queue.db().children(ItemId::CONTENT).await.unwrap(), []);
+    }
+}
+
+#[tokio::test]
 async fn a_metadata_read_can_disprove_a_uniform_layout() {
     // The prefix prompts a PAR2 probe, but contains no valid packet.
     let mut data = vec![0; 5000];
@@ -3227,6 +3272,44 @@ async fn repair_of_a_damaged_inner_nzb_keeps_the_inner_source_and_password() {
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].0, id);
     assert_eq!(reports[0].1, "Unnamed NZB");
+}
+
+#[tokio::test]
+async fn an_ambiguous_inner_header_keeps_the_wrapper_for_sab_retry() {
+    let archive = fixture("archive/tests/fixtures/aes-4hp.rar");
+    let mut articles = post("ambiguous-inner", "pack.rar", &archive, 1000);
+    let release = String::from_utf8(nzb(&[("pack.rar", &articles, archive.len(), 1000)]))
+        .unwrap()
+        .replacen(
+            "<nzb>",
+            "<nzb><head><meta type=\"password\">placeholder-wrong</meta></head>",
+            1,
+        );
+    let outer = wrap("ambiguous-wrapper", release.as_bytes(), &mut articles);
+    let (_server, queue) = setup(articles).await;
+    queue.enable_par2();
+    let db = queue.db();
+
+    let first = run(&queue, db, &outer).await;
+    assert!(db.par2_jobs().await.unwrap().is_empty());
+    let id = queue.retry(first.id).await.unwrap();
+    let queued = db.queue().await.unwrap()[0].nzb_blob;
+    let queued = db.blob(queued).await.unwrap().unwrap();
+    assert_eq!(blob::decode_nzb(&queued).unwrap(), outer);
+    assert!(queue.process_next().await);
+    let retried = db.history_entry(id).await.unwrap().unwrap();
+
+    for history in [first, retried] {
+        assert_eq!(history.status, JobStatus::Failed);
+        assert_eq!(
+            history.fail_message.as_deref(),
+            Some("pack.rar: wrong archive password, or the encrypted header is damaged.")
+        );
+        let stored = db.blob(history.nzb_blob.unwrap()).await.unwrap().unwrap();
+        assert_eq!(blob::decode_nzb(&stored).unwrap(), outer);
+    }
+    assert!(db.par2_jobs().await.unwrap().is_empty());
+    assert_eq!(db.children(ItemId::CONTENT).await.unwrap(), []);
 }
 
 #[tokio::test]
@@ -5757,6 +5840,135 @@ async fn numbered_corruption_with_valid_yenc_crc_only_retries_that_id() {
             assert_eq!(second.body_counts()[&parts[at].message_id], 1);
             assert_eq!(first.body_counts()[&parts[at].message_id], 1);
         }
+    }
+}
+
+/// Imports a post without ranges listing a second copy of part three. The primary
+/// serves `copy` under that ID and the backup the right part, also without a range.
+async fn import_numbered_copy(
+    copy: impl Fn(&str, &[u8]) -> Article,
+    at: usize,
+    verify: bool,
+) -> (infinidysk_db::HistoryEntry, usize) {
+    use tokio::io::AsyncReadExt as _;
+
+    let (data, mut parts, parity, _) = numbered_post();
+    omit_ranges(&mut parts);
+    let extra = copy("extra@test", &data);
+    let mut listed = parts.clone();
+    listed.insert(at, extra.clone());
+    // PAR2 names the file only when the listing is about as long as the source.
+    let sizes = listed.iter().map(|a| {
+        if [&extra.message_id, &parts[5].message_id].contains(&&a.message_id) {
+            213
+        } else {
+            PART
+        }
+    });
+    let xml = nzb_segments([
+        ("data.mkv", listed.iter().zip(sizes).collect::<Vec<_>>()),
+        (
+            "index.par2",
+            parity.iter().zip([parity[0].wire.len()]).collect(),
+        ),
+    ]);
+    let mut backup = [parts[2].clone()];
+    backup[0].message_id.clone_from(&extra.message_id);
+    let first = LoopbackServer::start([listed, parity].concat())
+        .await
+        .unwrap();
+    let second = LoopbackServer::start(backup).await.unwrap();
+    let servers = [&first, &second];
+    let queue = queue_on(&servers).await;
+    queue.update_rules(|r| r.verify_article_offsets = verify);
+    let history = run(&queue, queue.db(), &xml).await;
+    let asked = second.body_commands();
+    if history.status == JobStatus::Completed {
+        let vfs = vfs_over(&servers, queue.db());
+        let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
+        let mut read = Vec::new();
+        reader.read_to_end(&mut read).await.unwrap();
+        assert!(read == data, "{at} {verify}");
+    }
+    (history, asked)
+}
+
+#[tokio::test]
+async fn copies_without_ranges_are_compared_after_a_provider_fallback() {
+    let third = |id: &str, data: &[u8], flip: bool| {
+        let mut bytes = data[2 * PART..3 * PART].to_vec();
+        bytes[12] ^= u8::from(flip);
+        placed(id, 3, 6, data.len(), 2 * PART, &bytes)
+    };
+    for (at, verify) in [(2, false), (3, false), (2, true), (3, true)] {
+        // Only the backup's copy passes PAR2, so its bytes are the ones compared.
+        for flip in [false, true] {
+            let numbered = |id: &str, data: &[u8]| {
+                let mut copy = [third(id, data, flip)];
+                omit_ranges(&mut copy);
+                let [copy] = copy;
+                copy
+            };
+            let (history, asked) = import_numbered_copy(numbered, at, verify).await;
+            assert_eq!(
+                history.status,
+                JobStatus::Completed,
+                "{at} {verify} {flip}: {:?}",
+                history.fail_message
+            );
+            assert_eq!(asked, usize::from(flip), "{at} {verify}");
+        }
+        // An explicit range places the other copy without PAR2.
+        let explicit = |id: &str, data: &[u8]| third(id, data, true);
+        let (history, _) = import_numbered_copy(explicit, at, verify).await;
+        assert_eq!(history.status, JobStatus::Failed, "{at} {verify}");
+        assert!(
+            history
+                .fail_message
+                .as_ref()
+                .is_some_and(|m| m.ends_with("the NZB lists copies of a segment that disagree")),
+            "{at} {verify}: {:?}",
+            history.fail_message
+        );
+    }
+}
+
+#[tokio::test]
+async fn offset_verification_replaces_a_repeated_part_without_a_range() {
+    use tokio::io::AsyncReadExt as _;
+
+    // The primary serves part two under the ID of part three as well.
+    let (data, mut parts, parity, xml) = numbered_post();
+    omit_ranges(&mut parts);
+    let mut wrong = parts.clone();
+    wrong[2].wire.clone_from(&parts[1].wire);
+    for found in [true, false] {
+        let first = LoopbackServer::start([wrong.clone(), parity.clone()].concat())
+            .await
+            .unwrap();
+        let second = LoopbackServer::start(found.then(|| parts[2].clone()))
+            .await
+            .unwrap();
+        let servers = [&first, &second];
+        let queue = queue_on(&servers).await;
+        queue.update_rules(|r| r.verify_article_offsets = true);
+        let history = run(&queue, queue.db(), &xml).await;
+        if !found {
+            assert_eq!(history.status, JobStatus::Failed);
+            continue;
+        }
+        assert_eq!(
+            history.status,
+            JobStatus::Completed,
+            "{:?}",
+            history.fail_message
+        );
+        assert_eq!(second.body_commands(), 1);
+        let vfs = vfs_over(&servers, queue.db());
+        let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
+        let mut read = Vec::new();
+        reader.read_to_end(&mut read).await.unwrap();
+        assert!(read == data);
     }
 }
 
