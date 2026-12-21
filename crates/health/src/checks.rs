@@ -390,7 +390,7 @@ impl Health {
                 if let (Some(observer), Some(needed)) =
                     (&self.action_observer, action_change(before, after))
                 {
-                    observer(item.id, &item.name, needed);
+                    observer(item, needed);
                 }
             }
             StepWrite::Acknowledged | StepWrite::Gone => {}

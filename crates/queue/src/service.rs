@@ -2,7 +2,7 @@
 //! `/content/<category>/<job>`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -161,6 +161,8 @@ pub struct Queue {
     /// Only fresh submissions have the original spelling. A stored name may
     /// have lost its password markers when an inner NZB replaced the original.
     report_names: Mutex<BTreeMap<JobId, String>>,
+    /// Files that took a verified job name during deobfuscation.
+    verified_files: Mutex<BTreeSet<ItemId>>,
     metadata_sink: OnceLock<MetadataSink>,
 }
 
@@ -412,6 +414,7 @@ impl Queue {
             inspecting: AtomicBool::new(false),
             observer: None,
             report_names: Mutex::default(),
+            verified_files: Mutex::default(),
             metadata_sink: OnceLock::new(),
         }
     }
@@ -433,6 +436,21 @@ impl Queue {
         self.report_names
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Deobfuscation can copy a job name into the video and its sidecars.
+    /// Only report such a name if we saw the original submission.
+    pub fn file_report_name<'a>(&self, file: &'a Item) -> &'a str {
+        if uses_job_name(file)
+            && !self
+                .verified_files
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&file.id)
+        {
+            return "Unnamed file";
+        }
+        &file.name
     }
 
     fn observe(
@@ -1166,6 +1184,21 @@ impl Queue {
             self.count(BYTES, history.total_bytes);
             self.count(IMPORT_MS, elapsed_ms(started));
             let name = self.report_names().remove(&job.id);
+            if name.as_deref() == Some(job.job_name.as_str()) {
+                let mut verified = self
+                    .verified_files
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for item in items
+                    .iter()
+                    .filter(|i| i.kind != ItemKind::Directory && uses_job_name(i))
+                {
+                    if verified.len() >= MAX_REPORT_NAMES {
+                        verified.pop_first();
+                    }
+                    verified.insert(item.id);
+                }
+            }
             self.observe(&history, name.as_deref(), Ok(count));
         } else {
             tracing::info!(job = %job.id, "job removed while importing; result discarded");
@@ -1612,6 +1645,24 @@ fn tree(
         items.push(item);
     }
     Ok((items, blobs, files))
+}
+
+/// The job folder in `/content/<category>/<job>/…` and the file can each
+/// have their own duplicate suffix. Sidecars can have multiple extensions.
+fn uses_job_name(file: &Item) -> bool {
+    let Some(folder) = file.path.split('/').nth(3) else {
+        return false;
+    };
+    let stem = folder
+        .rsplit_once(" (")
+        .filter(|(_, n)| {
+            n.strip_suffix(')')
+                .is_some_and(|n| n.parse::<u32>().is_ok())
+        })
+        .map_or(folder, |(stem, _)| stem);
+    file.name
+        .strip_prefix(stem)
+        .is_some_and(|s| s.starts_with('.') || s.starts_with(" ("))
 }
 
 fn elapsed_ms(started: Instant) -> u64 {

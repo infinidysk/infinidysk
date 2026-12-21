@@ -4744,11 +4744,11 @@ type Signals = Arc<Mutex<Vec<(ItemId, String, bool)>>>;
 /// `health` with an action observer that records every call, in order, into `signals`.
 fn observed(health: Health, signals: &Signals) -> Health {
     let signals = Arc::clone(signals);
-    health.with_action_observer(move |item, name, needed| {
+    health.with_action_observer(move |item, needed| {
         signals
             .lock()
             .unwrap()
-            .push((item, name.to_owned(), needed));
+            .push((item.id, item.name.clone(), needed));
     })
 }
 

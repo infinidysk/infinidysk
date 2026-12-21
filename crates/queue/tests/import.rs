@@ -5400,6 +5400,31 @@ async fn the_import_observer_hears_each_committed_result_once() {
         db.history_entry(failing).await.unwrap().unwrap().status,
         JobStatus::Failed
     );
+
+    // Deobfuscation copies the job name to the video. The same basename
+    // can come from a verified submission or from part of a password.
+    let first = db
+        .item_by_path("/content/tv/good/good.mkv")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(queue.file_report_name(&first), "good.mkv");
+    queue
+        .enqueue(
+            &submit(r"job Password=placeholder-prefix\good.nzb"),
+            &good_xml,
+        )
+        .await
+        .unwrap();
+    assert!(queue.process_next().await);
+    let second = db
+        .item_by_path("/content/tv/good (2)/good.mkv")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(seen.lock().unwrap().last().unwrap().1, "Unnamed NZB");
+    assert_eq!(queue.file_report_name(&second), "Unnamed file");
+    assert_eq!(queue.file_report_name(&first), "good.mkv");
 }
 
 #[tokio::test(flavor = "multi_thread")]
