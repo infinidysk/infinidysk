@@ -558,13 +558,13 @@ pub async fn serve_with_primary(
     let health_events = Arc::clone(&notifications);
     let health = Health::new(db.clone(), Arc::clone(&client), arr_rx, health_rx)
         .context("setting up health checks")?
-        .with_action_observer(move |item, actionable| {
+        .with_action_observer(move |item, name, actionable| {
             let event = if actionable {
                 config::NotificationEvent::ActionNeeded
             } else {
                 config::NotificationEvent::HealthRecovered
             };
-            health_events.emit(event, item.0);
+            health_events.emit_file(event, item.0, name);
         })
         .with_category_owner(move |arr, folder| categories.owns_folder(arr, folder));
     let (health, busy) = gate_health(health, &queue, &vfs, analyzes, boot);

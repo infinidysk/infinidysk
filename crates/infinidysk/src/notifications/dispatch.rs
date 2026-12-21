@@ -16,7 +16,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::adapters::{Destination, Outcome, Resume};
-use super::delivery::{Delivery, Import, Notice, Summary};
+use super::delivery::{Delivery, Detail, Notice, Summary};
 use crate::config::{NotificationDestination, NotificationEvent as Event};
 
 const CAPACITY: usize = 256;
@@ -300,7 +300,7 @@ fn delivers_like(a: &NotificationDestination, b: &NotificationDestination) -> bo
 struct Queued {
     event: Event,
     subject: Uuid,
-    import: Option<Import>,
+    detail: Detail,
 }
 
 struct Route {
@@ -585,11 +585,19 @@ impl Notifications {
     }
 
     /// Called only for committed transitions. No network, task spawning or queue waits.
-    pub(crate) fn emit(&self, event: Event, subject: Uuid) {
+    pub(crate) fn emit_file(&self, event: Event, subject: Uuid, name: &str) {
         self.enqueue(&Queued {
             event,
             subject,
-            import: None,
+            detail: Detail::file(name),
+        });
+    }
+
+    pub(super) fn emit_provider(&self, event: Event, subject: Uuid, name: &str) {
+        self.enqueue(&Queued {
+            event,
+            subject,
+            detail: Detail::provider(name),
         });
     }
 
@@ -602,7 +610,7 @@ impl Notifications {
         self.enqueue(&Queued {
             event,
             subject: job.id.0,
-            import: Some(job.into()),
+            detail: Detail::Import(job.into()),
         });
     }
 
@@ -691,7 +699,7 @@ impl ImportBatch {
             self.flush_at = Instant::now() + COLLECT;
         }
         if self.jobs.insert(job.subject) {
-            self.summary.add(job.import);
+            self.summary.add(job.detail);
         }
     }
 
@@ -709,20 +717,21 @@ impl ImportBatch {
 
 /// Group consecutive health events already waiting for this receiver. Never wait
 /// to fill a batch or combine opposite transitions.
-fn batch(rx: &mut mpsc::Receiver<Queued>, pending: &mut Option<Queued>, event: Event) -> usize {
-    if !matches!(event, Event::ActionNeeded | Event::HealthRecovered) {
-        return 1;
-    }
-    let mut count = 1;
-    for _ in 1..CAPACITY {
-        let Ok(next) = rx.try_recv() else { break };
-        if next.event != event {
-            *pending = Some(next);
-            break;
+fn batch(rx: &mut mpsc::Receiver<Queued>, pending: &mut Option<Queued>, first: Queued) -> Summary {
+    let event = first.event;
+    let mut summary = Summary::default();
+    summary.add(first.detail);
+    if matches!(event, Event::ActionNeeded | Event::HealthRecovered) {
+        for _ in 1..CAPACITY {
+            let Ok(next) = rx.try_recv() else { break };
+            if next.event != event {
+                *pending = Some(next);
+                break;
+            }
+            summary.add(next.detail);
         }
-        count += 1;
     }
-    count
+    summary
 }
 
 fn new_job(recent: &mut VecDeque<Uuid>, id: Uuid) -> bool {
@@ -803,7 +812,7 @@ impl Worker {
                         }
                         continue;
                     }
-                    (event, Summary::new(batch(&mut rx, &mut pending, event)))
+                    (event, batch(&mut rx, &mut pending, job))
                 }
             };
             let overflow = self.status.overflow.load(Ordering::Relaxed);
@@ -975,7 +984,7 @@ mod tests {
         Queued {
             event,
             subject: Uuid::new_v4(),
-            import: None,
+            detail: Detail::File("file.mkv".into()),
         }
     }
 
@@ -1070,7 +1079,7 @@ mod tests {
             .collect();
         active.push(ok.clone());
         app.configure(&active);
-        app.emit(Event::HealthRecovered, Uuid::new_v4());
+        app.emit_file(Event::HealthRecovered, Uuid::new_v4(), "file.mkv");
         for _ in 0..4 {
             timeout(Duration::from_secs(2), arrived.recv())
                 .await
@@ -1078,15 +1087,19 @@ mod tests {
                 .unwrap();
         }
         let id = Uuid::new_v4();
-        app.emit(Event::ImportCompleted, id);
-        app.emit(Event::ActionNeeded, id);
+        app.emit_import(imported(id, "job", Ok(1)));
+        app.emit_file(Event::ActionNeeded, id, "file.mkv");
         let raw = timeout(Duration::from_secs(2), received.recv())
             .await
             .unwrap()
             .unwrap();
         let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(body["event"], "health.action_needed");
-        assert_eq!(body["data"]["count"], 1);
+        assert_eq!(body["message"], "file.mkv\nOpen Health for details.");
+        assert_eq!(
+            body["data"],
+            serde_json::json!({"count": 1, "files": ["file.mkv"]})
+        );
         assert!(!raw.contains(&id.to_string()));
         app.configure(std::slice::from_ref(&ok));
         assert_eq!(app.status().destinations.len(), 1);
@@ -1101,7 +1114,7 @@ mod tests {
         app.configure(std::slice::from_ref(&d));
         // The current-thread runtime won't poll the worker until we yield.
         for _ in 0..=CAPACITY {
-            app.emit(Event::ActionNeeded, Uuid::new_v4());
+            app.emit_file(Event::ActionNeeded, Uuid::new_v4(), "file.mkv");
         }
         let status = app.status();
         assert_eq!(status.dropped, 1);
@@ -1130,7 +1143,7 @@ mod tests {
         let mut d = hook(url);
         app.configure(std::slice::from_ref(&d));
         tokio::time::pause();
-        app.emit(Event::ImportFailed, Uuid::new_v4());
+        app.emit_import(imported(Uuid::new_v4(), "job", Err("Missing articles.")));
         tokio::task::yield_now().await;
         d.name = "renamed".into();
         app.configure(std::slice::from_ref(&d));
@@ -1152,8 +1165,8 @@ mod tests {
         let mut d = hook("http://127.0.0.1:1".into());
         d.events.push(Event::ImportCompleted);
         app.configure(std::slice::from_ref(&d));
-        app.emit(Event::ImportCompleted, Uuid::new_v4());
-        app.emit(Event::ImportFailed, Uuid::new_v4());
+        app.emit_import(imported(Uuid::new_v4(), "job", Ok(1)));
+        app.emit_import(imported(Uuid::new_v4(), "job", Err("Missing articles.")));
         tokio::task::yield_now().await;
         // Both import outcomes are still waiting for delivery.
         d.events.push(Event::HealthRecovered);
@@ -1189,7 +1202,7 @@ mod tests {
         let app = Notifications::new(CancellationToken::new());
         let mut d = hook(url);
         app.configure(std::slice::from_ref(&d));
-        app.emit(Event::ActionNeeded, Uuid::new_v4());
+        app.emit_file(Event::ActionNeeded, Uuid::new_v4(), "file.mkv");
         timeout(Duration::from_secs(2), sending.recv())
             .await
             .expect("the request reached the server");
@@ -1270,10 +1283,11 @@ mod tests {
         app.configure(&[d]);
         let id = Uuid::new_v4();
         app.emit_import(imported(id, "job 1", Ok(2)));
-        for _ in 0..200 {
-            app.emit(Event::ActionNeeded, Uuid::new_v4());
+        let names: Vec<_> = (1..=200).map(|n| format!("file-{n}.mkv")).collect();
+        for name in &names {
+            app.emit_file(Event::ActionNeeded, Uuid::new_v4(), name);
         }
-        app.emit(Event::HealthRecovered, Uuid::new_v4());
+        app.emit_file(Event::HealthRecovered, Uuid::new_v4(), "recovered.mkv");
         for (event, count) in [("health.action_needed", 200), ("health.recovered", 1)] {
             let body = timeout(Duration::from_secs(2), responses.recv())
                 .await
@@ -1282,11 +1296,16 @@ mod tests {
             assert_eq!(body["event"], event);
             assert_eq!(body["data"]["count"], count);
             if count > 1 {
-                assert!(
-                    body["message"]
-                        .as_str()
-                        .unwrap()
-                        .contains(&count.to_string())
+                assert_eq!(body["data"]["files"], serde_json::json!(names));
+                assert_eq!(
+                    body["message"],
+                    "200 files need attention. Open Health for details.\n• file-1.mkv\n• file-2.mkv\n• file-3.mkv\n… and 197 more"
+                );
+            } else {
+                assert_eq!(body["data"]["files"], serde_json::json!(["recovered.mkv"]));
+                assert_eq!(
+                    body["message"],
+                    "recovered.mkv\nThis file passed its health check."
                 );
             }
         }
@@ -1321,6 +1340,60 @@ mod tests {
             "3 files imported from 2 NZBs.\n• job 1 — tv · 1.2 GB · 2 files\n• job 2 — tv · 1.2 GB · 1 file"
         );
         assert_eq!(app.status().dropped, 0);
+        app.configure(&[]);
+    }
+
+    #[tokio::test]
+    async fn provider_alerts_include_the_sampled_name_on_outage_and_recovery() {
+        use crate::notifications::{ProviderAlerts, providers::blocked_provider};
+
+        let (tx, mut received) = mpsc::channel(2);
+        let url = serve(Router::new().route(
+            "/",
+            post(
+                move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    tx.send(body).await.unwrap();
+                    StatusCode::NO_CONTENT
+                },
+            ),
+        ))
+        .await;
+        let app = Notifications::new(CancellationToken::new());
+        let mut d = hook(url);
+        d.events = vec![Event::ProviderUnavailable, Event::ProviderRecovered];
+        app.configure(&[d]);
+        let mut alerts = ProviderAlerts::default();
+        let mut provider = blocked_provider(Uuid::new_v4());
+        let start = std::time::Instant::now();
+        for minute in 0..=5 {
+            alerts.sample(
+                std::slice::from_ref(&provider),
+                start + Duration::from_mins(minute),
+                &app,
+            );
+        }
+        provider.name = "Backup".into();
+        provider.open_for = None;
+        alerts.sample(&[provider], start + Duration::from_mins(6), &app);
+        for (event, name, message) in [
+            (
+                "provider.unavailable",
+                "Primary / EU",
+                "Primary / EU has been unavailable for five minutes. Open Providers for details.",
+            ),
+            ("provider.recovered", "Backup", "Backup is available again."),
+        ] {
+            let body = timeout(Duration::from_secs(2), received.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(body["event"], event);
+            assert_eq!(body["message"], message);
+            assert_eq!(
+                body["data"],
+                serde_json::json!({"count": 1, "provider": name})
+            );
+        }
         app.configure(&[]);
     }
 
@@ -1815,7 +1888,7 @@ mod tests {
         // A worker's cooldown refuses a test of the same service at once.
         let saved = hook(format!("{url}/saved"));
         app.configure(std::slice::from_ref(&saved));
-        app.emit(Event::ActionNeeded, Uuid::new_v4());
+        app.emit_file(Event::ActionNeeded, Uuid::new_v4(), "file.mkv");
         timeout(Duration::from_secs(5), async {
             while app.status().destinations[0].error.is_none() {
                 sleep(Duration::from_millis(10)).await;
@@ -1843,7 +1916,7 @@ mod tests {
             enabled: true,
             ..draft.clone()
         }]);
-        app.emit(Event::ActionNeeded, Uuid::new_v4());
+        app.emit_file(Event::ActionNeeded, Uuid::new_v4(), "file.mkv");
         assert_eq!(app.status().destinations[0].paused_reason, Some(LIMITED));
         assert_eq!(app.status().destinations[0].dropped, 1);
         assert_eq!(hits.load(Ordering::SeqCst), 2, "the worker has not sent");
@@ -2292,7 +2365,7 @@ mod tests {
             status: Arc::clone(&status),
             retire,
         });
-        app.emit(Event::ActionNeeded, Uuid::new_v4());
+        app.emit_file(Event::ActionNeeded, Uuid::new_v4(), "file.mkv");
         assert!(wait_for(Duration::from_secs(1), || calls.load(Ordering::SeqCst) == 1).await);
         // During the two-second backoff a test meets a one-second pause.
         status.gates.record(
@@ -2302,11 +2375,11 @@ mod tests {
             },
             Duration::ZERO,
         );
-        app.emit(Event::ActionNeeded, Uuid::new_v4());
+        app.emit_file(Event::ActionNeeded, Uuid::new_v4(), "file.mkv");
         {
             // A pause being written counts as in force. The producer does not wait.
             let _writer = status.gates.service.paused.write().unwrap();
-            app.emit(Event::ActionNeeded, Uuid::new_v4());
+            app.emit_file(Event::ActionNeeded, Uuid::new_v4(), "file.mkv");
         }
         assert_eq!(status.snapshot().dropped, 2);
         // Only the retry goes out once the pause ends.

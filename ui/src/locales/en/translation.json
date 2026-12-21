@@ -1469,19 +1469,19 @@
     "enable": "Enable {{name}}",
     "event": {
       "health_action_needed": {
-        "hint": "A file enters the Needs action list on the Health page.",
+        "details": "Shows the file name when a file enters Needs action on the Health page.",
         "label": "File needs action"
       },
       "health_recovered": {
-        "hint": "A scheduled check finds that a file needing action is usable again.",
+        "details": "Shows the file name when a scheduled check finds that a file needing action is usable again.",
         "label": "File recovered"
       },
       "provider_recovered": {
-        "hint": "A provider that was unavailable works again.",
+        "details": "Shows the provider name when it becomes available again.",
         "label": "Provider recovered"
       },
       "provider_unavailable": {
-        "hint": "A provider has been unavailable for five minutes.",
+        "details": "Shows the provider name after five minutes of unavailability.",
         "label": "Provider unavailable"
       },
       "queue_import_completed": {

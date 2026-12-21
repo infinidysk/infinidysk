@@ -118,6 +118,39 @@ pub(super) fn outcome(
     }
 }
 
+// Leave space for the count and overflow line on Pushover (1024 bytes).
+const SHOWN: usize = 3;
+
+#[derive(Clone)]
+pub(super) enum Detail {
+    Import(Import),
+    File(String),
+    Provider(String),
+}
+
+impl Detail {
+    pub(super) fn file(name: &str) -> Self {
+        Self::File(label(name).unwrap_or_else(|| "Unnamed file".into()))
+    }
+
+    pub(super) fn provider(name: &str) -> Self {
+        // Display names can contain punctuation such as "Primary / EU".
+        // Don't forward a connection URL or pasted user:password@host.
+        let name = if name.len() > 255
+            || name.trim().is_empty()
+            || name.trim_start().starts_with(['/', '\\'])
+            || name.contains("://")
+            || (name.contains(':') && name.contains('@'))
+            || has_password_marker(name)
+        {
+            "A provider".into()
+        } else {
+            name.trim().replace(char::is_control, " ")
+        };
+        Self::Provider(name)
+    }
+}
+
 /// Only these fields may leave the server. Keep raw NZB names and errors in History.
 #[derive(Clone, Serialize)]
 pub(super) struct Import {
@@ -131,13 +164,13 @@ pub(super) struct Import {
     reason: Option<&'static str>,
 }
 
+fn has_password_marker(value: &str) -> bool {
+    value.contains("{{") || value.to_ascii_lowercase().contains("password=")
+}
+
 /// Skip unexpected legacy paths and names that still carry a password marker.
 fn label(value: &str) -> Option<String> {
-    if value.len() > names::MAX_NAME
-        || value.contains(['/', '\\'])
-        || value.contains("{{")
-        || value.to_ascii_lowercase().contains("password=")
-    {
+    if value.len() > names::MAX_NAME || value.contains(['/', '\\']) || has_password_marker(value) {
         return None;
     }
     names::sanitize(value)
@@ -181,6 +214,10 @@ pub(super) struct Summary {
     pub count: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     imports: Vec<Import>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    files: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
 }
 
 impl Summary {
@@ -191,16 +228,45 @@ impl Summary {
         }
     }
 
-    pub(super) fn add(&mut self, import: Option<Import>) {
+    pub(super) fn add(&mut self, detail: Detail) {
         self.count += 1;
-        if let Some(import) = import {
-            self.imports.push(import);
+        match detail {
+            Detail::Import(import) => self.imports.push(import),
+            Detail::File(name) => self.files.push(name),
+            Detail::Provider(name) => self.provider = Some(name),
         }
     }
 
+    fn listed(&self, mut body: String, lines: impl Iterator<Item = impl AsRef<str>>) -> String {
+        for line in lines.take(SHOWN) {
+            let _ = write!(body, "\n• {}", clip(line.as_ref(), 300));
+        }
+        if self.count > SHOWN {
+            let _ = write!(body, "\n… and {} more", self.count - SHOWN);
+        }
+        body
+    }
+
+    fn health_body(&self, needed: bool) -> String {
+        if let [name] = self.files.as_slice() {
+            return if needed {
+                format!("{name}\nOpen Health for details.")
+            } else {
+                format!("{name}\nThis file passed its health check.")
+            };
+        }
+        let heading = if needed {
+            format!(
+                "{} files need attention. Open Health for details.",
+                self.count
+            )
+        } else {
+            format!("{} files passed their health checks.", self.count)
+        };
+        self.listed(heading, self.files.iter())
+    }
+
     fn import_body(&self, completed: bool) -> String {
-        // Leave space for the total and overflow line on Pushover (1024 bytes).
-        const SHOWN: usize = 3;
         if self.imports.is_empty() {
             return "Open History for details.".into();
         }
@@ -215,21 +281,19 @@ impl Summary {
             }
             return body;
         }
-        let mut body = if completed {
+        let body = if completed {
             let files = self.imports.iter().filter_map(|job| job.files).sum();
             format!("{} imported from {} NZBs.", file_count(files), self.count)
         } else {
             format!("{} imports failed.", self.count)
         };
-        for job in self.imports.iter().take(SHOWN) {
-            let detail = job.reason.map_or_else(|| job.details(), str::to_owned);
-            let line = format!("{} — {detail}", job.name);
-            let _ = write!(body, "\n• {}", clip(&line, 300));
-        }
-        if self.count > SHOWN {
-            let _ = write!(body, "\n… and {} more", self.count - SHOWN);
-        }
-        body
+        self.listed(
+            body,
+            self.imports.iter().map(|job| {
+                let detail = job.reason.map_or_else(|| job.details(), str::to_owned);
+                format!("{} — {detail}", job.name)
+            }),
+        )
     }
 }
 
@@ -247,7 +311,7 @@ pub(super) struct Notice {
 impl Notice {
     pub(super) fn new(event: Option<NotificationEvent>, summary: &Summary) -> Self {
         use NotificationEvent as E;
-        let count = summary.count;
+        let provider = summary.provider.as_deref().unwrap_or("A provider");
         let (title, body, severity) = match event {
             Some(E::ImportFailed) => ("Import failed", summary.import_body(false), Severity::Error),
             Some(E::ImportCompleted) => (
@@ -257,31 +321,24 @@ impl Notice {
             ),
             Some(E::ActionNeeded) => (
                 "Manual intervention required",
-                if count == 1 {
-                    "A file needs attention. Open Health for details.".into()
-                } else {
-                    format!("{count} files need attention. Open Health for details.")
-                },
+                summary.health_body(true),
                 Severity::Warning,
             ),
             Some(E::HealthRecovered) => (
                 "File recovered",
-                if count == 1 {
-                    "A file that needed attention passed its health check.".into()
-                } else {
-                    format!("{count} files that needed attention passed their health checks.")
-                },
+                summary.health_body(false),
                 Severity::Success,
             ),
             Some(E::ProviderUnavailable) => (
                 "Provider unavailable",
-                "A provider has been unavailable for five minutes. Open Providers for details."
-                    .into(),
+                format!(
+                    "{provider} has been unavailable for five minutes. Open Providers for details."
+                ),
                 Severity::Error,
             ),
             Some(E::ProviderRecovered) => (
                 "Provider recovered",
-                "A provider is available again.".into(),
+                format!("{provider} is available again."),
                 Severity::Success,
             ),
             None => (
@@ -337,12 +394,32 @@ mod tests {
     }
 
     #[test]
+    fn file_paths_and_provider_credentials_stay_out_of_chat_and_webhooks() {
+        let mut files = Summary::default();
+        files.add(Detail::file("/folder/file.mkv"));
+        let file = Notice::new(Some(NotificationEvent::ActionNeeded), &files);
+        assert_eq!(file.body, "Unnamed file\nOpen Health for details.");
+        assert_eq!(json!(files)["files"], json!(["Unnamed file"]));
+
+        for name in [
+            "placeholder-user:placeholder-password@example.com",
+            "Primary PASSWORD=placeholder-password",
+        ] {
+            let mut providers = Summary::default();
+            providers.add(Detail::provider(name));
+            let provider = Notice::new(Some(NotificationEvent::ProviderRecovered), &providers);
+            assert_eq!(provider.body, "A provider is available again.");
+            assert_eq!(json!(providers)["provider"], "A provider");
+        }
+    }
+
+    #[test]
     fn discord_shows_the_import_name_and_file_count_without_pinging_the_channel() {
         let discord = Destination::Discord {
             url: "https://discord.com/api/webhooks/1/placeholder-token".into(),
         };
         let mut summary = Summary::default();
-        summary.add(Some(Import::from(ImportReport {
+        summary.add(Detail::Import(Import::from(ImportReport {
             id: infinidysk_core::JobId::new(),
             name: "job @everyone",
             category: "tv",

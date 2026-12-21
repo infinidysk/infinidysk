@@ -4739,12 +4739,17 @@ async fn sportarr_category_protects_a_download_before_link_adoption() {
     }
 }
 
-type Signals = Arc<Mutex<Vec<(ItemId, bool)>>>;
+type Signals = Arc<Mutex<Vec<(ItemId, String, bool)>>>;
 
 /// `health` with an action observer that records every call, in order, into `signals`.
 fn observed(health: Health, signals: &Signals) -> Health {
     let signals = Arc::clone(signals);
-    health.with_action_observer(move |item, needed| signals.lock().unwrap().push((item, needed)))
+    health.with_action_observer(move |item, name, needed| {
+        signals
+            .lock()
+            .unwrap()
+            .push((item, name.to_owned(), needed));
+    })
 }
 
 /// Makes `item` due now in the state it has.
@@ -4790,7 +4795,10 @@ async fn the_action_observer_hears_a_file_enter_and_leave_action_needed() {
         db.health(item.id).await.unwrap().unwrap().1.state,
         HealthState::ActionNeeded
     );
-    assert_eq!(*signals.lock().unwrap(), [(item.id, true)]);
+    assert_eq!(
+        *signals.lock().unwrap(),
+        [(item.id, item.name.clone(), true)]
+    );
 
     // A daily check that still misses keeps the file where it is.
     due(&db, &item).await;
@@ -4798,7 +4806,10 @@ async fn the_action_observer_hears_a_file_enter_and_leave_action_needed() {
     let (_, still) = db.health(item.id).await.unwrap().unwrap();
     assert_eq!(still.state, HealthState::ActionNeeded);
     assert!(still.last_check.is_some(), "the check ran");
-    assert_eq!(*signals.lock().unwrap(), [(item.id, true)]);
+    assert_eq!(
+        *signals.lock().unwrap(),
+        [(item.id, item.name.clone(), true)]
+    );
 
     due(&db, &item).await;
     assert!(good.step().await.unwrap());
@@ -4808,7 +4819,10 @@ async fn the_action_observer_hears_a_file_enter_and_leave_action_needed() {
     );
     assert_eq!(
         *signals.lock().unwrap(),
-        [(item.id, true), (item.id, false)]
+        [
+            (item.id, item.name.clone(), true),
+            (item.id, item.name.clone(), false)
+        ]
     );
 
     // A routine check of a healthy file is no recovery.
