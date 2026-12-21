@@ -441,9 +441,9 @@ struct Chain {
 /// Articles held by the job and the size at which to check for cache evictions again.
 struct Bodies {
     entries: HashMap<String, Held>,
-    /// Last articles whose sizes we inferred after a missing or corrupt BODY.
+    /// Last articles and pair probes whose sizes we inferred after a missing or corrupt BODY.
     unavailable_tails: HashSet<String>,
-    /// Reads through a planned layout that found only copies at another offset.
+    /// Reads that found only copies at another offset or of another decoded length.
     misplaced: HashMap<String, HashSet<u64>>,
     /// NZB files to measure on every subsequent pass.
     remeasure: HashSet<usize>,
@@ -657,11 +657,11 @@ impl Articles for Job {
             let (_slot, probe) = self.slot().await;
             self.progress.request();
             let body = async {
-                if let Some(body) = self.client.repaired(id, expect).await? {
-                    return Ok(body.data);
-                }
                 if let Some(data) = cached {
-                    return Ok(data);
+                    let repair = self.client.repaired(id, None).await?;
+                    return Ok(repair
+                        .filter(|b| expect.is_none_or(|e| e.admits_body(b)))
+                        .map_or(data, |b| b.data));
                 }
                 let body = if self.inspected() {
                     self.client
@@ -669,7 +669,7 @@ impl Articles for Job {
                         .await?
                 } else {
                     self.client
-                        .provider_body_with(id, Workload::Queue, Some(&probe), None, expect)
+                        .body_with(id, Workload::Queue, Some(&probe), None, expect)
                         .await?
                 };
                 Ok(body.data)
@@ -681,7 +681,8 @@ impl Articles for Job {
             // container walk can instead count the read as inconclusive.
             if let (Err(infinidysk_nntp::Error::Placement(p)), Some(expected)) = (&body, expect)
                 && p.agree
-                && expected.offset != p.offset
+                && (expected.offset != p.offset
+                    || p.decoded.is_some_and(|len| !expected.admits(p.offset, len)))
             {
                 self.bodies()
                     .misplaced
@@ -799,7 +800,7 @@ async fn plan(
     let firsts = join_all(nzb.files.iter().map(|f| {
         let (job, id, n) = (Arc::clone(job), f.segments[0].id.clone(), f.segments.len());
         async move {
-            let body = fetch(&job, &id, Some(0)).await?;
+            let body = fetch(&job, &id, Some(Expect::at(0))).await?;
             Ok::<_, Error>(body.map(|body| First::keep(&job, id, body, n)))
         }
     }))
@@ -1042,6 +1043,11 @@ async fn plan(
             input.proof.clone(),
         );
         let gap = nzb.files[i].gap;
+        let pairs = if job.verify_article_offsets {
+            Vec::new()
+        } else {
+            layout::suspects(&nzb.files[i].segments)
+        };
         let conflict = par2.nonuniform.contains(&i) || remeasure.contains(&i);
         // RAR headers say how much of each volume the members use, so a volume cut short
         // fails when its sets are read.
@@ -1064,7 +1070,7 @@ async fn plan(
                 });
             };
             layout(
-                &job, name, ids, first, proof, gap, conflict, archive, &repairs,
+                &job, name, ids, &pairs, first, proof, gap, conflict, archive, &repairs,
             )
             .await
         }

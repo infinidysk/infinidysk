@@ -49,9 +49,13 @@ where
         .collect()
 }
 
-/// A body, or `None` when every provider lacks a usable copy matching `begin`.
-pub(super) async fn fetch(job: &Job, id: &str, begin: Option<u64>) -> Result<Option<Body>, Error> {
-    read(job, id, begin.map(Expect::at), false).await
+/// A body, or `None` when no provider has a usable copy at the requested placement.
+pub(super) async fn fetch(
+    job: &Job,
+    id: &str,
+    expect: Option<Expect>,
+) -> Result<Option<Body>, Error> {
+    read(job, id, expect, false).await
 }
 
 /// Only offset verification skips caching these bodies, including alternate

@@ -209,33 +209,19 @@ impl Volume {
         };
         // A body posted elsewhere is never the bytes this place needs, trusted sizes or
         // not: an id listed twice can name another part on another provider in each place.
-        let begin = (trusted || !segment.id.is_empty()).then_some(at);
+        let expect = (trusted || !segment.id.is_empty()).then_some(Expect::exact(at, segment.size));
         if !segment.id.is_empty()
             && let Some((part, len)) = job.held(&segment.id, at, range.clone())
+            && len == u64::from(segment.size)
         {
-            if len != u64::from(segment.size) {
-                return Err(failed(format!(
-                    "{}: segment sizes disagree with the yEnc headers",
-                    self.name
-                )));
-            }
             return Ok(part);
         }
         let cached = !segment.id.is_empty()
-            && job
-                .bodies()
-                .entries
-                .get(&segment.id)
-                .is_some_and(|held| held.offset == at && held.data().is_some());
-        let expect = begin.map(|offset| {
-            if job.verify_article_offsets && trusted {
-                Expect::exact(offset, segment.size)
-            } else {
-                Expect::at(offset)
-            }
-        });
+            && job.bodies().entries.get(&segment.id).is_some_and(|held| {
+                held.offset == at && held.len == u64::from(segment.size) && held.data().is_some()
+            });
         let data = if job.inspected() && !cached && !segment.id.is_empty() {
-            fetch(job, &segment.id, begin)
+            fetch(job, &segment.id, expect)
                 .await?
                 .ok_or_else(|| missing(&self.name))?
                 .data
@@ -257,7 +243,7 @@ impl Volume {
                         tracing::debug!(
                             target: "infinidysk_queue::import",
                             file = %self.name,
-                            expected_offset = begin,
+                            expected_offset = at,
                             offset = placement.offset,
                             len = placement.len,
                             "no copy of a segment is posted where the layout puts it"

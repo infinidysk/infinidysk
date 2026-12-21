@@ -1321,7 +1321,39 @@ impl Client {
     }
 
     async fn body_tagged(&self, message_id: &str, tag: Tag) -> Result<Body, Error> {
-        let local = match self.repaired(message_id, tag.expect).await {
+        // During import the layout is still a guess. A valid repair at
+        // another range is placement evidence if no provider can match it.
+        let requested = tag.expect.filter(|_| tag.workload != Workload::Queue);
+        let local = match self.repaired(message_id, requested).await {
+            Ok(Some(body)) if tag.expect.is_some_and(|e| !e.admits_body(&body)) => {
+                let mut local = Placement {
+                    offset: body.offset,
+                    len: body.announced,
+                    decoded: Some(body.data.len() as u64),
+                    file_size: body.file_size,
+                    part: body.part,
+                    total: body.total,
+                    provider: 0,
+                    providers: 0,
+                    agree: true,
+                };
+                return self.provider_body_tagged(message_id, tag).await.map_err(
+                    |error| match error {
+                        Error::Placement(mut p) => {
+                            // The framer rejects a wrong offset before decoding.
+                            // In that case only the posted headers can be compared.
+                            if p.decoded.is_none() {
+                                local.decoded = None;
+                            }
+                            p.agree &= same_place(&p, &local);
+                            Error::Placement(p)
+                        }
+                        Error::NotFound => Error::Placement(Box::new(local)),
+                        e if e.is_bad_copy() => Error::Placement(Box::new(local)),
+                        e => e,
+                    },
+                );
+            }
             Ok(Some(body)) => return Ok(body),
             Ok(None) => None,
             Err(error) => Some(error),
