@@ -9,7 +9,7 @@ use infinidysk_core::{BlobId, blob, repair::Patch};
 use infinidysk_db::{
     now_ms,
     repair::MAX_PATCHES,
-    repair_jobs::{Claim, DAMAGED, EXHAUSTED, Job},
+    repair_jobs::{Claim, DAMAGED, EXHAUSTED, Job, Settlement},
 };
 use infinidysk_health::{Availability, AvailabilityOptions, AvailabilityProgress};
 use infinidysk_nntp::{Client, patch};
@@ -41,6 +41,10 @@ const AVAILABLE: &str =
     "Articles are available. Body spot checks passed; full byte integrity was not checked.";
 const HASH_ONLY: &str =
     "Whole-file hashes matched. Some files have no slice checksums for locating damage.";
+
+const fn hash_reason(hash_only: bool) -> &'static str {
+    if hash_only { HASH_ONLY } else { "" }
+}
 
 /// Ends the job with no automatic retry: content, metadata, ownership or a fixed limit.
 #[derive(Debug, thiserror::Error)]
@@ -122,7 +126,7 @@ impl Outcome {
                 | Self::RefreshBusy
                 | Self::Blocked(..)
         );
-        let hashes = |hash_only| if hash_only { HASH_ONLY } else { "" }.to_owned();
+        let hashes = |hash_only| hash_reason(hash_only).to_owned();
         let (state, reason, retry, outcome) = match self {
             Self::Escalated => return None,
             Self::Available(_) => (2, AVAILABLE.to_owned(), None, 0),
@@ -183,9 +187,8 @@ pub(super) struct Progress {
     pub(super) store_bytes: u64,
     phase: Arc<Mutex<&'static str>>,
     watch: Arc<infinidysk_core::wait::Watch>,
-    stored: AtomicU64,
     verified: AtomicU64,
-    /// A publication settled, so the attempt's result stands even after its time limit.
+    /// A publication saved the attempt's result, which stands even after its time limit.
     published: AtomicBool,
     availability: Arc<AvailabilityProgress>,
     requests: Arc<repair::Progress>,
@@ -198,7 +201,6 @@ impl Default for Progress {
             store_bytes: STORE_BYTES,
             phase: Arc::new(Mutex::new("")),
             watch: Arc::default(),
-            stored: AtomicU64::default(),
             verified: AtomicU64::default(),
             published: AtomicBool::default(),
             availability: Arc::default(),
@@ -225,9 +227,7 @@ impl Progress {
         (
             job.transferred_bytes
                 .saturating_add(i64::try_from(self.transferred()).unwrap_or(i64::MAX)),
-            job.stored_bytes.saturating_add(
-                i64::try_from(self.stored.load(Ordering::Relaxed)).unwrap_or(i64::MAX),
-            ),
+            job.stored_bytes,
         )
     }
 
@@ -470,7 +470,10 @@ impl Repairs {
             return;
         };
         if failed {
-            tracing::warn!(job = %job.id, reason = %finish.reason, "repair did not finish");
+            tracing::warn!(job = %job.id, reason = %finish.reason, "repair did not finish with a confirmed result");
+        }
+        if progress.published.load(Ordering::Relaxed) {
+            return;
         }
         let claim = job.claim();
         loop {
@@ -1022,7 +1025,7 @@ impl Repairs {
             updates.push((source.clone(), data));
         }
         let repaired = !pending.is_empty();
-        let stored_bytes = pending.iter().map(|(_, bytes)| bytes.len() as u64).sum();
+        let stored_bytes: u64 = pending.iter().map(|(_, bytes)| bytes.len() as u64).sum();
         let receipts = if repaired {
             progress.phase("Saving repaired articles");
             self.stage(pending, progress.store_bytes, cancel)
@@ -1038,7 +1041,19 @@ impl Repairs {
             );
             progress.phase("Publishing repaired articles");
             let mut publisher = publisher.clone();
-            publisher.claim = Some(job.claim());
+            // No provider read follows, so these counters are final.
+            let (transferred, stored) = progress.counters(job);
+            let (completed_requests, missing_requests) = progress.requests(job);
+            publisher.settlement = Some(Settlement {
+                claim: job.claim(),
+                reason: hash_reason(hash_only),
+                verified: i64::try_from(progress.verified.load(Ordering::Relaxed))
+                    .unwrap_or(i64::MAX),
+                transferred,
+                stored: stored.saturating_add(i64::try_from(stored_bytes).unwrap_or(i64::MAX)),
+                completed_requests,
+                missing_requests,
+            });
             let published = publisher
                 .publish_files(source.clone(), receipts, updates, cancel)
                 .await?;
@@ -1048,16 +1063,13 @@ impl Repairs {
                 return Ok(Outcome::Restarted);
             }
             progress.published.store(true, Ordering::Relaxed);
-            progress.stored.fetch_add(stored_bytes, Ordering::Relaxed);
+        } else if let Err(error) = self.db.wake_par2(source.nzb(), now_ms()).await {
+            // The result stands; Health then runs its next check at its scheduled time.
+            tracing::warn!(reason = %error, "could not request a health check after this repair");
         }
         // Only offer packets after every sibling checked out and publication succeeded.
         // The writer checks ownership again, and never holds up the import.
         super::bucket::kept::Batch::offer(copies, &self.db, &source, cancel);
-        // The repair stands either way; Health then runs its next check at its scheduled
-        // time. Waiting imports wake when the result is saved.
-        if let Err(error) = self.db.wake_par2(source.nzb(), now_ms()).await {
-            tracing::warn!(reason = %error, "could not request a health check after this repair");
-        }
         Ok(if repaired {
             Outcome::Repaired { hash_only }
         } else {
