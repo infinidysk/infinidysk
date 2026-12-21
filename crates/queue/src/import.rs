@@ -304,6 +304,8 @@ struct First {
     file_size: u64,
     total: Option<u32>,
     len: u64,
+    /// Set when offset verification may place this article without reading it again.
+    digest: Option<[u8; 32]>,
     /// For a RAR volume, where its scan reads next past this article; `None` keeps the
     /// file's last article whole.
     resume: Option<u64>,
@@ -315,6 +317,8 @@ impl First {
     /// volume posted in one keeps it whole: its end is read too.
     fn keep(job: &Job, id: String, body: Body, segments: usize) -> Self {
         let len = body.data.len();
+        let digest =
+            (job.verify_article_offsets && segments > 2).then(|| articles::digest(&body.data));
         let scan = scan(&body.data);
         let held = match &scan {
             Some(s) if s.later && segments > 1 => {
@@ -329,6 +333,7 @@ impl First {
             file_size: body.file_size,
             total: body.total,
             len: len as u64,
+            digest,
             resume: scan.map(|s| s.resume),
         }
     }

@@ -1590,6 +1590,129 @@ async fn playback_finds_a_connection_imports_leave_free() {
     }
 }
 
+/// Polls `future` once and requires it to wait.
+async fn assert_waits<F: Future + Unpin>(future: &mut F, case: &str) {
+    tokio::select! {
+        biased;
+        _ = future => panic!("{case}: finished without a free slot"),
+        () = std::future::ready(()) => {}
+    }
+}
+
+#[tokio::test]
+async fn playback_progresses_while_background_work_fills_a_small_pool() {
+    const PLAYBACK: usize = 4;
+    let corpus = Corpus::generate(1025, PLAYBACK + 1, ARTICLE_SIZE);
+    let payload = |index: usize| &corpus.data[index * ARTICLE_SIZE..][..ARTICLE_SIZE];
+    let playback_id = &corpus.articles[PLAYBACK].message_id;
+    let probes = [
+        (Workload::Health, false),
+        (Workload::Health, true),
+        (Workload::Queue, true),
+    ];
+    for (connections, (workload, stat)) in
+        (1..=4).flat_map(|connections| probes.map(|probe| (connections, probe)))
+    {
+        let command = if stat { "STAT" } else { "BODY" };
+        let case = format!("{connections} connections, {} {command}", workload.label());
+        // Four connections keep one back for playback; smaller pools have no reserve.
+        let held = connections.min(3);
+        let scenario = async {
+            let server = LoopbackServer::start(corpus.articles.clone())
+                .await
+                .unwrap();
+            let port = server.addr().port();
+            let downloads = Downloads::new(connections);
+            // Longer than a whole case, so no transport timeout can free a held slot.
+            let timeout = Duration::from_secs(10);
+            let endpoint = Endpoint::new("127.0.0.1", port, TlsMode::Plain, None, timeout).unwrap();
+            let config = PoolConfig {
+                max_connections: connections,
+                pipeline_depth: 1,
+                idle_timeout: timeout,
+                min_connections: 0,
+            };
+            let client = Arc::new(Client::new([Provider {
+                pool: Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap(),
+                ..provider(port, 0, None, &downloads)
+            }]));
+            let hold = |index: usize| {
+                let id = &corpus.articles[index].message_id;
+                if stat {
+                    server.hold_stat(id)
+                } else {
+                    server.hold_article(id)
+                }
+            };
+            // A BODY as PAR2 repair reads it, or an availability check.
+            let background = |index: usize| {
+                let client = Arc::clone(&client);
+                let id = corpus.articles[index].message_id.clone();
+                Box::pin(async move {
+                    let result = if stat {
+                        client.stat(&id, workload, None).await.map(|()| None)
+                    } else {
+                        client
+                            .provider_body_placed_within(&id, workload, None, None, None)
+                            .await
+                            .map(|body| Some(body.data))
+                    };
+                    (index, result.unwrap())
+                })
+            };
+
+            let mut tasks = tokio::task::JoinSet::new();
+            let mut releases = Vec::new();
+            for index in 0..held {
+                let (arrived, release) = hold(index);
+                tasks.spawn(background(index));
+                arrived.await.unwrap();
+                releases.push(release);
+            }
+            // One more queues ahead of playback. Its reply is held too, so playback
+            // cannot finish if it takes the slot playback needs.
+            let (_arrived, release) = hold(held);
+            releases.push(release);
+            let mut competitor = background(held);
+            assert_waits(&mut competitor, &case).await;
+            tasks.spawn(competitor);
+            assert_eq!(client.background_free_permits(), Some(0), "{case}");
+            assert_eq!(client.free_permits(), Some(connections - held), "{case}");
+
+            let mut playback = Box::pin(body(&client, playback_id));
+            if connections == held {
+                assert_waits(&mut playback, &case).await;
+                releases.remove(0).send(()).unwrap();
+            }
+            assert_eq!(playback.await.unwrap().data, payload(PLAYBACK), "{case}");
+
+            // Each send succeeds only while the server still holds that reply.
+            for release in releases {
+                release.send(()).unwrap();
+            }
+            while let Some(task) = tasks.join_next().await {
+                let (index, data) = task.unwrap();
+                if let Some(data) = data {
+                    assert_eq!(data, payload(index), "{case}");
+                }
+            }
+            // The wait left no remembered miss: the same article is asked for again.
+            let again = body(&client, playback_id).await.unwrap();
+            assert_eq!(again.data, payload(PLAYBACK), "{case}");
+            assert_eq!(server.body_counts()[playback_id], 2, "{case}");
+            assert_eq!(client.missing_hits(), 0, "{case}");
+
+            assert_eq!(client.free_permits(), Some(connections), "{case}");
+            assert_eq!(client.background_free_permits(), Some(held), "{case}");
+            assert_eq!(downloads.available_permits(), connections, "{case}");
+            assert_eq!(client.stats()[0].busy, 0, "{case}");
+        };
+        tokio::time::timeout(Duration::from_secs(5), scenario)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: stalled"));
+    }
+}
+
 #[tokio::test]
 async fn pipelined_requests_count_once_per_connection() {
     let corpus = Corpus::generate(1025, 4, 2_000_000);
