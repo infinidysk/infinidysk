@@ -3254,6 +3254,44 @@ async fn repair_of_a_damaged_inner_nzb_keeps_the_inner_source_and_password() {
 }
 
 #[tokio::test]
+async fn an_ambiguous_inner_header_keeps_the_wrapper_for_sab_retry() {
+    let archive = fixture("archive/tests/fixtures/aes-4hp.rar");
+    let mut articles = post("ambiguous-inner", "pack.rar", &archive, 1000);
+    let release = String::from_utf8(nzb(&[("pack.rar", &articles, archive.len(), 1000)]))
+        .unwrap()
+        .replacen(
+            "<nzb>",
+            "<nzb><head><meta type=\"password\">placeholder-wrong</meta></head>",
+            1,
+        );
+    let outer = wrap("ambiguous-wrapper", release.as_bytes(), &mut articles);
+    let (_server, queue) = setup(articles).await;
+    queue.enable_par2();
+    let db = queue.db();
+
+    let first = run(&queue, db, &outer).await;
+    assert!(db.par2_jobs().await.unwrap().is_empty());
+    let id = queue.retry(first.id).await.unwrap();
+    let queued = db.queue().await.unwrap()[0].nzb_blob;
+    let queued = db.blob(queued).await.unwrap().unwrap();
+    assert_eq!(blob::decode_nzb(&queued).unwrap(), outer);
+    assert!(queue.process_next().await);
+    let retried = db.history_entry(id).await.unwrap().unwrap();
+
+    for history in [first, retried] {
+        assert_eq!(history.status, JobStatus::Failed);
+        assert_eq!(
+            history.fail_message.as_deref(),
+            Some("pack.rar: wrong archive password, or the encrypted header is damaged.")
+        );
+        let stored = db.blob(history.nzb_blob.unwrap()).await.unwrap().unwrap();
+        assert_eq!(blob::decode_nzb(&stored).unwrap(), outer);
+    }
+    assert!(db.par2_jobs().await.unwrap().is_empty());
+    assert_eq!(db.children(ItemId::CONTENT).await.unwrap(), []);
+}
+
+#[tokio::test]
 async fn a_dropped_inner_nzb_file_waits_for_par2_instead_of_failing_empty() {
     let missing = post("missing-obfuscated", "obfuscated", &[1; 1000], 1000);
     let parity = fixture("par2/tests/fixtures/set.par2");
