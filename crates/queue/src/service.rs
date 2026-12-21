@@ -80,14 +80,16 @@ pub struct Submission<'a> {
     pub post_processing: i16,
 }
 
-/// A URL path or an older History entry may have lost part of a password.
+/// Whether the submitted name is available for an alert.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NameSource {
+pub enum SubmissionName {
+    /// Check the original name for password markers.
     Original,
+    /// A generated name, a partial path or a retry from History.
     Unverified,
 }
 
-impl NameSource {
+impl SubmissionName {
     fn report_name(self, job: &Submission<'_>) -> Option<String> {
         // WebDAV splits the decoded path into category and file name.
         if self == Self::Unverified || names::has_password_marker(job.category) {
@@ -694,18 +696,19 @@ impl Queue {
     /// matches one health remembers is recorded as failed and returns that job; a name-only
     /// match queues for a full availability check on import.
     pub async fn enqueue_owned(&self, job: &Submission<'_>, raw: Vec<u8>) -> Result<JobId, Error> {
-        self.enqueue_with_unread_consent(job, raw, false, NameSource::Original)
+        self.enqueue_with_unread_consent(job, raw, false, SubmissionName::Original)
             .await
     }
 
     /// Records explicit consent for unread cleanup in shared categories. A duplicate
-    /// can withdraw consent, but cannot grant it to an existing job.
+    /// can withdraw consent, but cannot grant it to an existing job. The name
+    /// source affects notifications only.
     pub async fn enqueue_with_unread_consent(
         &self,
         job: &Submission<'_>,
         raw: Vec<u8>,
         consent: bool,
-        source: NameSource,
+        source: SubmissionName,
     ) -> Result<JobId, Error> {
         let report_name = source.report_name(job);
         let checked = blocking(move || -> Result<_, nzb::Error> {
@@ -816,10 +819,11 @@ impl Queue {
         job: &Submission<'_>,
         total_bytes: u64,
         reason: String,
+        source: SubmissionName,
     ) -> Result<JobId, Error> {
         self.record_refusal(
             job,
-            NameSource::Original.report_name(job),
+            source.report_name(job),
             total_bytes,
             ImportFailure {
                 message: reason,
@@ -897,7 +901,7 @@ impl Queue {
             post_processing: 0,
         };
         // History can hold a rewritten filename, even if it no longer has a marker.
-        self.enqueue_with_unread_consent(&resubmit, xml, false, NameSource::Unverified)
+        self.enqueue_with_unread_consent(&resubmit, xml, false, SubmissionName::Unverified)
             .await
     }
 

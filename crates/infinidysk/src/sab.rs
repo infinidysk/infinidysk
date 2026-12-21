@@ -16,7 +16,7 @@ use axum::{Form, Json};
 use infinidysk_core::{JobId, name::fold};
 use infinidysk_db::{HistoryEntry, HistoryQuery, JobStatus, QueueEntry, now_ms};
 use infinidysk_queue::import::Snapshot;
-use infinidysk_queue::service::NameSource;
+use infinidysk_queue::service::SubmissionName;
 use infinidysk_queue::{Queue, Submission, service};
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
@@ -490,7 +490,7 @@ async fn add_url(state: &Sab, ctx: &Ctx, p: &Params, unread_client: bool) -> Res
     // valid. An invalid suggestion is skipped, never an error. SABnzbd falls back to the
     // URL's file name; we name the job by time instead (see `fetch::names`).
     let (file_name, source) = given
-        .map(|name| (name, NameSource::Original))
+        .map(|name| (name, SubmissionName::Original))
         .or_else(|| {
             let names = fetched.as_ref().ok().map(|f| f.names.as_slice());
             names
@@ -501,7 +501,7 @@ async fn add_url(state: &Sab, ctx: &Ctx, p: &Params, unread_client: bool) -> Res
         .unwrap_or_else(|| {
             (
                 format!("Unnamed NZB {}.nzb", now_ms()),
-                NameSource::Original,
+                SubmissionName::Unverified,
             )
         });
     let job = Submission {
@@ -518,7 +518,7 @@ async fn add_url(state: &Sab, ctx: &Ctx, p: &Params, unread_client: bool) -> Res
                 .enqueue_with_unread_consent(&job, fetched.body, unread_client, source)
                 .await
         }
-        Err(reason) => state.queue.refuse(&job, 0, reason).await,
+        Err(reason) => state.queue.refuse(&job, 0, reason, source).await,
     };
     drop(writing);
     let id = match queued {

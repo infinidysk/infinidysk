@@ -5,7 +5,7 @@
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use infinidysk_queue::{names::has_password_marker, nzb::MAX_NZB, service::NameSource};
+use infinidysk_queue::{names::has_password_marker, nzb::MAX_NZB, service::SubmissionName};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{CONTENT_DISPOSITION, HeaderMap, HeaderValue, LOCATION};
 use reqwest::{Client, Url, redirect};
@@ -22,7 +22,7 @@ const DNZB_NAME: &str = "x-dnzb-name";
 
 pub struct Fetched {
     /// Job names the response suggests, best first; see [`names`].
-    pub names: Vec<(String, NameSource)>,
+    pub names: Vec<(String, SubmissionName)>,
     pub body: Vec<u8>,
 }
 
@@ -165,7 +165,7 @@ fn reason(error: &reqwest::Error) -> String {
 /// Two departures from SABnzbd, both on purpose: a last path segment that does not name
 /// an NZB file is never used (an opaque `/api` or an id would give many jobs one name),
 /// and nothing comes from the query string, which can carry an indexer API key.
-fn names(headers: &HeaderMap, asked: &Url, served: &Url) -> Vec<(String, NameSource)> {
+fn names(headers: &HeaderMap, asked: &Url, served: &Url) -> Vec<(String, SubmissionName)> {
     let header = |name: &str| headers.get(name).map(header_text);
     let dnzb = header(DNZB_NAME);
     let disposition = header(CONTENT_DISPOSITION.as_str()).and_then(|v| disposition_name(&v));
@@ -176,16 +176,16 @@ fn names(headers: &HeaderMap, asked: &Url, served: &Url) -> Vec<(String, NameSou
         let (parent, _) = url.path().rsplit_once('/')?;
         let parent = percent_encoding::percent_decode_str(parent).decode_utf8_lossy();
         let source = if has_password_marker(&parent) {
-            NameSource::Unverified
+            SubmissionName::Unverified
         } else {
-            NameSource::Original
+            SubmissionName::Original
         };
         Some((name, source))
     };
     [dnzb, disposition]
         .into_iter()
         .flatten()
-        .map(|name| (name, NameSource::Original))
+        .map(|name| (name, SubmissionName::Original))
         .chain(from_path(asked))
         .chain(from_path(served))
         .filter(|(name, _)| !name.trim().is_empty())
@@ -302,7 +302,7 @@ mod tests {
         assert_eq!(
             names(&headers, &url("http://h/c.nzb.bz2"), &url("http://h/d.nzb")),
             [" a ", "b.nzb.gz", "c.nzb.bz2", "d.nzb"]
-                .map(|name| (name.to_owned(), NameSource::Original))
+                .map(|name| (name.to_owned(), SubmissionName::Original))
         );
         assert_eq!(
             names(
@@ -315,7 +315,7 @@ mod tests {
         headers.insert(DNZB_NAME, " ".parse().expect("valid header"));
         assert_eq!(
             names(&headers, &url("http://h/1"), &url("http://h/1")),
-            [("b.nzb.gz".to_owned(), NameSource::Original)]
+            [("b.nzb.gz".to_owned(), SubmissionName::Original)]
         );
         // Preserve the SAB choices, but never verify a tail detached from a
         // password marker in the requested or redirected path.
@@ -326,9 +326,9 @@ mod tests {
                 &url("http://h/%7B%7Bplaceholder-prefix/d.nzb"),
             ),
             [
-                ("b.nzb.gz".to_owned(), NameSource::Original),
-                ("c.nzb".to_owned(), NameSource::Unverified),
-                ("d.nzb".to_owned(), NameSource::Unverified),
+                ("b.nzb.gz".to_owned(), SubmissionName::Original),
+                ("c.nzb".to_owned(), SubmissionName::Unverified),
+                ("d.nzb".to_owned(), SubmissionName::Unverified),
             ]
         );
     }

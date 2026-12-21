@@ -11,6 +11,7 @@ use infinidysk_core::{FileMeta, ItemId, blob, media};
 use infinidysk_db::{Db, Handoff, JobStatus};
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_queue::import::{self, Inspection};
+use infinidysk_queue::service::SubmissionName;
 use infinidysk_queue::{HandoffJob, HandoffWriter, Queue, Submission, Written};
 use infinidysk_stream::Fault;
 use infinidysk_testkit::{Article, LoopbackServer, placed, post};
@@ -5429,7 +5430,10 @@ async fn the_import_observer_hears_each_committed_result_once() {
     // A decoded WebDAV separator can leave the marker in the category.
     let mut split = submit("part.nzb");
     split.category = "job Password=placeholder-prefix";
-    let refused = queue.refuse(&split, 0, "unavailable".into()).await.unwrap();
+    let refused = queue
+        .refuse(&split, 0, "unavailable".into(), SubmissionName::Original)
+        .await
+        .unwrap();
     let report = seen.lock().unwrap().pop().unwrap();
     assert_eq!(report.0, refused);
     assert_eq!(report.1, "Unnamed NZB");
