@@ -36,7 +36,21 @@ pub(super) async fn check_headers(
                     .iter()
                     .any(|k| Some(k.set) == *set && k.file == f.id && k.file_length == f.length);
             repaired |= committed && (head.len < super::HEAD as u64 || f.hash_16k == prefix.1);
+            // An omission can understate the file size. For a first
+            // article shorter than 16,384 bytes, compare its complete slice.
+            let gap = file.gap
+                && f.slices.len() > n
+                && f.length == head.file_size
+                && head.len == *size
+                && part.total.is_none_or(|t| t as usize == f.slices.len());
+            let hash = if gap && head.len < super::HEAD as u64 {
+                f.slices[0].md5
+            } else {
+                f.hash_16k
+            };
+            let gap = gap && hash == prefix.1;
             if !committed
+                && !gap
                 && (f.length > bytes || u128::from(f.length) * 100 < u128::from(bytes) * 95)
             {
                 continue;
@@ -45,14 +59,14 @@ pub(super) async fn check_headers(
                 .filter(|_| {
                     // One matching boundary cannot identify the split of an
                     // uneven file. A repair can account for missing entries.
-                    f.slices.len() == n
+                    gap || f.slices.len() == n
                         || (head.len == *size
                             && (committed
                                 || part.total.is_some_and(|t| t as usize == f.slices.len())))
                 })
                 .and_then(|_| Expect::at(0).source(f, usize::try_from(*size).ok()?));
             options
-                .entry((f.length, f.hash_16k))
+                .entry((f.length, hash))
                 .and_modify(|old| *old = None)
                 .or_insert(check);
         }
@@ -141,10 +155,11 @@ pub(super) async fn resolve(
 pub(super) async fn placed(
     job: &Job,
     id: &str,
+    sample: Option<Sample>,
     proof: Option<&Par2Proof>,
     expected: Option<Expect>,
 ) -> Result<Option<Body>, Error> {
-    match articles::discover(job, id).await? {
+    match sample {
         Some(Sample::Numbered(p)) => Ok(Some(
             resolve(job, id, p, proof.ok_or(Error::Unresolved)?, expected).await?,
         )),
@@ -161,7 +176,7 @@ pub(super) async fn ordered(
 ) -> Result<Sample, Error> {
     let e = expected.ok_or(Error::Unresolved)?;
     let provider = match &sample {
-        Sample::Placed(b) if !e.measures_body(b) => b.provider.ok_or(Error::Unresolved)?,
+        Sample::Placed(b) if !e.measures_body(b) => b.provider.unwrap_or(u16::MAX),
         Sample::Numbered(p) if !e.measures_numbered(p) => p.provider,
         _ => return Ok(sample),
     };

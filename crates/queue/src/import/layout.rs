@@ -57,15 +57,24 @@ async fn check_pair(
     [i, j]: [usize; 2],
     proof: Option<&Par2Proof>,
 ) -> Result<Option<[u64; 2]>, Error> {
-    let read = |index: usize| {
+    let (left, right) = tokio::try_join!(discover(job, &ids[i]), discover(job, &ids[j]))?;
+    // A short or long numbered part can move the start of the other
+    // probe. Establish both starts before applying any slice checks.
+    if [&left, &right].into_iter().any(|probe| {
+        matches!(probe, Some(Sample::Numbered(p)) if proof.is_none() || p.data.len() as u64 != part)
+    }) {
+        return Ok(None);
+    }
+    let read = |index: usize, sample| {
         placed(
             job,
             &ids[index],
+            sample,
             proof,
             proof.and_then(|p| Expect::at(index as u64 * part).slice(p)),
         )
     };
-    let (left, right) = tokio::try_join!(read(i), read(j))?;
+    let (left, right) = tokio::try_join!(read(i, left), read(j, right))?;
     let (left, right) = match (left, right) {
         (Some(left), Some(right)) => (left, right),
         probes => {
@@ -276,7 +285,6 @@ pub(super) async fn layout(
         for &[i, j] in pairs {
             let [a, b] = match check_pair(job, &name, &ids, part, [i, j], aligned).await {
                 Ok(Some(pair)) => pair,
-                Err(Error::Unresolved) if aligned.is_none() => return fallback().await,
                 Ok(None) => return fallback().await,
                 Err(e) => return Err(e),
             };
@@ -318,10 +326,17 @@ pub(super) async fn layout(
                 {
                     Some(Sample::Placed(b)) => Some(b),
                     Some(Sample::Numbered(p)) => {
-                        if let Some(proof) = proof
-                            .as_ref()
-                            .filter(|proof| p.slot(proof).is_some() || aligned.is_some())
-                        {
+                        if let Some(proof) = proof.as_ref().filter(|proof| {
+                            // Without a posted total the last article can
+                            // look like a nonfinal slice of another split.
+                            aligned.is_some()
+                                || p.slot(proof).is_some_and(|slot| {
+                                    unordered
+                                        || u64::from(p.part) != n
+                                        || p.total.is_some()
+                                        || slot.offset + p.data.len() as u64 == proof.file_length
+                                })
+                        }) {
                             let expected =
                                 aligned.and_then(|p| Expect::at(part * (n - 1)).slice(p));
                             let body =
@@ -564,9 +579,13 @@ pub(super) async fn recovered(
     // offset can wait for its other copy. Keep only the placement of each
     // body, even for a listing that is entirely out of order.
     let mut end = begin;
-    let rest = stream::iter(bodies.len() + 1..ids.len())
-        .map(|i| placed(job, &ids[i], Some(&proof), None))
-        .buffered(CONCURRENCY);
+    let proof_ref = &proof;
+    let rest =
+        stream::iter(&ids[bodies.len() + 1..])
+            .map(|id| async move {
+                placed(job, id, discover(job, id).await?, Some(proof_ref), None).await
+            })
+            .buffered(CONCURRENCY);
     let mut reads = stream::once(std::future::ready(Ok(Some(first))))
         .chain(rest)
         .boxed();
@@ -703,14 +722,28 @@ async fn positions(
         let expected = slot(i)
             .filter(|_| proof.is_some_and(|p| width.is_none_or(|w| w == u64::from(p.slice_size))));
         let (offset, len, f, part, total) = match sample {
+            // Matching ends cannot prove the interior widths. Measure
+            // parts that do not cover one slice at their ordered offset.
+            // A whole slice still has to pass both checksums.
             Sample::Numbered(p)
-                if expected.is_none()
-                    && proof.and_then(|proof| p.slot(proof)).is_none_or(|slot| {
-                        ordered && slot.offset != end && p.part as usize == i + skip + 1
-                    }) =>
+                if (expected.is_none() && proof.and_then(|proof| p.slot(proof)).is_none())
+                    || (ordered
+                        && p.part as usize == i + skip + 1
+                        && p.total.is_none_or(|n| n as usize == count)
+                        && size.is_none_or(|s| s == p.file_size)
+                        && proof
+                            .and_then(|proof| p.slot(proof))
+                            .is_none_or(|slot| slot.offset != end)) =>
             {
                 let e = Expect::at(end).measuring(i + skip, count, size, false);
-                match numbered::ordered(job, &ids[i], Sample::Numbered(p), e).await? {
+                let alternate = if let Some(slot) = expected.filter(|slot| slot.offset == end) {
+                    super::articles::alternate(job, &ids[i], p.provider, slot, HashMap::new())
+                        .await?
+                } else {
+                    None
+                };
+                let sample = alternate.unwrap_or(Sample::Numbered(p));
+                match numbered::ordered(job, &ids[i], sample, e).await? {
                     Sample::Placed(b) => {
                         (b.offset, b.data.len() as u64, b.file_size, b.part, b.total)
                     }
@@ -808,6 +841,31 @@ async fn place(
             .get(&end)
             .and_then(|at| at.range(next..).next().or_else(|| at.first()))
             .and_then(|&i| bodies[i].map(|(_, len)| (i, len)));
+        // A committed omission has no provider ID. At its exact boundaries
+        // use the repaired bytes before trying a later article at this gap.
+        let mut repair_error = None;
+        if found.is_none()
+            && let Some(key) = repairs.iter().find(|k| k.range.start == end)
+        {
+            let boundary = unused
+                .iter()
+                .filter(|(at, entries)| **at > end && !entries.is_empty())
+                .map(|(&at, _)| at)
+                .min()
+                .unwrap_or(key.file_length);
+            if key.range.end == boundary {
+                match patch(job, name, key).await {
+                    Ok(_) => {
+                        sizes.push((String::new(), key.range.len()));
+                        end = boundary;
+                        continue;
+                    }
+                    Err(error) => repair_error = Some(error),
+                }
+            } else {
+                repair_error = Some(lacks(name));
+            }
+        }
         // Else a provider served another part under some id; the others may hold the
         // right one. Asked in listed order: every entry whose place is in doubt, and of
         // those claiming a later place alone, only the first. A miss rules an entry out
@@ -828,31 +886,22 @@ async fn place(
                 if !asked.insert(ids[i].as_str()) {
                     continue;
                 }
-                if let Some(len) = copy_at(job, &ids[i], end).await? {
-                    found = Some((i, len));
-                    break;
+                match copy_at(job, &ids[i], end).await {
+                    Ok(Some(len)) => {
+                        found = Some((i, len));
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(Error::Unresolved) if repair_error.is_some() => {}
+                    Err(error) => return Err(error),
                 }
             }
         }
         let Some((i, mut len)) = found else {
-            // A committed omission has no provider ID. Accept it only between
-            // the same decoded boundaries the repair verified for this source.
-            let Some(key) = repairs.iter().find(|key| key.range.start == end) else {
-                break;
-            };
-            let boundary = unused
-                .iter()
-                .filter(|(at, entries)| **at > end && !entries.is_empty())
-                .map(|(&at, _)| at)
-                .min()
-                .unwrap_or(key.file_length);
-            if key.range.end != boundary {
-                return Err(lacks(name));
+            if let Some(error) = repair_error {
+                return Err(error);
             }
-            patch(job, name, key).await?;
-            sizes.push((String::new(), key.range.len()));
-            end = boundary;
-            continue;
+            break;
         };
         if ordered
             && !complete(end + len)
