@@ -3193,7 +3193,6 @@ async fn repair_of_a_damaged_inner_nzb_keeps_the_inner_source_and_password() {
         .await
         .unwrap();
     let original = db.queue().await.unwrap()[0].nzb_blob;
-    assert_eq!(db.jobs_without_original_nzb().await.unwrap(), []);
     assert!(queue.process_next().await);
     let pending = db.queue().await.unwrap();
     assert_eq!(pending.len(), 1, "damaged inner content waits for repair");
@@ -3387,6 +3386,7 @@ async fn a_retried_inner_nzb_opens_with_its_own_password() {
     let mut articles = packed;
     let outer = wrap("n", release.as_bytes(), &mut articles);
     let (_server, queue) = setup(articles).await;
+    let (queue, seen) = observed(queue);
     let db = queue.db().clone();
     for file_name in ["job{{wrong}}.nzb", "job{{2024}} - password=wrong.nzb"] {
         let job = Submission {
@@ -3407,6 +3407,7 @@ async fn a_retried_inner_nzb_opens_with_its_own_password() {
         );
         db.delete_item(history.download_dir.unwrap()).await.unwrap();
 
+        assert_eq!(seen.lock().unwrap().last().unwrap().1, "job");
         let id = queue.retry(id).await.unwrap();
         assert!(queue.process_next().await);
         let history = db.history_entry(id).await.unwrap().unwrap();
@@ -3416,6 +3417,7 @@ async fn a_retried_inner_nzb_opens_with_its_own_password() {
             "{file_name} retried: {:?}",
             history.fail_message
         );
+        assert_eq!(seen.lock().unwrap().last().unwrap().1, "Unnamed NZB");
         db.delete_item(history.download_dir.unwrap()).await.unwrap();
     }
 }

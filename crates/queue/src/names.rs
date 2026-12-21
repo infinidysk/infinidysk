@@ -218,12 +218,7 @@ fn trim(name: &str) -> &str {
 
 /// The job name SABnzbd derives from an NZB file name: no `.nzb`, no password.
 pub fn job_name(file_name: &str) -> String {
-    let stem = stem(file_name);
-    sanitize(stem.rsplit(['/', '\\']).next().unwrap_or(stem)).unwrap_or_else(|| "job".to_owned())
-}
-
-pub(super) fn report_name(file_name: &str) -> String {
-    sanitize(report_stem(file_name)).unwrap_or_else(|| "job".to_owned())
+    sanitize(split_password(file_name).0).unwrap_or_else(|| "job".to_owned())
 }
 
 /// The archive password an NZB file name carries, as `name{{pw}}.nzb` or
@@ -234,40 +229,42 @@ pub fn password(file_name: &str) -> Option<&str> {
 
 /// `file_name` without directories and password.
 pub fn without_password(file_name: &str) -> String {
-    format!("{}.nzb", report_stem(file_name))
+    format!("{}.nzb", password_free_stem(file_name))
 }
 
-/// A legacy path with a password marker before the last separator is
-/// ambiguous. Do not publish the tail as a name, even after promoting an inner NZB.
-fn report_stem(file_name: &str) -> &str {
-    let stem = stem(file_name);
-    let Some((parent, name)) = stem.rsplit_once(['/', '\\']) else {
-        return stem;
+/// Only the original submission can tell us if a separator falls inside a
+/// password. In that case the last component may itself be a password fragment.
+pub(super) fn report_name(file_name: &str) -> Option<String> {
+    let marked = |s: &str| {
+        s.contains("{{") || s.contains("}}") || s.to_ascii_lowercase().contains("password=")
     };
-    if parent.rfind("{{") > parent.rfind("}}") || parent.to_ascii_lowercase().contains("password=")
+    if let Some((parent, _)) = file_name.rsplit_once(['/', '\\'])
+        && marked(parent)
     {
-        return "Unnamed NZB";
+        return None;
     }
-    name
+    let stem = password_free_stem(file_name);
+    if marked(stem) {
+        return None;
+    }
+    sanitize(stem)
 }
 
-fn stem(file_name: &str) -> &str {
-    // Strip both markers before splitting paths or a separator in the
-    // first password can hide its marker after we remove the second.
+fn password_free_stem(file_name: &str) -> &str {
     let mut base = split_password(file_name).0;
-    while base.contains("{{") || base.to_ascii_lowercase().contains("password=") {
+    // A name can carry both markers; strip until none parses.
+    loop {
         let next = split_password(base).0;
         if next == base {
-            break;
+            return base;
         }
         base = next;
     }
-    base
 }
 
-/// Braces delimit a password even when it contains a separator. For an unbounded
-/// password, a slash delimits a legacy directory. `WebDAV` permits literal backslashes.
-fn split_password(base: &str) -> (&str, Option<&str>) {
+/// The file name without directories, `.nzb` and password, and the password.
+fn split_password(file_name: &str) -> (&str, Option<&str>) {
+    let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
     let base = match base.len().checked_sub(4) {
         Some(cut)
             if base
@@ -278,23 +275,14 @@ fn split_password(base: &str) -> (&str, Option<&str>) {
         }
         _ => base,
     };
-    // A closed marker anywhere in a directory component belongs to that
-    // directory. Keep separators inside the final password intact.
-    let start = base
-        .rsplit_once(['/', '\\'])
-        .and_then(|(parent, _)| parent.rfind("}}"))
-        .map_or(0, |at| at + 2);
-    let found = match base[start..].find("{{").map(|i| i + start) {
+    let found = match base.find("{{") {
         Some(at) if base.ends_with("}}") && base.len() >= at + 4 => {
             Some((at, &base[at + 2..base.len() - 2]))
         }
-        _ => {
-            let start = base.rfind('/').map_or(0, |at| at + 1);
-            base[start..]
-                .to_ascii_lowercase()
-                .find("password=")
-                .map(|at| (start + at, &base[start + at + 9..]))
-        }
+        _ => base
+            .to_ascii_lowercase()
+            .find("password=")
+            .map(|at| (at, &base[at + 9..])),
     };
     match found {
         Some((at, pw)) => (
@@ -350,25 +338,23 @@ mod tests {
         assert_eq!(job_name("a.b - Password=s3cret.nzb"), "a.b");
         assert_eq!(password("a.b - Password=s3cret.nzb"), Some("s3cret"));
         assert_eq!(password("a.b{{}}.nzb"), None);
-        let path = r"dir{{tag}} suffix\batch{{placeholder-password}}.nzb";
-        assert_eq!(report_name(path), "batch");
-        assert_eq!(password(path), Some("placeholder-password"));
-        assert_eq!(job_name("dir password=placeholder-dir/batch.nzb"), "batch");
-        assert_eq!(password("dir password=placeholder-dir/batch.nzb"), None);
-        for raw in [
-            r"batch{{placeholder\password}}.nzb",
-            r"batch Password=placeholder\password{{2024}}.nzb",
-            "batch{{2024}} - password=placeholder-password.nzb",
+        for path in [
+            r"dir{{tag}} suffix\batch{{placeholder-password}}.nzb",
+            r"dir Password=placeholder-dir\batch Password=placeholder-password.nzb",
         ] {
-            assert_eq!(report_name(raw), "batch");
+            assert_eq!(password(path), Some("placeholder-password"));
+            assert_eq!(job_name(path), "batch");
+            assert_eq!(report_name(path), None);
         }
+        assert_eq!(report_name(r"batch{{placeholder\password}}.nzb"), None);
         assert_eq!(
-            password(r"batch{{placeholder\password}}.nzb"),
-            Some(r"placeholder\password")
+            report_name("batch Password=placeholder/password{{2024}}.nzb"),
+            None
         );
-        let ambiguous = "batch Password=placeholder/password{{2024}}.nzb";
-        assert_eq!(report_name(ambiguous), "Unnamed NZB");
-        assert_eq!(without_password(ambiguous), "Unnamed NZB.nzb");
+        assert_eq!(
+            report_name("dir/batch{{2024}} - password=placeholder-password.nzb").as_deref(),
+            Some("batch")
+        );
         assert_eq!(without_password("dir/a.b{{pw}}.NZB"), "a.b.nzb");
         assert_eq!(without_password("a{{2024}} - password=x.nzb"), "a.nzb");
         assert_eq!(

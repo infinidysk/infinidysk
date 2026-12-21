@@ -2,7 +2,7 @@
 //! `/content/<category>/<job>`.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -31,6 +31,8 @@ const BACKOFF_MINUTES: [u64; 5] = [1, 2, 4, 8, 15];
 /// Upper bound on idle sleeps, so jobs waiting to retry start without a wake-up.
 const POLL: Duration = Duration::from_secs(5);
 const MAX_DUPLICATES: u32 = 99;
+/// Less than 1 MB of name text at the maximum component length.
+const MAX_REPORT_NAMES: usize = 4096;
 const REJECTED: &str =
     "Rejected: this NZB shares an article with a release that health recently replaced.";
 /// Jobs importing at once unless configured.
@@ -156,8 +158,9 @@ pub struct Queue {
     /// An inspection is running; one at a time.
     inspecting: AtomicBool,
     observer: Option<ImportObserver>,
-    /// Fixed at startup. An older promotion may already have lost its password markers.
-    unverified_names: OnceLock<HashSet<JobId>>,
+    /// Only fresh submissions have the original spelling. A stored name may
+    /// have lost its password markers when an inner NZB replaced the original.
+    report_names: Mutex<BTreeMap<JobId, String>>,
     metadata_sink: OnceLock<MetadataSink>,
 }
 
@@ -408,7 +411,7 @@ impl Queue {
             par2: AtomicBool::new(false),
             inspecting: AtomicBool::new(false),
             observer: None,
-            unverified_names: OnceLock::new(),
+            report_names: Mutex::default(),
             metadata_sink: OnceLock::new(),
         }
     }
@@ -426,20 +429,22 @@ impl Queue {
         self
     }
 
-    fn observe(&self, history: &HistoryEntry, result: Result<usize, &'static str>) {
+    fn report_names(&self) -> std::sync::MutexGuard<'_, BTreeMap<JobId, String>> {
+        self.report_names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn observe(
+        &self,
+        history: &HistoryEntry,
+        name: Option<&str>,
+        result: Result<usize, &'static str>,
+    ) {
         if let Some(observer) = &self.observer {
-            let name = if self
-                .unverified_names
-                .get()
-                .is_some_and(|ids| ids.contains(&history.id))
-            {
-                "Unnamed NZB".to_owned()
-            } else {
-                names::report_name(&history.file_name)
-            };
             observer(ImportReport {
                 id: history.id,
-                name: &name,
+                name: name.unwrap_or("Unnamed NZB"),
                 category: &history.category,
                 total_bytes: history.total_bytes,
                 result,
@@ -530,10 +535,6 @@ impl Queue {
             .iter()
             .any(|(k, v)| k == PAUSED_KEY && v == "true");
         self.paused.store(paused, Ordering::Relaxed);
-        if self.observer.is_some() {
-            let ids = self.db.jobs_without_original_nzb().await?;
-            let _ = self.unverified_names.set(ids.into_iter().collect());
-        }
         for (id, nzb_blob) in self.db.unhashed_jobs().await? {
             let hash = match self.db.blob(nzb_blob).await? {
                 Some(raw) => {
@@ -621,8 +622,11 @@ impl Queue {
         // its token by the time the row goes, and a later claim no longer sees the row.
         let _serial = self.serial.lock().await;
         let removed = self.db.remove_job(id).await?;
-        if removed && let Some((_, running)) = self.lock_active().iter().find(|(j, _)| *j == id) {
-            running.removed.cancel();
+        if removed {
+            self.report_names().remove(&id);
+            if let Some((_, running)) = self.lock_active().iter().find(|(j, _)| *j == id) {
+                running.removed.cancel();
+            }
         }
         Ok(removed)
     }
@@ -666,6 +670,17 @@ impl Queue {
         raw: Vec<u8>,
         consent: bool,
     ) -> Result<JobId, Error> {
+        self.submit_job(job, raw, consent, names::report_name(job.file_name))
+            .await
+    }
+
+    async fn submit_job(
+        &self,
+        job: &Submission<'_>,
+        raw: Vec<u8>,
+        consent: bool,
+        report_name: Option<String>,
+    ) -> Result<JobId, Error> {
         let checked = blocking(move || -> Result<_, nzb::Error> {
             let decompressed = match nzb::decompress(&raw)? {
                 Cow::Owned(xml) => Some(xml),
@@ -683,6 +698,7 @@ impl Queue {
                 let job = self
                     .record_refusal(
                         job,
+                        report_name,
                         0,
                         ImportFailure {
                             message: error.to_string(),
@@ -705,7 +721,9 @@ impl Queue {
         }
         // A name match alone queues; the import checks every article.
         if rejection? == Rejection::Articles {
-            return self.record_refusal(job, total_bytes, REJECTED.into()).await;
+            return self
+                .record_refusal(job, report_name, total_bytes, REJECTED.into())
+                .await;
         }
         let mut nzb_blob = BlobId::new();
         for id in self.db.nzbs_with_content(&content_hash).await? {
@@ -742,9 +760,25 @@ impl Queue {
             move || blob::encode_nzb(&xml)
         })
         .await?;
-        self.db
+        // Register before the row becomes claimable. Bound the cache even if
+        // a submission is cancelled during the write. A miss only hides a name.
+        if self.observer.is_some()
+            && let Some(name) = report_name
+        {
+            let mut names = self.report_names();
+            if names.len() >= MAX_REPORT_NAMES {
+                names.pop_first();
+            }
+            names.insert(entry.id, name);
+        }
+        if let Err(error) = self
+            .db
             .enqueue_with_unread_consent(&entry, &encoded, consent)
-            .await?;
+            .await
+        {
+            self.report_names().remove(&entry.id);
+            return Err(error.into());
+        }
         self.wake.notify_one();
         Ok(entry.id)
     }
@@ -758,6 +792,7 @@ impl Queue {
     ) -> Result<JobId, Error> {
         self.record_refusal(
             job,
+            names::report_name(job.file_name),
             total_bytes,
             ImportFailure {
                 message: reason,
@@ -770,6 +805,7 @@ impl Queue {
     async fn record_refusal(
         &self,
         job: &Submission<'_>,
+        report_name: Option<String>,
         total_bytes: u64,
         failure: ImportFailure,
     ) -> Result<JobId, Error> {
@@ -791,7 +827,7 @@ impl Queue {
         };
         self.db.add_history(&history, &[], &[]).await?;
         self.count(FAILED, 1);
-        self.observe(&history, Err(failure.reason));
+        self.observe(&history, report_name.as_deref(), Err(failure.reason));
         Ok(id)
     }
 
@@ -833,7 +869,8 @@ impl Queue {
             priority: 0,
             post_processing: 0,
         };
-        self.enqueue_owned(&resubmit, xml).await
+        // History can hold a rewritten filename, even if it no longer has a marker.
+        self.submit_job(&resubmit, xml, false, None).await
     }
 
     /// Imports jobs as they become due, up to the concurrency limit at once, forever.
@@ -1032,7 +1069,8 @@ impl Queue {
         if self.db.finish_job(&history, &[], &[], &[], &[]).await? {
             self.count(FAILED, 1);
             self.count(IMPORT_MS, elapsed_ms(started));
-            self.observe(&history, Err(failure.reason));
+            let name = self.report_names().remove(&job.id);
+            self.observe(&history, name.as_deref(), Err(failure.reason));
         }
         Ok(())
     }
@@ -1127,7 +1165,8 @@ impl Queue {
             self.count(COMPLETED, 1);
             self.count(BYTES, history.total_bytes);
             self.count(IMPORT_MS, elapsed_ms(started));
-            self.observe(&history, Ok(count));
+            let name = self.report_names().remove(&job.id);
+            self.observe(&history, name.as_deref(), Ok(count));
         } else {
             tracing::info!(job = %job.id, "job removed while importing; result discarded");
         }
