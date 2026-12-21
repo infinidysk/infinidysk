@@ -2524,18 +2524,8 @@ async fn local_staging_checks_peak_space_before_writing_the_first_article() {
     assert_eq!(error.to_string(), "repair stopped before publication");
     assert_eq!(repairs.cleanup(&vfs, &cancel).await.unwrap(), 2);
     assert_eq!(store.used_bytes().unwrap(), used);
-    assert!(
-        f.db.article_repairs("next@loopback")
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        f.db.article_repairs("last@loopback")
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert_eq!(f.db.article_repairs("next@loopback").await.unwrap(), []);
+    assert_eq!(f.db.article_repairs("last@loopback").await.unwrap(), []);
     assert_eq!(store.read(&stale).unwrap().data.as_ref(), DATA);
     assert_eq!(store.read(&f.patch).unwrap().data.as_ref(), DATA);
     assert_eq!(
