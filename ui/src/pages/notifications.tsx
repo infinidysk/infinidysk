@@ -146,8 +146,8 @@ const eventLabels: Record<NotificationEvent, MessageKey> = {
 };
 
 const eventHints: Record<NotificationEvent, MessageKey> = {
-  "queue.import.failed": "notifications.event.queue_import_failed.hint",
-  "queue.import.completed": "notifications.event.queue_import_completed.hint",
+  "queue.import.failed": "notifications.event.queue_import_failed.details",
+  "queue.import.completed": "notifications.event.queue_import_completed.details",
   "health.action_needed": "notifications.event.health_action_needed.hint",
   "health.recovered": "notifications.event.health_recovered.hint",
   "provider.unavailable": "notifications.event.provider_unavailable.hint",

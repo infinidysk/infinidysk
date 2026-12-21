@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 use std::time::Duration;
 
 use infinidysk_db::now_ms;
+use infinidysk_queue::service::ImportReport;
 use reqwest::Url;
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -15,7 +16,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::adapters::{Destination, Outcome, Resume};
-use super::delivery::{Delivery, Notice};
+use super::delivery::{Delivery, Import, Notice, Summary};
 use crate::config::{NotificationDestination, NotificationEvent as Event};
 
 const CAPACITY: usize = 256;
@@ -295,9 +296,16 @@ fn delivers_like(a: &NotificationDestination, b: &NotificationDestination) -> bo
         && *service == b.service
 }
 
+#[derive(Clone)]
+struct Queued {
+    event: Event,
+    subject: Uuid,
+    import: Option<Import>,
+}
+
 struct Route {
     settings: Arc<NotificationDestination>,
-    tx: mpsc::Sender<(Event, Uuid)>,
+    tx: mpsc::Sender<Queued>,
     status: Arc<Progress>,
     retire: CancellationToken,
 }
@@ -578,18 +586,42 @@ impl Notifications {
 
     /// Called only for committed transitions. No network, task spawning or queue waits.
     pub(crate) fn emit(&self, event: Event, subject: Uuid) {
+        self.enqueue(&Queued {
+            event,
+            subject,
+            import: None,
+        });
+    }
+
+    pub(crate) fn emit_import(&self, job: ImportReport<'_>) {
+        let event = if job.result.is_ok() {
+            Event::ImportCompleted
+        } else {
+            Event::ImportFailed
+        };
+        self.enqueue(&Queued {
+            event,
+            subject: job.id.0,
+            import: Some(job.into()),
+        });
+    }
+
+    fn enqueue(&self, job: &Queued) {
         // A simultaneous settings replacement can briefly own the write lock.
         // Prefer a counted loss to delaying the producer or using old credentials.
         let Ok(routes) = self.routes.try_read() else {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        for route in routes.iter().filter(|r| r.settings.events.contains(&event)) {
+        for route in routes
+            .iter()
+            .filter(|r| r.settings.events.contains(&job.event))
+        {
             // A pause may end before the worker reaches this event. It was emitted
             // during the pause, so it is lost now, not sent later.
             if !route.status.gates.admits() {
                 route.status.discard(1);
-            } else if route.tx.try_send((event, subject)).is_err() {
+            } else if route.tx.try_send(job.clone()).is_err() {
                 route.status.overflow.fetch_add(1, Ordering::Relaxed);
                 route.status.discard(1);
             }
@@ -641,6 +673,7 @@ struct Worker {
 /// Each outcome has its own deadline, set by the first job in the batch.
 struct ImportBatch {
     jobs: HashSet<Uuid>,
+    summary: Summary,
     flush_at: Instant,
 }
 
@@ -648,15 +681,18 @@ impl ImportBatch {
     fn new() -> Self {
         Self {
             jobs: HashSet::new(),
+            summary: Summary::default(),
             flush_at: Instant::now(),
         }
     }
 
-    fn add(&mut self, job: Uuid) {
+    fn add(&mut self, job: Queued) {
         if self.jobs.is_empty() {
             self.flush_at = Instant::now() + COLLECT;
         }
-        self.jobs.insert(job);
+        if self.jobs.insert(job.subject) {
+            self.summary.add(job.import);
+        }
     }
 
     async fn ready(&self) {
@@ -665,28 +701,23 @@ impl ImportBatch {
         }
     }
 
-    fn take_count(&mut self) -> usize {
-        let count = self.jobs.len();
+    fn take(&mut self) -> Summary {
         self.jobs.clear();
-        count
+        std::mem::take(&mut self.summary)
     }
 }
 
 /// Group consecutive health events already waiting for this receiver. Never wait
 /// to fill a batch or combine opposite transitions.
-fn batch(
-    rx: &mut mpsc::Receiver<(Event, Uuid)>,
-    pending: &mut Option<(Event, Uuid)>,
-    event: Event,
-) -> usize {
+fn batch(rx: &mut mpsc::Receiver<Queued>, pending: &mut Option<Queued>, event: Event) -> usize {
     if !matches!(event, Event::ActionNeeded | Event::HealthRecovered) {
         return 1;
     }
     let mut count = 1;
     for _ in 1..CAPACITY {
-        let Ok((next, id)) = rx.try_recv() else { break };
-        if next != event {
-            *pending = Some((next, id));
+        let Ok(next) = rx.try_recv() else { break };
+        if next.event != event {
+            *pending = Some(next);
             break;
         }
         count += 1;
@@ -706,7 +737,7 @@ fn new_job(recent: &mut VecDeque<Uuid>, id: Uuid) -> bool {
 }
 
 impl Worker {
-    async fn run(&self, rx: mpsc::Receiver<(Event, Uuid)>) {
+    async fn run(&self, rx: mpsc::Receiver<Queued>) {
         self.run_with(rx, |notice| {
             let delivery = Arc::clone(&self.delivery);
             let settings = Arc::clone(&self.settings);
@@ -715,7 +746,7 @@ impl Worker {
         .await;
     }
 
-    async fn run_with<F, Fut>(&self, mut rx: mpsc::Receiver<(Event, Uuid)>, attempt: F)
+    async fn run_with<F, Fut>(&self, mut rx: mpsc::Receiver<Queued>, attempt: F)
     where
         F: Fn(Arc<Notice>) -> Fut,
         Fut: Future<Output = Outcome>,
@@ -728,7 +759,7 @@ impl Worker {
         let mut reported = 0;
         let mut warn_after = Instant::now();
         loop {
-            let (event, count) = tokio::select! {
+            let (event, summary) = tokio::select! {
                 biased;
                 () = self.retire.cancelled() => {
                     rx.close();
@@ -741,10 +772,10 @@ impl Worker {
                     return;
                 }
                 () = failures.ready(), if !failures.jobs.is_empty() => {
-                    (Event::ImportFailed, failures.take_count())
+                    (Event::ImportFailed, failures.take())
                 }
                 () = completions.ready(), if !completions.jobs.is_empty() => {
-                    (Event::ImportCompleted, completions.take_count())
+                    (Event::ImportCompleted, completions.take())
                 }
                 msg = async {
                     match pending.take() {
@@ -752,7 +783,8 @@ impl Worker {
                         None => rx.recv().await,
                     }
                 } => {
-                    let Some((event, id)) = msg else { return };
+                    let Some(job) = msg else { return };
+                    let event = job.event;
                     // Another worker or a test may have paused these settings.
                     if gates.paused().is_some() {
                         self.status.discard(1);
@@ -766,12 +798,12 @@ impl Worker {
                         _ => None,
                     };
                     if let Some(imports) = imports {
-                        if new_job(&mut recent, id) {
-                            imports.add(id);
+                        if new_job(&mut recent, job.subject) {
+                            imports.add(job);
                         }
                         continue;
                     }
-                    (event, batch(&mut rx, &mut pending, event))
+                    (event, Summary::new(batch(&mut rx, &mut pending, event)))
                 }
             };
             let overflow = self.status.overflow.load(Ordering::Relaxed);
@@ -780,18 +812,18 @@ impl Worker {
                 reported = overflow;
                 warn_after = Instant::now() + Duration::from_mins(1);
             }
-            if !self.deliver_with(event, count, &attempt).await {
-                self.status.discard(count);
+            if !self.deliver_with(event, &summary, &attempt).await {
+                self.status.discard(summary.count);
             }
             if gates.paused().is_some() {
                 self.status
-                    .discard(failures.take_count() + completions.take_count());
+                    .discard(failures.take().count + completions.take().count);
             }
         }
     }
 
     /// `false` when a pause discarded the notification before its first attempt.
-    async fn deliver_with<F, Fut>(&self, event: Event, count: usize, attempt: &F) -> bool
+    async fn deliver_with<F, Fut>(&self, event: Event, summary: &Summary, attempt: &F) -> bool
     where
         F: Fn(Arc<Notice>) -> Fut,
         Fut: Future<Output = Outcome>,
@@ -854,7 +886,7 @@ impl Worker {
             // timestamp and the retry budget start together. Retries reuse both.
             let (deadline, notice) = first.get_or_insert_with(|| {
                 let deadline = Instant::now() + MAX_WAIT;
-                (deadline, Arc::new(Notice::new(Some(event), count)))
+                (deadline, Arc::new(Notice::new(Some(event), summary)))
             });
             let deadline = *deadline;
             {
@@ -937,6 +969,28 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router).await });
         url
+    }
+
+    fn queued(event: Event) -> Queued {
+        Queued {
+            event,
+            subject: Uuid::new_v4(),
+            import: None,
+        }
+    }
+
+    fn imported<'a>(
+        id: Uuid,
+        name: &'a str,
+        result: Result<usize, &'static str>,
+    ) -> ImportReport<'a> {
+        ImportReport {
+            id: infinidysk_core::JobId(id),
+            name,
+            category: "tv",
+            total_bytes: 1_200_000_000,
+            result,
+        }
     }
 
     fn hook(url: String) -> NotificationDestination {
@@ -1215,7 +1269,7 @@ mod tests {
             .extend([Event::HealthRecovered, Event::ImportCompleted]);
         app.configure(&[d]);
         let id = Uuid::new_v4();
-        app.emit(Event::ImportCompleted, id);
+        app.emit_import(imported(id, "job 1", Ok(2)));
         for _ in 0..200 {
             app.emit(Event::ActionNeeded, Uuid::new_v4());
         }
@@ -1245,8 +1299,8 @@ mod tests {
         // A second completion after the health alerts joins the first window.
         tokio::time::pause();
         tokio::time::advance(COLLECT / 2).await;
-        app.emit(Event::ImportCompleted, id);
-        app.emit(Event::ImportCompleted, Uuid::new_v4());
+        app.emit_import(imported(id, "job 1", Ok(2)));
+        app.emit_import(imported(Uuid::new_v4(), "job 2", Ok(1)));
         tokio::task::yield_now().await;
         tokio::time::advance(COLLECT / 2).await;
         tokio::time::resume();
@@ -1255,10 +1309,16 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(body["event"], "queue.import.completed");
-        assert_eq!(body["data"]["count"], 2);
+        assert_eq!(
+            body["data"],
+            serde_json::json!({"count": 2, "imports": [
+                {"name":"job 1", "category":"tv", "total_bytes":1_200_000_000, "files":2},
+                {"name":"job 2", "category":"tv", "total_bytes":1_200_000_000, "files":1},
+            ]})
+        );
         assert_eq!(
             body["message"],
-            "2 imports finished. Open History for details."
+            "3 files imported from 2 NZBs.\n• job 1 — tv · 1.2 GB · 2 files\n• job 2 — tv · 1.2 GB · 1 file"
         );
         assert_eq!(app.status().dropped, 0);
         app.configure(&[]);
@@ -1280,8 +1340,15 @@ mod tests {
         app.configure(std::slice::from_ref(&d));
         tokio::time::pause();
         let first = Uuid::new_v4();
-        for job in [first, first, Uuid::new_v4()] {
-            app.emit(Event::ImportFailed, job);
+        for (job, name) in [
+            (first, "job 1"),
+            (first, "job 1"),
+            (Uuid::new_v4(), "job{{placeholder-password}}"),
+            (Uuid::new_v4(), "job 2"),
+            (Uuid::new_v4(), "job 3"),
+            (Uuid::new_v4(), "job 4"),
+        ] {
+            app.emit_import(imported(job, name, Err("Missing articles.")));
         }
         tokio::task::yield_now().await;
         tokio::time::advance(COLLECT).await;
@@ -1292,7 +1359,17 @@ mod tests {
             .unwrap();
         let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(body["event"], "queue.import.failed");
-        assert_eq!(body["data"]["count"], 2);
+        assert_eq!(body["data"]["count"], 5);
+        let imports = body["data"]["imports"].as_array().unwrap();
+        assert_eq!(imports.len(), 5);
+        assert_eq!(imports[4]["name"], "job 4");
+        assert_eq!(imports[4]["reason"], "Missing articles.");
+        assert!(imports[4].get("files").is_none());
+        assert_eq!(
+            body["message"],
+            "5 imports failed.\n• job 1 — Missing articles.\n• Unnamed NZB — Missing articles.\n• job 2 — Missing articles.\n… and 2 more"
+        );
+        assert!(!raw.contains("placeholder-password"));
         let retry = timeout(Duration::from_secs(5), received.recv())
             .await
             .unwrap()
@@ -1393,9 +1470,7 @@ mod tests {
                 })
                 .await;
         });
-        tx.send((Event::ActionNeeded, Uuid::new_v4()))
-            .await
-            .unwrap();
+        tx.send(queued(Event::ActionNeeded)).await.unwrap();
         // The worker finishes its queue, retries included, before it stops. The
         // paused clock skips every retry wait and the five-minute deadline.
         drop(tx);
@@ -1448,9 +1523,7 @@ mod tests {
         });
 
         // First event triggers a retry; Pushover must wait at least 5 seconds before retrying.
-        tx.send((Event::ActionNeeded, Uuid::new_v4()))
-            .await
-            .unwrap();
+        tx.send(queued(Event::ActionNeeded)).await.unwrap();
         tokio::task::yield_now().await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         tokio::time::advance(Duration::from_secs(4)).await;
@@ -1466,9 +1539,7 @@ mod tests {
         assert_eq!(status.snapshot().error, None);
 
         // Quota exhaustion pauses subsequent events until the reset window elapses.
-        tx.send((Event::ActionNeeded, Uuid::new_v4()))
-            .await
-            .unwrap();
+        tx.send(queued(Event::ActionNeeded)).await.unwrap();
         tokio::task::yield_now().await;
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert_eq!(
@@ -1486,9 +1557,7 @@ mod tests {
             "an attempted event is no loss"
         );
 
-        tx.send((Event::ActionNeeded, Uuid::new_v4()))
-            .await
-            .unwrap();
+        tx.send(queued(Event::ActionNeeded)).await.unwrap();
         tokio::task::yield_now().await;
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -1500,9 +1569,7 @@ mod tests {
         // Once the quota reset passes, the next event is attempted; a 400 pauses until reconfigured.
         tokio::time::advance(Duration::from_secs(61)).await;
         assert_eq!(status.snapshot().paused_reason, None);
-        tx.send((Event::ActionNeeded, Uuid::new_v4()))
-            .await
-            .unwrap();
+        tx.send(queued(Event::ActionNeeded)).await.unwrap();
         tokio::task::yield_now().await;
         assert_eq!(calls.load(Ordering::SeqCst), 4);
         assert_eq!(
@@ -1511,9 +1578,7 @@ mod tests {
         );
 
         for _ in 0..3 {
-            tx.send((Event::ActionNeeded, Uuid::new_v4()))
-                .await
-                .unwrap();
+            tx.send(queued(Event::ActionNeeded)).await.unwrap();
         }
         tokio::task::yield_now().await;
         assert_eq!(
@@ -1569,12 +1634,8 @@ mod tests {
         });
 
         // First send succeeds and asks for a 1.5 s pause before the next send.
-        tx.send((Event::ActionNeeded, Uuid::new_v4()))
-            .await
-            .unwrap();
-        tx.send((Event::HealthRecovered, Uuid::new_v4()))
-            .await
-            .unwrap();
+        tx.send(queued(Event::ActionNeeded)).await.unwrap();
+        tx.send(queued(Event::HealthRecovered)).await.unwrap();
         tokio::task::yield_now().await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(status.snapshot().error, None);
@@ -1598,12 +1659,8 @@ mod tests {
         );
 
         // Further events must not send again until settings change.
-        tx.send((Event::ActionNeeded, Uuid::new_v4()))
-            .await
-            .unwrap();
-        tx.send((Event::ActionNeeded, Uuid::new_v4()))
-            .await
-            .unwrap();
+        tx.send(queued(Event::ActionNeeded)).await.unwrap();
+        tx.send(queued(Event::ActionNeeded)).await.unwrap();
         tokio::task::yield_now().await;
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -1626,7 +1683,8 @@ mod tests {
                 reason: "temporary failure",
             })
         };
-        let result = worker.deliver_with(Event::ActionNeeded, 1, &attempt);
+        let summary = Summary::new(1);
+        let result = worker.deliver_with(Event::ActionNeeded, &summary, &attempt);
         tokio::pin!(result);
         // Stop during the five-second backoff and take both slots.
         assert!(timeout(Duration::from_secs(1), &mut result).await.is_err());
@@ -1656,7 +1714,8 @@ mod tests {
             })
         };
         let origin = Instant::now();
-        let result = worker.deliver_with(Event::ActionNeeded, 1, &attempt);
+        let summary = Summary::new(1);
+        let result = worker.deliver_with(Event::ActionNeeded, &summary, &attempt);
         tokio::pin!(result);
         assert!(timeout(Duration::from_secs(1), &mut result).await.is_err());
         // During the backoff another worker takes the turn to wait out a cooldown.
@@ -1717,7 +1776,7 @@ mod tests {
             Event::HealthRecovered,
             Event::ActionNeeded,
         ] {
-            tx.send((event, Uuid::new_v4())).await.unwrap();
+            tx.send(queued(event)).await.unwrap();
         }
         drop(tx);
         join(task).await;
@@ -1854,7 +1913,7 @@ mod tests {
             Event::HealthRecovered,
             Event::ActionNeeded,
         ] {
-            tx.send((event, Uuid::new_v4())).await.unwrap();
+            tx.send(queued(event)).await.unwrap();
         }
         drop(tx);
         join(task).await;
@@ -1917,7 +1976,7 @@ mod tests {
             Event::HealthRecovered,
             Event::ActionNeeded,
         ] {
-            tx.send((event, Uuid::new_v4())).await.unwrap();
+            tx.send(queued(event)).await.unwrap();
         }
         drop(tx);
         join(task).await;
@@ -2152,12 +2211,8 @@ mod tests {
         });
 
         // The failure is collected. The later event is sent at once.
-        tx.send((Event::ImportFailed, Uuid::new_v4()))
-            .await
-            .unwrap();
-        tx.send((Event::ActionNeeded, Uuid::new_v4()))
-            .await
-            .unwrap();
+        tx.send(queued(Event::ImportFailed)).await.unwrap();
+        tx.send(queued(Event::ActionNeeded)).await.unwrap();
         assert!(
             wait_for(Duration::from_secs(1), || calls.load(Ordering::SeqCst) == 1).await,
             "the first send"
@@ -2171,9 +2226,7 @@ mod tests {
             },
             Duration::ZERO,
         );
-        tx.send((Event::ActionNeeded, Uuid::new_v4()))
-            .await
-            .unwrap();
+        tx.send(queued(Event::ActionNeeded)).await.unwrap();
         // The collected failure is discarded when it would have been sent.
         assert!(
             wait_for(COLLECT * 2, || status.snapshot().dropped == 2).await,
@@ -2195,12 +2248,8 @@ mod tests {
 
         // The worker's own pause discards failures it collected, without waiting
         // for their flush, and does not count the event it attempted.
-        tx.send((Event::ImportFailed, Uuid::new_v4()))
-            .await
-            .unwrap();
-        tx.send((Event::ActionNeeded, Uuid::new_v4()))
-            .await
-            .unwrap();
+        tx.send(queued(Event::ImportFailed)).await.unwrap();
+        tx.send(queued(Event::ActionNeeded)).await.unwrap();
         assert!(
             wait_for(Duration::from_secs(1), || calls.load(Ordering::SeqCst) == 2
                 && status.snapshot().dropped == 3)

@@ -1485,11 +1485,11 @@
         "label": "Provider unavailable"
       },
       "queue_import_completed": {
-        "hint": "An NZB was imported. Successful imports are grouped for 30 seconds.",
+        "details": "Shows import names, categories, sizes and file counts. Completed imports are grouped for 30 seconds.",
         "label": "Import completed"
       },
       "queue_import_failed": {
-        "hint": "An NZB was refused or failed to import. Failures are grouped for 30 seconds.",
+        "details": "Shows import names and reasons for refused or failed imports. Failures are grouped for 30 seconds.",
         "label": "Import failed"
       }
     },

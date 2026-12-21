@@ -960,7 +960,7 @@ fn is_url_safe(value: &str, min: usize, max: usize) -> bool {
 /// Cuts `text` to at most `max_bytes` UTF-8 bytes on a character boundary,
 /// ending in `…` when cut. A byte limit is never looser than a service's
 /// character or UTF-16 limit of the same number.
-fn clip(text: &str, max_bytes: usize) -> Cow<'_, str> {
+pub(super) fn clip(text: &str, max_bytes: usize) -> Cow<'_, str> {
     if text.len() <= max_bytes {
         return Cow::Borrowed(text);
     }

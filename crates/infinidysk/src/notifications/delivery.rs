@@ -1,14 +1,18 @@
 //! Each destination worker makes one attempt at a time, so the destination limit bounds
 //! concurrent requests. A stalled endpoint never blocks another destination.
+use std::fmt::Write as _;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
+use infinidysk_core::format_decimal_bytes;
+use infinidysk_queue::{names, service::ImportReport};
+use serde::Serialize;
 use serde_json::json;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::adapters::{Destination, Message, Outcome, Severity};
+use super::adapters::{Destination, Message, Outcome, Severity, clip};
 use super::transport::Transport;
 use crate::config::{NotificationDestination, NotificationEvent};
 
@@ -55,7 +59,9 @@ impl Delivery {
         } else {
             None
         };
-        Ok(self.attempt(destination, &Notice::new(None, 1)).await)
+        Ok(self
+            .attempt(destination, &Notice::new(None, &Summary::new(1)))
+            .await)
     }
 
     pub(super) async fn acquire_slot(&self, service: &Destination) -> Option<SemaphorePermit<'_>> {
@@ -112,8 +118,123 @@ pub(super) fn outcome(
     }
 }
 
-/// A retry keeps the same id, signed timestamp and bytes. No paths, names or diagnostic
-/// strings cross this boundary, even in the machine-readable webhook.
+/// Only these fields may leave the server. Keep raw NZB names and errors in History.
+#[derive(Clone, Serialize)]
+pub(super) struct Import {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    category: Option<String>,
+    total_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+}
+
+/// Skip unexpected legacy paths and names that still carry a password marker.
+fn label(value: &str) -> Option<String> {
+    if value.len() > names::MAX_NAME
+        || value.contains(['/', '\\'])
+        || value.contains("{{")
+        || value.to_ascii_lowercase().contains("password=")
+    {
+        return None;
+    }
+    names::sanitize(value)
+}
+
+impl From<ImportReport<'_>> for Import {
+    fn from(job: ImportReport<'_>) -> Self {
+        Self {
+            name: label(job.name).unwrap_or_else(|| "Unnamed NZB".into()),
+            category: label(job.category),
+            total_bytes: job.total_bytes,
+            files: job.result.ok(),
+            reason: job.result.err(),
+        }
+    }
+}
+
+impl Import {
+    fn details(&self) -> String {
+        let mut details = Vec::new();
+        if let Some(category) = &self.category {
+            details.push(category.clone());
+        }
+        if self.total_bytes > 0 {
+            details.push(format_decimal_bytes(self.total_bytes));
+        }
+        if let Some(files) = self.files {
+            details.push(file_count(files));
+        }
+        details.join(" · ")
+    }
+}
+
+fn file_count(files: usize) -> String {
+    let unit = if files == 1 { "file" } else { "files" };
+    format!("{files} {unit}")
+}
+
+#[derive(Default, Serialize)]
+pub(super) struct Summary {
+    pub count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    imports: Vec<Import>,
+}
+
+impl Summary {
+    pub(super) fn new(count: usize) -> Self {
+        Self {
+            count,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn add(&mut self, import: Option<Import>) {
+        self.count += 1;
+        if let Some(import) = import {
+            self.imports.push(import);
+        }
+    }
+
+    fn import_body(&self, completed: bool) -> String {
+        // Leave space for the total and overflow line on Pushover (1024 bytes).
+        const SHOWN: usize = 3;
+        if self.imports.is_empty() {
+            return "Open History for details.".into();
+        }
+        if let [job] = self.imports.as_slice() {
+            let mut body = job.name.clone();
+            let details = job.details();
+            if !details.is_empty() {
+                let _ = write!(body, "\n{details}");
+            }
+            if let Some(reason) = job.reason {
+                let _ = write!(body, "\n{reason}");
+            }
+            return body;
+        }
+        let mut body = if completed {
+            let files = self.imports.iter().filter_map(|job| job.files).sum();
+            format!("{} imported from {} NZBs.", file_count(files), self.count)
+        } else {
+            format!("{} imports failed.", self.count)
+        };
+        for job in self.imports.iter().take(SHOWN) {
+            let detail = job.reason.map_or_else(|| job.details(), str::to_owned);
+            let line = format!("{} — {detail}", job.name);
+            let _ = write!(body, "\n• {}", clip(&line, 300));
+        }
+        if self.count > SHOWN {
+            let _ = write!(body, "\n… and {} more", self.count - SHOWN);
+        }
+        body
+    }
+}
+
+/// A retry keeps the same id, signed timestamp and bytes. Paths and diagnostic
+/// strings never cross this boundary, even in the machine-readable webhook.
 pub(super) struct Notice {
     title: &'static str,
     body: String,
@@ -124,25 +245,14 @@ pub(super) struct Notice {
 }
 
 impl Notice {
-    pub(super) fn new(event: Option<NotificationEvent>, count: usize) -> Self {
+    pub(super) fn new(event: Option<NotificationEvent>, summary: &Summary) -> Self {
         use NotificationEvent as E;
+        let count = summary.count;
         let (title, body, severity) = match event {
-            Some(E::ImportFailed) => (
-                "Import failed",
-                if count == 1 {
-                    "An import failed. Open History for details.".into()
-                } else {
-                    format!("{count} imports failed. Open History for details.")
-                },
-                Severity::Error,
-            ),
+            Some(E::ImportFailed) => ("Import failed", summary.import_body(false), Severity::Error),
             Some(E::ImportCompleted) => (
                 "Import completed",
-                if count == 1 {
-                    "An import finished. Open History for details.".into()
-                } else {
-                    format!("{count} imports finished. Open History for details.")
-                },
+                summary.import_body(true),
                 Severity::Success,
             ),
             Some(E::ActionNeeded) => (
@@ -185,7 +295,7 @@ impl Notice {
         let name = event.map_or_else(|| json!("notification.test"), |kind| json!(kind));
         let json = json!({
             "version": 1, "id": id, "timestamp": timestamp, "event": name,
-            "title": title, "message": body, "severity": severity, "data": {"count": count}
+            "title": title, "message": body, "severity": severity, "data": summary
         })
         .to_string()
         .into_bytes();
@@ -224,6 +334,31 @@ mod tests {
             token: "a".repeat(30),
             user_key: "u".repeat(30),
         }
+    }
+
+    #[test]
+    fn discord_shows_the_import_name_and_file_count_without_pinging_the_channel() {
+        let discord = Destination::Discord {
+            url: "https://discord.com/api/webhooks/1/placeholder-token".into(),
+        };
+        let mut summary = Summary::default();
+        summary.add(Some(Import::from(ImportReport {
+            id: infinidysk_core::JobId::new(),
+            name: "job @everyone",
+            category: "tv",
+            total_bytes: 1_200_000_000,
+            result: Ok(1),
+        })));
+        let notice = Notice::new(Some(NotificationEvent::ImportCompleted), &summary);
+        let request = discord.prepare(&notice.message()).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(body["embeds"][0]["title"], "Import completed");
+        assert_eq!(
+            body["embeds"][0]["description"],
+            "job @everyone\ntv · 1.2 GB · 1 file"
+        );
+        assert_eq!(body["allowed_mentions"]["parse"], json!([]));
     }
 
     #[tokio::test]

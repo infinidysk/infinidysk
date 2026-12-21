@@ -5307,14 +5307,18 @@ async fn inner_nzb_wrapper_ignores_disguised_par2() {
     );
 }
 
-type Results = Arc<Mutex<Vec<(infinidysk_core::JobId, JobStatus)>>>;
+type Results = Arc<Mutex<Vec<(infinidysk_core::JobId, String, Result<usize, &'static str>)>>>;
 
 /// A queue whose import observer records every call, in order.
 fn observed(queue: Queue) -> (Queue, Results) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let queue = queue.with_import_observer({
         let seen = Arc::clone(&seen);
-        move |job, status| seen.lock().unwrap().push((job, status))
+        move |job| {
+            seen.lock()
+                .unwrap()
+                .push((job.id, job.name.to_owned(), job.result));
+        }
     });
     (queue, seen)
 }
@@ -5338,15 +5342,19 @@ async fn the_import_observer_hears_each_committed_result_once() {
         post_processing: 0,
     };
 
-    let Err(infinidysk_queue::service::Error::Invalid { job: refused, .. }) =
-        queue.enqueue(&submit("broken.nzb"), b"not an nzb").await
+    let Err(infinidysk_queue::service::Error::Invalid { job: refused, .. }) = queue
+        .enqueue(&submit("broken{{placeholder-password}}.nzb"), b"not an nzb")
+        .await
     else {
         panic!("an invalid NZB is refused");
     };
     let id = queue.enqueue(&submit("good.nzb"), &good_xml).await.unwrap();
     let again = queue.enqueue(&submit("good.nzb"), &good_xml).await.unwrap();
     assert_eq!(again, id, "the duplicate returns the queued job");
-    assert_eq!(*seen.lock().unwrap(), [(refused, JobStatus::Failed)]);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [(refused, "broken".into(), Err("The NZB could not be read."))]
+    );
 
     assert!(queue.process_next().await);
     let failing = queue
@@ -5359,9 +5367,13 @@ async fn the_import_observer_hears_each_committed_result_once() {
     assert_eq!(
         *seen.lock().unwrap(),
         [
-            (refused, JobStatus::Failed),
-            (id, JobStatus::Completed),
-            (failing, JobStatus::Failed),
+            (refused, "broken".into(), Err("The NZB could not be read.")),
+            (id, "good".into(), Ok(1)),
+            (
+                failing,
+                "compressed".into(),
+                Err("The archive format cannot be streamed.")
+            ),
         ]
     );
     let db = queue.db();
