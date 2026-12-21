@@ -5425,6 +5425,14 @@ async fn the_import_observer_hears_each_committed_result_once() {
     assert_eq!(seen.lock().unwrap().last().unwrap().1, "Unnamed NZB");
     assert_eq!(queue.file_report_name(&second), "Unnamed file");
     assert_eq!(queue.file_report_name(&first), "good.mkv");
+
+    // A decoded WebDAV separator can leave the marker in the category.
+    let mut split = submit("part.nzb");
+    split.category = "job Password=placeholder-prefix";
+    let refused = queue.refuse(&split, 0, "unavailable".into()).await.unwrap();
+    let report = seen.lock().unwrap().pop().unwrap();
+    assert_eq!(report.0, refused);
+    assert_eq!(report.1, "Unnamed NZB");
 }
 
 #[tokio::test(flavor = "multi_thread")]

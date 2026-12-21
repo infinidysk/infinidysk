@@ -232,19 +232,21 @@ pub fn without_password(file_name: &str) -> String {
     format!("{}.nzb", password_free_stem(file_name))
 }
 
+/// Archive password markers must be checked before discarding any part of a path.
+pub fn has_password_marker(value: &str) -> bool {
+    value.contains("{{") || value.contains("}}") || value.to_ascii_lowercase().contains("password=")
+}
+
 /// Only the original submission can tell us if a separator falls inside a
 /// password. In that case the last component may itself be a password fragment.
 pub(super) fn report_name(file_name: &str) -> Option<String> {
-    let marked = |s: &str| {
-        s.contains("{{") || s.contains("}}") || s.to_ascii_lowercase().contains("password=")
-    };
     if let Some((parent, _)) = file_name.rsplit_once(['/', '\\'])
-        && marked(parent)
+        && has_password_marker(parent)
     {
         return None;
     }
     let stem = password_free_stem(file_name);
-    if marked(stem) {
+    if has_password_marker(stem) {
         return None;
     }
     sanitize(stem)

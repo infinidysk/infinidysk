@@ -80,6 +80,23 @@ pub struct Submission<'a> {
     pub post_processing: i16,
 }
 
+/// A URL path or an older History entry may have lost part of a password.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameSource {
+    Original,
+    Unverified,
+}
+
+impl NameSource {
+    fn report_name(self, job: &Submission<'_>) -> Option<String> {
+        // WebDAV splits the decoded path into category and file name.
+        if self == Self::Unverified || names::has_password_marker(job.category) {
+            return None;
+        }
+        names::report_name(job.file_name)
+    }
+}
+
 /// Writes what an Arr imports a finished job from, outside the tree
 /// (`infinidysk-lab:docs/strm-support-proposal.md` §4.2).
 pub trait HandoffWriter: Send + Sync {
@@ -677,7 +694,8 @@ impl Queue {
     /// matches one health remembers is recorded as failed and returns that job; a name-only
     /// match queues for a full availability check on import.
     pub async fn enqueue_owned(&self, job: &Submission<'_>, raw: Vec<u8>) -> Result<JobId, Error> {
-        self.enqueue_with_unread_consent(job, raw, false).await
+        self.enqueue_with_unread_consent(job, raw, false, NameSource::Original)
+            .await
     }
 
     /// Records explicit consent for unread cleanup in shared categories. A duplicate
@@ -687,18 +705,9 @@ impl Queue {
         job: &Submission<'_>,
         raw: Vec<u8>,
         consent: bool,
+        source: NameSource,
     ) -> Result<JobId, Error> {
-        self.submit_job(job, raw, consent, names::report_name(job.file_name))
-            .await
-    }
-
-    async fn submit_job(
-        &self,
-        job: &Submission<'_>,
-        raw: Vec<u8>,
-        consent: bool,
-        report_name: Option<String>,
-    ) -> Result<JobId, Error> {
+        let report_name = source.report_name(job);
         let checked = blocking(move || -> Result<_, nzb::Error> {
             let decompressed = match nzb::decompress(&raw)? {
                 Cow::Owned(xml) => Some(xml),
@@ -810,7 +819,7 @@ impl Queue {
     ) -> Result<JobId, Error> {
         self.record_refusal(
             job,
-            names::report_name(job.file_name),
+            NameSource::Original.report_name(job),
             total_bytes,
             ImportFailure {
                 message: reason,
@@ -888,7 +897,8 @@ impl Queue {
             post_processing: 0,
         };
         // History can hold a rewritten filename, even if it no longer has a marker.
-        self.submit_job(&resubmit, xml, false, None).await
+        self.enqueue_with_unread_consent(&resubmit, xml, false, NameSource::Unverified)
+            .await
     }
 
     /// Imports jobs as they become due, up to the concurrency limit at once, forever.

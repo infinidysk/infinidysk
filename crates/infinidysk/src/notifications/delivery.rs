@@ -138,7 +138,7 @@ impl Detail {
             || name.contains('/')
             || name.starts_with('\\')
             || name.contains(":\\")
-            || has_password_marker(name)
+            || names::has_password_marker(name)
         {
             "Unnamed file".into()
         } else {
@@ -155,7 +155,7 @@ impl Detail {
             || name.trim_start().starts_with(['/', '\\'])
             || name.contains("://")
             || (name.contains(':') && name.contains('@'))
-            || has_password_marker(name)
+            || names::has_password_marker(name)
         {
             "A provider".into()
         } else {
@@ -178,13 +178,12 @@ pub(super) struct Import {
     reason: Option<&'static str>,
 }
 
-fn has_password_marker(value: &str) -> bool {
-    value.contains("{{") || value.contains("}}") || value.to_ascii_lowercase().contains("password=")
-}
-
 /// Skip unexpected legacy paths and names that still carry a password marker.
 fn label(value: &str) -> Option<String> {
-    if value.len() > names::MAX_NAME || value.contains(['/', '\\']) || has_password_marker(value) {
+    if value.len() > names::MAX_NAME
+        || value.contains(['/', '\\'])
+        || names::has_password_marker(value)
+    {
         return None;
     }
     names::sanitize(value)
