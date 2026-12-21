@@ -42,7 +42,14 @@ pub(super) async fn check_headers(
                 continue;
             }
             let check = set
-                .filter(|_| f.slices.len() == n || head.len == *size)
+                .filter(|_| {
+                    // One matching boundary cannot identify the split of an
+                    // uneven file. A repair can account for missing entries.
+                    f.slices.len() == n
+                        || (head.len == *size
+                            && (committed
+                                || part.total.is_some_and(|t| t as usize == f.slices.len())))
+                })
                 .and_then(|_| Expect::at(0).source(f, usize::try_from(*size).ok()?));
             options
                 .entry((f.length, f.hash_16k))
@@ -72,7 +79,7 @@ pub(super) async fn check_headers(
             let skip = if whole { part.provider } else { u16::MAX };
             let expected = if disputed {
                 Expect::at(0)
-                    .measuring(0, n, head.file_size, false)
+                    .measuring(0, n, None, false)
                     .ok_or(Error::Unresolved)?
             } else {
                 Expect::header()
@@ -153,15 +160,14 @@ pub(super) async fn ordered(
     expected: Option<Expect>,
 ) -> Result<Sample, Error> {
     let e = expected.ok_or(Error::Unresolved)?;
-    match &sample {
-        Sample::Placed(b) if !e.measures_body(b) => Err(Error::Unresolved),
-        Sample::Numbered(p) if !e.measures_numbered(p) => {
-            articles::alternate(job, id, p.provider, e, HashMap::new())
-                .await?
-                .ok_or(Error::Unresolved)
-        }
-        _ => Ok(sample),
-    }
+    let provider = match &sample {
+        Sample::Placed(b) if !e.measures_body(b) => b.provider.ok_or(Error::Unresolved)?,
+        Sample::Numbered(p) if !e.measures_numbered(p) => p.provider,
+        _ => return Ok(sample),
+    };
+    articles::alternate(job, id, provider, e, HashMap::new())
+        .await?
+        .ok_or(Error::Unresolved)
 }
 
 // Scoped to a single queue attempt. A conflicting read invalidates its file.
@@ -231,7 +237,7 @@ pub(super) async fn measure(
                 job,
                 &ids[n - 1],
                 sample,
-                Expect::at(first.len).measuring(n - 1, n, f, n > 2),
+                Expect::at(first.len).measuring(n - 1, n, Some(f), n > 2),
             )
             .await?,
         )
@@ -253,7 +259,13 @@ pub(super) async fn measure(
                 .ok_or(Error::Unresolved)??
                 .ok_or_else(|| missing(name))?
         };
-        let sample = ordered(job, id, sample, Expect::at(end).measuring(i, n, f, false)).await?;
+        let sample = ordered(
+            job,
+            id,
+            sample,
+            Expect::at(end).measuring(i, n, Some(f), false),
+        )
+        .await?;
         can_crop &= !matches!(&sample, Sample::Numbered(p) if p.total.is_none());
         let len = sample.len() as u64;
         end += len;

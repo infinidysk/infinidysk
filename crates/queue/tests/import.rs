@@ -5630,6 +5630,31 @@ async fn numbered_uneven_run_is_measured_once_and_read_in_order() {
 }
 
 #[tokio::test]
+async fn the_last_article_can_match_a_slice_with_a_different_number() {
+    // The final 16,384 bytes are both article five and slice three.
+    let data = noisy_mkv(1025, 5 * PART);
+    let index = source_index(&data, b"a.mkv", 2 * PART as u64, true);
+    let (xml, mut articles) = post_files(&[("a.mkv", data.clone()), ("index.par2", index)], PART);
+    omit_ranges(&mut articles[..5]);
+    let (server, queue) = setup(articles).await;
+    let history = run(&queue, queue.db(), &xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    let Some(FileMeta::Nzb(file)) = meta(queue.db(), "/content/tv/job/job.mkv").await else {
+        panic!("plain file")
+    };
+    assert_eq!(file.proof.unwrap().slice_md5.len(), 3);
+    assert_eq!(server.body_commands(), 6);
+    let (read, faults) = read_clip(&server, queue.db()).await;
+    assert!(faults.is_empty(), "{faults:?}");
+    assert!(read == data);
+}
+
+#[tokio::test]
 async fn numbered_corruption_with_valid_yenc_crc_only_retries_that_id() {
     for at in [0, 2, 5] {
         let (data, mut parts, parity, xml) = numbered_post();

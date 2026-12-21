@@ -57,7 +57,7 @@ pub(crate) enum Rule {
     Measure {
         part: u32,
         count: u32,
-        file_size: u64,
+        file_size: Option<u64>,
         early_tail: bool,
     },
     Header,
@@ -73,6 +73,7 @@ pub(crate) enum Rule {
         from_start: bool,
         complete: bool,
         uniform: bool,
+        tail_check: Option<SliceCheck>,
     },
 }
 
@@ -128,7 +129,7 @@ impl Expect {
         self,
         index: usize,
         count: usize,
-        file_size: u64,
+        file_size: Option<u64>,
         early_tail: bool,
     ) -> Option<Self> {
         let part = u32::try_from(index).ok()?.checked_add(1)?;
@@ -161,7 +162,8 @@ impl Expect {
         else {
             return true;
         };
-        if file_size != file
+        // A rejected first copy cannot fix the size for its replacement.
+        if file_size.is_some_and(|size| size != file)
             || number.is_some_and(|p| p != part)
             || total.is_some_and(|n| n != count)
             || len == 0
@@ -242,10 +244,10 @@ impl Expect {
     }
 
     pub const fn check(self) -> Option<SliceCheck> {
-        if let Rule::Slice { check, .. } = self.rule {
-            Some(check)
-        } else {
-            None
+        match self.rule {
+            Rule::Slice { check, .. } => Some(check),
+            Rule::Run { tail_check, .. } => tail_check,
+            _ => None,
         }
     }
     #[must_use]
@@ -329,9 +331,6 @@ impl Expect {
         length: u64,
         proof: Option<&Par2Proof>,
     ) -> Self {
-        if let Some(bound) = proof.and_then(|p| self.slice(p)) {
-            return bound;
-        }
         let (Ok(index), Ok(count), Some(end)) = (
             u32::try_from(index),
             u32::try_from(count),
@@ -339,14 +338,37 @@ impl Expect {
         ) else {
             return self;
         };
+        // A final article can occupy exactly the last slice even when
+        // earlier articles split the file differently. Check the whole
+        // retained run before interpreting a part number as a slice number.
+        let mut tail_check = None;
+        if let Some(p) = proof
+            && let Some(bound) = self.slice(p)
+        {
+            let width = u64::from(p.slice_size);
+            if base.is_multiple_of(width)
+                && self.offset.checked_sub(base) == Some(u64::from(index) * width)
+                && length.div_ceil(width) == u64::from(count)
+                && end <= p.file_length
+                && (end == p.file_length || end.is_multiple_of(width))
+            {
+                if base == 0 || count != 1 || end != p.file_length {
+                    return bound;
+                }
+                // A member containing only the last article has no earlier
+                // widths. Keep the checksum and check the posted split below.
+                tail_check = bound.check();
+            }
+        }
         Self {
             rule: Rule::Run {
                 index,
                 count,
                 end,
                 from_start: base == 0,
-                complete: false,
+                complete: tail_check.is_some(),
                 uniform: false,
+                tail_check,
             },
             ..self
         }
@@ -397,6 +419,7 @@ impl Expect {
         let remaining = file_size.div_ceil(width).saturating_sub(slot);
         let after = u64::from(count.saturating_sub(index));
         self.accepts_inferred(file_size)
+            && self.check().is_none_or(|c| c == check)
             && (if from_start {
                 slot == u64::from(index)
             } else {
@@ -439,6 +462,7 @@ impl Expect {
                     end: ea,
                     from_start: fa,
                     complete: ca,
+                    tail_check: ta,
                     ..
                 },
                 Rule::Run {
@@ -447,6 +471,7 @@ impl Expect {
                     end: eb,
                     from_start: fb,
                     complete: cb,
+                    tail_check: tb,
                     ..
                 },
             ) => {
@@ -454,7 +479,8 @@ impl Expect {
                 let left = na.checked_sub(a)?;
                 let right = nb.checked_sub(b)?;
                 let end = ea.max(eb);
-                if (fa && a != index)
+                if (ta.is_some() && tb.is_some() && ta != tb)
+                    || (fa && a != index)
                     || (fb && b != index)
                     || (ca && (ea != end || left < right))
                     || (cb && (eb != end || right < left))
@@ -468,6 +494,7 @@ impl Expect {
                     from_start: fa || fb,
                     complete: ca || cb,
                     uniform: true,
+                    tail_check: ta.or(tb),
                 }
             }
             _ => return None,
@@ -513,6 +540,22 @@ impl Numbered {
         let p = u64::from(self.part);
         if !e.admits(start, len) || start.checked_add(len).is_none_or(|end| end > f) {
             return false;
+        }
+        if let Rule::Run {
+            tail_check: Some(check),
+            count,
+            end,
+            ..
+        } = e.rule
+        {
+            if f != end || !check.matches(&self.data) {
+                return false;
+            }
+            // With a known slice number the header can omit the total.
+            // Otherwise the uniform crop check still needs the posted total.
+            if count == 1 && self.total.is_none() {
+                return start / u64::from(check.size) + 1 == p;
+            }
         }
         match e.rule {
             Rule::Slice { file_size, check } => {

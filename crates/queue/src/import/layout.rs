@@ -704,10 +704,12 @@ async fn positions(
             .filter(|_| proof.is_some_and(|p| width.is_none_or(|w| w == u64::from(p.slice_size))));
         let (offset, len, f, part, total) = match sample {
             Sample::Numbered(p)
-                if expected.is_none() && proof.and_then(|proof| p.slot(proof)).is_none() =>
+                if expected.is_none()
+                    && proof.and_then(|proof| p.slot(proof)).is_none_or(|slot| {
+                        ordered && slot.offset != end && p.part as usize == i + skip + 1
+                    }) =>
             {
-                let e =
-                    Expect::at(end).measuring(i + skip, count, size.unwrap_or(p.file_size), false);
+                let e = Expect::at(end).measuring(i + skip, count, size, false);
                 match numbered::ordered(job, &ids[i], Sample::Numbered(p), e).await? {
                     Sample::Placed(b) => {
                         (b.offset, b.data.len() as u64, b.file_size, b.part, b.total)
