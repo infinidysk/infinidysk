@@ -358,8 +358,8 @@ pub(super) async fn rar_set(
     Ok(out)
 }
 
-/// Most distinct packed lengths `RarAssembly::has_closing_part` tracks for one bridging
-/// volume before it stops narrowing lengths and accepts any closer a path reaches.
+/// Most paths `RarAssembly::has_closing_part` tracks at one volume before it stops
+/// narrowing lengths and accepts any closer a path reaches.
 const MAX_REACHABLE_LENGTHS: usize = 4096;
 
 /// Joins split entries across `scans` into members, failing without repair if multiple
@@ -875,8 +875,13 @@ impl<'a> RarAssembly<'a> {
         true
     }
 
-    /// Whether an entry not consumed when assembly reached `at` is a plausible final
-    /// continuation for `m` after middle continuation `e` at `cand`, in a single pass.
+    /// Whether the parts assembly had not consumed when it reached `at` can complete `m`
+    /// after middle continuation `e` at `cand`, in whatever order the scans are listed.
+    ///
+    /// Numbered volumes only join in number order, so they are walked by number. A part in
+    /// an unnumbered volume can take any position, so those are chosen first, each volume
+    /// at most once, and then fill the positions the walk does not take from a numbered
+    /// volume.
     fn has_closing_part(
         &self,
         m: &Member,
@@ -894,200 +899,159 @@ impl<'a> RarAssembly<'a> {
             return false;
         };
 
-        // When sorted by volume number and `cur_vol` is known, walk consecutive volume
-        // numbers in one O(N) pass, tracking the packed lengths each bridging path of
-        // middle volumes can reach so impossible gaps and lengths no path attains are
-        // rejected (bounds alone accept totals between two attainable lengths). Each
-        // length carries the first size a header on its path declared, as the join keeps
-        // it, so a later header that disagrees ends that path. A `None` length is one
-        // tracking gave up on at `MAX_REACHABLE_LENGTHS`; it matches any total.
-        if self.sorted_by_number
-            && let Some(cur) = cur_vol
-        {
-            let mut reachable = BTreeSet::from([(Some(base_len), known_size)]);
-            let mut step_vol = cur.checked_add(1);
-            let mut step_reachable: Option<BTreeSet<(Option<u64>, Option<u64>)>> = None;
-            for (s_idx, scan) in self.scans.iter().enumerate().skip(at.0 + 1) {
-                let Some(v) = scan.number else {
-                    continue;
-                };
-                if v <= cur {
-                    continue;
-                }
-                while let Some(want) = step_vol
-                    && v > want
-                {
-                    let Some(next) = step_reachable.take() else {
-                        return false;
-                    };
-                    reachable = next;
-                    step_vol = want.checked_add(1);
-                }
-                if step_vol != Some(v) {
-                    return false;
-                }
-                if m.format.zip(scan.format).is_some_and(|(a, b)| a != b) {
-                    continue;
-                }
-                for (e_idx, other) in scan.entries.iter().enumerate() {
-                    if !other.split_before
-                        || other.encrypted != m.encrypted
-                        || self.skip_entries.contains(&(s_idx, e_idx))
-                        || !sizes_agree(known_size, other.size)
-                        || self.owned_by_another(m, other, s_idx)
-                    {
-                        continue;
-                    }
-                    let other_len = other.data.end.saturating_sub(other.data.start);
-                    let checked = plain_stored && other.stored && !other.encrypted;
-                    // The next length and size along the path ending in `(len, size)`,
-                    // or `None` when `other` cannot extend it.
-                    let step = |&(len, size): &(Option<u64>, Option<u64>)| {
-                        if !sizes_agree(size, other.size) {
-                            return None;
-                        }
-                        let size = size.or(other.size);
-                        let len = match len {
-                            Some(len) => Some(len.checked_add(other_len)?),
-                            None => None,
-                        };
-                        Some((len, size, checked.then_some(size).flatten()))
-                    };
-                    if other.split_after {
-                        let next: Vec<(Option<u64>, Option<u64>)> = reachable
-                            .iter()
-                            .filter_map(step)
-                            .filter(|&(len, _, total)| len_fits(len, total))
-                            .map(|(len, size, _)| (len, size))
-                            .collect();
-                        if next.is_empty() {
-                            continue;
-                        }
-                        let set = step_reachable.get_or_insert_with(BTreeSet::new);
-                        set.extend(next);
-                        // ponytail: past this many distinct lengths, stop tracking lengths
-                        // and accept any closer a path reaches (fail the job instead of
-                        // dropping the member). Upgrade to interval merging if real sets
-                        // ever hit the cap.
-                        if set.len() > MAX_REACHABLE_LENGTHS {
-                            *set = set.iter().map(|&(_, size)| (None, size)).collect();
-                        }
-                    } else if reachable
-                        .iter()
-                        .filter_map(step)
-                        .any(|(len, _, total)| len_closes(len, total))
-                    {
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
-
-        // Unsorted: a later middle may or may not join the path, so track every packed
-        // length (with its first declared size) that some in-order subset of compatible
-        // middles reaches, and accept a closer only when one of those lengths meets it.
-        // Each path also carries its last volume number, as the join requires consecutive
-        // numbers where both are known. Listing order is not volume order, so any entry
-        // assembly has not consumed can sit on the path: everything from `at` on (also when
-        // `cand` is listed later), then the headless entries before it. The scans of `cand`
-        // and `m`'s last part cannot hold another part of `m`.
-        // ponytail: scans are visited in that one order, so a path whose volumes are listed
-        // in another order is missed and the sidecar is dropped. Upgrade to an
-        // order-independent search if real sets need it.
-        let usable = |s_idx: usize| s_idx != cand.0 && s_idx != m.last_scan;
+        // The scans of `cand` and `m`'s last part cannot hold another part of `m`.
         let from_at = (at.0..self.scans.len())
-            .filter(|&s_idx| usable(s_idx))
-            .map(|s_idx| {
-                let unconsumed: Vec<usize> = (0..self.scans[s_idx].entries.len())
-                    .filter(|&e_idx| {
-                        (s_idx, e_idx) >= at || self.headless_entries.contains(&(s_idx, e_idx))
-                    })
-                    .collect();
-                (s_idx, unconsumed)
-            });
-        let mut earlier: Vec<(usize, Vec<usize>)> = Vec::new();
-        for &(s_idx, e_idx) in &self.headless_entries {
-            if s_idx >= at.0 || !usable(s_idx) {
-                continue;
-            }
-            match earlier.last_mut() {
-                Some((last, entries)) if *last == s_idx => entries.push(e_idx),
-                _ => earlier.push((s_idx, vec![e_idx])),
-            }
-        }
-        let mut reachable = BTreeSet::from([(Some(base_len), known_size, cur_vol)]);
-        for (s_idx, entries) in from_at.chain(earlier) {
+            .flat_map(|s_idx| (0..self.scans[s_idx].entries.len()).map(move |e_idx| (s_idx, e_idx)))
+            .filter(|&coord| coord >= at);
+        let unconsumed: BTreeSet<(usize, usize)> = self
+            .headless_entries
+            .iter()
+            .copied()
+            .chain(from_at)
+            .collect();
+        let mut numbered: BTreeMap<u32, Vec<&rar::Entry>> = BTreeMap::new();
+        let mut unnumbered: BTreeMap<usize, Vec<&rar::Entry>> = BTreeMap::new();
+        for (s_idx, e_idx) in unconsumed {
             let scan = &self.scans[s_idx];
-            if let (Some(cur), Some(other_vol)) = (cur_vol, scan.number)
-                && other_vol <= cur
+            let other = &scan.entries[e_idx];
+            if s_idx == cand.0
+                || s_idx == m.last_scan
+                || !other.split_before
+                || other.encrypted != m.encrypted
+                || !sizes_agree(known_size, other.size)
+                || m.format.zip(scan.format).is_some_and(|(a, b)| a != b)
+                || self.skip_entries.contains(&(s_idx, e_idx))
+                || self.owned_by_another(m, other, s_idx)
             {
                 continue;
             }
-            if m.format.zip(scan.format).is_some_and(|(a, b)| a != b) {
-                continue;
-            }
-            let mut extended: Vec<(Option<u64>, Option<u64>, Option<u32>)> = Vec::new();
-            for e_idx in entries {
-                let other = &scan.entries[e_idx];
-                if !other.split_before
-                    || other.encrypted != m.encrypted
-                    || self.skip_entries.contains(&(s_idx, e_idx))
-                    || !sizes_agree(known_size, other.size)
-                    || self.owned_by_another(m, other, s_idx)
-                {
-                    continue;
-                }
-                let other_len = other.data.end.saturating_sub(other.data.start);
-                let checked = plain_stored && other.stored && !other.encrypted;
-                // The next length, size and volume along the path ending in
-                // `(len, size, last)`, or `None` when `other` cannot extend it.
-                let step = |&(len, size, last): &(Option<u64>, Option<u64>, Option<u32>)| {
-                    if !sizes_agree(size, other.size)
-                        || last
-                            .zip(scan.number)
-                            .is_some_and(|(prev, next)| prev.checked_add(1) != Some(next))
-                    {
-                        return None;
-                    }
-                    let size = size.or(other.size);
-                    let len = match len {
-                        Some(len) => Some(len.checked_add(other_len)?),
-                        None => None,
-                    };
-                    let last = scan.number.or_else(|| last.and_then(|n| n.checked_add(1)));
-                    Some((len, size, last, checked.then_some(size).flatten()))
-                };
-                if other.split_after {
-                    extended.extend(
-                        reachable
-                            .iter()
-                            .filter_map(step)
-                            .filter(|&(len, _, _, total)| len_fits(len, total))
-                            .map(|(len, size, last, _)| (len, size, last)),
-                    );
-                    continue;
-                }
-                if reachable
-                    .iter()
-                    .filter_map(step)
-                    .any(|(len, _, _, total)| len_closes(len, total))
-                {
-                    return true;
-                }
-            }
-            reachable.extend(extended);
-            // ponytail: past this many distinct lengths, stop tracking lengths and accept
-            // any closer a path reaches (fail the job instead of dropping the member).
-            // Upgrade to interval merging if real sets ever hit the cap.
-            if reachable.len() > MAX_REACHABLE_LENGTHS {
-                reachable = reachable
-                    .iter()
-                    .map(|&(_, size, last)| (None, size, last))
-                    .collect();
+            match scan.number {
+                Some(v) if cur_vol.is_some_and(|cur| v <= cur) => {}
+                Some(v) => numbered.entry(v).or_default().push(other),
+                None => unnumbered.entry(s_idx).or_default().push(other),
             }
         }
+
+        let mut start = BTreeSet::from([ClosingPath {
+            len: plain_stored.then_some(base_len),
+            size: known_size,
+            loose: 0,
+            closer: false,
+        }]);
+        for entries in unnumbered.values() {
+            let extended: Vec<ClosingPath> = start
+                .iter()
+                .flat_map(|path| entries.iter().filter_map(|other| path.with(other)))
+                .map(|path| ClosingPath {
+                    loose: path.loose + 1,
+                    ..path
+                })
+                .collect();
+            start.extend(extended);
+            cap_lengths(&mut start);
+        }
+        if start.iter().any(ClosingPath::closes) {
+            return true;
+        }
+
+        // Without a known volume to start from, any numbered volume can be the first, and
+        // unnumbered parts can sit before it, so not all of them have to follow.
+        let floating = cur_vol.is_none();
+        let (mut last, mut paths) = match cur_vol {
+            Some(cur) => (cur, start.clone()),
+            None => (0, BTreeSet::new()),
+        };
+        for (&v, entries) in &numbered {
+            // Unnumbered parts fill the volumes skipped since `last`. One of them must
+            // stay to close a path that took an unnumbered closer.
+            let fill = |path: &ClosingPath, positions: u32| {
+                let loose = path.loose.checked_sub(positions)?;
+                (loose > 0 || !path.closer).then_some(ClosingPath { loose, ..*path })
+            };
+            let before: BTreeSet<ClosingPath> = paths
+                .iter()
+                .filter_map(|path| fill(path, v.saturating_sub(last).saturating_sub(1)))
+                .collect();
+            if before.is_empty() && !floating {
+                return false;
+            }
+            let mut next: BTreeSet<ClosingPath> =
+                before.iter().filter_map(|path| fill(path, 1)).collect();
+            let first = start.iter().filter(|_| floating);
+            for path in before.iter().chain(first) {
+                for other in entries {
+                    let Some(joined) = path.with(other) else {
+                        continue;
+                    };
+                    // A numbered closer comes last, so no unnumbered part may be left to
+                    // place. An unnumbered closer takes the last of those left.
+                    let unplaced = !other.split_after && joined.loose > 0 && !floating;
+                    if !unplaced && joined.closes() {
+                        return true;
+                    }
+                    if other.split_after {
+                        next.insert(joined);
+                    }
+                }
+            }
+            cap_lengths(&mut next);
+            (last, paths) = (v, next);
+        }
         false
+    }
+}
+
+/// A chain of parts `RarAssembly::has_closing_part` can join to a member.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ClosingPath {
+    /// Packed length so far, or `None` when it is not checked: the parts are encrypted or
+    /// not stored, or there were too many lengths to track. It then matches any total.
+    len: Option<u64>,
+    /// The first size a header on the path declared, as the join keeps it.
+    size: Option<u64>,
+    /// Chosen parts from unnumbered volumes that have no position yet.
+    loose: u32,
+    /// Whether the path has its closing part.
+    closer: bool,
+}
+
+impl ClosingPath {
+    /// The path with `other` joined, or `None` when `other` cannot be on it.
+    fn with(&self, other: &rar::Entry) -> Option<Self> {
+        let closer = !other.split_after;
+        if (closer && self.closer) || !sizes_agree(self.size, other.size) {
+            return None;
+        }
+        let size = self.size.or(other.size);
+        let len = match self.len {
+            Some(len) if other.stored => {
+                Some(len.checked_add(other.data.end.saturating_sub(other.data.start))?)
+            }
+            _ => None,
+        };
+        len_fits(len, size).then_some(Self {
+            len,
+            size,
+            closer: closer || self.closer,
+            ..*self
+        })
+    }
+
+    /// Whether the path has a closing part and its length meets the declared size.
+    fn closes(&self) -> bool {
+        self.closer && len_closes(self.len, self.size)
+    }
+}
+
+/// Stops tracking lengths once `paths` holds more than `MAX_REACHABLE_LENGTHS`.
+// ponytail: past the cap, any closer a path reaches is accepted (fail the job instead of
+// dropping the member). Upgrade to interval merging if real sets ever hit the cap.
+fn cap_lengths(paths: &mut BTreeSet<ClosingPath>) {
+    if paths.len() > MAX_REACHABLE_LENGTHS {
+        *paths = paths
+            .iter()
+            .map(|path| ClosingPath { len: None, ..*path })
+            .collect();
     }
 }
 
@@ -2144,6 +2108,104 @@ mod tests {
         let gap = scans_for(4);
         let asm = RarAssembly::new(&job, &gap, false, false);
         assert!(!asm.has_closing_part(&m, (1, 0), (3, 0), &gap[3].entries[0]));
+    }
+
+    #[test]
+    fn has_closing_part_unsorted_does_not_depend_on_listing_order() {
+        // `notes.txt` of 600 bytes: opener 100 (volume 0), then a 250-byte volume 1 middle
+        // or a 100-byte unnumbered one, 300 (volume 2) and the 100-byte volume 3 closer.
+        // Only the unnumbered middle completes it, wherever the parts are listed.
+        let m = open_member("notes.txt", Format::Rar4, Some(600), 100, Some(0), false);
+        let client = Arc::new(infinidysk_nntp::Client::new(Vec::new()));
+        let job = super::super::job(
+            &client,
+            &super::super::Rules::default(),
+            None,
+            Arc::new(super::super::Progress::default()),
+            None,
+            None,
+            false,
+        );
+        let part = |number: Option<u32>, len: u64, after: bool| {
+            scanned(
+                Format::Rar4,
+                number,
+                vec![entry("notes.txt", Some(600), len, number != Some(0), after)],
+            )
+        };
+        // The scans listed after the opener, and whether the unnumbered middle completes.
+        let bridge = |number| (number, 300, true);
+        let (first, loose) = ((Some(1), 250, true), (None, 100, true));
+        let closer = |number| (number, 100, false);
+        for (listed, completes) in [
+            ([first, loose, bridge(Some(2)), closer(Some(3))], true),
+            ([closer(Some(3)), bridge(Some(2)), first, loose], true),
+            ([bridge(Some(2)), closer(Some(3)), first, loose], true),
+            ([closer(Some(3)), first, bridge(Some(2)), loose], true),
+            // Unnumbered parts take the positions no numbered volume fills.
+            ([closer(Some(3)), bridge(None), first, loose], true),
+            ([closer(None), bridge(Some(2)), first, loose], true),
+            // Gaps they cannot fill, or must overfill, end the path.
+            ([closer(Some(4)), bridge(Some(2)), first, loose], false),
+            ([closer(Some(2)), bridge(None), first, loose], false),
+            ([closer(None), bridge(Some(3)), first, loose], false),
+        ] {
+            let mut scans = vec![part(Some(0), 100, true)];
+            scans.extend(listed.map(|(number, len, after)| part(number, len, after)));
+            let at = 1 + listed.iter().position(|&p| p == first).unwrap();
+            let cand = 1 + listed.iter().position(|&p| p == loose).unwrap();
+            let mut asm = RarAssembly::new(&job, &scans, false, false);
+            asm.headless_entries = (1..at).map(|s_idx| (s_idx, 0)).collect();
+            assert_eq!(
+                asm.has_closing_part(&m, (at, 0), (cand, 0), &scans[cand].entries[0]),
+                completes,
+                "{listed:?}"
+            );
+            assert!(
+                !asm.has_closing_part(&m, (at, 0), (at, 0), &scans[at].entries[0]),
+                "{listed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn has_closing_part_unsorted_uses_each_unnumbered_volume_once() {
+        // Opener 10 + candidate 10 of 50 bytes, with no volume known. One 10-byte middle
+        // and a 10-byte closer reach 40, and reach 50 only by counting the middle twice.
+        let m = open_member("notes.txt", Format::Rar4, Some(50), 10, None, false);
+        let mid = entry("notes.txt", Some(50), 10, true, true);
+        let closer = entry("notes.txt", Some(50), 10, true, false);
+        let client = Arc::new(infinidysk_nntp::Client::new(Vec::new()));
+        let job = super::super::job(
+            &client,
+            &super::super::Rules::default(),
+            None,
+            Arc::new(super::super::Progress::default()),
+            None,
+            None,
+            false,
+        );
+        for closer_number in [None, Some(4)] {
+            for (middles, completes) in [(1, false), (2, true)] {
+                let mut scans = vec![
+                    scanned(
+                        Format::Rar4,
+                        None,
+                        vec![entry("notes.txt", Some(50), 10, false, true)],
+                    ),
+                    scanned(Format::Rar4, closer_number, vec![closer.clone()]),
+                    scanned(Format::Rar4, None, vec![mid.clone()]),
+                ];
+                scans.extend((0..middles).map(|_| scanned(Format::Rar4, None, vec![mid.clone()])));
+                let mut asm = RarAssembly::new(&job, &scans, false, false);
+                asm.headless_entries.push((1, 0));
+                assert_eq!(
+                    asm.has_closing_part(&m, (2, 0), (2, 0), &mid),
+                    completes,
+                    "closer {closer_number:?}, {middles} middles"
+                );
+            }
+        }
     }
 
     #[test]

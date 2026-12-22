@@ -5561,6 +5561,60 @@ async fn a_retired_opener_does_not_hide_an_ambiguous_renamed_rar_continuation() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_ambiguous_sidecar_fails_in_any_volume_listing_order() {
+    // Volume 0 holds the video and opens a 600-byte notes.txt. Volume 1 and an unnumbered
+    // copy both continue it, and only the unnumbered one reaches 600 through volumes 2
+    // and 3 (100 + 100 + 300 + 100).
+    let video = noisy_mkv(86, 20_000);
+    let notes = |len, split_before, split_after| Rar4Chunk {
+        name: "notes.txt",
+        total: 600,
+        data: &[b'n'; 300][..len],
+        split_before,
+        split_after,
+        method: 0x30,
+        encrypted: false,
+    };
+    let vols = [
+        rar4_volume(
+            0,
+            false,
+            &[
+                Rar4Chunk {
+                    name: "clip.mkv",
+                    total: video.len(),
+                    data: &video,
+                    split_before: false,
+                    split_after: false,
+                    method: 0x30,
+                    encrypted: false,
+                },
+                notes(100, false, true),
+            ],
+        ),
+        rar4_volume(1, false, &[notes(250, true, true)]),
+        rar4_volume(2, false, &[notes(300, true, true)]),
+        rar4_volume(3, true, &[notes(100, true, false)]),
+        rar4_without_end(rar4_volume(1, false, &[notes(100, true, true)])),
+    ];
+    for order in [[0, 1, 4, 2, 3], [0, 3, 2, 1, 4], [0, 3, 1, 2, 4]] {
+        let files: Vec<_> = order
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (format!("o{i}x7k2m9p4w"), vols[v].clone()))
+            .collect();
+        let (_, db, history) = import_posted(&files, 16 << 10).await;
+        assert_eq!(history.status, JobStatus::Failed, "{order:?}");
+        let msg = history.fail_message.unwrap_or_default();
+        assert!(
+            msg.contains("notes.txt: RAR continuation is ambiguous across volumes"),
+            "{order:?}: {msg}"
+        );
+        assert_eq!(db.children(ItemId::CONTENT).await.unwrap().len(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_sidecar_skips_a_renamed_closer_that_only_a_later_volume_opens() {
     // Named set numbered [0, 1, 1, 3, 4]. Volume 0 opens the blocked notes.nfo. Volume 1
     // copy A continues it; copy B is a renamed clip.mkv closer that also fits. Volumes
