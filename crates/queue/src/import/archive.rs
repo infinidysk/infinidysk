@@ -660,10 +660,11 @@ impl<'a> RarAssembly<'a> {
 
     /// The first member that can still produce an output when the renamed continuation `e`
     /// at `at` fits several open members, so nothing tells which one it continues. A
-    /// continuation whose own name is opened by a volume that can precede it is not renamed.
+    /// continuation whose own name is opened by a volume still to come that can precede it
+    /// is not renamed.
     fn ambiguous_renamed_target(&self, at: (usize, usize), e: &rar::Entry) -> Option<&Member> {
         let fitting = self.renamed_candidates(&self.scans[at.0], at.0, e);
-        if fitting.len() < 2 || self.has_split_opener_for(&e.name, Some(at.0)) {
+        if fitting.len() < 2 || self.has_unread_opener_for(&e.name, at.0) {
             return None;
         }
         fitting
@@ -764,6 +765,28 @@ impl<'a> RarAssembly<'a> {
                     && e.name == name
             })
         })
+    }
+
+    /// Whether a scan listed after `at` opens a split member named `name` in a volume that
+    /// can precede scan `at`. Openers assembly already read do not count: the member is
+    /// either still open, which its caller checks, or can no longer take a part from `at`.
+    fn has_unread_opener_for(&self, name: &str, at: usize) -> bool {
+        // Sorted scans list every volume that can precede `at` before it.
+        !self.sorted_by_number
+            && self.entries_by_name.get(name).is_some_and(|coords| {
+                coords.iter().any(|&(s_idx, e_idx)| {
+                    let scan = &self.scans[s_idx];
+                    let e = &scan.entries[e_idx];
+                    s_idx > at
+                        && !e.split_before
+                        && e.split_after
+                        && !self.skip_entries.contains(&(s_idx, e_idx))
+                        && scan
+                            .number
+                            .zip(self.scans[at].number)
+                            .is_none_or(|(opener, have)| opener < have)
+                })
+            })
     }
 
     /// Whether continuation `other` in scan `at` belongs to a member other than `m`, as
@@ -2121,6 +2144,55 @@ mod tests {
         let gap = scans_for(4);
         let asm = RarAssembly::new(&job, &gap, false, false);
         assert!(!asm.has_closing_part(&m, (1, 0), (3, 0), &gap[3].entries[0]));
+    }
+
+    #[test]
+    fn ambiguous_renamed_target_counts_only_openers_that_can_still_own_the_continuation() {
+        // Named, unsorted. The `clip.mkv` closer in volume 2 fits two open members. Another
+        // `clip.mkv` opener owns it only when assembly has yet to reach that opener and its
+        // volume can come before volume 2.
+        let client = Arc::new(infinidysk_nntp::Client::new(Vec::new()));
+        let job = super::super::job(
+            &client,
+            &super::super::Rules::default(),
+            None,
+            Arc::new(super::super::Progress::default()),
+            None,
+            None,
+            false,
+        );
+        let closer = entry("clip.mkv", Some(40), 20, true, false);
+        let opener = |number| {
+            scanned(
+                Format::Rar4,
+                number,
+                vec![entry("clip.mkv", Some(40), 20, false, true)],
+            )
+        };
+        for (number, listed_first, ambiguous) in [
+            (Some(0), true, true),
+            (None, true, true),
+            (Some(1), false, false),
+            (None, false, false),
+            (Some(2), false, true),
+            (Some(3), false, true),
+        ] {
+            let mut scans = vec![scanned(Format::Rar4, Some(2), vec![closer.clone()])];
+            let at = usize::from(listed_first);
+            scans.insert(1 - at, opener(number));
+            let mut asm = RarAssembly::new(&job, &scans, true, false);
+            for name in ["first.mkv", "second.mkv"] {
+                let mut member = open_member(name, Format::Rar4, Some(40), 20, Some(1), false);
+                member.last_scan = usize::MAX;
+                asm.members.push(member);
+            }
+            asm.open_members = vec![0, 1];
+            assert_eq!(
+                asm.ambiguous_renamed_target((at, 0), &closer).is_some(),
+                ambiguous,
+                "opener {number:?}, listed first: {listed_first}"
+            );
+        }
     }
 
     #[test]
