@@ -3150,6 +3150,7 @@
       "api_key_reveal": "Reveal API key",
       "categories": "Categories",
       "categories_hint": "Categories available to SAB clients for organizing imported NZBs. Only letters, numbers, and dashes are allowed.",
+      "categories_remove": "Remove category {{name}}",
       "clear_key": "Clear saved key",
       "connection": "Connection",
       "copy_host": "Copy host",

@@ -26,6 +26,14 @@ export class StaleSettings extends HttpError {}
  */
 export function usePatchSettings() {
   const client = useQueryClient();
+  const show = (view: Schemas["SettingsView"], sent: string) => {
+    const cached = client.getQueryData<Schemas["SettingsView"]>(["settings"])?.revision;
+    client.setQueryData(["settings"], view);
+    // A read still on its way may be older than `view`, and one that landed since the send may be newer. Read again.
+    if (client.isFetching({ queryKey: ["settings"] }) || (cached !== sent && cached !== view.revision)) {
+      void client.invalidateQueries({ queryKey: ["settings"] });
+    }
+  };
   return useMutation({
     mutationFn: async ({ revision, changes }: { revision: string; changes: Partial<Settings> }) => {
       try {
@@ -41,7 +49,7 @@ export function usePatchSettings() {
         }
         // Still the same revision: the server refused the change itself, such as a bucket that needs a passed test.
         if (fresh.revision === revision) throw error;
-        client.setQueryData(["settings"], fresh);
+        show(fresh, revision);
         throw new StaleSettings(409, i18n.t("settings.conflict.reloaded"));
       }
     },
@@ -52,8 +60,8 @@ export function usePatchSettings() {
         void client.invalidateQueries({ queryKey: ["par2"] });
       }
     },
-    onSuccess: (view, { changes }) => {
-      client.setQueryData(["settings"], view);
+    onSuccess: (view, { revision, changes }) => {
+      show(view, revision);
       if (changes.par2_bucket) {
         void client.invalidateQueries({ queryKey: ["par2"] });
         void client.invalidateQueries({ queryKey: ["par2-jobs"] });

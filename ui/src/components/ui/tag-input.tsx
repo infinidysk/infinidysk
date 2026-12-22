@@ -7,11 +7,14 @@ function TagInput({
   id,
   value,
   disabled,
+  remove,
   onChange,
 }: {
   id: string
   value: string[]
   disabled: boolean
+  /** The label of the button that removes a tag: "Remove category tv". */
+  remove: (tag: string) => string
   onChange: (value: string[]) => void
 }) {
   const [text, setText] = React.useState("")
@@ -32,7 +35,8 @@ function TagInput({
           {tag}
           <button
             type="button"
-            aria-label={`Remove ${tag}`}
+            aria-label={remove(tag)}
+            disabled={disabled}
             className="-my-1 grid size-6 place-items-center rounded-full text-muted-foreground hover:text-foreground"
             onClick={() => onChange(value.filter((t) => t !== tag))}
           >

@@ -704,6 +704,7 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 - **Label**: `Label htmlFor` the control's `id`; a noun phrase naming the field ("Default category"), not an instruction.
 - **Description**: `text-xs text-muted-foreground`; constraints or effects in the present tense ("Created if missing."); one or two short sentences, longer explanations in an `InfoTip`.
 - **Error**: under the control in `text-xs text-destructive`, linked with `aria-describedby`; the control gets `aria-invalid`. Native constraints (`required`, `pattern`, `min`, `type`) catch the basics; server errors about a field go to that field.
+- **Number**: a cleared field stays empty and counts as unsaved; it is never read as 0 (`NumberInput`).
 - **Locked**: a value set by an environment variable renders disabled with a `Set by environment` outline badge after the label, the visible reason for the disabled control.
 
 **Layout** (Supabase picks the layout by available width)
@@ -724,7 +725,7 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 - Save stays disabled until something changed; Discard appears only when there is something to discard.
 - A settings category is one `<form id="settings">`. Its actions live in a sticky save bar at the bottom of the page that submits through `form="settings"` (Supabase: use a form ID when the submit button is outside the form). This replaces Supabase's per-card footer because a category saves as a whole. The bar shows while the form is dirty or the last save failed: the state on the left ("You have unsaved changes." or the save error, which also shows under the field it names through the error's `path`), then `Discard` (outline) and `Save changes` (primary).
 - Pending: the submit button disables and shows a spinner; slow saves read "Saving changes…".
-- Success: a short toast ("Settings saved"); the bar goes away.
+- Success: a short toast ("Settings saved"); the bar goes away, unless the user edited the form while the save ran. Those edits stay unsaved, and the toast shows at the top right so it does not cover the bar.
 - Failure: shown beside the actions with `role="alert"`, edits kept; never only a toast. Field errors stay on their fields.
 - Leaving a dirty form asks first: in-app navigation through a blocker dialog, closing the tab through `beforeunload`. Use the discard copy below.
 - Changes with side effects (converting library files, restarting) are not part of the draft. They run through their own preview or confirmation and wait until other unsaved changes are saved or discarded ("Save or discard your other changes first").

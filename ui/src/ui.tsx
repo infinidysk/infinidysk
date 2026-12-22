@@ -990,6 +990,26 @@ export function RowActions({ name, actions }: { name: string; actions: (RowActio
   );
 }
 
+/** A required number setting. A cleared field is `NaN`, not 0: it stays empty and unsaved, and `required` stops the save. */
+export function NumberInput({
+  value,
+  onChange,
+  ...props
+}: Omit<ComponentProps<typeof Input>, "type" | "required" | "value" | "onChange"> & {
+  value: number;
+  onChange: (value: number) => void;
+}) {
+  return (
+    <Input
+      type="number"
+      required
+      value={Number.isNaN(value) ? "" : value}
+      onChange={(e) => onChange(e.target.valueAsNumber)}
+      {...props}
+    />
+  );
+}
+
 /**
  * A list of literal strings, one input per entry; nothing is split or rewritten.
  * The caller gives every label as a whole message, because a label built from parts cannot be translated.
