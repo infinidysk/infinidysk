@@ -675,7 +675,7 @@ mod tests {
             .feed(
                 &Body {
                     announced: 0,
-                    data: filler.clone().into(),
+                    data: filler.into(),
                     offset: 0,
                     file_size: b_data.len() as u64,
                     part: Some(10),
