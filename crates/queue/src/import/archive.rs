@@ -1,7 +1,7 @@
 //! Archive sets: stored RAR and 7z members mapped onto their volumes' segments, nested
 //! archives included.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::ops::Range;
 use std::pin::Pin;
@@ -353,6 +353,10 @@ pub(super) async fn rar_set(
     job.note_set(set, ArchiveSet::checked);
     Ok(out)
 }
+
+/// Most distinct packed lengths `RarAssembly::has_closing_part` tracks for one bridging
+/// volume before it stops narrowing and assumes the member can close.
+const MAX_REACHABLE_LENGTHS: usize = 4096;
 
 /// Joins split entries across `scans` into members, failing without repair if multiple
 /// open members or remaining continuations plausibly fit a possible output.
@@ -788,15 +792,15 @@ impl<'a> RarAssembly<'a> {
         };
 
         // When sorted by volume number and `cur_vol` is known, walk consecutive volume
-        // numbers in one O(N) pass, tracking the [min, max] byte range of each bridging
-        // middle volume so impossible gaps and over/under-length paths are rejected.
+        // numbers in one O(N) pass, tracking the packed lengths each bridging path of
+        // middle volumes can reach so impossible gaps and lengths no path attains are
+        // rejected (bounds alone accept totals between two attainable lengths).
         if self.sorted_by_number
             && let Some(cur) = cur_vol
         {
-            let mut acc_min_bytes = base_len;
-            let mut acc_max_bytes = base_len;
+            let mut reachable = BTreeSet::from([base_len]);
             let mut step_vol = cur.checked_add(1);
-            let mut step_mid_bounds: Option<(u64, u64)> = None;
+            let mut step_reachable: Option<BTreeSet<u64>> = None;
             for (s_idx, scan) in self.scans.iter().enumerate().skip(after_scan + 1) {
                 let Some(v) = scan.number else {
                     continue;
@@ -807,14 +811,10 @@ impl<'a> RarAssembly<'a> {
                 while let Some(want) = step_vol
                     && v > want
                 {
-                    let Some((min_mid, max_mid)) = step_mid_bounds.take() else {
+                    let Some(next) = step_reachable.take() else {
                         return false;
                     };
-                    let Some(next_min) = acc_min_bytes.checked_add(min_mid) else {
-                        return false;
-                    };
-                    acc_min_bytes = next_min;
-                    acc_max_bytes = acc_max_bytes.saturating_add(max_mid);
+                    reachable = next;
                     step_vol = want.checked_add(1);
                 }
                 if step_vol != Some(v) {
@@ -832,34 +832,35 @@ impl<'a> RarAssembly<'a> {
                         continue;
                     }
                     let other_len = other.data.end.saturating_sub(other.data.start);
+                    let checked_total = if plain_stored && other.stored && !other.encrypted {
+                        known_size.or(other.size)
+                    } else {
+                        None
+                    };
                     if other.split_after {
-                        if plain_stored
-                            && other.stored
-                            && !other.encrypted
-                            && let Some(total) = known_size.or(other.size)
-                            && acc_min_bytes
-                                .checked_add(other_len)
-                                .is_none_or(|len| len > total)
-                        {
+                        let next: Vec<u64> = reachable
+                            .iter()
+                            .filter_map(|len| len.checked_add(other_len))
+                            .filter(|len| checked_total.is_none_or(|total| *len <= total))
+                            .collect();
+                        if next.is_empty() {
                             continue;
                         }
-                        step_mid_bounds = Some(match step_mid_bounds {
-                            Some((lo, hi)) => (lo.min(other_len), hi.max(other_len)),
-                            None => (other_len, other_len),
-                        });
+                        let set = step_reachable.get_or_insert_with(BTreeSet::new);
+                        set.extend(next);
+                        // ponytail: past this many distinct lengths, assume a closing part
+                        // exists (fail the job instead of dropping the member). Upgrade to
+                        // interval merging if real sets ever hit the cap.
+                        if set.len() > MAX_REACHABLE_LENGTHS {
+                            return true;
+                        }
                     } else {
-                        if plain_stored
-                            && other.stored
-                            && !other.encrypted
-                            && let Some(total) = known_size.or(other.size)
+                        if let Some(total) = checked_total
+                            && !reachable
+                                .iter()
+                                .any(|len| len.checked_add(other_len) == Some(total))
                         {
-                            let Some(min_len) = acc_min_bytes.checked_add(other_len) else {
-                                continue;
-                            };
-                            let max_len = acc_max_bytes.saturating_add(other_len);
-                            if min_len > total || max_len < total {
-                                continue;
-                            }
+                            continue;
                         }
                         return true;
                     }
@@ -1507,5 +1508,55 @@ mod tests {
         ];
         let asm = RarAssembly::new(&job, &scans_valid, false, true);
         assert!(asm.has_closing_part(&m, 1, (1, 0), &mid_a));
+    }
+
+    #[test]
+    fn has_closing_part_requires_an_attainable_total_not_just_one_in_bounds() {
+        // Opener 10 + volume 1 middle 10; volume 2 offers 10 or 30; volume 3 closes with 10.
+        // Paths reach 40 or 60, never 50, even though 50 lies within [40, 60].
+        let m = open_member("notes.bin", Format::Rar4, Some(50), 10, Some(0), false);
+        let mid_1 = entry("notes.bin", Some(50), 10, true, true);
+        let client = Arc::new(infinidysk_nntp::Client::new(Vec::new()));
+        let job = super::super::job(
+            &client,
+            &super::super::Rules::default(),
+            None,
+            Arc::new(super::super::Progress::default()),
+            None,
+            None,
+            false,
+        );
+        let scans_for = |mid_2_lens: &[u64]| {
+            let mut scans = vec![
+                scanned(
+                    Format::Rar4,
+                    Some(0),
+                    vec![entry("notes.bin", Some(50), 10, false, true)],
+                ),
+                scanned(Format::Rar4, Some(1), vec![mid_1.clone()]),
+            ];
+            for &len in mid_2_lens {
+                scans.push(scanned(
+                    Format::Rar4,
+                    Some(2),
+                    vec![entry("notes.bin", Some(50), len, true, true)],
+                ));
+            }
+            scans.push(scanned(
+                Format::Rar4,
+                Some(3),
+                vec![entry("notes.bin", Some(50), 10, true, false)],
+            ));
+            scans
+        };
+
+        let unattainable = scans_for(&[10, 30]);
+        let asm = RarAssembly::new(&job, &unattainable, false, true);
+        assert!(!asm.has_closing_part(&m, 1, (1, 0), &mid_1));
+
+        // Control: a 20-byte volume 2 middle reaches exactly 50.
+        let attainable = scans_for(&[20]);
+        let asm = RarAssembly::new(&job, &attainable, false, true);
+        assert!(asm.has_closing_part(&m, 1, (1, 0), &mid_1));
     }
 }
