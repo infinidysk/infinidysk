@@ -774,6 +774,58 @@ async fn alternate_headers_recheck_the_source_and_share_the_pending_limit() {
     assert_eq!(server.body_commands(), 2);
 }
 
+#[tokio::test]
+async fn a_ranged_header_copy_must_be_the_bound_slice_beyond_its_prefix() {
+    let width = 2 * HEAD;
+    let data: Vec<u8> = (0..4 * HEAD).map(|i| (i % 251) as u8).collect();
+    let mut damaged = data[..width].to_vec();
+    damaged[width - 1] ^= 1;
+    let checks: Vec<_> = data
+        .chunks(width)
+        .map(|s| infinidysk_par2::Slice::checksum(width as u64, s).unwrap())
+        .collect();
+    let proof = Par2Proof {
+        set_id: Some([7; 16]),
+        file_id: [1; 16],
+        file_length: data.len() as u64,
+        slice_size: width as u32,
+        slice_md5: checks.iter().map(|s| s.md5).collect(),
+        slice_crc32: checks.iter().map(|s| s.crc32).collect(),
+        file_md5: [0; 16],
+        md5_16k: [0; 16],
+    };
+    let slice = Expect::at(0).slice(&proof).unwrap();
+    let size = data.len();
+    let server = infinidysk_testkit::LoopbackServer::start([
+        infinidysk_testkit::placed("good@loopback", 1, 2, size, 0, &data[..width]),
+        infinidysk_testkit::placed("bad@loopback", 1, 2, size, 0, &damaged),
+    ])
+    .await
+    .unwrap();
+    let job = check_job(&check_client(&server, 1));
+    let hash = infinidysk_par2::hash_16k(&data);
+    assert_eq!(hash, infinidysk_par2::hash_16k(&damaged));
+    let search = |id, slot| {
+        let options = HashMap::from([((size as u64, hash), slot)]);
+        articles::search(&job, id, u16::MAX, Expect::header(), options)
+    };
+    let bound = Some((slice, false));
+    let (Some(articles::Sample::Placed(body)), _) = search("good@loopback", bound).await.unwrap()
+    else {
+        panic!("the bound slice is accepted");
+    };
+    assert_eq!(body.data.as_ref(), &data[..width]);
+    // Without a slice that binds it, the prefix is evidence only.
+    assert!(matches!(
+        search("bad@loopback", None).await.unwrap(),
+        (Some(articles::Sample::Placed(_)), true)
+    ));
+    // Same prefix and length, but not the slice the prefix binds: neither
+    // the copy kept from the other listing nor a fresh read passes.
+    assert!(search("bad@loopback", bound).await.unwrap().0.is_none());
+    assert_eq!(server.body_commands(), 3);
+}
+
 fn sample_output(prefix: &str, count: usize) -> Output {
     Output {
         path: vec!["media.mkv".to_owned()],

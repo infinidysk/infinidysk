@@ -1972,6 +1972,15 @@ impl Client {
                 expected = aligned
                     .or_else(|| slot.filter(|&(_, every)| every).map(|(e, _)| e))
                     .or(expected);
+                // Nothing below places a ranged copy: it has to be the bound
+                // slice here, or another provider's copy can still be.
+                if let (Some(e), Ok(Some(b))) = (expected, &result)
+                    && e != Expect::header()
+                    && !e.checks_body(b)
+                {
+                    state.unplaced = Some(Error::Unresolved);
+                    return EntryStep::Attempted;
+                }
             } else if aligned.is_some() {
                 expected = aligned;
             }

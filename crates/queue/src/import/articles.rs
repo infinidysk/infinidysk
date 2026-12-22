@@ -237,8 +237,12 @@ pub(super) async fn search(
                 return expect != Expect::header();
             };
             slot.is_none_or(|(e, every)| {
+                // Another length is evidence only, unless the slice binds
+                // every copy. A header copy it binds must be that slice, as
+                // in a fresh search.
                 ((expect != Expect::header() || !every) && !e.admits(0, data.len() as u64))
-                    || (matches!(sample, Sample::Placed(_)) && e.accepts_evidence(inferred))
+                    || matches!(sample, Sample::Placed(b) if e.accepts_evidence(inferred)
+                        && (expect != Expect::header() || e.checks_body(b)))
             })
         }) {
             return Ok((Some(hit), true));

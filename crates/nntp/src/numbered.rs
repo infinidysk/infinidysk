@@ -215,6 +215,18 @@ impl Expect {
             })
     }
 
+    /// Whether a copy is exactly what this expects, whatever its numbering,
+    /// with the slice's checksums when it has one. A ranged copy is checked
+    /// by its bytes.
+    #[must_use]
+    pub fn checks_body(self, b: &Body) -> bool {
+        self.admits_body(b)
+            && self.check().is_none_or(|check| match b.inferred {
+                Some(inferred) => inferred.check == Some(check),
+                None => check.matches(&b.data),
+            })
+    }
+
     fn measured(
         self,
         start: Option<u64>,
