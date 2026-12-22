@@ -18,9 +18,10 @@ pub(super) struct Identity<'a> {
     next: u64,
     start: u64,
     checks: Vec<(usize, Slice)>,
-    /// `checks` filled up while no posted size had settled the length. Later overflows stay
-    /// nonfatal, even after a posted size arrives, so this posting cannot stop the resolution.
-    saturated: bool,
+    /// Some of `checks` were collected while no posted size had settled the length. An
+    /// overflow is then nonfatal, even after a posted size arrives, so this posting cannot
+    /// stop the resolution.
+    unsettled: bool,
 }
 
 impl<'a> Identity<'a> {
@@ -71,7 +72,7 @@ impl<'a> Identity<'a> {
             next: 0,
             start: 0,
             checks,
-            saturated: false,
+            unsettled: false,
         })
     }
 
@@ -219,13 +220,13 @@ impl<'a> Identity<'a> {
                 let index =
                     usize::try_from(self.start / size).map_err(|_| Error::Limit("slice index"))?;
                 if self.checks.len() == self.checks.capacity() {
-                    if self.length.is_none() || self.inferred_length || self.saturated {
-                        self.saturated = true;
+                    if self.unsettled {
                         self.slice.clear();
                         return Ok(());
                     }
                     return Err(Error::Limit("slice observations"));
                 }
+                self.unsettled |= self.length.is_none() || self.inferred_length;
                 self.checks.push((index, checksum));
                 for (i, source) in self
                     .sources
@@ -686,8 +687,46 @@ mod tests {
             .expect("a size after unknown-length overflow must not return fatal Limit");
         assert!(matches!(identity.finish(None, b), Ok(None)));
 
-        // The same holds when the repeated bytes are a source's unique prefix, which
-        // infers the length. `Slots` rejects the overlapping ranges afterwards.
+        // The same holds when the observations without a size fill the buffer exactly, or
+        // only part of it, before the size arrives.
+        let repeat = |file_size: u64| Body {
+            announced: 0,
+            data: vec![0x99u8; slice_size].into(),
+            offset: 0,
+            file_size,
+            part: None,
+            total: None,
+        };
+        for unsized_slices in [12, 11, 1] {
+            let b = &mut budget();
+            let mut identity = Identity::new(&shared_sources, slice_size, b).unwrap();
+            assert_eq!(identity.checks.capacity(), 12);
+            for _ in 0..unsized_slices {
+                identity.feed(&repeat(0), b).unwrap();
+            }
+            assert_eq!(identity.checks.len(), unsized_slices);
+            for _ in 0..13 {
+                identity
+                    .feed(&repeat(b_data.len() as u64), b)
+                    .expect("observations without a size keep the overflow nonfatal");
+            }
+            assert_eq!(identity.checks.len(), 12);
+            assert!(matches!(identity.finish(None, b), Ok(None)));
+        }
+
+        // With the size posted from the start, the limit stays fatal.
+        let b = &mut budget();
+        let mut identity = Identity::new(&shared_sources, slice_size, b).unwrap();
+        for _ in 0..12 {
+            identity.feed(&repeat(b_data.len() as u64), b).unwrap();
+        }
+        assert!(matches!(
+            identity.feed(&repeat(b_data.len() as u64), b),
+            Err(Error::Limit("slice observations"))
+        ));
+
+        // An overflow is also nonfatal when the repeated bytes are a source's unique prefix,
+        // which infers the length. `Slots` rejects the overlapping ranges afterwards.
         let b = &mut budget();
         let mut identity = Identity::new(&sources, slice_size, b).unwrap();
         for part in 1..=10u32 {
