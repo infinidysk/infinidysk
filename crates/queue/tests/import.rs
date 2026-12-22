@@ -1356,6 +1356,48 @@ async fn a_par2_length_overrides_the_count_of_a_sizeless_article() {
     }
 }
 
+/// Two articles without `size=` are numbered 1 and 3, as if part 2 were lost. A PAR2 length
+/// equal to where their decoded bytes end proves that nothing is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_par2_length_overrides_a_numbering_gap_of_sizeless_articles() {
+    let data: Vec<u8> = (0..30_000usize)
+        .map(|i| ((i * 31 + i / 251) % 256).to_le_bytes()[0])
+        .collect();
+    let index = fixture("queue/tests/fixtures/one.par2");
+    let parity = post("p", "0.par2", &index, 16 << 10);
+    let sizeless = |data: &[u8]| -> Vec<Article> {
+        post("a", "one.bin", data, 16 << 10)
+            .into_iter()
+            .map(|a| strip_ybegin_field(a, "size"))
+            .collect()
+    };
+    for (posted, listed, status) in [
+        (30_000, 2, JobStatus::Completed),
+        // Without the index nothing says that part 2 is not lost.
+        (30_000, 1, JobStatus::Failed),
+        // The articles end short of the proven length.
+        (20_000, 2, JobStatus::Failed),
+    ] {
+        let articles = sizeless(&data[..posted]);
+        assert_eq!(articles.len(), 2);
+        let files = [
+            ("one.bin", &articles[..], data.len(), 16 << 10),
+            ("\"0.par2\"", &parity[..], index.len(), 16 << 10),
+        ];
+        let xml = String::from_utf8(nzb(&files[..listed])).unwrap();
+        let xml = xml.replacen("number=\"2\"", "number=\"3\"", 1);
+        let (_server, queue) = setup([&articles[..], &parity[..]].concat()).await;
+        let db = queue.db().clone();
+        let history = run(&queue, &db, xml.as_bytes()).await;
+        assert_eq!(history.status, status, "{:?}", history.fail_message);
+        let item = db.item_by_path("/content/tv/job/one.bin").await.unwrap();
+        assert_eq!(
+            item.and_then(|item| item.size),
+            (status == JobStatus::Completed).then_some(data.len() as u64)
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn missing_media_fails_and_missing_sidecars_are_dropped() {
     let c = post("c", "Clip.mkv", &mkv(4000, 1), 1000);
