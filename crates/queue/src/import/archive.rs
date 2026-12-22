@@ -432,6 +432,12 @@ impl<'a> RarAssembly<'a> {
                 let opened = if e.split_before {
                     let matches = self.matching_members(scan, scan_idx, e);
                     if matches.is_empty() {
+                        if let Some(m) = self.ambiguous_renamed_target((scan_idx, entry_idx), e) {
+                            return Err(Error::Unrepairable(format!(
+                                "{}: RAR continuation is ambiguous across volumes",
+                                m.name
+                            )));
+                        }
                         if !self.sorted_by_number {
                             let later_openers =
                                 self.later_competing_openers((scan_idx, entry_idx), e, &[]);
@@ -623,23 +629,47 @@ impl<'a> RarAssembly<'a> {
         scan_idx: usize,
         e: &rar::Entry,
     ) -> Option<usize> {
+        match self.renamed_candidates(scan, scan_idx, e)[..] {
+            [i] => Some(i),
+            _ => None,
+        }
+    }
+
+    /// In a named set, every open member a renamed continuation `e` fits, or none when an
+    /// open member carries its name.
+    fn renamed_candidates(
+        &self,
+        scan: &ScannedVolume,
+        scan_idx: usize,
+        e: &rar::Entry,
+    ) -> Vec<usize> {
         if !self.named
             || self
                 .open_members
                 .iter()
                 .any(|&i| self.members[i].name == e.name)
         {
-            return None;
+            return Vec::new();
         }
-        let mut fitting = self
-            .open_members
+        self.open_members
             .iter()
             .copied()
-            .filter(|&i| fits(&self.members[i], scan, scan_idx, e));
-        match (fitting.next(), fitting.next()) {
-            (Some(i), None) => Some(i),
-            _ => None,
+            .filter(|&i| fits(&self.members[i], scan, scan_idx, e))
+            .collect()
+    }
+
+    /// The first member that can still produce an output when the renamed continuation `e`
+    /// at `at` fits several open members, so nothing tells which one it continues. A
+    /// continuation whose own name is opened by a volume that can precede it is not renamed.
+    fn ambiguous_renamed_target(&self, at: (usize, usize), e: &rar::Entry) -> Option<&Member> {
+        let fitting = self.renamed_candidates(&self.scans[at.0], at.0, e);
+        if fitting.len() < 2 || self.has_split_opener_for(&e.name, Some(at.0)) {
+            return None;
         }
+        fitting
+            .into_iter()
+            .map(|i| &self.members[i])
+            .find(|m| self.can_complete_output(m, at, at, e))
     }
 
     /// Whether continuation `other` can join `self.members[m_idx]`: by name, or as the
@@ -2148,5 +2178,6 @@ mod tests {
             asm.matching_members(&scans[2], 2, &closer),
             Vec::<usize>::new()
         );
+        assert!(asm.ambiguous_renamed_target((2, 0), &closer).is_some());
     }
 }
