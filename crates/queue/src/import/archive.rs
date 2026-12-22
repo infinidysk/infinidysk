@@ -187,11 +187,15 @@ fn apply_filename_numbers(scans: &mut [ScannedVolume], named: bool) {
         return;
     }
     let nums: Vec<u32> = keys.into_iter().map(|(_, n)| n).collect();
-    let min = *nums.iter().min().expect("scans has at least 2 elements");
-    let max = *nums.iter().max().expect("scans has at least 2 elements");
-    if min == max {
+    // A repeated filename number (e.g. two `.part01.rar` from different folders) leaves
+    // the order to listing and member headers instead of guessing a duplicate number.
+    let mut distinct = nums.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    if distinct.len() != nums.len() {
         return;
     }
+    let min = distinct[0];
     let positions: Vec<u32> = if is_part {
         nums.into_iter().map(|n| n - min).collect()
     } else {
@@ -1416,6 +1420,18 @@ mod tests {
         let mut shared = vec![vol("a.rar", None), vol("a.rar", None), vol("a.rar", None)];
         apply_filename_numbers(&mut shared, true);
         assert!(shared.iter().all(|s| s.number.is_none()));
+
+        // Any repeated filename number leaves unknown numbers None, keeps header numbers.
+        let mut repeated = vec![
+            vol("s.part01.rar", None),
+            vol("s.part01.rar", Some(4)),
+            vol("s.part02.rar", None),
+        ];
+        apply_filename_numbers(&mut repeated, true);
+        assert_eq!(
+            repeated.iter().map(|s| s.number).collect::<Vec<_>>(),
+            [None, Some(4), None]
+        );
     }
 
     #[test]
