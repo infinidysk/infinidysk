@@ -726,11 +726,14 @@ impl BodyFramer {
         } else if line.starts_with(b"end") {
             // Multi-part articles check only `pcrc32` so a whole-file `crc32` on the
             // final part is never compared against one part. Single-part articles (and
-            // full-file 1-of-1 parts) check `pcrc32` first and fall back to `crc32`.
+            // full-file 1-of-1 parts) check `pcrc32` first and fall back to `crc32`. A 1-of-1
+            // part is the whole file even without a posted size to compare its range with.
+            let file_size = body.header.file_size();
+            let one_of_one = body.header.part == Some(1) && body.header.total == Some(1);
+            let full = body.expected as u64 == file_size;
             let single_file = body.offset == 0
-                && body.expected as u64 == body.header.file_size()
-                && (body.header.part.is_none()
-                    || (body.header.part == Some(1) && body.header.total == Some(1)));
+                && ((full && body.header.part.is_none())
+                    || (one_of_one && (full || file_size == 0)));
             let posted = if single_file {
                 crc_field(line, b"pcrc32").or_else(|| crc_field(line, b"crc32"))
             } else {
@@ -2480,8 +2483,36 @@ mod tests {
                 11,
             ),
             (
-                "range without size",
+                "1 of 1 range without size",
                 "=ybegin part=1 total=1 line=128 name=a\r\n=ypart begin=1 end=11\r\n",
+                true,
+                0,
+                11,
+            ),
+            (
+                "1 of 1 range shorter than the size",
+                "=ybegin part=1 total=1 line=128 size=22 name=a\r\n=ypart begin=1 end=11\r\n",
+                false,
+                0,
+                11,
+            ),
+            (
+                "1 of 1 later range without size",
+                "=ybegin part=1 total=1 line=128 name=a\r\n=ypart begin=12 end=22\r\n",
+                false,
+                11,
+                11,
+            ),
+            (
+                "1 of 2 range without size",
+                "=ybegin part=1 total=2 line=128 name=a\r\n=ypart begin=1 end=11\r\n",
+                false,
+                0,
+                11,
+            ),
+            (
+                "partless range without size",
+                "=ybegin line=128 name=a\r\n=ypart begin=1 end=11\r\n",
                 false,
                 0,
                 11,
