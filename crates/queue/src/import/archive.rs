@@ -971,8 +971,9 @@ impl<'a> RarAssembly<'a> {
             && (!self.named || self.has_owner_for(coord, at, taken))
     }
 
-    /// For unsorted scans, split openers in later scans matching `e.name` (or any matched
-    /// open member's original name) that could also own continuation `e` at `at`.
+    /// For unsorted scans, split openers in later scans that could also own continuation `e`
+    /// at `at`, which fits the open members `matches`: those named `e.name`, or of any name
+    /// when `e` is a renamed continuation.
     fn later_competing_openers(
         &self,
         at: (usize, usize),
@@ -980,31 +981,31 @@ impl<'a> RarAssembly<'a> {
         matches: &[usize],
     ) -> Vec<Member> {
         let cur_scan = &self.scans[at.0];
-        let mut names: Vec<&str> = vec![e.name.as_str()];
-        for &m_idx in matches {
-            let name = self.members[m_idx].name.as_str();
-            if !names.contains(&name) {
-                names.push(name);
+        let competing = |coord: (usize, usize)| {
+            if coord.0 <= at.0 || self.skip_entries.contains(&coord) {
+                return None;
             }
+            self.split_opener(coord)
+                .filter(|opener| fits(opener, cur_scan, at.0, e))
+        };
+        // As in `renamed_candidates`, an open member of its name rules a renamed join out.
+        // One that joins no open member can still belong to a later opener of its name.
+        let renamed = self.named
+            && !self
+                .open_members
+                .iter()
+                .any(|&i| self.members[i].name == e.name)
+            && !(matches.is_empty() && self.has_owner_for(at, at, at));
+        if renamed {
+            return self.entries_from(at).filter_map(competing).collect();
         }
-        let mut openers = Vec::new();
-        for name in names {
-            let Some(coords) = self.entries_by_name.get(name) else {
-                continue;
-            };
-            for &(s_idx, e_idx) in coords {
-                if s_idx <= at.0 || self.skip_entries.contains(&(s_idx, e_idx)) {
-                    continue;
-                }
-                let Some(hypothetical) = self.split_opener((s_idx, e_idx)) else {
-                    continue;
-                };
-                if fits(&hypothetical, cur_scan, at.0, e) {
-                    openers.push(hypothetical);
-                }
-            }
-        }
-        openers
+        self.entries_by_name
+            .get(e.name.as_str())
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter_map(competing)
+            .collect()
     }
 
     /// Whether `m` joined with continuation `e` at `cand` (evaluated while processing `at`)
