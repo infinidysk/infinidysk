@@ -928,11 +928,14 @@ async fn verify_without_slice_packets(sizeless: bool, corrupt: bool) {
     }
     let nzb = document(&[("one", &a), ("two", &b)]);
     let expected_reads = a.len() + b.len();
-    let server = LoopbackServer::start(a.into_iter().chain(b)).await.unwrap();
+    let server = LoopbackServer::start(a.into_iter().chain(b))
+        .await
+        .expect("loopback server");
     let mut reader = Reader::default();
     let mut packets = INDEX;
     while !packets.is_empty() {
-        let len = usize::try_from(u64::from_le_bytes(packets[8..16].try_into().unwrap())).unwrap();
+        let len = u64::from_le_bytes(packets[8..16].try_into().expect("8-byte length field"));
+        let len = usize::try_from(len).expect("packet length fits in usize");
         let mut packet = packets[..len].to_vec();
         if corrupt
             && &packet[48..64] == b"PAR 2.0\0FileDesc"
@@ -963,7 +966,7 @@ async fn verify_without_slice_packets(sizeless: bool, corrupt: bool) {
         assert!(matches!(result, Err(Error::Unavailable("slice checksums"))));
         return;
     }
-    let result = result.unwrap();
+    let result = result.expect("whole-file hashes verify both sources");
     assert_eq!(result.verified_bytes, 108_192);
     assert_eq!(server.body_commands(), expected_reads);
     assert_eq!(
