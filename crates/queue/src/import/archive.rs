@@ -693,6 +693,13 @@ impl<'a> RarAssembly<'a> {
         })
     }
 
+    /// Whether continuation `other` belongs to a member other than `m`, as assembly assigns
+    /// it: a differently named continuation joins `m` only in a named set where no entry
+    /// opens a split member under that name.
+    fn owned_by_another(&self, m: &Member, other: &rar::Entry) -> bool {
+        other.name != m.name && (!self.named || self.has_split_opener_for(&other.name))
+    }
+
     /// For unsorted scans, split openers in later scans matching `e.name` (or any matched
     /// open member's original name) that could also own continuation `e` at `at`.
     fn later_competing_openers(
@@ -830,7 +837,7 @@ impl<'a> RarAssembly<'a> {
                         || other.encrypted != m.encrypted
                         || self.skip_entries.contains(&(s_idx, e_idx))
                         || !sizes_agree(known_size, other.size)
-                        || (other.name != m.name && !self.named)
+                        || self.owned_by_another(m, other)
                     {
                         continue;
                     }
@@ -892,7 +899,7 @@ impl<'a> RarAssembly<'a> {
                     || self.skip_entries.contains(&(s_idx, e_idx))
                     || m.format.zip(scan.format).is_some_and(|(a, b)| a != b)
                     || !sizes_agree(known_size, other.size)
-                    || (other.name != m.name && !self.named)
+                    || self.owned_by_another(m, other)
                 {
                     continue;
                 }
@@ -1566,5 +1573,63 @@ mod tests {
         let attainable = scans_for(&[20]);
         let asm = RarAssembly::new(&job, &attainable, false, true);
         assert!(asm.has_closing_part(&m, 1, (1, 0), &mid_1));
+    }
+
+    #[test]
+    fn has_closing_part_skips_a_renamed_closer_another_member_opens() {
+        // Named set [0, 1, 1, 2]: `notes.txt` opens in volume 0 and continues in volume 1,
+        // which then opens `other.txt`. Volume 2 closes `other.txt`, so it cannot close
+        // `notes.txt` even though the lengths add up (10 + 10 + 10 == 30).
+        let m = open_member("notes.txt", Format::Rar4, Some(30), 10, Some(0), false);
+        let mid = entry("notes.txt", Some(30), 10, true, true);
+        let client = Arc::new(infinidysk_nntp::Client::new(Vec::new()));
+        let job = super::super::job(
+            &client,
+            &super::super::Rules::default(),
+            None,
+            Arc::new(super::super::Progress::default()),
+            None,
+            None,
+            false,
+        );
+        let scans_for = |opened: &str| {
+            vec![
+                scanned(
+                    Format::Rar4,
+                    Some(0),
+                    vec![entry("notes.txt", Some(30), 10, false, true)],
+                ),
+                scanned(
+                    Format::Rar4,
+                    Some(1),
+                    vec![mid.clone(), entry(opened, Some(30), 20, false, true)],
+                ),
+                scanned(Format::Rar4, Some(1), vec![mid.clone()]),
+                scanned(
+                    Format::Rar4,
+                    Some(2),
+                    vec![entry("other.txt", Some(30), 10, true, false)],
+                ),
+            ]
+        };
+
+        let owned = scans_for("other.txt");
+        for sorted in [true, false] {
+            let asm = RarAssembly::new(&job, &owned, true, sorted);
+            assert!(
+                !asm.has_closing_part(&m, 1, (1, 0), &mid),
+                "sorted: {sorted}"
+            );
+        }
+
+        // Control: with no `other.txt` opener, the renamed closer still closes `notes.txt`.
+        let unowned = scans_for("extra.txt");
+        for sorted in [true, false] {
+            let asm = RarAssembly::new(&job, &unowned, true, sorted);
+            assert!(
+                asm.has_closing_part(&m, 1, (1, 0), &mid),
+                "sorted: {sorted}"
+            );
+        }
     }
 }
