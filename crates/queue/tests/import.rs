@@ -1726,6 +1726,47 @@ async fn an_unevenly_split_nzb_listing_a_repost_early_imports() {
     import_with_an_early_repost(&[1000, 1500, 500, 2000, 1000, 800, 1200, 2000]).await;
 }
 
+/// `articles` as some posters write them: numbered parts without a `=ypart` line.
+fn without_ypart(mut articles: Vec<Article>) -> Vec<Article> {
+    for a in &mut articles {
+        let line =
+            |from: usize| from + a.wire[from..].iter().position(|&b| b == b'\n').unwrap() + 1;
+        let start = line(0);
+        assert!(a.wire[start..].starts_with(b"=ypart "));
+        let end = line(start);
+        a.wire.drain(start..end);
+    }
+    articles
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parts_without_a_byte_range_import_and_play() {
+    use tokio::io::AsyncReadExt as _;
+    let data = noisy_mkv(31, 9_500);
+    let ranged = post("c", "Clip.mkv", &data, 1000);
+    let mut requests = Vec::new();
+    for articles in [ranged.clone(), without_ypart(ranged)] {
+        let xml = nzb(&[("Clip.mkv", &articles, data.len(), 1000)]);
+        let (server, queue) = setup(articles).await;
+        let db = queue.db().clone();
+        let history = run(&queue, &db, &xml).await;
+        assert_eq!(
+            history.status,
+            JobStatus::Completed,
+            "{:?}",
+            history.fail_message
+        );
+        requests.push((server.body_commands(), server.stat_commands()));
+        let vfs = vfs_on(&server, &db);
+        let (size, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
+        assert_eq!(size, data.len() as u64);
+        let mut read = Vec::new();
+        reader.read_to_end(&mut read).await.unwrap();
+        assert!(read == data, "played bytes differ from the posted file");
+    }
+    assert_eq!(requests[0], requests[1], "no extra search for the parts");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repost_listed_early_does_not_hide_a_lacking_part() {
     let c = split(&[1000, 1500, 500, 2000, 1000, 800, 1200, 2000]);
