@@ -489,17 +489,12 @@ impl<'a> RarAssembly<'a> {
                                         (scan_idx, entry_idx),
                                         e,
                                     ) || comps.iter().any(|&(cs, ce)| {
-                                        let other = &self.scans[cs].entries[ce];
-                                        // A renamed part that also fits another member makes
-                                        // this join ambiguous, but does not complete `m`.
-                                        self.renamed_candidates(&self.scans[cs], cs, other).len()
-                                            < 2
-                                            && self.can_complete_output(
-                                                m,
-                                                (scan_idx, entry_idx),
-                                                (cs, ce),
-                                                other,
-                                            )
+                                        self.can_complete_output(
+                                            m,
+                                            (scan_idx, entry_idx),
+                                            (cs, ce),
+                                            &self.scans[cs].entries[ce],
+                                        )
                                     });
                                     ok.then(|| m.name.clone())
                                 })
@@ -964,16 +959,16 @@ impl<'a> RarAssembly<'a> {
 
     /// Whether the continuation at `coord` belongs to a member other than `m`, as assembly
     /// assigns it: a differently named continuation joins `m` only in a named set where no
-    /// member of that name can take it. `m` takes the part at `cand`.
+    /// member of that name can take it. The part at `taken` is joined elsewhere.
     fn owned_by_another(
         &self,
         m: &Member,
         coord: (usize, usize),
         at: (usize, usize),
-        cand: (usize, usize),
+        taken: (usize, usize),
     ) -> bool {
         self.scans[coord.0].entries[coord.1].name != m.name
-            && (!self.named || self.has_owner_for(coord, at, cand))
+            && (!self.named || self.has_owner_for(coord, at, taken))
     }
 
     /// For unsorted scans, split openers in later scans matching `e.name` (or any matched
@@ -1061,6 +1056,14 @@ impl<'a> RarAssembly<'a> {
             return false;
         };
 
+        // A renamed `cand` that also fits another open member is not settled as `m`'s, so a
+        // closer that member reaches through it by name stays with that member.
+        let contested = self
+            .renamed_candidates(&self.scans[cand.0], cand.0, e)
+            .len()
+            > 1;
+        let taken = if contested { at } else { cand };
+
         // The scans of `cand` and `m`'s last part cannot hold another part of `m`.
         let mut numbered: PartsBy<'_, u32> = BTreeMap::new();
         let mut unnumbered: PartsBy<'_, usize> = BTreeMap::new();
@@ -1074,7 +1077,7 @@ impl<'a> RarAssembly<'a> {
                 || !sizes_agree(known_size, other.size)
                 || m.format.zip(scan.format).is_some_and(|(a, b)| a != b)
                 || self.skip_entries.contains(&(s_idx, e_idx))
-                || self.owned_by_another(m, (s_idx, e_idx), at, cand)
+                || self.owned_by_another(m, (s_idx, e_idx), at, taken)
             {
                 continue;
             }

@@ -5572,6 +5572,51 @@ async fn a_renamed_rar_continuation_competes_for_every_member_it_fits_in_any_ord
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_renamed_closer_that_also_fits_the_video_completes_an_ambiguous_sidecar_in_any_order() {
+    // Named set numbered [0, 1, 1]. Volume 0 opens notes.txt and clip.mkv. One volume 1 copy
+    // continues notes.txt without closing it. The other closes either member as x.txt.
+    const PART: usize = 20_000;
+    let video = noisy_mkv(89, 3 * PART);
+    let chunk = |name, len, split_before, split_after| Rar4Chunk {
+        name,
+        total: 3 * PART,
+        data: &video[..len],
+        split_before,
+        split_after,
+        method: 0x30,
+        encrypted: false,
+    };
+    let middle = rar4_volume(1, true, &[chunk("notes.txt", PART, true, true)]);
+    let closer = rar4_volume(1, true, &[chunk("x.txt", 2 * PART, true, false)]);
+    for (order, copies) in [
+        ("middle first", [&middle, &closer]),
+        ("closer first", [&closer, &middle]),
+    ] {
+        let opener = rar4_volume(
+            0,
+            false,
+            &[
+                chunk("notes.txt", PART, false, true),
+                chunk("clip.mkv", PART, false, true),
+            ],
+        );
+        let files = [
+            ("set.part01.rar".to_owned(), opener),
+            ("set.part02.rar".to_owned(), copies[0].clone()),
+            ("set.part02.rar".to_owned(), copies[1].clone()),
+        ];
+        let (_, db, history) = import_posted(&files, 16 << 10).await;
+        assert_eq!(history.status, JobStatus::Failed, "{order}");
+        let msg = history.fail_message.unwrap_or_default();
+        assert!(
+            msg.contains("RAR continuation is ambiguous across volumes"),
+            "{order}: {msg}"
+        );
+        assert_eq!(db.children(ItemId::CONTENT).await.unwrap().len(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_retired_opener_does_not_hide_an_ambiguous_renamed_rar_continuation() {
     // Named set numbered [0, 1, 1, 2]. The volume 1 copies each open a member, and volume 2
     // closes one of them as `renamed.mkv`. A `renamed.mkv` opener in volume 0 has no volume 1
