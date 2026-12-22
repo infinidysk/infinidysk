@@ -194,12 +194,15 @@ pub(super) async fn layout(
     }
     // Keep the early exit when both the numbering and size show a short
     // listing. If the count fits, let the decoded offsets decide. Without a posted
-    // size, the PAR2 length shows whether it fits, and `complete` then requires it.
+    // size, a PAR2 proof binds only when the listed bytes cover its length, so measure:
+    // `complete` then requires that exact length. The first article's width says nothing
+    // about the others.
     let gap = gap && !repeated;
     let unordered = repeated || gap || conflict;
     let count_short = first.total.is_some_and(|t| u64::from(t) > n);
-    let proof_fits = total == 0 && proven.is_some_and(|p| p <= part * n);
-    let mut short = (gap || count_short) && !(last.is_some() && (gap || conflict)) && !proof_fits;
+    let proof_decides = total == 0 && proven.is_some();
+    let mut short =
+        (gap || count_short) && !(last.is_some() && (gap || conflict)) && !proof_decides;
     let can_complete_without_size = !gap && !count_short;
     let complete = |c: Coverage| {
         if total > 0 {

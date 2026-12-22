@@ -1442,3 +1442,38 @@ async fn a_short_sizeless_article_with_a_higher_part_count_takes_its_par2_name()
     };
     assert_eq!(output.path, ["first.mkv"]);
 }
+
+/// Two articles of different widths post `total=3` and no `size=`. The first one's width does
+/// not bound the file: the decoded bytes end exactly at the PAR2 length, so nothing is lost.
+#[tokio::test]
+async fn uneven_sizeless_articles_with_a_higher_part_count_are_measured_against_par2() {
+    let data: Vec<u8> = (0..60_000u32).map(|i| (i % 251) as u8).collect();
+    let mut posted = [(1, 0..20_000), (3, 20_000..60_000)].map(|(part, range)| {
+        let id = format!("u{part}@test");
+        infinidysk_testkit::placed(&id, part, 3, data.len(), range.start, &data[range])
+    });
+    for article in &mut posted {
+        let field = format!(" size={}", data.len());
+        let at = article
+            .wire
+            .windows(field.len())
+            .position(|w| w == field.as_bytes())
+            .unwrap();
+        article.wire.drain(at..at + field.len());
+    }
+    let index = descriptions(&data, &[("first.mkv", data.len() as u64)]);
+    let index = infinidysk_testkit::post("p", "set.par2", &index, 31_000);
+    let (_server, _job, _nzb, outputs) = plan_articles(
+        vec![
+            ("clip.mkv".into(), posted.to_vec()),
+            ("set.par2".into(), index),
+        ],
+        31_000,
+        None,
+    )
+    .await;
+    let [output] = &outputs[..] else {
+        panic!("one file is posted")
+    };
+    assert_eq!(output.path, ["first.mkv"]);
+}
