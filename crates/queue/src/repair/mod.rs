@@ -528,19 +528,57 @@ pub struct Context {
     pub run: Option<Arc<infinidysk_nntp::RunBudget>>,
 }
 
-/// Completed provider read requests and definitive misses, including cached misses and repeated reads.
+/// A step of one [`execute`] call, reported when it starts. A call skips the steps it
+/// does not need and never repeats one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Matching posted files to the set's sources. A set verified here has no later step.
+    Sources,
+    /// Checking the slices that source matching did not prove.
+    Slices,
+    /// Selecting recovery rows for the missing slices.
+    Recovery,
+    /// Rebuilding the missing slices; the selected rows are enough.
+    Reconstruction,
+    /// Hashing every complete file, with rebuilt slices in place.
+    Verification,
+}
+
+/// Live progress of the calls that share one [`Context`].
 #[derive(Default)]
-pub struct Progress(Mutex<(u64, u64)>);
+pub struct Progress {
+    /// Completed provider read requests and definitive misses, including cached misses
+    /// and repeated reads.
+    requests: Mutex<(u64, u64)>,
+    observer: Option<Box<dyn Fn(Phase) + Send + Sync>>,
+}
 
 impl Progress {
+    /// Calls `observer` as each [`Phase`] starts. It runs on the executor's thread, so it
+    /// must return quickly.
+    pub fn with_observer(observer: impl Fn(Phase) + Send + Sync + 'static) -> Self {
+        Self {
+            observer: Some(Box::new(observer)),
+            ..Self::default()
+        }
+    }
+
+    /// Completed provider read requests and definitive misses, including cached misses
+    /// and repeated reads.
     pub fn requests(&self) -> (u64, u64) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        *self.requests.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn finish(&self, missing: bool) {
-        let mut counts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut counts = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
         counts.0 += 1;
         counts.1 += u64::from(missing);
+    }
+
+    fn enter(&self, phase: Phase) {
+        if let Some(observer) = &self.observer {
+            observer(phase);
+        }
     }
 }
 

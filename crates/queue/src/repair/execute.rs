@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::archive::{self, ArchivedRecovery, Capture, Captured};
 use super::{
-    Budget, Context, Error, Layout, Limits, VerifiedSource, read_recovery, resolve_budget,
+    Budget, Context, Error, Layout, Limits, Phase, VerifiedSource, read_recovery, resolve_budget,
 };
 use crate::nzb;
 
@@ -228,8 +228,15 @@ async fn run(
         reader.repair_set(id)?
     };
     let parity_files = context.parity.clone();
+    let progress = context.progress.clone();
+    let enter = |phase| {
+        if let Some(progress) = &progress {
+            progress.enter(phase);
+        }
+    };
     // Verification reports every damaged slice; only a repair can stop at the limit.
     let limit = (!verify_only).then_some(MAX_MISSING_SLICES);
+    enter(Phase::Sources);
     let (layouts, mut budget) = resolve_budget(
         client,
         Arc::clone(&nzb),
@@ -277,6 +284,7 @@ async fn run(
             captured,
         });
     }
+    enter(Phase::Slices);
     let inputs = set.inputs().ok_or(Error::Unavailable("slice checksums"))?;
     let cached_article = usize::try_from(
         layouts
@@ -453,6 +461,7 @@ async fn run(
     if missing.is_empty() {
         budget.metadata(cached_article)?;
     } else {
+        enter(Phase::Recovery);
         // Buffered rows may be fewer than the missing slices, or enough in number but
         // dependent over them; either way read only the remaining needed rows.
         let rank_bytes =
@@ -537,6 +546,7 @@ async fn run(
             budget.available().saturating_add(owned_bytes),
             || cancel.is_cancelled(),
         )?;
+        enter(Phase::Reconstruction);
         let solver_overhead = solver.workspace_bytes().saturating_sub(owned_bytes);
         budget.metadata(solver_overhead)?;
         let (width, fetch_reserved) = budget.admit_reads(client, 0)?;
@@ -574,6 +584,7 @@ async fn run(
         recovered = finished.into();
         recovered_bytes = owned_bytes;
     }
+    enter(Phase::Verification);
     let pass4_extra_peak = pass4_peak.saturating_sub(recovered_bytes);
     let (width, fetch_reserved) = budget.admit_reads(client, pass4_extra_peak)?;
     fetching.width = width;

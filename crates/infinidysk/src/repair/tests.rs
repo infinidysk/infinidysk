@@ -4051,6 +4051,13 @@ async fn a_queued_repair_stops_reading_at_adjacent_unavailable_articles() {
         saved.reason.contains("adjacent unavailable articles"),
         "{saved:?}"
     );
+    assert!(
+        saved
+            .reason
+            .starts_with("repair unavailable: Checking source files: "),
+        "{}",
+        saved.reason
+    );
     assert_eq!(saved.missing_requests, 2);
     // One probe of each PAR2 file finds a length no source has, so `b.bin` is the only
     // later posting and its own source needs it: nothing after the gap is read. The
