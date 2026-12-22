@@ -23,6 +23,7 @@ import {
   Field,
   InfoTip,
   Locked,
+  NumberInput,
   PAGE,
   Pager,
   Panel,
@@ -541,15 +542,13 @@ function UnreadScope({
         hint={t("maintenance.unread.days_hint")}
         error={invalid("maintenance.unread_days")}
       >
-        <Input
+        <NumberInput
           id="unread-days"
-          type="number"
           min={7}
           max={65535}
-          required
           disabled={locked("maintenance.unread_days")}
           value={value.unread_days}
-          onChange={(e) => onChange({ ...value, unread_days: Number(e.target.value) })}
+          onChange={(unread_days) => onChange({ ...value, unread_days })}
         />
       </Field>
       <Field
@@ -590,11 +589,14 @@ function RecoveryNote({ report, budgetMb }: { report: Report | null; budgetMb: n
           {[t("maintenance.recovery.note.estimated", { time: ago(report.at_ms) }), ...recoveryEstimate(t, e)].join(" ")}
         </span>
       )}
-      <span className="mt-2 block">
-        {budgetMb > 0
-          ? t("maintenance.recovery.note.budget", { size: bytes(budgetMb * 1_000_000) })
-          : t("maintenance.recovery.note.no_budget")}
-      </span>
+      {/* A cleared budget field says nothing yet. */}
+      {!Number.isNaN(budgetMb) && (
+        <span className="mt-2 block">
+          {budgetMb > 0
+            ? t("maintenance.recovery.note.budget", { size: bytes(budgetMb * 1_000_000) })
+            : t("maintenance.recovery.note.no_budget")}
+        </span>
+      )}
       <span className="mt-2 block">{t("maintenance.recovery.note.costs")}</span>
     </>
   );
@@ -657,16 +659,14 @@ function RecoveryJob({
             hint={t("maintenance.recovery.budget_hint")}
             error={invalid("maintenance.recovery_download_mb")}
           >
-            <Input
+            <NumberInput
               id="recovery-budget"
-              type="number"
               min={0}
               max={4294967295}
               step={1}
-              required
               disabled={budgetLocked}
               value={value.recovery_download_mb}
-              onChange={(e) => onChange({ ...value, recovery_download_mb: Number(e.target.value) })}
+              onChange={(recovery_download_mb) => onChange({ ...value, recovery_download_mb })}
             />
           </Field>
           {!estimated && !job.unavailable_reason && <p className="text-muted-foreground text-xs">{t("maintenance.recovery.preview_first")}</p>}
