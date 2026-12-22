@@ -1317,6 +1317,45 @@ async fn every_par2_index_names_its_file() {
     }
 }
 
+/// One listed article without `size=` posts `total=2`. Alone it shows a lost part, but a PAR2
+/// length equal to its decoded length proves it is the whole file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_par2_length_overrides_the_count_of_a_sizeless_article() {
+    let data: Vec<u8> = (0..30_000usize)
+        .map(|i| ((i * 31 + i / 251) % 256).to_le_bytes()[0])
+        .collect();
+    let index = fixture("queue/tests/fixtures/one.par2");
+    let [article] = &post("a", "one.bin", &data, 32 << 10)[..] else {
+        panic!("one article")
+    };
+    let article = strip_ybegin_field(article.clone(), "size");
+    let at = article.wire.windows(8).position(|w| w == b" total=1");
+    let parity = post("p", "0.par2", &index, 32 << 10);
+    for (total, listed, status) in [
+        (b'2', 2, JobStatus::Completed),
+        (b'2', 1, JobStatus::Failed),
+        (b'1', 1, JobStatus::Completed),
+    ] {
+        let mut article = article.clone();
+        article.wire[at.unwrap() + 7] = total;
+        let articles = [article];
+        let files = [
+            ("one.bin", &articles[..], data.len(), 32 << 10),
+            ("\"0.par2\"", &parity[..], index.len(), 32 << 10),
+        ];
+        let xml = nzb(&files[..listed]);
+        let (_server, queue) = setup([&articles[..], &parity[..]].concat()).await;
+        let db = queue.db().clone();
+        let history = run(&queue, &db, &xml).await;
+        assert_eq!(history.status, status, "{:?}", history.fail_message);
+        let item = db.item_by_path("/content/tv/job/one.bin").await.unwrap();
+        assert_eq!(
+            item.and_then(|item| item.size),
+            (status == JobStatus::Completed).then_some(data.len() as u64)
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn missing_media_fails_and_missing_sidecars_are_dropped() {
     let c = post("c", "Clip.mkv", &mkv(4000, 1), 1000);

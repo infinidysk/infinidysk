@@ -341,13 +341,12 @@ pub(super) async fn layout(
             trusted = true;
             ids.into_iter().map(|id| (id, last)).collect()
         }
-        // Single-article file without `=ybegin size=`: accept `first` directly when
-        // nothing says more parts are missing and PAR2 does not disagree.
+        // Single-article file without `=ybegin size=`: accept `first` directly when PAR2
+        // gives its exact length or, without PAR2, when nothing says more parts are missing.
         _ if n == 1
             && total == 0
             && first.offset == 0
-            && !short
-            && proven.is_none_or(|p| p == first.len) =>
+            && proven.map_or(!short, |p| p == first.len) =>
         {
             trusted = true;
             ids.into_iter().map(|id| (id, first.len)).collect()
