@@ -1845,6 +1845,58 @@ async fn a_later_part_raises_the_count_of_a_sizeless_first_part() {
     }
 }
 
+/// Part 3's ID serves part 2's bytes, which the file does not need twice. Its `total=`
+/// still says whether the listing lost a part, and another provider may hold that part.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_part_raises_the_count_of_a_sizeless_file() {
+    let data = noisy_mkv(59, 12_288);
+    let real: Vec<Article> = post("r", "Clip.mkv", &data, 4096)
+        .into_iter()
+        .map(|a| strip_ybegin_field(a, "size"))
+        .collect();
+    assert_eq!(real.len(), 3);
+    let with_total = |mut a: Article, total: u8| {
+        let at = a.wire.windows(8).position(|w| w == b" total=3").unwrap();
+        a.wire[at + 7] = total;
+        a
+    };
+    let xml = nzb(&[("Clip.mkv", &real, data.len(), 4096)]);
+    for (total, fallback, expected) in [
+        (b'2', false, Some(8192)),
+        (b'3', false, None),
+        (b'3', true, Some(12_288)),
+    ] {
+        let mut repeat = with_total(real[1].clone(), total);
+        repeat.message_id = real[2].message_id.clone();
+        let served = vec![
+            with_total(real[0].clone(), b'2'),
+            with_total(real[1].clone(), b'2'),
+            repeat,
+        ];
+        let first = LoopbackServer::start(served).await.unwrap();
+        let second = LoopbackServer::start(if fallback { real.clone() } else { Vec::new() })
+            .await
+            .unwrap();
+        let queue = queue_on(&[&first, &second]).await;
+        let db = queue.db().clone();
+        let history = run(&queue, &db, &xml).await;
+        let status = if expected.is_some() {
+            JobStatus::Completed
+        } else {
+            JobStatus::Failed
+        };
+        assert_eq!(history.status, status, "{:?}", history.fail_message);
+        if expected.is_none() {
+            assert_eq!(
+                history.fail_message.as_deref(),
+                Some("Clip.mkv: the NZB lacks segments of this file")
+            );
+        }
+        let item = db.item_by_path("/content/tv/job/job.mkv").await.unwrap();
+        assert_eq!(item.and_then(|item| item.size), expected);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repost_listed_early_does_not_hide_a_lacking_part() {
     let c = split(&[1000, 1500, 500, 2000, 1000, 800, 1200, 2000]);

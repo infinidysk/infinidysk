@@ -123,7 +123,7 @@ struct Coverage {
     placed: usize,
     all_present: bool,
     unused_empty: bool,
-    /// What the copies placed so far posted about the whole file.
+    /// What the copies placed so far, and unused repeats of them, posted about the whole file.
     posted: Posted,
 }
 
@@ -730,6 +730,18 @@ async fn arrange(
     let mut sizes = Vec::with_capacity(ids.len());
     // The copies used at an offset that other entries still claimed.
     let mut contested: HashSet<Placed> = HashSet::new();
+    // What the used copies posted, plus the unused ones that repeat their bytes: a repeat
+    // can show a higher part count. Counted when asked, as a probe can still replace a repeat.
+    let claims = |mut posted: Posted,
+                  unused: &HashMap<u64, BTreeSet<usize>>,
+                  contested: &HashSet<Placed>| {
+        for copy in unused.values().flatten().filter_map(|&i| bodies[i]) {
+            if contested.contains(&copy) {
+                posted.add(&copy);
+            }
+        }
+        posted
+    };
     let (mut end, mut next) = (0, 0);
     loop {
         // Unused entries from the one listed after the last used, wrapping around.
@@ -758,7 +770,7 @@ async fn arrange(
                 placed: sizes.len(),
                 all_present: !lost,
                 unused_empty: unused.values().all(BTreeSet::is_empty),
-                posted,
+                posted: claims(posted, &unused, &contested),
             }) || beyond(&unused, end))
             && !(end == 0 && repairs.iter().any(|k| k.range.start == 0))
         {
@@ -832,7 +844,7 @@ async fn arrange(
             placed: sizes.len(),
             all_present: !lost,
             unused_empty: unused.values().all(BTreeSet::is_empty),
-            posted,
+            posted: claims(posted, &unused, &contested),
         })
     {
         return Err(if lost { missing(name) } else { lacks(name) });
