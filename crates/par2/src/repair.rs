@@ -1,15 +1,35 @@
 //! Incremental repair over verified slices. All I/O belongs to the caller.
 
-use md5::{Digest, Md5};
+use std::array;
+use std::sync::LazyLock;
 
-use crate::field::FIELD;
+use md5::{Digest, Md5};
+use reedsolomon_rs::gf;
+use reedsolomon_rs::gf_simd::{FactorDst, FactorSrc, mul_acc_input_batch, mul_acc_multi_region};
+
 use crate::{HEADER, Id, MAGIC, RECOVERY, Slice};
 
 // ponytail: cap implicit zero hashing at 256 MiB until callers admit a padding-work budget.
 pub(super) const MAX_PADDING_BYTES: u64 = 256 * 1024 * 1024;
-/// Stripe width for in-place matrix multiplication in [`Repair::finish`]. Must be a positive
-/// multiple of four so every stripe stays aligned to GF(2^16) words and PAR2 slices.
-const FINISH_STRIPE: usize = 65_536;
+/// Most input slices one PAR2 recovery set may have.
+const MAX_INPUTS: usize = 32_768;
+/// Bytes per kernel call, and so the stripe width of [`Repair::finish`]. Must be even: the
+/// kernels panic on a region that is not whole GF(2^16) words.
+const STRIPE: usize = 65_536;
+/// Rows per kernel call. The kernels keep up to 32 rows on the stack and allocate for more,
+/// which [`Repair::workspace_for`] would not count. It also bounds the work between two
+/// cancellation checks.
+const KERNEL_ROWS: usize = 32;
+
+/// The PAR2 constant of every input slice, in main-packet order. Together with the crate's own
+/// tables this takes under 340 kB once per process, outside each repair's workspace budget.
+static CONSTANTS: LazyLock<Vec<u16>> = LazyLock::new(|| gf::input_slice_constants(MAX_INPUTS));
+
+/// The matrix entry of input slice `input` in the recovery row `exponent`. It depends only on
+/// `exponent % 65535`.
+fn coefficient(input: usize, exponent: u32) -> u16 {
+    gf::pow(CONSTANTS[input], exponent)
+}
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Error {
@@ -310,7 +330,7 @@ impl<'a> Repair<'a> {
     /// [`Self::workspace_bytes`] of a repair of `count` missing slices among `inputs`,
     /// known before its rows are read.
     pub fn workspace_for(slice_size: usize, inputs: usize, count: usize) -> Option<usize> {
-        let stripe = slice_size.min(FINISH_STRIPE);
+        let stripe = slice_size.min(STRIPE);
         // Covers the `count` row buffers, the in-place `finish` stripe scratch, selection/inversion
         // matrices, and per-row/per-input bookkeeping.
         count
@@ -372,10 +392,7 @@ impl<'a> Repair<'a> {
             self.cancelled = false;
             return Err(invalid("length or checksum mismatch"));
         }
-        for (row, &exponent) in self.rows.iter_mut().zip(&self.exponents) {
-            let coefficient = FIELD.pow(FIELD.constants[index], exponent);
-            add_scaled(row, data, coefficient, &cancelled)?;
-        }
+        fold(&mut self.rows, &self.exponents, index, data, &cancelled)?;
         self.seen[index] = true;
         self.remaining -= 1;
         self.cancelled = false;
@@ -397,7 +414,7 @@ impl<'a> Repair<'a> {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let stripe = self.size.min(FINISH_STRIPE);
+        let stripe = self.size.min(STRIPE);
         let mut scratch = reserved(count)?;
         for _ in 0..count {
             scratch.push(filled(stripe, 0)?);
@@ -409,15 +426,8 @@ impl<'a> Repair<'a> {
             let end = (offset + stripe).min(self.size);
             let len = end - offset;
             for (position, dest) in scratch.iter_mut().enumerate() {
-                let dest = &mut dest[..len];
-                dest.fill(0);
-                for (row, &coefficient) in self
-                    .rows
-                    .iter()
-                    .zip(&self.inverse[position * count..(position + 1) * count])
-                {
-                    add_scaled(dest, &row[offset..end], coefficient, &cancelled)?;
-                }
+                let factors = &self.inverse[position * count..(position + 1) * count];
+                combine(&mut dest[..len], &self.rows, factors, offset, &cancelled)?;
             }
             for (row, src) in self.rows.iter_mut().zip(&scratch) {
                 row[offset..end].copy_from_slice(&src[..len]);
@@ -470,30 +480,77 @@ fn check_cancel(cancelled: &impl Fn() -> bool) -> Result<(), Error> {
     }
 }
 
-fn add_scaled(
-    destination: &mut [u8],
-    source: &[u8],
-    coefficient: u16,
+/// Adds input slice `index` to every recovery row, scaled by the row's coefficient for it.
+fn fold(
+    rows: &mut [Vec<u8>],
+    exponents: &[u32],
+    index: usize,
+    data: &[u8],
     cancelled: &impl Fn() -> bool,
 ) -> Result<(), Error> {
-    check_cancel(cancelled)?;
-    if coefficient == 0 {
-        return Ok(());
+    let (words, last) = data.as_chunks::<2>();
+    for (stripe, source) in words.as_flattened().chunks(STRIPE).enumerate() {
+        fold_stripe(rows, exponents, index, stripe * STRIPE, source, cancelled)?;
     }
-    for (out, input) in destination.chunks_mut(4096).zip(source.chunks(4096)) {
+    if let [last] = *last {
+        // PAR2 pads the last word of an odd slice with a zero high byte.
+        let offset = data.len() - 1;
+        fold_stripe(rows, exponents, index, offset, &[last, 0], cancelled)?;
+    }
+    Ok(())
+}
+
+/// [`fold`] for one stripe: `source` holds whole words, at `offset` in its slice.
+fn fold_stripe(
+    rows: &mut [Vec<u8>],
+    exponents: &[u32],
+    index: usize,
+    offset: usize,
+    source: &[u8],
+    cancelled: &impl Fn() -> bool,
+) -> Result<(), Error> {
+    for (rows, exponents) in rows
+        .chunks_mut(KERNEL_ROWS)
+        .zip(exponents.chunks(KERNEL_ROWS))
+    {
         check_cancel(cancelled)?;
-        if coefficient == 1 {
-            for (out, &byte) in out.iter_mut().zip(input) {
-                *out ^= byte;
-            }
-        } else {
-            for (out, input) in out.as_chunks_mut::<2>().0.iter_mut().zip(input.chunks(2)) {
-                let word = u16::from_le_bytes([input[0], input.get(1).copied().unwrap_or(0)]);
-                let product = FIELD.mul(word, coefficient).to_le_bytes();
-                out[0] ^= product[0];
-                out[1] ^= product[1];
-            }
+        let mut targets: [_; KERNEL_ROWS] = array::from_fn(|_| FactorDst {
+            factor: 0,
+            dst: &mut [],
+        });
+        for ((target, row), &exponent) in targets.iter_mut().zip(rows).zip(exponents) {
+            *target = FactorDst {
+                factor: coefficient(index, exponent),
+                dst: &mut row[offset..offset + source.len()],
+            };
         }
+        mul_acc_multi_region(&mut targets[..exponents.len()], source);
+    }
+    Ok(())
+}
+
+/// Overwrites `dest` with the sum of every row's bytes at `offset`, scaled by its factor.
+fn combine(
+    dest: &mut [u8],
+    rows: &[Vec<u8>],
+    factors: &[u16],
+    offset: usize,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(), Error> {
+    dest.fill(0);
+    for (rows, factors) in rows.chunks(KERNEL_ROWS).zip(factors.chunks(KERNEL_ROWS)) {
+        check_cancel(cancelled)?;
+        let mut sources: [_; KERNEL_ROWS] = array::from_fn(|_| FactorSrc {
+            factor: 0,
+            src: &[],
+        });
+        for ((source, row), &factor) in sources.iter_mut().zip(rows).zip(factors) {
+            *source = FactorSrc {
+                factor,
+                src: &row[offset..offset + dest.len()],
+            };
+        }
+        mul_acc_input_batch(dest, &sources[..rows.len()]);
     }
     Ok(())
 }
@@ -504,7 +561,7 @@ fn validate_inputs(
     missing: &[usize],
     workspace_bytes: usize,
 ) -> Result<usize, Error> {
-    if slice_size == 0 || !slice_size.is_multiple_of(4) || inputs.len() > 32_768 {
+    if slice_size == 0 || !slice_size.is_multiple_of(4) || inputs.len() > MAX_INPUTS {
         return Err(Error::Invalid("slice size or input count"));
     }
     if inputs
@@ -568,7 +625,7 @@ impl<'a> Rank<'a> {
     pub fn new(missing: &'a [usize]) -> Result<Self, Error> {
         let count = missing.len();
         if missing.windows(2).any(|w| w[0] >= w[1])
-            || missing.last().is_some_and(|&i| i >= FIELD.constants.len())
+            || missing.last().is_some_and(|&i| i >= MAX_INPUTS)
         {
             return Err(Error::Invalid("missing indices"));
         }
@@ -635,7 +692,7 @@ impl<'a> Rank<'a> {
         if extra.len() == 0 || !independent_of_basis {
             return Ok(independent_of_basis);
         }
-        // `FIELD.pow(c, e)` depends only on `e % 65535`, so equal residues give equal rows.
+        // A coefficient depends only on `e % 65535`, so equal residues give equal rows.
         if extra.clone().any(|e| e % 65_535 == exponent % 65_535) {
             return Ok(false);
         }
@@ -661,8 +718,8 @@ impl<'a> Rank<'a> {
                 return Ok(false);
             }
             if let Some(pivot) = self.reduce_past(&extra_basis, &extra_pivots, e, cancelled)? {
-                let inverse = FIELD.inverse(self.scratch[pivot]);
-                extra_basis.extend(self.scratch.iter().map(|&value| FIELD.mul(value, inverse)));
+                let inverse = gf::inv(self.scratch[pivot]);
+                extra_basis.extend(self.scratch.iter().map(|&value| gf::mul(value, inverse)));
                 extra_pivots.push(pivot);
             }
         }
@@ -688,7 +745,7 @@ impl<'a> Rank<'a> {
         cancelled: &impl Fn() -> bool,
     ) -> Result<(), Error> {
         for (entry, &input) in self.scratch.iter_mut().zip(self.missing) {
-            *entry = FIELD.pow(FIELD.constants[input], exponent);
+            *entry = coefficient(input, exponent);
         }
         eliminate(&mut self.scratch, &self.basis, &self.pivots, cancelled)
     }
@@ -728,9 +785,9 @@ impl<'a> Rank<'a> {
             return Ok(false);
         };
         let count = self.missing.len();
-        let inverse = FIELD.inverse(self.scratch[pivot]);
+        let inverse = gf::inv(self.scratch[pivot]);
         for entry in &mut self.scratch {
-            *entry = FIELD.mul(*entry, inverse);
+            *entry = gf::mul(*entry, inverse);
         }
         let start = self.pivots.len() * count;
         self.basis[start..start + count].copy_from_slice(&self.scratch);
@@ -751,7 +808,7 @@ fn eliminate(
         check_cancel(cancelled)?;
         let coefficient = scratch[pivot];
         for column in pivot..count {
-            scratch[column] ^= FIELD.mul(coefficient, basis[row * count + column]);
+            scratch[column] ^= gf::mul(coefficient, basis[row * count + column]);
         }
     }
     Ok(())
@@ -768,7 +825,7 @@ fn invert_exponents(
     for (row, exponent) in selected_exponents.into_iter().enumerate() {
         check_cancel(cancelled)?;
         for (column, &input) in missing.iter().enumerate() {
-            matrix[row * width + column] = FIELD.pow(FIELD.constants[input], exponent);
+            matrix[row * width + column] = coefficient(input, exponent);
         }
         matrix[row * width + count + row] = 1;
     }
@@ -780,9 +837,9 @@ fn invert_exponents(
         for entry in 0..width {
             matrix.swap(column * width + entry, pivot * width + entry);
         }
-        let factor = FIELD.inverse(matrix[column * width + column]);
+        let factor = gf::inv(matrix[column * width + column]);
         for entry in 0..width {
-            matrix[column * width + entry] = FIELD.mul(matrix[column * width + entry], factor);
+            matrix[column * width + entry] = gf::mul(matrix[column * width + entry], factor);
         }
         for row in 0..count {
             check_cancel(cancelled)?;
@@ -791,7 +848,7 @@ fn invert_exponents(
             }
             let factor = matrix[row * width + column];
             for entry in 0..width {
-                matrix[row * width + entry] ^= FIELD.mul(factor, matrix[column * width + entry]);
+                matrix[row * width + entry] ^= gf::mul(factor, matrix[column * width + entry]);
             }
         }
     }
@@ -805,7 +862,216 @@ fn invert_exponents(
 
 #[cfg(test)]
 mod tests {
-    use super::Rank;
+    use std::cell::Cell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use reedsolomon_rs::gf;
+
+    use super::{CONSTANTS, Error, Input, KERNEL_ROWS, Rank, Recovery, Repair, STRIPE};
+    use crate::Slice;
+
+    /// GF(2^16) multiplication from PAR2's polynomial, without the crate's tables.
+    fn slow_mul(a: u16, mut b: u16) -> u16 {
+        let (mut a, mut product) = (u32::from(a), 0);
+        while b != 0 {
+            if b & 1 != 0 {
+                product ^= a;
+            }
+            b >>= 1;
+            a <<= 1;
+            if a & 0x1_0000 != 0 {
+                a ^= 0x1_100b;
+            }
+        }
+        u16::try_from(product).expect("polynomial reduction keeps products below 65536")
+    }
+
+    fn slow_pow(mut base: u16, mut exponent: u32) -> u16 {
+        let mut power = 1;
+        while exponent != 0 {
+            if exponent & 1 != 0 {
+                power = slow_mul(power, base);
+            }
+            base = slow_mul(base, base);
+            exponent >>= 1;
+        }
+        power
+    }
+
+    #[test]
+    fn field_and_input_constants_match_the_par2_polynomial() {
+        for a in [0u16, 1, 2, 255, 256, 1025, 32_768, u16::MAX] {
+            for b in 0..=u16::MAX {
+                assert_eq!(gf::mul(a, b), slow_mul(a, b));
+            }
+            for exponent in [0, 1, 7, 65_534, 65_535, 65_536, u32::MAX] {
+                assert_eq!(gf::pow(a, exponent), slow_pow(a, exponent));
+            }
+        }
+        for value in 1..=u16::MAX {
+            assert_eq!(gf::mul(value, gf::inv(value)), 1);
+        }
+        let (mut power, mut constants) = (1, Vec::new());
+        for n in 1u32..65_535 {
+            power = slow_mul(power, 2);
+            if [3, 5, 17, 257].iter().all(|factor| n % factor != 0) {
+                constants.push(power);
+            }
+        }
+        assert_eq!(*CONSTANTS, constants);
+    }
+
+    /// Encodes `count` generated slices, the last one `last` bytes long, with [`slow_mul`] and
+    /// not the crate's kernels, and checks that a repair rebuilds `missing` from consecutive
+    /// exponents.
+    fn rebuilds(size: usize, count: usize, last: usize, missing: &[usize], first_exponent: u32) {
+        let mut state = 1025u32;
+        let slices: Vec<Vec<u8>> = (0..count)
+            .map(|index| {
+                let length = if index + 1 == count { last } else { size };
+                std::iter::repeat_with(|| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    state.to_le_bytes()[3]
+                })
+                .take(length)
+                .collect()
+            })
+            .collect();
+        let inputs: Vec<Input> = slices
+            .iter()
+            .map(|slice| Input {
+                length: slice.len(),
+                checksum: Slice::checksum(size as u64, slice).expect("slice fits its size"),
+            })
+            .collect();
+        let rows: Vec<(u32, Vec<u8>)> = (first_exponent..)
+            .take(missing.len())
+            .map(|exponent| {
+                let mut row = vec![0; size];
+                for (slice, &constant) in slices.iter().zip(&*CONSTANTS) {
+                    let factor = slow_pow(constant, exponent);
+                    for (out, word) in row.chunks_mut(2).zip(slice.chunks(2)) {
+                        let word = u16::from_le_bytes([word[0], *word.get(1).unwrap_or(&0)]);
+                        let product = slow_mul(word, factor).to_le_bytes();
+                        out[0] ^= product[0];
+                        out[1] ^= product[1];
+                    }
+                }
+                (exponent, row)
+            })
+            .collect();
+        let recovery: Vec<Recovery<'_>> = rows
+            .iter()
+            .map(|(exponent, data)| Recovery {
+                set: [0; 16],
+                exponent: *exponent,
+                data,
+            })
+            .collect();
+        let mut repair = Repair::new(size, &inputs, missing, &recovery, usize::MAX, || false)
+            .expect("consecutive exponents are independent");
+        for (index, slice) in slices.iter().enumerate() {
+            if missing.binary_search(&index).is_err() {
+                repair
+                    .feed(index, slice, || false)
+                    .expect("source matches its checksum");
+            }
+        }
+        let output = repair.finish(|| false).expect("rebuilt slices verify");
+        assert_eq!(output.len(), missing.len());
+        for (rebuilt, &index) in output.iter().zip(missing) {
+            assert_eq!(rebuilt.index, index);
+            assert!(rebuilt.data == slices[index], "slice {index} differs");
+        }
+    }
+
+    #[test]
+    fn rebuilds_more_slices_than_one_kernel_call_takes() {
+        let count = KERNEL_ROWS + 9;
+        // The odd final slice is a source first, then one of the rebuilt slices.
+        let first: Vec<usize> = (0..=KERNEL_ROWS).collect();
+        let last: Vec<usize> = (count - 1 - KERNEL_ROWS..count).collect();
+        rebuilds(132, count, 7, &first, 1);
+        rebuilds(132, count, 7, &last, 1);
+    }
+
+    #[test]
+    fn rebuilds_slices_of_several_stripes_with_an_odd_final_slice() {
+        // A tail of one byte starts right after a whole stripe. The exponents cross 65535.
+        for last in [1, STRIPE + 1, STRIPE + 4095] {
+            rebuilds(2 * STRIPE + 8, 4, last, &[0, 2], 65_534);
+        }
+    }
+
+    /// Interrupts a feed at each callback after its first one, in turn. `feed` returns whether
+    /// it completed when the callback given to it may run `allowed` times before it interrupts.
+    fn every_interruption_poisons(feed: impl Fn(&mut Repair<'_>, &[u8], usize) -> bool) {
+        let size = 3 * STRIPE;
+        let data = vec![0x5a; size];
+        let inputs = [Input {
+            length: size,
+            checksum: Slice::checksum(size as u64, &data).expect("slice fits its size"),
+        }; 3];
+        // The rows start as zeros, so a nonzero stripe is one the feed already changed.
+        let zeros = vec![0; size];
+        let recovery = [1, 2].map(|exponent| Recovery {
+            set: [0; 16],
+            exponent,
+            data: &zeros,
+        });
+        let mut partial = false;
+        // The first callback runs before the feed can change anything.
+        for allowed in 1.. {
+            assert!(allowed < 100, "the feed never completes");
+            let mut repair = Repair::new(size, &inputs, &[0, 1], &recovery, usize::MAX, || false)
+                .expect("two independent rows");
+            let completed = feed(&mut repair, &data, allowed);
+            let changed = repair
+                .rows
+                .iter()
+                .flat_map(|row| row.chunks(STRIPE))
+                .filter(|stripe| stripe.iter().any(|&byte| byte != 0))
+                .count();
+            if completed {
+                assert_eq!(changed, 6);
+                break;
+            }
+            partial |= changed > 0 && changed < 6;
+            assert!(matches!(
+                repair.feed(2, &data, || false),
+                Err(Error::Cancelled)
+            ));
+            assert!(matches!(repair.finish(|| false), Err(Error::Cancelled)));
+        }
+        assert!(partial, "no interruption left a partly folded slice");
+    }
+
+    #[test]
+    fn cancellation_after_a_partial_feed_prevents_reuse() {
+        every_interruption_poisons(|repair, data, allowed| {
+            let calls = Cell::new(0);
+            match repair.feed(2, data, || calls.replace(calls.get() + 1) >= allowed) {
+                Ok(()) => true,
+                Err(Error::Cancelled) => false,
+                Err(error) => panic!("unexpected error: {error}"),
+            }
+        });
+    }
+
+    #[test]
+    fn a_panicking_callback_cannot_leave_partial_rows_reusable() {
+        every_interruption_poisons(|repair, data, allowed| {
+            let calls = Cell::new(0);
+            catch_unwind(AssertUnwindSafe(|| {
+                repair.feed(2, data, || {
+                    assert!(calls.replace(calls.get() + 1) < allowed, "callback failure");
+                    false
+                })
+            }))
+            .map(|result| result.expect("only a panic interrupts this feed"))
+            .is_ok()
+        });
+    }
 
     #[test]
     fn rank_ignores_distinct_but_dependent_exponents() {
@@ -866,7 +1132,7 @@ mod tests {
         let required = Rank::preview_bytes(missing.len(), 2).expect("small preview");
         assert_eq!(
             rank.is_independent_with([1, 2].into_iter(), 3, required - 1, &never),
-            Err(super::Error::Memory {
+            Err(Error::Memory {
                 required,
                 limit: required - 1,
             })
@@ -908,7 +1174,7 @@ mod tests {
         // A row that needs the reduced extra rows still asks for memory.
         assert!(matches!(
             rank.is_independent_with([1, 2].into_iter(), 3, 0, &never),
-            Err(super::Error::Memory { .. })
+            Err(Error::Memory { .. })
         ));
     }
 }

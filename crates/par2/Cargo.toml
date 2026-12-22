@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 simd-yenc.workspace = true
 md-5.workspace = true
+reedsolomon-rs.workspace = true
 thiserror.workspace = true
 
 [lints]

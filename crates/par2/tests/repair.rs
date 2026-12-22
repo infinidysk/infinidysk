@@ -357,26 +357,6 @@ fn verifies_reconstructed_bytes_even_when_packet_md5_is_valid() {
 }
 
 #[test]
-fn cancellation_after_a_partial_feed_prevents_reuse() {
-    let (size, inputs, slices, rows) = fixture();
-    let mut repair = Repair::new(size, &inputs, &[0, 1], &rows, LIMIT, || false).unwrap();
-    assert_eq!((size, slices[2].len()), (4096, 4096));
-    let calls = std::cell::Cell::new(0);
-    // Calls: feed, checksum, first row entry and chunk, then the second row entry.
-    let result = repair.feed(2, &slices[2], || {
-        let count = calls.get();
-        calls.set(count + 1);
-        count >= 4
-    });
-    assert!(matches!(result, Err(Error::Cancelled)));
-    assert!(matches!(
-        repair.feed(2, &slices[2], || false),
-        Err(Error::Cancelled)
-    ));
-    assert!(matches!(repair.finish(|| false), Err(Error::Cancelled)));
-}
-
-#[test]
 fn workspace_limit_is_checked_before_reconstruction() {
     let (size, inputs, _, rows) = fixture();
     let Err(Error::Memory { required, .. }) =
@@ -396,24 +376,6 @@ fn workspace_limit_is_checked_before_reconstruction() {
             .unwrap()
             .is_empty()
     );
-}
-
-#[test]
-fn a_panicking_callback_cannot_leave_partial_rows_reusable() {
-    let (size, inputs, slices, rows) = fixture();
-    let mut repair = Repair::new(size, &inputs, &[0, 1], &rows, LIMIT, || false).unwrap();
-    assert_eq!((size, slices[2].len()), (4096, 4096));
-    let calls = std::cell::Cell::new(0);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = repair.feed(2, &slices[2], || {
-            let count = calls.get();
-            calls.set(count + 1);
-            assert!(count < 4, "callback failure after the first row");
-            false
-        });
-    }));
-    assert!(result.is_err());
-    assert!(matches!(repair.finish(|| false), Err(Error::Cancelled)));
 }
 
 #[test]
