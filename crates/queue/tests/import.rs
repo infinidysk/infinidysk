@@ -5436,6 +5436,76 @@ async fn a_bridge_size_that_disagrees_with_the_closing_header_drops_an_ambiguous
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_sidecar_skips_a_renamed_closer_that_only_a_later_volume_opens() {
+    // Named set numbered [0, 1, 1, 3, 4]. Volume 0 opens the blocked notes.nfo. Volume 1
+    // copy A continues it; copy B is a renamed clip.mkv closer that also fits. Volumes
+    // 3-4 hold a separate complete clip.mkv, whose opener cannot own the volume 1 closer.
+    let video = noisy_mkv(83, 40_000);
+    let notes = |len, split_before, split_after| Rar4Chunk {
+        name: "notes.nfo",
+        total: 30,
+        data: &[b'n'; 10][..len],
+        split_before,
+        split_after,
+        method: 0x30,
+        encrypted: false,
+    };
+    let clip = |data, split_before, split_after| Rar4Chunk {
+        name: "clip.mkv",
+        total: 30,
+        data,
+        split_before,
+        split_after,
+        method: 0x30,
+        encrypted: false,
+    };
+    let files = vec![
+        (
+            "set.part01.rar".to_owned(),
+            rar4_volume(0, false, &[notes(10, false, true)]),
+        ),
+        (
+            "set.part02.rar".to_owned(),
+            rar4_volume(1, false, &[notes(10, true, true)]),
+        ),
+        (
+            "set.part02.rar".to_owned(),
+            rar4_volume(1, false, &[clip(&[b'c'; 20], true, false)]),
+        ),
+        (
+            "set.part04.rar".to_owned(),
+            rar4_volume(
+                3,
+                false,
+                &[Rar4Chunk {
+                    total: video.len(),
+                    ..clip(&video[..20_000], false, true)
+                }],
+            ),
+        ),
+        (
+            "set.part05.rar".to_owned(),
+            rar4_volume(
+                4,
+                true,
+                &[Rar4Chunk {
+                    total: video.len(),
+                    ..clip(&video[20_000..], true, false)
+                }],
+            ),
+        ),
+    ];
+    let (_, db, history) = import_posted(&files, 16 << 10).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert_eq!(published(&db).await, [("job.mkv".to_owned(), 40_000)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rar4_volume_without_end_header_imports_when_complete_and_fails_when_truncated_by_one_byte()
 {
     use tokio::io::AsyncReadExt as _;

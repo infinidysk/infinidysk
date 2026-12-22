@@ -529,7 +529,7 @@ impl<'a> RarAssembly<'a> {
                                             )
                                     });
                                     let owned_by_other_opener = other_entry.name != *dropped_name
-                                        && self.has_split_opener_for(&other_entry.name, None);
+                                        && self.has_split_opener_for(&other_entry.name, Some(cs));
                                     if !fits_other_open && !owned_by_other_opener {
                                         self.skip_entries.push((cs, ce));
                                     }
