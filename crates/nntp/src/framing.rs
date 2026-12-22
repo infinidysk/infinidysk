@@ -581,12 +581,18 @@ impl BodyFramer {
                 }
             }
         } else if line.starts_with(b"end") {
-            let key: &[u8] = if body.header.part.is_some() {
-                b"pcrc32"
+            // Multi-part articles check only `pcrc32` so a whole-file `crc32` on the
+            // final part is never compared against one part. Single-part articles (and
+            // full-file 1-of-1 parts) check `pcrc32` first and fall back to `crc32`.
+            let single_file = body.offset == 0
+                && body.expected as u64 == body.header.file_size
+                && (body.header.part.is_none()
+                    || (body.header.part == Some(1) && body.header.total == Some(1)));
+            let posted = if single_file {
+                crc_field(line, b"pcrc32").or_else(|| crc_field(line, b"crc32"))
             } else {
-                b"crc32"
+                crc_field(line, b"pcrc32")
             };
-            let posted = crc_field(line, key);
             State::DrainEnd { body, posted }
         } else {
             State::Body(body)
@@ -1127,6 +1133,14 @@ mod tests {
                 b"222 0 <req@test>\r\n=ybegin line=128 size=4 name=a\r\nkkkk\r\n=yend size=4 crc32=00000000\r\n.\r\n",
                 None,
             ),
+            (
+                b"222 0 <req@test>\r\n=ybegin line=128 size=4 name=a\r\nkkkk\r\n=yend size=4 pcrc32=00000000\r\n.\r\n",
+                None,
+            ),
+            (
+                b"222 0 <req@test>\r\n=ybegin part=1 total=2 line=128 size=8 name=a\r\n=ypart begin=1 end=4\r\nkkkk\r\n=yend size=4 part=1 pcrc32=ffffffff00000000\r\n.\r\n",
+                None,
+            ),
         ];
 
         for &(reply, expect) in cases {
@@ -1137,6 +1151,102 @@ mod tests {
                 let err = res.expect_err("case must fail");
                 assert!(err.is_connection_reusable(), "expected reusable: {err:?}");
                 assert_eq!(&wire[used..], SENTINEL, "pipeline desync on {err:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn yend_crc_checks_wide_hex_and_single_part_pcrc32() {
+        let payload = b"hello world";
+        let len = payload.len();
+        let encoded = simd_yenc::encode(payload, 128);
+        let good = crc32(0, payload);
+        let bad = good ^ 1;
+
+        let mp_head = format!(
+            "=ybegin part=1 total=2 line=128 size={} name=a\r\n=ypart begin=1 end={len}\r\n",
+            len * 2
+        );
+        let sp_head = format!("=ybegin line=128 size={len} name=a\r\n");
+        let one_of_one = format!(
+            "=ybegin part=1 total=1 line=128 size={len} name=a\r\n=ypart begin=1 end={len}\r\n"
+        );
+        let final_part = format!(
+            "=ybegin part=2 total=2 line=128 size={} name=a\r\n=ypart begin={} end={}\r\n",
+            len * 2,
+            len + 1,
+            len * 2
+        );
+        let partless_slice = format!(
+            "=ybegin line=128 size={} name=a\r\n=ypart begin={} end={}\r\n",
+            len * 2,
+            len + 1,
+            len * 2
+        );
+
+        // `(label, header, trailer, expected_mismatch_crc)` — `None` expects `Ok`.
+        let cases: &[(&str, &str, String, Option<u32>)] = &[
+            (
+                "wide pcrc32 ok",
+                &mp_head,
+                format!("=yend size={len} part=1 pcrc32=ffffffff{good:08x}"),
+                None,
+            ),
+            (
+                "wide pcrc32 bad",
+                &mp_head,
+                format!("=yend size={len} part=1 pcrc32=ffffffff{bad:08x}"),
+                Some(bad),
+            ),
+            (
+                "single-part pcrc32 ok",
+                &sp_head,
+                format!("=yend size={len} pcrc32={good:08x}"),
+                None,
+            ),
+            (
+                "single-part pcrc32 bad",
+                &sp_head,
+                format!("=yend size={len} pcrc32={bad:08x}"),
+                Some(bad),
+            ),
+            (
+                "1-of-1 crc32 ok",
+                &one_of_one,
+                format!("=yend size={len} part=1 crc32={good:08x}"),
+                None,
+            ),
+            (
+                "1-of-1 crc32 bad",
+                &one_of_one,
+                format!("=yend size={len} part=1 crc32={bad:08x}"),
+                Some(bad),
+            ),
+            (
+                "final part whole-file crc32 skipped",
+                &final_part,
+                format!("=yend size={len} part=2 crc32={bad:08x}"),
+                None,
+            ),
+            (
+                "partless partial ypart crc32 skipped",
+                &partless_slice,
+                format!("=yend size={len} crc32={bad:08x}"),
+                None,
+            ),
+        ];
+
+        for (label, head, end, want_err) in cases {
+            let mut wire = format!("222 0 <req@test>\r\n{head}").into_bytes();
+            wire.extend_from_slice(&encoded);
+            wire.extend_from_slice(format!("\r\n{end}\r\n.\r\n").as_bytes());
+            let (res, _) = drive(&wire, wire.len(), None, 1024);
+            match want_err {
+                None => assert_eq!(res.expect(label).data.as_ref(), payload, "{label}"),
+                Some(want) => assert!(
+                    matches!(res, Err(Error::CrcMismatch { expected, actual }) if expected == *want && actual == good),
+                    "{label}: got {res:?}"
+                ),
             }
         }
     }
