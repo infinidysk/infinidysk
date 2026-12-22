@@ -18,8 +18,8 @@ pub(super) struct Identity<'a> {
     next: u64,
     start: u64,
     checks: Vec<(usize, Slice)>,
-    /// `checks` filled up while the length was unknown. Later overflows stay nonfatal,
-    /// even after a posted size arrives, so this posting cannot stop the resolution.
+    /// `checks` filled up while no posted size had settled the length. Later overflows stay
+    /// nonfatal, even after a posted size arrives, so this posting cannot stop the resolution.
     saturated: bool,
 }
 
@@ -219,7 +219,7 @@ impl<'a> Identity<'a> {
                 let index =
                     usize::try_from(self.start / size).map_err(|_| Error::Limit("slice index"))?;
                 if self.checks.len() == self.checks.capacity() {
-                    if self.length.is_none() || self.saturated {
+                    if self.length.is_none() || self.inferred_length || self.saturated {
                         self.saturated = true;
                         self.slice.clear();
                         return Ok(());
@@ -685,6 +685,28 @@ mod tests {
             )
             .expect("a size after unknown-length overflow must not return fatal Limit");
         assert!(matches!(identity.finish(None, b), Ok(None)));
+
+        // The same holds when the repeated bytes are a source's unique prefix, which
+        // infers the length. `Slots` rejects the overlapping ranges afterwards.
+        let b = &mut budget();
+        let mut identity = Identity::new(&sources, slice_size, b).unwrap();
+        for part in 1..=10u32 {
+            identity
+                .feed(
+                    &Body {
+                        announced: 16_384,
+                        data: data[..16_384].to_vec().into(),
+                        offset: 0,
+                        file_size: 0,
+                        part: Some(part),
+                        total: Some(10),
+                    },
+                    b,
+                )
+                .expect("inferred-length overflow must not return fatal Limit");
+        }
+        assert_eq!(identity.proven(), Some(0));
+        assert_eq!(identity.checks.len(), sources[0].slices.len());
 
         // An unprotected size-less post matching only a shared slice returns `Ok(None)`
         // rather than aborting repair with `Error::Ambiguous`, while a later known
