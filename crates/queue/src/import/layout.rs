@@ -123,6 +123,30 @@ struct Coverage {
     placed: usize,
     all_present: bool,
     unused_empty: bool,
+    /// What the copies placed so far posted about the whole file.
+    posted: Posted,
+}
+
+/// The `=ybegin size=` and `total=` that placed copies posted. A first part without them
+/// says nothing, but a later part that has them still bounds the file.
+#[derive(Clone, Copy, Default)]
+struct Posted {
+    /// Smallest and largest nonzero `size=`.
+    size: Option<(u64, u64)>,
+    /// Largest nonzero `total=`.
+    total: Option<u32>,
+}
+
+impl Posted {
+    fn add(&mut self, copy: &Placed) {
+        if copy.file_size > 0 {
+            let (low, high) = self.size.unwrap_or((copy.file_size, copy.file_size));
+            self.size = Some((low.min(copy.file_size), high.max(copy.file_size)));
+        }
+        if let Some(total) = copy.total.filter(|&t| t > 0) {
+            self.total = Some(self.total.map_or(total, |t| t.max(total)));
+        }
+    }
 }
 
 /// Decoded segment sizes. Posters split files into equal parts, so the first part's size
@@ -181,10 +205,15 @@ pub(super) async fn layout(
         } else if proven == Some(c.end) {
             true
         } else if proven.is_none() && c.all_present && can_complete_without_size {
-            match first.total.filter(|&t| t > 0) {
-                Some(t) => c.placed >= t as usize,
-                None => c.unused_empty,
-            }
+            // Sizes that disagree leave no end to stop at, unless a RAR volume runs past them.
+            let sized = c.posted.size.is_none_or(|(low, high)| {
+                (low == high && c.end == high) || (archive && c.end > high)
+            });
+            sized
+                && match first.total.filter(|&t| t > 0).or(c.posted.total) {
+                    Some(t) => c.placed >= t as usize,
+                    None => c.unused_empty,
+                }
         } else {
             false
         }
@@ -195,6 +224,8 @@ pub(super) async fn layout(
         offset: b.offset,
         len: b.data.len() as u64,
         digest: verify.then(|| digest(&b.data)),
+        file_size: b.file_size,
+        total: b.total,
     };
     // A fitting tail proves the combined length of the preceding articles,
     // but two interior lengths can change by opposite amounts. `last_copy`
@@ -225,6 +256,8 @@ pub(super) async fn layout(
                     offset: 0,
                     len: part,
                     digest: first.digest,
+                    file_size: first.file_size,
+                    total: first.total,
                 }),
             );
             bodies.push(last_copy);
@@ -350,6 +383,7 @@ pub(super) async fn layout(
                             placed: 0,
                             all_present: false,
                             unused_empty: false,
+                            posted: Posted::default(),
                         }) =>
                 {
                     if total > 0 {
@@ -550,6 +584,8 @@ pub(super) async fn recovered(
             offset: body.offset,
             len,
             digest: None,
+            file_size: body.file_size,
+            total: body.total,
         }));
     }
     let (mut sizes, _) = arrange(
@@ -689,6 +725,7 @@ async fn arrange(
         })
     };
     let lost = bodies.iter().any(Option::is_none);
+    let mut posted = Posted::default();
     let mut sizes = Vec::with_capacity(ids.len());
     // The copies used at an offset that other entries still claimed.
     let mut contested: HashSet<Placed> = HashSet::new();
@@ -720,6 +757,7 @@ async fn arrange(
                 placed: sizes.len(),
                 all_present: !lost,
                 unused_empty: unused.values().all(BTreeSet::is_empty),
+                posted,
             }) || beyond(&unused, end))
             && !(end == 0 && repairs.iter().any(|k| k.range.start == 0))
         {
@@ -765,6 +803,7 @@ async fn arrange(
                 placed: sizes.len() + 1,
                 all_present: false,
                 unused_empty: false,
+                posted,
             })
             && !unused.contains_key(&(end + copy.len))
             && let Some(Some(after)) = bodies.get(i + 1)
@@ -783,6 +822,7 @@ async fn arrange(
         }
         end += copy.len;
         next = i + 1;
+        posted.add(&copy);
         sizes.push((ids[i].clone(), copy.len));
     }
     if beyond(&unused, end)
@@ -791,6 +831,7 @@ async fn arrange(
             placed: sizes.len(),
             all_present: !lost,
             unused_empty: unused.values().all(BTreeSet::is_empty),
+            posted,
         })
     {
         return Err(if lost { missing(name) } else { lacks(name) });

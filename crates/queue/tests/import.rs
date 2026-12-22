@@ -1767,6 +1767,56 @@ async fn parts_without_a_byte_range_import_and_play() {
     assert_eq!(requests[0], requests[1], "no extra search for the parts");
 }
 
+/// Removes ` <key>=<value>` from an article's `=ybegin` line.
+fn strip_ybegin_field(mut a: Article, key: &str) -> Article {
+    let head_end = a.wire.iter().position(|&b| b == b'\n').unwrap() + 1;
+    let head = std::str::from_utf8(&a.wire[..head_end]).unwrap();
+    let start = head.find(&format!(" {key}=")).unwrap();
+    let end = start + 1 + head[start + 1..].find(' ').unwrap();
+    a.wire.drain(start..end);
+    a
+}
+
+/// Part 1 says neither `size=` nor `total=`; the later parts carry both but no `=ypart`,
+/// so each is placed by its number. Their size and count still bound a listing that
+/// lost its tail.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sizeless_first_part_is_bounded_by_the_later_parts_headers() {
+    use tokio::io::AsyncReadExt as _;
+    let data = noisy_mkv(47, 16_384);
+    let mut articles = post("h", "Clip.mkv", &data, 4096);
+    assert_eq!(articles.len(), 4);
+    let later = without_ypart(articles.split_off(1));
+    let first = strip_ybegin_field(strip_ybegin_field(articles.remove(0), "size"), "total");
+    let articles: Vec<Article> = std::iter::once(first).chain(later).collect();
+
+    let xml = nzb(&[("Clip.mkv", &articles, data.len(), 4096)]);
+    let (server, queue) = setup(articles.clone()).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    let vfs = vfs_on(&server, &db);
+    let (size, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
+    assert_eq!(size, data.len() as u64);
+    let mut read = Vec::new();
+    reader.read_to_end(&mut read).await.unwrap();
+    assert!(read == data, "played bytes differ from the posted file");
+
+    // The listing lost part 4: the later parts' `size=16384 total=4` show it is short.
+    let truncated = &articles[..3];
+    let xml = nzb(&[("Clip.mkv", truncated, 3 * 4096, 4096)]);
+    let (_server, queue) = setup(truncated.to_vec()).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &xml).await;
+    assert_eq!(history.status, JobStatus::Failed, "imported a short prefix");
+    assert!(meta(&db, "/content/tv/job/job.mkv").await.is_none());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repost_listed_early_does_not_hide_a_lacking_part() {
     let c = split(&[1000, 1500, 500, 2000, 1000, 800, 1200, 2000]);

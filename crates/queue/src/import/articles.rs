@@ -11,12 +11,32 @@ use tokio::task::JoinSet;
 use super::{Error, Job, STAT_ATTEMPTS, WINDOW};
 
 /// What placement keeps of a decoded article copy instead of its bytes.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy)]
 pub(super) struct Placed {
     pub(super) offset: u64,
     pub(super) len: u64,
     /// `None` when the bytes were not hashed, which proves nothing about another copy.
     pub(super) digest: Option<[u8; 32]>,
+    /// `=ybegin size=`, or 0 when absent. It bounds a file whose first part omits it.
+    pub(super) file_size: u64,
+    /// `=ybegin total=`.
+    pub(super) total: Option<u32>,
+}
+
+/// Copies compare by range and bytes only: two postings of the same bytes may carry
+/// different `=ybegin` headers and still agree.
+impl PartialEq for Placed {
+    fn eq(&self, other: &Self) -> bool {
+        (self.offset, self.len, self.digest) == (other.offset, other.len, other.digest)
+    }
+}
+
+impl Eq for Placed {}
+
+impl std::hash::Hash for Placed {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self.offset, self.len, self.digest).hash(state);
+    }
 }
 
 /// Tells copies of one decoded range apart. A valid yEnc CRC does not: each posting
@@ -87,6 +107,8 @@ pub(super) async fn position(
             offset: b.offset,
             len: b.data.len() as u64,
             digest: Some(digest(&b.data)),
+            file_size: b.file_size,
+            total: b.total,
         }))
 }
 
