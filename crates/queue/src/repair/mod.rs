@@ -1827,6 +1827,10 @@ async fn observe(
                         }
                         length_checked = true;
                     }
+                    // A later posted size can contradict a length inferred from the prefix.
+                    if identity.disproved_by(body.file_size) {
+                        return Ok(Observed::Other);
+                    }
                     if !reorder
                         && (body.part.is_some_and(|part| part as usize != i + 1)
                             || body

@@ -7,6 +7,8 @@ pub(super) struct Identity<'a> {
     sources: &'a [File],
     size: usize,
     length: Option<u64>,
+    /// `length` came from the source a unique prefix match proved, not from a posted size.
+    inferred_length: bool,
     observed_end: u64,
     prefix: Vec<u8>,
     prefix_done: bool,
@@ -21,6 +23,15 @@ pub(super) struct Identity<'a> {
 impl<'a> Identity<'a> {
     pub fn proven(&self) -> Option<usize> {
         self.proven
+    }
+
+    /// Whether a posted `file_size` disproves a source proven only by its prefix.
+    ///
+    /// A prefix proof without a posted size is unique among sources of at least
+    /// [`PREFIX`] bytes, so no other source of a contradicting size can share it: the
+    /// posting belongs to no protected source.
+    pub fn disproved_by(&self, file_size: u64) -> bool {
+        self.inferred_length && file_size != 0 && self.length != Some(file_size)
     }
 
     /// Whether observed bytes are checked against slice checksums, which needs a slice buffer.
@@ -47,6 +58,7 @@ impl<'a> Identity<'a> {
             sources,
             size,
             length: None,
+            inferred_length: false,
             observed_end: 0,
             prefix: Vec::new(),
             prefix_done: false,
@@ -113,7 +125,10 @@ impl<'a> Identity<'a> {
             }
             if !multiple && let Some(i) = matched {
                 self.proven = Some(i);
-                self.length.get_or_insert(self.sources[i].length);
+                if self.length.is_none() {
+                    self.length = Some(self.sources[i].length);
+                    self.inferred_length = true;
+                }
                 self.prefix_done = true;
             } else if self.length.is_some() {
                 self.prefix_done = true;
@@ -407,6 +422,45 @@ mod tests {
             .feed(&body(b"0123456789abcdef"), b)
             .expect("valid bytes of an unchecked length are not slice evidence");
         assert!(matches!(identity.finish(None, b), Ok(None)));
+    }
+
+    #[test]
+    fn later_posted_size_disproves_a_prefix_inferred_length() {
+        let prefix: Vec<u8> = (0..PREFIX)
+            .map(|i| u8::try_from(i % 251).expect("mod 251 fits in u8"))
+            .collect();
+        let source = |length: u64, hash_16k: [u8; 16]| File {
+            id: [0; 16],
+            hash: [0; 16],
+            hash_16k,
+            length,
+            name: String::new(),
+            slices: Vec::new(),
+        };
+        // Same prefix as the posting at 32768 bytes; a different prefix at 49152 bytes.
+        let sources = [source(32_768, hash_16k(&prefix)), source(49_152, [9; 16])];
+        let first = |file_size: u64| Body {
+            announced: PREFIX as u64,
+            data: prefix.clone().into(),
+            offset: 0,
+            file_size,
+            part: Some(1),
+            total: Some(3),
+        };
+
+        let b = &mut budget();
+        let mut identity = Identity::new(&sources, 4096, b).unwrap();
+        identity.feed(&first(0), b).unwrap();
+        assert_eq!(identity.proven(), Some(0));
+        assert!(identity.disproved_by(49_152));
+        assert!(!identity.disproved_by(32_768));
+        assert!(!identity.disproved_by(0));
+
+        // A posted size that settled the length is never contradicted by inference.
+        let mut identity = Identity::new(&sources, 4096, b).unwrap();
+        identity.feed(&first(32_768), b).unwrap();
+        assert_eq!(identity.proven(), Some(0));
+        assert!(!identity.disproved_by(49_152));
     }
 
     #[test]
