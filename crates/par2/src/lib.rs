@@ -10,7 +10,6 @@ use std::ops::Range;
 use md5::{Digest, Md5};
 
 mod archive;
-mod field;
 mod plan;
 mod repair;
 mod verify;
