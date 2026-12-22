@@ -18,6 +18,10 @@ pub(super) struct Identity<'a> {
     next: u64,
     start: u64,
     checks: Vec<(usize, Slice)>,
+    /// The short last slice of a posting without a size: where it ends, its index and its
+    /// checksum. It counts only for a source of exactly that length, and only while no
+    /// observed byte lies past it.
+    tail: Option<(u64, usize, Slice)>,
     /// Some of `checks` were collected while no posted size had settled the length. An
     /// overflow is then nonfatal, even after a posted size arrives, so this posting cannot
     /// stop the resolution.
@@ -72,6 +76,7 @@ impl<'a> Identity<'a> {
             next: 0,
             start: 0,
             checks,
+            tail: None,
             unsettled: false,
         })
     }
@@ -198,9 +203,7 @@ impl<'a> Identity<'a> {
                 usize::try_from((length - self.start).min(size))
                     .expect("slice bounded by usize size")
             } else {
-                // Without a known file length, only full aligned slices within the
-                // longest checksummed source can be hashed safely.
-                if self.start.saturating_add(size) > max_len {
+                if self.start >= max_len {
                     self.slice.clear();
                     break;
                 }
@@ -215,7 +218,12 @@ impl<'a> Identity<'a> {
             offset += n as u64;
             bytes = &bytes[n..];
             self.next = offset;
-            if self.slice.len() == want {
+            if self.slice.len() < want {
+                self.short_tail(body, budget)?;
+            } else if self.length.is_none() && self.start.saturating_add(size) > max_len {
+                // No checksummed source has a full slice here.
+                self.slice.clear();
+            } else {
                 let checksum = Slice::checksum(size, &self.slice).expect("buffer fits slice size");
                 let index =
                     usize::try_from(self.start / size).map_err(|_| Error::Limit("slice index"))?;
@@ -249,6 +257,30 @@ impl<'a> Identity<'a> {
         Ok(())
     }
 
+    /// Keep the short last slice of a posting whose length is unknown. Only the article that
+    /// its header numbers as the last one ends the file, and a source must end there too.
+    fn short_tail(&mut self, body: &Body, budget: &mut Budget) -> Result<(), Error> {
+        let end = self.next;
+        if self.length.is_some()
+            || end != self.observed_end
+            || body.part.is_none()
+            || body.part != body.total
+        {
+            return Ok(());
+        }
+        let size = self.size as u64;
+        let index = usize::try_from(self.start / size).map_err(|_| Error::Limit("slice index"))?;
+        for source in self.sources {
+            budget.comparison()?;
+            if source.length == end && source.slices.len() > index {
+                let checksum = Slice::checksum(size, &self.slice).expect("buffer fits slice size");
+                self.tail = Some((end, index, checksum));
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// `stored`: the source an exact stored proof names; it settles a tie it is part of.
     /// A slice only one candidate matches disproves the others.
     pub fn finish(
@@ -276,6 +308,16 @@ impl<'a> Identity<'a> {
                 }
             }
         }
+        let sources = self.sources;
+        let tail = self.tail.filter(|&(end, ..)| end == self.observed_end);
+        let holds_tail = |i: usize| {
+            tail.is_some_and(|(end, index, checksum)| {
+                sources[i].length == end && sources[i].slices.get(index) == Some(&checksum)
+            })
+        };
+        for (i, matched) in self.matched.iter_mut().enumerate() {
+            *matched |= holds_tail(i);
+        }
         let candidates: Vec<usize> = (0..self.matched.len())
             .filter(|&i| {
                 self.matched[i]
@@ -288,12 +330,16 @@ impl<'a> Identity<'a> {
         if self.proven.is_none() && candidates.len() > 1 {
             let mut distinct = None;
             let mut contested = false;
-            for &(index, checksum) in &self.checks {
+            for check in self.checks.iter().map(Some).chain([None]) {
                 let mut only = None;
                 let mut count = 0;
                 for &i in &candidates {
                     budget.comparison()?;
-                    if self.sources[i].slices.get(index) == Some(&checksum) {
+                    // `None` stands for the short last slice.
+                    if check.map_or_else(
+                        || holds_tail(i),
+                        |(index, checksum)| sources[i].slices.get(*index) == Some(checksum),
+                    ) {
                         only = Some(i);
                         count += 1;
                     }
@@ -323,6 +369,9 @@ impl<'a> Identity<'a> {
                 if self.sources[source].slices.get(index) == Some(&checksum) {
                     checked[index] = true;
                 }
+            }
+            if let Some((_, index, _)) = tail.filter(|_| holds_tail(source)) {
+                checked[index] = true;
             }
             (source, checked)
         }))
@@ -846,5 +895,65 @@ mod tests {
             .unwrap()
             .expect("larger source matched via slice");
         assert_eq!(matched, 1);
+    }
+
+    #[test]
+    fn a_short_last_slice_without_a_posted_size_identifies_its_source() {
+        let data: Vec<u8> = (0..40_000u32)
+            .map(|i| u8::try_from(i % 251).expect("mod 251 fits in u8"))
+            .collect();
+        let source = |length: usize| File {
+            id: [0; 16],
+            hash: [0; 16],
+            hash_16k: hash_16k(&data[..PREFIX]),
+            length: length as u64,
+            name: String::new(),
+            slices: data[..length]
+                .chunks(4096)
+                .map(|chunk| Slice::checksum(4096, chunk).expect("chunk fits slice"))
+                .collect(),
+        };
+        let body = |range: std::ops::Range<usize>, part, total| Body {
+            announced: 0,
+            data: data[range.clone()].to_vec().into(),
+            offset: range.start as u64,
+            file_size: 0,
+            part: Some(part),
+            total: Some(total),
+        };
+        let finish = |sources: &[File], bodies: &[Body]| {
+            let b = &mut budget();
+            let mut identity = Identity::new(sources, 4096, b).unwrap();
+            for body in bodies {
+                identity.feed(body, b).unwrap();
+            }
+            identity.finish(None, b).unwrap()
+        };
+        let tail = Some((0, vec![false, false, false, false, true]));
+
+        // Part 1 is missing and part 2 holds only the source's short last slice.
+        let one = [source(20_000)];
+        assert_eq!(finish(&one, &[body(16_384..20_000, 2, 2)]), tail);
+        // The slice can also span the last two articles.
+        let spanning = [body(16_384..18_000, 2, 3), body(18_000..20_000, 3, 3)];
+        assert_eq!(finish(&one, &spanning), tail);
+        // Other bytes, or another end, are not that slice.
+        assert_eq!(finish(&one, &[body(16_384..19_999, 2, 2)]), None);
+        let mut wrong = body(16_384..20_000, 2, 2);
+        wrong.data = vec![0; 3616].into();
+        assert_eq!(finish(&one, &[wrong]), None);
+
+        // A longer source opens with the same bytes. Only the last article ends the file.
+        let nested = [source(20_000), source(40_000)];
+        assert_eq!(finish(&nested, &[body(16_384..20_000, 2, 2)]), tail);
+        assert_eq!(finish(&nested, &[body(16_384..20_000, 2, 3)]), None);
+        // A later byte disproves the shorter source even when a wrong `total=` hid it.
+        let (matched, checked) = finish(
+            &nested,
+            &[body(16_384..20_000, 2, 2), body(20_000..40_000, 3, 3)],
+        )
+        .expect("the longer source matches");
+        assert_eq!(matched, 1);
+        assert_eq!(checked, [vec![false; 4], vec![true; 6]].concat());
     }
 }
