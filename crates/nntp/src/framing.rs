@@ -121,9 +121,10 @@ enum PlacementCheck {
     Pending,
     /// Placement offset was checked and accepted (or no `Expect` was set).
     Accepted,
-    /// A later part with `=ybegin size=` but no `=ypart`. `offset` is 0 until its length is
-    /// known and [`BeginHeader::implied_offset`] can place it. A reader that expects a
-    /// position gets nothing before that.
+    /// A later part with no `=ypart`. `offset` is 0 until its length is known and
+    /// [`BeginHeader::implied_offset`] can place it, or a late range line does. A reader
+    /// that expects a position gets nothing before that. Without `=ybegin size=` only a
+    /// reader at 0 waits here, because the length can move the part nowhere else.
     Unplaced,
     /// Placement offset disagreed with `Expect`; decoded bytes are discarded.
     WrongOffset,
@@ -538,16 +539,17 @@ impl BodyFramer {
             let (used, end) = decode_incremental(buf, data, &mut body.decoder);
             body.crc = crc32(body.crc, &data[decoded..]);
             if body.check == PlacementCheck::Pending && data.len() > decoded {
-                // A later part with a file size but no `=ypart` is placed by its length
-                // at the end, or by a late range line.
-                body.check =
-                    if body.header.file_size.is_some() && body.header.later_part().is_some() {
-                        PlacementCheck::Unplaced
-                    } else if wrong_offset {
-                        PlacementCheck::WrongOffset
-                    } else {
-                        PlacementCheck::Accepted
-                    };
+                // A later part without `=ypart` is placed by its length at the end, or by a
+                // late range line. Without a file size its length proves nothing, so a
+                // reader away from 0 is already wrong.
+                let can_settle = body.header.file_size.is_some() || !wrong_offset;
+                body.check = if can_settle && body.header.later_part().is_some() {
+                    PlacementCheck::Unplaced
+                } else if wrong_offset {
+                    PlacementCheck::WrongOffset
+                } else {
+                    PlacementCheck::Accepted
+                };
             }
             // A swapped span never exceeds `max_decoded_len`, so an overrun is caught
             // here before `TooLarge` and the body still drains to its terminator.
@@ -2201,7 +2203,8 @@ mod tests {
             let body = || ok(0, 0, payload.to_vec());
             for (tail, expect, want, withheld) in [
                 (yend.as_str(), None, body(), false),
-                (yend.as_str(), Some(Expect::at(0)), body(), false),
+                // A late range line could still move it, so a reader at 0 waits for the end.
+                (yend.as_str(), Some(Expect::at(0)), body(), true),
                 (
                     yend.as_str(),
                     Some(Expect::at(4)),
@@ -2209,7 +2212,7 @@ mod tests {
                     true,
                 ),
                 ("\r\n.\r\n", None, NO_YEND, false),
-                ("\r\n.\r\n", Some(Expect::at(0)), NO_YEND, false),
+                ("\r\n.\r\n", Some(Expect::at(0)), NO_YEND, true),
                 (
                     "\r\n.\r\n",
                     Some(Expect::at(4)),
@@ -2340,55 +2343,68 @@ mod tests {
     fn a_late_range_line_cancels_placement_by_length() {
         // Four decoded bytes, the length of an even part 2, split by the late line.
         let data: Vec<u8> = b"KLMN".iter().map(|b| b.wrapping_sub(42)).collect();
-        let at_zero = || ok(0, 10, data.clone());
         let at_four = || ok(4, 4, data.clone());
         let exact = "=ypart begin=5 end=8\r\n";
         let malformed = "=ypart begin=5 end=\r\n";
         let bare = "=ypart\r\n";
         let swapped = "=ypart begin=8 end=5\r\n";
         let then_exact = "=ypart begin=5 end=\r\n=ypart begin=5 end=8\r\n";
-        // `(late lines, reader, outcome, withheld)`.
-        let cases = [
-            // A reader at 4: the bytes before the line were posted at 0.
-            (exact, Some(Expect::at(4)), misplaced(0, 10, None), true),
-            (malformed, Some(Expect::at(4)), misplaced(0, 10, None), true),
-            (bare, Some(Expect::at(4)), misplaced(0, 10, None), true),
-            (swapped, Some(Expect::at(4)), misplaced(0, 10, None), true),
-            (
-                then_exact,
-                Some(Expect::at(4)),
-                misplaced(0, 10, None),
-                true,
-            ),
-            // A reader at 0: a valid range then moves the part away from it.
-            (exact, Some(Expect::at(0)), misplaced(4, 4, None), true),
-            (malformed, Some(Expect::at(0)), at_zero(), false),
-            (bare, Some(Expect::at(0)), at_zero(), false),
-            (swapped, Some(Expect::at(0)), at_zero(), false),
-            (
-                then_exact,
-                Some(Expect::at(0)),
-                misplaced(4, 4, None),
-                false,
-            ),
-            // No reader: a valid range places it, anything else leaves it at 0.
-            (exact, None, at_four(), false),
-            (malformed, None, at_zero(), false),
-            (bare, None, at_zero(), false),
-            (swapped, None, at_zero(), false),
-            (then_exact, None, at_four(), false),
-        ];
-        for (late, expect, want, withheld) in cases {
-            let wire = format!(
-                "222 0 <req@test>\r\n=ybegin part=2 total=3 line=128 size=10 name=a\r\n\
-                 K\r\n{late}LMN\r\n=yend size=4\r\n.\r\n"
-            );
-            let label = format!("{late:?} {expect:?}");
-            assert_eq!(
-                frame(&label, wire.as_bytes(), expect, 1024, withheld),
-                want,
-                "{label}"
-            );
+        // The length places nothing without a file size, but the late line still does.
+        for (size, posted) in [(" size=10", 10), ("", 0)] {
+            let at_zero = || ok(0, posted, data.clone());
+            // `(late lines, reader, outcome, withheld)`.
+            let cases = [
+                // A reader at 4: the bytes before the line were posted at 0.
+                (exact, Some(Expect::at(4)), misplaced(0, posted, None), true),
+                (
+                    malformed,
+                    Some(Expect::at(4)),
+                    misplaced(0, posted, None),
+                    true,
+                ),
+                (bare, Some(Expect::at(4)), misplaced(0, posted, None), true),
+                (
+                    swapped,
+                    Some(Expect::at(4)),
+                    misplaced(0, posted, None),
+                    true,
+                ),
+                (
+                    then_exact,
+                    Some(Expect::at(4)),
+                    misplaced(0, posted, None),
+                    true,
+                ),
+                // A reader at 0: a valid range then moves the part away from it.
+                (exact, Some(Expect::at(0)), misplaced(4, 4, None), true),
+                (malformed, Some(Expect::at(0)), at_zero(), false),
+                (bare, Some(Expect::at(0)), at_zero(), false),
+                (swapped, Some(Expect::at(0)), at_zero(), false),
+                (
+                    then_exact,
+                    Some(Expect::at(0)),
+                    misplaced(4, 4, None),
+                    false,
+                ),
+                // No reader: a valid range places it, anything else leaves it at 0.
+                (exact, None, at_four(), false),
+                (malformed, None, at_zero(), false),
+                (bare, None, at_zero(), false),
+                (swapped, None, at_zero(), false),
+                (then_exact, None, at_four(), false),
+            ];
+            for (late, expect, want, withheld) in cases {
+                let wire = format!(
+                    "222 0 <req@test>\r\n=ybegin part=2 total=3 line=128{size} name=a\r\n\
+                     K\r\n{late}LMN\r\n=yend size=4\r\n.\r\n"
+                );
+                let label = format!("{size:?} {late:?} {expect:?}");
+                assert_eq!(
+                    frame(&label, wire.as_bytes(), expect, 1024, withheld),
+                    want,
+                    "{label}"
+                );
+            }
         }
     }
 
