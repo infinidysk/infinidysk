@@ -893,43 +893,72 @@ impl<'a> RarAssembly<'a> {
             return false;
         }
 
+        // Unsorted: a later middle may or may not join the path, so track every packed
+        // length (with its first declared size) that some in-order subset of compatible
+        // middles reaches, and accept a closer only when one of those lengths meets it.
+        let mut reachable = BTreeSet::from([(base_len, known_size)]);
         for (s_idx, scan) in self.scans.iter().enumerate().skip(after_scan + 1) {
             if let (Some(cur), Some(other_vol)) = (cur_vol, scan.number)
                 && other_vol <= cur
             {
                 continue;
             }
+            if m.format.zip(scan.format).is_some_and(|(a, b)| a != b) {
+                continue;
+            }
             let immediate_next = cur_vol
                 .zip(scan.number)
                 .is_some_and(|(cur, other_vol)| cur.checked_add(1) == Some(other_vol));
+            let mut extended: Vec<(u64, Option<u64>)> = Vec::new();
             for (e_idx, other) in scan.entries.iter().enumerate() {
                 if !other.split_before
-                    || other.split_after
                     || other.encrypted != m.encrypted
                     || self.skip_entries.contains(&(s_idx, e_idx))
-                    || m.format.zip(scan.format).is_some_and(|(a, b)| a != b)
                     || !sizes_agree(known_size, other.size)
                     || self.owned_by_another(m, other, s_idx)
                 {
                     continue;
                 }
-                if plain_stored
-                    && other.stored
-                    && !other.encrypted
-                    && let Some(total) = known_size.or(other.size)
-                {
-                    let other_len = other.data.end.saturating_sub(other.data.start);
-                    let Some(len) = base_len.checked_add(other_len) else {
-                        continue;
-                    };
-                    if immediate_next {
-                        if len != total {
-                            continue;
-                        }
-                    } else if len > total {
-                        continue;
+                let other_len = other.data.end.saturating_sub(other.data.start);
+                let checked = plain_stored && other.stored && !other.encrypted;
+                // The next length and size along the path ending in `(len, size)`, or
+                // `None` when `other` cannot extend it.
+                let step = |&(len, size): &(u64, Option<u64>)| {
+                    if !sizes_agree(size, other.size) {
+                        return None;
                     }
+                    let size = size.or(other.size);
+                    let len = len.checked_add(other_len)?;
+                    Some((len, size, checked.then_some(size).flatten()))
+                };
+                if other.split_after {
+                    extended.extend(
+                        reachable
+                            .iter()
+                            .filter_map(step)
+                            .filter(|(len, _, total)| total.is_none_or(|total| *len <= total))
+                            .map(|(len, size, _)| (len, size)),
+                    );
+                    continue;
                 }
+                // The immediate next volume leaves no room for a middle in between.
+                let closes = |path: &(u64, Option<u64>)| {
+                    step(path).is_some_and(|(len, _, total)| total.is_none_or(|total| len == total))
+                };
+                let closed = if immediate_next {
+                    closes(&(base_len, known_size))
+                } else {
+                    reachable.iter().any(closes)
+                };
+                if closed {
+                    return true;
+                }
+            }
+            reachable.extend(extended);
+            // ponytail: past this many distinct lengths, assume a closing part exists (fail
+            // the job instead of dropping the member). Upgrade to interval merging if real
+            // sets ever hit the cap.
+            if reachable.len() > MAX_REACHABLE_LENGTHS {
                 return true;
             }
         }
@@ -1594,6 +1623,53 @@ mod tests {
         // Control: a 20-byte volume 2 middle reaches exactly 50.
         let attainable = scans_for(&[20]);
         let asm = RarAssembly::new(&job, &attainable, false, true);
+        assert!(asm.has_closing_part(&m, 1, (1, 0), &mid_1));
+    }
+
+    #[test]
+    fn has_closing_part_unsorted_requires_a_length_some_middle_path_reaches() {
+        // Unsorted, unnumbered: opener 10 + middle 10, then a 30-byte middle and a 10-byte
+        // closer. Paths reach 30 or 60, never 50, though 30 alone is under the total.
+        let m = open_member("notes.bin", Format::Rar4, Some(50), 10, None, false);
+        let mid_1 = entry("notes.bin", Some(50), 10, true, true);
+        let client = Arc::new(infinidysk_nntp::Client::new(Vec::new()));
+        let job = super::super::job(
+            &client,
+            &super::super::Rules::default(),
+            None,
+            Arc::new(super::super::Progress::default()),
+            None,
+            None,
+            false,
+        );
+        let scans_for = |mid_2_len: u64| {
+            vec![
+                scanned(
+                    Format::Rar4,
+                    None,
+                    vec![entry("notes.bin", Some(50), 10, false, true)],
+                ),
+                scanned(Format::Rar4, None, vec![mid_1.clone()]),
+                scanned(
+                    Format::Rar4,
+                    None,
+                    vec![entry("notes.bin", Some(50), mid_2_len, true, true)],
+                ),
+                scanned(
+                    Format::Rar4,
+                    None,
+                    vec![entry("notes.bin", Some(50), 10, true, false)],
+                ),
+            ]
+        };
+
+        let unattainable = scans_for(30);
+        let asm = RarAssembly::new(&job, &unattainable, false, false);
+        assert!(!asm.has_closing_part(&m, 1, (1, 0), &mid_1));
+
+        // Control: a 20-byte middle reaches exactly 50 through the closer.
+        let attainable = scans_for(20);
+        let asm = RarAssembly::new(&job, &attainable, false, false);
         assert!(asm.has_closing_part(&m, 1, (1, 0), &mid_1));
     }
 
