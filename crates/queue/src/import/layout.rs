@@ -850,16 +850,31 @@ async fn positions(
                     // A copy that fails its own slot cannot restrict the retry
                     // to it. Ask for a valid copy of a slot elsewhere first, as
                     // a surplus entry repeats it, and then measure this entry
-                    // in the run. Measuring at the slot covers both numberings.
+                    // in the run. Measuring at the slot covers both numberings,
+                    // unless the run leaves no room for it, as when a surplus
+                    // entry follows the last slice. Then ask for the slot.
                     Some((slot, Err(_))) => {
-                        let elsewhere = if slot.offset == end {
+                        let provider = p.provider;
+                        let here = slot.offset == end;
+                        let elsewhere = if here {
                             None
                         } else {
-                            super::articles::alternate(job, &ids[i], p.provider, slot).await?
+                            super::articles::alternate(job, &ids[i], provider, slot).await?
                         };
-                        match elsewhere {
-                            Some(b @ Sample::Placed(_)) => b,
-                            _ => numbered::ordered(job, &ids[i], Sample::Numbered(p), e).await?,
+                        let measured = match elsewhere {
+                            Some(b @ Sample::Placed(_)) => Ok(b),
+                            _ => numbered::ordered(job, &ids[i], Sample::Numbered(p), e).await,
+                        };
+                        match measured {
+                            Err(Error::Unresolved) if here => {
+                                match super::articles::alternate(job, &ids[i], provider, slot)
+                                    .await?
+                                {
+                                    Some(b @ Sample::Placed(_)) => b,
+                                    _ => return Err(Error::Unresolved),
+                                }
+                            }
+                            sample => sample?,
                         }
                     }
                     None => {
@@ -873,15 +888,19 @@ async fn positions(
         // measured here, placed directly or posted with its range.
         let (offset, data, f, part, total) = match sample {
             Sample::Placed(b) => {
+                // Dropping a number that fits the run changes nothing, so
+                // skip hashing the slice then.
                 let own = run(b.part, b.total) || !e.is_some_and(|e| e.measures_slice_body(&b));
                 let (part, total) = (b.part.filter(|_| own), b.total.filter(|_| own));
                 (b.offset, b.data, b.file_size, part, total)
             }
             Sample::Numbered(p) => {
                 can_crop &= p.total.is_some();
-                let own = run(Some(p.part), p.total) || !e.is_some_and(|e| e.measures_slice(&p));
+                let own = !e.is_some_and(|e| e.measures_slice(&p));
                 // A copy that is the checked slice here is placed by its
-                // checksums. Only the run numbering commits to the run order.
+                // checksums, like one placed at its slot directly, even when
+                // its number also fits the run. Only the run numbering of
+                // other bytes commits to the run order.
                 numbered |= own;
                 let (part, total) = (own.then_some(p.part), p.total.filter(|_| own));
                 (end, p.data, p.file_size, part, total)

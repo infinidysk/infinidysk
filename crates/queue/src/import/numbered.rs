@@ -55,15 +55,17 @@ pub(super) async fn check_headers(
             {
                 continue;
             }
+            // One matching boundary cannot identify the split of an uneven
+            // file. A repair can account for missing entries. The first copy's
+            // count and length only decide whether that copy is bound here:
+            // under a disputed count, other copies face the slice on their own
+            // bytes.
+            let own = f.slices.len() == n
+                || (head.len == *size
+                    && (committed || part.total.is_none_or(|t| t as usize == f.slices.len())));
+            let disputes = part.total.is_some_and(|t| t as usize != n);
             let check = set
-                .filter(|_| {
-                    // One matching boundary cannot identify the split of an
-                    // uneven file. A repair can account for missing entries.
-                    f.slices.len() == n
-                        || (head.len == *size
-                            && (committed
-                                || part.total.is_none_or(|t| t as usize == f.slices.len())))
-                })
+                .filter(|_| own || disputes)
                 .and_then(|_| Expect::at(0).source(f, usize::try_from(*size).ok()?))
                 // A complete listing of more articles than slices may number
                 // a copy of the same checked bytes along the run instead.
@@ -76,11 +78,15 @@ pub(super) async fn check_headers(
             options
                 .entry((f.length, hash))
                 .and_modify(|old| *old = None)
-                .or_insert(check);
+                .or_insert_with(|| check.map(|e| (e, own)));
         }
         // Equal article and slice counts do not establish equal widths.
         // A short first copy may still have an aligned backup.
-        let candidate = options.get(&prefix).copied().flatten();
+        let candidate = options
+            .get(&prefix)
+            .copied()
+            .flatten()
+            .and_then(|(e, own)| own.then_some(e));
         let bound = candidate.filter(|e| e.admits(0, head.len));
         let speculative =
             candidate != bound || (!options.is_empty() && !options.contains_key(&prefix));
@@ -106,6 +112,10 @@ pub(super) async fn check_headers(
             } else {
                 Expect::header()
             };
+            let options = options
+                .into_iter()
+                .map(|(k, v)| (k, v.and_then(|(e, own)| (own || disputed).then_some(e))))
+                .collect();
             match articles::search(job, id, skip, expected, options).await {
                 Ok((Some(Sample::Numbered(part)), retained)) if part.part == 1 => {
                     *head = First::numbered(part, retained);
