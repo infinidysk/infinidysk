@@ -3894,44 +3894,30 @@ async fn worker_size_case(parity_bytes: u32, verify_only: bool, queued: bool) {
     f.close().await;
 }
 
-#[tokio::test]
-async fn a_queued_repair_stops_reading_at_adjacent_unavailable_articles() {
-    use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
-    use infinidysk_testkit::{LoopbackServer, post};
+/// The release `tests/fixtures/repair.par2` protects, posted as `{prefix}-a`, `-b`, `-p`
+/// (index) and `-v` (volume) articles, and its NZB.
+fn protected_release(prefix: &str) -> ([Vec<infinidysk_testkit::Article>; 4], String) {
+    use infinidysk_testkit::post;
     use std::fmt::Write as _;
-    use std::time::Duration;
-    use tokio::sync::watch;
 
-    let f = Fixture::new().await;
-    let mut data = (0..100_000)
-        .map(|i: usize| ((i * 31 + i / 251) % 256).to_le_bytes()[0])
-        .collect::<Vec<_>>();
-    data[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
-    let b_data = (0..8192)
-        .map(|i: usize| ((i * 31 + i / 251) % 256).to_le_bytes()[0])
-        .collect::<Vec<_>>();
-    let a = post("stop-a", "a.bin", &data, 7000);
-    let b = post("stop-b", "b.bin", &b_data, 3000);
-    let index = post(
-        "stop-p",
-        "proof.par2",
-        include_bytes!("../../tests/fixtures/repair.par2"),
-        7000,
-    );
-    let volume = post(
-        "stop-v",
-        "proof.vol0+3.par2",
-        include_bytes!("../../tests/fixtures/repair.vol0+3.par2"),
-        7000,
-    );
+    let index = include_bytes!("../../tests/fixtures/repair.par2");
+    let volume = include_bytes!("../../tests/fixtures/repair.vol0+3.par2");
+    let files = [
+        ("a.mkv", "a", "a.bin", posted(100_000), 7000),
+        ("b.bin", "b", "b.bin", posted(8192), 3000),
+        ("proof.par2", "p", "proof.par2", index.to_vec(), 7000),
+        (
+            "proof.vol0+3.par2",
+            "v",
+            "proof.vol0+3.par2",
+            volume.to_vec(),
+            7000,
+        ),
+    ];
     let mut xml = "<nzb>".to_owned();
-    for (name, articles) in [
-        ("a.mkv", &a),
-        ("b.bin", &b),
-        ("proof.par2", &index),
-        ("proof.vol0+3.par2", &volume),
-    ] {
-        write!(xml, "<file subject=\"{name}\"><segments>").unwrap();
+    let articles = files.map(|(subject, id, name, data, article_size)| {
+        let articles = post(&format!("{prefix}-{id}"), name, &data, article_size);
+        write!(xml, "<file subject=\"{subject}\"><segments>").unwrap();
         // Declared sizes order the early stop's probes, as a real NZB's would.
         for (i, article) in articles.iter().enumerate() {
             write!(
@@ -3944,8 +3930,81 @@ async fn a_queued_repair_stops_reading_at_adjacent_unavailable_articles() {
             .unwrap();
         }
         xml.push_str("</segments></file>");
-    }
+        articles
+    });
     xml.push_str("</nzb>");
+    (articles, xml)
+}
+
+/// A client with one connection that has one request in flight.
+fn serial_client(
+    server: &infinidysk_testkit::LoopbackServer,
+    timeout: Duration,
+    downloads: Arc<infinidysk_nntp::Downloads>,
+) -> Arc<Client> {
+    use infinidysk_nntp::{Endpoint, Pool, PoolConfig, Provider, TlsMode};
+
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        timeout,
+    )
+    .unwrap();
+    let pool = Pool::new(
+        endpoint,
+        PoolConfig {
+            max_connections: 1,
+            pipeline_depth: 1,
+            idle_timeout: timeout,
+            min_connections: 0,
+        },
+        downloads,
+    )
+    .unwrap();
+    Arc::new(Client::new([Provider {
+        pool,
+        key: String::new(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]))
+}
+
+/// What the repair worker needs over `f`'s database, with default Health settings.
+fn repair_services(
+    f: &Fixture,
+    client: &Arc<Client>,
+) -> (Arc<Repairs>, Publisher, Arc<infinidysk_health::Health>) {
+    use tokio::sync::watch;
+
+    let repairs = install(client, f.db.clone(), f.root.join("repairs"));
+    let vfs = Arc::new(
+        infinidysk_vfs::Vfs::new(
+            f.db.clone(),
+            Arc::clone(client),
+            infinidysk_stream::Budget::new(1_000_000),
+            0,
+            "/mnt",
+        )
+        .with_repair_publisher(),
+    );
+    let publisher = Publisher::new(Arc::clone(&repairs), vfs).unwrap();
+    let (_, arr) = watch::channel(vec![]);
+    let (_, settings) = watch::channel(infinidysk_health::Settings::default());
+    let health =
+        infinidysk_health::Health::new(f.db.clone(), Arc::clone(client), arr, settings).unwrap();
+    (repairs, publisher, Arc::new(health))
+}
+
+#[tokio::test]
+async fn a_queued_repair_stops_reading_at_adjacent_unavailable_articles() {
+    use infinidysk_nntp::Downloads;
+    use infinidysk_testkit::LoopbackServer;
+
+    let f = Fixture::new().await;
+    let ([a, b, index, volume], xml) = protected_release("stop");
     // Two neighbouring articles are gone. Without stored ranges, the boundary between
     // them cannot be known, so no amount of parity can place a repair.
     let unread: Vec<String> = a[5..]
@@ -3964,50 +4023,9 @@ async fn a_queued_repair_stops_reading_at_adjacent_unavailable_articles() {
     )
     .await
     .unwrap();
-    let endpoint = Endpoint::new(
-        "127.0.0.1",
-        server.addr().port(),
-        TlsMode::Plain,
-        None,
-        Duration::from_secs(3),
-    )
-    .unwrap();
     // One connection reads one article at a time, so the stop point is exact.
-    let pool = Pool::new(
-        endpoint,
-        PoolConfig {
-            max_connections: 1,
-            pipeline_depth: 1,
-            idle_timeout: Duration::from_secs(3),
-            min_connections: 0,
-        },
-        Downloads::new(4),
-    )
-    .unwrap();
-    let client = Arc::new(Client::new([Provider {
-        pool,
-        key: String::new(),
-        name: String::new(),
-        priority: 0,
-        backbone: None,
-    }]));
-    let repairs = install(&client, f.db.clone(), f.root.join("repairs"));
-    let vfs = Arc::new(
-        infinidysk_vfs::Vfs::new(
-            f.db.clone(),
-            Arc::clone(&client),
-            infinidysk_stream::Budget::new(1_000_000),
-            0,
-            "/mnt",
-        )
-        .with_repair_publisher(),
-    );
-    let publisher = Publisher::new(Arc::clone(&repairs), vfs).unwrap();
-    let (_arr_tx, arr) = watch::channel(vec![]);
-    let (_settings_tx, settings) = watch::channel(infinidysk_health::Settings::default());
-    let health = Arc::new(
-        infinidysk_health::Health::new(f.db.clone(), Arc::clone(&client), arr, settings).unwrap(),
-    );
+    let client = serial_client(&server, Duration::from_secs(3), Downloads::new(4));
+    let (repairs, publisher, health) = repair_services(&f, &client);
     let queue = infinidysk_queue::Queue::new(f.db.clone(), Arc::clone(&client));
     queue.enable_par2();
     queue.update_rules(|rules| rules.check_percent = 100);
@@ -4076,6 +4094,226 @@ async fn a_queued_repair_stops_reading_at_adjacent_unavailable_articles() {
     drop(repairs);
     drop(client);
     f.close().await;
+}
+
+/// The read an interruption catches in flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldRead {
+    Discovery,
+    Reconstruction,
+    FinalVerification,
+}
+
+#[tokio::test]
+async fn an_interrupted_repair_publishes_nothing_and_lets_the_next_job_run() {
+    for held in [
+        HeldRead::Discovery,
+        HeldRead::Reconstruction,
+        HeldRead::FinalVerification,
+    ] {
+        for deadline in [false, true] {
+            interrupt_repair(held, deadline).await;
+        }
+    }
+}
+
+/// Bounds every wait that only a defect can prolong.
+const LIVENESS: Duration = Duration::from_secs(30);
+
+/// Interrupts a running repair by its one-hour deadline or a manual cancel while the
+/// provider holds the reply to `held`.
+async fn interrupt_repair(held: HeldRead, deadline: bool) {
+    use infinidysk_nntp::Downloads;
+    use infinidysk_testkit::LoopbackServer;
+    use tokio::sync::oneshot;
+
+    let case = format!("{held:?}, deadline: {deadline}");
+    let f = Fixture::new().await;
+    let (first, first_xml) = protected_release("first");
+    let (next, next_xml) = protected_release("next");
+    let [a, b, index, volume] = &first;
+    let [missing, intact, last, index, parity] =
+        [&a[3], &a[8], &b[2], &index[0], &volume[1]].map(|article| article.message_id.clone());
+    let server = LoopbackServer::start(
+        first
+            .into_iter()
+            .chain(next)
+            .flatten()
+            .filter(|article| article.message_id != missing),
+    )
+    .await
+    .unwrap();
+    let downloads = Downloads::new(1);
+    // A reply may take a third of this timeout, so the transport outlasts the deadline.
+    let client = serial_client(&server, Duration::from_hours(6), Arc::clone(&downloads));
+    let (repairs, publisher, health) = repair_services(&f, &client);
+    let queue = infinidysk_queue::Queue::new(f.db.clone(), Arc::clone(&client));
+    let submit = async |file_name: &str, xml: &str| {
+        let job = infinidysk_queue::Submission {
+            file_name,
+            category: "test",
+            priority: 0,
+            post_processing: 0,
+        };
+        let owner = Owner::Queue(queue.enqueue(&job, xml.as_bytes()).await.unwrap());
+        let repair = f.db.request_par2(owner, false, 0).await.unwrap().unwrap();
+        (owner, repair)
+    };
+    let reads = |id: &str| server.body_counts().get(id).copied().unwrap_or(0);
+    let first_reads = || {
+        let mut reads = server.body_counts();
+        reads.retain(|id, _| id.starts_with("first-"));
+        reads
+    };
+    let reached = async |arrival: oneshot::Receiver<()>| {
+        tokio::time::timeout(LIVENESS, arrival)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the repair never sent the held read"))
+            .unwrap();
+    };
+    // Only the jump itself is paused, so no liveness timeout spans it.
+    let advance = async |by: Duration| {
+        tokio::time::pause();
+        tokio::time::advance(by).await;
+        tokio::time::resume();
+    };
+    let mut time_left = Duration::from_hours(1);
+
+    let (interrupted, repair) = submit("first.nzb", &first_xml).await;
+    let mut changes = f.db.subscribe();
+    let discovery = held == HeldRead::Discovery;
+    let (arrival, mut release) = server.hold_article(if discovery { &index } else { &parity });
+    let stop = tokio_util::sync::CancellationToken::new();
+    let worker = tokio::spawn(repairs.run(Arc::clone(&client), publisher, health, stop.clone()));
+    reached(arrival).await;
+    if discovery {
+        assert_eq!(server.body_commands(), 1, "{case}");
+    } else {
+        // Only the damage found in the sources makes the repair read past the volume's
+        // first article. Each later pass reads every intact source article once, `b.bin`
+        // last: one pass feeds the solver, the next verifies the rebuilt files.
+        assert!(reads(&missing) > 0, "{case}");
+        let (scanned, scanned_last) = (reads(&intact), reads(&last));
+        if deadline && held == HeldRead::Reconstruction {
+            // A single one-hour jump would also pass with a shorter deadline. The next
+            // read proves that the repair still runs after 59 minutes.
+            let spent = Duration::from_mins(59);
+            advance(spent).await;
+            time_left -= spent;
+        }
+        let passes = if held == HeldRead::Reconstruction {
+            1
+        } else {
+            2
+        };
+        for pass in 1..=passes {
+            // Armed before the reply in flight is released, so no read slips past.
+            let (arrival, next_release) = server.hold_article(&intact);
+            std::mem::replace(&mut release, next_release)
+                .send(())
+                .unwrap();
+            reached(arrival).await;
+            assert_eq!(
+                (reads(&intact), reads(&last)),
+                (scanned + pass, scanned_last + pass - 1),
+                "{case}"
+            );
+        }
+    }
+
+    // Queued while the lane is busy, so the interrupted job always ran first.
+    let (following, _) = submit("next.nzb", &next_xml).await;
+    let sent = first_reads();
+    let before = infinidysk_db::now_ms();
+    let jump = if deadline {
+        time_left
+    } else {
+        f.db.cancel_par2(repair, before).await.unwrap();
+        // The worker polls for a cancel every two seconds.
+        Duration::from_secs(2)
+    };
+    advance(jump).await;
+    let saved = settled(&f.db, &mut changes, interrupted).await;
+    let after = infinidysk_db::now_ms();
+    assert_eq!(
+        (saved.attempts, saved.outcome, saved.stored_bytes),
+        (1, 0, 0),
+        "{case}"
+    );
+    if deadline {
+        // Health policy §7.2: the next of three attempts waits six hours.
+        let cooldown = 6 * 3_600_000;
+        assert_eq!(
+            (saved.state, saved.reason.as_str()),
+            (4, "repair time limit reached"),
+            "{case}"
+        );
+        assert!(
+            (before + cooldown..=after + cooldown).contains(&saved.next_at),
+            "{case}: {saved:?}"
+        );
+    } else {
+        assert_eq!(
+            (saved.state, saved.reason.as_str()),
+            (6, "cancelled"),
+            "{case}"
+        );
+        assert_eq!(saved.next_at, saved.updated_at, "{case}: no retry");
+    }
+
+    // The result did not need the reply. Its permit returns only after the reply drains
+    // or the socket is discarded.
+    release.send(()).unwrap();
+    let verified = settled(&f.db, &mut changes, following).await;
+    assert_eq!(
+        (verified.state, verified.attempts, verified.verified_bytes),
+        (2, 1, 108_192),
+        "{case}: {verified:?}"
+    );
+    let kept = f.db.par2_result(interrupted, false).await.unwrap().unwrap();
+    assert_eq!(
+        (kept.state, kept.attempts, kept.next_at),
+        (saved.state, saved.attempts, saved.next_at),
+        "{case}"
+    );
+    assert_eq!(first_reads(), sent, "{case}: read after the interruption");
+    assert_eq!(f.db.repair_files(None).await.unwrap(), [], "{case}");
+    assert_eq!(downloads.available_permits(), 1, "{case}");
+    assert_eq!(
+        (client.free_permits(), client.background_free_permits()),
+        (Some(1), Some(1)),
+        "{case}"
+    );
+    assert_eq!(client.stats()[0].busy, 0, "{case}");
+
+    stop.cancel();
+    tokio::time::timeout(LIVENESS, worker)
+        .await
+        .unwrap_or_else(|_| panic!("{case}: the worker did not stop"))
+        .unwrap();
+    f.close().await;
+}
+
+/// The saved result of `owner`'s repair once the worker has let go of the job. A cancel
+/// shows its final state while the worker still runs.
+async fn settled(
+    db: &Db,
+    changes: &mut tokio::sync::broadcast::Receiver<infinidysk_db::Change>,
+    owner: Owner,
+) -> infinidysk_db::repair_jobs::Job {
+    tokio::time::timeout(LIVENESS, async {
+        loop {
+            let job = db.par2_result(owner, false).await.unwrap().unwrap();
+            if !matches!(job.state, 0 | 1) && job.started_at.is_none() {
+                return job;
+            }
+            // Subscribed before the worker started, so a result saved since the read is
+            // already waiting here. A lagged receiver only means reading again.
+            let _ = changes.recv().await;
+        }
+    })
+    .await
+    .expect("the worker saves a result")
 }
 
 #[tokio::test]
