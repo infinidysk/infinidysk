@@ -26,6 +26,11 @@ use coverage::{BucketStorage, RepairCoverage};
 pub struct Par2Job {
     id: Uuid,
     state: &'static str,
+    /// The current step of a running attempt, in English. Null when the job is not running
+    /// or its step is unknown.
+    phase: Option<&'static str>,
+    /// The saved result or deferral, in English. While the job runs, it is from an earlier
+    /// attempt, unless `refresh_pending` is set.
     reason: String,
     refresh_pending: bool,
     attempts: i32,
@@ -61,6 +66,7 @@ impl From<Job> for Par2Job {
                 6 => "cancelled",
                 _ => "failed",
             },
+            phase: None,
             reason: job.reason,
             refresh_pending: false,
             attempts: job.attempts,
@@ -91,9 +97,11 @@ const WAITING: &str = "Waiting for the FUSE mount to refresh.";
 
 // An uncertain commit also needs invalidation. Preserve its error and never
 // describe a failed attempt as a saved repair.
-pub(super) fn job_status(vfs: &Vfs, job: Job) -> Par2Job {
+pub(super) fn job_status(repairs: &super::Repairs, vfs: &Vfs, job: Job) -> Par2Job {
+    let phase = repairs.live_phase(&job);
     let nzb = job.nzb_blob;
     let mut view = Par2Job::from(job);
+    view.phase = phase;
     if !view.verify_only && nzb.is_some_and(|id| vfs.repair_refresh_pending(BlobId(id))) {
         view.refresh_pending = true;
         if matches!(view.state, "verified" | "repaired") {
@@ -103,6 +111,11 @@ pub(super) fn job_status(vfs: &Vfs, job: Job) -> Par2Job {
             } else {
                 format!("Repair saved. {WAITING} {}", view.reason)
             };
+        } else if view.reason.is_empty() {
+            view.reason.push_str(WAITING);
+        } else if view.state == "running" {
+            // The saved reason is from an earlier attempt; the refresh is current.
+            view.reason = format!("{WAITING} Previous attempt · {}", view.reason);
         } else {
             view.reason = format!("{WAITING} {}", view.reason);
         }
@@ -144,7 +157,7 @@ pub async fn get_par2_status(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Par2Status>, Fail> {
-    let mut status = par2_status(admin.queue.db(), &admin.vfs, id).await?;
+    let mut status = par2_status(&admin.repairs, &admin.vfs, id).await?;
     if let Some(coverage) = &mut status.coverage
         && coverage.bucket_only > 0
         && !coverage
@@ -163,10 +176,11 @@ pub async fn get_par2_status(
 }
 
 pub(super) async fn par2_status(
-    db: &infinidysk_db::Db,
+    repairs: &super::Repairs,
     vfs: &Vfs,
     id: Uuid,
 ) -> Result<Par2Status, Fail> {
+    let db = &repairs.db;
     let item = file(db, id).await?;
     let (owner, nzb) = (Owner::Item(item.id), item.nzb_blob);
     Ok(Par2Status {
@@ -174,8 +188,11 @@ pub(super) async fn par2_status(
         repair: db
             .par2_result(owner, false)
             .await?
-            .map(|job| job_status(vfs, job)),
-        verification: db.par2_result(owner, true).await?.map(Into::into),
+            .map(|job| job_status(repairs, vfs, job)),
+        verification: db
+            .par2_result(owner, true)
+            .await?
+            .map(|job| job_status(repairs, vfs, job)),
         refresh_pending: nzb.is_some_and(|nzb| vfs.repair_refresh_pending(nzb)),
         coverage: coverage::file_coverage(db, &item).await,
     })
@@ -384,7 +401,7 @@ pub async fn get_par2_jobs(State(admin): State<Arc<Admin>>) -> Result<Json<Par2J
             .par2_jobs_with_refresh(&admin.vfs.repair_refreshes())
             .await?
             .into_iter()
-            .map(|job| job_status(&admin.vfs, job))
+            .map(|job| job_status(&admin.repairs, &admin.vfs, job))
             .collect(),
         storage_used_bytes: admin
             .repairs

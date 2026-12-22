@@ -40,6 +40,8 @@ struct Behavior {
     stall: Option<(usize, Duration, bool)>,
     /// Connections refused at the greeting get no greeting instead of the refusal.
     hang: bool,
+    /// STAT answers 223 for every ID, also one the server does not hold.
+    stat_present: bool,
 }
 
 /// Where the server enforces its [slot limit](LoopbackServer::limit_slots), and the
@@ -405,6 +407,18 @@ impl LoopbackServer {
         let server = Self::start_with(articles, None, behavior).await?;
         server.limit_slots(max_connections, Refusal::default());
         Ok(server)
+    }
+
+    /// Answers STAT with 223 for every ID, like a provider whose index outlives its
+    /// articles. BODY still answers 430 for an ID not in `articles`.
+    pub async fn start_stat_present(
+        articles: impl IntoIterator<Item = Article>,
+    ) -> io::Result<Self> {
+        let behavior = Behavior {
+            stat_present: true,
+            ..Behavior::default()
+        };
+        Self::start_with(articles, None, behavior).await
     }
 
     /// Implicit TLS with a fresh self-signed certificate for `localhost`.
@@ -991,7 +1005,7 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                     let _ = hold.arrived.send(());
                     let _ = hold.release.await;
                 }
-                let reply = if articles.contains_key(id) {
+                let reply = if limit.behavior.stat_present || articles.contains_key(id) {
                     format!("223 0 <{id}>\r\n")
                 } else {
                     "430 no such article\r\n".to_owned()

@@ -2122,9 +2122,7 @@ async fn a_publication_settles_its_claim_even_when_the_reply_is_lost() {
                     "no second attempt"
                 );
                 // Late writes of the lost attempt.
-                db.update_par2_progress(job.claim(), "late", 0, 0, 0)
-                    .await
-                    .unwrap();
+                db.update_par2_progress(job.claim(), 0, 0, 0).await.unwrap();
                 db.finish_par2(job.claim(), 5, "late failure", 0, 0, 0, None, 0)
                     .await
                     .unwrap();

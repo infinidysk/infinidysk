@@ -9,7 +9,7 @@ import { ago, bytes, duration, num, stamp } from "./format";
 import type { MessageKey } from "./i18n";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { ConfirmButton, Failure, Loading, Status, type Tone } from "./ui";
+import { ConfirmButton, Failure, InfoTip, Loading, Status, type Tone } from "./ui";
 import {
   type Access,
   type BucketStatus,
@@ -101,6 +101,7 @@ const repairAnnouncement: Record<Par2StateName, MessageKey> = {
 const known = (state: string): state is Par2StateName => Object.hasOwn(verifyStatus, state);
 
 const english = { state: <span lang="en" /> };
+const serverReason = { reason: <span lang="en" /> };
 
 const cleanupRead = {
   previous_sqlite: "par2.cleanup_paused.read_previous_sqlite",
@@ -175,18 +176,41 @@ function JobState({ job }: { job: Schemas["Par2Job"] }) {
   );
 }
 
-/** The job's state, then the server's reason marked as English. */
+/**
+ * The live phase, then the saved reason, both the server's English. While a job runs its reason is from an earlier
+ * attempt, except when it reports a pending FUSE refresh.
+ */
+function JobDetail({ job, className }: { job: Schemas["Par2Job"]; className: string }) {
+  const running = job.state === Par2State.Running;
+  return (
+    <>
+      {running && job.phase && (
+        <span lang="en" className={className}>
+          {job.phase}
+        </span>
+      )}
+      {job.reason &&
+        (running && !job.refresh_pending ? (
+          <span className={className}>
+            <Trans i18nKey="par2.previous_attempt" values={{ reason: job.reason }} components={serverReason} />
+          </span>
+        ) : (
+          <span lang="en" className={className}>
+            {job.reason}
+          </span>
+        ))}
+    </>
+  );
+}
+
+/** The job's state, then its phase and reason. */
 function JobStatusText({ job }: { job: Schemas["Par2Job"] }) {
   return (
     <>
       <span>
         <JobState job={job} />
       </span>
-      {job.reason && (
-        <span lang="en" className="break-words">
-          {job.reason}
-        </span>
-      )}
+      <JobDetail job={job} className="min-w-0 break-words" />
     </>
   );
 }
@@ -207,17 +231,20 @@ function JobProgress({ job }: { job: Schemas["Par2Job"] }) {
         <span>
           {job.verify_only
             ? t("par2.progress.read_for_checks", { size: transferred })
-            : t("par2.progress.from_providers", { size: transferred })}
+            : t("par2.progress.decoded_from_providers", { size: transferred })}
         </span>
       )}
       {job.verify_only && job.total_articles > 0 && (
         <span>{t("par2.progress.articles_checked", { count: job.total_articles, checked: job.checked_articles })}</span>
       )}
       {!job.verify_only && job.completed_requests > 0 && (
-        <span>
-          {t("par2.progress.provider_reads", { count: job.completed_requests })} ·{" "}
-          {t("par2.progress.missing", { count: job.missing_requests })}
-        </span>
+        <>
+          <span className="flex items-center gap-1.5">
+            {t("par2.progress.read_requests", { count: job.completed_requests })}
+            <InfoTip label={t("par2.progress.read_requests_about")}>{t("par2.progress.read_requests_tip")}</InfoTip>
+          </span>
+          <span>{t("par2.progress.misses", { count: job.missing_requests })}</span>
+        </>
       )}
       {job.stored_bytes > 0 && <span>{t("par2.progress.saved", { size: bytes(job.stored_bytes) })}</span>}
       {job.verified_bytes > 0 && <span>{t("par2.progress.verified", { size: bytes(job.verified_bytes) })}</span>}
@@ -665,7 +692,7 @@ export function Par2Actions({ id, hasNzb }: { id: string; hasNzb: boolean }) {
   );
 }
 
-/** "Availability for <file>: running", then the server's reason marked as English. */
+/** "Availability for <file>: running", then the job's phase and reason. */
 function JobAnnouncement({ job }: { job: Schemas["Par2Job"] }) {
   const { t } = useTranslation();
   const file = job.file_path ?? job.id;
@@ -687,27 +714,32 @@ function JobAnnouncement({ job }: { job: Schemas["Par2Job"] }) {
   return (
     <>
       <span className="block">{text}</span>
-      {job.reason && (
-        <span lang="en" className="block">
-          {job.reason}
-        </span>
-      )}
+      <JobDetail job={job} className="block" />
     </>
   );
 }
 
-/** What an announcement compares: a job is announced when its state or reason changes. */
-const announced = (job: Schemas["Par2Job"]) => JSON.stringify([job.verify_only, job.state, job.reason ?? null]);
+/** What an announcement compares first: a job's state or reason, not its phase or counters. */
+const settled = (job: Schemas["Par2Job"]) => JSON.stringify([job.verify_only, job.state, job.reason ?? null]);
 
-/** The latest listed job whose state or reason changed, for a polite live region. */
+/**
+ * The first listed job whose state or reason changed, for a polite live region. A phase-only change is announced
+ * only when no job's state or reason changed, so a phase step never hides another job's failure.
+ */
 function useJobAnnouncement(jobs?: Schemas["Par2Job"][]) {
   const [seen, setSeen] = useState(jobs);
   const [changed, setChanged] = useState<Schemas["Par2Job"]>();
   if (jobs !== seen) {
     setSeen(jobs);
-    const before = new Map(seen?.map((job) => [job.id, announced(job)]));
-    const next = jobs?.find((job) => before.has(job.id) && before.get(job.id) !== announced(job));
-    if (next) setChanged(next);
+    const before = new Map(seen?.map((job) => [job.id, job]));
+    const pairs = (jobs ?? []).flatMap((job) => {
+      const old = before.get(job.id);
+      return old ? [{ old, job }] : [];
+    });
+    const next =
+      pairs.find(({ old, job }) => settled(old) !== settled(job)) ??
+      pairs.find(({ old, job }) => (old.phase ?? null) !== (job.phase ?? null));
+    if (next) setChanged(next.job);
   }
   return changed;
 }
@@ -826,11 +858,7 @@ export function Par2Jobs() {
                   value={job.verify_only && job.total_articles > 0 ? job.checked_articles : undefined}
                 />
               )}
-              {job.reason && (
-                <p lang="en" className="break-words text-muted-foreground">
-                  {job.reason}
-                </p>
-              )}
+              <JobDetail job={job} className="block break-words text-muted-foreground" />
               <div className="text-muted-foreground flex flex-wrap gap-x-3 gap-y-1">
                 <JobProgress job={job} />
               </div>
