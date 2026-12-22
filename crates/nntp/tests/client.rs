@@ -1902,6 +1902,17 @@ async fn exhausted_provider_does_not_mask_not_found_or_corrupt_answers() {
         client.migration_body(missing_id).await,
         Err(Error::QuotaExhausted)
     );
+    // Neither can a repair, while other provider-only reads keep the plain answer.
+    std::assert_matches!(
+        client.repair_body(missing_id, None, None, None).await,
+        Err(Error::PartialQuota(answer)) if matches!(*answer, Error::NotFound)
+    );
+    std::assert_matches!(
+        client
+            .provider_body_within(missing_id, Workload::Health, None, None)
+            .await,
+        Err(Error::NotFound)
+    );
     assert_eq!(empty.body_commands(), 1);
     assert_eq!(full.body_commands(), 0);
 
@@ -1934,7 +1945,11 @@ async fn exhausted_provider_does_not_mask_not_found_or_corrupt_answers() {
         client.migration_body(missing_id).await,
         Err(Error::QuotaExhausted)
     );
-    assert_eq!(corrupt.body_commands(), 2);
+    std::assert_matches!(
+        client.repair_body(missing_id, None, None, None).await,
+        Err(Error::PartialQuota(answer)) if matches!(*answer, Error::CrcMismatch { .. })
+    );
+    assert_eq!(corrupt.body_commands(), 3);
     assert_eq!(full.body_commands(), 0);
 
     // 3. Multiple exhausted providers with no healthy provider return QuotaExhausted.

@@ -236,6 +236,9 @@ struct HeldReply {
 
 type Holds = Arc<Mutex<HashMap<String, HeldReply>>>;
 
+/// Per message-id: the one-based BODY command from which the article is gone.
+type Losses = Arc<Mutex<HashMap<String, usize>>>;
+
 #[derive(Clone)]
 struct Acceptor {
     articles: Arc<HashMap<String, Vec<u8>>>,
@@ -254,6 +257,7 @@ struct Acceptor {
     login_reply: LoginReply,
     stalls: Stalls,
     holds: Holds,
+    losses: Losses,
     hang_up: Arc<watch::Sender<()>>,
     sessions: Arc<Sessions>,
 }
@@ -283,6 +287,7 @@ impl Acceptor {
                     login_reply: Arc::clone(&self.login_reply),
                     stalls: Arc::clone(&self.stalls),
                     holds: Arc::clone(&self.holds),
+                    losses: Arc::clone(&self.losses),
                     hang_up: self.hang_up.subscribe(),
                     sessions: Arc::clone(&self.sessions),
                     slot,
@@ -455,6 +460,7 @@ impl LoopbackServer {
             login_reply: Arc::default(),
             stalls: Arc::default(),
             holds: Arc::default(),
+            losses: Arc::default(),
             hang_up: Arc::new(watch::Sender::new(())),
             sessions: Arc::default(),
         };
@@ -694,6 +700,12 @@ impl LoopbackServer {
             .insert(message_id.to_owned(), (times, delay, 0));
     }
 
+    /// Answers 430 to the `nth` (one-based, per id) BODY for `message_id` and every later
+    /// one, like a provider that drops the article between two reads. STAT is unaffected.
+    pub fn lose_article(&self, message_id: &str, nth: usize) {
+        lock(&self.acceptor.losses).insert(message_id.to_owned(), nth);
+    }
+
     /// BODY replies for `message_id` stalled so far by [`stall_article`](Self::stall_article).
     #[must_use]
     pub fn stalled(&self, message_id: &str) -> usize {
@@ -750,6 +762,7 @@ struct Limit {
     login_reply: LoginReply,
     stalls: Stalls,
     holds: Holds,
+    losses: Losses,
     hang_up: watch::Receiver<()>,
     sessions: Arc<Sessions>,
     // Drop this count before another login can take the slot.
@@ -901,21 +914,25 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                 }
                 delay(impairment.response_delay).await;
                 let id = arg.trim().trim_start_matches('<').trim_end_matches('>');
-                let payload_bytes = {
+                let (payload_bytes, received) = {
                     let mut counts = limit
                         .body_counts
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
                     let count = counts.entry(id.to_owned()).or_default();
                     *count += 1;
-                    let duplicate = *count > 1;
+                    let received = *count;
                     drop(counts);
-                    if duplicate {
+                    let bytes = if received > 1 {
                         &limit.duplicate_bytes
                     } else {
                         &limit.primary_bytes
-                    }
+                    };
+                    (bytes, received)
                 };
+                let lost = lock(&limit.losses)
+                    .get(id)
+                    .is_some_and(|&nth| received >= nth);
                 let hold = limit.take_hold(id, false);
                 let (hold, mut later_hold) = match hold {
                     Some(hold) if hold.at != HoldAt::Reply => (None, Some(hold)),
@@ -939,7 +956,7 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                 if let Some(duration) = held {
                     delay(duration).await;
                 }
-                if let Some(wire) = articles.get(id) {
+                if let Some(wire) = articles.get(id).filter(|_| !lost) {
                     write
                         .write_all(format!("222 0 <{id}> body follows\r\n").as_bytes())
                         .await?;

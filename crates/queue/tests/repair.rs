@@ -2,11 +2,11 @@ use std::fmt::Write as _;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode, Usage};
 use infinidysk_par2::Reader;
 use infinidysk_queue::{
     nzb,
-    repair::{Damage, Error, Limits, Phase, PhaseProgress, resolve},
+    repair::{Damage, Error, Limits, Loss, Pass, Phase, PhaseProgress, resolve},
 };
 use infinidysk_testkit::{Article, LoopbackServer, post};
 use tokio_util::sync::CancellationToken;
@@ -105,33 +105,45 @@ fn client(server: &LoopbackServer) -> Arc<Client> {
 }
 
 fn two_providers(first: &LoopbackServer, second: &LoopbackServer) -> Arc<Client> {
-    let pool = |server: &LoopbackServer| {
-        Pool::new(
-            Endpoint::new(
-                "127.0.0.1",
-                server.addr().port(),
-                TlsMode::Plain,
-                None,
-                Duration::from_secs(3),
-            )
-            .expect("loopback endpoint"),
-            PoolConfig {
-                max_connections: 4,
-                pipeline_depth: 4,
-                idle_timeout: Duration::from_secs(3),
-                min_connections: 0,
-            },
-            Downloads::new(32),
-        )
-        .expect("loopback pool")
+    tiers([endpoint(first), endpoint(second)], None)
+}
+
+fn endpoint(server: &LoopbackServer) -> Endpoint {
+    Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(3),
+    )
+    .expect("loopback endpoint")
+}
+
+/// A provider that may hold any article, but whose spent quota forbids asking.
+fn over_quota(server: &LoopbackServer) -> Endpoint {
+    let spent = Usage::default();
+    spent.set_cap(Some(1));
+    spent.set_used(1);
+    endpoint(server).with_usage(Arc::new(spent))
+}
+
+/// One provider per priority level, all on `backbone`.
+fn tiers(endpoints: impl IntoIterator<Item = Endpoint>, backbone: Option<&str>) -> Arc<Client> {
+    let config = || PoolConfig {
+        max_connections: 4,
+        pipeline_depth: 4,
+        idle_timeout: Duration::from_secs(3),
+        min_connections: 0,
     };
-    Arc::new(Client::new([0, 1].map(|priority| Provider {
-        pool: pool(if priority == 0 { first } else { second }),
-        key: format!("p{priority}"),
-        name: String::new(),
-        priority,
-        backbone: None,
-    })))
+    Arc::new(Client::new(endpoints.into_iter().zip(0..).map(
+        |(endpoint, priority)| Provider {
+            pool: Pool::new(endpoint, config(), Downloads::new(32)).expect("loopback pool"),
+            key: format!("p{priority}"),
+            name: String::new(),
+            priority,
+            backbone: backbone.map(str::to_owned),
+        },
+    )))
 }
 
 fn limits() -> Limits {
@@ -3787,6 +3799,265 @@ async fn concurrent_reads_stop_after_the_proving_batch() {
     })
     .await
     .expect("every download permit returns");
+}
+
+// An article can expire between two passes of one repair. Slice 5 of file 0 is rebuilt.
+// Article 40 lies in slice 10, whose checksum matched during resolution. Reconstruction
+// sends its second BODY and final verification its third.
+
+/// Room for a full batch of concurrent reads; `early_limits` admits one at a time.
+fn wide_limits() -> Limits {
+    Limits {
+        memory_bytes: 1_000_000_000,
+        decoded_bytes: 10_000_000_000,
+        ..early_limits()
+    }
+}
+
+/// The release without article 21 of file 0, losing `article` of it from its `nth` BODY.
+async fn losing(release: &Release, article: usize, nth: usize) -> LoopbackServer {
+    let server = LoopbackServer::start(release.serve(&[(0, 21)]))
+        .await
+        .expect("loopback server");
+    server.lose_article(release.id(0, article), nth);
+    server
+}
+
+/// The run ended with the loss of article 40 of file 0 in `pass`.
+fn assert_lost(release: &Release, run: &Run, pass: Pass) {
+    let reader = release.reader();
+    let set = reader.repair_set(reader.sets()[0]).expect("complete set");
+    let source = set
+        .sources()
+        .iter()
+        .find(|source| source.file.name == "part1.bin")
+        .expect("file 0 is protected");
+    let start = 40 * EARLY_ARTICLE as u64;
+    let expected = Loss {
+        pass,
+        set: set.id(),
+        file: source.file.id,
+        range: start..start + EARLY_ARTICLE as u64,
+    };
+    match &run.result {
+        Err(Error::Lost(loss)) => assert_eq!(*loss, expected),
+        result => panic!("{pass:?}: {:?}", result.as_ref().err()),
+    }
+}
+
+/// The release with article 21 of file 0 left out of the NZB, so slice 5 needs rebuilding
+/// although no provider misses anything.
+fn unlisted(release: &Release) -> nzb::Nzb {
+    let mut nzb = release.nzb();
+    nzb.files[0].segments.retain(|segment| segment.number != 22);
+    nzb.files[0].gap = true;
+    nzb
+}
+
+async fn rebuild(
+    release: &Release,
+    client: &Arc<Client>,
+    server: &LoopbackServer,
+    nzb: nzb::Nzb,
+    limits: Limits,
+) -> Run {
+    let context = infinidysk_queue::repair::Context::default();
+    run_case(
+        client,
+        server,
+        nzb,
+        release.reader(),
+        limits,
+        false,
+        context,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_article_lost_between_passes_names_the_pass_and_its_place() {
+    let release = Release::new();
+    for (limits, ahead) in [(early_limits(), 0), (wide_limits(), 1)] {
+        for (nth, pass) in [(2, Pass::Reconstruction), (3, Pass::Verification)] {
+            let server = losing(&release, 40, nth).await;
+            let run = rebuild(&release, &client(&server), &server, release.nzb(), limits).await;
+            assert_lost(&release, &run, pass);
+            let counts = server.body_counts();
+            assert_eq!(counts[release.id(0, 40)], nth);
+            assert_eq!(
+                counts[release.id(0, 41)],
+                nth - 1 + ahead,
+                "only a batched read has asked for the next article too"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_loss_read_ahead_but_never_needed_does_not_stop_the_repair() {
+    let release = Release::new();
+    // In the slice being rebuilt: batches read it, no later pass uses it.
+    let server = losing(&release, 22, 2).await;
+    let nntp = client(&server);
+    let run = rebuild(&release, &nntp, &server, release.nzb(), wide_limits()).await;
+    assert_repaired(&release, &run, 4);
+    assert_eq!(
+        server.body_counts()[release.id(0, 22)],
+        2,
+        "reconstruction read the lost article ahead"
+    );
+}
+
+#[tokio::test]
+async fn a_late_miss_beside_a_spent_quota_is_a_loss_only_on_the_same_backbone() {
+    let release = Release::new();
+    for (limits, ahead) in [(early_limits(), 0), (wide_limits(), 1)] {
+        for (nth, pass) in [(2, Pass::Reconstruction), (3, Pass::Verification)] {
+            for backbone in [None, Some("shared")] {
+                let server = losing(&release, 40, nth).await;
+                let nntp = tiers([over_quota(&server), endpoint(&server)], backbone);
+                let run = rebuild(&release, &nntp, &server, unlisted(&release), limits).await;
+                // On one backbone the 430 answers for the provider skipped before it.
+                if backbone.is_some() {
+                    assert_lost(&release, &run, pass);
+                } else {
+                    assert!(
+                        matches!(
+                            &run.result,
+                            Err(Error::Source(infinidysk_nntp::Error::PartialQuota(answer)))
+                                if matches!(**answer, infinidysk_nntp::Error::NotFound)
+                        ),
+                        "{pass:?}: {:?}",
+                        run.result.err()
+                    );
+                }
+                assert_eq!(
+                    run.requests,
+                    (run.bodies as u64, u64::from(backbone.is_some())),
+                    "only a covered miss counts as missing"
+                );
+                let counts = server.body_counts();
+                assert_eq!(counts[release.id(0, 40)], nth);
+                assert_eq!(counts[release.id(0, 41)], nth - 1 + ahead);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn another_providers_answer_decides_whether_an_article_is_lost() {
+    let release = Release::new();
+    let run_with = async |second: &LoopbackServer, quota: bool| {
+        let first = losing(&release, 40, 2).await;
+        let skipped = quota.then(|| over_quota(&first));
+        let answering = [endpoint(&first), endpoint(second)];
+        let nntp = tiers(answering.into_iter().chain(skipped), None);
+        let nzb = unlisted(&release);
+        let run = rebuild(&release, &nntp, &first, nzb, early_limits()).await;
+        assert_eq!(run.requests.1, 0, "no definitive miss is counted");
+        run.result
+    };
+
+    // A good copy still completes the repair.
+    let good = release.posted[0][40].clone();
+    let second = LoopbackServer::start([good.clone()]).await.unwrap();
+    let execution = run_with(&second, false)
+        .await
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    assert_eq!(second.body_commands(), 2, "one for each late pass");
+    assert_eq!(execution.patches.len(), 4);
+
+    let mut corrupt = good.clone();
+    corrupt.wire = b"invalid body\r\n.\r\n".to_vec();
+    let mut misplaced = release.posted[0][41].clone();
+    misplaced.message_id = good.message_id;
+    // A provider over its quota may hold the good copy, so this one settles nothing.
+    let second = LoopbackServer::start([corrupt.clone()]).await.unwrap();
+    let result = run_with(&second, true).await;
+    assert!(
+        matches!(
+            &result,
+            Err(Error::Source(infinidysk_nntp::Error::PartialQuota(answer)))
+                if answer.is_bad_copy()
+        ),
+        "{:?}",
+        result.err()
+    );
+    for (copy, expected) in [
+        (corrupt, "an article read earlier is now corrupt"),
+        (misplaced, "article layout changed"),
+    ] {
+        let second = LoopbackServer::start([copy]).await.unwrap();
+        let result = run_with(&second, false).await;
+        assert!(
+            matches!(result, Err(Error::Changed(reason)) if reason == expected),
+            "{expected}: {:?}",
+            result.err()
+        );
+    }
+
+    let down = LoopbackServer::start_limited([], 0).await.unwrap();
+    let result = run_with(&down, false).await;
+    assert!(
+        matches!(
+            &result,
+            Err(Error::Source(error)) if !matches!(error, infinidysk_nntp::Error::NotFound)
+        ),
+        "{:?}",
+        result.err()
+    );
+}
+
+#[tokio::test]
+async fn a_local_replacement_gone_before_verification_is_not_a_lost_article() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let release = Release::new();
+    let server = LoopbackServer::start(release.serve(&[(0, 21)]))
+        .await
+        .unwrap();
+    let client = client(&server);
+    let start = 21 * EARLY_ARTICLE;
+    let part = release.set.files[0][start..start + EARLY_ARTICLE].to_vec();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&reads);
+    client.set_repairs(Box::new(move |key| {
+        let infinidysk_nntp::RepairKey::Omitted(_) = key else {
+            return None;
+        };
+        // The slice pass finds the replacement; final verification does not.
+        let body = (seen.fetch_add(1, Ordering::SeqCst) == 0).then(|| infinidysk_nntp::Body {
+            announced: EARLY_ARTICLE as u64,
+            data: part.clone().into(),
+            offset: start as u64,
+            file_size: EARLY_FILE_BYTES,
+            part: Some(22),
+            total: Some(64),
+        });
+        Some(Box::pin(async move { Ok(body) }))
+    }));
+    let run = run_case(
+        &client,
+        &server,
+        unlisted(&release),
+        release.reader(),
+        early_limits(),
+        false,
+        infinidysk_queue::repair::Context {
+            source: Some((infinidysk_core::BlobId::new(), 1)),
+            ..infinidysk_queue::repair::Context::default()
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            run.result,
+            Err(Error::Changed("a local replacement read earlier is gone"))
+        ),
+        "{:?}",
+        run.result.err()
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
 }
 
 // Kept PAR2 data (#2236): stored indexes and recovery rows outlive the provider's parity.
