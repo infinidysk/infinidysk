@@ -1417,3 +1417,28 @@ async fn a_posting_without_a_size_takes_no_name_from_ambiguous_omissions() {
         assert_eq!(output.path, [expected]);
     }
 }
+
+/// Below 16 KiB the PAR2 prefix hash covers the whole source, so it proves an article without
+/// `size=` complete even when its `total=` claims more parts.
+#[tokio::test]
+async fn a_short_sizeless_article_with_a_higher_part_count_takes_its_par2_name() {
+    let data: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+    let mut posted = infinidysk_testkit::post("v", "clip.mkv", &data, data.len());
+    assert_eq!(posted.len(), 1);
+    let head = b"=ybegin part=1 total=2 line=128 name=clip.mkv\r\n";
+    let wire = &mut posted[0].wire;
+    let end = wire.iter().position(|&b| b == b'\n').unwrap();
+    wire.splice(..=end, head.iter().copied());
+    let index = descriptions(&data, &[("first.mkv", data.len() as u64)]);
+    let index = infinidysk_testkit::post("p", "set.par2", &index, data.len());
+    let (_server, _job, _nzb, outputs) = plan_articles(
+        vec![("clip.mkv".into(), posted), ("set.par2".into(), index)],
+        data.len(),
+        None,
+    )
+    .await;
+    let [output] = &outputs[..] else {
+        panic!("one file is posted")
+    };
+    assert_eq!(output.path, ["first.mkv"]);
+}

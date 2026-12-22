@@ -847,9 +847,9 @@ async fn plan(
                 if b.offset == 0
                     && (b.len >= HEAD as u64
                         || b.len == b.file_size
-                        || (b.file_size == 0
-                            && file.segments.len() == 1
-                            && b.total.is_none_or(|t| t <= 1)))
+                        // Below 16 KiB the hash covers the whole source, so a match
+                        // outweighs a higher posted part count.
+                        || (b.file_size == 0 && file.segments.len() == 1))
                 {
                     Some(infinidysk_par2::hash_16k(head))
                 } else {
