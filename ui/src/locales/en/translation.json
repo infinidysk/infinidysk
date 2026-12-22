@@ -2015,6 +2015,18 @@
       "source_set": "Source set / import {{id}}",
       "title": "Article checks and repairs"
     },
+    "phase_count": {
+      "input_slices_one": "{{completed, number}} of {{count, number}} intact slice used",
+      "input_slices_other": "{{completed, number}} of {{count, number}} intact slices used",
+      "posted_files_one": "{{completed, number}} of {{count, number}} posted file examined",
+      "posted_files_other": "{{completed, number}} of {{count, number}} posted files examined",
+      "recovery_rows_one": "{{completed, number}} of {{count, number}} independent recovery row selected",
+      "recovery_rows_other": "{{completed, number}} of {{count, number}} independent recovery rows selected",
+      "slices_one": "{{completed, number}} of {{count, number}} slice checked",
+      "slices_other": "{{completed, number}} of {{count, number}} slices checked",
+      "verified_files_one": "{{completed, number}} of {{count, number}} file verified",
+      "verified_files_other": "{{completed, number}} of {{count, number}} files verified"
+    },
     "previous_attempt": "Previous attempt · <reason>{{reason}}</reason>",
     "progress": {
       "articles_checked_one": "{{checked, number}} of {{count, number}} articles checked",

@@ -222,11 +222,31 @@ const watching = (job?: Schemas["Par2Job"] | null) => pending(job) || job?.refre
 /** A pending refresh outlives stale repair coverage, so the status reports it on its own too. */
 const refreshing = (status?: Schemas["Par2Status"]) => watching(status?.repair) || status?.refresh_pending === true;
 
+/** What each step of a repair counts, for its current PAR2 set. */
+const phaseCount: Record<Schemas["Par2ProgressUnit"], MessageKey> = {
+  posted_files: "par2.phase_count.posted_files",
+  slices: "par2.phase_count.slices",
+  recovery_rows: "par2.phase_count.recovery_rows",
+  input_slices: "par2.phase_count.input_slices",
+  verified_files: "par2.phase_count.verified_files",
+};
+
+/** "12 of 27 slices checked". Nothing for a step without a known count. */
+function PhaseCount({ job }: { job: Schemas["Par2Job"] }) {
+  const { t } = useTranslation();
+  const { progress } = job;
+  if (job.state !== Par2State.Running || job.verify_only || !job.phase || !progress) return null;
+  const { unit, completed, total } = progress;
+  if (!Object.hasOwn(phaseCount, unit) || !(total > 0 && completed >= 0 && completed <= total)) return null;
+  return <span className="tabular-nums">{t(phaseCount[unit], { count: total, completed })}</span>;
+}
+
 function JobProgress({ job }: { job: Schemas["Par2Job"] }) {
   const { t } = useTranslation();
   const transferred = bytes(job.transferred_bytes);
   return (
     <>
+      <PhaseCount job={job} />
       {job.transferred_bytes > 0 && (
         <span>
           {job.verify_only

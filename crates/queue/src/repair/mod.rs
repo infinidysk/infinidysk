@@ -514,6 +514,7 @@ async fn read_recovery(
 
 use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use futures_util::{StreamExt as _, stream};
@@ -548,19 +549,99 @@ pub struct Context {
     pub run: Option<Arc<infinidysk_nntp::RunBudget>>,
 }
 
-/// Completed provider read requests and definitive misses, including cached misses and repeated reads.
+/// A step of one [`execute`] call, reported when it starts. A call skips the steps it
+/// does not need and never repeats one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Matching posted files to the set's sources. A set verified here has no later step.
+    Sources,
+    /// Checking the slices that source matching did not prove.
+    Slices,
+    /// Selecting recovery rows for the missing slices.
+    Recovery,
+    /// Rebuilding the missing slices; the selected rows are enough.
+    Reconstruction,
+    /// Hashing every complete file, with rebuilt slices in place.
+    Verification,
+}
+
+/// How far one entered [`Phase`] got. It covers the current recovery set only.
+#[derive(Debug)]
+pub struct PhaseProgress {
+    phase: Phase,
+    total: usize,
+    /// Telemetry only; no other state depends on it.
+    completed: AtomicUsize,
+}
+
+impl PhaseProgress {
+    pub const fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    /// Units of this phase, fixed when it starts. Zero when there is nothing to count.
+    pub const fn total(&self) -> usize {
+        self.total
+    }
+
+    /// `Sources`: NZB files examined, whether or not they match a protected source.
+    /// `Slices`: slices checked, including those source matching proved.
+    /// `Recovery`: independent rows accepted. `Reconstruction`: intact slices the solver
+    /// took. `Verification`: protected files whose complete hash matched.
+    pub fn completed(&self) -> usize {
+        self.completed.load(Ordering::Relaxed)
+    }
+}
+
+/// Publishes the finished units of an observed phase.
+fn complete(step: Option<&PhaseProgress>, completed: usize) {
+    if let Some(step) = step {
+        step.completed.store(completed, Ordering::Relaxed);
+    }
+}
+
+/// Live progress of the calls that share one [`Context`].
 #[derive(Default)]
-pub struct Progress(Mutex<(u64, u64)>);
+pub struct Progress {
+    /// Completed provider read requests and definitive misses, including cached misses
+    /// and repeated reads.
+    requests: Mutex<(u64, u64)>,
+    observer: Option<Box<dyn Fn(Arc<PhaseProgress>) + Send + Sync>>,
+}
 
 impl Progress {
+    /// Calls `observer` once as each [`Phase`] starts, with nothing completed yet; the
+    /// handle follows the phase from there. It runs on the executor's thread, so it must
+    /// return quickly.
+    pub fn with_observer(observer: impl Fn(Arc<PhaseProgress>) + Send + Sync + 'static) -> Self {
+        Self {
+            observer: Some(Box::new(observer)),
+            ..Self::default()
+        }
+    }
+
+    /// Completed provider read requests and definitive misses, including cached misses
+    /// and repeated reads.
     pub fn requests(&self) -> (u64, u64) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        *self.requests.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn finish(&self, missing: bool) {
-        let mut counts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut counts = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
         counts.0 += 1;
         counts.1 += u64::from(missing);
+    }
+
+    /// Reports the start of `phase`. `None` when nothing observes it.
+    fn enter(progress: Option<&Self>, phase: Phase, total: usize) -> Option<Arc<PhaseProgress>> {
+        let observer = progress?.observer.as_ref()?;
+        let step = Arc::new(PhaseProgress {
+            phase,
+            total,
+            completed: AtomicUsize::new(0),
+        });
+        observer(Arc::clone(&step));
+        Some(step)
     }
 }
 
@@ -765,6 +846,7 @@ async fn resolve_budget(
     context: Context,
     cancel: &CancellationToken,
 ) -> Result<(Vec<Layout>, Budget), Error> {
+    let step = Progress::enter(context.progress.as_deref(), Phase::Sources, nzb.files.len());
     let cancel = cancel.child_token();
     let _stop = cancel.clone().drop_guard();
     let permit = tokio::select! {
@@ -806,6 +888,7 @@ async fn resolve_budget(
             metadata.as_deref(),
             early,
             &mut budget,
+            step.as_deref(),
         ))?;
         budget.refund(early_bytes);
         drop((sources, repeated));
@@ -1563,10 +1646,12 @@ async fn run(
     metadata: Option<&infinidysk_core::FileMeta>,
     mut early: Option<Early<'_>>,
     budget: &mut Budget,
+    step: Option<&PhaseProgress>,
 ) -> Result<Vec<Layout>, Error> {
     let mut resolved: Vec<Option<Layout>> = (0..sources.len()).map(|_| None).collect();
     let mut reason = "a protected source could not be identified; surviving checksums or trusted stored metadata are needed";
     for (file, candidate) in files.iter().enumerate() {
+        complete(step, file);
         budget.check()?;
         budget.scratch(0)?;
         let memory = budget.limits.memory_bytes;
@@ -1646,6 +1731,7 @@ async fn run(
             Ok(Observed::Stop(error)) | Err(error) => return Err(error),
         }
     }
+    complete(step, files.len());
     if sources
         .iter()
         .zip(&resolved)
