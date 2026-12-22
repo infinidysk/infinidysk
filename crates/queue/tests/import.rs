@@ -5324,6 +5324,71 @@ async fn encrypted_rar_volumes_seek_across_volume_boundaries_without_exposing_pa
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_bridge_size_that_disagrees_with_the_closing_header_drops_an_ambiguous_sidecar() {
+    // Volume 0 holds the video and opens notes.txt without a size. Two volume 1 copies
+    // continue it (200 or 100 bytes). Volume 2 declares `bridge`, and the closing volume
+    // 3 declares 800. Only the 200-byte copy reaches 800 bytes, and only when volume 2
+    // agrees on the size.
+    const NO_SIZE: usize = u32::MAX as usize;
+    let video = noisy_mkv(81, 20_000);
+    let notes = |total, len, split_before, split_after| Rar4Chunk {
+        name: "notes.txt",
+        total,
+        data: &[b'n'; 200][..len],
+        split_before,
+        split_after,
+        method: 0x30,
+        encrypted: false,
+    };
+    for (bridge, drops) in [(1000, true), (800, false)] {
+        let vols = [
+            rar4_volume(
+                0,
+                false,
+                &[
+                    Rar4Chunk {
+                        name: "clip.mkv",
+                        total: video.len(),
+                        data: &video,
+                        split_before: false,
+                        split_after: false,
+                        method: 0x30,
+                        encrypted: false,
+                    },
+                    notes(NO_SIZE, 200, false, true),
+                ],
+            ),
+            rar4_volume(1, false, &[notes(NO_SIZE, 200, true, true)]),
+            rar4_volume(1, false, &[notes(NO_SIZE, 100, true, true)]),
+            rar4_volume(2, false, &[notes(bridge, 200, true, true)]),
+            rar4_volume(3, true, &[notes(800, 200, true, false)]),
+        ];
+        let files: Vec<_> = vols
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (format!("n{i}x7k2m9p4w"), v))
+            .collect();
+        let (_, db, history) = import_posted(&files, 16 << 10).await;
+        if drops {
+            assert_eq!(
+                history.status,
+                JobStatus::Completed,
+                "bridge {bridge}: {:?}",
+                history.fail_message
+            );
+            assert_eq!(published(&db).await, [("job.mkv".to_owned(), 20_000)]);
+        } else {
+            assert_eq!(history.status, JobStatus::Failed, "bridge {bridge}");
+            let msg = history.fail_message.unwrap_or_default();
+            assert!(
+                msg.contains("notes.txt: RAR continuation is ambiguous across volumes"),
+                "bridge {bridge}: {msg}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rar4_volume_without_end_header_imports_when_complete_and_fails_when_truncated_by_one_byte()
 {
     use tokio::io::AsyncReadExt as _;

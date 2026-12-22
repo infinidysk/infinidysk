@@ -794,13 +794,15 @@ impl<'a> RarAssembly<'a> {
         // When sorted by volume number and `cur_vol` is known, walk consecutive volume
         // numbers in one O(N) pass, tracking the packed lengths each bridging path of
         // middle volumes can reach so impossible gaps and lengths no path attains are
-        // rejected (bounds alone accept totals between two attainable lengths).
+        // rejected (bounds alone accept totals between two attainable lengths). Each
+        // length carries the first size a header on its path declared, as the join keeps
+        // it, so a later header that disagrees ends that path.
         if self.sorted_by_number
             && let Some(cur) = cur_vol
         {
-            let mut reachable = BTreeSet::from([base_len]);
+            let mut reachable = BTreeSet::from([(base_len, known_size)]);
             let mut step_vol = cur.checked_add(1);
-            let mut step_reachable: Option<BTreeSet<u64>> = None;
+            let mut step_reachable: Option<BTreeSet<(u64, Option<u64>)>> = None;
             for (s_idx, scan) in self.scans.iter().enumerate().skip(after_scan + 1) {
                 let Some(v) = scan.number else {
                     continue;
@@ -832,16 +834,23 @@ impl<'a> RarAssembly<'a> {
                         continue;
                     }
                     let other_len = other.data.end.saturating_sub(other.data.start);
-                    let checked_total = if plain_stored && other.stored && !other.encrypted {
-                        known_size.or(other.size)
-                    } else {
-                        None
+                    let checked = plain_stored && other.stored && !other.encrypted;
+                    // The next length and size along the path ending in `(len, size)`,
+                    // or `None` when `other` cannot extend it.
+                    let step = |&(len, size): &(u64, Option<u64>)| {
+                        if !sizes_agree(size, other.size) {
+                            return None;
+                        }
+                        let size = size.or(other.size);
+                        let len = len.checked_add(other_len)?;
+                        Some((len, size, checked.then_some(size).flatten()))
                     };
                     if other.split_after {
-                        let next: Vec<u64> = reachable
+                        let next: Vec<(u64, Option<u64>)> = reachable
                             .iter()
-                            .filter_map(|len| len.checked_add(other_len))
-                            .filter(|len| checked_total.is_none_or(|total| *len <= total))
+                            .filter_map(step)
+                            .filter(|(len, _, total)| total.is_none_or(|total| *len <= total))
+                            .map(|(len, size, _)| (len, size))
                             .collect();
                         if next.is_empty() {
                             continue;
@@ -854,14 +863,11 @@ impl<'a> RarAssembly<'a> {
                         if set.len() > MAX_REACHABLE_LENGTHS {
                             return true;
                         }
-                    } else {
-                        if let Some(total) = checked_total
-                            && !reachable
-                                .iter()
-                                .any(|len| len.checked_add(other_len) == Some(total))
-                        {
-                            continue;
-                        }
+                    } else if reachable
+                        .iter()
+                        .filter_map(step)
+                        .any(|(len, _, total)| total.is_none_or(|total| len == total))
+                    {
                         return true;
                     }
                 }
