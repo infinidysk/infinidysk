@@ -675,11 +675,10 @@ impl<'a> RarAssembly<'a> {
 
     /// The first member that can still produce an output when the renamed continuation `e`
     /// at `at` fits several open members, so nothing tells which one it continues. A
-    /// continuation whose own name is opened by a volume still to come that can precede it
-    /// is not renamed.
+    /// continuation that an opener still to come can reach by its own name is not renamed.
     fn ambiguous_renamed_target(&self, at: (usize, usize), e: &rar::Entry) -> Option<&Member> {
         let fitting = self.renamed_candidates(&self.scans[at.0], at.0, e);
-        if fitting.len() < 2 || self.has_unread_opener_for(e, at.0) {
+        if fitting.len() < 2 || self.has_owner_for(at, at, at) {
             return None;
         }
         fitting
@@ -938,32 +937,6 @@ impl<'a> RarAssembly<'a> {
             .copied()
             .chain(self.entries_from(at))
             .collect()
-    }
-
-    /// Whether a scan listed after `at` opens a split member that continuation `e` in scan
-    /// `at` can belong to: it has the same name, its volume can precede `at` and its headers
-    /// agree with `e`. Openers assembly already read do not count: the member is either still
-    /// open, which its caller checks, or can no longer take a part from `at`.
-    fn has_unread_opener_for(&self, e: &rar::Entry, at: usize) -> bool {
-        // Sorted scans list every volume that can precede `at` before it.
-        if self.sorted_by_number {
-            return false;
-        }
-        let Some(coords) = self.entries_by_name.get(e.name.as_str()) else {
-            return false;
-        };
-        let scan = &self.scans[at];
-        coords
-            .iter()
-            .filter(|coord| coord.0 > at && !self.skip_entries.contains(coord))
-            .filter_map(|&coord| self.split_opener(coord))
-            .any(|opener| {
-                let volumes = opener.last_volume.zip(scan.number);
-                // Parts in volumes between the two may still add to the length.
-                let gap = volumes.is_none_or(|(prev, have)| prev.checked_add(1) != Some(have));
-                volumes.is_none_or(|(prev, have)| prev < have)
-                    && headers_agree(&opener, scan, e, gap)
-            })
     }
 
     /// The member the entry at `(s_idx, e_idx)` opens when it is a split opener, as it is
@@ -2453,7 +2426,8 @@ mod tests {
     fn ambiguous_renamed_target_counts_only_openers_that_can_still_own_the_continuation() {
         // Named, unsorted. The `clip.mkv` closer in volume 2 fits two open members. Another
         // `clip.mkv` opener owns it only when assembly has yet to reach that opener, its
-        // volume can come before volume 2 and its headers agree with the closer.
+        // volume can come before volume 2, its headers agree with the closer and a middle
+        // part (`bridge` bytes in volume 1) leads over any volume in between.
         let client = Arc::new(infinidysk_nntp::Client::new(Vec::new()));
         let job = super::super::job(
             &client,
@@ -2472,30 +2446,37 @@ mod tests {
             ..opener.clone()
         };
         let rar4 = Format::Rar4;
-        for (format, number, opener, listed_first, ambiguous) in [
-            (rar4, Some(0), opener.clone(), true, true),
-            (rar4, None, opener.clone(), true, true),
-            (rar4, Some(1), opener.clone(), false, false),
-            (rar4, None, opener.clone(), false, false),
-            (rar4, Some(2), opener.clone(), false, true),
-            (rar4, Some(3), opener.clone(), false, true),
+        for (format, number, opener, bridge, listed_first, ambiguous) in [
+            (rar4, Some(0), opener.clone(), None, true, true),
+            (rar4, None, opener.clone(), None, true, true),
+            (rar4, Some(1), opener.clone(), None, false, false),
+            (rar4, None, opener.clone(), None, false, false),
+            (rar4, Some(2), opener.clone(), None, false, true),
+            (rar4, Some(3), opener.clone(), None, false, true),
             // Headers that disagree with the closer.
-            (rar4, Some(1), sized(Some(999), 20), false, true),
-            (rar4, None, sized(Some(999), 20), false, true),
-            (rar4, Some(1), encrypted, false, true),
-            (Format::Rar5, Some(1), opener, false, true),
-            (rar4, Some(1), sized(None, 20), false, false),
-            // A short opener needs a volume in between to reach the declared size.
-            (rar4, Some(1), sized(Some(40), 10), false, true),
-            (rar4, Some(0), sized(Some(40), 10), false, false),
-            (rar4, None, sized(Some(40), 10), false, false),
-            (rar4, Some(0), sized(Some(40), 30), false, true),
+            (rar4, Some(1), sized(Some(999), 20), None, false, true),
+            (rar4, None, sized(Some(999), 20), None, false, true),
+            (rar4, Some(1), encrypted, None, false, true),
+            (Format::Rar5, Some(1), opener, None, false, true),
+            (rar4, Some(1), sized(None, 20), None, false, false),
+            // A short opener needs a middle part in between to reach the declared size.
+            (rar4, Some(1), sized(Some(40), 10), None, false, true),
+            (rar4, Some(0), sized(Some(40), 10), None, false, true),
+            (rar4, Some(0), sized(Some(40), 10), Some(5), false, true),
+            (rar4, Some(0), sized(Some(40), 10), Some(10), false, false),
+            (rar4, None, sized(Some(40), 10), None, false, false),
+            (rar4, Some(0), sized(Some(40), 30), None, false, true),
         ] {
-            let case =
-                format!("{format:?} opener {number:?}, listed first: {listed_first}: {opener:?}");
+            let case = format!(
+                "{format:?} opener {number:?}, bridge: {bridge:?}, listed first: {listed_first}: {opener:?}"
+            );
             let mut scans = vec![scanned(rar4, Some(2), vec![closer.clone()])];
             let at = usize::from(listed_first);
             scans.insert(1 - at, scanned(format, number, vec![opener]));
+            scans.extend(bridge.map(|len| {
+                let middle = entry("clip.mkv", Some(40), len, true, true);
+                scanned(rar4, Some(1), vec![middle])
+            }));
             let mut asm = RarAssembly::new(&job, &scans, true, false);
             for name in ["first.mkv", "second.mkv"] {
                 let mut member = open_member(name, Format::Rar4, Some(40), 20, Some(1), false);
