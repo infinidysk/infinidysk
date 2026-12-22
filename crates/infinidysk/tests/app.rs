@@ -4071,6 +4071,73 @@ async fn sab_server_stats_reads_the_wired_metrics_store() {
     server.await.unwrap().unwrap();
 }
 
+/// PAR2 repair is off by default, but a start still settles the claims a crash left open.
+#[tokio::test]
+async fn startup_settles_interrupted_repair_claims_with_par2_off() {
+    use infinidysk_core::BlobId;
+    use infinidysk_db::{Db, repair::Owner};
+
+    let root = ShutdownTempDir::new("par2-interrupted");
+    let path = root.0.join("app.sqlite");
+    let db = Db::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    let parent = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let mut item = Item::child(&parent, "source.bin", ItemKind::NzbFile).unwrap();
+    let (nzb, meta) = (BlobId::new(), BlobId::new());
+    item.nzb_blob = Some(nzb);
+    item.meta_blob = Some(meta);
+    db.insert(&[item.clone()], &[(nzb, b"nzb"), (meta, b"meta")])
+        .await
+        .unwrap();
+    let mut claims = Vec::new();
+    for verify in [false, true] {
+        db.request_par2(Owner::Item(item.id), verify, 10)
+            .await
+            .unwrap()
+            .unwrap();
+        claims.push(
+            db.claim_par2_lane(10, verify, false)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    db.close().await;
+
+    let (addr, cancel, server, url) = launch_at(
+        path,
+        None,
+        [
+            ("INFINIDYSK__MOUNT__FUSE", "false".to_owned()),
+            ("INFINIDYSK__HEALTH__ENABLED", "false".to_owned()),
+        ],
+        false,
+    )
+    .await;
+    let request = admin_request("GET", "/api/v1/status", "");
+    let code = tokio::time::timeout(Duration::from_secs(30), status(addr, &request))
+        .await
+        .unwrap();
+    assert_eq!(code, "HTTP/1.1 200 OK");
+    let db = Db::connect(&url).await.unwrap();
+    let jobs = db.par2_jobs().await.unwrap();
+    assert_eq!(jobs.len(), claims.len(), "startup queues no new work");
+    for claim in claims {
+        let job = jobs.iter().find(|job| job.id == claim.id).unwrap();
+        assert_eq!((job.state, job.attempts, job.started_at), (4, 0, None));
+        // One step closes the old claim; a second would be a new one.
+        assert_eq!(job.claim_generation, claim.claim_generation + 1);
+    }
+    db.close().await;
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(30), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 struct ShutdownTempDir(std::path::PathBuf);
 
 impl ShutdownTempDir {
