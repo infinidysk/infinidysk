@@ -1866,6 +1866,14 @@
       },
       "verify_unknown": "Availability for {{file}}: <state>{{state}}</state>"
     },
+    "assessment": {
+      "affected_slices_one": "{{count, number}} affected slice in this set",
+      "affected_slices_other": "{{count, number}} affected slices in this set",
+      "selected_rows_one": "{{count, number}} independent recovery row selected",
+      "selected_rows_other": "{{count, number}} independent recovery rows selected",
+      "source_left": "Estimated source data left to process in this set: {{size}}",
+      "source_left_unknown": "Source data left to process in this set is unknown"
+    },
     "bucket": {
       "access": {
         "connecting": "Connecting…",

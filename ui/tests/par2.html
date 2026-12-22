@@ -151,6 +151,46 @@
         await setFile({ repair: { ...job, ...change } });
         check(!/\d of \d/.test(status()), `Show no step count for ${reason}`);
       }
+      const assessed = (affected_slices, selected_rows, estimated_remaining_source_bytes) => ({
+        assessment: { affected_slices, selected_rows, estimated_remaining_source_bytes },
+      });
+      const rebuilding = step("Reconstructing damaged slices", "input_slices", 3, 38);
+      const left = "Estimated source data left to process in this set:";
+      await setFile({ repair: { ...job, ...rebuilding, ...assessed(2, 2, 38912) } });
+      for (const label of [
+        "3 of 38 intact slices used",
+        "2 affected slices in this set",
+        "2 independent recovery rows selected",
+        `${left} 38.9 KB`,
+      ])
+        check(status().includes(label), `File details assess the current set: ${label}`);
+      await setFile({ repair: { ...job, phase: "Reconstructing damaged slices", progress: null, ...assessed(1, 1, 0) } });
+      check(status().includes("1 affected slice in this set"), "The assessment does not need a step count");
+      check(status().includes("1 independent recovery row selected"), "One selected row reads as singular");
+      check(status().includes(`${left} 0 B`), "A known zero estimate is shown");
+      const selecting = step("Selecting PAR2 recovery rows", "recovery_rows", 1, 2);
+      await setFile({ repair: { ...job, ...selecting, ...assessed(2, 1, null) } });
+      check(status().includes("2 affected slices in this set"), "Selection shows the affected slices");
+      check(status().split("independent recovery").length === 2, "Selection does not repeat its row count");
+      check(
+        status().includes("Source data left to process in this set is unknown"),
+        "Selection says that the source estimate is unknown",
+      );
+      check(!status().includes("0 B"), "An unknown estimate is not shown as zero");
+      const verifying = step("Verifying complete files", "verified_files", 0, 1);
+      await setFile({ repair: { ...job, ...verifying, ...assessed(0, 0, 7000) } });
+      check(status().includes("0 affected slices in this set"), "Verification alone shows no affected slices");
+      check(!status().includes("independent recovery"), "No row count when nothing needs one");
+      check(status().includes(`${left} 7.0 KB`), "Verification alone still estimates its source data");
+      for (const [change, reason] of [
+        [{ assessment: null }, "a step without an assessment"],
+        [{ phase: null }, "an unknown step"],
+        [{ state: "deferred" }, "a job that is not running"],
+        [{ verify_only: true }, "an availability check"],
+      ]) {
+        await setFile({ repair: { ...job, ...rebuilding, ...assessed(2, 2, 38912), ...change } });
+        check(!status().includes("in this set"), `Show no assessment for ${reason}`);
+      }
       await setFile({ repair: { ...job, state: "deferred", reason: saved } });
       fileView = { enabled: true, repair: { ...job, state: "cancelled" }, verification: null };
       await act(async () => button("Cancel").click());
@@ -234,12 +274,24 @@
       await updateJob({ progress: { unit: "input_slices", completed: 13, total: 26 } });
       check(text().includes("13 of 26 intact slices used"), "Health shows the partial count");
       check(announced() === entered, "A step count alone is not announced");
+      await updateJob(assessed(2, 2, 38912));
       check(
-        document.querySelectorAll('progress[aria-label="Current job"][value]').length === 1,
-        "The repair bar stays indeterminate while its step has a count",
+        text().includes("2 affected slices in this set") &&
+          text().includes("2 independent recovery rows selected") &&
+          text().includes(`${left} 38.9 KB`),
+        "Health assesses the current set",
       );
-      await updateJob({ phase: "Staging repaired articles", progress: null });
+      await updateJob(assessed(2, 2, 19456));
+      check(text().includes(`${left} 19.5 KB`), "Health follows the estimate");
+      check(announced() === entered, "An assessment alone is not announced");
+      check(
+        document.querySelectorAll('progress[aria-label="Current job"]:not([value])').length === 1,
+        "The repair bar stays indeterminate while its step has a count and its set has an estimate",
+      );
+      await updateJob({ phase: "Staging repaired articles", progress: null, assessment: null });
       check(!text().includes("intact slices used"), "The next step without a count clears the old one");
+      check(!text().includes("in this set"), "The next step without an assessment clears the old one");
+      check(!announced().includes("in this set"), "The announcement leaves the assessment out");
       check(announced().includes("Staging repaired articles"), "A new phase is announced");
       check(
         announced().includes("Previous attempt · repair storage was interrupted"),

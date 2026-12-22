@@ -241,12 +241,34 @@ function PhaseCount({ job }: { job: Schemas["Par2Job"] }) {
   return <span className="tabular-nums">{t(phaseCount[unit], { count: total, completed })}</span>;
 }
 
+/** What the current PAR2 set of a running repair still needs. An unknown estimate says so, since zero is a result. */
+function Assessment({ job }: { job: Schemas["Par2Job"] }) {
+  const { t } = useTranslation();
+  const { assessment } = job;
+  if (job.state !== Par2State.Running || job.verify_only || !job.phase || !assessment) return null;
+  const { affected_slices, selected_rows, estimated_remaining_source_bytes: left } = assessment;
+  return (
+    <>
+      <span className="tabular-nums">{t("par2.assessment.affected_slices", { count: affected_slices })}</span>
+      {affected_slices > 0 && job.progress?.unit !== "recovery_rows" && (
+        <span className="tabular-nums">{t("par2.assessment.selected_rows", { count: selected_rows })}</span>
+      )}
+      <span className="tabular-nums">
+        {left == null
+          ? t("par2.assessment.source_left_unknown")
+          : t("par2.assessment.source_left", { size: bytes(left) })}
+      </span>
+    </>
+  );
+}
+
 function JobProgress({ job }: { job: Schemas["Par2Job"] }) {
   const { t } = useTranslation();
   const transferred = bytes(job.transferred_bytes);
   return (
     <>
       <PhaseCount job={job} />
+      <Assessment job={job} />
       {job.transferred_bytes > 0 && (
         <span>
           {job.verify_only

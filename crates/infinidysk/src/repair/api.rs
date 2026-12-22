@@ -67,6 +67,41 @@ impl Par2Progress {
     }
 }
 
+/// What the current PAR2 set of a running repair still needs. It covers that set only;
+/// other sets of the same job can follow.
+#[derive(Serialize, ToSchema)]
+pub struct Par2Assessment {
+    /// Slices to rebuild, missing or corrupt. Zero when the set only needs its complete
+    /// files verified. Not a count of damaged articles.
+    affected_slices: usize,
+    /// Independent recovery rows selected so far. Equals `affected_slices` once selection
+    /// ends. It does not say how many more rows are available.
+    selected_rows: usize,
+    /// Estimated decoded bytes of source articles the solver and the final verification
+    /// still process. It assumes the source data stays readable. An article counts in full,
+    /// once per pass that uses it. It is not provider traffic: read-ahead, retries, recovery
+    /// data and protocol overhead are left out. Null while unknown, such as before enough
+    /// rows are selected; zero when no source data is left.
+    estimated_remaining_source_bytes: Option<u64>,
+}
+
+impl Par2Assessment {
+    /// `None` until every slice of the set was checked. `progress` is the sample of `step`
+    /// already taken, so both show the same row count.
+    fn of(step: &PhaseProgress, progress: Option<&Par2Progress>) -> Option<Self> {
+        let affected_slices = step.affected_slices()?;
+        Some(Self {
+            affected_slices,
+            selected_rows: match step.phase() {
+                Phase::Recovery => progress?.completed,
+                // The solver starts with one row for each affected slice.
+                _ => affected_slices,
+            },
+            estimated_remaining_source_bytes: step.estimated_remaining_source_bytes(),
+        })
+    }
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct Par2Job {
     id: Uuid,
@@ -76,6 +111,9 @@ pub struct Par2Job {
     phase: Option<&'static str>,
     /// Counts of the step in `phase`. Null when the step has no known count.
     progress: Option<Par2Progress>,
+    /// What the current PAR2 set still needs. Null when the job is not a running repair or
+    /// the set's slices are not all checked.
+    assessment: Option<Par2Assessment>,
     /// The saved result or deferral, in English. While the job runs, it is from an earlier
     /// attempt, unless `refresh_pending` is set.
     reason: String,
@@ -115,6 +153,7 @@ impl From<Job> for Par2Job {
             },
             phase: None,
             progress: None,
+            assessment: None,
             reason: job.reason,
             refresh_pending: false,
             attempts: job.attempts,
@@ -151,7 +190,10 @@ pub(super) fn job_status(repairs: &super::Repairs, vfs: &Vfs, job: Job) -> Par2J
     let mut view = Par2Job::from(job);
     if let Some(live) = live {
         view.phase = Some(live.label);
-        view.progress = live.step.as_deref().and_then(Par2Progress::of);
+        if let Some(step) = live.step.as_deref() {
+            view.progress = Par2Progress::of(step);
+            view.assessment = Par2Assessment::of(step, view.progress.as_ref());
+        }
     }
     if !view.verify_only && nzb.is_some_and(|id| vfs.repair_refresh_pending(BlobId(id))) {
         view.refresh_pending = true;

@@ -4369,6 +4369,31 @@ export interface components {
             writer_error?: string | null;
         };
         /**
+         * @description What the current PAR2 set of a running repair still needs. It covers that set only;
+         *     other sets of the same job can follow.
+         */
+        Par2Assessment: {
+            /**
+             * @description Slices to rebuild, missing or corrupt. Zero when the set only needs its complete
+             *     files verified. Not a count of damaged articles.
+             */
+            affected_slices: number;
+            /**
+             * Format: int64
+             * @description Estimated decoded bytes of source articles the solver and the final verification
+             *     still process. It assumes the source data stays readable. An article counts in full,
+             *     once per pass that uses it. It is not provider traffic: read-ahead, retries, recovery
+             *     data and protocol overhead are left out. Null while unknown, such as before enough
+             *     rows are selected; zero when no source data is left.
+             */
+            estimated_remaining_source_bytes?: number | null;
+            /**
+             * @description Independent recovery rows selected so far. Equals `affected_slices` once selection
+             *     ends. It does not say how many more rows are available.
+             */
+            selected_rows: number;
+        };
+        /**
          * @description One private, writable S3-compatible destination. Everything is off by default, also
          *     on installs that already repair with PAR2. The keys are write-only: the API returns
          *     them masked, and a masked key is reused only for the destination it was saved for.
@@ -4414,6 +4439,7 @@ export interface components {
             secret_access_key: components["schemas"]["Secret"];
         };
         Par2Job: {
+            assessment?: components["schemas"]["Par2Assessment"] | null;
             /** Format: int32 */
             attempts: number;
             /** Format: int64 */
