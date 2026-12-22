@@ -1817,6 +1817,34 @@ async fn a_sizeless_first_part_is_bounded_by_the_later_parts_headers() {
     assert!(meta(&db, "/content/tv/job/job.mkv").await.is_none());
 }
 
+/// Part 1 posts a lower `total=` than part 2 does, and no part says `size=`. The higher
+/// count shows that a listing of both lost its tail.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_part_raises_the_count_of_a_sizeless_first_part() {
+    let data = noisy_mkv(53, 12_288);
+    let articles: Vec<Article> = post("t", "Clip.mkv", &data, 4096)
+        .into_iter()
+        .map(|a| strip_ybegin_field(a, "size"))
+        .collect();
+    assert_eq!(articles.len(), 3);
+    for (count, status) in [(3, JobStatus::Completed), (2, JobStatus::Failed)] {
+        let mut listed = articles[..count].to_vec();
+        let wire = &mut listed[0].wire;
+        let at = wire.windows(8).position(|w| w == b" total=3").unwrap();
+        wire[at + 7] = b'2';
+        let xml = nzb(&[("Clip.mkv", &listed, count * 4096, 4096)]);
+        let (_server, queue) = setup(listed).await;
+        let db = queue.db().clone();
+        let history = run(&queue, &db, &xml).await;
+        assert_eq!(history.status, status, "{:?}", history.fail_message);
+        let item = db.item_by_path("/content/tv/job/job.mkv").await.unwrap();
+        assert_eq!(
+            item.and_then(|item| item.size),
+            (count == 3).then_some(data.len() as u64)
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repost_listed_early_does_not_hide_a_lacking_part() {
     let c = split(&[1000, 1500, 500, 2000, 1000, 800, 1200, 2000]);

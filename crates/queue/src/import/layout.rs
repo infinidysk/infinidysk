@@ -210,7 +210,8 @@ pub(super) async fn layout(
                 (low == high && c.end == high) || (archive && c.end > high)
             });
             sized
-                && match first.total.filter(|&t| t > 0).or(c.posted.total) {
+                // The largest count posted: a later part can show the first one's too low.
+                && match first.total.filter(|&t| t > 0).max(c.posted.total) {
                     Some(t) => c.placed >= t as usize,
                     None => c.unused_empty,
                 }
