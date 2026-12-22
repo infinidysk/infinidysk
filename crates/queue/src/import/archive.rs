@@ -2076,11 +2076,14 @@ mod tests {
         assert_eq!(asm.matching_members(&scans[2], 2, &closer), [1]);
         // The same eligibility makes the duplicate renamed closer a competitor.
         assert_eq!(asm.competing_continuations(1, (2, 0)), [(3, 0)]);
-        assert!(asm.competing_continuations(0, (2, 0)).is_empty());
+        assert_eq!(asm.competing_continuations(0, (2, 0)), []);
 
         // Control: when both open members fit, the renamed closer joins neither.
         asm.members[0].size = None;
         asm.members[0].stored = false;
-        assert!(asm.matching_members(&scans[2], 2, &closer).is_empty());
+        assert_eq!(
+            asm.matching_members(&scans[2], 2, &closer),
+            Vec::<usize>::new()
+        );
     }
 }
