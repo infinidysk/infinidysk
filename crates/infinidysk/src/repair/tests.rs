@@ -735,6 +735,10 @@ async fn durable_worker_recovers_a_missing_article_and_upgrades_existing_proofs(
     .expect("article progress is saved before completion");
     assert_eq!(current["state"], "running");
     assert_eq!(current["phase"], "Checking article availability");
+    assert!(
+        current["progress"].is_null(),
+        "an availability check has no repair step to count"
+    );
     assert_eq!(current["reason"], "", "the live phase is not saved");
     // The worker must not poll between the cancel and the restart.
     let gate = repairs.poll_gate.lock().await;
@@ -4050,16 +4054,37 @@ async fn a_queued_repair_stops_reading_at_adjacent_unavailable_articles() {
 
     let before = server.body_counts();
     let job = f.db.claim_par2(i64::MAX).await.unwrap().unwrap();
-    tokio::time::timeout(
-        Duration::from_secs(30),
-        repairs.attempt(
-            &client,
-            &publisher,
-            &health,
-            &job,
-            &tokio_util::sync::CancellationToken::new(),
-        ),
-    )
+    // Discovery reads only the first article, so this holds the source check itself,
+    // partway through the first NZB file.
+    let posted = infinidysk_queue::nzb::parse(xml.as_bytes()).unwrap();
+    let (arrived, release) = server.hold_article(&posted.files[0].segments[1].id);
+    let current = f.db.par2_result(owner, false).await.unwrap().unwrap();
+    let mut other = f.db.par2_result(owner, false).await.unwrap().unwrap();
+    other.claim_generation += 1;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(
+            repairs.attempt(&client, &publisher, &health, &job, &cancel),
+            async {
+                arrived.await.unwrap();
+                let shown =
+                    serde_json::to_value(api::job_status(&repairs, &publisher.vfs, current))
+                        .unwrap();
+                assert_eq!(shown["phase"], "Checking source files");
+                assert_eq!(
+                    shown["progress"],
+                    serde_json::json!({ "unit": "posted_files", "completed": 0, "total": 4 })
+                );
+                let shown =
+                    serde_json::to_value(api::job_status(&repairs, &publisher.vfs, other)).unwrap();
+                assert!(
+                    shown["phase"].is_null() && shown["progress"].is_null(),
+                    "another claim never shows this attempt's step: {shown}"
+                );
+                release.send(()).unwrap();
+            }
+        );
+    })
     .await
     .unwrap();
     let saved = f.db.par2_result(owner, false).await.unwrap().unwrap();
