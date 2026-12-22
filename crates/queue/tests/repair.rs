@@ -1,12 +1,12 @@
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_par2::Reader;
 use infinidysk_queue::{
     nzb,
-    repair::{Damage, Error, Limits, resolve},
+    repair::{Damage, Error, Limits, Phase, PhaseProgress, resolve},
 };
 use infinidysk_testkit::{Article, LoopbackServer, post};
 use tokio_util::sync::CancellationToken;
@@ -40,6 +40,31 @@ fn document_xml(files: &[(&str, &[Article])]) -> String {
     }
     xml.push_str("</nzb>");
     xml
+}
+
+/// A context that records the phases of one execution, which has at most five.
+fn recorded() -> (
+    infinidysk_queue::repair::Context,
+    mpsc::Receiver<Arc<PhaseProgress>>,
+) {
+    let (sender, phases) = mpsc::sync_channel(5);
+    let progress = infinidysk_queue::repair::Progress::with_observer(move |step| {
+        assert_eq!(step.completed(), 0, "a phase starts with nothing completed");
+        sender.try_send(step).expect("each phase starts once");
+    });
+    let context = infinidysk_queue::repair::Context {
+        progress: Some(Arc::new(progress)),
+        ..infinidysk_queue::repair::Context::default()
+    };
+    (context, phases)
+}
+
+/// Each entered phase in order, with its final completed count and total.
+fn counts(phases: &mpsc::Receiver<Arc<PhaseProgress>>) -> Vec<(Phase, usize, usize)> {
+    phases
+        .try_iter()
+        .map(|step| (step.phase(), step.completed(), step.total()))
+        .collect()
 }
 
 struct Cleanup(std::path::PathBuf);
@@ -127,6 +152,7 @@ async fn healthy_verification_reads_each_posted_article_once() {
     let nzb = Arc::new(document(&[("one", &a), ("two", &b)]));
     let server = LoopbackServer::start(a.into_iter().chain(b)).await.unwrap();
     let reader = metadata();
+    let (context, phases) = recorded();
     let result = infinidysk_queue::repair::execute(
         &client(&server),
         nzb,
@@ -134,7 +160,7 @@ async fn healthy_verification_reads_each_posted_article_once() {
         infinidysk_par2::read(INDEX).set_id.unwrap(),
         limits(),
         true,
-        infinidysk_queue::repair::Context::default(),
+        context,
         &CancellationToken::new(),
     )
     .await
@@ -153,6 +179,7 @@ async fn healthy_verification_reads_each_posted_article_once() {
         expected,
         "layout discovery, slice checks and file hashing must share the same bytes"
     );
+    assert_eq!(counts(&phases), [(Phase::Sources, 2, 2)]);
 }
 
 #[tokio::test]
@@ -421,6 +448,7 @@ async fn recovery_rows_read_during_discovery_repair_after_the_volume_disappears(
     )
     .await
     .unwrap();
+    let (context, phases) = recorded();
     let result = infinidysk_queue::repair::execute(
         &client(&sources),
         nzb,
@@ -428,7 +456,7 @@ async fn recovery_rows_read_during_discovery_repair_after_the_volume_disappears(
         set,
         remaining,
         false,
-        infinidysk_queue::repair::Context::default(),
+        context,
         &CancellationToken::new(),
     )
     .await
@@ -439,6 +467,16 @@ async fn recovery_rows_read_during_discovery_repair_after_the_volume_disappears(
         .find(|(patch, _)| patch.source.message_id.as_deref() == Some(a[1].message_id.as_str()))
         .expect("the missing article is rebuilt");
     assert_eq!(bytes, &original[1024..2048]);
+    assert_eq!(
+        counts(&phases),
+        [
+            (Phase::Sources, 4, 4),
+            (Phase::Slices, 27, 27),
+            (Phase::Recovery, 1, 1),
+            (Phase::Reconstruction, 26, 26),
+            (Phase::Verification, 2, 2),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -4924,6 +4962,7 @@ async fn a_repost_cannot_cover_conflicting_bytes_or_insufficient_parity() {
         let server = LoopbackServer::start(a.into_iter().chain(b)).await.unwrap();
         let reader = metadata();
         let set = reader.sets()[0];
+        let (context, phases) = recorded();
         let error = repair::execute(
             &client(&server),
             Arc::new(nzb),
@@ -4931,7 +4970,7 @@ async fn a_repost_cannot_cover_conflicting_bytes_or_insufficient_parity() {
             set,
             limits(),
             false,
-            repair::Context::default(),
+            context,
             &CancellationToken::new(),
         )
         .await
@@ -4952,6 +4991,15 @@ async fn a_repost_cannot_cover_conflicting_bytes_or_insufficient_parity() {
                     Some(Error::Content(infinidysk_par2::Error::InsufficientRecovery))
                 ),
                 "{error:?}"
+            );
+            assert_eq!(
+                counts(&phases),
+                [
+                    (Phase::Sources, 2, 2),
+                    (Phase::Slices, 27, 27),
+                    (Phase::Recovery, 3, 6),
+                ],
+                "too few rows never start a reconstruction"
             );
         }
     }

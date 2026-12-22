@@ -11,7 +11,7 @@ pub use publish::Publisher;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use infinidysk_core::repair::Patch;
@@ -85,6 +85,9 @@ pub struct Repairs {
     trim_urgent: AtomicBool,
     /// Storage deferrals per job: their backoff and any known space shortfall. Lost on restart.
     blocked: Mutex<HashMap<uuid::Uuid, worker::Deferral>>,
+    /// The latest attempt of the repair lane (0) and the availability lane (1), for its live
+    /// phase. The attempt owns it, so a slot is empty once its attempt ends.
+    active: [Mutex<Weak<worker::Active>>; 2],
     /// Held by tests to stop the worker before its next cancellation poll.
     #[cfg(test)]
     poll_gate: tokio::sync::Mutex<()>,
@@ -143,6 +146,7 @@ fn install_with(
         trim_wake: Notify::new(),
         trim_urgent: AtomicBool::new(false),
         blocked: Mutex::new(HashMap::new()),
+        active: Default::default(),
         #[cfg(test)]
         poll_gate: tokio::sync::Mutex::new(()),
         bucket,

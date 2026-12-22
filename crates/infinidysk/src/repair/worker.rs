@@ -9,13 +9,13 @@ use infinidysk_core::{BlobId, blob, repair::Patch};
 use infinidysk_db::{
     now_ms,
     repair::MAX_PATCHES,
-    repair_jobs::{DAMAGED, EXHAUSTED, Job, Settlement},
+    repair_jobs::{Claim, DAMAGED, EXHAUSTED, Job, Settlement},
 };
 use infinidysk_health::{Availability, AvailabilityOptions, AvailabilityProgress};
 use infinidysk_nntp::{Client, patch};
 use infinidysk_queue::{
     nzb,
-    repair::{self, Limits},
+    repair::{self, Limits, Phase, PhaseProgress},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -182,10 +182,25 @@ impl Outcome {
     }
 }
 
+/// What an attempt does now. The label is empty between steps. One lock holds both
+/// fields, so counts never outlive their step.
+#[derive(Clone, Default)]
+pub(super) struct LivePhase {
+    pub(super) label: &'static str,
+    /// The executor's counts; `None` for a step of the worker itself.
+    pub(super) step: Option<Arc<PhaseProgress>>,
+}
+
+impl From<&'static str> for LivePhase {
+    fn from(label: &'static str) -> Self {
+        Self { label, step: None }
+    }
+}
+
 pub(super) struct Progress {
     pub(super) memory: usize,
     pub(super) store_bytes: u64,
-    phase: Arc<Mutex<&'static str>>,
+    phase: Arc<Mutex<LivePhase>>,
     watch: Arc<infinidysk_core::wait::Watch>,
     verified: AtomicU64,
     /// A publication saved the attempt's result, which stands even after its time limit.
@@ -196,26 +211,48 @@ pub(super) struct Progress {
 
 impl Default for Progress {
     fn default() -> Self {
+        let phase = Arc::new(Mutex::new(LivePhase::default()));
+        let slot = Arc::clone(&phase);
+        let requests = repair::Progress::with_observer(move |step| {
+            let label = match step.phase() {
+                Phase::Sources => "Checking source files",
+                Phase::Slices => "Checking source slices",
+                Phase::Recovery => "Selecting PAR2 recovery rows",
+                Phase::Reconstruction => "Reconstructing damaged slices",
+                Phase::Verification => "Verifying complete files",
+            };
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = LivePhase {
+                label,
+                step: Some(step),
+            };
+        });
         Self {
             memory: MEMORY_BYTES,
             store_bytes: STORE_BYTES,
-            phase: Arc::new(Mutex::new("")),
+            phase,
             watch: Arc::default(),
             verified: AtomicU64::default(),
             published: AtomicBool::default(),
             availability: Arc::default(),
-            requests: Arc::default(),
+            requests: Arc::new(requests),
         }
     }
 }
 
 impl Progress {
     fn phase(&self, phase: &'static str) {
-        *self.phase.lock().unwrap_or_else(PoisonError::into_inner) = phase;
+        *self.phase.lock().unwrap_or_else(PoisonError::into_inner) = phase.into();
+    }
+
+    fn live_phase(&self) -> LivePhase {
+        self.phase
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn current_phase(&self) -> &'static str {
-        *self.phase.lock().unwrap_or_else(PoisonError::into_inner)
+        self.live_phase().label
     }
 
     fn transferred(&self) -> u64 {
@@ -260,7 +297,7 @@ impl Progress {
         )
     }
 
-    /// Persist live progress; a cancelled or finished claim ignores it.
+    /// Persist live counters; a cancelled or finished claim ignores them.
     async fn save(&self, db: &infinidysk_db::Db, job: &Job) {
         let claim = job.claim();
         let (checked, total) = self.articles();
@@ -273,7 +310,7 @@ impl Progress {
         }
         let (transferred, stored) = self.counters(job);
         if let Err(error) = db
-            .update_par2_progress(claim, self.current_phase(), transferred, stored, now_ms())
+            .update_par2_progress(claim, transferred, stored, now_ms())
             .await
         {
             tracing::warn!(job = %job.id, reason = %error, "repair progress could not be saved");
@@ -281,7 +318,28 @@ impl Progress {
     }
 }
 
+/// One running attempt. Its phase is live only and never saved.
+pub(super) struct Active {
+    claim: Claim,
+    progress: Progress,
+}
+
 impl Repairs {
+    /// What the attempt behind `job` does now. `None` unless `job` is running under the
+    /// exact claim its lane works on.
+    pub(super) fn live_phase(&self, job: &Job) -> Option<LivePhase> {
+        if job.state != 1 {
+            return None;
+        }
+        let active = self.active[usize::from(job.verify_only)]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()?;
+        (active.claim == job.claim())
+            .then(|| active.progress.live_phase())
+            .filter(|phase| !phase.label.is_empty())
+    }
+
     pub async fn run(
         self: Arc<Self>,
         client: Arc<Client>,
@@ -373,9 +431,16 @@ impl Repairs {
         cancel: &CancellationToken,
     ) {
         let stopped = cancel.child_token();
-        let progress = Progress::default();
+        let active = Arc::new(Active {
+            claim: job.claim(),
+            progress: Progress::default(),
+        });
+        *self.active[usize::from(job.verify_only)]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&active);
+        let progress = &active.progress;
         let _stop = stopped.clone().drop_guard();
-        let work = self.perform(client, publisher, health, job, &stopped, &progress);
+        let work = self.perform(client, publisher, health, job, &stopped, progress);
         let deadline = tokio::time::sleep(TIMEOUT);
         tokio::pin!(work, deadline);
         // Every stop is cooperative: a publication admitted before it still reports.
@@ -416,6 +481,8 @@ impl Repairs {
             // A late result that published nothing is taken by `_ if expired` above.
             Ok(_) => Outcome::Failed("repair time limit reached".to_owned()),
         };
+        // The work is over. Saving its result can take a while and is not a phase.
+        progress.phase("");
         let failed = matches!(outcome, Outcome::Unavailable(_) | Outcome::Failed(_));
         let verified = if matches!(outcome, Outcome::Verified { .. } | Outcome::Repaired { .. }) {
             i64::try_from(progress.verified.load(Ordering::Relaxed)).unwrap_or(i64::MAX)
@@ -772,7 +839,7 @@ impl Repairs {
         let (nzb, found, nzb_bytes, archive) = tokio::task::spawn_blocking(move || -> Result<_> {
             let (nzb, nzb_bytes, limits) =
                 parse_release(raw, meta_bytes, total_memory, decoded_bytes, retained_bytes)?;
-            *phase.lock().unwrap_or_else(PoisonError::into_inner) = "Discovering PAR2 files";
+            *phase.lock().unwrap_or_else(PoisonError::into_inner) = "Discovering PAR2 files".into();
             let (found, archive) = runtime
                 .block_on(super::bucket::kept::discover(
                     &storage,
@@ -804,7 +871,7 @@ impl Repairs {
             .filter(|p| !p.stopped_early())
             .and_then(|_| archive.batch(&self.capture_slot, &sets));
         for set in sets {
-            progress.phase("Verifying source files and reconstructing damage");
+            progress.phase("Preparing PAR2 set");
             let supplement = repair::Supplement {
                 recovery: archive.recovery(&self.db, &source, set),
                 capture: copies
@@ -824,6 +891,7 @@ impl Repairs {
             )
             .await
             .map_err(classify)?;
+            progress.phase("Preparing repair results");
             limits = result.remaining;
             if let Some(captured) = result.captured
                 && let Some(batch) = copies.as_mut()
@@ -997,7 +1065,7 @@ impl Repairs {
         let repaired = !pending.is_empty();
         let stored_bytes: u64 = pending.iter().map(|(_, bytes)| bytes.len() as u64).sum();
         let receipts = if repaired {
-            progress.phase("Saving repaired articles");
+            progress.phase("Staging repaired articles");
             self.stage(pending, progress.store_bytes, cancel)
                 .await
                 .inspect_err(|error| self.remember_shortfall(job, error))?
@@ -1009,7 +1077,11 @@ impl Repairs {
                 !cancel.is_cancelled(),
                 "repair cancelled before publication"
             );
-            progress.phase("Publishing repaired articles");
+            progress.phase(if repaired {
+                "Publishing repaired articles"
+            } else {
+                "Publishing file metadata"
+            });
             let mut publisher = publisher.clone();
             // No provider read follows, so these counters are final.
             let (transferred, stored) = progress.counters(job);
@@ -1037,6 +1109,7 @@ impl Repairs {
             // The result stands; Health then runs its next check at its scheduled time.
             tracing::warn!(reason = %error, "could not request a health check after this repair");
         }
+        progress.phase("Finishing PAR2 job");
         // Only offer packets after every sibling checked out and publication succeeded.
         // The writer checks ownership again, and never holds up the import.
         super::bucket::kept::Batch::offer(copies, &self.db, &source, cancel);

@@ -4431,6 +4431,16 @@ export interface components {
             missing_requests: number;
             /** Format: int64 */
             next_at: number;
+            /**
+             * @description The current step of a running attempt, in English. Null when the job is not running
+             *     or its step is unknown.
+             */
+            phase?: string | null;
+            progress?: components["schemas"]["Par2Progress"] | null;
+            /**
+             * @description The saved result or deferral, in English. While the job runs, it is from an earlier
+             *     attempt, unless `refresh_pending` is set.
+             */
             reason: string;
             refresh_pending: boolean;
             state: string;
@@ -4460,6 +4470,21 @@ export interface components {
              */
             storage_used_bytes?: number | null;
         };
+        /**
+         * @description How far the current step of a running repair got. It covers this step of the current
+         *     PAR2 set only, never the whole job.
+         */
+        Par2Progress: {
+            completed: number;
+            /** @description Always above zero. */
+            total: number;
+            unit: components["schemas"]["Par2ProgressUnit"];
+        };
+        /**
+         * @description What a step of a running repair counts.
+         * @enum {string}
+         */
+        Par2ProgressUnit: "posted_files" | "slices" | "recovery_rows" | "input_slices" | "verified_files";
         Par2Status: {
             coverage?: components["schemas"]["RepairCoverage"] | null;
             enabled: boolean;
