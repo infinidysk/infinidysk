@@ -486,12 +486,17 @@ impl<'a> RarAssembly<'a> {
                                         (scan_idx, entry_idx),
                                         e,
                                     ) || comps.iter().any(|&(cs, ce)| {
-                                        self.can_complete_output(
-                                            m,
-                                            (scan_idx, entry_idx),
-                                            (cs, ce),
-                                            &self.scans[cs].entries[ce],
-                                        )
+                                        let other = &self.scans[cs].entries[ce];
+                                        // A renamed part that also fits another member makes
+                                        // this join ambiguous, but does not complete `m`.
+                                        self.renamed_candidates(&self.scans[cs], cs, other).len()
+                                            < 2
+                                            && self.can_complete_output(
+                                                m,
+                                                (scan_idx, entry_idx),
+                                                (cs, ce),
+                                                other,
+                                            )
                                     });
                                     ok.then(|| m.name.clone())
                                 })
@@ -514,8 +519,8 @@ impl<'a> RarAssembly<'a> {
                                 )));
                             }
                             // Every matching open member is blocked or an uncompletable plain
-                            // sidecar. Close and drop them, skipping only competitors that do
-                            // not belong by name to another still-open or later-opened member.
+                            // sidecar. Close and drop them, skipping only competitors that no
+                            // other still-open member fits and no later-opened one owns by name.
                             for &(i, _) in &per_match {
                                 self.members[i].open = false;
                                 self.members[i].dropped = true;
@@ -533,7 +538,10 @@ impl<'a> RarAssembly<'a> {
                                                 cs,
                                                 other_entry,
                                             )
-                                    });
+                                    }) || (other_entry.name != *dropped_name
+                                        && !self
+                                            .renamed_candidates(&self.scans[cs], cs, other_entry)
+                                            .is_empty());
                                     let owned_by_other_opener = other_entry.name != *dropped_name
                                         && self.has_owner_for(
                                             (cs, ce),
@@ -677,15 +685,19 @@ impl<'a> RarAssembly<'a> {
             .find(|m| self.can_complete_output(m, at, at, e))
     }
 
-    /// Whether continuation `other` can join `self.members[m_idx]`: by name, or as the
-    /// renamed continuation only `m_idx` fits.
-    fn joins(&self, m_idx: usize, scan: &ScannedVolume, s_idx: usize, other: &rar::Entry) -> bool {
+    /// Whether the unread continuation at `coord` competes for `self.members[m_idx]` when
+    /// assembly reaches `at`: by name, or as a renamed continuation that fits it. One that
+    /// fits several open members competes for each, because closing the others would leave
+    /// it a single target, unless a member of its own name can take it.
+    fn competes_for(&self, m_idx: usize, coord: (usize, usize), at: (usize, usize)) -> bool {
         let m = &self.members[m_idx];
+        let scan = &self.scans[coord.0];
+        let other = &scan.entries[coord.1];
         if other.name == m.name {
-            fits(m, scan, s_idx, other)
-        } else {
-            self.renamed_target(scan, s_idx, other) == Some(m_idx)
+            return fits(m, scan, coord.0, other);
         }
+        let fitting = self.renamed_candidates(scan, coord.0, other);
+        fitting.contains(&m_idx) && (fitting.len() == 1 || !self.has_owner_for(coord, at, at))
     }
 
     /// Unskipped continuations (after `at`, plus earlier headless entries when scans are
@@ -717,8 +729,7 @@ impl<'a> RarAssembly<'a> {
                 if (s_idx, e_idx) == at || self.skip_entries.contains(&(s_idx, e_idx)) {
                     continue;
                 }
-                let scan = &self.scans[s_idx];
-                if self.joins(m_idx, scan, s_idx, &scan.entries[e_idx]) {
+                if self.competes_for(m_idx, (s_idx, e_idx), at) {
                     competitors.push((s_idx, e_idx));
                 }
             }
@@ -735,7 +746,7 @@ impl<'a> RarAssembly<'a> {
                 if !other.split_before || self.skip_entries.contains(&(s_idx, e_idx)) {
                     continue;
                 }
-                if self.joins(m_idx, scan, s_idx, other) {
+                if self.competes_for(m_idx, (s_idx, e_idx), at) {
                     competitors.push((s_idx, e_idx));
                 }
             }
@@ -2444,6 +2455,44 @@ mod tests {
                 asm.ambiguous_renamed_target((at, 0), &closer).is_some(),
                 ambiguous,
                 "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_renamed_continuation_that_fits_several_members_competes_unless_its_own_opener_comes() {
+        // Named, unsorted. Two members are open and volume 1 closes `first.mkv`. The other
+        // volume 1 closer, `clip.mkv`, fits both, so it competes for `first.mkv` unless the
+        // opener listed in between carries its name.
+        let client = Arc::new(infinidysk_nntp::Client::new(Vec::new()));
+        let job = super::super::job(
+            &client,
+            &super::super::Rules::default(),
+            None,
+            Arc::new(super::super::Progress::default()),
+            None,
+            None,
+            false,
+        );
+        let closer = |name| entry(name, Some(40), 20, true, false);
+        for (opened, competitors) in [("other.mkv", vec![(3, 0)]), ("clip.mkv", vec![])] {
+            let numbered = |number, entry| scanned(Format::Rar4, Some(number), vec![entry]);
+            let scans = vec![
+                scanned(Format::Rar4, Some(0), vec![]),
+                numbered(1, closer("first.mkv")),
+                numbered(0, entry(opened, Some(40), 20, false, true)),
+                numbered(1, closer("clip.mkv")),
+            ];
+            let mut asm = RarAssembly::new(&job, &scans, true, false);
+            for name in ["first.mkv", "second.mkv"] {
+                let member = open_member(name, Format::Rar4, Some(40), 20, Some(0), false);
+                asm.members.push(member);
+            }
+            asm.open_members = vec![0, 1];
+            assert_eq!(
+                asm.competing_continuations(0, (1, 0)),
+                competitors,
+                "opened: {opened}"
             );
         }
     }
