@@ -202,15 +202,36 @@ async fn plan_cached(
     Nzb,
     Vec<Output>,
 ) {
+    let posted = files
+        .iter()
+        .enumerate()
+        .map(|(i, (name, data))| {
+            let articles = infinidysk_testkit::post(&format!("v{i}"), name, data, article);
+            (name.clone(), articles)
+        })
+        .collect();
+    plan_articles(posted, article, cache).await
+}
+
+/// [`plan_cached`] for files already split into articles.
+async fn plan_articles(
+    files: Vec<(String, Vec<infinidysk_testkit::Article>)>,
+    article: usize,
+    cache: Option<Arc<Mutex<Vec<Bytes>>>>,
+) -> (
+    infinidysk_testkit::LoopbackServer,
+    Arc<Job>,
+    Nzb,
+    Vec<Output>,
+) {
     use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
-    use infinidysk_testkit::{LoopbackServer, post};
+    use infinidysk_testkit::LoopbackServer;
 
     let mut articles = Vec::new();
     let mut nzb = Nzb::default();
-    for (i, (name, data)) in files.iter().enumerate() {
-        let posted = post(&format!("v{i}"), name, data, article);
+    for (name, posted) in files {
         nzb.files.push(nzb::File {
-            subject: name.clone(),
+            subject: name,
             date: None,
             segments: posted
                 .iter()
@@ -1294,4 +1315,105 @@ async fn an_omitted_range_needs_one_posting_for_its_protected_file() {
     assert!(
         matches!(result, Err(Error::Missing(reason)) if reason.ends_with("the NZB lacks segments of this file"))
     );
+}
+
+/// One PAR2 set describing `files` by name and length, all opening with `data`'s 16 KiB.
+fn descriptions(data: &[u8], files: &[(&str, u64)]) -> Vec<u8> {
+    use md5::{Digest as _, Md5};
+
+    let hash_16k = infinidysk_par2::hash_16k(data);
+    let mut index = Vec::new();
+    for (name, length) in files {
+        let mut name = name.as_bytes().to_vec();
+        let id = Md5::digest([&hash_16k[..], &length.to_le_bytes(), &name].concat());
+        name.resize(name.len().next_multiple_of(4), 0);
+        let rest = [
+            &[7; 16][..],
+            b"PAR 2.0\0FileDesc",
+            &id,
+            &Md5::digest(&name),
+            &hash_16k,
+            &length.to_le_bytes(),
+            &name,
+        ]
+        .concat();
+        index.extend_from_slice(b"PAR2\0PKT");
+        index.extend_from_slice(&(32 + rest.len() as u64).to_le_bytes());
+        index.extend_from_slice(&Md5::digest(&rest));
+        index.extend_from_slice(&rest);
+    }
+    index
+}
+
+#[tokio::test]
+async fn a_posting_without_a_size_takes_no_name_from_ambiguous_omissions() {
+    let data: Vec<u8> = (0..60_000u32).map(|i| (i % 251) as u8).collect();
+    let mut posted = infinidysk_testkit::post("v", "clip.mkv", &data, 20_000);
+    for article in &mut posted {
+        let at = article.wire.windows(6).position(|w| w == b" size=");
+        let at = at.unwrap();
+        let len = article.wire[at + 1..].iter().position(|&b| b == b' ');
+        article.wire.drain(at..=at + len.unwrap());
+    }
+    for (files, expected) in [
+        // One committed gap identifies the source, whose length then disproves the listing.
+        (&[("first.mkv", 80_000)][..], None),
+        // Either source could be this posting.
+        (
+            &[("first.mkv", 80_000), ("second.mkv", 100_000)],
+            Some("clip.mkv"),
+        ),
+        // Only one of them fits the listed size.
+        (
+            &[("first.mkv", 80_000), ("second.mkv", 60_000)],
+            Some("second.mkv"),
+        ),
+    ] {
+        let index = descriptions(&data, files);
+        let set = infinidysk_par2::read(&index);
+        assert_eq!(set.files.len(), files.len());
+        let index = infinidysk_testkit::post("p", "set.par2", &index, 20_000);
+        let (_server, job, nzb, _) = plan_articles(
+            vec![
+                ("clip.mkv".into(), posted.clone()),
+                ("set.par2".into(), index),
+            ],
+            20_000,
+            None,
+        )
+        .await;
+        let omitted: Vec<_> = set
+            .files
+            .iter()
+            .map(|file| Omitted {
+                nzb: BlobId::new(),
+                generation: 0,
+                set: set.set_id.unwrap(),
+                file: file.id,
+                file_length: file.length,
+                range: ByteRange {
+                    start: 40_000,
+                    end: 60_000,
+                },
+            })
+            .collect();
+        let planned = plan(
+            &job,
+            &nzb,
+            0,
+            Instant::now(),
+            &mut Timings::default(),
+            &omitted,
+        )
+        .await;
+        let Some(expected) = expected else {
+            assert!(matches!(planned, Err(Error::Missing(_))));
+            continue;
+        };
+        let (outputs, _) = planned.unwrap();
+        let [output] = &outputs[..] else {
+            panic!("one file is posted")
+        };
+        assert_eq!(output.path, [expected]);
+    }
 }

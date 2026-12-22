@@ -859,29 +859,40 @@ async fn plan(
             let matched = hash_16k
                 .and_then(|hash| {
                     let bytes = file.bytes();
-                    let mut matches = par2.files.iter().filter(|(set, _, f)| {
-                        // A short duplicate can leave the listing smaller than the
-                        // source. A committed gap and matching headers establish its length.
-                        f.hash_16k == hash
-                            && ((f.length <= bytes && f.length * 100 >= bytes * 95)
-                                || (first
-                                    .as_ref()
-                                    .is_some_and(|b| b.file_size == f.length || b.file_size == 0)
-                                    && set.is_some_and(|id| {
-                                        repairs.contains_key(&(id, f.id, f.length))
-                                    })))
-                    });
-                    let candidate = matches.next()?;
-                    let others: Vec<_> = matches.collect();
-                    // Disagreeing candidates still name the file. A proof binds only when every
-                    // candidate carries the same one, and
+                    let posted = first.as_ref().map(|b| b.file_size);
+                    let committed = |(set, _, f): &(Option<_>, _, infinidysk_par2::File)| {
+                        set.is_some_and(|id| repairs.contains_key(&(id, f.id, f.length)))
+                    };
+                    // A short duplicate can leave the listing smaller than the
+                    // source. A committed gap and matching headers establish its length.
+                    let sized = |file: &(Option<_>, _, infinidysk_par2::File)| {
+                        let length = file.2.length;
+                        (length <= bytes && length * 100 >= bytes * 95)
+                            || (posted == Some(length) && committed(file))
+                    };
+                    let candidates: Vec<_> = par2
+                        .files
+                        .iter()
+                        .filter(|file| {
+                            file.2.hash_16k == hash
+                                && (sized(file) || (posted == Some(0) && committed(file)))
+                        })
+                        .collect();
+                    let by_size = candidates.iter().find(|file| sized(file));
+                    let candidate = *by_size.or_else(|| candidates.first())?;
+                    // A proof binds only when every candidate carries the same one, and
                     // prefix matching cannot choose between recovery sets.
-                    let agreed = others
+                    let agreed = candidates
                         .iter()
                         .all(|other| (other.1, &other.2) == (candidate.1, &candidate.2));
+                    // Disagreeing candidates still name the file when its size fits one. A
+                    // posting without a size fits every committed gap: keep its subject.
+                    if by_size.is_none() && !agreed {
+                        return None;
+                    }
                     let set = candidate
                         .0
-                        .filter(|_| others.iter().all(|other| *other == candidate));
+                        .filter(|_| candidates.iter().all(|other| *other == candidate));
                     Some((set, candidate.1, &candidate.2, agreed))
                 })
                 .or_else(|| {
