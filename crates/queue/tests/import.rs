@@ -4718,7 +4718,664 @@ async fn a_renamed_rar_member_fails_when_a_later_header_disagrees_on_size() {
         history
             .fail_message
             .unwrap()
-            .contains("RAR volumes are missing or inconsistent")
+            .contains("RAR volumes are missing")
+    );
+}
+
+fn rar5_set_totals(name: &str, data: &[u8], split: usize, totals: &[u64]) -> Vec<Vec<u8>> {
+    let parts: Vec<&[u8]> = data.chunks(split).collect();
+    assert_eq!(parts.len(), totals.len());
+    parts
+        .iter()
+        .enumerate()
+        .map(|(i, chunk)| {
+            rar5_volume(
+                u32::try_from(i).unwrap(),
+                i + 1 == parts.len(),
+                &[Chunk {
+                    name,
+                    total: totals[i],
+                    data: chunk,
+                    split_before: i > 0,
+                    split_after: i + 1 < parts.len(),
+                    service: 0,
+                }],
+            )
+        })
+        .collect()
+}
+
+fn rar4_without_end(mut vol: Vec<u8>) -> Vec<u8> {
+    let end_start = vol.len() - 9;
+    assert_eq!(
+        vol[end_start + 2],
+        0x7b,
+        "expected RAR4 end-of-archive header"
+    );
+    vol.truncate(end_start);
+    vol
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn same_name_rar_continuations_with_conflicting_sizes_are_rejected() {
+    const SPLIT: usize = 50_000;
+    let two = noisy_mkv(51, 2 * SPLIT);
+    let three = noisy_mkv(52, 3 * SPLIT);
+
+    let cases: [(&str, Vec<Vec<u8>>); 6] = [
+        (
+            "rar4 first larger than assembled",
+            rar4_set_named(
+                &two,
+                SPLIT,
+                |_| "first.mkv",
+                |i| {
+                    if i == 0 { 3 * SPLIT } else { 2 * SPLIT }
+                },
+            ),
+        ),
+        (
+            "rar4 second larger than assembled",
+            rar4_set_named(
+                &two,
+                SPLIT,
+                |_| "first.mkv",
+                |i| {
+                    if i == 0 { 2 * SPLIT } else { 3 * SPLIT }
+                },
+            ),
+        ),
+        (
+            "rar4 middle differs while ends match assembled",
+            rar4_set_named(
+                &three,
+                SPLIT,
+                |_| "first.mkv",
+                |i| {
+                    if i == 1 { 4 * SPLIT } else { 3 * SPLIT }
+                },
+            ),
+        ),
+        (
+            "rar5 first larger than assembled",
+            rar5_set_totals(
+                "first.mkv",
+                &two,
+                SPLIT,
+                &[3 * SPLIT as u64, 2 * SPLIT as u64],
+            ),
+        ),
+        (
+            "rar5 second larger than assembled",
+            rar5_set_totals(
+                "first.mkv",
+                &two,
+                SPLIT,
+                &[2 * SPLIT as u64, 3 * SPLIT as u64],
+            ),
+        ),
+        (
+            "rar5 middle differs while ends match assembled",
+            rar5_set_totals(
+                "first.mkv",
+                &three,
+                SPLIT,
+                &[3 * SPLIT as u64, 4 * SPLIT as u64, 3 * SPLIT as u64],
+            ),
+        ),
+    ];
+
+    for (label, vols) in cases {
+        let named: Vec<_> = vols
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (format!("k3j9x0q2.part{:02}.rar", i + 1), v))
+            .collect();
+        let (_, db, history) = import_posted(&named, 16 << 10).await;
+        assert_eq!(history.status, JobStatus::Failed, "{label}");
+        let msg = history.fail_message.unwrap_or_default();
+        assert!(
+            msg.contains("first.mkv") && msg.contains("RAR volumes are missing"),
+            "{label}: {msg}"
+        );
+        assert!(
+            db.children(ItemId::CONTENT).await.unwrap().is_empty(),
+            "{label}: published unexpected content"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ambiguous_interleaved_rar_volumes_fail_without_repair_and_distinguishable_ones_import() {
+    use tokio::io::AsyncReadExt as _;
+
+    // 1. Two interleaved sets with identical name and size, different contents: ambiguous,
+    //    publishes nothing, and starts no PAR2 repair job even with repair enabled.
+    let first = noisy_mkv(61, 40_000);
+    let second = noisy_mkv(62, 40_000);
+    let a = rar5_set("clip.mkv", &first, 2);
+    let b = rar5_set("clip.mkv", &second, 2);
+    let interleaved: Vec<_> = [&b[1], &a[0], &b[0], &a[1]]
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (format!("q{i}x7k2m9p4w"), v.clone()))
+        .collect();
+    // 2. Single open member with two competing repost continuations.
+    let repost: Vec<_> = [a[0].clone(), a[1].clone(), b[1].clone()]
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (format!("r{i}x7k2m9p4w"), v))
+        .collect();
+    // 3. Missing volume number on a competing part cannot be ruled out by listing order.
+    let rar4_a = rar4_set("clip.mkv", &first, 20_000, 0x30, false);
+    let rar4_b = rar4_set("clip.mkv", &second, 20_000, 0x30, false);
+    let unnumbered_competitor = vec![
+        ("u0x7k2m9p4w".to_owned(), rar4_a[0].clone()),
+        ("u1x7k2m9p4w".to_owned(), rar4_a[1].clone()),
+        (
+            "u2x7k2m9p4w".to_owned(),
+            rar4_without_end(rar4_b[1].clone()),
+        ),
+    ];
+
+    // 4. Named set: volume 1 copy A closes clip.mkv and opens notes.txt, while copy B
+    //    holds a renamed closing part called notes.txt at the same volume number.
+    let vol1_opens_notes = rar4_volume(
+        1,
+        false,
+        &[
+            Rar4Chunk {
+                name: "clip.mkv",
+                total: first.len(),
+                data: &first[20_000..],
+                split_before: true,
+                split_after: false,
+                method: 0x30,
+                encrypted: false,
+            },
+            Rar4Chunk {
+                name: "notes.txt",
+                total: 400,
+                data: &[b'n'; 200],
+                split_before: false,
+                split_after: true,
+                method: 0x30,
+                encrypted: false,
+            },
+        ],
+    );
+    let vol1_copy_b = rar4_volume(
+        1,
+        true,
+        &[Rar4Chunk {
+            name: "notes.txt",
+            total: second.len(),
+            data: &second[20_000..],
+            split_before: true,
+            split_after: false,
+            method: 0x30,
+            encrypted: false,
+        }],
+    );
+    let vol2_closes_notes = rar4_volume(
+        2,
+        true,
+        &[Rar4Chunk {
+            name: "notes.txt",
+            total: 400,
+            data: &[b'n'; 200],
+            split_before: true,
+            split_after: false,
+            method: 0x30,
+            encrypted: false,
+        }],
+    );
+    let same_vol_opener_a_first = vec![
+        ("set.part01.rar".to_owned(), rar4_a[0].clone()),
+        ("set.part02.rar".to_owned(), vol1_opens_notes.clone()),
+        ("set.part02.rar".to_owned(), vol1_copy_b.clone()),
+        ("set.part03.rar".to_owned(), vol2_closes_notes.clone()),
+    ];
+    let same_vol_opener_b_first = vec![
+        ("set.part01.rar".to_owned(), rar4_a[0].clone()),
+        ("set.part02.rar".to_owned(), vol1_copy_b),
+        ("set.part02.rar".to_owned(), vol1_opens_notes),
+        ("set.part03.rar".to_owned(), vol2_closes_notes),
+    ];
+    // 5. Unnumbered closing part listed before numbered opener, and later competing opener.
+    let unnumbered_before = vec![
+        (
+            "e0x7k2m9p4w".to_owned(),
+            rar4_without_end(rar4_b[1].clone()),
+        ),
+        ("e1x7k2m9p4w".to_owned(), rar4_a[0].clone()),
+        ("e2x7k2m9p4w".to_owned(), rar4_a[1].clone()),
+    ];
+    let later_opener = vec![
+        ("l0x7k2m9p4w".to_owned(), rar4_a[0].clone()),
+        (
+            "l1x7k2m9p4w".to_owned(),
+            rar4_without_end(rar4_a[1].clone()),
+        ),
+        ("l2x7k2m9p4w".to_owned(), rar4_b[0].clone()),
+    ];
+
+    for (label, files) in [
+        ("interleaved", interleaved),
+        ("repost", repost),
+        ("missing volume number", unnumbered_competitor),
+        ("same-volume opener copy A first", same_vol_opener_a_first),
+        ("same-volume opener copy B first", same_vol_opener_b_first),
+        ("unnumbered competitor before opener", unnumbered_before),
+        ("competing opener listed later", later_opener),
+    ] {
+        let (xml, articles) = post_files(&files, 16 << 10);
+        let (_server, queue) = setup(articles).await;
+        queue.enable_par2();
+        let db = queue.db().clone();
+        let id = queue
+            .enqueue(
+                &Submission {
+                    file_name: "job.nzb",
+                    category: "tv",
+                    priority: 0,
+                    post_processing: 0,
+                },
+                &xml,
+            )
+            .await
+            .unwrap();
+        assert!(queue.process_next().await, "{label}");
+        let history = db
+            .history_entry(id)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("{label}: expected failed history"));
+        assert_eq!(history.status, JobStatus::Failed, "{label}");
+        let msg = history.fail_message.unwrap_or_default();
+        assert!(
+            msg.contains("clip.mkv: RAR continuation is ambiguous across volumes"),
+            "{label}: {msg}"
+        );
+        assert!(
+            db.children(ItemId::CONTENT).await.unwrap().is_empty(),
+            "{label}: published unexpected content"
+        );
+        assert!(
+            db.par2_jobs().await.unwrap().is_empty(),
+            "{label}: ambiguity must not start PAR2 repair"
+        );
+    }
+
+    // 6. Positive control: same member name, distinguishable sizes, shuffled obfuscated
+    //    volumes -> both complete files import with exact original bytes.
+    let small = noisy_mkv(63, 40_000);
+    let large = noisy_mkv(64, 60_000);
+    let set_small = rar5_set("clip.mkv", &small, 2);
+    let set_large = rar5_set("clip.mkv", &large, 2);
+    let distinguishable: Vec<_> = [&set_large[1], &set_small[0], &set_large[0], &set_small[1]]
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (format!("d{i}x7k2m9p4w"), v.clone()))
+        .collect();
+    let (server, db, history) = import_posted(&distinguishable, 16 << 10).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    let job = db.item_by_path("/content/tv/job").await.unwrap().unwrap();
+    let mut children = db.children(job.id).await.unwrap();
+    children.sort_by_key(|item| item.size);
+    assert_eq!(children.len(), 2, "{children:?}");
+    let vfs = vfs_on(&server, &db);
+    for (item, expected) in children.iter().zip([small.as_slice(), large.as_slice()]) {
+        let (size, mut reader) = open(&vfs, &item.path).await;
+        assert_eq!(size, expected.len() as u64);
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).await.unwrap();
+        assert!(got == expected, "bytes mismatch for {}", item.path);
+    }
+
+    // 7. Unnumbered RAR4 sets (4-volume .part01/.part00/.r01 schemes, obfuscated [0, None, 2])
+    //    and retiring an abandoned sidecar before a renamed movie continuation.
+    let four_vol_data = noisy_mkv(65, 80_000);
+    let four_vols = rar4_set("clip.mkv", &four_vol_data, 20_000, 0x30, false);
+    let named_unnumbered: Vec<_> = four_vols
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            (
+                format!("k3j9x0q2.part{:02}.rar", i + 1),
+                rar4_without_end(v.clone()),
+            )
+        })
+        .collect();
+    let part00_unnumbered: Vec<_> = four_vols
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (format!("p.part{i:02}.rar"), rar4_without_end(v.clone())))
+        .collect();
+    let r01_gap_unnumbered = vec![
+        ("g.rar".to_owned(), rar4_without_end(four_vols[0].clone())),
+        ("g.r01".to_owned(), rar4_without_end(four_vols[1].clone())),
+        ("g.r02".to_owned(), rar4_without_end(four_vols[2].clone())),
+        ("g.r03".to_owned(), rar4_without_end(four_vols[3].clone())),
+    ];
+    let three_vol_data = noisy_mkv(66, 60_000);
+    let mut mixed_vols = rar4_set("clip.mkv", &three_vol_data, 20_000, 0x30, false);
+    mixed_vols[1] = rar4_without_end(mixed_vols[1].clone());
+    let obf_mixed: Vec<_> = mixed_vols
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (format!("m{i}x7k2m9p4w"), v))
+        .collect();
+    let retired_sidecar = vec![
+        (
+            "ret.part01.rar".to_owned(),
+            rar4_volume(
+                0,
+                false,
+                &[Rar4Chunk {
+                    name: "notes.txt",
+                    total: 999,
+                    data: &[b'n'; 200],
+                    split_before: false,
+                    split_after: true,
+                    method: 0x30,
+                    encrypted: false,
+                }],
+            ),
+        ),
+        (
+            "ret.part02.rar".to_owned(),
+            rar4_volume(
+                1,
+                false,
+                &[
+                    Rar4Chunk {
+                        name: "notes.txt",
+                        total: 400,
+                        data: &[b'n'; 200],
+                        split_before: true,
+                        split_after: false,
+                        method: 0x30,
+                        encrypted: false,
+                    },
+                    Rar4Chunk {
+                        name: "clip.mkv",
+                        total: first.len(),
+                        data: &first[..20_000],
+                        split_before: false,
+                        split_after: true,
+                        method: 0x30,
+                        encrypted: false,
+                    },
+                ],
+            ),
+        ),
+        (
+            "ret.part03.rar".to_owned(),
+            rar4_volume(
+                2,
+                true,
+                &[Rar4Chunk {
+                    name: "renamed.mkv",
+                    total: first.len(),
+                    data: &first[20_000..],
+                    split_before: true,
+                    split_after: false,
+                    method: 0x30,
+                    encrypted: false,
+                }],
+            ),
+        ),
+    ];
+    for (label, files, expected) in [
+        (
+            "named 4-vol unnumbered",
+            named_unnumbered,
+            four_vol_data.as_slice(),
+        ),
+        (
+            "obfuscated [0, None, 2]",
+            obf_mixed,
+            three_vol_data.as_slice(),
+        ),
+        (
+            "named .part00-.part03 unnumbered",
+            part00_unnumbered,
+            four_vol_data.as_slice(),
+        ),
+        (
+            "named .rar/.r01-.r03 unnumbered",
+            r01_gap_unnumbered,
+            four_vol_data.as_slice(),
+        ),
+        (
+            "retired abandoned sidecar before renamed movie",
+            retired_sidecar,
+            first.as_slice(),
+        ),
+    ] {
+        let (server, db, history) = import_posted(&files, 16 << 10).await;
+        assert_eq!(
+            history.status,
+            JobStatus::Completed,
+            "{label}: {:?}",
+            history.fail_message
+        );
+        let job = db.item_by_path("/content/tv/job").await.unwrap().unwrap();
+        let [item] = &db.children(job.id).await.unwrap()[..] else {
+            panic!("{label}: expected one published file");
+        };
+        let vfs = vfs_on(&server, &db);
+        let (size, mut reader) = open(&vfs, &item.path).await;
+        assert_eq!(size, expected.len() as u64, "{label}");
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).await.unwrap();
+        assert!(got == expected, "{label}: bytes mismatch");
+    }
+
+    // 8. Missing middle volume in an unnumbered named set reports missing volumes, not
+    //    ambiguity.
+    let five_vol_data = noisy_mkv(67, 100_000);
+    let five_vols = rar4_set("clip.mkv", &five_vol_data, 20_000, 0x30, false);
+    let missing_middle = vec![
+        (
+            "gap.part01.rar".to_owned(),
+            rar4_without_end(five_vols[0].clone()),
+        ),
+        (
+            "gap.part02.rar".to_owned(),
+            rar4_without_end(five_vols[1].clone()),
+        ),
+        (
+            "gap.part04.rar".to_owned(),
+            rar4_without_end(five_vols[3].clone()),
+        ),
+        (
+            "gap.part05.rar".to_owned(),
+            rar4_without_end(five_vols[4].clone()),
+        ),
+    ];
+    let (_, db, history) = import_posted(&missing_middle, 16 << 10).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    let msg = history.fail_message.unwrap_or_default();
+    assert!(
+        msg.contains("clip.mkv: RAR volumes are missing"),
+        "expected missing volume error, got: {msg}"
+    );
+    assert_eq!(db.children(ItemId::CONTENT).await.unwrap().len(), 0);
+
+    // 9. Blocked members matched by leaf filename (custom glob that would not match the
+    //    full path) do not cause an ambiguity failure.
+    let txt_a = rar5_set("sub/readme.txt", &[b'a'; 8_000], 2);
+    let txt_b = rar5_set("sub/readme.txt", &[b'b'; 8_000], 2);
+    let with_blocked: Vec<_> = [&txt_a[0], &txt_b[0], &txt_a[1], &txt_b[1], &a[0], &a[1]]
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (format!("b{i}x7k2m9p4w"), v.clone()))
+        .collect();
+    let (xml, articles) = post_files(&with_blocked, 16 << 10);
+    let (_server, queue) = setup(articles).await;
+    queue.update_rules(|r| r.blocklist = vec!["readme.*".to_owned()]);
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert_eq!(published(&db).await, [("job.mkv".to_owned(), 40_000)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn encrypted_rar_volumes_seek_across_volume_boundaries_without_exposing_padding() {
+    use std::io::SeekFrom;
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+
+    let expected: Vec<u8> = (0..9001u32)
+        .map(|i| ((i * 7 + i / 251) & 0xff) as u8)
+        .collect();
+
+    for prefix in ["aes-4v", "aes-4hpv", "aes-5v", "aes-5hpv"] {
+        let files: Vec<(String, Vec<u8>)> = (1..=3)
+            .map(|i| {
+                let name = format!("p.part{i}.rar");
+                let bytes = fixture(&format!("archive/tests/fixtures/{prefix}.part{i}.rar"));
+                (name, bytes)
+            })
+            .collect();
+        let (xml, articles) = post_files(&files, 1024);
+        let (server, queue) = setup(articles).await;
+        let db = queue.db().clone();
+        let id = queue
+            .enqueue(
+                &Submission {
+                    file_name: "job{{test}}.nzb",
+                    category: "tv",
+                    priority: 0,
+                    post_processing: 0,
+                },
+                &xml,
+            )
+            .await
+            .unwrap();
+        assert!(queue.process_next().await, "{prefix}");
+        let history = db.history_entry(id).await.unwrap().unwrap();
+        assert_eq!(
+            history.status,
+            JobStatus::Completed,
+            "{prefix}: {:?}",
+            history.fail_message
+        );
+        let Some(FileMeta::Multipart(m)) = meta(&db, "/content/tv/job/data.bin").await else {
+            panic!("{prefix}: expected multipart file");
+        };
+        assert_eq!(m.parts.len(), 3, "{prefix}");
+        let b1 = usize::try_from(m.parts[0].data.len()).unwrap();
+        let b2 = b1 + usize::try_from(m.parts[1].data.len()).unwrap();
+        if matches!(prefix, "aes-4v" | "aes-5v") {
+            assert_ne!(b1 % 16, 0, "{prefix}: boundary 1 ({b1})");
+            assert_ne!(b2 % 16, 0, "{prefix}: boundary 2 ({b2})");
+        }
+
+        let vfs = vfs_on(&server, &db);
+        let (size, mut reader) = open(&vfs, "/content/tv/job/data.bin").await;
+        assert_eq!(size, expected.len() as u64, "{prefix}");
+
+        // Random seeks before, across, and after both volume boundaries.
+        for (start, len) in [
+            (1, 35),
+            (b1 - 24, 24),
+            (b1 - 19, 43),
+            (b1, 31),
+            (b1 + 1, 29),
+            (b2 - 24, 24),
+            (b2 - 17, 45),
+            (b2, 33),
+            (b2 + 1, 25),
+        ] {
+            reader.seek(SeekFrom::Start(start as u64)).await.unwrap();
+            let mut buf = vec![0; len];
+            reader.read_exact(&mut buf).await.unwrap();
+            assert_eq!(
+                buf,
+                &expected[start..start + len],
+                "{prefix}: seek {start}+{len}"
+            );
+        }
+
+        // Reading through EOF must stop at 9001 bytes without exposing the 7 padding bytes.
+        reader.seek(SeekFrom::Start(8980)).await.unwrap();
+        let mut tail = Vec::new();
+        reader.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, &expected[8980..], "{prefix}: tail to EOF");
+
+        // Full sequential read from start matches plaintext exactly.
+        reader.seek(SeekFrom::Start(0)).await.unwrap();
+        let mut full = Vec::new();
+        reader.read_to_end(&mut full).await.unwrap();
+        assert_eq!(full, expected, "{prefix}: full read");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rar4_volume_without_end_header_imports_when_complete_and_fails_when_truncated_by_one_byte()
+{
+    use tokio::io::AsyncReadExt as _;
+
+    let video = noisy_mkv(71, 24_000);
+    let complete = rar4_without_end(rar4_volume(
+        0,
+        true,
+        &[Rar4Chunk {
+            name: "clip.mkv",
+            total: video.len(),
+            data: &video,
+            split_before: false,
+            split_after: false,
+            method: 0x30,
+            encrypted: false,
+        }],
+    ));
+
+    let (server, db, history) =
+        import_posted(&[("complete.rar".to_owned(), complete.clone())], 8 << 10).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    let job = db.item_by_path("/content/tv/job").await.unwrap().unwrap();
+    let [item] = &db.children(job.id).await.unwrap()[..] else {
+        panic!("expected one published file");
+    };
+    let vfs = vfs_on(&server, &db);
+    let (size, mut reader) = open(&vfs, &item.path).await;
+    assert_eq!(size, video.len() as u64);
+    let mut got = Vec::new();
+    reader.read_to_end(&mut got).await.unwrap();
+    assert!(
+        got == video,
+        "complete volume without end header reads back"
+    );
+
+    let truncated = complete[..complete.len() - 1].to_vec();
+    let (_, db, history) = import_posted(&[("truncated.rar".to_owned(), truncated)], 8 << 10).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    let msg = history.fail_message.unwrap_or_default();
+    assert!(
+        msg.contains("truncated.rar") && msg.contains("past the end of the volume"),
+        "unexpected truncation failure: {msg}"
+    );
+    assert!(
+        db.children(ItemId::CONTENT).await.unwrap().is_empty(),
+        "truncated volume must not publish content"
     );
 }
 

@@ -1,7 +1,7 @@
 //! Archive sets: stored RAR and 7z members mapped onto their volumes' segments, nested
 //! archives included.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::ops::Range;
 use std::pin::Pin;
@@ -99,14 +99,30 @@ async fn member_crypt(job: &Job, name: &str, enc: &Encryption, size: u64) -> Res
     })
 }
 
+struct ScannedVolume {
+    vol: Volume,
+    format: Option<Format>,
+    /// Zero-based volume number from the RAR header, or filled from filename numbering
+    /// when the named set uses a single consistent scheme that agrees with headers.
+    number: Option<u32>,
+    entries: Vec<rar::Entry>,
+}
+
 #[allow(clippy::struct_excessive_bools)] // reason: independent facts gathered from the headers
 struct Member {
     name: String,
+    format: Option<Format>,
     size: Option<u64>,
-    /// No two of its headers gave different sizes.
-    sized: bool,
-    /// A continuation with another name joined it.
-    renamed: bool,
+    /// Packed byte length accumulated across the entries joined so far.
+    packed_len: u64,
+    /// Volume number of the last entry joined, when known or inferred from a consecutive join.
+    last_volume: Option<u32>,
+    /// Index in `scans` of the last entry joined (a volume cannot continue itself).
+    last_scan: usize,
+    /// Started with `split_before`: no first part was seen.
+    headless: bool,
+    /// Disqualified as an ambiguous blocked member or uncompletable plain sidecar.
+    dropped: bool,
     stored: bool,
     encrypted: bool,
     /// From the first volume: the whole member is one CBC chain.
@@ -119,6 +135,93 @@ struct Member {
     chunks: Vec<(usize, Range<u64>)>,
 }
 
+fn leaf_of(name: &str) -> &str {
+    name.rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or(name)
+}
+
+/// Parses filename volume numbering as `(is_part_scheme, raw_number)`: `.partNN.rar`
+/// yields `(true, NN)` (keeping `.part00` distinct from `.part01`), while `.rar` yields
+/// `(false, 0)` and `.r00`..`.z99` yield `(false, 1..)`.
+fn filename_volume_key(name: &str) -> Option<(bool, u32)> {
+    let lower = leaf_of(name).to_ascii_lowercase();
+    let (stem, ext) = lower.rsplit_once('.')?;
+    if ext == "rar" {
+        if let Some((_, part)) = stem.rsplit_once(".part")
+            && !part.is_empty()
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(n) = part.parse::<u32>()
+        {
+            return Some((true, n));
+        }
+        return Some((false, 0));
+    }
+    let letter = ext.bytes().next()?;
+    if matches!(letter, b'r'..=b'z')
+        && ext.len() == 3
+        && ext[1..].bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = ext[1..].parse::<u32>()
+    {
+        return Some((false, u32::from(letter - b'r') * 100 + n + 1));
+    }
+    None
+}
+
+/// Fills missing header volume numbers from filename numbering in a `named` set when
+/// filenames carry a uniform scheme with distinct values that agrees with every header
+/// number present (allowing one constant offset when leading volumes are missing).
+fn apply_filename_numbers(scans: &mut [ScannedVolume], named: bool) {
+    if !named || scans.len() < 2 {
+        return;
+    }
+    let Some(keys): Option<Vec<(bool, u32)>> = scans
+        .iter()
+        .map(|s| filename_volume_key(&s.vol.name))
+        .collect()
+    else {
+        return;
+    };
+    let is_part = keys[0].0;
+    if !keys.iter().all(|&(part, _)| part == is_part) {
+        return;
+    }
+    let nums: Vec<u32> = keys.into_iter().map(|(_, n)| n).collect();
+    let min = *nums.iter().min().expect("scans has at least 2 elements");
+    let max = *nums.iter().max().expect("scans has at least 2 elements");
+    if min == max {
+        return;
+    }
+    let positions: Vec<u32> = if is_part {
+        nums.into_iter().map(|n| n - min).collect()
+    } else {
+        // Old-style archivers sometimes start at `.r01` after `.rar` (skipping `.r00`).
+        let skip_r00 = min == 0 && !nums.contains(&1);
+        nums.into_iter()
+            .map(|n| if skip_r00 && n >= 2 { n - 1 } else { n })
+            .collect()
+    };
+    // Every header number present must share one constant offset from `positions`.
+    let mut offset: Option<u32> = None;
+    for (scan, &pos) in scans.iter().zip(&positions) {
+        if let Some(h) = scan.number {
+            let Some(diff) = h.checked_sub(pos) else {
+                return;
+            };
+            if offset.is_some_and(|prev| prev != diff) {
+                return;
+            }
+            offset = Some(diff);
+        }
+    }
+    let shift = offset.unwrap_or(0);
+    for (scan, pos) in scans.iter_mut().zip(positions) {
+        if scan.number.is_none() {
+            scan.number = pos.checked_add(shift);
+        }
+    }
+}
+
 /// Reads `vols` as one group of RAR volumes. `named` says their file names put them in
 /// one set; without it the group is every volume known only by its signature, which
 /// may hold unrelated archives.
@@ -128,7 +231,7 @@ pub(super) async fn rar_set(
     set: Option<usize>,
     named: bool,
 ) -> Result<Vec<Output>, Error> {
-    let scans = join_all(vols.into_iter().map(|vol| {
+    let mut scans = join_all(vols.into_iter().map(|vol| {
         let job = Arc::clone(job);
         // A wrong password fails the key (RAR5) or the header decode (RAR4).
         async move {
@@ -141,82 +244,32 @@ pub(super) async fn rar_set(
     .into_iter()
     .collect::<Result<Vec<_>, _>>()?;
     job.note_set(set, ArchiveSet::scanned);
-    let mut scans = scans;
-    // Repeated numbers are interleaved sets; member names keep them apart.
-    if scans.iter().all(|(_, v, _)| v.number.is_some()) {
-        scans.sort_by_key(|(_, v, _)| v.number);
+    apply_filename_numbers(&mut scans, named);
+    // Repeated numbers are interleaved sets; member names, formats and sizes keep them apart.
+    // Keep listing order when any volume lacks a number so an unnumbered middle part is not
+    // pushed past a higher-numbered closing volume.
+    let sorted_by_number = scans.iter().all(|s| s.number.is_some());
+    if sorted_by_number {
+        scans.sort_by_key(|s| s.number);
     }
 
-    let mut members: Vec<Member> = Vec::new();
-    let mut headless = HashSet::new();
-    for (index, (vol, _, entries)) in scans.iter().enumerate() {
-        for e in entries {
-            // An encrypted volume's offsets are plaintext; its chunk becomes a slice.
-            let (part, chunk) = if vol.crypt.is_some() {
-                let chunk = (e.data.start < e.data.end).then(|| (index, e.data.clone()));
-                (Vec::new(), chunk)
-            } else {
-                (vol.part(e.data.clone(), e.split_after)?, None)
-            };
-            let opened = e
-                .split_before
-                .then(|| continued(&members, e, named))
-                .flatten();
-            let member = if let Some(i) = opened {
-                &mut members[i]
-            } else {
-                // A continuation of a member no earlier volume opened.
-                if e.split_before {
-                    headless.insert(members.len());
-                }
-                members.push(Member {
-                    name: e.name.clone(),
-                    size: e.size,
-                    sized: true,
-                    renamed: false,
-                    stored: true,
-                    encrypted: false,
-                    crypt: e.crypt.clone(),
-                    open: false,
-                    parts: Vec::new(),
-                    chunks: Vec::new(),
-                });
-                members.last_mut().expect("pushed above")
-            };
-            member.parts.extend(part);
-            member.chunks.extend(chunk);
-            member.stored &= e.stored;
-            member.encrypted |= e.encrypted;
-            member.open = e.split_after;
-            member.sized &= sizes_agree(member.size, e.size);
-            member.renamed |= member.name != e.name;
-            member.size = e.size.or(member.size);
-        }
-    }
+    let members = RarAssembly::new(job, &scans, named, sorted_by_number).run()?;
 
     let mut out = Vec::new();
-    for (i, m) in members.into_iter().enumerate() {
+    for m in members {
+        let leaf = leaf_of(&m.name);
         // A member never imported needs no streamable flags.
-        if job.blocks(&m.name) {
+        if job.blocks(leaf) {
             continue;
         }
-        if m.open || headless.contains(&i) {
+        if m.dropped || m.open || m.headless {
             // Like a missing sidecar: an incomplete plain non-media member is left out.
-            let leaf = m.name.rsplit(['/', '\\']).next().unwrap_or(&m.name);
             if names::classify(leaf) == Kind::Plain && media::kind(leaf).is_none() {
                 tracing::warn!(target: "infinidysk_queue::import", member = %m.name, reason = "RAR volumes are missing", "leaving out incomplete archive member");
                 continue;
             }
             return Err(Error::Missing(format!(
                 "{}: RAR volumes are missing",
-                m.name
-            )));
-        }
-        // A renamed join rests on the headers' sizes, so a header that disagrees before
-        // or after it leaves nothing to check the join against.
-        if m.renamed && !m.sized {
-            return Err(Error::Missing(format!(
-                "{}: RAR volumes are missing or inconsistent",
                 m.name
             )));
         }
@@ -232,7 +285,7 @@ pub(super) async fn rar_set(
                 Ok(()) => {
                     let mut slices = Vec::with_capacity(m.chunks.len());
                     for (index, range) in m.chunks {
-                        slices.extend(scans[index].0.slice(job, range).await?);
+                        slices.extend(scans[index].vol.slice(job, range).await?);
                     }
                     let meta = FileMeta::Sliced(SlicedFile { slices });
                     let path = path_of(&m.name);
@@ -301,24 +354,601 @@ pub(super) async fn rar_set(
     Ok(out)
 }
 
-/// The open member that the continuation `e` belongs to.
-///
-/// Member names keep interleaved sets apart. Some posts rename the member after the
-/// first volume, which unpackers ignore: they follow the volume order and keep the
-/// first name. So in a `named` set a continuation that matches no name joins the only
-/// open member, unless any two headers disagree about the member's size. Volumes
-/// grouped by signature alone may be unrelated archives, so there only a name joins.
-fn continued(members: &[Member], e: &rar::Entry, named: bool) -> Option<usize> {
-    if let Some(i) = members.iter().rposition(|m| m.open && m.name == e.name) {
-        return Some(i);
+/// Joins split entries across `scans` into members, failing without repair if multiple
+/// open members or remaining continuations plausibly fit a possible output.
+struct RarAssembly<'a> {
+    job: &'a Job,
+    scans: &'a [ScannedVolume],
+    named: bool,
+    sorted_by_number: bool,
+    /// Name -> entry coordinates, built only for unsorted scans so distinct-name lookups
+    /// stay linear instead of scanning every volume.
+    entries_by_name: HashMap<&'a str, Vec<(usize, usize)>>,
+    members: Vec<Member>,
+    open_members: Vec<usize>,
+    headless_entries: Vec<(usize, usize)>,
+    skip_entries: Vec<(usize, usize)>,
+}
+
+impl<'a> RarAssembly<'a> {
+    fn new(job: &'a Job, scans: &'a [ScannedVolume], named: bool, sorted_by_number: bool) -> Self {
+        let mut entries_by_name: HashMap<&'a str, Vec<(usize, usize)>> = HashMap::new();
+        if !sorted_by_number {
+            for (s_idx, scan) in scans.iter().enumerate() {
+                for (e_idx, e) in scan.entries.iter().enumerate() {
+                    entries_by_name
+                        .entry(e.name.as_str())
+                        .or_default()
+                        .push((s_idx, e_idx));
+                }
+            }
+        }
+        Self {
+            job,
+            scans,
+            named,
+            sorted_by_number,
+            entries_by_name,
+            members: Vec::new(),
+            open_members: Vec::new(),
+            headless_entries: Vec::new(),
+            skip_entries: Vec::new(),
+        }
     }
-    if !named {
-        return None;
+
+    fn run(mut self) -> Result<Vec<Member>, Error> {
+        for (scan_idx, scan) in self.scans.iter().enumerate() {
+            if self.sorted_by_number
+                && let Some(cur) = scan.number
+            {
+                // Retire open members whose next consecutive volume has already passed so
+                // an abandoned member cannot block a renamed continuation of a later one.
+                // `m.open` stays `true` so the abandoned member is still dropped or failed.
+                self.open_members.retain(|&i| {
+                    self.members[i]
+                        .last_volume
+                        .is_none_or(|prev| prev.checked_add(1).is_some_and(|want| cur <= want))
+                });
+            }
+            for (entry_idx, e) in scan.entries.iter().enumerate() {
+                if self.skip_entries.contains(&(scan_idx, entry_idx)) {
+                    continue;
+                }
+                // An encrypted volume's offsets are plaintext; its chunk becomes a slice.
+                let (part, chunk) = if scan.vol.crypt.is_some() {
+                    let chunk = (e.data.start < e.data.end).then(|| (scan_idx, e.data.clone()));
+                    (Vec::new(), chunk)
+                } else {
+                    (scan.vol.part(e.data.clone(), e.split_after)?, None)
+                };
+                let opened = if e.split_before {
+                    let matches = self.matching_members(scan, scan_idx, e);
+                    if matches.is_empty() {
+                        if !self.sorted_by_number {
+                            let later_openers =
+                                self.later_competing_openers((scan_idx, entry_idx), e, &[]);
+                            if later_openers.len() > 1
+                                && let Some(opener) = later_openers.iter().find(|opener| {
+                                    self.can_complete_output(
+                                        opener,
+                                        (scan_idx, entry_idx),
+                                        (scan_idx, entry_idx),
+                                        e,
+                                    )
+                                })
+                            {
+                                return Err(Error::Unrepairable(format!(
+                                    "{}: RAR continuation is ambiguous across volumes",
+                                    opener.name
+                                )));
+                            }
+                        }
+                        None
+                    } else {
+                        let per_match: Vec<(usize, Vec<(usize, usize)>)> = matches
+                            .iter()
+                            .copied()
+                            .map(|i| {
+                                let comps = self.competing_continuations(i, (scan_idx, entry_idx));
+                                (i, comps)
+                            })
+                            .collect();
+                        let later_openers = if self.sorted_by_number {
+                            Vec::new()
+                        } else {
+                            self.later_competing_openers((scan_idx, entry_idx), e, &matches)
+                        };
+                        let ambiguous = matches.len() > 1
+                            || !later_openers.is_empty()
+                            || per_match.iter().any(|(_, comps)| !comps.is_empty());
+                        if ambiguous {
+                            let affected_name = per_match
+                                .iter()
+                                .find_map(|(i, comps)| {
+                                    let m = &self.members[*i];
+                                    let ok = self.can_complete_output(
+                                        m,
+                                        (scan_idx, entry_idx),
+                                        (scan_idx, entry_idx),
+                                        e,
+                                    ) || comps.iter().any(|&(cs, ce)| {
+                                        self.can_complete_output(
+                                            m,
+                                            (scan_idx, entry_idx),
+                                            (cs, ce),
+                                            &self.scans[cs].entries[ce],
+                                        )
+                                    });
+                                    ok.then(|| m.name.clone())
+                                })
+                                .or_else(|| {
+                                    later_openers
+                                        .iter()
+                                        .find(|opener| {
+                                            self.can_complete_output(
+                                                opener,
+                                                (scan_idx, entry_idx),
+                                                (scan_idx, entry_idx),
+                                                e,
+                                            )
+                                        })
+                                        .map(|opener| opener.name.clone())
+                                });
+                            if let Some(name) = affected_name {
+                                return Err(Error::Unrepairable(format!(
+                                    "{name}: RAR continuation is ambiguous across volumes"
+                                )));
+                            }
+                            // Every matching open member is blocked or an uncompletable plain
+                            // sidecar. Close and drop them, skipping only competitors that do
+                            // not belong by name to another still-open or later-opened member.
+                            for &(i, _) in &per_match {
+                                self.members[i].open = false;
+                                self.members[i].dropped = true;
+                                self.open_members.retain(|&idx| idx != i);
+                            }
+                            for (i, comps) in per_match {
+                                let dropped_name = &self.members[i].name;
+                                for (cs, ce) in comps {
+                                    let other_entry = &self.scans[cs].entries[ce];
+                                    let fits_other_open = self.open_members.iter().any(|&oi| {
+                                        self.members[oi].name == other_entry.name
+                                            && fits(
+                                                &self.members[oi],
+                                                &self.scans[cs],
+                                                cs,
+                                                other_entry,
+                                            )
+                                    });
+                                    let owned_by_other_opener = other_entry.name != *dropped_name
+                                        && self.has_split_opener_for(&other_entry.name);
+                                    if !fits_other_open && !owned_by_other_opener {
+                                        self.skip_entries.push((cs, ce));
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        Some(matches[0])
+                    }
+                } else {
+                    None
+                };
+                let entry_len = e.data.end.saturating_sub(e.data.start);
+                let member_idx = if let Some(i) = opened {
+                    let member = &mut self.members[i];
+                    member.packed_len = member.packed_len.saturating_add(entry_len);
+                    member.last_volume = scan
+                        .number
+                        .or_else(|| member.last_volume.and_then(|n| n.checked_add(1)));
+                    member.last_scan = scan_idx;
+                    member.size = member.size.or(e.size);
+                    i
+                } else {
+                    if e.split_before {
+                        self.headless_entries.push((scan_idx, entry_idx));
+                    }
+                    self.members.push(Member {
+                        name: e.name.clone(),
+                        format: scan.format,
+                        size: e.size,
+                        packed_len: entry_len,
+                        last_volume: scan.number,
+                        last_scan: scan_idx,
+                        headless: e.split_before,
+                        dropped: false,
+                        stored: true,
+                        encrypted: false,
+                        crypt: e.crypt.clone(),
+                        open: false,
+                        parts: Vec::new(),
+                        chunks: Vec::new(),
+                    });
+                    self.members.len() - 1
+                };
+                let member = &mut self.members[member_idx];
+                member.parts.extend(part);
+                member.chunks.extend(chunk);
+                member.stored &= e.stored;
+                member.encrypted |= e.encrypted;
+                member.open = e.split_after;
+                if e.split_after {
+                    if !self.open_members.contains(&member_idx) {
+                        self.open_members.push(member_idx);
+                    }
+                } else {
+                    self.open_members.retain(|&idx| idx != member_idx);
+                }
+            }
+        }
+        Ok(self.members)
     }
-    let mut open = members.iter().enumerate().filter(|(_, m)| m.open);
-    let (i, m) = open.next()?;
-    let same_size = m.sized && sizes_agree(m.size, e.size);
-    (open.next().is_none() && same_size).then_some(i)
+
+    /// Open members that continuation `e` plausibly continues.
+    fn matching_members(
+        &self,
+        scan: &ScannedVolume,
+        scan_idx: usize,
+        e: &rar::Entry,
+    ) -> Vec<usize> {
+        let same: Vec<usize> = self
+            .open_members
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let m = &self.members[i];
+                m.name == e.name && fits(m, scan, scan_idx, e)
+            })
+            .collect();
+        if !same.is_empty() || !self.named {
+            return same;
+        }
+        if let [i] = self.open_members.as_slice()
+            && fits(&self.members[*i], scan, scan_idx, e)
+        {
+            return vec![*i];
+        }
+        Vec::new()
+    }
+
+    /// Unskipped continuations (after `at`, plus earlier headless entries when scans are
+    /// not sorted by volume number) that could also continue `self.members[m_idx]`.
+    fn competing_continuations(&self, m_idx: usize, at: (usize, usize)) -> Vec<(usize, usize)> {
+        let m = &self.members[m_idx];
+        let sole_open = self.named && self.open_members.len() == 1;
+        let mut competitors = Vec::new();
+        if !self.sorted_by_number && !sole_open {
+            if let Some(coords) = self.entries_by_name.get(m.name.as_str()) {
+                for &(s_idx, e_idx) in coords {
+                    if (s_idx, e_idx) == at || self.skip_entries.contains(&(s_idx, e_idx)) {
+                        continue;
+                    }
+                    if (s_idx, e_idx) < at && !self.headless_entries.contains(&(s_idx, e_idx)) {
+                        continue;
+                    }
+                    let scan = &self.scans[s_idx];
+                    let other = &scan.entries[e_idx];
+                    if other.split_before && fits(m, scan, s_idx, other) {
+                        competitors.push((s_idx, e_idx));
+                    }
+                }
+            }
+            return competitors;
+        }
+        if !self.sorted_by_number {
+            for &(s_idx, e_idx) in &self.headless_entries {
+                if (s_idx, e_idx) == at || self.skip_entries.contains(&(s_idx, e_idx)) {
+                    continue;
+                }
+                let scan = &self.scans[s_idx];
+                let other = &scan.entries[e_idx];
+                if (other.name == m.name || sole_open) && fits(m, scan, s_idx, other) {
+                    competitors.push((s_idx, e_idx));
+                }
+            }
+        }
+        for (s_idx, scan) in self.scans.iter().enumerate().skip(at.0) {
+            if self.sorted_by_number
+                && let (Some(prev), Some(have)) = (m.last_volume, scan.number)
+                && prev.checked_add(1).is_none_or(|want| have > want)
+            {
+                break;
+            }
+            let start_entry = if s_idx == at.0 { at.1 + 1 } else { 0 };
+            for (e_idx, other) in scan.entries.iter().enumerate().skip(start_entry) {
+                if !other.split_before || self.skip_entries.contains(&(s_idx, e_idx)) {
+                    continue;
+                }
+                if (other.name == m.name || sole_open) && fits(m, scan, s_idx, other) {
+                    competitors.push((s_idx, e_idx));
+                }
+            }
+        }
+        competitors
+    }
+
+    /// Whether any unskipped entry in `self.scans` opens a split member named `name`.
+    fn has_split_opener_for(&self, name: &str) -> bool {
+        if !self.sorted_by_number {
+            return self.entries_by_name.get(name).is_some_and(|coords| {
+                coords.iter().any(|&(s_idx, e_idx)| {
+                    !self.skip_entries.contains(&(s_idx, e_idx)) && {
+                        let e = &self.scans[s_idx].entries[e_idx];
+                        !e.split_before && e.split_after
+                    }
+                })
+            });
+        }
+        self.scans.iter().enumerate().any(|(s_idx, scan)| {
+            scan.entries.iter().enumerate().any(|(e_idx, e)| {
+                !self.skip_entries.contains(&(s_idx, e_idx))
+                    && !e.split_before
+                    && e.split_after
+                    && e.name == name
+            })
+        })
+    }
+
+    /// For unsorted scans, split openers in later scans matching `e.name` (or any matched
+    /// open member's original name) that could also own continuation `e` at `at`.
+    fn later_competing_openers(
+        &self,
+        at: (usize, usize),
+        e: &rar::Entry,
+        matches: &[usize],
+    ) -> Vec<Member> {
+        let cur_scan = &self.scans[at.0];
+        let mut names: Vec<&str> = vec![e.name.as_str()];
+        for &m_idx in matches {
+            let name = self.members[m_idx].name.as_str();
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        let mut openers = Vec::new();
+        for name in names {
+            let Some(coords) = self.entries_by_name.get(name) else {
+                continue;
+            };
+            for &(s_idx, e_idx) in coords {
+                if s_idx <= at.0 || self.skip_entries.contains(&(s_idx, e_idx)) {
+                    continue;
+                }
+                let scan = &self.scans[s_idx];
+                let opener = &scan.entries[e_idx];
+                if opener.split_before || !opener.split_after {
+                    continue;
+                }
+                let hypothetical = Member {
+                    name: opener.name.clone(),
+                    format: scan.format,
+                    size: opener.size,
+                    packed_len: opener.data.end.saturating_sub(opener.data.start),
+                    last_volume: scan.number,
+                    last_scan: s_idx,
+                    headless: false,
+                    dropped: false,
+                    stored: opener.stored,
+                    encrypted: opener.encrypted,
+                    crypt: None,
+                    open: true,
+                    parts: Vec::new(),
+                    chunks: Vec::new(),
+                };
+                if fits(&hypothetical, cur_scan, at.0, e) {
+                    openers.push(hypothetical);
+                }
+            }
+        }
+        openers
+    }
+
+    /// Whether `m` joined with continuation `e` at `cand` (evaluated while processing `at`)
+    /// can still produce a real output. Blocked members and plain non-media sidecars without
+    /// a plausible first or last part are dropped rather than failing the job.
+    fn can_complete_output(
+        &self,
+        m: &Member,
+        at: (usize, usize),
+        cand: (usize, usize),
+        e: &rar::Entry,
+    ) -> bool {
+        let leaf = leaf_of(&m.name);
+        if self.job.blocks(leaf) {
+            return false;
+        }
+        if names::classify(leaf) == Kind::Plain && media::kind(leaf).is_none() {
+            if m.headless {
+                return false;
+            }
+            if e.split_after && !self.has_closing_part(m, at.0.max(cand.0), cand, e) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether an unconsumed scan after `after_scan` holds a plausible final continuation
+    /// for `m` after middle continuation `e` at `cand`, in a single forward pass.
+    fn has_closing_part(
+        &self,
+        m: &Member,
+        after_scan: usize,
+        cand: (usize, usize),
+        e: &rar::Entry,
+    ) -> bool {
+        let cur_vol = self.scans[cand.0]
+            .number
+            .or_else(|| m.last_volume.and_then(|n| n.checked_add(1)));
+        let cur_len = e.data.end.saturating_sub(e.data.start);
+        let known_size = m.size.or(e.size);
+        let plain_stored = m.stored && e.stored && !m.encrypted && !e.encrypted;
+        let Some(base_len) = m.packed_len.checked_add(cur_len) else {
+            return false;
+        };
+
+        // When sorted by volume number and `cur_vol` is known, walk consecutive volume
+        // numbers in one O(N) pass, tracking the [min, max] byte range of each bridging
+        // middle volume so impossible gaps and over/under-length paths are rejected.
+        if self.sorted_by_number
+            && let Some(cur) = cur_vol
+        {
+            let mut acc_min_bytes = base_len;
+            let mut acc_max_bytes = base_len;
+            let mut step_vol = cur.checked_add(1);
+            let mut step_mid_bounds: Option<(u64, u64)> = None;
+            for (s_idx, scan) in self.scans.iter().enumerate().skip(after_scan + 1) {
+                let Some(v) = scan.number else {
+                    continue;
+                };
+                if v <= cur {
+                    continue;
+                }
+                while let Some(want) = step_vol
+                    && v > want
+                {
+                    let Some((min_mid, max_mid)) = step_mid_bounds.take() else {
+                        return false;
+                    };
+                    let Some(next_min) = acc_min_bytes.checked_add(min_mid) else {
+                        return false;
+                    };
+                    acc_min_bytes = next_min;
+                    acc_max_bytes = acc_max_bytes.saturating_add(max_mid);
+                    step_vol = want.checked_add(1);
+                }
+                if step_vol != Some(v) {
+                    return false;
+                }
+                if m.format.zip(scan.format).is_some_and(|(a, b)| a != b) {
+                    continue;
+                }
+                for (e_idx, other) in scan.entries.iter().enumerate() {
+                    if !other.split_before
+                        || self.skip_entries.contains(&(s_idx, e_idx))
+                        || !sizes_agree(known_size, other.size)
+                        || (other.name != m.name && !self.named)
+                    {
+                        continue;
+                    }
+                    let other_len = other.data.end.saturating_sub(other.data.start);
+                    if other.split_after {
+                        if plain_stored
+                            && other.stored
+                            && !other.encrypted
+                            && let Some(total) = known_size.or(other.size)
+                            && acc_min_bytes
+                                .checked_add(other_len)
+                                .is_none_or(|len| len > total)
+                        {
+                            continue;
+                        }
+                        step_mid_bounds = Some(match step_mid_bounds {
+                            Some((lo, hi)) => (lo.min(other_len), hi.max(other_len)),
+                            None => (other_len, other_len),
+                        });
+                    } else {
+                        if plain_stored
+                            && other.stored
+                            && !other.encrypted
+                            && let Some(total) = known_size.or(other.size)
+                        {
+                            let Some(min_len) = acc_min_bytes.checked_add(other_len) else {
+                                continue;
+                            };
+                            let max_len = acc_max_bytes.saturating_add(other_len);
+                            if min_len > total || max_len < total {
+                                continue;
+                            }
+                        }
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        for (s_idx, scan) in self.scans.iter().enumerate().skip(after_scan + 1) {
+            if let (Some(cur), Some(other_vol)) = (cur_vol, scan.number)
+                && other_vol <= cur
+            {
+                continue;
+            }
+            let immediate_next = cur_vol
+                .zip(scan.number)
+                .is_some_and(|(cur, other_vol)| cur.checked_add(1) == Some(other_vol));
+            for (e_idx, other) in scan.entries.iter().enumerate() {
+                if !other.split_before
+                    || other.split_after
+                    || self.skip_entries.contains(&(s_idx, e_idx))
+                    || m.format.zip(scan.format).is_some_and(|(a, b)| a != b)
+                    || !sizes_agree(known_size, other.size)
+                    || (other.name != m.name && !self.named)
+                {
+                    continue;
+                }
+                if plain_stored
+                    && other.stored
+                    && !other.encrypted
+                    && let Some(total) = known_size.or(other.size)
+                {
+                    let other_len = other.data.end.saturating_sub(other.data.start);
+                    let Some(len) = base_len.checked_add(other_len) else {
+                        continue;
+                    };
+                    if immediate_next {
+                        if len != total {
+                            continue;
+                        }
+                    } else if len > total {
+                        continue;
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Whether continuation `e` from `scan` can follow `m` based on headers already read.
+fn fits(m: &Member, scan: &ScannedVolume, scan_idx: usize, e: &rar::Entry) -> bool {
+    if !m.open || m.last_scan == scan_idx {
+        return false;
+    }
+    if m.format.zip(scan.format).is_some_and(|(a, b)| a != b) {
+        return false;
+    }
+    if m.last_volume
+        .zip(scan.number)
+        .is_some_and(|(prev, next)| prev.checked_add(1) != Some(next))
+    {
+        return false;
+    }
+    if !sizes_agree(m.size, e.size) {
+        return false;
+    }
+    if m.stored
+        && e.stored
+        && !m.encrypted
+        && !e.encrypted
+        && let Some(total) = m.size.or(e.size)
+    {
+        let Some(len) = m
+            .packed_len
+            .checked_add(e.data.end.saturating_sub(e.data.start))
+        else {
+            return false;
+        };
+        if e.split_after || m.headless {
+            if len > total {
+                return false;
+            }
+        } else if len != total {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether two headers can describe one member: a size a header leaves out fits any.
@@ -354,11 +984,7 @@ fn sliced(m: &Member) -> Result<(), Error> {
     Ok(())
 }
 
-async fn scan_rar(
-    job: &Job,
-    vol: Volume,
-    set: Option<usize>,
-) -> Result<(Volume, rar::Volume, Vec<rar::Entry>), Error> {
+async fn scan_rar(job: &Job, vol: Volume, set: Option<usize>) -> Result<ScannedVolume, Error> {
     let mut scanner = rar::Scanner::new();
     let mut entries = Vec::new();
     let (mut at, mut buf) = (0, Vec::new());
@@ -402,9 +1028,15 @@ async fn scan_rar(
             rar::Step::End { .. } => break,
         }
     }
-    job.note_set(set, |s| s.rar(scanner.format()));
-    let header = scanner.volume().clone();
-    Ok((vol, header, entries))
+    let format = scanner.format();
+    job.note_set(set, |s| s.rar(format));
+    let number = scanner.volume().number;
+    Ok(ScannedVolume {
+        vol,
+        format,
+        number,
+        entries,
+    })
 }
 
 fn archive_error(job: &Job, name: &str, error: &infinidysk_archive::Error) -> Error {
@@ -495,7 +1127,7 @@ pub(super) async fn sevenzip_set(
         // Mapping an entry rescans every volume's segments and may not await, so a large
         // archive would otherwise run past the inspection deadline without a cancel point.
         tokio::task::consume_budget().await;
-        if job.blocks(&e.name) {
+        if job.blocks(leaf_of(&e.name)) {
             continue;
         }
         if e.encrypted {
@@ -617,17 +1249,18 @@ pub(super) fn expand(job: &Arc<Job>, outputs: Vec<Output>, level: usize) -> Outp
         }
         for ((kind, dir, name), mut members) in sets {
             members.sort_unstable_by_key(|(n, _)| *n);
-            let numbers: Vec<u32> = members.iter().map(|(n, _)| *n).collect();
-            let vols = members.into_iter().map(|(_, v)| v).collect();
             let archive = if kind == 0 {
                 ArchiveType::Rar5
             } else {
                 ArchiveType::SevenZip
             };
             let set = job.open_set(archive, level, &dir)?;
-            let mut found = match kind {
-                0 => rar_set(job, vols, set, !name.is_empty()).await?,
-                _ => sevenzip_set(job, vols, &numbers, set).await?,
+            let mut found = if kind == 0 {
+                let vols = members.into_iter().map(|(_, v)| v).collect();
+                rar_set(job, vols, set, !name.is_empty()).await?
+            } else {
+                let (numbers, vols): (Vec<u32>, Vec<Volume>) = members.into_iter().unzip();
+                sevenzip_set(job, vols, &numbers, set).await?
             };
             for o in &mut found {
                 o.path.splice(0..0, dir.iter().cloned());
@@ -636,4 +1269,243 @@ pub(super) fn expand(job: &Arc<Job>, outputs: Vec<Output>, level: usize) -> Outp
         }
         Ok(out)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(
+        name: &str,
+        size: Option<u64>,
+        len: u64,
+        split_before: bool,
+        split_after: bool,
+    ) -> rar::Entry {
+        rar::Entry {
+            name: name.to_owned(),
+            data: 0..len,
+            size,
+            crc32: None,
+            split_before,
+            split_after,
+            stored: true,
+            solid: false,
+            encrypted: false,
+            crypt: None,
+        }
+    }
+
+    fn scanned_named(
+        name: &str,
+        format: Format,
+        number: Option<u32>,
+        entries: Vec<rar::Entry>,
+    ) -> ScannedVolume {
+        ScannedVolume {
+            vol: Volume::of(
+                name.to_owned(),
+                &FileMeta::Multipart(MultipartFile {
+                    parts: Vec::new(),
+                    crypt: None,
+                }),
+            ),
+            format: Some(format),
+            number,
+            entries,
+        }
+    }
+
+    fn scanned(format: Format, number: Option<u32>, entries: Vec<rar::Entry>) -> ScannedVolume {
+        scanned_named("vol.rar", format, number, entries)
+    }
+
+    fn open_member(
+        name: &str,
+        format: Format,
+        size: Option<u64>,
+        packed_len: u64,
+        last_volume: Option<u32>,
+        headless: bool,
+    ) -> Member {
+        Member {
+            name: name.to_owned(),
+            format: Some(format),
+            size,
+            packed_len,
+            last_volume,
+            last_scan: 0,
+            headless,
+            dropped: false,
+            stored: true,
+            encrypted: false,
+            crypt: None,
+            open: true,
+            parts: Vec::new(),
+            chunks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn leaf_of_handles_separators_and_trailing_slashes() {
+        assert_eq!(leaf_of("sub\\dir\\notes.txt"), "notes.txt");
+        assert_eq!(leaf_of("sub/readme.txt/"), "readme.txt");
+        assert_eq!(leaf_of("plain.mkv"), "plain.mkv");
+    }
+
+    #[test]
+    fn apply_filename_numbers_handles_part00_r01_gaps_and_duplicates() {
+        let vol = |name: &str, h: Option<u32>| scanned_named(name, Format::Rar4, h, vec![]);
+
+        // .part00..part03 stays distinct and consecutive (0..4).
+        let mut part00 = vec![
+            vol("p.part00.rar", None),
+            vol("p.part01.rar", None),
+            vol("p.part02.rar", None),
+            vol("p.part03.rar", None),
+        ];
+        apply_filename_numbers(&mut part00, true);
+        assert_eq!(
+            part00.iter().map(|s| s.number).collect::<Vec<_>>(),
+            [Some(0), Some(1), Some(2), Some(3)]
+        );
+
+        // .rar/.r01/.r02/.r03 (skipping .r00) maps to 0..4.
+        let mut r01 = vec![
+            vol("g.rar", None),
+            vol("g.r01", None),
+            vol("g.r02", None),
+            vol("g.r03", None),
+        ];
+        apply_filename_numbers(&mut r01, true);
+        assert_eq!(
+            r01.iter().map(|s| s.number).collect::<Vec<_>>(),
+            [Some(0), Some(1), Some(2), Some(3)]
+        );
+
+        // Missing middle volume (.part03 absent) preserves the gap (0, 1, 3, 4).
+        let mut missing_mid = vec![
+            vol("m.part01.rar", None),
+            vol("m.part02.rar", None),
+            vol("m.part04.rar", None),
+            vol("m.part05.rar", None),
+        ];
+        apply_filename_numbers(&mut missing_mid, true);
+        assert_eq!(
+            missing_mid.iter().map(|s| s.number).collect::<Vec<_>>(),
+            [Some(0), Some(1), Some(3), Some(4)]
+        );
+
+        // All volumes sharing one filename stay None.
+        let mut shared = vec![vol("a.rar", None), vol("a.rar", None), vol("a.rar", None)];
+        apply_filename_numbers(&mut shared, true);
+        assert!(shared.iter().all(|s| s.number.is_none()));
+    }
+
+    #[test]
+    fn fits_enforces_volume_format_and_packed_length_bounds() {
+        let m = open_member("clip.mkv", Format::Rar4, Some(100), 40, Some(0), false);
+        let good_mid = entry("clip.mkv", Some(100), 30, true, true);
+        let over_mid = entry("clip.mkv", Some(100), 61, true, true);
+        let short_end = entry("clip.mkv", Some(100), 50, true, false);
+        let exact_end = entry("clip.mkv", Some(100), 60, true, false);
+
+        // Same scan index cannot continue itself.
+        let same_scan = scanned(Format::Rar4, Some(1), vec![]);
+        assert!(!fits(&m, &same_scan, 0, &good_mid));
+        // Format mismatch rejected.
+        let rar5 = scanned(Format::Rar5, Some(1), vec![]);
+        assert!(!fits(&m, &rar5, 1, &good_mid));
+        // Non-consecutive volume number rejected.
+        let skipped = scanned(Format::Rar4, Some(2), vec![]);
+        assert!(!fits(&m, &skipped, 1, &good_mid));
+        // Middle part exceeding total rejected; exact final part accepted; short final rejected.
+        let next = scanned(Format::Rar4, Some(1), vec![]);
+        assert!(fits(&m, &next, 1, &good_mid));
+        assert!(!fits(&m, &next, 1, &over_mid));
+        assert!(!fits(&m, &next, 1, &short_end));
+        assert!(fits(&m, &next, 1, &exact_end));
+    }
+
+    #[test]
+    fn has_closing_part_rejects_same_volume_number_and_missing_gap_volume() {
+        let m = open_member("notes.bin", Format::Rar4, Some(100), 30, Some(0), false);
+        let mid_a = entry("notes.bin", Some(100), 30, true, true);
+        let mid_b = entry("notes.bin", Some(100), 30, true, true);
+        let same_num_end = entry("notes.bin", Some(100), 40, true, false);
+        let next_num_end = entry("notes.bin", Some(100), 40, true, false);
+        let gap_end = entry("notes.bin", Some(100), 20, true, false);
+        let client = Arc::new(infinidysk_nntp::Client::new(Vec::new()));
+        let job = super::super::job(
+            &client,
+            &super::super::Rules::default(),
+            None,
+            Arc::new(super::super::Progress::default()),
+            None,
+            None,
+            false,
+        );
+
+        // A final part with volume number 1 cannot follow a middle part also numbered 1.
+        let scans_conflict = vec![
+            scanned(
+                Format::Rar4,
+                Some(0),
+                vec![entry("notes.bin", Some(100), 30, false, true)],
+            ),
+            scanned(Format::Rar4, Some(1), vec![mid_a.clone()]),
+            scanned(Format::Rar4, Some(1), vec![mid_b.clone()]),
+            scanned(Format::Rar4, Some(1), vec![same_num_end]),
+        ];
+        let asm = RarAssembly::new(&job, &scans_conflict, false, true);
+        assert!(!asm.has_closing_part(&m, 1, (1, 0), &mid_a));
+
+        // A final part in volume 3 without any volume 2 middle part cannot bridge the gap.
+        let scans_gap = vec![
+            scanned(
+                Format::Rar4,
+                Some(0),
+                vec![entry("notes.bin", Some(100), 30, false, true)],
+            ),
+            scanned(Format::Rar4, Some(1), vec![mid_a.clone()]),
+            scanned(Format::Rar4, Some(1), vec![mid_b.clone()]),
+            scanned(Format::Rar4, Some(3), vec![gap_end.clone()]),
+        ];
+        let asm = RarAssembly::new(&job, &scans_gap, false, true);
+        assert!(!asm.has_closing_part(&m, 1, (1, 0), &mid_a));
+
+        // A volume 2 middle part whose length pushes the path over 100 bytes (30+30+50+20)
+        // cannot bridge the gap either.
+        let scans_over_len = vec![
+            scanned(
+                Format::Rar4,
+                Some(0),
+                vec![entry("notes.bin", Some(100), 30, false, true)],
+            ),
+            scanned(Format::Rar4, Some(1), vec![mid_a.clone()]),
+            scanned(Format::Rar4, Some(1), vec![mid_b.clone()]),
+            scanned(
+                Format::Rar4,
+                Some(2),
+                vec![entry("notes.bin", Some(100), 50, true, true)],
+            ),
+            scanned(Format::Rar4, Some(3), vec![gap_end]),
+        ];
+        let asm = RarAssembly::new(&job, &scans_over_len, false, true);
+        assert!(!asm.has_closing_part(&m, 1, (1, 0), &mid_a));
+
+        // A final part in volume 2 with exact remaining length (30 + 30 + 40 == 100) can close it.
+        let scans_valid = vec![
+            scanned(
+                Format::Rar4,
+                Some(0),
+                vec![entry("notes.bin", Some(100), 30, false, true)],
+            ),
+            scanned(Format::Rar4, Some(1), vec![mid_a.clone()]),
+            scanned(Format::Rar4, Some(1), vec![mid_b]),
+            scanned(Format::Rar4, Some(2), vec![next_num_end]),
+        ];
+        let asm = RarAssembly::new(&job, &scans_valid, false, true);
+        assert!(asm.has_closing_part(&m, 1, (1, 0), &mid_a));
+    }
 }
