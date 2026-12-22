@@ -1439,3 +1439,91 @@ fn classify(error: repair::Error) -> anyhow::Error {
         error => unavailable(error.to_string()).into(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use sqlx::Connection as _;
+    use tokio::sync::watch;
+
+    use super::*;
+    use crate::repair::{install, tests::Fixture};
+
+    /// Health policy §7.2 and restart behaviour §2: found damage queues a repair only while
+    /// the check may still run.
+    #[tokio::test]
+    async fn a_stop_during_the_progress_save_prevents_the_repair_handoff() {
+        for stopping in [true, false] {
+            tokio::time::timeout(Duration::from_secs(30), damaged_check(stopping))
+                .await
+                .expect("the check settles");
+        }
+    }
+
+    async fn damaged_check(stopping: bool) {
+        let fixture = Fixture::seed(true).await;
+        let db = &fixture.db;
+        let client = Arc::new(Client::new([]));
+        let repairs = install(&client, db.clone(), fixture.root.join("repairs"));
+        let (_arr, arr) = watch::channel(vec![]);
+        let (_settings, settings) = watch::channel(infinidysk_health::Settings::default());
+        let health = infinidysk_health::Health::new(db.clone(), client, arr, settings).unwrap();
+        let item = db.item_by_path("/content/source.bin").await.unwrap();
+        let now = now_ms();
+        db.request_par2_scan(item.unwrap().id, now, now, true)
+            .await
+            .unwrap()
+            .unwrap();
+        let job = db.claim_par2_lane(now, true, true).await.unwrap().unwrap();
+
+        // Reads continue, but the progress save waits for this lock.
+        let url = crate::app::sqlite_url(&fixture.root.join("data.sqlite"));
+        let mut writer = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        let lock = writer.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let (stop, progress) = (CancellationToken::new(), Progress::default());
+        let mut check = std::pin::pin!(repairs.check(&health, &job, &stop, &progress));
+        std::future::poll_fn(|cx| {
+            let poll = check.as_mut().poll(cx);
+            assert!(poll.is_pending(), "ended before the save: {poll:?}");
+            if progress.current_phase() == "Queuing repair" {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        if stopping {
+            stop.cancel();
+        }
+        lock.rollback().await.unwrap();
+        let result = check.await;
+
+        let jobs = db.par2_jobs().await.unwrap();
+        let (checks, queued): (Vec<_>, Vec<_>) = jobs.iter().partition(|job| job.verify_only);
+        let [saved] = checks[..] else {
+            panic!("one check: {checks:?}");
+        };
+        assert_eq!(saved.id, job.id);
+        assert_eq!((saved.checked_articles, saved.total_articles), (1, 1));
+        if stopping {
+            let error = result.unwrap_err().to_string();
+            assert_eq!(error, "repair stopped before repair handoff");
+            // The caller settles the claim.
+            assert_eq!((saved.state, saved.outcome), (1, 0));
+            assert!(queued.is_empty(), "{queued:?}");
+        } else {
+            assert_eq!(result.unwrap(), Outcome::Escalated);
+            assert_eq!((saved.state, saved.outcome), (5, DAMAGED));
+            let [repair] = queued[..] else {
+                panic!("one repair: {queued:?}");
+            };
+            assert_ne!(repair.id, job.id);
+            assert_eq!(repair.state, 0);
+            assert_eq!(
+                (repair.nzb_blob, repair.generation, repair.scan_at),
+                (job.nzb_blob, job.generation, job.scan_at)
+            );
+        }
+        writer.close().await.unwrap();
+        fixture.close().await;
+    }
+}
