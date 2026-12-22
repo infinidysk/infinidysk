@@ -911,8 +911,21 @@ async fn discovery_keeps_reading_metadata_after_a_recovery_packet() {
 
 #[tokio::test]
 async fn verification_can_use_whole_file_hashes_without_slice_packets() {
+    for (sizeless, corrupt) in [(false, false), (true, false), (true, true)] {
+        verify_without_slice_packets(sizeless, corrupt).await;
+    }
+}
+
+/// `sizeless`: the 8192-byte source posts no `size=`, so only its complete bytes identify it.
+/// `corrupt`: its whole-file hash in the index is wrong, though its 16 KiB hash still matches.
+async fn verify_without_slice_packets(sizeless: bool, corrupt: bool) {
     let a = post("a", "obfuscated", &data(100_000), 7000);
-    let b = post("b", "obfuscated", &data(8192), 3000);
+    let mut b = post("b", "obfuscated", &data(8192), 3000);
+    if sizeless {
+        for article in &mut b {
+            replace_wire(article, b" size=8192 name=", b" name=");
+        }
+    }
     let nzb = document(&[("one", &a), ("two", &b)]);
     let expected_reads = a.len() + b.len();
     let server = LoopbackServer::start(a.into_iter().chain(b)).await.unwrap();
@@ -920,8 +933,17 @@ async fn verification_can_use_whole_file_hashes_without_slice_packets() {
     let mut packets = INDEX;
     while !packets.is_empty() {
         let len = usize::try_from(u64::from_le_bytes(packets[8..16].try_into().unwrap())).unwrap();
-        if &packets[48..64] != b"PAR 2.0\0IFSC\0\0\0\0" {
-            reader.push(&packets[..len]);
+        let mut packet = packets[..len].to_vec();
+        if corrupt
+            && &packet[48..64] == b"PAR 2.0\0FileDesc"
+            && packet[112..120] == 8192u64.to_le_bytes()
+        {
+            packet[80] ^= 1;
+            let hash = infinidysk_par2::hash_16k(&packet[32..]);
+            packet[16..32].copy_from_slice(&hash);
+        }
+        if &packet[48..64] != b"PAR 2.0\0IFSC\0\0\0\0" {
+            reader.push(&packet);
         }
         packets = &packets[len..];
     }
@@ -936,8 +958,12 @@ async fn verification_can_use_whole_file_hashes_without_slice_packets() {
         infinidysk_queue::repair::Context::default(),
         &CancellationToken::new(),
     )
-    .await
-    .unwrap();
+    .await;
+    if corrupt {
+        assert!(matches!(result, Err(Error::Unavailable("slice checksums"))));
+        return;
+    }
+    let result = result.unwrap();
     assert_eq!(result.verified_bytes, 108_192);
     assert_eq!(server.body_commands(), expected_reads);
     assert_eq!(

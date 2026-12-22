@@ -1953,6 +1953,15 @@ async fn observe(
     else {
         return Ok(Observed::Other);
     };
+    // A source under 16 KiB posted without a size is identified only once every article is
+    // read, so its bytes are all still in `prefix`.
+    if verifier.is_none() && intact && !prefix.is_empty() {
+        let file = &sources[source];
+        let mut check = Verifier::new(file.length, file.hash, size as u64, &[])?;
+        if check.push(&prefix, || budget.cancel.is_cancelled()).is_ok() {
+            verifier = Some(check);
+        }
+    }
     let verified = verifier
         .is_some_and(|verifier| intact && verifier.finish(|| budget.cancel.is_cancelled()).is_ok());
     budget.check()?;
