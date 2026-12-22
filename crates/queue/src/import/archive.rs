@@ -815,19 +815,19 @@ impl<'a> RarAssembly<'a> {
             if m.headless {
                 return false;
             }
-            if e.split_after && !self.has_closing_part(m, at.0.max(cand.0), cand, e) {
+            if e.split_after && !self.has_closing_part(m, at, cand, e) {
                 return false;
             }
         }
         true
     }
 
-    /// Whether an unconsumed scan after `after_scan` holds a plausible final continuation
-    /// for `m` after middle continuation `e` at `cand`, in a single forward pass.
+    /// Whether an entry not consumed when assembly reached `at` is a plausible final
+    /// continuation for `m` after middle continuation `e` at `cand`, in a single pass.
     fn has_closing_part(
         &self,
         m: &Member,
-        after_scan: usize,
+        at: (usize, usize),
         cand: (usize, usize),
         e: &rar::Entry,
     ) -> bool {
@@ -854,7 +854,7 @@ impl<'a> RarAssembly<'a> {
             let mut reachable = BTreeSet::from([(Some(base_len), known_size)]);
             let mut step_vol = cur.checked_add(1);
             let mut step_reachable: Option<BTreeSet<(Option<u64>, Option<u64>)>> = None;
-            for (s_idx, scan) in self.scans.iter().enumerate().skip(after_scan + 1) {
+            for (s_idx, scan) in self.scans.iter().enumerate().skip(at.0 + 1) {
                 let Some(v) = scan.number else {
                     continue;
                 };
@@ -935,16 +935,27 @@ impl<'a> RarAssembly<'a> {
         // length (with its first declared size) that some in-order subset of compatible
         // middles reaches, and accept a closer only when one of those lengths meets it.
         // Each path also carries its last volume number, as the join requires consecutive
-        // numbers where both are known. Listing order is not volume order, so unclaimed
-        // headless entries from earlier scans (other than the scans of `cand` and `m`'s
-        // last part) can also sit later on the path; visit them after the later scans.
-        let later = (after_scan + 1..self.scans.len()).map(|s_idx| {
-            let all: Vec<usize> = (0..self.scans[s_idx].entries.len()).collect();
-            (s_idx, all)
-        });
+        // numbers where both are known. Listing order is not volume order, so any entry
+        // assembly has not consumed can sit on the path: everything from `at` on (also when
+        // `cand` is listed later), then the headless entries before it. The scans of `cand`
+        // and `m`'s last part cannot hold another part of `m`.
+        // ponytail: scans are visited in that one order, so a path whose volumes are listed
+        // in another order is missed and the sidecar is dropped. Upgrade to an
+        // order-independent search if real sets need it.
+        let usable = |s_idx: usize| s_idx != cand.0 && s_idx != m.last_scan;
+        let from_at = (at.0..self.scans.len())
+            .filter(|&s_idx| usable(s_idx))
+            .map(|s_idx| {
+                let unconsumed: Vec<usize> = (0..self.scans[s_idx].entries.len())
+                    .filter(|&e_idx| {
+                        (s_idx, e_idx) >= at || self.headless_entries.contains(&(s_idx, e_idx))
+                    })
+                    .collect();
+                (s_idx, unconsumed)
+            });
         let mut earlier: Vec<(usize, Vec<usize>)> = Vec::new();
         for &(s_idx, e_idx) in &self.headless_entries {
-            if s_idx > after_scan || s_idx == cand.0 || s_idx == m.last_scan {
+            if s_idx >= at.0 || !usable(s_idx) {
                 continue;
             }
             match earlier.last_mut() {
@@ -953,7 +964,7 @@ impl<'a> RarAssembly<'a> {
             }
         }
         let mut reachable = BTreeSet::from([(Some(base_len), known_size, cur_vol)]);
-        for (s_idx, entries) in later.chain(earlier) {
+        for (s_idx, entries) in from_at.chain(earlier) {
             let scan = &self.scans[s_idx];
             if let (Some(cur), Some(other_vol)) = (cur_vol, scan.number)
                 && other_vol <= cur
@@ -1596,7 +1607,7 @@ mod tests {
             scanned(Format::Rar4, Some(1), vec![same_num_end]),
         ];
         let asm = RarAssembly::new(&job, &scans_conflict, false, true);
-        assert!(!asm.has_closing_part(&m, 1, (1, 0), &mid_a));
+        assert!(!asm.has_closing_part(&m, (1, 0), (1, 0), &mid_a));
 
         // A final part in volume 3 without any volume 2 middle part cannot bridge the gap.
         let scans_gap = vec![
@@ -1610,7 +1621,7 @@ mod tests {
             scanned(Format::Rar4, Some(3), vec![gap_end.clone()]),
         ];
         let asm = RarAssembly::new(&job, &scans_gap, false, true);
-        assert!(!asm.has_closing_part(&m, 1, (1, 0), &mid_a));
+        assert!(!asm.has_closing_part(&m, (1, 0), (1, 0), &mid_a));
 
         // A volume 2 middle part whose length pushes the path over 100 bytes (30+30+50+20)
         // cannot bridge the gap either.
@@ -1630,7 +1641,7 @@ mod tests {
             scanned(Format::Rar4, Some(3), vec![gap_end]),
         ];
         let asm = RarAssembly::new(&job, &scans_over_len, false, true);
-        assert!(!asm.has_closing_part(&m, 1, (1, 0), &mid_a));
+        assert!(!asm.has_closing_part(&m, (1, 0), (1, 0), &mid_a));
 
         // A final part in volume 2 with exact remaining length (30 + 30 + 40 == 100) can close it.
         let scans_valid = vec![
@@ -1644,7 +1655,7 @@ mod tests {
             scanned(Format::Rar4, Some(2), vec![next_num_end]),
         ];
         let asm = RarAssembly::new(&job, &scans_valid, false, true);
-        assert!(asm.has_closing_part(&m, 1, (1, 0), &mid_a));
+        assert!(asm.has_closing_part(&m, (1, 0), (1, 0), &mid_a));
     }
 
     #[test]
@@ -1689,12 +1700,12 @@ mod tests {
 
         let unattainable = scans_for(&[10, 30]);
         let asm = RarAssembly::new(&job, &unattainable, false, true);
-        assert!(!asm.has_closing_part(&m, 1, (1, 0), &mid_1));
+        assert!(!asm.has_closing_part(&m, (1, 0), (1, 0), &mid_1));
 
         // Control: a 20-byte volume 2 middle reaches exactly 50.
         let attainable = scans_for(&[20]);
         let asm = RarAssembly::new(&job, &attainable, false, true);
-        assert!(asm.has_closing_part(&m, 1, (1, 0), &mid_1));
+        assert!(asm.has_closing_part(&m, (1, 0), (1, 0), &mid_1));
     }
 
     #[test]
@@ -1736,12 +1747,12 @@ mod tests {
 
         let unattainable = scans_for(30);
         let asm = RarAssembly::new(&job, &unattainable, false, false);
-        assert!(!asm.has_closing_part(&m, 1, (1, 0), &mid_1));
+        assert!(!asm.has_closing_part(&m, (1, 0), (1, 0), &mid_1));
 
         // Control: a 20-byte middle reaches exactly 50 through the closer.
         let attainable = scans_for(20);
         let asm = RarAssembly::new(&job, &attainable, false, false);
-        assert!(asm.has_closing_part(&m, 1, (1, 0), &mid_1));
+        assert!(asm.has_closing_part(&m, (1, 0), (1, 0), &mid_1));
     }
 
     #[test]
@@ -1786,17 +1797,17 @@ mod tests {
         // A middle that skips volume 2.
         let middle_gap = scans_for(3, 4);
         let asm = RarAssembly::new(&job, &middle_gap, false, false);
-        assert!(!asm.has_closing_part(&m, 1, (1, 0), &mid_1));
+        assert!(!asm.has_closing_part(&m, (1, 0), (1, 0), &mid_1));
 
         // A closer that skips volume 3 after the volume 2 middle.
         let closer_gap = scans_for(2, 4);
         let asm = RarAssembly::new(&job, &closer_gap, false, false);
-        assert!(!asm.has_closing_part(&m, 1, (1, 0), &mid_1));
+        assert!(!asm.has_closing_part(&m, (1, 0), (1, 0), &mid_1));
 
         // Control: consecutive volumes 2 and 3 close it.
         let consecutive = scans_for(2, 3);
         let asm = RarAssembly::new(&job, &consecutive, false, false);
-        assert!(asm.has_closing_part(&m, 1, (1, 0), &mid_1));
+        assert!(asm.has_closing_part(&m, (1, 0), (1, 0), &mid_1));
     }
 
     #[test]
@@ -1847,10 +1858,10 @@ mod tests {
         };
         let scans = unsorted(false);
         let asm = RarAssembly::new(&job, &scans, false, false);
-        assert!(!asm.has_closing_part(&m, 1, (1, 0), &mid_1));
+        assert!(!asm.has_closing_part(&m, (1, 0), (1, 0), &mid_1));
         let scans = unsorted(true);
         let asm = RarAssembly::new(&job, &scans, false, false);
-        assert!(asm.has_closing_part(&m, 1, (1, 0), &mid_1));
+        assert!(asm.has_closing_part(&m, (1, 0), (1, 0), &mid_1));
 
         // Sorted: volume 2 + k offers a 1-byte or a (1 + 2^k)-byte middle.
         let m = open_member("notes.txt", Format::Rar4, Some(100_000), 1, Some(0), false);
@@ -1886,10 +1897,10 @@ mod tests {
         };
         let scans = sorted(false);
         let asm = RarAssembly::new(&job, &scans, false, true);
-        assert!(!asm.has_closing_part(&m, 1, (1, 0), &mid_1));
+        assert!(!asm.has_closing_part(&m, (1, 0), (1, 0), &mid_1));
         let scans = sorted(true);
         let asm = RarAssembly::new(&job, &scans, false, true);
-        assert!(asm.has_closing_part(&m, 1, (1, 0), &mid_1));
+        assert!(asm.has_closing_part(&m, (1, 0), (1, 0), &mid_1));
     }
 
     #[test]
@@ -1934,7 +1945,7 @@ mod tests {
         for sorted in [true, false] {
             let asm = RarAssembly::new(&job, &owned, true, sorted);
             assert!(
-                !asm.has_closing_part(&m, 1, (1, 0), &mid),
+                !asm.has_closing_part(&m, (1, 0), (1, 0), &mid),
                 "sorted: {sorted}"
             );
         }
@@ -1944,7 +1955,7 @@ mod tests {
         for sorted in [true, false] {
             let asm = RarAssembly::new(&job, &unowned, true, sorted);
             assert!(
-                asm.has_closing_part(&m, 1, (1, 0), &mid),
+                asm.has_closing_part(&m, (1, 0), (1, 0), &mid),
                 "sorted: {sorted}"
             );
         }
@@ -1986,7 +1997,7 @@ mod tests {
             ),
         ];
         let asm = RarAssembly::new(&job, &scans, true, true);
-        assert!(asm.has_closing_part(&m, 1, (1, 0), &mid));
+        assert!(asm.has_closing_part(&m, (1, 0), (1, 0), &mid));
     }
 
     #[test]
@@ -2022,12 +2033,64 @@ mod tests {
         ];
         let mut asm = RarAssembly::new(&job, &scans, false, false);
         asm.headless_entries.push((1, 0));
-        assert!(asm.has_closing_part(&m, 2, (2, 0), &mid));
-        assert!(asm.has_closing_part(&m, 3, (3, 0), &mid));
+        assert!(asm.has_closing_part(&m, (2, 0), (2, 0), &mid));
+        assert!(asm.has_closing_part(&m, (3, 0), (3, 0), &mid));
 
         // Control: a closer no longer headless (already claimed) does not count.
         asm.headless_entries.clear();
-        assert!(!asm.has_closing_part(&m, 2, (2, 0), &mid));
+        assert!(!asm.has_closing_part(&m, (2, 0), (2, 0), &mid));
+    }
+
+    #[test]
+    fn has_closing_part_unsorted_counts_a_bridge_listed_before_the_candidate() {
+        // Volumes [0, 1, 2, None, 3] of a 600-byte `notes.txt`. Assembly is at the 250-byte
+        // volume 1 middle, and the unnumbered 100-byte middle competes with it. Only the
+        // competitor completes: 100 + 100 + 300 (volume 2, listed before it) + 100.
+        let m = open_member("notes.txt", Format::Rar4, Some(600), 100, Some(0), false);
+        let client = Arc::new(infinidysk_nntp::Client::new(Vec::new()));
+        let job = super::super::job(
+            &client,
+            &super::super::Rules::default(),
+            None,
+            Arc::new(super::super::Progress::default()),
+            None,
+            None,
+            false,
+        );
+        let scans_for = |bridge_vol: u32| {
+            [
+                (Some(0), 100, false, true),
+                (Some(1), 250, true, true),
+                (Some(bridge_vol), 300, true, true),
+                (None, 100, true, true),
+                (Some(3), 100, true, false),
+            ]
+            .map(|(number, len, before, after)| {
+                scanned(
+                    Format::Rar4,
+                    number,
+                    vec![entry("notes.txt", Some(600), len, before, after)],
+                )
+            })
+        };
+        let scans = scans_for(2);
+        let mut asm = RarAssembly::new(&job, &scans, false, false);
+        asm.members.push(open_member(
+            "notes.txt",
+            Format::Rar4,
+            Some(600),
+            100,
+            Some(0),
+            false,
+        ));
+        assert_eq!(asm.competing_continuations(0, (1, 0)), [(3, 0)]);
+        assert!(!asm.has_closing_part(&m, (1, 0), (1, 0), &scans[1].entries[0]));
+        assert!(asm.has_closing_part(&m, (1, 0), (3, 0), &scans[3].entries[0]));
+
+        // Control: a bridge that is not the next volume does not count.
+        let gap = scans_for(4);
+        let asm = RarAssembly::new(&job, &gap, false, false);
+        assert!(!asm.has_closing_part(&m, (1, 0), (3, 0), &gap[3].entries[0]));
     }
 
     #[test]
