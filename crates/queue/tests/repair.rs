@@ -5392,3 +5392,175 @@ async fn a_repost_cannot_cover_conflicting_bytes_or_insufficient_parity() {
         }
     }
 }
+
+#[tokio::test]
+async fn reconstructs_damaged_article_across_swapped_equal_sized_encrypted_volumes() {
+    use infinidysk_core::ByteRange;
+    use infinidysk_queue::repair;
+
+    const SLICE: usize = 512;
+    let part1 = include_bytes!("../../archive/tests/fixtures/aes-4v.part1.rar");
+    let part2 = include_bytes!("../../archive/tests/fixtures/aes-4v.part2.rar");
+    assert_eq!((part1.len(), part2.len()), (4096, 4096));
+
+    let blocks = |bytes: &[u8]| bytes.chunks(SLICE).map(<[u8]>::to_vec).collect::<Vec<_>>();
+    let set = build_set(
+        &[
+            ("aes-4v.part1.rar", blocks(part1)),
+            ("aes-4v.part2.rar", blocks(part2)),
+        ],
+        1,
+        &[0],
+    );
+    let mut reader = Reader::default();
+    reader.push(&set.index);
+    reader.push(&set.recovery[0]);
+    let repair_set = reader.repair_set(set.id).unwrap();
+    let id_of = |name: &str| {
+        repair_set
+            .sources()
+            .iter()
+            .find(|s| s.file.name == name)
+            .unwrap()
+            .file
+            .id
+    };
+    let part1_id = id_of("aes-4v.part1.rar");
+    let part2_id = id_of("aes-4v.part2.rar");
+
+    // Post both volumes under swapped names; damage one 512-byte article in part1 while
+    // keeping a valid yEnc checksum.
+    let posted_p1 = post("enc-p1", "aes-4v.part2.rar", part1, SLICE);
+    let posted_p2 = post("enc-p2", "aes-4v.part1.rar", part2, SLICE);
+    let mut corrupt_p1 = part1.to_vec();
+    corrupt_p1[3 * SLICE + 17] ^= 0x5a;
+    let altered_p1 = post("enc-p1", "aes-4v.part2.rar", &corrupt_p1, SLICE);
+
+    let nzb = Arc::new(document(&[
+        ("aes-4v.part2.rar", &posted_p1),
+        ("aes-4v.part1.rar", &posted_p2),
+    ]));
+    let hosted_one_damaged: Vec<_> = posted_p1
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            if i == 3 {
+                altered_p1[i].clone()
+            } else {
+                a.clone()
+            }
+        })
+        .chain(posted_p2.iter().cloned())
+        .collect();
+    let server = LoopbackServer::start(hosted_one_damaged).await.unwrap();
+    let client = client(&server);
+
+    let resolved = resolve(
+        &client,
+        &nzb,
+        &repair_set,
+        limits(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolved.len(), 2);
+    let layout_for = |file_idx: usize| resolved.iter().find(|l| l.file() == file_idx).unwrap();
+    assert_eq!(layout_for(0).file_id(), part1_id);
+    assert_eq!(layout_for(1).file_id(), part2_id);
+
+    let reader = Arc::new(reader);
+
+    let repaired = repair::execute(
+        &client,
+        Arc::clone(&nzb),
+        Arc::clone(&reader),
+        set.id,
+        limits(),
+        false,
+        repair::Context::default(),
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("single damaged article in swapped encrypted volumes is reconstructed");
+    assert_eq!(repaired.patches.len(), 1);
+    let (patch, bytes) = &repaired.patches[0];
+    assert_eq!(patch.source.set, set.id);
+    assert_eq!(patch.source.file, part1_id);
+    assert_eq!(
+        patch.source.message_id.as_deref(),
+        Some(posted_p1[3].message_id.as_str())
+    );
+    assert_eq!(
+        patch.source.range,
+        ByteRange {
+            start: (3 * SLICE) as u64,
+            end: (4 * SLICE) as u64,
+        }
+    );
+    assert_eq!(bytes, &part1[3 * SLICE..4 * SLICE]);
+
+    // Verification of the undamaged swapped volumes succeeds with zero patches.
+    let intact_server =
+        LoopbackServer::start(posted_p1.iter().cloned().chain(posted_p2.iter().cloned()))
+            .await
+            .unwrap();
+    let verified = repair::execute(
+        &self::client(&intact_server),
+        Arc::clone(&nzb),
+        Arc::clone(&reader),
+        set.id,
+        limits(),
+        true,
+        repair::Context::default(),
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("undamaged swapped volumes verify");
+    assert_eq!(verified.patches.len(), 0);
+    assert_eq!(verified.verified_bytes, 8192);
+
+    // Without enough recovery slices (2 damaged articles, 1 recovery packet), repair fails
+    // and publishes no patches.
+    let mut corrupt_p2 = part2.to_vec();
+    corrupt_p2[5 * SLICE + 9] ^= 0xa5;
+    let altered_p2 = post("enc-p2", "aes-4v.part1.rar", &corrupt_p2, SLICE);
+    let hosted_two_damaged: Vec<_> = posted_p1
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            if i == 3 {
+                altered_p1[i].clone()
+            } else {
+                a.clone()
+            }
+        })
+        .chain(posted_p2.iter().enumerate().map(|(i, a)| {
+            if i == 5 {
+                altered_p2[i].clone()
+            } else {
+                a.clone()
+            }
+        }))
+        .collect();
+    let insufficient_server = LoopbackServer::start(hosted_two_damaged).await.unwrap();
+    let error = repair::execute(
+        &self::client(&insufficient_server),
+        nzb,
+        reader,
+        set.id,
+        limits(),
+        false,
+        repair::Context::default(),
+        &CancellationToken::new(),
+    )
+    .await
+    .err();
+    assert!(
+        matches!(
+            error,
+            Some(Error::Content(infinidysk_par2::Error::InsufficientRecovery))
+        ),
+        "{error:?}"
+    );
+}
