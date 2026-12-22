@@ -18,6 +18,9 @@ pub(super) struct Identity<'a> {
     next: u64,
     start: u64,
     checks: Vec<(usize, Slice)>,
+    /// `checks` filled up while the length was unknown. Later overflows stay nonfatal,
+    /// even after a posted size arrives, so this posting cannot stop the resolution.
+    saturated: bool,
 }
 
 impl<'a> Identity<'a> {
@@ -68,6 +71,7 @@ impl<'a> Identity<'a> {
             next: 0,
             start: 0,
             checks,
+            saturated: false,
         })
     }
 
@@ -215,7 +219,8 @@ impl<'a> Identity<'a> {
                 let index =
                     usize::try_from(self.start / size).map_err(|_| Error::Limit("slice index"))?;
                 if self.checks.len() == self.checks.capacity() {
-                    if self.length.is_none() {
+                    if self.length.is_none() || self.saturated {
+                        self.saturated = true;
                         self.slice.clear();
                         return Ok(());
                     }
@@ -665,6 +670,20 @@ mod tests {
                 )
                 .expect("unknown-length overflow must not return fatal Limit");
         }
+        // A posted size after the overflow keeps the overflow nonfatal.
+        identity
+            .feed(
+                &Body {
+                    announced: 0,
+                    data: filler.clone().into(),
+                    offset: 0,
+                    file_size: b_data.len() as u64,
+                    part: Some(10),
+                    total: Some(10),
+                },
+                b,
+            )
+            .expect("a size after unknown-length overflow must not return fatal Limit");
         assert!(matches!(identity.finish(None, b), Ok(None)));
 
         // An unprotected size-less post matching only a shared slice returns `Ok(None)`
