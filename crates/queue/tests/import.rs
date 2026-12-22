@@ -5324,6 +5324,53 @@ async fn encrypted_rar_volumes_seek_across_volume_boundaries_without_exposing_pa
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_plain_rar_continuation_does_not_join_an_encrypted_member() {
+    // The encrypted first and second volumes, then a plain stored third volume with the
+    // same name, size and packed length as the real encrypted one.
+    let mut files: Vec<(String, Vec<u8>)> = (1..=2)
+        .map(|i| {
+            let bytes = fixture(&format!("archive/tests/fixtures/aes-4v.part{i}.rar"));
+            (format!("p.part{i}.rar"), bytes)
+        })
+        .collect();
+    files.push((
+        "p.part3.rar".to_owned(),
+        rar4_volume(
+            2,
+            true,
+            &[Rar4Chunk {
+                name: "data.bin",
+                total: 9001,
+                data: &[0; 1002],
+                split_before: true,
+                split_after: false,
+                method: 0x30,
+                encrypted: false,
+            }],
+        ),
+    ));
+    let (xml, articles) = post_files(&files, 1024);
+    let (_server, queue) = setup(articles).await;
+    let db = queue.db().clone();
+    let id = queue
+        .enqueue(
+            &Submission {
+                file_name: "job{{test}}.nzb",
+                category: "tv",
+                priority: 0,
+                post_processing: 0,
+            },
+            &xml,
+        )
+        .await
+        .unwrap();
+    assert!(queue.process_next().await);
+    let history = db.history_entry(id).await.unwrap().unwrap();
+    assert_ne!(history.status, JobStatus::Completed);
+    assert!(meta(&db, "/content/tv/job/data.bin").await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_bridge_size_that_disagrees_with_the_closing_header_drops_an_ambiguous_sidecar() {
     // Volume 0 holds the video and opens notes.txt without a size. Two volume 1 copies
     // continue it (200 or 100 bytes). Volume 2 declares `bridge`, and the closing volume

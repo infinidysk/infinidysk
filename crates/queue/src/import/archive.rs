@@ -827,6 +827,7 @@ impl<'a> RarAssembly<'a> {
                 }
                 for (e_idx, other) in scan.entries.iter().enumerate() {
                     if !other.split_before
+                        || other.encrypted != m.encrypted
                         || self.skip_entries.contains(&(s_idx, e_idx))
                         || !sizes_agree(known_size, other.size)
                         || (other.name != m.name && !self.named)
@@ -887,6 +888,7 @@ impl<'a> RarAssembly<'a> {
             for (e_idx, other) in scan.entries.iter().enumerate() {
                 if !other.split_before
                     || other.split_after
+                    || other.encrypted != m.encrypted
                     || self.skip_entries.contains(&(s_idx, e_idx))
                     || m.format.zip(scan.format).is_some_and(|(a, b)| a != b)
                     || !sizes_agree(known_size, other.size)
@@ -932,7 +934,7 @@ fn fits(m: &Member, scan: &ScannedVolume, scan_idx: usize, e: &rar::Entry) -> bo
     {
         return false;
     }
-    if !sizes_agree(m.size, e.size) {
+    if !sizes_agree(m.size, e.size) || m.encrypted != e.encrypted {
         return false;
     }
     if m.stored
