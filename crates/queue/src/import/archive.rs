@@ -611,21 +611,55 @@ impl<'a> RarAssembly<'a> {
         if !same.is_empty() || !self.named {
             return same;
         }
-        if let [i] = self.open_members.as_slice()
-            && fits(&self.members[*i], scan, scan_idx, e)
+        self.renamed_target(scan, scan_idx, e).into_iter().collect()
+    }
+
+    /// In a named set, the one open member a renamed continuation `e` joins: no open
+    /// member carries its name and exactly one open member fits it, so an abandoned
+    /// member that cannot take `e` does not block the one that can.
+    fn renamed_target(
+        &self,
+        scan: &ScannedVolume,
+        scan_idx: usize,
+        e: &rar::Entry,
+    ) -> Option<usize> {
+        if !self.named
+            || self
+                .open_members
+                .iter()
+                .any(|&i| self.members[i].name == e.name)
         {
-            return vec![*i];
+            return None;
         }
-        Vec::new()
+        let mut fitting = self
+            .open_members
+            .iter()
+            .copied()
+            .filter(|&i| fits(&self.members[i], scan, scan_idx, e));
+        match (fitting.next(), fitting.next()) {
+            (Some(i), None) => Some(i),
+            _ => None,
+        }
+    }
+
+    /// Whether continuation `other` can join `self.members[m_idx]`: by name, or as the
+    /// renamed continuation only `m_idx` fits.
+    fn joins(&self, m_idx: usize, scan: &ScannedVolume, s_idx: usize, other: &rar::Entry) -> bool {
+        let m = &self.members[m_idx];
+        if other.name == m.name {
+            fits(m, scan, s_idx, other)
+        } else {
+            self.renamed_target(scan, s_idx, other) == Some(m_idx)
+        }
     }
 
     /// Unskipped continuations (after `at`, plus earlier headless entries when scans are
     /// not sorted by volume number) that could also continue `self.members[m_idx]`.
     fn competing_continuations(&self, m_idx: usize, at: (usize, usize)) -> Vec<(usize, usize)> {
         let m = &self.members[m_idx];
-        let sole_open = self.named && self.open_members.len() == 1;
         let mut competitors = Vec::new();
-        if !self.sorted_by_number && !sole_open {
+        // Without a named set only same-name entries join, so the name index finds them all.
+        if !self.sorted_by_number && !self.named {
             if let Some(coords) = self.entries_by_name.get(m.name.as_str()) {
                 for &(s_idx, e_idx) in coords {
                     if (s_idx, e_idx) == at || self.skip_entries.contains(&(s_idx, e_idx)) {
@@ -649,8 +683,7 @@ impl<'a> RarAssembly<'a> {
                     continue;
                 }
                 let scan = &self.scans[s_idx];
-                let other = &scan.entries[e_idx];
-                if (other.name == m.name || sole_open) && fits(m, scan, s_idx, other) {
+                if self.joins(m_idx, scan, s_idx, &scan.entries[e_idx]) {
                     competitors.push((s_idx, e_idx));
                 }
             }
@@ -667,7 +700,7 @@ impl<'a> RarAssembly<'a> {
                 if !other.split_before || self.skip_entries.contains(&(s_idx, e_idx)) {
                     continue;
                 }
-                if (other.name == m.name || sole_open) && fits(m, scan, s_idx, other) {
+                if self.joins(m_idx, scan, s_idx, other) {
                     competitors.push((s_idx, e_idx));
                 }
             }
@@ -1936,5 +1969,59 @@ mod tests {
         ];
         let asm = RarAssembly::new(&job, &scans, true, true);
         assert!(asm.has_closing_part(&m, 1, (1, 0), &mid));
+    }
+
+    #[test]
+    fn renamed_continuation_joins_the_only_open_member_it_fits() {
+        // Named, unsorted [0, 1, None]: `notes.txt` (200 of 999 bytes) stays open after a
+        // conflicting closer, and volume 1 opens `clip.mkv` (20,000 of 40,000 bytes). The
+        // renamed 20,000-byte closer fits only `clip.mkv`, so it joins it.
+        let client = Arc::new(infinidysk_nntp::Client::new(Vec::new()));
+        let job = super::super::job(
+            &client,
+            &super::super::Rules::default(),
+            None,
+            Arc::new(super::super::Progress::default()),
+            None,
+            None,
+            false,
+        );
+        let closer = entry("renamed.mkv", Some(40_000), 20_000, true, false);
+        let scans = vec![
+            scanned(Format::Rar4, Some(0), vec![]),
+            scanned(Format::Rar4, Some(1), vec![]),
+            scanned(Format::Rar4, None, vec![closer.clone()]),
+            scanned(Format::Rar4, None, vec![closer.clone()]),
+        ];
+        let mut asm = RarAssembly::new(&job, &scans, true, false);
+        asm.members.push(open_member(
+            "notes.txt",
+            Format::Rar4,
+            Some(999),
+            200,
+            Some(0),
+            false,
+        ));
+        let mut clip = open_member(
+            "clip.mkv",
+            Format::Rar4,
+            Some(40_000),
+            20_000,
+            Some(1),
+            false,
+        );
+        clip.last_scan = 1;
+        asm.members.push(clip);
+        asm.open_members = vec![0, 1];
+
+        assert_eq!(asm.matching_members(&scans[2], 2, &closer), [1]);
+        // The same eligibility makes the duplicate renamed closer a competitor.
+        assert_eq!(asm.competing_continuations(1, (2, 0)), [(3, 0)]);
+        assert!(asm.competing_continuations(0, (2, 0)).is_empty());
+
+        // Control: when both open members fit, the renamed closer joins neither.
+        asm.members[0].size = None;
+        asm.members[0].stored = false;
+        assert!(asm.matching_members(&scans[2], 2, &closer).is_empty());
     }
 }
