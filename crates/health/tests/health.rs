@@ -5,6 +5,7 @@
 
 use std::fmt::Write as _;
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,10 +13,13 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Request, State};
-use infinidysk_core::{ItemId, JobId};
+use futures_util::FutureExt as _;
+use infinidysk_core::{BlobId, ItemId, JobId};
 use infinidysk_db::{Db, Defect, HealthResult, HealthState, Item, JobStatus, Recheck, Repair};
-use infinidysk_health::{Arr, CategoryMatch, Health, Profile, Settings, Unverified};
-use infinidysk_nntp::{Articles, Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+use infinidysk_health::{Arr, CategoryMatch, Health, Profile, Settings, Stats, Unverified};
+use infinidysk_nntp::{
+    Articles, Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode, Workload,
+};
 use infinidysk_queue::import::{self, Output, Verifier};
 use infinidysk_queue::{Queue, Submission};
 use infinidysk_testkit::{Article, LoopbackServer, post};
@@ -219,82 +223,232 @@ async fn a_check_keeps_its_result_when_another_blob_changes_during_provider_read
     assert!(result.last_check.is_some());
 }
 
+/// Runs on SQLite. The PostgreSQL case needs `INFINIDYSK_TEST_POSTGRES_URL`.
 #[tokio::test]
 async fn a_check_cannot_clear_a_new_or_repeated_playback_report() {
     for par2 in [false, true] {
-        let (mut articles, len) = mkv("playback-race");
-        let server = LoopbackServer::start(articles.clone()).await.unwrap();
-        let (db, item, _) = import(&server, &articles, len).await;
-        let (_arr, arr) = watch::channel(Vec::new());
-        let (_settings, settings) = watch::channel(Settings::default());
-        let health = Health::new(db.clone(), client(&server), arr.clone(), settings.clone())
+        let path = std::env::temp_dir().join(format!("infinidysk-health-{}.sqlite", ItemId::new()));
+        let url = format!("sqlite:{}", path.display());
+        let outcome = playback_race_with_reopen(&url, par2).await;
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        if let Err(panic) = outcome {
+            resume_unwind(panic);
+        }
+    }
+}
+
+/// Runs when `INFINIDYSK_TEST_POSTGRES_URL` points at a server whose user may create databases.
+#[tokio::test]
+async fn postgres_a_check_cannot_clear_a_new_or_repeated_playback_report() {
+    let Ok(admin_url) = std::env::var("INFINIDYSK_TEST_POSTGRES_URL") else {
+        eprintln!("skipped: INFINIDYSK_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    // The URL and a raw connect error can hold the password, so failures print neither.
+    infinidysk_db::check_postgres_url(&admin_url).unwrap();
+    for par2 in [false, true] {
+        let name = format!("infinidysk_test_{}", ItemId::new().0.simple());
+        let url = test_database_url(&admin_url, &name);
+        let Ok(admin) = sqlx::PgPool::connect(&admin_url).await else {
+            panic!("cannot connect to the server INFINIDYSK_TEST_POSTGRES_URL names");
+        };
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+            .execute(&admin)
+            .await
+            .expect("create the test database");
+        let outcome = playback_race_with_reopen(&url, par2).await;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE {name} WITH (FORCE)"
+        )))
+        .execute(&admin)
+        .await
+        .expect("drop the test database");
+        admin.close().await;
+        if let Err(panic) = outcome {
+            resume_unwind(panic);
+        }
+    }
+}
+
+/// `admin_url` with its other options, naming database `name`. Panics if the driver would
+/// open another database, so a case never migrates the admin one.
+fn test_database_url(admin_url: &str, name: &str) -> String {
+    let mut url =
+        reqwest::Url::parse(admin_url).expect("INFINIDYSK_TEST_POSTGRES_URL must be a valid URL");
+    assert!(
+        matches!(url.scheme(), "postgres" | "postgresql"),
+        "INFINIDYSK_TEST_POSTGRES_URL must use postgres:// or postgresql://"
+    );
+    url.set_path(&format!("/{name}"));
+    let url = String::from(url);
+    assert!(
+        url.parse::<sqlx::postgres::PgConnectOptions>()
+            .is_ok_and(|options| options.get_database() == Some(name)),
+        "INFINIDYSK_TEST_POSTGRES_URL must not name a database in its query"
+    );
+    url
+}
+
+/// Runs [`playback_race`] on the empty database at `url` for at most a minute. Returns its
+/// panic, so the caller can delete the database first.
+async fn playback_race_with_reopen(url: &str, par2: bool) -> std::thread::Result<()> {
+    AssertUnwindSafe(async {
+        tokio::time::timeout(Duration::from_mins(1), Box::pin(playback_race(url, par2)))
+            .await
+            .expect("the case timed out");
+    })
+    .catch_unwind()
+    .await
+}
+
+/// The missing indices stored in the metadata `id` of a plain file.
+async fn stored_holes(db: &Db, id: BlobId) -> Vec<u32> {
+    let raw = db.blob(id).await.unwrap().unwrap();
+    let meta = infinidysk_core::blob::decode_meta(&raw).unwrap();
+    meta.segment_lists()[0].missing.clone()
+}
+
+/// Reports land while checks read the file, then the database reopens. Only a good BODY
+/// clears the reported hole.
+async fn playback_race(url: &str, par2: bool) {
+    let (mut articles, len) = mkv("playback-race");
+    // Playback reports the fourth article. A routine sample skips it, so only the stored
+    // hole makes a check read it.
+    let hole = articles[3].message_id.clone();
+    let (_arr, arr) = watch::channel(Vec::new());
+    let (_settings, settings) = watch::channel(Settings::default());
+    let percent = settings.borrow().sample_percent;
+    assert!(!infinidysk_core::media::sample(articles.len(), percent).contains(&3));
+    let checker = |db: &Db, server: &LoopbackServer| {
+        let health = Health::new(db.clone(), client(server), arr.clone(), settings.clone())
             .unwrap()
             .with_analyzer(Arc::new(|_| panic!("playback recheck must run first")));
-        let health = Arc::new(if par2 { health.with_par2() } else { health });
-        db.request_recheck(item.id, Recheck::User).await.unwrap();
-        let (meta, generation) = db.item_meta_generation(item.id).await.unwrap().unwrap();
-        // First a clean check, then a check that would clear the same hole.
-        let mut first_miss = None;
-        for _ in 0..2 {
-            let (arrived, release) = server.hold_article(&articles[0].message_id);
-            let worker = Arc::clone(&health);
-            let checking = tokio::spawn(async move { worker.step().await.unwrap() });
-            tokio::time::timeout(Duration::from_secs(2), arrived)
+        if par2 { health.with_par2() } else { health }
+    };
+
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let db = Db::connect(url).await.unwrap();
+    let queue = Queue::new(db.clone(), client(&server));
+    let (item, _) = import_through(&queue, &db, &articles, len, "a.mkv").await;
+    drop(queue);
+    let health = Arc::new(checker(&db, &server));
+    db.request_recheck(item.id, Recheck::User).await.unwrap();
+    let (meta, generation) = db.item_meta_generation(item.id).await.unwrap().unwrap();
+    // First a clean check, then a check that would clear the same hole.
+    let mut first_miss = None;
+    for _ in 0..2 {
+        let (arrived, release) = server.hold_article(&articles[0].message_id);
+        let worker = Arc::clone(&health);
+        let checking = tokio::spawn(async move { worker.step().await.unwrap() });
+        tokio::time::timeout(Duration::from_secs(2), arrived)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), health.report(item.id, &[3], &[]))
+            .await
+            .expect("a provider read must not hold the database write lock")
+            .unwrap();
+        let reported = db.health(item.id).await.unwrap().unwrap().1;
+        assert_eq!(reported.state, HealthState::Suspect);
+        assert_eq!(reported.recheck, Recheck::Playback);
+        let since = reported.suspect_since.unwrap();
+        assert_eq!(*first_miss.get_or_insert(since), since);
+        release.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), checking)
                 .await
                 .unwrap()
-                .unwrap();
-            tokio::time::timeout(Duration::from_secs(2), health.report(item.id, &[1], &[]))
-                .await
-                .expect("a provider read must not hold the database write lock")
-                .unwrap();
-            let reported = db.health(item.id).await.unwrap().unwrap().1;
-            assert_eq!(reported.state, HealthState::Suspect);
-            assert_eq!(reported.recheck, Recheck::Playback);
-            let since = reported.suspect_since.unwrap();
-            assert_eq!(*first_miss.get_or_insert(since), since);
-            release.send(()).unwrap();
-            assert!(
-                tokio::time::timeout(Duration::from_secs(5), checking)
-                    .await
-                    .unwrap()
-                    .unwrap()
-            );
-            assert_eq!(db.health(item.id).await.unwrap().unwrap().1, reported);
-            assert_eq!(db.item_checks(item.id, 1).await.unwrap(), []);
-            assert_eq!(
-                db.item_meta_generation(item.id).await.unwrap(),
-                Some((meta, generation + 1))
-            );
-            assert_eq!(health.stats().healthy, 0);
-            assert_eq!(db.media_probe(item.id).await.unwrap().requested_at, None);
-        }
-        assert!(health.step().await.unwrap());
+                .unwrap()
+        );
+        assert_eq!(db.health(item.id).await.unwrap().unwrap().1, reported);
+        assert_eq!(db.item_checks(item.id, 1).await.unwrap(), []);
         assert_eq!(
             db.item_meta_generation(item.id).await.unwrap(),
-            Some((meta, generation + 2))
+            Some((meta, generation + 1))
         );
-        let (_, status) = db.health(item.id).await.unwrap().unwrap();
-        assert_eq!(
-            (status.state, status.recheck),
-            (HealthState::Healthy, Recheck::None)
-        );
-        assert!(db.next_media_probe().await.unwrap().is_some());
-        health.report(item.id, &[1], &[]).await.unwrap();
-        assert!(db.next_media_probe().await.unwrap().is_none());
-        articles.remove(1);
-        let partial = LoopbackServer::start(articles).await.unwrap();
-        let miss = Health::new(db.clone(), client(&partial), arr, settings).unwrap();
-        assert!(miss.step().await.unwrap());
-        let (_, status) = db.health(item.id).await.unwrap().unwrap();
-        assert_eq!(
-            (status.state, status.recheck),
-            (HealthState::Suspect, Recheck::None)
-        );
-        assert!(db.next_media_probe().await.unwrap().is_none());
-        assert!(health.request_check(item.id).await.unwrap());
-        assert!(health.step().await.unwrap());
-        assert!(db.next_media_probe().await.unwrap().is_some());
+        assert_eq!(health.stats().healthy, 0);
+        assert_eq!(db.media_probe(item.id).await.unwrap().requested_at, None);
     }
+
+    // Restart before anything answers the report.
+    let reported = db.health(item.id).await.unwrap().unwrap().1;
+    drop(health);
+    db.close().await;
+    drop((db, server));
+    let db = Db::connect(url).await.unwrap();
+    assert_eq!(db.health(item.id).await.unwrap().unwrap().1, reported);
+    assert_eq!(stored_holes(&db, meta).await, [3]);
+
+    // The new provider's STAT claims the missing article. Its BODY does not have it.
+    let full = LoopbackServer::start(articles.clone()).await.unwrap();
+    articles.remove(3);
+    let partial = LoopbackServer::start_stat_present(articles).await.unwrap();
+    let direct = client(&partial);
+    direct.stat(&hole, Workload::Health, None).await.unwrap();
+    assert!(matches!(
+        direct.body(&hole, Workload::Health, None).await,
+        Err(infinidysk_nntp::Error::NotFound)
+    ));
+    let reads = partial.body_counts()[&hole];
+
+    // The stored report alone makes the file due.
+    let miss = checker(&db, &partial);
+    assert!(miss.step().await.unwrap());
+    assert!(partial.body_counts()[&hole] > reads);
+    assert_eq!(
+        miss.stats(),
+        Stats {
+            unhealthy: 1,
+            ..Stats::default()
+        }
+    );
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(
+        (status.state, status.recheck, status.suspect_since),
+        (HealthState::Suspect, Recheck::None, reported.suspect_since)
+    );
+    assert_eq!(
+        status.next_check,
+        reported.suspect_since.map(|since| since + 15 * 60 * 1000),
+        "a miss this early waits to be confirmed"
+    );
+    assert_eq!(stored_holes(&db, meta).await, [3]);
+    assert_eq!(db.item_checks(item.id, 1).await.unwrap(), []);
+    assert_eq!(db.media_probe(item.id).await.unwrap().requested_at, None);
+
+    // Only a read of the article clears the hole.
+    let health = checker(&db, &full);
+    assert!(health.request_check(item.id).await.unwrap());
+    assert!(health.step().await.unwrap());
+    assert!(full.body_counts().contains_key(&hole));
+    assert_eq!(stored_holes(&db, meta).await, [] as [u32; 0]);
+    assert_eq!(
+        db.item_meta_generation(item.id).await.unwrap(),
+        Some((meta, generation + 2))
+    );
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(
+        (status.state, status.recheck),
+        (HealthState::Healthy, Recheck::None)
+    );
+
+    // A later report holds the pending media analysis back until the file recovers.
+    assert!(db.next_media_probe().await.unwrap().is_some());
+    health.report(item.id, &[3], &[]).await.unwrap();
+    assert!(db.next_media_probe().await.unwrap().is_none());
+    assert!(miss.step().await.unwrap());
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(
+        (status.state, status.recheck),
+        (HealthState::Suspect, Recheck::None)
+    );
+    assert!(db.next_media_probe().await.unwrap().is_none());
+    assert!(health.request_check(item.id).await.unwrap());
+    assert!(health.step().await.unwrap());
+    assert!(db.next_media_probe().await.unwrap().is_some());
+    db.close().await;
 }
 
 /// A repair the user asks for while a check reads the file wins over the check's older

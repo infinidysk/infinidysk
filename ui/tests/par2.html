@@ -71,9 +71,18 @@
     };
     const render = (child) =>
       act(async () =>
-        root.render(createElement(QueryClientProvider, { client }, createElement(MemoryRouter, null, child))),
+        root.render(
+          createElement(
+            QueryClientProvider,
+            { client },
+            createElement(MemoryRouter, null, createElement(TooltipProvider, null, child)),
+          ),
+        ),
       );
     const button = (text) => [...document.querySelectorAll("button")].find((b) => b.textContent.includes(text));
+    // Whole labels only: "1 miss" must not match "1 misses".
+    const labels = (root) => [...root.querySelectorAll("span")].map((span) => span.textContent);
+    const { TooltipProvider } = await import("/src/components/ui/tooltip.tsx");
     try {
       const { Par2Actions, Par2Jobs } = await import("/src/par2.tsx");
       fileView = { enabled: true, repair: job, verification: null };
@@ -84,9 +93,11 @@
       check(button("Repair with PAR2")?.disabled, "Running repairs must not admit duplicate work");
       const status = () => document.querySelector('[role="status"]').textContent;
       check(status().includes("running"), "Running state must be announced");
+      check(!status().includes("decoded from providers"), "Without body bytes, claim nothing decoded from providers");
+      const repairLabels = labels(document.querySelector('[role="status"]'));
       check(
-        status().includes("42 provider reads finished") && status().includes("40 missing"),
-        "Missing replies must show repair activity even when no body bytes arrive",
+        repairLabels.includes("42 read requests completed") && repairLabels.includes("40 misses"),
+        "Misses must show repair activity even when no body bytes arrive",
       );
       check(!status().includes("Previous attempt"), "A first attempt has no previous reason");
       const english = (text) =>
@@ -145,6 +156,8 @@
             reason: "repair storage was interrupted",
             transferred_bytes: 7000,
             duration_ms: 3000,
+            completed_requests: 1,
+            missing_requests: 1,
             item_id: "item",
             file_path: "/content/source.bin",
           },
@@ -172,6 +185,9 @@
           child,
         );
       await render(form(createElement(Par2Jobs)));
+      const jobLabels = labels(document.body);
+      for (const label of ["1 read request completed", "1 miss", "7.0 KB decoded from providers"])
+        check(jobLabels.includes(label), `Show "${label}" for the repair`);
       const text = () => document.body.textContent;
       check(english("Discovering PAR2 files").length === 1, "Show live worker phase");
       check(english("Checking article availability").length === 1, "Show the live availability phase");
@@ -199,6 +215,8 @@
         document.querySelector('progress[aria-label="Current job"][value]')?.value === 40,
         "Availability progress uses checked articles",
       );
+      await act(async () => document.querySelector('button[aria-label="About repair read requests"]').click());
+      check(text().includes("cached misses"), "Explain what read requests count");
       check(text().includes("source.bin"), "Identify queued files");
       check(text().includes("2 pending jobs") && text().includes("1.0 GB of saved repairs"), "Show pending work and storage");
       check(!button("Check existing library") && !button("Stop adding files"), "There is no library-wide scan");
