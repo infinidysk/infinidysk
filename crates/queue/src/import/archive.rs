@@ -535,7 +535,11 @@ impl<'a> RarAssembly<'a> {
                                             )
                                     });
                                     let owned_by_other_opener = other_entry.name != *dropped_name
-                                        && self.has_split_opener_for(&other_entry.name, Some(cs));
+                                        && self.has_owner_for(
+                                            (cs, ce),
+                                            (scan_idx, entry_idx),
+                                            (scan_idx, entry_idx),
+                                        );
                                     if !fits_other_open && !owned_by_other_opener {
                                         self.skip_entries.push((cs, ce));
                                     }
@@ -739,32 +743,192 @@ impl<'a> RarAssembly<'a> {
         competitors
     }
 
-    /// Whether any unskipped entry in `self.scans` opens a split member named `name`. With
-    /// `before` and scans sorted by volume number, only openers in volumes numbered below
-    /// scan `before` count, since a later opener cannot own a continuation there.
-    fn has_split_opener_for(&self, name: &str, before: Option<usize>) -> bool {
-        if !self.sorted_by_number {
-            return self.entries_by_name.get(name).is_some_and(|coords| {
-                coords.iter().any(|&(s_idx, e_idx)| {
-                    !self.skip_entries.contains(&(s_idx, e_idx)) && {
-                        let e = &self.scans[s_idx].entries[e_idx];
-                        !e.split_before && e.split_after
-                    }
-                })
-            });
+    /// Whether a member can take the continuation at `coord` by its own name once assembly
+    /// passes `at`: one still open, or one a split opener after `at` starts. A closed,
+    /// dropped or retired member cannot. The part at `taken` is joined elsewhere.
+    fn has_owner_for(
+        &self,
+        coord: (usize, usize),
+        at: (usize, usize),
+        taken: (usize, usize),
+    ) -> bool {
+        let name = self.scans[coord.0].entries[coord.1].name.as_str();
+        self.open_members
+            .iter()
+            .map(|&i| &self.members[i])
+            .any(|m| m.name == name && self.can_reach(m, coord, at, taken))
+            || self
+                .unread_split_openers(name, at)
+                .any(|m| self.can_reach(&m, coord, at, taken))
+    }
+
+    /// The members that unskipped split openers named `name` after `at` start.
+    fn unread_split_openers<'s>(
+        &'s self,
+        name: &'s str,
+        at: (usize, usize),
+    ) -> impl Iterator<Item = Member> + 's {
+        // The name index exists only for unsorted scans.
+        let indexed = self.entries_by_name.get(name).into_iter().flatten();
+        let scanned = self.entries_from(at).filter(move |&(s_idx, e_idx)| {
+            self.sorted_by_number && self.scans[s_idx].entries[e_idx].name == name
+        });
+        indexed
+            .copied()
+            .chain(scanned)
+            .filter(move |coord| *coord > at && !self.skip_entries.contains(coord))
+            .filter_map(|coord| self.split_opener(coord))
+    }
+
+    /// Whether `owner` can take the continuation at `coord`: the headers agree, and when
+    /// both volumes are numbered, unconsumed middle parts lead from one to the other.
+    // ponytail: without both numbers only the headers are checked, so an owner with no
+    // middle part to reach `coord` still counts. Upgrade to the unnumbered search
+    // `has_closing_part` does if real sets need it.
+    fn can_reach(
+        &self,
+        owner: &Member,
+        coord: (usize, usize),
+        at: (usize, usize),
+        taken: (usize, usize),
+    ) -> bool {
+        let scan = &self.scans[coord.0];
+        let e = &scan.entries[coord.1];
+        if owner.last_scan == coord.0 {
+            return false;
         }
-        let limit = before.and_then(|c| self.scans[c].number);
-        self.scans.iter().enumerate().any(|(s_idx, scan)| {
-            if limit.is_some_and(|limit| scan.number.is_none_or(|n| n >= limit)) {
+        let volumes = owner.last_volume.zip(scan.number);
+        if volumes.is_some_and(|(prev, have)| prev >= have) {
+            return false;
+        }
+        let gap = volumes.map(|(prev, have)| have - prev - 1);
+        if !headers_agree(owner, scan, e, owner.headless || gap != Some(0)) {
+            return false;
+        }
+        let Some((prev, have)) = volumes.filter(|_| gap != Some(0)) else {
+            return true;
+        };
+        // Volume numbers come from headers, so bound the walk by the volumes there are.
+        if gap.is_some_and(|gap| gap as usize > self.scans.len()) {
+            return false;
+        }
+
+        let (numbered, unnumbered) = self.middles_between(owner, (prev, have), coord, at, taken);
+        let plain_stored = owner.stored && !owner.encrypted && !owner.headless;
+        let mut paths = BTreeSet::from([ClosingPath {
+            len: plain_stored.then_some(owner.packed_len),
+            size: owner.size,
+            loose: 0,
+            closer: false,
+        }]);
+        for v in prev + 1..have {
+            let entries = numbered.get(&v).map_or(&[][..], Vec::as_slice);
+            let mut next: BTreeSet<ClosingPath> = paths
+                .iter()
+                .flat_map(|path| entries.iter().filter_map(|other| path.with(other)))
+                .collect();
+            // Any unnumbered middle can stand in for this volume, each at most once.
+            next.extend(
+                paths
+                    .iter()
+                    .filter(|path| (path.loose as usize) < unnumbered.len())
+                    .map(|path| ClosingPath {
+                        len: None,
+                        loose: path.loose + 1,
+                        ..*path
+                    }),
+            );
+            if next.is_empty() {
                 return false;
             }
-            scan.entries.iter().enumerate().any(|(e_idx, e)| {
-                !self.skip_entries.contains(&(s_idx, e_idx))
-                    && !e.split_before
-                    && e.split_after
-                    && e.name == name
-            })
-        })
+            cap_lengths(&mut next);
+            paths = next;
+        }
+        paths
+            .iter()
+            .filter_map(|path| path.with(e))
+            .any(|path| e.split_after || path.closes())
+    }
+
+    /// The unconsumed middle parts `owner` can join between volumes `prev` and `have` on
+    /// its way to `coord`, by volume number, and the unnumbered scans that hold one.
+    fn middles_between(
+        &self,
+        owner: &Member,
+        (prev, have): (u32, u32),
+        coord: (usize, usize),
+        at: (usize, usize),
+        taken: (usize, usize),
+    ) -> (BTreeMap<u32, Vec<&rar::Entry>>, BTreeSet<usize>) {
+        // The lowest volume that opens each name, or `None` when it can precede any part. A
+        // middle whose own name is open by then is not a renamed part of `owner`.
+        let mut opened: HashMap<&str, Option<u32>> = HashMap::new();
+        if self.named {
+            for (s_idx, e_idx) in self.entries_from(at) {
+                let scan = &self.scans[s_idx];
+                let e = &scan.entries[e_idx];
+                if !e.split_before && e.split_after && !self.skip_entries.contains(&(s_idx, e_idx))
+                {
+                    opened
+                        .entry(&e.name)
+                        .and_modify(|first| *first = (*first).min(scan.number))
+                        .or_insert(scan.number);
+                }
+            }
+            for &i in &self.open_members {
+                opened.insert(&self.members[i].name, None);
+            }
+        }
+
+        let mut numbered: BTreeMap<u32, Vec<&rar::Entry>> = BTreeMap::new();
+        let mut unnumbered = BTreeSet::new();
+        for (s_idx, e_idx) in self.unconsumed(at) {
+            let scan = &self.scans[s_idx];
+            let other = &scan.entries[e_idx];
+            if (s_idx, e_idx) == taken
+                || s_idx == coord.0
+                || s_idx == owner.last_scan
+                || scan.number.is_some_and(|v| v <= prev || v >= have)
+                || !other.split_before
+                || !other.split_after
+                || !headers_agree(owner, scan, other, true)
+                || self.skip_entries.contains(&(s_idx, e_idx))
+            {
+                continue;
+            }
+            let joins = other.name == owner.name
+                || (self.named
+                    && opened.get(other.name.as_str()).is_none_or(|first| {
+                        first.zip(scan.number).is_some_and(|(first, v)| first >= v)
+                    }));
+            if !joins {
+                continue;
+            }
+            match scan.number {
+                Some(v) => numbered.entry(v).or_default().push(other),
+                None => {
+                    unnumbered.insert(s_idx);
+                }
+            }
+        }
+        (numbered, unnumbered)
+    }
+
+    /// Every entry from `at` on, in listing order.
+    fn entries_from(&self, at: (usize, usize)) -> impl Iterator<Item = (usize, usize)> + '_ {
+        (at.0..self.scans.len())
+            .flat_map(|s_idx| (0..self.scans[s_idx].entries.len()).map(move |e_idx| (s_idx, e_idx)))
+            .filter(move |&coord| coord >= at)
+    }
+
+    /// The entries no member holds when assembly reaches `at`: all from there on, and the
+    /// headless ones before it.
+    fn unconsumed(&self, at: (usize, usize)) -> BTreeSet<(usize, usize)> {
+        self.headless_entries
+            .iter()
+            .copied()
+            .chain(self.entries_from(at))
+            .collect()
     }
 
     /// Whether a scan listed after `at` opens a split member that continuation `e` in scan
@@ -816,11 +980,18 @@ impl<'a> RarAssembly<'a> {
         })
     }
 
-    /// Whether continuation `other` in scan `at` belongs to a member other than `m`, as
-    /// assembly assigns it: a differently named continuation joins `m` only in a named set
-    /// where no entry that can precede it opens a split member under that name.
-    fn owned_by_another(&self, m: &Member, other: &rar::Entry, at: usize) -> bool {
-        other.name != m.name && (!self.named || self.has_split_opener_for(&other.name, Some(at)))
+    /// Whether the continuation at `coord` belongs to a member other than `m`, as assembly
+    /// assigns it: a differently named continuation joins `m` only in a named set where no
+    /// member of that name can take it. `m` takes the part at `cand`.
+    fn owned_by_another(
+        &self,
+        m: &Member,
+        coord: (usize, usize),
+        at: (usize, usize),
+        cand: (usize, usize),
+    ) -> bool {
+        self.scans[coord.0].entries[coord.1].name != m.name
+            && (!self.named || self.has_owner_for(coord, at, cand))
     }
 
     /// For unsorted scans, split openers in later scans matching `e.name` (or any matched
@@ -909,18 +1080,9 @@ impl<'a> RarAssembly<'a> {
         };
 
         // The scans of `cand` and `m`'s last part cannot hold another part of `m`.
-        let from_at = (at.0..self.scans.len())
-            .flat_map(|s_idx| (0..self.scans[s_idx].entries.len()).map(move |e_idx| (s_idx, e_idx)))
-            .filter(|&coord| coord >= at);
-        let unconsumed: BTreeSet<(usize, usize)> = self
-            .headless_entries
-            .iter()
-            .copied()
-            .chain(from_at)
-            .collect();
         let mut numbered: BTreeMap<u32, Vec<&rar::Entry>> = BTreeMap::new();
         let mut unnumbered: BTreeMap<usize, Vec<&rar::Entry>> = BTreeMap::new();
-        for (s_idx, e_idx) in unconsumed {
+        for (s_idx, e_idx) in self.unconsumed(at) {
             let scan = &self.scans[s_idx];
             let other = &scan.entries[e_idx];
             if s_idx == cand.0
@@ -930,7 +1092,7 @@ impl<'a> RarAssembly<'a> {
                 || !sizes_agree(known_size, other.size)
                 || m.format.zip(scan.format).is_some_and(|(a, b)| a != b)
                 || self.skip_entries.contains(&(s_idx, e_idx))
-                || self.owned_by_another(m, other, s_idx)
+                || self.owned_by_another(m, (s_idx, e_idx), at, cand)
             {
                 continue;
             }
