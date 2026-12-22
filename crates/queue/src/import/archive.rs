@@ -362,6 +362,9 @@ pub(super) async fn rar_set(
 /// narrowing lengths and accepts any closer a path reaches.
 const MAX_REACHABLE_LENGTHS: usize = 4096;
 
+/// Candidate parts keyed by volume number, or by scan index for unnumbered volumes.
+type PartsBy<'e, K> = BTreeMap<K, Vec<&'e rar::Entry>>;
+
 /// Joins split entries across `scans` into members, failing without repair if multiple
 /// open members or remaining continuations plausibly fit a possible output.
 struct RarAssembly<'a> {
@@ -826,43 +829,40 @@ impl<'a> RarAssembly<'a> {
 
         let (numbered, unnumbered) = self.middles_between(owner, (prev, have), coord, at, taken);
         let plain_stored = owner.stored && !owner.encrypted && !owner.headless;
-        let mut paths = BTreeSet::from([ClosingPath {
+        // Any unnumbered middle can stand in for a numbered volume, each at most once.
+        let start = BTreeSet::from([ClosingPath {
             len: plain_stored.then_some(owner.packed_len),
             size: owner.size,
             loose: 0,
             closer: false,
         }]);
+        let mut paths = with_unnumbered(start, &unnumbered);
         for v in prev + 1..have {
             let entries = numbered.get(&v).map_or(&[][..], Vec::as_slice);
             let mut next: BTreeSet<ClosingPath> = paths
                 .iter()
                 .flat_map(|path| entries.iter().filter_map(|other| path.with(other)))
                 .collect();
-            // Any unnumbered middle can stand in for this volume, each at most once.
-            next.extend(
-                paths
-                    .iter()
-                    .filter(|path| (path.loose as usize) < unnumbered.len())
-                    .map(|path| ClosingPath {
-                        len: None,
-                        loose: path.loose + 1,
-                        ..*path
-                    }),
-            );
+            next.extend(paths.iter().filter_map(|path| {
+                let loose = path.loose.checked_sub(1)?;
+                Some(ClosingPath { loose, ..*path })
+            }));
             if next.is_empty() {
                 return false;
             }
             cap_lengths(&mut next);
             paths = next;
         }
+        // Every chosen unnumbered part must have taken a volume.
         paths
             .iter()
+            .filter(|path| path.loose == 0)
             .filter_map(|path| path.with(e))
             .any(|path| e.split_after || path.closes())
     }
 
     /// The unconsumed middle parts `owner` can join between volumes `prev` and `have` on
-    /// its way to `coord`, by volume number, and the unnumbered scans that hold one.
+    /// its way to `coord`, by volume number, and those in unnumbered volumes by scan.
     fn middles_between(
         &self,
         owner: &Member,
@@ -870,7 +870,7 @@ impl<'a> RarAssembly<'a> {
         coord: (usize, usize),
         at: (usize, usize),
         taken: (usize, usize),
-    ) -> (BTreeMap<u32, Vec<&rar::Entry>>, BTreeSet<usize>) {
+    ) -> (PartsBy<'_, u32>, PartsBy<'_, usize>) {
         // The lowest volume that opens each name, or `None` when it can precede any part. A
         // middle whose own name is open by then is not a renamed part of `owner`.
         let mut opened: HashMap<&str, Option<u32>> = HashMap::new();
@@ -891,8 +891,8 @@ impl<'a> RarAssembly<'a> {
             }
         }
 
-        let mut numbered: BTreeMap<u32, Vec<&rar::Entry>> = BTreeMap::new();
-        let mut unnumbered = BTreeSet::new();
+        let mut numbered: PartsBy<'_, u32> = BTreeMap::new();
+        let mut unnumbered: PartsBy<'_, usize> = BTreeMap::new();
         for (s_idx, e_idx) in self.unconsumed(at) {
             let scan = &self.scans[s_idx];
             let other = &scan.entries[e_idx];
@@ -917,9 +917,7 @@ impl<'a> RarAssembly<'a> {
             }
             match scan.number {
                 Some(v) => numbered.entry(v).or_default().push(other),
-                None => {
-                    unnumbered.insert(s_idx);
-                }
+                None => unnumbered.entry(s_idx).or_default().push(other),
             }
         }
         (numbered, unnumbered)
@@ -1091,8 +1089,8 @@ impl<'a> RarAssembly<'a> {
         };
 
         // The scans of `cand` and `m`'s last part cannot hold another part of `m`.
-        let mut numbered: BTreeMap<u32, Vec<&rar::Entry>> = BTreeMap::new();
-        let mut unnumbered: BTreeMap<usize, Vec<&rar::Entry>> = BTreeMap::new();
+        let mut numbered: PartsBy<'_, u32> = BTreeMap::new();
+        let mut unnumbered: PartsBy<'_, usize> = BTreeMap::new();
         for (s_idx, e_idx) in self.unconsumed(at) {
             let scan = &self.scans[s_idx];
             let other = &scan.entries[e_idx];
@@ -1114,24 +1112,13 @@ impl<'a> RarAssembly<'a> {
             }
         }
 
-        let mut start = BTreeSet::from([ClosingPath {
+        let start = BTreeSet::from([ClosingPath {
             len: plain_stored.then_some(base_len),
             size: known_size,
             loose: 0,
             closer: false,
         }]);
-        for entries in unnumbered.values() {
-            let extended: Vec<ClosingPath> = start
-                .iter()
-                .flat_map(|path| entries.iter().filter_map(|other| path.with(other)))
-                .map(|path| ClosingPath {
-                    loose: path.loose + 1,
-                    ..path
-                })
-                .collect();
-            start.extend(extended);
-            cap_lengths(&mut start);
-        }
+        let start = with_unnumbered(start, &unnumbered);
         if start.iter().any(ClosingPath::closes) {
             return true;
         }
@@ -1223,6 +1210,27 @@ impl ClosingPath {
     fn closes(&self) -> bool {
         self.closer && len_closes(self.len, self.size)
     }
+}
+
+/// `paths` extended with every choice of parts from `unnumbered` volumes, by scan, taking at
+/// most one part from each. The chosen parts are `loose` until they are given a position.
+fn with_unnumbered(
+    mut paths: BTreeSet<ClosingPath>,
+    unnumbered: &PartsBy<'_, usize>,
+) -> BTreeSet<ClosingPath> {
+    for entries in unnumbered.values() {
+        let extended: Vec<ClosingPath> = paths
+            .iter()
+            .flat_map(|path| entries.iter().filter_map(|other| path.with(other)))
+            .map(|path| ClosingPath {
+                loose: path.loose + 1,
+                ..path
+            })
+            .collect();
+        paths.extend(extended);
+        cap_lengths(&mut paths);
+    }
+    paths
 }
 
 /// Stops tracking lengths once `paths` holds more than `MAX_REACHABLE_LENGTHS`.
@@ -2204,6 +2212,50 @@ mod tests {
         ];
         let asm = RarAssembly::new(&job, &scans, true, true);
         assert!(asm.has_closing_part(&m, (1, 0), (1, 0), &mid));
+    }
+
+    #[test]
+    fn has_closing_part_checks_the_length_an_owner_reaches_through_unnumbered_parts() {
+        // Named, unsorted. `notes.txt` can close with the renamed 5-byte closer in volume 2
+        // (10 + 35 + 5 == 50). `other.txt` opens with 10 bytes in volume 0 and has one
+        // unnumbered middle, so it owns that closer only when the middle holds 35 bytes.
+        let m = open_member("notes.txt", Format::Rar4, Some(50), 10, Some(0), false);
+        let mid = entry("notes.txt", Some(50), 35, true, true);
+        let client = Arc::new(infinidysk_nntp::Client::new(Vec::new()));
+        let job = super::super::job(
+            &client,
+            &super::super::Rules::default(),
+            None,
+            Arc::new(super::super::Progress::default()),
+            None,
+            None,
+            false,
+        );
+        for (middle, owned) in [(30, false), (35, true)] {
+            let numbered = |number, entry| scanned(Format::Rar4, Some(number), vec![entry]);
+            let scans = vec![
+                numbered(0, entry("notes.txt", Some(50), 10, false, true)),
+                numbered(1, mid.clone()),
+                numbered(0, entry("other.txt", Some(50), 10, false, true)),
+                scanned(
+                    Format::Rar4,
+                    None,
+                    vec![entry("other.txt", Some(50), middle, true, true)],
+                ),
+                numbered(2, entry("other.txt", Some(50), 5, true, false)),
+            ];
+            let asm = RarAssembly::new(&job, &scans, true, false);
+            assert_eq!(
+                asm.has_owner_for((4, 0), (1, 0), (1, 0)),
+                owned,
+                "middle: {middle}"
+            );
+            assert_eq!(
+                asm.has_closing_part(&m, (1, 0), (1, 0), &mid),
+                !owned,
+                "middle: {middle}"
+            );
+        }
     }
 
     #[test]
