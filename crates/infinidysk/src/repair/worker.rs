@@ -1171,6 +1171,8 @@ impl Repairs {
         capacity: u64,
         cancel: &CancellationToken,
     ) -> Result<Vec<patch::Durable>> {
+        #[cfg(test)]
+        self.staging.notify_one();
         let staging = tokio::select! {
             staging = Arc::clone(&self.lifecycle).lock_owned() => staging,
             () = cancel.cancelled() => anyhow::bail!("repair stopped before saving articles"),

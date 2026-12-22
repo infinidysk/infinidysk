@@ -4319,6 +4319,130 @@ async fn interrupt_repair(held: HeldRead, deadline: bool) {
     f.close().await;
 }
 
+/// Shutdown while a rebuilt article waits for the lifecycle lock, before the first
+/// staging write.
+#[tokio::test]
+async fn shutdown_before_staging_refunds_the_attempt_and_the_next_claim_repairs() {
+    use infinidysk_nntp::Downloads;
+    use infinidysk_testkit::LoopbackServer;
+    use tokio_util::sync::CancellationToken;
+
+    let f = Fixture::new().await;
+    let (articles, xml) = protected_release("staging");
+    let missing = articles[0][3].message_id.clone();
+    let server = LoopbackServer::start(
+        articles
+            .into_iter()
+            .flatten()
+            .filter(|article| article.message_id != missing),
+    )
+    .await
+    .unwrap();
+    let downloads = Downloads::new(1);
+    let client = serial_client(&server, LIVENESS, Arc::clone(&downloads));
+    let (repairs, publisher, health) = repair_services(&f, &client);
+    let vfs = Arc::clone(&publisher.vfs);
+    let submission = infinidysk_queue::Submission {
+        file_name: "input.nzb",
+        category: "test",
+        priority: 0,
+        post_processing: 0,
+    };
+    let queue = infinidysk_queue::Queue::new(f.db.clone(), Arc::clone(&client));
+    let owner = Owner::Queue(queue.enqueue(&submission, xml.as_bytes()).await.unwrap());
+    let repair = f.db.request_par2(owner, false, 0).await.unwrap().unwrap();
+    // One earlier failure, so the refund must return only the interrupted attempt.
+    let failed = f.db.claim_par2(0).await.unwrap().unwrap();
+    f.db.finish_par2(failed.claim(), 4, "earlier failure", 0, 0, 0, Some(0), 0)
+        .await
+        .unwrap();
+    let stored = repairs.used_bytes().await.unwrap();
+
+    let stop = CancellationToken::new();
+    let held = repairs.lifecycle.lock().await;
+    let worker = Box::pin(Arc::clone(&repairs).run(
+        Arc::clone(&client),
+        publisher,
+        Arc::clone(&health),
+        stop.clone(),
+    ));
+    let interrupt = async {
+        repairs.staging.notified().await;
+        let running = f.db.par2_result(owner, false).await.unwrap().unwrap();
+        assert_eq!(
+            (running.id, running.state, running.attempts),
+            (repair, 1, 2)
+        );
+        let sent = server.body_counts();
+        stop.cancel();
+        (running, sent)
+    };
+    let ((), (running, sent)) =
+        tokio::time::timeout(LIVENESS, async { tokio::join!(worker, interrupt) })
+            .await
+            .expect("the worker stops without the lifecycle lock");
+    drop(held);
+
+    assert_eq!(server.body_counts(), sent, "read after the shutdown");
+    assert_eq!(f.db.repair_files(None).await.unwrap(), []);
+    assert_eq!(repairs.used_bytes().await.unwrap(), stored);
+    assert_eq!(downloads.available_permits(), 1);
+    assert_eq!(
+        (client.free_permits(), client.background_free_permits()),
+        (Some(1), Some(1))
+    );
+    assert_eq!(client.stats()[0].busy, 0);
+    let saved = f.db.par2_result(owner, false).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            saved.state,
+            saved.attempts,
+            saved.stored_bytes,
+            saved.started_at
+        ),
+        (4, 1, 0, None)
+    );
+    // A restart for changed metadata is also due at once, but saves another reason.
+    assert_eq!(saved.reason, "interrupted; retrying");
+    // The retry time is taken just before the save, so the two can differ slightly.
+    assert!(saved.next_at <= saved.updated_at, "{saved:?}");
+
+    let retry = f.db.claim_par2(saved.next_at).await.unwrap().unwrap();
+    assert_eq!(
+        (retry.id, retry.nzb_blob, retry.generation, retry.attempts),
+        (repair, running.nzb_blob, running.generation, 2)
+    );
+    assert_ne!(retry.claim(), running.claim());
+    // The stopped worker also shut its publisher down.
+    let publisher = Publisher::new(Arc::clone(&repairs), vfs).unwrap();
+    tokio::time::timeout(
+        LIVENESS,
+        repairs.attempt(
+            &client,
+            &publisher,
+            &health,
+            &retry,
+            &CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    let repaired = f.db.par2_result(owner, false).await.unwrap().unwrap();
+    assert_eq!(
+        (repaired.state, repaired.attempts),
+        (3, 2),
+        "{}",
+        repaired.reason
+    );
+    let body = tokio::time::timeout(LIVENESS, client.repaired(&missing, None))
+        .await
+        .expect("no reader permit is left held after the repair")
+        .unwrap()
+        .unwrap();
+    assert_eq!(body.data, posted(100_000)[21_000..28_000]);
+    f.close().await;
+}
+
 /// The saved result of `owner`'s repair once the worker has let go of the job. A cancel
 /// shows its final state while the worker still runs.
 async fn settled(
