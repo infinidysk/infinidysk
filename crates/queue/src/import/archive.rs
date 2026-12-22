@@ -529,7 +529,7 @@ impl<'a> RarAssembly<'a> {
                                             )
                                     });
                                     let owned_by_other_opener = other_entry.name != *dropped_name
-                                        && self.has_split_opener_for(&other_entry.name);
+                                        && self.has_split_opener_for(&other_entry.name, None);
                                     if !fits_other_open && !owned_by_other_opener {
                                         self.skip_entries.push((cs, ce));
                                     }
@@ -675,8 +675,10 @@ impl<'a> RarAssembly<'a> {
         competitors
     }
 
-    /// Whether any unskipped entry in `self.scans` opens a split member named `name`.
-    fn has_split_opener_for(&self, name: &str) -> bool {
+    /// Whether any unskipped entry in `self.scans` opens a split member named `name`. With
+    /// `before` and scans sorted by volume number, only openers in volumes numbered below
+    /// scan `before` count, since a later opener cannot own a continuation there.
+    fn has_split_opener_for(&self, name: &str, before: Option<usize>) -> bool {
         if !self.sorted_by_number {
             return self.entries_by_name.get(name).is_some_and(|coords| {
                 coords.iter().any(|&(s_idx, e_idx)| {
@@ -687,7 +689,11 @@ impl<'a> RarAssembly<'a> {
                 })
             });
         }
+        let limit = before.and_then(|c| self.scans[c].number);
         self.scans.iter().enumerate().any(|(s_idx, scan)| {
+            if limit.is_some_and(|limit| scan.number.is_none_or(|n| n >= limit)) {
+                return false;
+            }
             scan.entries.iter().enumerate().any(|(e_idx, e)| {
                 !self.skip_entries.contains(&(s_idx, e_idx))
                     && !e.split_before
@@ -697,11 +703,11 @@ impl<'a> RarAssembly<'a> {
         })
     }
 
-    /// Whether continuation `other` belongs to a member other than `m`, as assembly assigns
-    /// it: a differently named continuation joins `m` only in a named set where no entry
-    /// opens a split member under that name.
-    fn owned_by_another(&self, m: &Member, other: &rar::Entry) -> bool {
-        other.name != m.name && (!self.named || self.has_split_opener_for(&other.name))
+    /// Whether continuation `other` in scan `at` belongs to a member other than `m`, as
+    /// assembly assigns it: a differently named continuation joins `m` only in a named set
+    /// where no entry that can precede it opens a split member under that name.
+    fn owned_by_another(&self, m: &Member, other: &rar::Entry, at: usize) -> bool {
+        other.name != m.name && (!self.named || self.has_split_opener_for(&other.name, Some(at)))
     }
 
     /// For unsorted scans, split openers in later scans matching `e.name` (or any matched
@@ -841,7 +847,7 @@ impl<'a> RarAssembly<'a> {
                         || other.encrypted != m.encrypted
                         || self.skip_entries.contains(&(s_idx, e_idx))
                         || !sizes_agree(known_size, other.size)
-                        || self.owned_by_another(m, other)
+                        || self.owned_by_another(m, other, s_idx)
                     {
                         continue;
                     }
@@ -903,7 +909,7 @@ impl<'a> RarAssembly<'a> {
                     || self.skip_entries.contains(&(s_idx, e_idx))
                     || m.format.zip(scan.format).is_some_and(|(a, b)| a != b)
                     || !sizes_agree(known_size, other.size)
-                    || self.owned_by_another(m, other)
+                    || self.owned_by_another(m, other, s_idx)
                 {
                     continue;
                 }
@@ -1647,5 +1653,44 @@ mod tests {
                 "sorted: {sorted}"
             );
         }
+    }
+
+    #[test]
+    fn has_closing_part_keeps_a_renamed_closer_only_a_later_volume_opens() {
+        // Sorted named set [0, 1, 1, 2, 3]: volume 3 opens `other.txt`, but it cannot own
+        // the renamed closer in volume 2, so that closer still closes `notes.txt`.
+        let m = open_member("notes.txt", Format::Rar4, Some(30), 10, Some(0), false);
+        let mid = entry("notes.txt", Some(30), 10, true, true);
+        let client = Arc::new(infinidysk_nntp::Client::new(Vec::new()));
+        let job = super::super::job(
+            &client,
+            &super::super::Rules::default(),
+            None,
+            Arc::new(super::super::Progress::default()),
+            None,
+            None,
+            false,
+        );
+        let scans = vec![
+            scanned(
+                Format::Rar4,
+                Some(0),
+                vec![entry("notes.txt", Some(30), 10, false, true)],
+            ),
+            scanned(Format::Rar4, Some(1), vec![mid.clone()]),
+            scanned(Format::Rar4, Some(1), vec![mid.clone()]),
+            scanned(
+                Format::Rar4,
+                Some(2),
+                vec![entry("other.txt", Some(30), 10, true, false)],
+            ),
+            scanned(
+                Format::Rar4,
+                Some(3),
+                vec![entry("other.txt", Some(30), 10, false, true)],
+            ),
+        ];
+        let asm = RarAssembly::new(&job, &scans, true, true);
+        assert!(asm.has_closing_part(&m, 1, (1, 0), &mid));
     }
 }
