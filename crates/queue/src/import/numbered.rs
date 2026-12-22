@@ -57,15 +57,13 @@ pub(super) async fn check_headers(
             }
             // One matching boundary cannot identify the split of an uneven
             // file. A repair can account for missing entries. The first copy's
-            // count and length only decide whether that copy is bound here:
-            // under a disputed count, other copies face the slice on their own
-            // bytes.
+            // count and length only decide whether that copy is bound here,
+            // and whether the slice binds every other copy with this prefix
+            // or only one of its length.
             let own = f.slices.len() == n
                 || (head.len == *size
                     && (committed || part.total.is_none_or(|t| t as usize == f.slices.len())));
-            let disputes = part.total.is_some_and(|t| t as usize != n);
             let check = set
-                .filter(|_| own || disputes)
                 .and_then(|_| Expect::at(0).source(f, usize::try_from(*size).ok()?))
                 // A complete listing of more articles than slices may number
                 // a copy of the same checked bytes along the run instead.
@@ -82,14 +80,18 @@ pub(super) async fn check_headers(
         }
         // Equal article and slice counts do not establish equal widths.
         // A short first copy may still have an aligned backup.
-        let candidate = options
-            .get(&prefix)
-            .copied()
-            .flatten()
-            .and_then(|(e, own)| own.then_some(e));
+        let slot = options.get(&prefix).copied();
+        let candidate = slot.flatten().and_then(|(e, own)| own.then_some(e));
         let bound = candidate.filter(|e| e.admits(0, head.len));
-        let speculative =
-            candidate != bound || (!options.is_empty() && !options.contains_key(&prefix));
+        let whole = part.data.len() as u64 == head.len;
+        // An unbound copy of the slice's length that fails its check is
+        // damaged, whatever its numbering. Another copy can still be the slice.
+        let damaged = candidate.is_none()
+            && whole
+            && slot.flatten().is_some_and(|(e, _)| {
+                e.admits(0, head.len) && e.check().is_some_and(|c| !c.matches(&part.data))
+            });
+        let speculative = candidate != bound || damaged || (!options.is_empty() && slot.is_none());
         let disputed = part.total.is_some_and(|t| t as usize != n)
             && bound.is_none()
             && !file.gap
@@ -97,7 +99,6 @@ pub(super) async fn check_headers(
         if !speculative && !disputed && bound.is_none() {
             continue;
         }
-        let whole = part.data.len() as u64 == head.len;
         let selected = if let Some(body) = bound
             .filter(|_| whole)
             .and_then(|e| part.clone().place(e).ok())
@@ -112,10 +113,6 @@ pub(super) async fn check_headers(
             } else {
                 Expect::header()
             };
-            let options = options
-                .into_iter()
-                .map(|(k, v)| (k, v.and_then(|(e, own)| (own || disputed).then_some(e))))
-                .collect();
             match articles::search(job, id, skip, expected, options).await {
                 Ok((Some(Sample::Numbered(part)), retained)) if part.part == 1 => {
                     *head = First::numbered(part, retained);
@@ -198,12 +195,17 @@ async fn replace(
     {
         return Ok(body);
     }
-    // Boxed: only a copy that does not fit gets here, and callers stay small.
-    let e = e.ok_or(Error::Unresolved)?;
-    match Box::pin(articles::alternate(job, id, provider, e)).await? {
-        Some(Sample::Placed(body)) => Ok(body),
-        _ => Err(Error::Unresolved),
+    // A copy that fails its own slot cannot decide between `e` and that
+    // slot. Another provider's copy can prove either: try `e` first.
+    for e in [e, direct.filter(|&d| Some(d) != e)].into_iter().flatten() {
+        // Boxed: only a copy that does not fit gets here, and callers stay small.
+        if let Some(Sample::Placed(body)) =
+            Box::pin(articles::alternate(job, id, provider, e)).await?
+        {
+            return Ok(body);
+        }
     }
+    Err(Error::Unresolved)
 }
 
 pub(super) async fn placed(

@@ -218,7 +218,7 @@ pub(super) async fn search(
     id: &str,
     provider: u16,
     expect: Expect,
-    prefixes: std::collections::HashMap<(u64, [u8; 16]), Option<Expect>>,
+    prefixes: infinidysk_nntp::Prefixes,
 ) -> Result<(Option<Sample>, bool), Error> {
     let filtered = !prefixes.is_empty();
     let key = (id.to_owned(), expect);
@@ -236,8 +236,8 @@ pub(super) async fn search(
             let Some(slot) = prefixes.get(&(size, infinidysk_par2::hash_16k(data))) else {
                 return expect != Expect::header();
             };
-            slot.is_none_or(|e| {
-                (expect != Expect::header() && !e.admits(0, data.len() as u64))
+            slot.is_none_or(|(e, every)| {
+                ((expect != Expect::header() || !every) && !e.admits(0, data.len() as u64))
                     || (matches!(sample, Sample::Placed(_)) && e.accepts_evidence(inferred))
             })
         }) {

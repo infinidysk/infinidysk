@@ -778,10 +778,21 @@ async fn positions(
             .filter(|p| p.slice_md5.len() == count)
             .and_then(|p| Expect::at((i + skip) as u64 * u64::from(p.slice_size)).slice(p))
     };
+    // At any count, offset 0 starts the first slice. A first copy chosen
+    // there is reused once its bytes are proven to be that slice.
+    let first = proof
+        .filter(|_| skip == 0)
+        .and_then(|p| Expect::at(0).slice(p));
     let mut reads = read_ahead((0..ids.len()).map(|i| {
-        let (job, id, slot) = (Arc::clone(job), ids[i].clone(), slot(i));
+        let (job, id) = (Arc::clone(job), ids[i].clone());
+        let (slot, proven) = match slot(i) {
+            None if i == 0 => (first, true),
+            slot => (slot, false),
+        };
         async move {
-            if let Some(b) = slot.and_then(|e| super::articles::verified(&job, &id, e)) {
+            if let Some(b) = slot.and_then(|e| {
+                super::articles::verified(&job, &id, e).filter(|b| !proven || holds(e, b))
+            }) {
                 return Ok(Some(Sample::Placed(b)));
             }
             discover(&job, &id).await
@@ -806,6 +817,24 @@ async fn positions(
         // the file. A copy its own slot does not hold right here can then
         // only be this entry's copy under the run numbering: measure it.
         let committed = numbered && ordered;
+        // Until the run is committed, a copy the run numbering cannot place
+        // here can still be the checked slice here, as when a surplus entry
+        // follows the last slice. Ask for that slice after the run.
+        let measure_here = async move |sample: Sample, provider: u16| {
+            let measured = numbered::ordered(job, &ids[i], sample, e).await;
+            let slice = proof
+                .filter(|_| !committed)
+                .and_then(|p| Expect::at(end).slice(p));
+            match (measured, slice) {
+                (Err(Error::Unresolved), Some(slice)) => {
+                    match super::articles::alternate(job, &ids[i], provider, slice).await? {
+                        Some(Sample::Placed(b)) if holds(slice, &b) => Ok(Sample::Placed(b)),
+                        _ => Err(Error::Unresolved),
+                    }
+                }
+                (measured, _) => measured,
+            }
+        };
         let sample = match sample {
             Sample::Numbered(p) if committed => {
                 let slot = proof.and_then(|proof| p.slot(proof));
@@ -834,13 +863,13 @@ async fn positions(
                             .and_then(|proof| p.slot(proof))
                             .is_none_or(|slot| slot.offset != end)) =>
             {
+                let provider = p.provider;
                 let alternate = if let Some(slot) = expected.filter(|slot| slot.offset == end) {
-                    super::articles::alternate(job, &ids[i], p.provider, slot).await?
+                    super::articles::alternate(job, &ids[i], provider, slot).await?
                 } else {
                     None
                 };
-                let sample = alternate.unwrap_or(Sample::Numbered(p));
-                numbered::ordered(job, &ids[i], sample, e).await?
+                measure_here(alternate.unwrap_or(Sample::Numbered(p)), provider).await?
             }
             Sample::Numbered(p) => {
                 let proof = proof.ok_or(Error::Unresolved)?;
@@ -850,31 +879,17 @@ async fn positions(
                     // A copy that fails its own slot cannot restrict the retry
                     // to it. Ask for a valid copy of a slot elsewhere first, as
                     // a surplus entry repeats it, and then measure this entry
-                    // in the run. Measuring at the slot covers both numberings,
-                    // unless the run leaves no room for it, as when a surplus
-                    // entry follows the last slice. Then ask for the slot.
+                    // in the run. Measuring at the slot covers both numberings.
                     Some((slot, Err(_))) => {
                         let provider = p.provider;
-                        let here = slot.offset == end;
-                        let elsewhere = if here {
+                        let elsewhere = if slot.offset == end {
                             None
                         } else {
                             super::articles::alternate(job, &ids[i], provider, slot).await?
                         };
-                        let measured = match elsewhere {
-                            Some(b @ Sample::Placed(_)) => Ok(b),
-                            _ => numbered::ordered(job, &ids[i], Sample::Numbered(p), e).await,
-                        };
-                        match measured {
-                            Err(Error::Unresolved) if here => {
-                                match super::articles::alternate(job, &ids[i], provider, slot)
-                                    .await?
-                                {
-                                    Some(b @ Sample::Placed(_)) => b,
-                                    _ => return Err(Error::Unresolved),
-                                }
-                            }
-                            sample => sample?,
+                        match elsewhere {
+                            Some(b @ Sample::Placed(_)) => b,
+                            _ => measure_here(Sample::Numbered(p), provider).await?,
                         }
                     }
                     None => {
@@ -929,6 +944,13 @@ async fn positions(
         return Err(Error::Unresolved);
     }
     Ok((positions, !numbered || can_crop))
+}
+
+/// Whether `b` is proven to be the slice `e` checks: placed by that check,
+/// or a ranged copy holding its bytes.
+fn holds(e: Expect, b: &Body) -> bool {
+    e.check()
+        .is_some_and(|c| b.inferred.is_some_and(|i| i.check == Some(c)) || c.matches(&b.data))
 }
 
 /// [`arrange`], refusing a file whose surplus copies differ from the ones it uses:

@@ -1038,7 +1038,7 @@ impl Client {
         probe: &Probe,
         except: u16,
         expect: Expect,
-        prefixes: HashMap<(u64, [u8; 16]), Option<Expect>>,
+        prefixes: Prefixes,
     ) -> Result<Body, Error> {
         self.provider_body_tagged(
             id,
@@ -1944,7 +1944,8 @@ impl Client {
         // A copy whose prefix matches an aligned first slice may carry
         // either numbering. It still has to be that whole checked slice:
         // a ranged copy here, an unranged one when it is placed below.
-        let aligned = prefix.and_then(|(slot, len)| slot.flatten().filter(|e| e.admits(0, len)));
+        let aligned = prefix
+            .and_then(|(slot, len)| slot.flatten().map(|(e, _)| e).filter(|e| e.admits(0, len)));
         let slice = aligned.filter(|e| e.check().is_some());
         if let Some(e) = expected
             && match &result {
@@ -1967,7 +1968,10 @@ impl Client {
                     state.unplaced = Some(Error::Unresolved);
                     return EntryStep::Attempted;
                 };
-                expected = slot.or(expected);
+                // Another length is evidence only, unless the slice binds every copy.
+                expected = aligned
+                    .or_else(|| slot.filter(|&(_, every)| every).map(|(e, _)| e))
+                    .or(expected);
             } else if aligned.is_some() {
                 expected = aligned;
             }
@@ -2098,9 +2102,14 @@ impl Client {
     }
 }
 
+/// First slices by file size and 16 KiB prefix hash. With `Some((slice,
+/// every))`, a copy with that prefix must be `slice`: every such copy, or
+/// with `every` false only one of the slice's length.
+pub type Prefixes = HashMap<(u64, [u8; 16]), Option<(Expect, bool)>>;
+
 pub(crate) struct Alternates {
     except: Vec<u16>,
-    prefixes: HashMap<(u64, [u8; 16]), Option<Expect>>,
+    prefixes: Prefixes,
 }
 
 struct CascadeReq<'a> {
