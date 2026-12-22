@@ -898,6 +898,16 @@ async fn fragmented_part_headers_preserve_identity_checks() {
     check_identity(split.clone(), data, Expect::at(begin), Expect::at(0)).await;
     check_identity(split, data, exact, Expect::exact(begin, len - 1)).await;
 
+    // Swapped `=ypart` (`begin > end`): withholds progress until end-of-body confirms
+    // `decoded == begin - end + 1`, fails with Placement on wrong Expect without sending
+    // progress, and keeps the connection reusable for the next reply.
+    let swapped_part = format!("=ypart begin={size} end={}\r\n", begin + 1);
+    let swapped_split = vec![
+        [&head[..], swapped_part.as_bytes(), &tail[..32]].concat(),
+        tail[32..].to_vec(),
+    ];
+    check_identity(swapped_split, data, exact, Expect::at(0)).await;
+
     // No `=ypart`: the offset is 0, checked at the first decoded byte.
     let data = b"abcdefgh";
     let crc = simd_yenc::crc32(0, data);

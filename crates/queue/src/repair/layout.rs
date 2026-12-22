@@ -181,12 +181,7 @@ impl Slots {
             if slots.id(index).is_some() {
                 continue;
             }
-            let range = slots.gap(
-                index,
-                slots
-                    .length
-                    .ok_or(Error::Unavailable("unknown source length"))?,
-            )?;
+            let range = slots.gap(index, slots.length)?;
             let expect = Expect::exact(
                 range.start,
                 u32::try_from(range.end - range.start).map_err(|_| Error::Limit("article"))?,
@@ -233,7 +228,7 @@ impl Slots {
         Ok(slots)
     }
 
-    fn gap(&self, i: usize, length: u64) -> Result<Range<u64>, Error> {
+    fn gap(&self, i: usize, length: Option<u64>) -> Result<Range<u64>, Error> {
         let start = if i == 0 {
             0
         } else {
@@ -249,13 +244,13 @@ impl Slots {
                 .ok_or(Error::Unavailable(ADJACENT))?
                 .start
         } else if self.total == Some(self.parts.len()) {
-            length
+            length.ok_or(Error::Unavailable("unknown source length"))?
         } else {
             return Err(Error::Unavailable(
                 "an unavailable last article has no known end; a yEnc part count or trusted stored byte ranges are needed",
             ));
         };
-        if !contiguous(&(start..end), start, length) {
+        if !contiguous(&(start..end), start, length.unwrap_or(end)) {
             return Err(Error::Unavailable("invalid omitted article range"));
         }
         Ok(start..end)
@@ -389,7 +384,7 @@ impl Slots {
     }
 
     pub fn observe(&mut self, index: usize, body: &Body, budget: &mut Budget) -> Result<(), Error> {
-        if self.length.is_some_and(|length| length != body.file_size) {
+        if body.file_size != 0 && self.length.is_some_and(|length| length != body.file_size) {
             return Err(Error::Unavailable("yEnc file lengths disagree"));
         }
         let number =
@@ -407,10 +402,13 @@ impl Slots {
             self.total = Some(total);
             self.grow(total, budget)?;
         }
+        let known_len = (body.file_size != 0)
+            .then_some(body.file_size)
+            .or(self.length);
         let end = body
             .offset
             .checked_add(body.data.len() as u64)
-            .filter(|&end| end <= body.file_size)
+            .filter(|&end| known_len.is_none_or(|len| end <= len))
             .ok_or(Error::Unavailable(
                 "yEnc article is outside the protected file",
             ))?;
@@ -426,7 +424,9 @@ impl Slots {
         if body.data.is_empty() {
             return Err(Error::Unavailable("empty source article"));
         }
-        self.length = Some(body.file_size);
+        if body.file_size != 0 {
+            self.length = Some(body.file_size);
+        }
         self.parts[index].range = Some(body.offset..end);
         self.parts[index].damage = None;
         Ok(())
@@ -447,7 +447,7 @@ impl Slots {
             let range = if let Some(range) = &slot.range {
                 range.clone()
             } else {
-                self.gap(i, length)?
+                self.gap(i, Some(length))?
             };
             if !contiguous(&range, offset, length) {
                 return Err(Error::Unavailable(
@@ -546,6 +546,20 @@ mod tests {
             .unwrap();
         slots.damage(1, Damage::Missing);
         let articles = slots.finish(20).unwrap();
+        assert_eq!(articles[1].range, 10..20);
+    }
+
+    #[test]
+    fn missing_ybegin_size_article_does_not_abort_repair_layout() {
+        let mut budget = budget();
+        let mut slots = Slots::new(&file(2), &mut budget).unwrap();
+        // Part 1 omits `=ybegin size=` (`file_size == 0`), part 2 reports `20`.
+        slots.observe(0, &body(1, Some(2), 0), &mut budget).unwrap();
+        slots
+            .observe(1, &body(2, Some(2), 20), &mut budget)
+            .unwrap();
+        let articles = slots.finish(20).unwrap();
+        assert_eq!(articles[0].range, 0..10);
         assert_eq!(articles[1].range, 10..20);
     }
 

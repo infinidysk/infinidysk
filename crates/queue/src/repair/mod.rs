@@ -1613,9 +1613,9 @@ impl<'a> Early<'a> {
         budget.limits.requests = requests;
         budget.limits.decoded_bytes = decoded;
         match result {
-            Ok(body) => Ok(Some(Probed::Length(body.file_size))),
+            Ok(body) if body.file_size > 0 => Ok(Some(Probed::Length(body.file_size))),
             Err(Error::Cancelled) => Err(Error::Cancelled),
-            Err(_) => Ok(Some(Probed::Unknown)),
+            Ok(_) | Err(_) => Ok(Some(Probed::Unknown)),
         }
     }
 }
@@ -1821,12 +1821,12 @@ async fn observe(
             }
             match results.next().expect("one result per requested article") {
                 Ok(body) => {
-                    if !length_checked
-                        && !sources.iter().any(|source| source.length == body.file_size)
-                    {
-                        return Ok(Observed::Other);
+                    if !length_checked && body.file_size != 0 {
+                        if !sources.iter().any(|source| source.length == body.file_size) {
+                            return Ok(Observed::Other);
+                        }
+                        length_checked = true;
                     }
-                    length_checked = true;
                     if !reorder
                         && (body.part.is_some_and(|part| part as usize != i + 1)
                             || body

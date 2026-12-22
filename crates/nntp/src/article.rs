@@ -139,14 +139,15 @@ pub struct Body {
     pub data: Bytes,
     /// Zero-based offset of `data` within the file.
     pub offset: u64,
-    /// Size of the whole file from `=ybegin size=`.
+    /// Size of the whole file from `=ybegin size=`, or `0` when absent.
     pub file_size: u64,
     /// One-based part number, for multipart posts.
     pub part: Option<u32>,
     /// Number of parts the file was posted in, from `=ybegin total=`.
     pub total: Option<u32>,
     /// Bytes the yEnc headers announce: the `=ypart` span, or `=ybegin size=` for a
-    /// single-part article. It can differ from `data`'s length on posts SABnzbd keeps.
+    /// single-part article (`0` when `=ybegin size=` is absent). It can differ from
+    /// `data`'s length on posts SABnzbd keeps.
     pub announced: u64,
 }
 
@@ -247,13 +248,13 @@ impl Expect {
 /// layout expects it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Placement {
-    /// Zero-based offset from `=ypart begin=`, or 0 for a single-part article.
+    /// Zero-based offset from `=ypart` (or 0 for a single-part article).
     pub offset: u64,
     /// Bytes the headers announce.
     pub len: u64,
     /// Bytes that decoded, when the article was read to its end.
     pub decoded: Option<u64>,
-    /// `=ybegin size=`.
+    /// `=ybegin size=`, or `0` when absent.
     pub file_size: u64,
     pub part: Option<u32>,
     pub total: Option<u32>,

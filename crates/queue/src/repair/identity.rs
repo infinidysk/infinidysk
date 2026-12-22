@@ -7,6 +7,7 @@ pub(super) struct Identity<'a> {
     sources: &'a [File],
     size: usize,
     length: Option<u64>,
+    observed_end: u64,
     prefix: Vec<u8>,
     prefix_done: bool,
     proven: Option<usize>,
@@ -46,6 +47,7 @@ impl<'a> Identity<'a> {
             sources,
             size,
             length: None,
+            observed_end: 0,
             prefix: Vec::new(),
             prefix_done: false,
             proven: None,
@@ -58,46 +60,87 @@ impl<'a> Identity<'a> {
     }
 
     pub fn feed(&mut self, body: &Body, budget: &mut Budget) -> Result<(), Error> {
+        self.observed_end = self
+            .observed_end
+            .max(body.offset.saturating_add(body.data.len() as u64));
+        if body.file_size != 0 {
+            self.length.get_or_insert(body.file_size);
+        }
         if self.proven.is_some() {
             return self.slices(body, budget);
         }
-        let length = *self.length.get_or_insert(body.file_size);
-        let prefix_len =
-            usize::try_from(length.min(PREFIX as u64)).expect("prefix bounded by 16384");
-        if !self.prefix_done && body.offset == self.prefix.len() as u64 {
-            let n = (prefix_len - self.prefix.len()).min(body.data.len());
+        let target = self.length.map_or(PREFIX, |length| {
+            usize::try_from(length.min(PREFIX as u64)).expect("prefix bounded by 16384")
+        });
+        let prev_prefix_len = self.prefix.len();
+        if !self.prefix_done
+            && body.offset == self.prefix.len() as u64
+            && self.prefix.len() < target
+        {
+            let n = (target - self.prefix.len()).min(body.data.len());
             self.prefix
                 .try_reserve_exact(n)
                 .map_err(|_| Error::Allocation)?;
             self.prefix.extend_from_slice(&body.data[..n]);
-            if self.prefix.len() == prefix_len {
-                self.prefix_done = true;
-                let hash = hash_16k(&self.prefix);
-                for (i, source) in self.sources.iter().enumerate() {
-                    budget.comparison()?;
-                    if source.length == length && source.hash_16k == hash {
-                        if self.proven.is_some() {
+        }
+        let just_filled = prev_prefix_len < target && self.prefix.len() >= target;
+        if !self.prefix_done
+            && self.prefix.len() >= target
+            && (self.length.is_some() || just_filled)
+        {
+            let hash = hash_16k(&self.prefix[..target]);
+            let mut matched = None;
+            let mut multiple = false;
+            for (i, source) in self.sources.iter().enumerate() {
+                budget.comparison()?;
+                let length_ok = self
+                    .length
+                    .map_or(source.length >= PREFIX as u64, |length| {
+                        source.length == length
+                    });
+                if length_ok && source.hash_16k == hash {
+                    if matched.is_some() {
+                        if self.length.is_some() {
                             return Err(Error::Ambiguous(
                                 "multiple sources share the observed prefix",
                             ));
                         }
-                        self.proven = Some(i);
+                        multiple = true;
+                        break;
                     }
+                    matched = Some(i);
                 }
+            }
+            if !multiple && let Some(i) = matched {
+                self.proven = Some(i);
+                self.length.get_or_insert(self.sources[i].length);
+                self.prefix_done = true;
+            } else if self.length.is_some() {
+                self.prefix_done = true;
             }
         }
         self.slices(body, budget)
     }
 
     fn slices(&mut self, body: &Body, budget: &mut Budget) -> Result<(), Error> {
-        let length = body.file_size;
-        // Only a source of this length with slice checksums can use the observations.
-        let checksummed = match self.proven {
-            Some(source) => !self.sources[source].slices.is_empty(),
+        let max_len = match self.length {
+            Some(length) => length,
             None => self
                 .sources
                 .iter()
+                .filter(|source| !source.slices.is_empty())
+                .map(|source| source.length)
+                .max()
+                .unwrap_or(0),
+        };
+        // Only a source of this length with slice checksums can use the observations.
+        let checksummed = match (self.proven, self.length) {
+            (Some(source), _) => !self.sources[source].slices.is_empty(),
+            (None, Some(length)) => self
+                .sources
+                .iter()
                 .any(|source| source.length == length && !source.slices.is_empty()),
+            (None, None) => max_len > 0,
         };
         if self.checks.capacity() == 0 || !checksummed {
             return Ok(());
@@ -127,8 +170,26 @@ impl<'a> Identity<'a> {
                         .map_err(|_| Error::Allocation)?;
                 }
             }
-            let want = usize::try_from((length - self.start).min(size))
-                .expect("slice bounded by usize size");
+            let want = if let Some(length) = self.length {
+                if self.start >= length {
+                    self.slice.clear();
+                    break;
+                }
+                usize::try_from((length - self.start).min(size))
+                    .expect("slice bounded by usize size")
+            } else {
+                // Without a known file length, only full aligned slices within the
+                // longest checksummed source can be hashed safely.
+                if self.start.saturating_add(size) > max_len {
+                    self.slice.clear();
+                    break;
+                }
+                self.size
+            };
+            if self.slice.len() >= want {
+                self.slice.clear();
+                break;
+            }
             let n = (want - self.slice.len()).min(bytes.len());
             self.slice.extend_from_slice(&bytes[..n]);
             offset += n as u64;
@@ -139,6 +200,10 @@ impl<'a> Identity<'a> {
                 let index =
                     usize::try_from(self.start / size).map_err(|_| Error::Limit("slice index"))?;
                 if self.checks.len() == self.checks.capacity() {
+                    if self.length.is_none() {
+                        self.slice.clear();
+                        return Ok(());
+                    }
                     return Err(Error::Limit("slice observations"));
                 }
                 self.checks.push((index, checksum));
@@ -149,7 +214,11 @@ impl<'a> Identity<'a> {
                     .filter(|_| self.proven.is_none())
                 {
                     budget.comparison()?;
-                    if source.length == length && source.slices.get(index) == Some(&checksum) {
+                    let length_ok = self.length.map_or_else(
+                        || source.length >= self.start.saturating_add(size),
+                        |length| source.length == length,
+                    );
+                    if length_ok && source.slices.get(index) == Some(&checksum) {
                         self.matched[i] = true;
                     }
                 }
@@ -162,12 +231,37 @@ impl<'a> Identity<'a> {
     /// `stored`: the source an exact stored proof names; it settles a tie it is part of.
     /// A slice only one candidate matches disproves the others.
     pub fn finish(
-        self,
+        mut self,
         stored: Option<usize>,
         budget: &mut Budget,
     ) -> Result<Option<(usize, Vec<bool>)>, Error> {
+        if self.proven.is_none()
+            && self.length.is_none()
+            && !self.prefix.is_empty()
+            && self.prefix.len() < PREFIX
+            && self.observed_end == self.prefix.len() as u64
+        {
+            let hash = hash_16k(&self.prefix);
+            let observed = self.prefix.len() as u64;
+            for (i, source) in self.sources.iter().enumerate() {
+                budget.comparison()?;
+                if source.length == observed && source.hash_16k == hash {
+                    if self.proven.is_some() {
+                        return Err(Error::Ambiguous(
+                            "multiple sources share the observed prefix",
+                        ));
+                    }
+                    self.proven = Some(i);
+                }
+            }
+        }
         let candidates: Vec<usize> = (0..self.matched.len())
-            .filter(|&i| self.matched[i])
+            .filter(|&i| {
+                self.matched[i]
+                    && self
+                        .length
+                        .is_none_or(|length| self.sources[i].length == length)
+            })
             .collect();
         let mut first = self.proven.or_else(|| candidates.first().copied());
         if self.proven.is_none() && candidates.len() > 1 {
@@ -194,6 +288,7 @@ impl<'a> Identity<'a> {
                 stored.filter(|&source| !contested && self.matched.get(source) == Some(&true))
             }) {
                 Some(source) => first = Some(source),
+                None if self.length.is_none() => return Ok(None),
                 None => {
                     return Err(Error::Ambiguous(
                         "slice evidence matches multiple protected sources",
@@ -312,5 +407,310 @@ mod tests {
             .feed(&body(b"0123456789abcdef"), b)
             .expect("valid bytes of an unchecked length are not slice evidence");
         assert!(matches!(identity.finish(None, b), Ok(None)));
+    }
+
+    #[test]
+    fn missing_ybegin_size_still_identifies_source_by_prefix_and_checks_slices() {
+        let mut data = vec![0u8; 32 * 1024];
+        for (i, byte) in data.iter_mut().enumerate() {
+            *byte = u8::try_from(i % 251).expect("mod 251 fits in u8");
+        }
+        let slice_size = 4096usize;
+        let slices: Vec<Slice> = data
+            .chunks(slice_size)
+            .map(|chunk| Slice::checksum(slice_size as u64, chunk).expect("chunk fits slice"))
+            .collect();
+        let source = File {
+            id: [1; 16],
+            hash: [2; 16],
+            hash_16k: hash_16k(&data[..PREFIX]),
+            length: data.len() as u64,
+            name: String::new(),
+            slices,
+        };
+        let sources = [source];
+
+        // First article omits `size=`, second reports it; and both articles omit `size=`.
+        for (first_size, second_size) in [(0, data.len() as u64), (0, 0)] {
+            let b = &mut budget();
+            let mut identity = Identity::new(&sources, slice_size, b).unwrap();
+            let first = Body {
+                announced: 16_384,
+                data: data[..16_384].to_vec().into(),
+                offset: 0,
+                file_size: first_size,
+                part: Some(1),
+                total: Some(2),
+            };
+            let second = Body {
+                announced: 16_384,
+                data: data[16_384..].to_vec().into(),
+                offset: 16_384,
+                file_size: second_size,
+                part: Some(2),
+                total: Some(2),
+            };
+            identity.feed(&first, b).unwrap();
+            identity.feed(&second, b).unwrap();
+            let (matched, checked) = identity.finish(None, b).unwrap().expect("source matched");
+            assert_eq!(matched, 0);
+            assert_eq!(checked, vec![true; 8]);
+        }
+
+        // Sub-16 KiB articles (8 KiB) with all sizes missing still check all 8 slices.
+        let b = &mut budget();
+        let mut identity = Identity::new(&sources, slice_size, b).unwrap();
+        for (i, chunk) in data.chunks(8192).enumerate() {
+            identity
+                .feed(
+                    &Body {
+                        announced: 8192,
+                        data: chunk.to_vec().into(),
+                        offset: (i * 8192) as u64,
+                        file_size: 0,
+                        part: Some(u32::try_from(i + 1).unwrap()),
+                        total: Some(4),
+                    },
+                    b,
+                )
+                .unwrap();
+        }
+        let (matched, checked) = identity.finish(None, b).unwrap().expect("source matched");
+        assert_eq!(matched, 0);
+        assert_eq!(checked, vec![true; 8]);
+
+        // Missing article 0 with all surviving articles omitting `size=` identifies via slices.
+        let b = &mut budget();
+        let mut identity = Identity::new(&sources, slice_size, b).unwrap();
+        identity
+            .feed(
+                &Body {
+                    announced: 16_384,
+                    data: data[16_384..].to_vec().into(),
+                    offset: 16_384,
+                    file_size: 0,
+                    part: Some(2),
+                    total: Some(2),
+                },
+                b,
+            )
+            .unwrap();
+        let (matched, checked) = identity.finish(None, b).unwrap().expect("slice match");
+        assert_eq!(matched, 0);
+        assert_eq!(
+            checked,
+            vec![false, false, false, false, true, true, true, true]
+        );
+
+        // Small (< 16 KiB) source with `file_size == 0` is identified at finish().
+        let small = vec![0x7au8; 8192];
+        let small_sources = [File {
+            id: [3; 16],
+            hash: [4; 16],
+            hash_16k: hash_16k(&small),
+            length: small.len() as u64,
+            name: String::new(),
+            slices: Vec::new(),
+        }];
+        let b = &mut budget();
+        let mut identity = Identity::new(&small_sources, slice_size, b).unwrap();
+        identity
+            .feed(
+                &Body {
+                    announced: 0,
+                    data: small.into(),
+                    offset: 0,
+                    file_size: 0,
+                    part: None,
+                    total: None,
+                },
+                b,
+            )
+            .unwrap();
+        let (matched, _) = identity.finish(None, b).unwrap().expect("small match");
+        assert_eq!(matched, 0);
+
+        // Two sources of different lengths sharing the first 16 KiB do not abort when
+        // article 0 omits `size=`; a later article's size or slice settles it.
+        let mut a = vec![0x42u8; 40_960];
+        let mut b_data = vec![0x42u8; 49_152];
+        a[16_384..].fill(0x11);
+        b_data[16_384..].fill(0x22);
+        let shared_sources = [
+            File {
+                id: [5; 16],
+                hash: [6; 16],
+                hash_16k: hash_16k(&a[..PREFIX]),
+                length: a.len() as u64,
+                name: String::new(),
+                slices: a
+                    .chunks(slice_size)
+                    .map(|c| Slice::checksum(slice_size as u64, c).unwrap())
+                    .collect(),
+            },
+            File {
+                id: [7; 16],
+                hash: [8; 16],
+                hash_16k: hash_16k(&b_data[..PREFIX]),
+                length: b_data.len() as u64,
+                name: String::new(),
+                slices: b_data
+                    .chunks(slice_size)
+                    .map(|c| Slice::checksum(slice_size as u64, c).unwrap())
+                    .collect(),
+            },
+        ];
+        let b = &mut budget();
+        let mut identity = Identity::new(&shared_sources, slice_size, b).unwrap();
+        identity
+            .feed(
+                &Body {
+                    announced: 16_384,
+                    data: b_data[..16_384].to_vec().into(),
+                    offset: 0,
+                    file_size: 0,
+                    part: Some(1),
+                    total: Some(3),
+                },
+                b,
+            )
+            .unwrap();
+        identity
+            .feed(
+                &Body {
+                    announced: 16_384,
+                    data: b_data[16_384..32_768].to_vec().into(),
+                    offset: 16_384,
+                    file_size: b_data.len() as u64,
+                    part: Some(2),
+                    total: Some(3),
+                },
+                b,
+            )
+            .unwrap();
+        let (matched, _) = identity.finish(None, b).unwrap().expect("disambiguated");
+        assert_eq!(matched, 1);
+
+        // Repeated offset-0 size-less articles stop collecting slice observations
+        // gracefully instead of aborting repair with `Error::Limit`.
+        let b = &mut budget();
+        let mut identity = Identity::new(&shared_sources, slice_size, b).unwrap();
+        let filler = vec![0x99u8; slice_size * 4];
+        for part in 1..=10u32 {
+            identity
+                .feed(
+                    &Body {
+                        announced: 0,
+                        data: filler.clone().into(),
+                        offset: 0,
+                        file_size: 0,
+                        part: Some(part),
+                        total: Some(10),
+                    },
+                    b,
+                )
+                .expect("unknown-length overflow must not return fatal Limit");
+        }
+        assert!(matches!(identity.finish(None, b), Ok(None)));
+
+        // An unprotected size-less post matching only a shared slice returns `Ok(None)`
+        // rather than aborting repair with `Error::Ambiguous`, while a later known
+        // `file_size` narrows candidates to the matching source length.
+        let b = &mut budget();
+        let mut identity = Identity::new(&shared_sources, slice_size, b).unwrap();
+        identity
+            .feed(
+                &Body {
+                    announced: 4096,
+                    data: a[4096..8192].to_vec().into(),
+                    offset: 4096,
+                    file_size: 0,
+                    part: Some(2),
+                    total: Some(10),
+                },
+                b,
+            )
+            .unwrap();
+        assert!(matches!(identity.finish(None, b), Ok(None)));
+
+        let b = &mut budget();
+        let mut identity = Identity::new(&shared_sources, slice_size, b).unwrap();
+        identity
+            .feed(
+                &Body {
+                    announced: 4096,
+                    data: b_data[4096..8192].to_vec().into(),
+                    offset: 4096,
+                    file_size: 0,
+                    part: Some(2),
+                    total: Some(12),
+                },
+                b,
+            )
+            .unwrap();
+        identity
+            .feed(
+                &Body {
+                    announced: 4096,
+                    data: b_data[8192..12_288].to_vec().into(),
+                    offset: 8192,
+                    file_size: b_data.len() as u64,
+                    part: Some(3),
+                    total: Some(12),
+                },
+                b,
+            )
+            .unwrap();
+        let (matched, _) = identity
+            .finish(None, b)
+            .unwrap()
+            .expect("length filters out shorter source");
+        assert_eq!(matched, 1);
+
+        // Bytes observed past `prefix.len()` prevent a false `< 16 KiB` small-source match.
+        let combined_sources = [
+            File {
+                id: [9; 16],
+                hash: [10; 16],
+                hash_16k: hash_16k(&a[..8192]),
+                length: 8192,
+                name: String::new(),
+                slices: Vec::new(),
+            },
+            shared_sources[0].clone(),
+        ];
+        let b = &mut budget();
+        let mut identity = Identity::new(&combined_sources, slice_size, b).unwrap();
+        identity
+            .feed(
+                &Body {
+                    announced: 8192,
+                    data: a[..8192].to_vec().into(),
+                    offset: 0,
+                    file_size: 0,
+                    part: Some(1),
+                    total: Some(5),
+                },
+                b,
+            )
+            .unwrap();
+        identity
+            .feed(
+                &Body {
+                    announced: 8192,
+                    data: a[16_384..24_576].to_vec().into(),
+                    offset: 16_384,
+                    file_size: 0,
+                    part: Some(3),
+                    total: Some(5),
+                },
+                b,
+            )
+            .unwrap();
+        let (matched, _) = identity
+            .finish(None, b)
+            .unwrap()
+            .expect("larger source matched via slice");
+        assert_eq!(matched, 1);
     }
 }

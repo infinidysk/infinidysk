@@ -844,7 +844,13 @@ async fn plan(
         .map(|(i, (file, first))| {
             let head = first.as_ref().map(|_| job.head(&file.segments[0].id));
             let hash_16k = first.as_ref().zip(head.as_ref()).and_then(|(b, head)| {
-                if b.offset == 0 && (b.len >= HEAD as u64 || b.len == b.file_size) {
+                if b.offset == 0
+                    && (b.len >= HEAD as u64
+                        || b.len == b.file_size
+                        || (b.file_size == 0
+                            && file.segments.len() == 1
+                            && b.total.is_none_or(|t| t <= 1)))
+                {
                     Some(infinidysk_par2::hash_16k(head))
                 } else {
                     par2.split_hashes.get(&i).copied()
@@ -858,7 +864,9 @@ async fn plan(
                         // source. A committed gap and matching headers establish its length.
                         f.hash_16k == hash
                             && ((f.length <= bytes && f.length * 100 >= bytes * 95)
-                                || (first.as_ref().is_some_and(|b| b.file_size == f.length)
+                                || (first
+                                    .as_ref()
+                                    .is_some_and(|b| b.file_size == f.length || b.file_size == 0)
                                     && set.is_some_and(|id| {
                                         repairs.contains_key(&(id, f.id, f.length))
                                     })))

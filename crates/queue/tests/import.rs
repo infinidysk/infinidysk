@@ -5616,3 +5616,118 @@ async fn import_stat_sample_is_capped_below_full_and_uncapped_at_100_percent() {
     assert!(meta(&db, "/content/tv/job/Drop.srt").await.is_none());
     assert_eq!(server.stat_commands(), media::IMPORT_SAMPLE_CAP);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_files_without_ybegin_size_import_and_reject_missing_tail() {
+    let strip_size = |articles: Vec<Article>| -> Vec<Article> {
+        articles
+            .into_iter()
+            .map(|mut a| {
+                let first_end = a.wire.iter().position(|&b| b == b'\n').unwrap() + 1;
+                let head = std::str::from_utf8(&a.wire[..first_end]).unwrap();
+                let size_pos = head.find(" size=").unwrap();
+                let after = head[size_pos + 6..].find(' ').unwrap() + size_pos + 6;
+                let mut wire = Vec::with_capacity(a.wire.len());
+                wire.extend_from_slice(&a.wire[..size_pos]);
+                wire.extend_from_slice(&a.wire[after..]);
+                a.wire = wire;
+                a
+            })
+            .collect()
+    };
+
+    // Single-article plain file without `=ybegin size=` imports cleanly.
+    let single_data = mkv(4096, 0x33);
+    let single_articles = strip_size(post("s1", "clip.mkv", &single_data, 4096));
+    let single_xml = nzb(&[("clip.mkv", &single_articles, single_data.len(), 4096)]);
+    let (_server, queue) = setup(single_articles).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &single_xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert!(meta(&db, "/content/tv/job/job.mkv").await.is_some());
+
+    // Multi-article plain file without `=ybegin size=` imports cleanly.
+    let multi_data = mkv(12 * 1024, 0x55);
+    let multi_articles = strip_size(post("m1", "clip.mkv", &multi_data, 4096));
+    assert_eq!(multi_articles.len(), 3);
+    let multi_xml = nzb(&[("clip.mkv", &multi_articles, multi_data.len(), 4096)]);
+    let (_server, queue) = setup(multi_articles.clone()).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &multi_xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert!(meta(&db, "/content/tv/job/job.mkv").await.is_some());
+
+    // Dropping the tail article still fails with missing articles rather than accepting
+    // a short prefix.
+    let (_server, queue) = setup(multi_articles[..2].to_vec()).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &multi_xml).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    assert!(
+        history
+            .fail_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Missing articles")),
+        "{:?}",
+        history.fail_message
+    );
+
+    // Duplicate part 2 served under part 3's ID (or repeated part 2 ID in the NZB)
+    // must never silently import a truncated 2-part file when `=ybegin size=` is absent.
+    let mut wrong_third = multi_articles[1].clone();
+    wrong_third.message_id = multi_articles[2].message_id.clone();
+    let dup_served = vec![
+        multi_articles[0].clone(),
+        multi_articles[1].clone(),
+        wrong_third.clone(),
+    ];
+    let (_server, queue) = setup(dup_served.clone()).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &multi_xml).await;
+    assert_eq!(history.status, JobStatus::Failed);
+
+    let repeated_xml = nzb(&[(
+        "clip.mkv",
+        &[
+            multi_articles[0].clone(),
+            multi_articles[1].clone(),
+            multi_articles[1].clone(),
+        ],
+        multi_data.len(),
+        4096,
+    )]);
+    let (_server, queue) = setup(multi_articles[..2].to_vec()).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &repeated_xml).await;
+    assert_eq!(history.status, JobStatus::Failed);
+
+    // When priority 0 serves a duplicate copy for part 3 and priority 1 has the real
+    // part 3, layout must probe priority 1 and import the full 3-part file.
+    let p0 = LoopbackServer::start(dup_served).await.unwrap();
+    let p1 = LoopbackServer::start(multi_articles).await.unwrap();
+    let queue = queue_on(&[&p0, &p1]).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &multi_xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    let item = db
+        .item_by_path("/content/tv/job/job.mkv")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(item.size, Some(multi_data.len() as u64));
+}
