@@ -28,10 +28,16 @@ use super::{
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const ARTICLE: usize = 512 * KIB;
-const LOST: usize = 16;
-const MODES: [&str; 8] = [
+/// Source articles, one PAR2 slice each, that the repair scenarios must rebuild. They are
+/// spread out, so each one is a separate patch.
+const LOST: [usize; 8] = [3, 11, 19, 27, 35, 43, 51, 59];
+/// Eight recovery blocks with exponents 1 to 8. A block with exponent 0 is plain XOR, so it
+/// would skip the field multiplication.
+const VOLUME: &str = "repair.vol1+8.par2";
+const MODES: [&str; 9] = [
     "par2-idle",
     "par2-active",
+    "par2-single-active",
     "par2-cancelled",
     "par2-failing",
     "par2-verify",
@@ -44,8 +50,19 @@ const LIMITS: repair::Limits = repair::Limits {
     decoded_bytes: 1_000_000_000,
     memory_bytes: 160_000_000,
     comparisons: 10_000_000,
-    retained_bytes: 1_000_000,
+    retained_bytes: 10_000_000,
 };
+
+/// The source articles `mode` leaves out of the posting.
+fn lost(mode: &str) -> &'static [usize] {
+    if mode == "par2-single-active" {
+        &LOST[..1]
+    } else if mode == "par2-verify" || mode.starts_with("par2-availability") {
+        &[]
+    } else {
+        &LOST
+    }
+}
 
 /// A sample task that an early error exit aborts instead of detaching.
 struct Task<T>(Option<tokio::task::JoinHandle<T>>);
@@ -96,7 +113,8 @@ impl Fixture {
                 "create",
                 "-q",
                 "-s524288",
-                "-c1",
+                "-f1",
+                "-c8",
                 "-n1",
                 "repair.par2",
                 "source.bin",
@@ -110,8 +128,8 @@ impl Fixture {
             .into());
         }
         let index = std::fs::read(root.join("repair.par2"))?;
-        let parity = std::fs::read(root.join("repair.vol0+1.par2"))?;
-        for name in ["source.bin", "repair.par2", "repair.vol0+1.par2"] {
+        let parity = std::fs::read(root.join(VOLUME))?;
+        for name in ["source.bin", "repair.par2", VOLUME] {
             std::fs::remove_file(root.join(name))?;
         }
         Ok(Self {
@@ -127,9 +145,9 @@ impl Fixture {
         for (name, bytes) in [
             ("source.bin", self.bytes.as_slice()),
             ("repair.par2", self.index.as_slice()),
-            ("repair.vol0+1.par2", self.parity.as_slice()),
+            (VOLUME, self.parity.as_slice()),
         ] {
-            if mode == "par2-failing" && name.ends_with("+1.par2") {
+            if mode == "par2-failing" && name == VOLUME {
                 continue;
             }
             write!(xml, "<file subject=\"{name}\"><segments>")?;
@@ -141,11 +159,7 @@ impl Fixture {
                     i + 1,
                     article.message_id
                 )?;
-                if mode == "par2-verify"
-                    || mode.starts_with("par2-availability")
-                    || name != "source.bin"
-                    || i != LOST
-                {
+                if name != "source.bin" || !lost(mode).contains(&i) {
                     posted.push(article);
                 }
             }
@@ -338,9 +352,14 @@ pub(super) fn run(
                 let (verified, stored, repair_ms) = if let Some(task) = repair {
                     let (result, elapsed, store) = task.join().await?;
                     match (mode, result) {
-                        ("par2-active", Ok(result)) => {
-                            assert_eq!(result.patches.len(), 1);
-                            assert!(result.patches[0].1 == fixture.bytes[LOST * ARTICLE..(LOST + 1) * ARTICLE], "recovered bytes differ from the fixture");
+                        ("par2-active" | "par2-single-active", Ok(result)) => {
+                            let lost = lost(mode);
+                            assert_eq!(result.patches.len(), lost.len());
+                            for ((patch, bytes), &article) in result.patches.iter().zip(lost) {
+                                let start = article * ARTICLE;
+                                assert_eq!(patch.source.range.start, start as u64);
+                                assert!(bytes[..] == fixture.bytes[start..start + ARTICLE], "recovered bytes differ from the fixture");
+                            }
                             let bytes = persist(&store, &result.patches)?;
                             (result.verified_bytes, bytes, elapsed.as_secs_f64() * 1000.0)
                         }
