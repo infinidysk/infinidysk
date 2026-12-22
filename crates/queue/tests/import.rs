@@ -5615,6 +5615,66 @@ async fn an_ambiguous_sidecar_fails_in_any_volume_listing_order() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_unread_opener_of_another_size_does_not_hide_an_ambiguous_rar_continuation() {
+    // Named set numbered [1, 1, 2, 1, None], so it keeps its listing order. The volume 1
+    // copies open two members, and volume 2 closes one of them as `renamed.mkv`. The later
+    // `renamed.mkv` opener declares another size, so it cannot own that closer.
+    const HALF: usize = 20_000;
+    let video = noisy_mkv(86, 2 * HALF);
+    let volume = |number, last, name, total, split_before, split_after| {
+        rar4_volume(
+            number,
+            last,
+            &[Rar4Chunk {
+                name,
+                total,
+                data: &video[..HALF],
+                split_before,
+                split_after,
+                method: 0x30,
+                encrypted: false,
+            }],
+        )
+    };
+    let files = [
+        volume(1, false, "clip-a.mkv", 2 * HALF, false, true),
+        volume(1, false, "clip-b.mkv", 2 * HALF, false, true),
+        volume(2, true, "renamed.mkv", 2 * HALF, true, false),
+        volume(1, false, "renamed.mkv", 3 * HALF, false, true),
+        rar4_without_end(volume(3, true, "notes.txt", HALF, false, false)),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, bytes)| (format!("set.part{:02}.rar", i + 1), bytes))
+    .collect::<Vec<_>>();
+    let (xml, articles) = post_files(&files, 16 << 10);
+    let (_server, queue) = setup(articles).await;
+    queue.enable_par2();
+    let db = queue.db().clone();
+    let job = Submission {
+        file_name: "job.nzb",
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    let id = queue.enqueue(&job, &xml).await.unwrap();
+    assert!(queue.process_next().await);
+    let history = db
+        .history_entry(id)
+        .await
+        .unwrap()
+        .expect("an ambiguous join fails at once");
+    assert_eq!(history.status, JobStatus::Failed);
+    let msg = history.fail_message.unwrap_or_default();
+    assert!(
+        msg.contains("clip-a.mkv: RAR continuation is ambiguous across volumes"),
+        "{msg}"
+    );
+    assert_eq!(db.children(ItemId::CONTENT).await.unwrap().len(), 0);
+    assert_eq!(db.par2_jobs().await.unwrap().len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_dropped_sidecar_skips_a_renamed_closer_that_only_a_later_volume_opens() {
     // Named set numbered [0, 1, 1, 3, 4]. Volume 0 opens the blocked notes.nfo. Volume 1
     // copy A continues it; copy B is a renamed clip.mkv closer that also fits. Volumes
