@@ -98,6 +98,9 @@ enum PlacementCheck {
     WrongOffset,
     /// `=ypart` had `end < begin`; withhold publication and confirm `len == expected` at end.
     SwappedYpart,
+    /// A `SwappedYpart` body decoded past its span; decoded bytes are discarded and the
+    /// article fails as invalid `=ypart` once drained to its terminator.
+    SwappedOverrun,
 }
 
 struct BodyState {
@@ -216,7 +219,9 @@ impl BodyFramer {
         };
         if matches!(
             body.check,
-            PlacementCheck::WrongOffset | PlacementCheck::SwappedYpart
+            PlacementCheck::WrongOffset
+                | PlacementCheck::SwappedYpart
+                | PlacementCheck::SwappedOverrun
         ) || self.misplaced(body.offset, body.expected)
         {
             return 0;
@@ -505,9 +510,17 @@ impl BodyFramer {
                     PlacementCheck::Accepted
                 };
             }
+            // A swapped span never exceeds `max_decoded_len`, so an overrun is caught
+            // here before `TooLarge` and the body still drains to its terminator.
+            if body.check == PlacementCheck::SwappedYpart && data.len() > body.expected {
+                body.check = PlacementCheck::SwappedOverrun;
+            }
             // Before anything of it is published: `check` leaves `Pending` on the first
             // decoded byte, and nothing is published before that.
-            if body.check == PlacementCheck::WrongOffset {
+            if matches!(
+                body.check,
+                PlacementCheck::WrongOffset | PlacementCheck::SwappedOverrun
+            ) {
                 data.clear();
             }
             body.len = data.len();
@@ -546,7 +559,9 @@ impl BodyFramer {
     }
 
     fn finish_article(&self, body: BodyState) -> Result<Body, Error> {
-        if body.check == PlacementCheck::SwappedYpart && body.len != body.expected {
+        if body.check == PlacementCheck::SwappedOverrun
+            || (body.check == PlacementCheck::SwappedYpart && body.len != body.expected)
+        {
             return Err(Error::Yenc("invalid =ypart"));
         }
         if body.check == PlacementCheck::WrongOffset
@@ -623,7 +638,7 @@ impl BodyFramer {
         } else if line.starts_with(b"part ") {
             match body.check {
                 // Keep a tentative swap authoritative until end-of-body confirms it.
-                PlacementCheck::SwappedYpart => State::Body(body),
+                PlacementCheck::SwappedYpart | PlacementCheck::SwappedOverrun => State::Body(body),
                 PlacementCheck::Pending => match parse_ypart_kind(line) {
                     Some(Ypart::Exact { offset, len }) if self.wrong_offset(offset) => {
                         State::Drain {
@@ -732,7 +747,9 @@ impl BodyFramer {
         else {
             unreachable!("checked by caller");
         };
-        if body.check == PlacementCheck::SwappedYpart && body.len != body.expected {
+        if body.check == PlacementCheck::SwappedOverrun
+            || (body.check == PlacementCheck::SwappedYpart && body.len != body.expected)
+        {
             return Advance::done(consumed, false, Err(Error::Yenc("invalid =ypart")));
         }
         if body.check == PlacementCheck::Pending && self.wrong_offset(body.offset) {
@@ -1671,18 +1688,20 @@ mod tests {
             }
         }
 
-        // A valid-span swapped `=ypart` whose body exceeds `max_decoded_len` fails as TooLarge.
+        // A valid-span swapped `=ypart` whose body exceeds `max_decoded_len` drains as a
+        // reusable invalid `=ypart`, not `TooLarge`.
         let too_large_wire = build(
             b"=ypart begin=512 end=1\r\n",
             &oversized_body,
             good_end.as_bytes(),
         );
         for chunk in [1, 7, too_large_wire.len()] {
-            let (res, _) = drive(&too_large_wire, chunk, None, 1024);
+            let (res, used) = drive(&too_large_wire, chunk, None, 1024);
             assert!(
-                matches!(res, Err(Error::TooLarge)),
+                matches!(res, Err(Error::Yenc("invalid =ypart"))),
                 "oversized body under swapped ypart (chunk {chunk}): got {res:?}"
             );
+            assert_eq!(&too_large_wire[used..], SENTINEL, "chunk {chunk}");
         }
 
         // An unconfirmed swapped `=ypart` caps initial pre-allocation to `READ_BUFFER_LEN + DECODE_SLACK`
