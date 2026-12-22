@@ -935,9 +935,26 @@ impl<'a> RarAssembly<'a> {
         // length (with its first declared size) that some in-order subset of compatible
         // middles reaches, and accept a closer only when one of those lengths meets it.
         // Each path also carries its last volume number, as the join requires consecutive
-        // numbers where both are known.
+        // numbers where both are known. Listing order is not volume order, so unclaimed
+        // headless entries from earlier scans (other than the scans of `cand` and `m`'s
+        // last part) can also sit later on the path; visit them after the later scans.
+        let later = (after_scan + 1..self.scans.len()).map(|s_idx| {
+            let all: Vec<usize> = (0..self.scans[s_idx].entries.len()).collect();
+            (s_idx, all)
+        });
+        let mut earlier: Vec<(usize, Vec<usize>)> = Vec::new();
+        for &(s_idx, e_idx) in &self.headless_entries {
+            if s_idx > after_scan || s_idx == cand.0 || s_idx == m.last_scan {
+                continue;
+            }
+            match earlier.last_mut() {
+                Some((last, entries)) if *last == s_idx => entries.push(e_idx),
+                _ => earlier.push((s_idx, vec![e_idx])),
+            }
+        }
         let mut reachable = BTreeSet::from([(Some(base_len), known_size, cur_vol)]);
-        for (s_idx, scan) in self.scans.iter().enumerate().skip(after_scan + 1) {
+        for (s_idx, entries) in later.chain(earlier) {
+            let scan = &self.scans[s_idx];
             if let (Some(cur), Some(other_vol)) = (cur_vol, scan.number)
                 && other_vol <= cur
             {
@@ -947,7 +964,8 @@ impl<'a> RarAssembly<'a> {
                 continue;
             }
             let mut extended: Vec<(Option<u64>, Option<u64>, Option<u32>)> = Vec::new();
-            for (e_idx, other) in scan.entries.iter().enumerate() {
+            for e_idx in entries {
+                let other = &scan.entries[e_idx];
                 if !other.split_before
                     || other.encrypted != m.encrypted
                     || self.skip_entries.contains(&(s_idx, e_idx))
@@ -1969,6 +1987,47 @@ mod tests {
         ];
         let asm = RarAssembly::new(&job, &scans, true, true);
         assert!(asm.has_closing_part(&m, 1, (1, 0), &mid));
+    }
+
+    #[test]
+    fn has_closing_part_unsorted_counts_an_earlier_headless_closer() {
+        // Four unnumbered scans: a 10-byte `notes.txt` opener, a 10-byte closer assembly
+        // left headless, then two 10-byte middles. Listing order is not volume order, so
+        // opener + middle + the earlier closer reaches the declared 30 bytes.
+        let m = open_member("notes.txt", Format::Rar4, Some(30), 10, None, false);
+        let mid = entry("notes.txt", Some(30), 10, true, true);
+        let client = Arc::new(infinidysk_nntp::Client::new(Vec::new()));
+        let job = super::super::job(
+            &client,
+            &super::super::Rules::default(),
+            None,
+            Arc::new(super::super::Progress::default()),
+            None,
+            None,
+            false,
+        );
+        let scans = vec![
+            scanned(
+                Format::Rar4,
+                None,
+                vec![entry("notes.txt", Some(30), 10, false, true)],
+            ),
+            scanned(
+                Format::Rar4,
+                None,
+                vec![entry("notes.txt", Some(30), 10, true, false)],
+            ),
+            scanned(Format::Rar4, None, vec![mid.clone()]),
+            scanned(Format::Rar4, None, vec![mid.clone()]),
+        ];
+        let mut asm = RarAssembly::new(&job, &scans, false, false);
+        asm.headless_entries.push((1, 0));
+        assert!(asm.has_closing_part(&m, 2, (2, 0), &mid));
+        assert!(asm.has_closing_part(&m, 3, (3, 0), &mid));
+
+        // Control: a closer no longer headless (already claimed) does not count.
+        asm.headless_entries.clear();
+        assert!(!asm.has_closing_part(&m, 2, (2, 0), &mid));
     }
 
     #[test]
