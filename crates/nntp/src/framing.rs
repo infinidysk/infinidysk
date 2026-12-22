@@ -79,8 +79,40 @@ struct BeginHeader {
     total: Option<u32>,
 }
 
+impl BeginHeader {
+    /// The number and count of a part after the first, when they can be right.
+    fn later_part(&self) -> Option<(u64, u64)> {
+        let (part, total) = (self.part?, self.total?);
+        (1 < part && part <= total).then(|| (part.into(), total.into()))
+    }
+
+    /// Where a later part that posted no `=ypart` starts, from its number and decoded
+    /// length. The last part ends the file; one before it counts only when its length
+    /// splits the file evenly.
+    // ponytail: an uneven split or a missing `total=` has no answer. Those need the lengths
+    // of all earlier parts, so a pass over the whole file.
+    fn implied_offset(&self, len: usize) -> Option<u64> {
+        let (part, total) = self.later_part()?;
+        let len = len as u64;
+        let last = self.file_size.checked_sub(len)?;
+        if len == 0 || last == 0 {
+            return None;
+        }
+        if part == total {
+            return Some(last);
+        }
+        // No overflow: a `u32` times a length within the decoded limit.
+        let even = (total - 1) * len < self.file_size && self.file_size <= total * len;
+        even.then_some((part - 1) * len)
+    }
+}
+
 struct BodyState {
     header: BeginHeader,
+    /// A later part whose `=ypart` is missing. `offset` is 0 until its length is known and
+    /// [`BeginHeader::implied_offset`] can place it. A reader that expects a position gets
+    /// nothing before that.
+    unplaced: bool,
     offset: u64,
     expected: usize,
     checked: bool,
@@ -176,7 +208,8 @@ impl BodyFramer {
         let (State::Body(body) | State::ControlLine(body)) = &self.state else {
             return 0;
         };
-        if body.wrong || self.misplaced(body.offset, body.expected) {
+        let unplaced = body.unplaced && self.expect.is_some();
+        if unplaced || body.wrong || self.misplaced(body.offset, body.expected) {
             return 0;
         }
         body.len
@@ -348,6 +381,7 @@ impl BodyFramer {
         };
         self.state = State::Body(BodyState {
             header,
+            unplaced: header.later_part().is_some(),
             offset: 0,
             expected,
             checked: false,
@@ -399,6 +433,7 @@ impl BodyFramer {
         let initial_cap = expected.min(self.max_decoded_len) + DECODE_SLACK;
         self.state = State::Body(BodyState {
             header,
+            unplaced: false,
             offset,
             expected,
             checked: true,
@@ -447,7 +482,7 @@ impl BodyFramer {
             body.crc = crc32(body.crc, &data[decoded..]);
             if !body.checked && data.len() > decoded {
                 body.checked = true;
-                body.wrong = wrong_offset;
+                body.wrong = wrong_offset && !body.unplaced;
             }
             // Before anything of it is published: `checked` is set by the first
             // decoded byte, and nothing is published before that.
@@ -543,6 +578,11 @@ impl BodyFramer {
         };
         // Rest of a `=y…` line; data resumes at a line start.
         body.decoder = DecoderState::default();
+        // Data before any late range line was posted at 0, and the length proves no position.
+        if body.unplaced && body.checked && line.starts_with(b"part") {
+            body.unplaced = false;
+            body.wrong = self.wrong_offset(body.offset);
+        }
         let next = if body.wrong {
             if line.starts_with(b"end") {
                 State::Drain {
@@ -563,6 +603,7 @@ impl BodyFramer {
                 },
                 Some((begin, len)) => {
                     (body.offset, body.expected) = (begin, len);
+                    body.unplaced = false;
                     let fits = len.min(self.max_decoded_len) + DECODE_SLACK;
                     body.sink.with(|data| {
                         if data.is_empty() && data.capacity() != fits {
@@ -575,10 +616,7 @@ impl BodyFramer {
                 None if !body.checked => State::Drain {
                     error: Some(Error::Yenc("invalid =ypart")),
                 },
-                None => {
-                    body.checked = true;
-                    State::Body(body)
-                }
+                None => State::Body(body),
             }
         } else if line.starts_with(b"end") {
             // Multi-part articles check only `pcrc32` so a whole-file `crc32` on the
@@ -655,7 +693,8 @@ impl BodyFramer {
         if !terminated {
             return Advance::more(consumed);
         }
-        let State::DrainEnd { body, posted } = std::mem::replace(&mut self.state, State::Finished)
+        let State::DrainEnd { mut body, posted } =
+            std::mem::replace(&mut self.state, State::Finished)
         else {
             unreachable!("checked by caller");
         };
@@ -682,6 +721,13 @@ impl BodyFramer {
                     actual: body.crc,
                 }),
             );
+        }
+        // A part that cannot be placed stays at 0, as posted. No later segment takes it there, but
+        // a migrated file whose sizes are a guess still plays it.
+        if body.unplaced
+            && let Some(offset) = body.header.implied_offset(body.len)
+        {
+            (body.offset, body.expected) = (offset, body.len);
         }
         // SABnzbd keeps an article whose decoded length differs from its
         // headers; only a caller's layout makes that length wrong.
@@ -1045,6 +1091,87 @@ mod tests {
                         "{total} bytes, chunk {chunk}: {res:?}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_part_without_ypart_is_placed_by_its_number() {
+        // Numbers, file size, decoded length and the offset they give, if any.
+        let cases = [
+            // Three articles of 4, 4 and 2 bytes.
+            ("part=2 total=3", 10, 4, Some(4)),
+            ("part=3 total=3", 10, 2, Some(8)),
+            // Not an even split, no part count, or numbers that cannot be right.
+            ("part=2 total=3", 10, 3, None),
+            ("part=2 total=3", 10, 5, None),
+            ("part=2", 10, 4, None),
+            ("part=4 total=3", 10, 4, None),
+            // The whole file, whatever its number.
+            ("part=2 total=2", 4, 4, None),
+        ];
+        for (number, size, len, offset) in cases {
+            let data = vec![b'a'; len];
+            let mut wire =
+                format!("222 0 <req@test>\r\n=ybegin {number} line=128 size={size} name=a\r\n")
+                    .into_bytes();
+            wire.extend_from_slice(&simd_yenc::encode(&data, 128));
+            let crc = crc32(0, &data);
+            wire.extend_from_slice(
+                format!("\r\n=yend size={len} pcrc32={crc:08x}\r\n.\r\n").as_bytes(),
+            );
+            // A reader at the part's place, or at any other when it has none.
+            let expect = Expect::at(offset.unwrap_or(1));
+            for (chunk, expect) in [(1, Some(expect)), (wire.len(), Some(expect)), (1, None)] {
+                let mut framer = BodyFramer::with_limit("req@test".to_owned(), expect, 1024);
+                let mut pos = 0;
+                let result = loop {
+                    let end = (pos + chunk).min(wire.len());
+                    let adv = framer.advance(&wire[pos..end]);
+                    pos += adv.consumed;
+                    let early = framer.publishable_len();
+                    assert!(
+                        expect.is_none() || early == 0,
+                        "{number}: published unplaced"
+                    );
+                    if let FrameStep::Done(result) = adv.step {
+                        break result;
+                    }
+                };
+                if expect.is_some() && offset.is_none() {
+                    assert!(
+                        matches!(result, Err(Error::Placement(_))),
+                        "{number}: {result:?}"
+                    );
+                    continue;
+                }
+                // Without a position the article is read as posted.
+                let body = result.unwrap();
+                assert_eq!(body.offset, offset.unwrap_or(0), "{number}");
+                assert_eq!(&*body.data, &data[..], "{number}");
+            }
+        }
+    }
+
+    #[test]
+    fn data_before_a_late_ypart_is_never_placed() {
+        for late in [
+            "=ypart begin=5 end=8\r\n",
+            "=ypart begin=5 end=\r\n",
+            "=ypart\r\n",
+            "=ypart begin=5 end=\r\n=ypart begin=5 end=8\r\n",
+        ] {
+            // Four decoded bytes, the length of an even part 2, split by the late range.
+            let wire = format!(
+                "222 0 <req@test>\r\n=ybegin part=2 total=3 line=128 size=10 name=a\r\n\
+                 K\r\n{late}LMN\r\n=yend size=4\r\n.\r\n"
+            );
+            for chunk in [1, 2, 7, wire.len()] {
+                let (result, _) = drive(wire.as_bytes(), chunk, Some(Expect::exact(4, 4)), 1024);
+                assert!(
+                    matches!(result, Err(Error::Placement(_))),
+                    "{late:?} in {chunk}: {result:?}"
+                );
             }
         }
     }
