@@ -17,6 +17,8 @@ use infinidysk_stream::Fault;
 use infinidysk_testkit::{Article, LoopbackServer, placed, post};
 use simd_yenc::crc32;
 
+#[path = "import/adjacent.rs"]
+mod adjacent;
 #[path = "import/downloads.rs"]
 mod downloads;
 
