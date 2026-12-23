@@ -141,6 +141,8 @@ struct BodyState {
     expected: usize,
     /// True once `=ybegin size=` or `=ypart` provided an expected byte count.
     announced_len_known: bool,
+    /// A range line followed decoded data, so the length no longer places an `Unplaced` part.
+    late_range: bool,
     check: PlacementCheck,
     sink: Sink,
     len: usize,
@@ -425,6 +427,7 @@ impl BodyFramer {
             offset: 0,
             expected,
             announced_len_known: header.file_size.is_some(),
+            late_range: false,
             check: PlacementCheck::Pending,
             sink: Sink::Owned(DecodingBuffer::with_capacity(initial_cap, self.workload)),
             len: 0,
@@ -495,6 +498,7 @@ impl BodyFramer {
             offset,
             expected,
             announced_len_known: true,
+            late_range: false,
             check,
             sink: Sink::Owned(DecodingBuffer::with_capacity(initial_cap, self.workload)),
             len: 0,
@@ -664,12 +668,13 @@ impl BodyFramer {
         // Rest of a `=y…` line; data resumes at a line start.
         body.decoder = DecoderState::default();
         // Data before any late range line was posted at 0, and the length proves no position.
+        // The part stays `Unplaced` past a line that gives no range: a later one can still
+        // move it, so a reader at 0 gets nothing yet.
         if body.check == PlacementCheck::Unplaced && line.starts_with(b"part") {
-            body.check = if self.wrong_offset(body.offset) {
-                PlacementCheck::WrongOffset
-            } else {
-                PlacementCheck::Accepted
-            };
+            body.late_range = true;
+            if self.wrong_offset(body.offset) {
+                body.check = PlacementCheck::WrongOffset;
+            }
         }
         let next = if body.check == PlacementCheck::WrongOffset {
             if line.starts_with(b"end") {
@@ -708,7 +713,8 @@ impl BodyFramer {
                         error: Some(Error::Yenc("invalid =ypart")),
                     },
                 },
-                PlacementCheck::Accepted => match parse_ypart_kind(line) {
+                PlacementCheck::Accepted | PlacementCheck::Unplaced => match parse_ypart_kind(line)
+                {
                     Some(Ypart::Exact { offset, len }) if self.wrong_offset(offset) => {
                         State::Drain {
                             error: Some(placement_error(body.header, offset, len, None)),
@@ -721,9 +727,7 @@ impl BodyFramer {
                     }
                     Some(Ypart::Swapped { .. }) | None => State::Body(body),
                 },
-                PlacementCheck::Unplaced | PlacementCheck::WrongOffset => {
-                    unreachable!("handled above")
-                }
+                PlacementCheck::WrongOffset => unreachable!("handled above"),
             }
         } else if line.starts_with(b"end") {
             // Multi-part articles check only `pcrc32` so a whole-file `crc32` on the
@@ -840,6 +844,7 @@ impl BodyFramer {
         // A part that cannot be placed stays at 0, as posted. No later segment takes it there, but
         // a migrated file whose sizes are a guess still plays it.
         if body.check == PlacementCheck::Unplaced
+            && !body.late_range
             && let Some(offset) = body.header.implied_offset(body.len)
         {
             (body.offset, body.expected) = (offset, body.len);
@@ -2349,6 +2354,8 @@ mod tests {
         let bare = "=ypart\r\n";
         let swapped = "=ypart begin=8 end=5\r\n";
         let then_exact = "=ypart begin=5 end=\r\n=ypart begin=5 end=8\r\n";
+        let bare_then_exact = "=ypart\r\n=ypart begin=5 end=8\r\n";
+        let swapped_then_exact = "=ypart begin=8 end=5\r\n=ypart begin=5 end=8\r\n";
         // The length places nothing without a file size, but the late line still does.
         for (size, posted) in [(" size=10", 10), ("", 0)] {
             let at_zero = || ok(0, posted, data.clone());
@@ -2377,14 +2384,23 @@ mod tests {
                 ),
                 // A reader at 0: a valid range then moves the part away from it.
                 (exact, Some(Expect::at(0)), misplaced(4, 4, None), true),
-                (malformed, Some(Expect::at(0)), at_zero(), false),
-                (bare, Some(Expect::at(0)), at_zero(), false),
-                (swapped, Some(Expect::at(0)), at_zero(), false),
+                // Any other line gives no range, but the next one still can, so the reader
+                // waits for the end.
+                (malformed, Some(Expect::at(0)), at_zero(), true),
+                (bare, Some(Expect::at(0)), at_zero(), true),
+                (swapped, Some(Expect::at(0)), at_zero(), true),
+                (then_exact, Some(Expect::at(0)), misplaced(4, 4, None), true),
                 (
-                    then_exact,
+                    bare_then_exact,
                     Some(Expect::at(0)),
                     misplaced(4, 4, None),
-                    false,
+                    true,
+                ),
+                (
+                    swapped_then_exact,
+                    Some(Expect::at(0)),
+                    misplaced(4, 4, None),
+                    true,
                 ),
                 // No reader: a valid range places it, anything else leaves it at 0.
                 (exact, None, at_four(), false),
