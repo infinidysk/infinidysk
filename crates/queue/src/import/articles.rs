@@ -193,7 +193,8 @@ pub(super) async fn stat(job: &Job, id: &str, probe: &Probe) -> Result<bool, Err
         };
         let found = match repair {
             Ok(Some(_)) => Ok(()),
-            Ok(None) => {
+            // A lost or corrupt repair never comes back: only a provider can have the article.
+            Ok(None) | Err(E::DamagedRepair(_)) => {
                 job.client
                     .provider_stat(id, Workload::Queue, Some(probe))
                     .await

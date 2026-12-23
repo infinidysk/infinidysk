@@ -4506,6 +4506,80 @@ async fn shutdown_before_staging_refunds_the_attempt_and_the_next_claim_repairs(
     f.close().await;
 }
 
+/// A repaired article that is lost for good before the import reads it: the job fails, so
+/// the Arr can look for another release. A retry could never bring the file back.
+#[tokio::test]
+async fn an_import_whose_repaired_article_is_lost_fails_instead_of_retrying() {
+    use infinidysk_testkit::LoopbackServer;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Stored {
+        Intact,
+        Deleted,
+        Corrupt,
+    }
+    for stored in [Stored::Intact, Stored::Deleted, Stored::Corrupt] {
+        let f = Fixture::new().await;
+        let (articles, xml) = protected_release("lost");
+        let missing = articles[0][3].message_id.clone();
+        let server = LoopbackServer::start(
+            articles
+                .into_iter()
+                .flatten()
+                .filter(|article| article.message_id != missing),
+        )
+        .await
+        .unwrap();
+        let client = serial_client(&server, LIVENESS, infinidysk_nntp::Downloads::new(1));
+        let (repairs, publisher, health) = repair_services(&f, &client);
+        let queue = infinidysk_queue::Queue::new(f.db.clone(), Arc::clone(&client));
+        queue.enable_par2();
+        queue.update_rules(|rules| rules.check_percent = 100);
+        let submission = infinidysk_queue::Submission {
+            file_name: "input.nzb",
+            category: "test",
+            priority: 0,
+            post_processing: 0,
+        };
+        let importing = queue.enqueue(&submission, xml.as_bytes()).await.unwrap();
+        assert!(queue.process_next().await);
+        let job = f.db.claim_par2(i64::MAX).await.unwrap().unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        repairs
+            .attempt(&client, &publisher, &health, &job, &cancel)
+            .await;
+        let repaired = f.db.par2_result(Owner::Queue(importing), false).await;
+        let repaired = repaired.unwrap().unwrap();
+        assert_eq!(repaired.state, 3, "{}", repaired.reason);
+        let patches = f.db.article_repairs(&missing).await.unwrap();
+        assert_eq!(patches.len(), 1);
+        let path = f
+            .root
+            .join("repairs")
+            .join(format!("{}.patch", patches[0].id));
+        match stored {
+            Stored::Intact => {}
+            Stored::Deleted => std::fs::remove_file(&path).unwrap(),
+            Stored::Corrupt => {
+                let mut bytes = std::fs::read(&path).unwrap();
+                *bytes.last_mut().unwrap() ^= 1;
+                std::fs::write(&path, bytes).unwrap();
+            }
+        }
+
+        assert!(queue.process_next().await);
+        assert_eq!(f.db.queue().await.unwrap(), [], "{stored:?}");
+        let entry = f.db.history_entry(importing).await.unwrap().unwrap();
+        assert_eq!(
+            entry.status == infinidysk_db::JobStatus::Completed,
+            stored == Stored::Intact,
+            "{stored:?}: {entry:?}"
+        );
+        drop((queue, publisher, repairs, client));
+        f.close().await;
+    }
+}
+
 /// The saved result of `owner`'s repair once the worker has let go of the job. A cancel
 /// shows its final state while the worker still runs.
 async fn settled(

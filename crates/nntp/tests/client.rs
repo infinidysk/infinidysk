@@ -59,25 +59,27 @@ async fn an_omitted_repair_must_match_its_exact_posted_range_and_file_length() {
 }
 
 #[tokio::test]
-async fn damaged_local_bytes_do_not_mask_a_definitive_health_miss() {
+async fn damaged_local_bytes_do_not_mask_a_definitive_miss_outside_playback() {
     let server = LoopbackServer::start([]).await.unwrap();
     let client = Client::new([provider(server.addr().port(), 0, None, &Downloads::new(1))]);
     client.set_repairs(Box::new(|_| {
         Some(Box::pin(async { Err(Error::DamagedRepair(0)) }))
     }));
-    // Distinct IDs keep a cached miss from answering a later check.
-    assert!(matches!(
-        client
-            .body("missing-body@test", Workload::Health, None)
-            .await,
-        Err(Error::NotFound)
-    ));
-    assert!(matches!(
-        client
-            .stat("missing-stat@test", Workload::Health, None)
-            .await,
-        Err(Error::NotFound)
-    ));
+    for workload in [Workload::Health, Workload::Queue] {
+        // Distinct IDs keep a cached miss from answering a later check.
+        assert!(matches!(
+            client
+                .body(&format!("body-{workload:?}@test"), workload, None)
+                .await,
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            client
+                .stat(&format!("stat-{workload:?}@test"), workload, None)
+                .await,
+            Err(Error::NotFound)
+        ));
+    }
     assert!(matches!(
         client
             .body("missing-stream@test", Workload::Stream, None)

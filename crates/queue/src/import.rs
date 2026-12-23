@@ -663,7 +663,10 @@ impl Articles for Job {
             self.progress.request();
             let body = async {
                 if let Some(data) = cached {
-                    let repair = self.client.repaired(id, None).await?;
+                    let repair = match self.client.repaired(id, None).await {
+                        Err(infinidysk_nntp::Error::DamagedRepair(_)) => None,
+                        repair => repair?,
+                    };
                     return Ok(repair
                         .filter(|b| expect.is_none_or(|e| e.admits_body(b)))
                         .map_or(data, |b| b.data));
@@ -715,9 +718,14 @@ impl Articles for Job {
             let body = self.client.repaired_omitted(key).await;
             self.progress.answer();
             self.done(&probe);
-            body?
-                .map(|body| body.data)
-                .ok_or(infinidysk_nntp::Error::NotFound)
+            match body {
+                Ok(Some(body)) => Ok(body.data),
+                // No provider has an omitted article, so a lost repair leaves it missing.
+                Ok(None) | Err(infinidysk_nntp::Error::DamagedRepair(_)) => {
+                    Err(infinidysk_nntp::Error::NotFound)
+                }
+                Err(error) => Err(error),
+            }
         })
     }
 }
