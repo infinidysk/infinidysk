@@ -5083,6 +5083,53 @@ async fn an_omitted_first_article_uses_the_set_its_repair_names() {
     }
 }
 
+#[tokio::test]
+async fn an_omitted_first_article_uses_the_file_its_repair_names() {
+    use infinidysk_queue::import::Imported;
+
+    // Another file of the set has the same length and the same first 16 KB.
+    let mut bytes = data(100_000);
+    bytes[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
+    let mut other = bytes.clone();
+    other[90_000] ^= 1;
+    let blocks = |bytes: &[u8]| bytes.chunks(4_000).map(<[u8]>::to_vec).collect();
+    let set = build_set(
+        &[("b.mkv", blocks(&bytes)), ("c.mkv", blocks(&other))],
+        1,
+        &[],
+    );
+    let files = infinidysk_par2::read(&set.index).files;
+    let index = post("p", "set.par2", &set.index, 20_000);
+    for (name, bytes) in [("b.mkv", &bytes), ("c.mkv", &other)] {
+        let file = files.iter().find(|f| f.name == name).unwrap();
+        let posted = post("b", "abc123", bytes, 20_000);
+        let nzb = document(&[("abc123", &posted[1..]), ("set.par2", &index)]);
+        let server = LoopbackServer::start([&posted[1..], &index].concat())
+            .await
+            .unwrap();
+        let key = infinidysk_core::repair::Omitted {
+            nzb: infinidysk_core::BlobId::new(),
+            generation: 0,
+            set: set.id,
+            file: file.id,
+            file_length: 100_000,
+            range: infinidysk_core::ByteRange {
+                start: 0,
+                end: 20_000,
+            },
+        };
+        let result = retry_import(&server, &nzb, key, &bytes[..20_000], None).await;
+        let Ok(Imported::Files { outputs, .. }) = result else {
+            panic!("the repair names the file");
+        };
+        assert_eq!(outputs.len(), 1);
+        let infinidysk_core::FileMeta::Nzb(meta) = &outputs[0].meta else {
+            panic!("plain file")
+        };
+        assert_eq!(meta.proof.as_ref().unwrap().file_id, file.id);
+    }
+}
+
 #[path = "support/sevenzip.rs"]
 mod archive_fixture;
 

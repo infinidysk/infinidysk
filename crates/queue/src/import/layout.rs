@@ -528,19 +528,17 @@ pub(super) async fn recovered(
         Some(patch(job, name, start).await?)
     };
     let prefix = header.as_ref().unwrap_or(&first.data);
-    // Equal-sized volumes can have distinct prefixes. A short patch still
-    // needs a unique length until the posted bytes complete the prefix.
+    // A short prefix has no hash to compare. The whole-file proof below still decides.
     let hash = (prefix.len() >= HEAD).then(|| infinidysk_par2::hash_16k(prefix));
-    // Several sets can protect this one file. The repair names the set that proves it.
+    // Several sets can protect this one file, and one set can list files that share a
+    // length and a prefix. The repair names the set and the file.
     let mut candidates = par2.files.iter().filter(|(set, _, f)| {
-        *set == Some(start.set) && f.length == length && hash.is_none_or(|h| h == f.hash_16k)
+        (*set, f.id, f.length) == (Some(start.set), start.file, length)
+            && hash.is_none_or(|h| h == f.hash_16k)
     });
     let (Some((Some(set), size, file)), None) = (candidates.next(), candidates.next()) else {
         return Err(refuse(lacks(name)));
     };
-    if (*set, file.id) != (start.set, start.file) {
-        return Err(refuse(lacks(name)));
-    }
     let proof = proof(Some(*set), *size, file).ok_or_else(|| refuse(lacks(name)))?;
     read.push((Some(first), hidden));
     let (sizes, head) = verified(job, name, ids, &proof, omitted, read, header).await?;
