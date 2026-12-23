@@ -30,7 +30,7 @@ import {
   withKind,
   withUrl,
 } from "../notifications";
-import { MASK, notAPassword, usePatchSettings, useSettings, uuid } from "../settings";
+import { MASK, notAPassword, StaleSettings, usePatchSettings, useSettings, uuid } from "../settings";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -439,13 +439,15 @@ function DestinationSheet({
   const set = (patch: Partial<Destination>) => setDraft((d) => (d ? { ...d, ...patch } : d));
   const isNew = destination !== null && !saved;
   const kind = draft?.service.kind;
-  // Only the error of the values now in the form; an edit makes it stale.
-  const shown = !stale && payload === submitted ? error : null;
+  // Only the error of the values now in the form; an edit makes it stale. The stale notice already says what a
+  // conflict does, but not that a save failed for another reason, even one the server stored.
+  const shown = payload === submitted && !(stale && error instanceof StaleSettings) ? error : null;
   // A save error about one field, `notification_destinations[2].service.url`, goes under that field.
   const fieldPaths = kind ? ["name", "service.topic_id", ...fieldsOf(kind).map((f) => `service.${f}`)] : [];
   const about =
     shown instanceof HttpError && shown.path?.startsWith(`${errorPath}.`) ? shown.path.slice(errorPath.length + 1) : undefined;
-  const onField = about !== undefined && fieldPaths.includes(about);
+  // The list may have moved under a stale sheet, and its fields are disabled: show the error beside the actions.
+  const onField = !stale && about !== undefined && fieldPaths.includes(about);
   /** The save error, when it is about `path`. The server writes it, so it is marked as English and announced. */
   const fieldError = (path: string) =>
     onField && about === path ? (
@@ -479,8 +481,15 @@ function DestinationSheet({
       description={locked ? t("notifications.sheet.description_locked") : t("notifications.sheet.description")}
       dirty={dirty}
       saving={saving}
-      error={onField ? null : shown}
-      notice={stale && <p role="alert" className="text-destructive text-sm">{t("notifications.sheet.stale")}</p>}
+      error={onField || stale ? null : shown}
+      notice={
+        stale && (
+          <div className="space-y-3">
+            {shown && <Failure error={shown} />}
+            <p role="alert" className="text-destructive text-sm">{t("notifications.sheet.stale")}</p>
+          </div>
+        )
+      }
       submit={isNew ? t("notifications.sheet.submit_add") : t("common.save_changes")}
       readOnly={locked || stale}
       onSubmit={() => payload && !locked && !stale && !saving && onSave(payload)}
