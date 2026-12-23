@@ -125,20 +125,23 @@ pub(super) async fn name(outputs: Vec<Output>, release: &str, limit: usize) -> V
 }
 
 /// Names obfuscated videos, and files sharing their stem such as subtitles, after the
-/// nearest folder with a readable name, or the release. Videos with an episode tag keep
-/// their names when their folder holds different tags, since one shared name loses them.
+/// nearest folder with a readable name, or the release. Files with an episode tag keep
+/// their names when their folder has videos of different episodes: one shared name would
+/// lose which is which.
 async fn deobfuscate(outputs: &mut [Output], release: &str) {
-    let mut tags: HashMap<&[String], HashSet<String>> = HashMap::new();
+    // Folders that differ only in case are published as one.
+    let folder = |dirs: &[String]| fold(&dirs.join("/"));
+    let mut episodes: HashMap<String, HashSet<Vec<u16>>> = HashMap::new();
     for output in outputs.iter() {
         tokio::task::consume_budget().await;
         let (file, dirs) = output.path.split_last().expect("paths are never empty");
         if names::is_video(file)
-            && let Some((stem, _)) = file.rsplit_once('.')
-            && let Some(tag) = names::episode_tag(stem)
+            && let Some(episode) = names::episode(file)
         {
-            tags.entry(dirs).or_default().insert(tag);
+            episodes.entry(folder(dirs)).or_default().insert(episode);
         }
     }
+    episodes.retain(|_, found| found.len() > 1);
     let mut renames: Vec<(Vec<String>, String, String)> = Vec::new();
     for output in outputs.iter() {
         tokio::task::consume_budget().await;
@@ -147,9 +150,6 @@ async fn deobfuscate(outputs: &mut [Output], release: &str) {
             continue;
         };
         if names::is_video(file) && names::is_obfuscated(stem) {
-            if tags.get(dirs).is_some_and(|t| t.len() > 1) && names::episode_tag(stem).is_some() {
-                continue;
-            }
             let name = dirs
                 .iter()
                 .rev()
@@ -161,6 +161,12 @@ async fn deobfuscate(outputs: &mut [Output], release: &str) {
     for output in outputs {
         tokio::task::consume_budget().await;
         let (file, dirs) = output.path.split_last_mut().expect("paths are never empty");
+        if !episodes.is_empty()
+            && names::episode(file).is_some()
+            && episodes.contains_key(&folder(dirs))
+        {
+            continue;
+        }
         for (dir, prefix, name) in &renames {
             tokio::task::consume_budget().await;
             if dir == dirs && file.starts_with(prefix.as_str()) {

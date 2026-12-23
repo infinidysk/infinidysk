@@ -1098,7 +1098,7 @@ async fn names_obfuscated_videos_after_their_folder_or_release() {
 
 #[tokio::test]
 async fn keeps_different_episode_tags_in_one_folder() {
-    let cases: [(&[&str], &[&str]); 6] = [
+    let cases: [(&[&str], &[&str]); 8] = [
         // A pack keeps its tags; its untagged video is still renamed.
         (
             &["S01E01.mkv", "s01e02.mkv", "s01e02.en.srt", "a1b2c3.mkv"],
@@ -1113,9 +1113,24 @@ async fn keeps_different_episode_tags_in_one_folder() {
             &["Pack Folder/1x01.mkv", "Pack Folder/1x02.mkv"],
             &["Pack Folder/1x01.mkv", "Pack Folder/1x02.mkv"],
         ),
+        // Folders that differ only in case are published as one.
+        (
+            &["Pack Folder/S01E01.mkv", "pack folder/S01E02v2.mkv"],
+            &["Pack Folder/S01E01.mkv", "pack folder/S01E02v2.mkv"],
+        ),
+        // Another video's shorter stem does not claim a kept file.
+        (
+            &["S01.mkv", "S01.E01.mkv", "S01.E02.mkv", "S01.E02.en.srt"],
+            &[
+                "Release.mkv",
+                "S01.E01.mkv",
+                "S01.E02.mkv",
+                "S01.E02.en.srt",
+            ],
+        ),
         // One episode takes the release name, also when it was posted twice.
         (
-            &["S01E01.mkv", "S01E01.en.srt", "s01e01.mp4"],
+            &["S01E01.mkv", "S01E01.en.srt", "S1E1.mp4"],
             &["Release.mkv", "Release.en.srt", "Release.mp4"],
         ),
         // Each folder is judged on its own.

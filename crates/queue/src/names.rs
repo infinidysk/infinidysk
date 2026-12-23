@@ -168,16 +168,18 @@ pub fn is_obfuscated(stem: &str) -> bool {
         || titled)
 }
 
-/// The lowercase episode tag, such as `s01e02`, `s01e02-e03` or `1x02`, that a file stem
-/// has as a word of its own.
-pub fn episode_tag(stem: &str) -> Option<String> {
+/// The numbers of the episode tag a file name has as a word of its own: `S01E02` and `1x02`
+/// give 1 and 2, `S01E02-E03` gives 1, 2 and 3.
+pub fn episode(name: &str) -> Option<Vec<u16>> {
     static TAG: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?i)(?:^|[^\p{L}\p{N}])(s[0-9]{1,4}(?:[ ._-]?e[0-9]{1,4})+|[0-9]{1,2}x[0-9]{2,3})(?:$|[^\p{L}\p{N}])",
+            r"(?i)(?:^|[^\p{L}\p{N}])(s[0-9]{1,4}(?:[ ._-]?e[0-9]{1,4})+|[0-9]{1,2}x[0-9]{2,3})(?:v[0-9])?(?:$|[^\p{L}\p{N}])",
         )
         .expect("valid regex literal")
     });
-    TAG.captures(stem).map(|tag| tag[1].to_ascii_lowercase())
+    let tag = TAG.captures(name)?;
+    let numbers = tag[1].split(|c: char| !c.is_ascii_digit());
+    Some(numbers.filter_map(|n| n.parse().ok()).collect())
 }
 
 /// Bytes in a path component: 255 less room for ` (n)` and `.rclonelink`.
