@@ -2,10 +2,9 @@
 
 use infinidysk_nntp::{Body, Client, Error};
 
-/// An import learns the posted geometry here, so an article must post its file's size. A
-/// clipped slice is never a BODY expectation.
+/// An import learns the posted geometry here. A clipped slice is never a BODY expectation.
 pub(crate) async fn article(client: &Client, id: &str) -> Result<Body, Error> {
-    client.migration_body(id).await.and_then(Body::sized)
+    client.migration_body(id).await
 }
 
 pub(crate) const fn is_provider_error(error: &Error) -> bool {

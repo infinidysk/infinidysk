@@ -217,8 +217,6 @@ struct Input {
     ids: Vec<String>,
     first: Option<First>,
     proof: Option<Par2Proof>,
-    /// The hash PAR2 identifies this file by, when its first article posts no size.
-    sizeless: Option<infinidysk_par2::Id>,
 }
 
 /// What a job keeps of an article body: all of it, or its first bytes and its last ones,
@@ -937,7 +935,6 @@ async fn plan(
                 },
                 kind,
                 ids: file.segments.iter().map(|s| s.id.clone()).collect(),
-                sizeless: hash_16k.filter(|_| first.as_ref().is_some_and(|b| b.file_size == 0)),
                 first,
                 proof: matched.and_then(|(set_id, slice_size, f, agreed)| {
                     agreed.then(|| proof(set_id, slice_size, f)).flatten()
@@ -1094,20 +1091,13 @@ async fn plan(
     let mut volumes: BTreeMap<usize, Volume> = BTreeMap::new();
     let mut dropped_missing = None;
     for (&i, layout) in wanted.iter().zip(layouts) {
-        // Without a posted size a listing that lost its tail looks whole. If PAR2 describes
-        // sources with this opening, the articles must add up to the length of one of them.
-        let layout = layout.and_then(|volume| {
-            let mut lengths = par2
-                .files
-                .iter()
-                .filter(|(_, _, f)| inputs[i].sizeless == Some(f.hash_16k))
-                .map(|(_, _, f)| f.length)
-                .peekable();
-            if lengths.peek().is_some() && !lengths.any(|length| length == volume.size()) {
-                return Err(lacks(&volume.name));
-            }
-            Ok(volume)
-        });
+        let sizeless = inputs[i].first.as_ref().is_some_and(|b| b.file_size == 0);
+        let layout = match layout {
+            Ok(volume) if sizeless => layout::check_length(job, &volume, &par2)
+                .await
+                .map(|()| volume),
+            layout => layout,
+        };
         match layout {
             Ok(volume) => {
                 volumes.insert(i, volume);

@@ -833,6 +833,8 @@ pub(crate) struct Tag {
     pub(crate) progress: Option<Progress>,
     /// Where the article must be posted; see [`Connection::read_body_with`].
     pub(crate) expect: Option<Expect>,
+    /// An article without `=ybegin size=` counts as a corrupt copy.
+    pub(crate) needs_size: bool,
     /// Gets bodies whose caller left before they arrived.
     pub(crate) sink: Option<Arc<OnceLock<BodySink>>>,
     /// A hedge waits for a fresh connection and avoids the stalled socket.
@@ -861,6 +863,7 @@ impl Tag {
         probe: None,
         progress: None,
         expect: None,
+        needs_size: false,
         sink: None,
         hedge: None,
         cache: CachePolicy::Normal,
@@ -4671,10 +4674,16 @@ async fn run_loop(mut state: WorkerRun) {
                 match command {
                     Command::Body => state
                         .conn
-                        .read_body_for(tag.workload, tag.progress.as_ref(), tag.expect, |wait| {
-                            reply_wait = Some(wait);
-                            tag.step(Step::Receiving { provider });
-                        })
+                        .read_body_for(
+                            tag.workload,
+                            tag.progress.as_ref(),
+                            tag.expect,
+                            tag.needs_size,
+                            |wait| {
+                                reply_wait = Some(wait);
+                                tag.step(Step::Receiving { provider });
+                            },
+                        )
                         .await
                         .map(Some),
                     Command::Stat => state.conn.read_stat().await.map(|()| None),

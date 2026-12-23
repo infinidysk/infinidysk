@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 
-use crate::{Error, Workload};
+use crate::Workload;
 
 /// Upper bound on one decoded article; real articles are around 1 MiB.
 pub const MAX_DECODED_LEN: usize = 32 * 1024 * 1024;
@@ -149,17 +149,6 @@ pub struct Body {
     /// single-part article (`0` when `=ybegin size=` is absent). It can differ from
     /// `data`'s length on posts SABnzbd keeps.
     pub announced: u64,
-}
-
-impl Body {
-    /// This article, when it posts its file's size. For callers that place or prove an
-    /// article by that size and must not mistake 0 for one.
-    pub fn sized(self) -> Result<Self, Error> {
-        if self.file_size == 0 && !self.data.is_empty() {
-            return Err(Error::Yenc("missing =ybegin size"));
-        }
-        Ok(self)
-    }
 }
 
 /// What the caller's layout says about an article, checked against its yEnc headers.

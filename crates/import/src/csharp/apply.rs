@@ -15,7 +15,7 @@ use infinidysk_core::{
 use infinidysk_db::{
     Db, Handoff, HealthState, HealthStatus, HistoryEntry, Item, JobStatus, QueueEntry, now_ms,
 };
-use infinidysk_nntp::{Body, Client, Workload};
+use infinidysk_nntp::{Body, Client};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use uuid::Uuid;
@@ -976,12 +976,7 @@ impl Sizer<'_> {
     async fn body(&mut self, id: &str) -> Result<Body, infinidysk_nntp::Error> {
         use infinidysk_nntp::Error as E;
         self.fetched += 1;
-        // A run is sized from the posted geometry, so an article must post its file's size.
-        let body = self
-            .client
-            .body(id, Workload::Queue, None)
-            .await
-            .and_then(Body::sized);
+        let body = self.client.sized_body(id).await;
         if let Err(error) = &body
             && !matches!(
                 error,

@@ -68,6 +68,7 @@ pub struct BodyFramer {
     expect: Option<Expect>,
     max_decoded_len: usize,
     workload: Workload,
+    needs_size: bool,
     line: Vec<u8>,
     state: State,
 }
@@ -124,7 +125,8 @@ enum PlacementCheck {
     /// A later part with no `=ypart`. `offset` is 0 until its length is known and
     /// [`BeginHeader::implied_offset`] can place it, or a late range line does. A reader
     /// that expects a position gets nothing before that. Without `=ybegin size=` only a
-    /// reader at 0 waits here, because the length can move the part nowhere else.
+    /// reader at 0 waits here, and so does any other part without a size: only a late
+    /// range line can still move those.
     Unplaced,
     /// Placement offset disagreed with `Expect`; decoded bytes are discarded.
     WrongOffset,
@@ -198,6 +200,7 @@ impl BodyFramer {
             expect,
             max_decoded_len: MAX_DECODED_LEN,
             workload,
+            needs_size: false,
             line: Vec::new(),
             state: State::Status,
         }
@@ -211,9 +214,18 @@ impl BodyFramer {
             expect,
             max_decoded_len: max_decoded_len.min(MAX_DECODED_LEN),
             workload: Workload::Stream,
+            needs_size: false,
             line: Vec::new(),
             state: State::Status,
         }
+    }
+
+    /// Fails an article without `=ybegin size=` as a corrupt copy, for a caller that places
+    /// or proves it by its file's size.
+    #[must_use]
+    pub(crate) const fn needs_size(mut self, needs_size: bool) -> Self {
+        self.needs_size = needs_size;
+        self
     }
 
     /// Which read budget the caller should use before calling [`Self::advance`].
@@ -398,6 +410,12 @@ impl BodyFramer {
                 self.state = State::Finished;
                 Advance::done(consumed, false, Err(Error::Yenc("missing =ybegin")))
             }
+            Action::Begin(header) if self.needs_size && header.file_size.is_none() => {
+                self.state = State::Drain {
+                    error: Some(Error::Yenc("missing =ybegin size")),
+                };
+                Advance::more(consumed)
+            }
             Action::Begin(header) => {
                 self.state = State::MaybeYpart { header };
                 Advance::more(consumed)
@@ -545,15 +563,17 @@ impl BodyFramer {
             if body.check == PlacementCheck::Pending && data.len() > decoded {
                 // A later part without `=ypart` is placed by its length at the end, or by a
                 // late range line. Without a file size its length proves nothing, so a
-                // reader away from 0 is already wrong.
-                let can_settle = body.header.file_size.is_some() || !wrong_offset;
-                body.check = if can_settle && body.header.later_part().is_some() {
-                    PlacementCheck::Unplaced
-                } else if wrong_offset {
-                    PlacementCheck::WrongOffset
-                } else {
-                    PlacementCheck::Accepted
-                };
+                // reader away from 0 is already wrong, and only a late range line can move
+                // any part.
+                let sized = body.header.file_size.is_some();
+                body.check =
+                    if (sized && body.header.later_part().is_some()) || (!sized && !wrong_offset) {
+                        PlacementCheck::Unplaced
+                    } else if wrong_offset {
+                        PlacementCheck::WrongOffset
+                    } else {
+                        PlacementCheck::Accepted
+                    };
             }
             // A swapped span never exceeds `max_decoded_len`, so an overrun is caught
             // here before `TooLarge` and the body still drains to its terminator.
@@ -2397,8 +2417,14 @@ mod tests {
         let then_exact = "=ypart begin=5 end=\r\n=ypart begin=5 end=8\r\n";
         let bare_then_exact = "=ypart\r\n=ypart begin=5 end=8\r\n";
         let swapped_then_exact = "=ypart begin=8 end=5\r\n=ypart begin=5 end=8\r\n";
-        // The length places nothing without a file size, but the late line still does.
-        for (size, posted) in [(" size=10", 10), ("", 0)] {
+        // The length places nothing without a file size, but the late line still does, for a
+        // first or partless article too.
+        for (head, posted) in [
+            ("part=2 total=3 line=128 size=10", 10),
+            ("part=2 total=3 line=128", 0),
+            ("part=1 total=3 line=128", 0),
+            ("line=128", 0),
+        ] {
             let at_zero = || ok(0, posted, data.clone());
             // `(late lines, reader, outcome, withheld)`.
             let cases = [
@@ -2452,10 +2478,10 @@ mod tests {
             ];
             for (late, expect, want, withheld) in cases {
                 let wire = format!(
-                    "222 0 <req@test>\r\n=ybegin part=2 total=3 line=128{size} name=a\r\n\
+                    "222 0 <req@test>\r\n=ybegin {head} name=a\r\n\
                      K\r\n{late}LMN\r\n=yend size=4\r\n.\r\n"
                 );
-                let label = format!("{size:?} {late:?} {expect:?}");
+                let label = format!("{head:?} {late:?} {expect:?}");
                 assert_eq!(
                     frame(&label, wire.as_bytes(), expect, 1024, withheld),
                     want,

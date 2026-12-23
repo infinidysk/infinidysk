@@ -1406,25 +1406,30 @@ async fn uneven_sizeless_articles_with_a_higher_part_count_are_measured_against_
 }
 
 /// Nothing in the articles says how long the file is, so a listing that lost its last one looks
-/// whole. PAR2 describes a source with this opening, and its length shows the loss.
+/// whole. PAR2 describes a source with this opening, and its length shows the loss, also when
+/// the opening spans several articles.
 #[tokio::test]
 async fn a_par2_length_shows_that_a_sizeless_listing_lost_its_tail() {
-    let data: Vec<u8> = (0..80_000u32).map(|i| (i % 251) as u8).collect();
-    let mut posted = infinidysk_testkit::post("v", "clip.mkv", &data, 20_000);
-    for article in &mut posted {
-        for field in [&b" total=4"[..], b" size=80000"] {
-            let at = article.wire.windows(field.len()).position(|w| w == field);
-            let at = at.unwrap();
-            article.wire.drain(at..at + field.len());
+    let data: Vec<u8> = (0..20_480u32).map(|i| (i % 251) as u8).collect();
+    for (width, count) in [(17_000, 2), (4096, 5)] {
+        let mut posted = infinidysk_testkit::post("v", "clip.mkv", &data, width);
+        assert_eq!(posted.len(), count);
+        for article in &mut posted {
+            for field in [format!(" total={count}"), " size=20480".to_owned()] {
+                let field = field.as_bytes();
+                let at = article.wire.windows(field.len()).position(|w| w == field);
+                let at = at.unwrap();
+                article.wire.drain(at..at + field.len());
+            }
         }
-    }
-    let index = descriptions(&data, &[("first.mkv", data.len() as u64)]);
-    let index = infinidysk_testkit::post("p", "set.par2", &index, 20_000);
-    let files = vec![("clip.mkv".into(), posted), ("set.par2".into(), index)];
-    let (_server, job, mut nzb, outputs) = plan_articles(files, 20_000, None).await;
-    assert_eq!(outputs[0].path, ["first.mkv"]);
+        let index = descriptions(&data, &[("first.mkv", data.len() as u64)]);
+        let index = infinidysk_testkit::post("p", "set.par2", &index, width);
+        let files = vec![("clip.mkv".into(), posted), ("set.par2".into(), index)];
+        let (_server, job, mut nzb, outputs) = plan_articles(files, width, None).await;
+        assert_eq!(outputs.len(), 1);
 
-    nzb.files[0].segments.pop();
-    let planned = plan(&job, &nzb, 0, Instant::now(), &mut Timings::default(), &[]).await;
-    assert!(matches!(planned, Err(Error::Missing(_))));
+        nzb.files[0].segments.pop();
+        let planned = plan(&job, &nzb, 0, Instant::now(), &mut Timings::default(), &[]).await;
+        assert!(matches!(planned, Err(Error::Missing(_))));
+    }
 }

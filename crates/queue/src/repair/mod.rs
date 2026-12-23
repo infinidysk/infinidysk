@@ -1249,9 +1249,6 @@ impl Budget {
             () = self.cancel.cancelled() => return Err(Error::Cancelled),
             result = read => result,
         };
-        // Repair places and proves articles by their posted file size. A copy without one is
-        // corrupt here, so PAR2 rebuilds it.
-        let result = result.and_then(Body::sized);
         // The run's limit: no verdict on the article, like the decoded-byte limit.
         if matches!(result, Err(infinidysk_nntp::Error::BudgetSpent)) {
             return Err(Error::Limit("provider download"));

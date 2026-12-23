@@ -433,6 +433,25 @@ pub(super) async fn layout(
     Ok(volume)
 }
 
+/// Without a posted size a listing that lost its tail looks whole. If PAR2 describes sources
+/// with this opening, the articles must add up to the length of one of them.
+pub(super) async fn check_length(job: &Job, volume: &Volume, par2: &Par2) -> Result<(), Error> {
+    if par2.files.is_empty() {
+        return Ok(());
+    }
+    let hash = infinidysk_par2::hash_16k(&volume.read(job, 0, HEAD as u64).await?);
+    let mut lengths = par2
+        .files
+        .iter()
+        .filter(|(_, _, f)| f.hash_16k == hash)
+        .map(|(_, _, f)| f.length)
+        .peekable();
+    if lengths.peek().is_some() && !lengths.any(|length| length == volume.size()) {
+        return Err(lacks(&volume.name));
+    }
+    Ok(())
+}
+
 fn volume(
     name: String,
     sizes: Vec<(String, u64)>,
