@@ -745,7 +745,17 @@ impl BodyFramer {
             } else {
                 crc_field(line, b"pcrc32")
             };
-            State::DrainEnd { body, posted }
+            // With no announced length and no CRC, only this count shows lost bytes.
+            let short = !body.announced_len_known
+                && posted.is_none()
+                && field::<u64>(line, b"size").is_some_and(|size| size != body.len as u64);
+            if short {
+                State::Drain {
+                    error: Some(Error::Yenc("decoded length differs from =yend size")),
+                }
+            } else {
+                State::DrainEnd { body, posted }
+            }
         } else {
             State::Body(body)
         };
@@ -1621,6 +1631,37 @@ mod tests {
                     "{label} (chunk {chunk}): got {res:?}"
                 );
                 assert_eq!(&wire[used..], SENTINEL, "{label} (chunk {chunk})");
+            }
+        }
+
+        // A trailer without a CRC still shows a cut article by its byte count. A matching CRC
+        // outweighs a wrong count.
+        for (trailer, whole) in [
+            (format!("=yend size={}", small.len()), true),
+            (format!("=yend size={}", small.len() + 1), false),
+            (
+                format!("=yend size={} crc32={small_crc:08x}", small.len() + 1),
+                true,
+            ),
+        ] {
+            let mut wire = b"222 0 <req@test>\r\n=ybegin line=128 name=a.bin\r\n".to_vec();
+            wire.extend_from_slice(&simd_yenc::encode(small, 128));
+            wire.extend_from_slice(format!("\r\n{trailer}\r\n.\r\n").as_bytes());
+            wire.extend_from_slice(SENTINEL);
+            for chunk in [1, 7, wire.len()] {
+                let (res, used) = drive(&wire, chunk, None, 1024);
+                if whole {
+                    assert_eq!(res.unwrap().data, small[..], "{trailer} (chunk {chunk})");
+                } else {
+                    assert!(
+                        matches!(
+                            res,
+                            Err(Error::Yenc("decoded length differs from =yend size"))
+                        ),
+                        "{trailer} (chunk {chunk}): got {res:?}"
+                    );
+                }
+                assert_eq!(&wire[used..], SENTINEL, "{trailer} (chunk {chunk})");
             }
         }
 

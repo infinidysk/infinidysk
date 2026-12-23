@@ -976,7 +976,12 @@ impl Sizer<'_> {
     async fn body(&mut self, id: &str) -> Result<Body, infinidysk_nntp::Error> {
         use infinidysk_nntp::Error as E;
         self.fetched += 1;
-        let body = self.client.body(id, Workload::Queue, None).await;
+        // A run is sized from the posted geometry, so an article must post its file's size.
+        let body = self
+            .client
+            .body(id, Workload::Queue, None)
+            .await
+            .and_then(Body::sized);
         if let Err(error) = &body
             && !matches!(
                 error,
@@ -2465,6 +2470,31 @@ mod tests {
             assert_eq!(s.items[0].size, 100);
             assert_eq!(s.size(), 950);
             assert_eq!(s.missing, [5, 6, 7, 8]);
+        });
+    }
+
+    #[test]
+    fn a_neighbour_stands_in_for_an_article_without_a_posted_size() {
+        use infinidysk_testkit::post;
+
+        // The search for the two unlisted articles reads f-5 first.
+        let mut articles = post("f", "f.bin", &[7; 950], 100);
+        let wire = &mut articles[5].wire;
+        let at = wire.windows(9).position(|w| w == b" size=950").unwrap();
+        wire.drain(at..at + 9);
+        let listed: Vec<String> = (0..10)
+            .filter(|i| ![2, 7].contains(i))
+            .map(|i| format!("f-{i}@loopback"))
+            .collect();
+        rt().block_on(async {
+            let (_server, client) = loopback(articles).await;
+            let sized = sizer(&client)
+                .run(&listed, None, (0, 950), None, None)
+                .await
+                .unwrap();
+            let filled = sized.filled.unwrap();
+            let lacking: Vec<usize> = (0..10).filter(|&i| filled[i].is_empty()).collect();
+            assert_eq!(lacking, [2, 7]);
         });
     }
 

@@ -1251,12 +1251,7 @@ impl Budget {
         };
         // Repair places and proves articles by their posted file size. A copy without one is
         // corrupt here, so PAR2 rebuilds it.
-        let result = match result {
-            Ok(body) if body.file_size == 0 && !body.data.is_empty() => {
-                Err(infinidysk_nntp::Error::Yenc("missing =ybegin size"))
-            }
-            result => result,
-        };
+        let result = result.and_then(Body::sized);
         // The run's limit: no verdict on the article, like the decoded-byte limit.
         if matches!(result, Err(infinidysk_nntp::Error::BudgetSpent)) {
             return Err(Error::Limit("provider download"));
