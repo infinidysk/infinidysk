@@ -4950,6 +4950,90 @@ async fn an_unrecognized_repaired_file_fails_the_import_unless_it_is_a_sidecar()
     }
 }
 
+/// Imports `nzb` again after a repair committed `patch` for the omitted article `key`.
+/// A lookup of the article `damaged` finds its own committed repair damaged.
+async fn retry_import(
+    server: &LoopbackServer,
+    nzb: &nzb::Nzb,
+    key: infinidysk_core::repair::Omitted,
+    patch: &[u8],
+    damaged: Option<&str>,
+) -> Result<infinidysk_queue::import::Imported, infinidysk_queue::import::Error> {
+    use infinidysk_nntp::{Body, Error, RepairKey};
+
+    let patch = Body {
+        data: patch.to_vec().into(),
+        offset: key.range.start,
+        file_size: key.file_length,
+        announced: patch.len() as u64,
+        part: None,
+        total: None,
+    };
+    let damaged = damaged.map(str::to_owned);
+    let pool = client(server);
+    pool.set_repairs(Box::new(move |wanted| {
+        let found = match wanted {
+            RepairKey::Omitted(_) => Ok(Some(patch.clone())),
+            RepairKey::Article(id) if damaged.as_deref() == Some(id) => {
+                Err(Error::DamagedRepair(0))
+            }
+            RepairKey::Article(_) => return None,
+        };
+        Some(Box::pin(async { found }))
+    }));
+    infinidysk_queue::import::import(
+        &pool,
+        nzb,
+        "input",
+        "tv",
+        &infinidysk_queue::import::Rules::default(),
+        None,
+        Arc::default(),
+        None,
+        Some((key.nzb, key.generation)),
+        true,
+        &[key],
+    )
+    .await
+}
+
+// The provider still serves the copy that the damaged repair replaced.
+#[tokio::test]
+async fn a_damaged_repair_behind_a_wrong_provider_copy_is_retried() {
+    let mut bytes = data(100_000);
+    bytes[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
+    let posted = post("b", "b.mkv", &bytes, 20_000);
+    let mut altered = bytes.clone();
+    altered[20_100] ^= 1;
+    let changed = post("b", "b.mkv", &altered, 20_000);
+    let blocks = bytes.chunks(4_000).map(<[u8]>::to_vec).collect();
+    let set = build_set(&[("b.mkv", blocks)], 1, &[]);
+    let index = post("p", "set.par2", &set.index, 20_000);
+    let listing = [&posted[..2], &posted[3..]].concat();
+    let nzb = document(&[("b.mkv", &listing), ("set.par2", &index)]);
+    let key = infinidysk_core::repair::Omitted {
+        nzb: infinidysk_core::BlobId::new(),
+        generation: 0,
+        set: set.id,
+        file: infinidysk_par2::read(&set.index).files[0].id,
+        file_length: 100_000,
+        range: infinidysk_core::ByteRange {
+            start: 40_000,
+            end: 60_000,
+        },
+    };
+    let served = [&posted[..1], &changed[1..2], &posted[3..], &index].concat();
+    let server = LoopbackServer::start(served).await.unwrap();
+    let damaged = Some(changed[1].message_id.as_str());
+    let result = retry_import(&server, &nzb, key, &bytes[40_000..60_000], damaged).await;
+    assert!(matches!(
+        result,
+        Err(infinidysk_queue::import::Error::Retry(
+            infinidysk_nntp::Error::DamagedRepair(0)
+        ))
+    ));
+}
+
 #[path = "support/sevenzip.rs"]
 mod archive_fixture;
 
