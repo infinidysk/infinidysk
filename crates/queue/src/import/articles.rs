@@ -157,7 +157,8 @@ async fn read(
 }
 
 /// A body for a proof, and why the article's patch could not be read. The client hides that
-/// error behind a provider's copy, which can be the wrong one the patch replaces.
+/// error behind a provider's copy, which can be the wrong one the patch replaces. A lost or
+/// corrupt patch never comes back, so it is no reason to retry.
 pub(super) async fn prove_body(
     job: &Job,
     id: &str,
@@ -169,9 +170,7 @@ pub(super) async fn prove_body(
         Ok(Some(body)) if expect.is_none_or(|e| e.admits_body(&body)) => {
             return Ok((Some(body), None));
         }
-        Err(error @ (E::RepairUnavailable | E::Repair(_) | E::DamagedRepair(_))) => {
-            Some(Error::Retry(error))
-        }
+        Err(error @ (E::RepairUnavailable | E::Repair(_))) => Some(Error::Retry(error)),
         _ => None,
     };
     Ok((read(job, id, expect, scan).await?, hidden))

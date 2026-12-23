@@ -4997,9 +4997,10 @@ async fn retry_import(
     .await
 }
 
-// The provider still serves the copy that the damaged repair replaced.
+// The provider still serves the copy that the damaged repair replaced. The repair never
+// comes back, so it is no reason to retry.
 #[tokio::test]
-async fn a_damaged_repair_behind_a_wrong_provider_copy_is_retried() {
+async fn a_damaged_repair_behind_a_wrong_provider_copy_is_missing() {
     let mut bytes = data(100_000);
     bytes[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
     let posted = post("b", "b.mkv", &bytes, 20_000);
@@ -5028,9 +5029,8 @@ async fn a_damaged_repair_behind_a_wrong_provider_copy_is_retried() {
     let result = retry_import(&server, &nzb, key, &bytes[40_000..60_000], damaged).await;
     assert!(matches!(
         result,
-        Err(infinidysk_queue::import::Error::Retry(
-            infinidysk_nntp::Error::DamagedRepair(0)
-        ))
+        Err(infinidysk_queue::import::Error::Missing(reason))
+            if reason == "b.mkv: the NZB lacks segments of this file"
     ));
 }
 
