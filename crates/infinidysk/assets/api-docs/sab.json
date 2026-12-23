@@ -1551,6 +1551,46 @@
                     },
                     "providers": {
                       "type": "null"
+                    },
+                    "size": {
+                      "type": "string",
+                      "description": "Job size in SABnzbd display units."
+                    },
+                    "sizeleft": {
+                      "type": "string",
+                      "description": "Size left in SABnzbd display units."
+                    },
+                    "time_added": {
+                      "type": "integer",
+                      "description": "Unix time in seconds when the job entered the queue."
+                    },
+                    "unpackopts": {
+                      "type": "string",
+                      "enum": [
+                        "0",
+                        "1",
+                        "2",
+                        "3"
+                      ],
+                      "description": "Submitted post-processing option. The default is reported as 0."
+                    },
+                    "avg_age": {
+                      "const": "-"
+                    },
+                    "script": {
+                      "const": "None"
+                    },
+                    "mbmissing": {
+                      "const": "0.00"
+                    },
+                    "labels": {
+                      "const": []
+                    },
+                    "password": {
+                      "const": ""
+                    },
+                    "direct_unpack": {
+                      "type": "null"
                     }
                   }
                 }
@@ -1577,8 +1617,95 @@
               },
               "kbpersec": {
                 "const": "0.00"
+              },
+              "version": {
+                "const": "4.5.1"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "Paused",
+                  "Downloading",
+                  "Idle"
+                ],
+                "description": "Paused while the queue is held, otherwise Downloading during an import or Idle."
+              },
+              "start": {
+                "type": "integer",
+                "description": "First requested index, starting at zero."
+              },
+              "limit": {
+                "type": "integer",
+                "description": "Requested page size. Zero means unlimited."
+              },
+              "finish": {
+                "type": "integer",
+                "description": "Sum of start and limit, even on a short page."
+              },
+              "noofslots_total": {
+                "type": "integer",
+                "description": "Jobs counted in queue sizes before filters and paging."
+              },
+              "mb": {
+                "type": "string",
+                "description": "Total size in MiB, two decimals."
+              },
+              "mbleft": {
+                "type": "string",
+                "description": "MiB left, two decimals."
+              },
+              "size": {
+                "type": "string",
+                "description": "Total size in SABnzbd display units."
+              },
+              "sizeleft": {
+                "type": "string",
+                "description": "Size left in SABnzbd display units."
+              },
+              "diskspace1": {
+                "const": "0.00"
+              },
+              "diskspace2": {
+                "const": "0.00"
+              },
+              "diskspacetotal1": {
+                "const": "0.00"
+              },
+              "diskspacetotal2": {
+                "const": "0.00"
+              },
+              "diskspace1_norm": {
+                "const": "0 "
+              },
+              "diskspace2_norm": {
+                "const": "0 "
+              },
+              "quota": {
+                "const": "0 "
+              },
+              "left_quota": {
+                "const": "0 "
+              },
+              "have_quota": {
+                "const": false
+              },
+              "paused_all": {
+                "const": false
+              },
+              "have_warnings": {
+                "const": "0"
+              },
+              "cache_art": {
+                "const": "0"
+              },
+              "cache_size": {
+                "const": "0 B"
+              },
+              "finishaction": {
+                "type": "null"
               }
-            }
+            },
+            "description": "`noofslots_total` and queue sizes exclude individually paused jobs unless still importing. `noofslots` includes all matching jobs before paging. Disk, quota and cache fields are placeholders for SABnzbd clients."
           }
         }
       },

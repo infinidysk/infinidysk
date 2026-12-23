@@ -573,10 +573,31 @@ fn priority_name(priority: i16) -> &'static str {
     }
 }
 
-fn mib(bytes: u64) -> String {
+fn mib(bytes: u128) -> String {
     #[allow(clippy::cast_precision_loss)] // Display only; two decimals of MiB.
     let mib = bytes as f64 / (1024.0 * 1024.0);
     format!("{mib:.2}")
+}
+
+/// SAB's display units use powers of 1024 and one decimal from MB up.
+fn sab_size(bytes: u128) -> String {
+    #[allow(clippy::cast_precision_loss)] // Display only, rounded to at most one decimal.
+    let mut value = bytes as f64;
+    for unit in ["B", "KB", "MB", "GB", "TB"] {
+        if value <= 1023.0 {
+            return if matches!(unit, "B" | "KB") {
+                format!("{value:.0} {unit}")
+            } else {
+                format!("{value:.1} {unit}")
+            };
+        }
+        value /= 1024.0;
+    }
+    format!("{value:.1} PB")
+}
+
+fn remaining_bytes(bytes: u64, percent: u8) -> u128 {
+    u128::from(bytes) * u128::from(100 - percent) / 100
 }
 
 fn matches_search(search: Option<&str>, job_name: &str, file_name: &str) -> bool {
@@ -598,10 +619,16 @@ async fn list_queue(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail> {
     let category = p.category(&ctx.sab);
     let search = p.search();
     let wanted = p.get("status").map(str::to_ascii_lowercase);
-    let active = state.queue.active();
-    let progress: HashMap<JobId, Snapshot> = state.queue.progress().into_iter().collect();
+    // Progress is in start order. Use the same snapshot for status, order and sizes.
+    let progress: HashMap<JobId, (usize, Snapshot)> = state
+        .queue
+        .progress()
+        .into_iter()
+        .enumerate()
+        .map(|(index, (id, snapshot))| (id, (index, snapshot)))
+        .collect();
     let status = |job: &QueueEntry| {
-        if active.contains(&job.id) {
+        if progress.contains_key(&job.id) {
             "Downloading"
         } else if job.paused {
             "Paused"
@@ -609,23 +636,34 @@ async fn list_queue(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail> {
             "Queued"
         }
     };
+    let mut jobs = state.queue.db().queue().await?;
 
-    let mut jobs: Vec<QueueEntry> = state
-        .queue
-        .db()
-        .queue()
-        .await?
-        .into_iter()
-        .filter(|j| category.as_ref().is_none_or(|c| &j.category == c))
-        .filter(|j| matches_search(search.as_deref(), &j.job_name, &j.file_name))
-        .filter(|j| {
-            wanted
+    // SAB totals span all pages and categories. A hold does not stop a running import.
+    let mut count = 0_usize;
+    let mut bytes = 0_u128;
+    let mut left = 0_u128;
+    let mut importing = false;
+    let mut longest = None;
+    for job in &jobs {
+        let snapshot = progress.get(&job.id);
+        if let Some((_, p)) = snapshot {
+            importing = true;
+            longest = longest.max(p.eta);
+        } else if job.paused {
+            continue;
+        }
+        count += 1;
+        bytes += u128::from(job.total_bytes);
+        left += remaining_bytes(job.total_bytes, snapshot.map_or(0, |(_, p)| p.percent));
+    }
+    jobs.retain(|j| {
+        category.as_ref().is_none_or(|c| &j.category == c)
+            && matches_search(search.as_deref(), &j.job_name, &j.file_name)
+            && wanted
                 .as_deref()
                 .is_none_or(|w| status(j).eq_ignore_ascii_case(w))
-        })
-        .collect();
-    // Importing jobs first, in start order; the sort is stable.
-    jobs.sort_by_key(|j| active.iter().position(|a| *a == j.id).unwrap_or(usize::MAX));
+    });
+    jobs.sort_by_key(|j| progress.get(&j.id).map_or(usize::MAX, |&(index, _)| index));
     let total = jobs.len();
     let page_jobs: Vec<_> = page(jobs, start, limit).collect();
     let page_ids: Vec<JobId> = page_jobs.iter().map(|j| j.id).collect();
@@ -634,9 +672,10 @@ async fn list_queue(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail> {
         .into_iter()
         .enumerate()
         .map(|(i, j)| {
-            let p = progress.get(&j.id);
-            let percent = p.map_or(0, |p| p.percent).to_string();
-            let left = j.total_bytes / 100 * u64::from(100 - p.map_or(0, |p| p.percent));
+            let snapshot = progress.get(&j.id);
+            let percent = snapshot.map_or(0, |(_, p)| p.percent);
+            let left = remaining_bytes(j.total_bytes, percent);
+            let percent = percent.to_string();
             let nzo_id = external
                 .get(&j.id)
                 .cloned()
@@ -650,17 +689,64 @@ async fn list_queue(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail> {
                 "percentage": percent,
                 "true_percentage": percent,
                 "status": status(&j),
-                "timeleft": time_left(p.and_then(|p| p.eta)),
-                "mb": mib(j.total_bytes),
+                "timeleft": time_left(snapshot.and_then(|(_, p)| p.eta)),
+                "mb": mib(j.total_bytes.into()),
                 "mbleft": mib(left),
+                "size": sab_size(j.total_bytes.into()),
+                "sizeleft": sab_size(left),
+                "time_added": j.created_at / 1000,
+                "unpackopts": match j.post_processing {
+                    1 => "1",
+                    2 => "2",
+                    3 => "3",
+                    _ => "0", // Includes the 1.x default (-1).
+                },
+                "avg_age": "-",
+                "script": "None",
+                "labels": [],
+                "password": "",
+                "mbmissing": "0.00",
+                "direct_unpack": null,
                 "indexer": null,
                 "providers": null,
             })
         })
         .collect();
-    let longest = progress.values().filter_map(|p| p.eta).max();
+    let paused = state.queue.is_paused();
+    let limit = limit.unwrap_or(0);
+    let queue_status = if paused {
+        "Paused"
+    } else if importing {
+        "Downloading"
+    } else {
+        "Idle"
+    };
     Ok(json!({ "status": true, "error": null, "queue": {
-        "paused": state.queue.is_paused(),
+        "version": VERSION,
+        "status": queue_status,
+        "paused": paused,
+        "start": start,
+        "limit": limit,
+        "finish": start as u64 + limit as u64,
+        "noofslots_total": count,
+        "mb": mib(bytes),
+        "mbleft": mib(left),
+        "size": sab_size(bytes),
+        "sizeleft": sab_size(left),
+        "diskspace1": "0.00",
+        "diskspace2": "0.00",
+        "diskspacetotal1": "0.00",
+        "diskspacetotal2": "0.00",
+        "diskspace1_norm": "0 ",
+        "diskspace2_norm": "0 ",
+        "quota": "0 ",
+        "left_quota": "0 ",
+        "have_quota": false,
+        "paused_all": false,
+        "have_warnings": "0",
+        "cache_art": "0",
+        "cache_size": "0 B",
+        "finishaction": null,
         "slots": slots,
         "noofslots": total,
         "speedlimit": "0",
