@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, body, HttpError, type Schemas } from "./api/client";
 import i18n from "./i18n";
@@ -31,10 +31,16 @@ const merged = (doc: unknown, changes: unknown): unknown =>
 
 // Outside the components, because the cached settings outlive the page that sent the save. All saves share it.
 let unreadSince = 0;
+let pendingSaves = 0;
 const unreadListeners = new Set<() => void>();
 
 function setUnreadSince(at: number) {
   unreadSince = at;
+  for (const listener of unreadListeners) listener();
+}
+
+function countPendingSave(by: 1 | -1) {
+  pendingSaves += by;
   for (const listener of unreadListeners) listener();
 }
 
@@ -48,18 +54,32 @@ function subscribeUnread(listener: () => void) {
  * page never reverts what someone else saved meanwhile. A conflict reloads the settings.
  * Any other failure may follow a save that was stored, so it reads the settings again too.
  * `unreadSince` is when a save last failed without a read that tells what the server stored: until
- * the settings are read after it, nobody knows. While a save runs it is `Infinity`, since no read settles that.
+ * the settings are read after it, nobody knows. While any save runs it is `Infinity`, since no read settles that.
  */
 export function usePatchSettings() {
   const client = useQueryClient();
-  const since = useSyncExternalStore(subscribeUnread, () => unreadSince);
-  const show = (view: Schemas["SettingsView"], sent: string) => {
-    const cached = client.getQueryData<Schemas["SettingsView"]>(["settings"])?.revision;
-    client.setQueryData(["settings"], view);
-    // A read still on its way may be older than `view`, and one that landed since the send may be newer. Read again.
-    if (client.isFetching({ queryKey: ["settings"] }) || (cached !== sent && cached !== view.revision)) {
-      void client.invalidateQueries({ queryKey: ["settings"] });
-    }
+  const since = useSyncExternalStore(subscribeUnread, () => (pendingSaves > 0 ? Infinity : unreadSince));
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  /**
+   * Shows the answer to a request sent at `asked`, on top of the revision `sent`. It counts as read at `asked`, not
+   * now: an answer that arrives late does not tell how a save that failed in the meantime ended.
+   */
+  const show = (view: Schemas["SettingsView"], sent: string, asked: number) => {
+    const before = client.getQueryState<Schemas["SettingsView"]>(["settings"]);
+    const cached = before?.data?.revision;
+    const known = cached === view.revision;
+    client.setQueryData(["settings"], view, { updatedAt: known ? Math.max(asked, before?.dataUpdatedAt ?? 0) : asked });
+    // A read that landed since the send may be newer than `view`, so nobody knows until the next one.
+    const outdated = !known && cached !== sent;
+    if (outdated) setUnreadSince(Math.max(unreadSince, asked));
+    // A read still on its way may be older than `view`. Read again.
+    if (outdated || client.isFetching({ queryKey: ["settings"] })) void client.invalidateQueries({ queryKey: ["settings"] });
   };
   /** Reads again what the server derives from the settings, once they are known to have changed. */
   const refreshDependents = (changes: Partial<Settings>) => {
@@ -71,8 +91,11 @@ export function usePatchSettings() {
     }
   };
   const mutation = useMutation({
+    onMutate: () => {
+      countPendingSave(1);
+      return Date.now();
+    },
     mutationFn: async ({ revision, changes }: { revision: string; changes: Partial<Settings> }) => {
-      setUnreadSince(Infinity);
       try {
         return await body(api.PATCH("/api/v1/settings", { body: { revision, changes } }));
       } catch (error) {
@@ -81,6 +104,7 @@ export function usePatchSettings() {
         const before = client.getQueryData<Schemas["SettingsView"]>(["settings"]);
         // A read from before the failure must not land later and pass for one that saw how the save ended.
         await client.cancelQueries({ queryKey: ["settings"] });
+        const asked = Date.now();
         let fresh;
         try {
           // Limited, so a server that stopped answering does not hold back the save error.
@@ -99,9 +123,10 @@ export function usePatchSettings() {
         const stored =
           moved && before?.revision === revision && JSON.stringify(fresh?.settings) === JSON.stringify(merged(before.settings, changes));
         // A bucket test only counts on the revision the page has, so a bucket change always takes in the new one.
-        if (fresh && (conflict || refused || stored || (moved && changes.par2_bucket))) {
-          show(fresh, revision);
-          setUnreadSince(0);
+        // So does a save whose page is gone: no draft is left to protect, and on a moved revision the server can no
+        // longer store it.
+        if (fresh && (conflict || refused || stored || (moved && (changes.par2_bucket || !mounted.current)))) {
+          show(fresh, revision, asked);
         } else setUnreadSince(Date.now());
         // The save may be what moved the revision, even when a masked secret hides that.
         if (moved) refreshDependents(changes);
@@ -114,15 +139,15 @@ export function usePatchSettings() {
       // A bucket change commits after the settings are saved, so a failure may follow a save that went through.
       if (changes.par2_bucket) void client.invalidateQueries({ queryKey: ["par2"] });
     },
-    onSuccess: (view, { revision, changes }) => {
-      show(view, revision);
-      setUnreadSince(0);
+    onSuccess: (view, { revision, changes }, asked) => {
+      show(view, revision, asked);
       if (changes.par2_bucket) {
         void client.invalidateQueries({ queryKey: ["par2"] });
         void client.invalidateQueries({ queryKey: ["par2-jobs"] });
       }
       refreshDependents(changes);
     },
+    onSettled: () => countPendingSave(-1),
   });
   return { ...mutation, unreadSince: since };
 }

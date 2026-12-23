@@ -232,10 +232,11 @@ test("a maintenance job still waits after leaving the page until the settings ar
   await expect(waits).toBeHidden();
 });
 
-test("a maintenance job waits for a save that still runs after leaving the page", async ({ signedIn: page }) => {
-  const { saved, release } = await loseReplies(page, { reads: true });
+/** Saves 200 days, which the server stores, then leaves the page and comes back while the reply is still on its way. */
+async function returnDuringSave(page: Page, saved: Promise<unknown>) {
   await page.goto("/settings/maintenance");
   const days = page.getByLabel(msg("maintenance.unread.days"), { exact: true });
+  const waits = page.getByText(msg("maintenance.job.save_first_to_run"));
   await days.fill("200");
   await page.getByRole("button", { name: msg("settings.save.save") }).click();
   await saved;
@@ -244,8 +245,64 @@ test("a maintenance job waits for a save that still runs after leaving the page"
   await page.getByRole("alertdialog").getByRole("button", { name: msg("common.discard.confirm") }).click();
   expect(await backToSettings(page)).toBe(200);
   await expect(days).toHaveValue("200");
-  await expect(page.getByText(msg("maintenance.job.save_first_to_run"))).toBeVisible();
+  await expect(waits).toBeVisible();
+  return { days, waits };
+}
+
+test("a maintenance job waits for a save that still runs after leaving the page", async ({ signedIn: page }) => {
+  const { saved, release } = await loseReplies(page, { reads: true });
+  const { days, waits } = await returnDuringSave(page, saved);
+  // The read after the lost reply tells what the server stored, so nothing is left to wait for.
   release();
+  await expect(waits).toBeHidden();
+  await expect(days).toHaveValue("200");
+});
+
+test("a maintenance job waits for an earlier save after a later one is stored", async ({ signedIn: page }) => {
+  const { saved, release } = await loseReplies(page, { reads: true });
+  const { days, waits } = await returnDuringSave(page, saved);
+  // From here on, saves get their reply. The first one still waits for its own.
+  await page.route("/api/v1/settings", (route) => (route.request().method() === "PATCH" ? route.continue() : route.fallback()));
+  await days.fill("300");
+  await page.getByRole("button", { name: msg("settings.save.save") }).click();
+  await expect(page.getByText(msg("settings.save.done"))).toBeVisible();
+  await expect(waits).toBeVisible();
+
+  release();
+  await expect(waits).toBeHidden();
+  await expect(days).toHaveValue("300");
+});
+
+test("a late read for an earlier save does not settle a later one", async ({ signedIn: page }) => {
+  const { saved, release, error } = await loseReplies(page, { reads: true });
+  const { days, waits } = await returnDuringSave(page, saved);
+  // The read after the first lost reply sees the settings from before the second save, but arrives after it failed.
+  let answer!: () => void;
+  const held = new Promise<void>((resolve) => { answer = resolve; });
+  let asked!: () => void;
+  const reading = new Promise<void>((resolve) => { asked = resolve; });
+  let first = true;
+  await page.route("/api/v1/settings", async (route) => {
+    if (route.request().method() === "PATCH") return route.fallback();
+    if (!first) return route.fulfill({ status: 502, json: { error: "the read failed" } });
+    first = false;
+    const view = (await api(page).get("/api/v1/settings")).json<Schemas["SettingsView"]>();
+    asked();
+    await held;
+    return route.fulfill({ json: view });
+  });
+  release();
+  await reading;
+  await days.fill("300");
+  await page.getByRole("button", { name: msg("settings.save.save") }).click();
+  await expect(error).toBeVisible();
+
+  const late = page.waitForResponse((r) => r.url().endsWith("/api/v1/settings") && r.request().method() === "GET");
+  answer();
+  expect((await late).status()).toBe(200);
+  await page.getByRole("button", { name: msg("settings.save.discard") }).click();
+  await expect(days).toHaveValue("200");
+  await expect(waits).toBeVisible();
 });
 
 test("a stored save that loses its reply refreshes what depends on it", async ({ signedIn: page }) => {
