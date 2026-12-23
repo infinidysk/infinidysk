@@ -935,14 +935,44 @@ fn complete(parts: &[Part<'_>], head: usize, pool: &[usize]) -> Found {
         ],
         None => [pool, &[]],
     };
+    // The bytes in parts with each number or a higher one, and in those without a number.
+    // A chain that the parts after it cannot fill is given up at once; otherwise a single
+    // unnumbered volume in a long set would use up the budget.
+    let sum = |ps: &[usize]| {
+        ps.iter()
+            .map(|&i| parts[i].len())
+            .fold(0, u64::saturating_add)
+    };
+    let mut from: BTreeMap<u64, u64> = BTreeMap::new();
+    for (num, ps) in &by_num {
+        from.extend(num.map(|n| (n, sum(ps))));
+    }
+    let mut numbered = 0_u64;
+    for bytes in from.values_mut().rev() {
+        numbered = numbered.saturating_add(*bytes);
+        *bytes = numbered;
+    }
+    let loose = sum(get(None));
+    let fills = |next: &Chain, pos: u64, used: u64| {
+        let after = next.base.map_or(numbered, |base| {
+            let later = from
+                .range(base.saturating_add(pos).saturating_add(1)..)
+                .next();
+            later.map_or(0, |(_, &bytes)| bytes)
+        });
+        let left = after.saturating_add(loose.saturating_sub(used));
+        next.full()
+            .is_none_or(|full| next.len.saturating_add(left) >= full)
+    };
     let mut in_chain = vec![false; vols];
     in_chain[parts[head].vol] = true;
     let mut chain = vec![head];
-    // One frame per part of `chain`: the chain up to that part, and candidates tried.
-    let mut stack = vec![(Chain::new(&parts[head]), 0_usize)];
+    // One frame per part of `chain`: the chain up to that part, the bytes of its
+    // continuations without a number, and candidates tried.
+    let mut stack = vec![(Chain::new(&parts[head]), 0_u64, 0_usize)];
     let (mut found, mut budget) = (None, (parts.len() * 8).max(4_096));
-    while let Some((state, tried)) = stack.last_mut() {
-        let (state, pos) = (*state, chain.len() as u64);
+    while let Some((state, used, tried)) = stack.last_mut() {
+        let (state, used, pos) = (*state, *used, chain.len() as u64);
         let [numbered, unnumbered] = candidates(state.base, pos);
         let next = numbered.get(*tried);
         let next = next.or_else(|| unnumbered.get(*tried - numbered.len()));
@@ -961,6 +991,10 @@ fn complete(parts: &[Part<'_>], head: usize, pool: &[usize]) -> Found {
         else {
             continue;
         };
+        let used = used.saturating_add(p.num.map_or(p.len(), |_| 0));
+        if p.e.split_after && !fills(&next, pos, used) {
+            continue;
+        }
         if budget == 0 || !p.e.split_after && found.is_some() {
             return Found::Many;
         }
@@ -968,7 +1002,7 @@ fn complete(parts: &[Part<'_>], head: usize, pool: &[usize]) -> Found {
         if p.e.split_after {
             in_chain[p.vol] = true;
             chain.push(i);
-            stack.push((next, 0));
+            stack.push((next, used, 0));
         } else {
             found = Some([&chain[..], &[i]].concat());
         }

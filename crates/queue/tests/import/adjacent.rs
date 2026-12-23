@@ -346,6 +346,22 @@ async fn a_named_unnumbered_rar4_set_imports_or_waits_for_par2() {
     assert_eq!(db.par2_pending().await.unwrap(), 1);
 }
 
+// Only one place is free for the volume without a number, however long the set is.
+#[tokio::test]
+async fn one_unnumbered_volume_does_not_make_a_long_unnamed_set_ambiguous() {
+    let data = noisy_mkv(1031, 120_000);
+    for unnumbered in [0, 100] {
+        let mut volumes = rar4_set(SHARED, &data, 1_000, 0x30, false);
+        // The end-of-archive header holds the volume number.
+        let end = volumes[unnumbered].len() - 9;
+        volumes[unnumbered].truncate(end);
+        let files = listed(&volumes.iter().rev().collect::<Vec<_>>());
+        let (server, db, history) = import_posted(&files, 16_384).await;
+        assert_eq!(history.fail_message, None, "volume {unnumbered}");
+        check_reads(&vfs_on(&server, &db), SHARED, &data, 100_000).await;
+    }
+}
+
 #[tokio::test]
 async fn a_plain_rar_continuation_does_not_join_an_encrypted_member() {
     // The encrypted first two volumes, then a plain stored last volume with the name,
