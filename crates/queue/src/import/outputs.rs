@@ -1,7 +1,7 @@
 //! The final output list: blocked files and samples dropped, the kinds the Arr imports
 //! required, obfuscated names replaced.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use infinidysk_core::{media, name::fold};
 
@@ -125,8 +125,25 @@ pub(super) async fn name(outputs: Vec<Output>, release: &str, limit: usize) -> V
 }
 
 /// Names obfuscated videos, and files sharing their stem such as subtitles, after the
-/// nearest folder with a readable name, or the release.
+/// nearest folder with a readable name, or the release. Videos with an episode tag, and
+/// their sidecars, keep their names when their folder has videos of different episodes:
+/// one shared name would lose which is which.
 async fn deobfuscate(outputs: &mut [Output], release: &str) {
+    // Folders that differ only in case are published as one.
+    let folder = |dirs: &[String]| fold(&dirs.join("/"));
+    let mut episodes: HashMap<String, HashSet<Vec<u16>>> = HashMap::new();
+    for output in outputs.iter() {
+        tokio::task::consume_budget().await;
+        let (file, dirs) = output.path.split_last().expect("paths are never empty");
+        if names::is_video(file)
+            && let Some(episode) = names::episode(file)
+        {
+            episodes.entry(folder(dirs)).or_default().insert(episode);
+        }
+    }
+    episodes.retain(|_, found| found.len() > 1);
+    // Folded paths without extension of the videos that keep their names.
+    let mut kept: HashSet<String> = HashSet::new();
     let mut renames: Vec<(Vec<String>, String, String)> = Vec::new();
     for output in outputs.iter() {
         tokio::task::consume_budget().await;
@@ -134,7 +151,15 @@ async fn deobfuscate(outputs: &mut [Output], release: &str) {
         let Some((stem, _)) = file.rsplit_once('.') else {
             continue;
         };
-        if names::is_video(file) && names::is_obfuscated(stem) {
+        if !names::is_video(file) {
+            continue;
+        }
+        // Readable names too: a rename of another video's shorter stem could claim them.
+        if names::episode(file).is_some() && episodes.contains_key(&folder(dirs)) {
+            kept.insert(format!("{}/{}", folder(dirs), fold(stem)));
+            continue;
+        }
+        if names::is_obfuscated(stem) {
             let name = dirs
                 .iter()
                 .rev()
@@ -146,6 +171,14 @@ async fn deobfuscate(outputs: &mut [Output], release: &str) {
     for output in outputs {
         tokio::task::consume_budget().await;
         let (file, dirs) = output.path.split_last_mut().expect("paths are never empty");
+        let parent = folder(dirs);
+        // Another video's shorter stem, such as `S01`, must not claim the files of `S01.E01`.
+        if file
+            .match_indices('.')
+            .any(|(at, _)| kept.contains(&format!("{parent}/{}", fold(&file[..at]))))
+        {
+            continue;
+        }
         for (dir, prefix, name) in &renames {
             tokio::task::consume_budget().await;
             if dir == dirs && file.starts_with(prefix.as_str()) {

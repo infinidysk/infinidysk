@@ -1,5 +1,9 @@
 //! What a file name says about a file: archive volume, split part, or plain file.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 /// How a file takes part in an import.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
@@ -162,6 +166,20 @@ pub fn is_obfuscated(stem: &str) -> bool {
         || gaps >= 3
         || (upper + lower >= 4 && digits >= 4 && gaps >= 1)
         || titled)
+}
+
+/// The numbers of the episode tag a file name has as a word of its own: `S01E02` and `1x02`
+/// give 1 and 2, `S01E02-E03` gives 1, 2 and 3.
+pub fn episode(name: &str) -> Option<Vec<u16>> {
+    static TAG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)(?:^|[^\p{L}\p{N}])(s[0-9]{1,4}(?:[ ._-]{0,3}e[0-9]{1,4})+|[0-9]{1,2}x[0-9]{2,3})(?:v[0-9]+)?(?:$|[^\p{L}\p{N}])",
+        )
+        .expect("valid regex literal")
+    });
+    let tag = TAG.captures(name)?;
+    let numbers = tag[1].split(|c: char| !c.is_ascii_digit());
+    Some(numbers.filter_map(|n| n.parse().ok()).collect())
 }
 
 /// Bytes in a path component: 255 less room for ` (n)` and `.rclonelink`.

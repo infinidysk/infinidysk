@@ -1096,6 +1096,106 @@ async fn names_obfuscated_videos_after_their_folder_or_release() {
     assert_eq!(capped[0].path, ["Release.en.srt"]);
 }
 
+#[tokio::test]
+async fn keeps_different_episode_tags_in_one_folder() {
+    let cases: [(&[&str], &[&str]); 9] = [
+        // A pack keeps its tags; its untagged video is still renamed, with its sidecar.
+        (
+            &[
+                "S01E01.mkv",
+                "s01e02.mkv",
+                "s01e02.en.srt",
+                "a1b2c3.mkv",
+                "a1b2c3.s01e03.srt",
+            ],
+            &[
+                "S01E01.mkv",
+                "s01e02.mkv",
+                "s01e02.en.srt",
+                "Release.mkv",
+                "Release.s01e03.srt",
+            ],
+        ),
+        // A readable name counts as the other episode.
+        (
+            &["Some.Show.S01E01.mkv", "S01E02.mkv", "S01E02.srt"],
+            &["Some.Show.S01E01.mkv", "S01E02.mkv", "S01E02.srt"],
+        ),
+        (
+            &["Pack Folder/1x01.mkv", "Pack Folder/1x02.mkv"],
+            &["Pack Folder/1x01.mkv", "Pack Folder/1x02.mkv"],
+        ),
+        // Folders that differ only in case are published as one.
+        (
+            &["Pack Folder/S01E01.mkv", "pack folder/S01 - E02v10.mkv"],
+            &["Pack Folder/S01E01.mkv", "pack folder/S01 - E02v10.mkv"],
+        ),
+        // Another video's shorter stem does not claim a kept file.
+        (
+            &[
+                "S01.mkv",
+                "S01.E01.mkv",
+                "S01.e01.en.srt",
+                "S01.E02.mkv",
+                "S01.E02.en.srt",
+            ],
+            &[
+                "Release.mkv",
+                "S01.E01.mkv",
+                "S01.e01.en.srt",
+                "S01.E02.mkv",
+                "S01.E02.en.srt",
+            ],
+        ),
+        // Nor a readable one.
+        (
+            &[
+                "S01.mkv",
+                "S01.E01.Some.Title.mkv",
+                "S01.E02.Some.Other.Title.mkv",
+                "S01.E02.Some.Other.Title.en.srt",
+            ],
+            &[
+                "Release.mkv",
+                "S01.E01.Some.Title.mkv",
+                "S01.E02.Some.Other.Title.mkv",
+                "S01.E02.Some.Other.Title.en.srt",
+            ],
+        ),
+        // One episode takes the release name, also when it was posted twice.
+        (
+            &["S01E01.mkv", "S01E01.en.srt", "S1E1.mp4"],
+            &["Release.mkv", "Release.en.srt", "Release.mp4"],
+        ),
+        // Each folder is judged on its own.
+        (
+            &["Folder One/S01E01.mkv", "Folder Two/S01E02.mkv"],
+            &["Folder One/Folder One.mkv", "Folder Two/Folder Two.mkv"],
+        ),
+        // Tags inside random characters say nothing.
+        (
+            &["k3s01e01x9.mkv", "k3s01e02x9.mkv"],
+            &["Release.mkv", "Release (2).mkv"],
+        ),
+    ];
+    for (posted, expected) in cases {
+        let outputs = posted
+            .iter()
+            .map(|path| Output {
+                path: path.split('/').map(str::to_owned).collect(),
+                meta: FileMeta::Multipart(MultipartFile {
+                    parts: Vec::new(),
+                    crypt: None,
+                }),
+                origin: POSTED,
+            })
+            .collect();
+        let named = name(outputs, "Release", usize::MAX).await;
+        let paths: Vec<String> = named.iter().map(|o| o.path.join("/")).collect();
+        assert_eq!(paths, expected, "{posted:?}");
+    }
+}
+
 #[test]
 fn fails_full_discs_only_for_video_arrs() {
     let disc = [Output {
