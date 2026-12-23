@@ -1,5 +1,6 @@
-//! Encrypted archive headers that do not decode, from the first import to the retry. Each
-//! test runs the queue and the repair worker by hand, without a background polling loop.
+//! What a repair may claim and publish: encrypted archive headers that do not decode, from
+//! the first import to the retry, and sources that several checks or PAR2 sets describe.
+//! Each test runs the queue and the repair worker by hand, without a background polling loop.
 use std::fmt::Write as _;
 use std::io::SeekFrom;
 use std::sync::Arc;
@@ -15,8 +16,8 @@ use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use super::Fixture;
-use crate::repair::{Publisher, Repairs, install};
+use super::{Fixture, posted};
+use crate::repair::{Publisher, Repairs, api, install};
 
 struct Case {
     server: LoopbackServer,
@@ -134,6 +135,14 @@ impl Case {
         assert_eq!(db.par2_pending().await.unwrap(), 1);
         assert!(!self.queue.process_next().await, "the import waits");
 
+        let saved = self.attempt(owner, false).await;
+        assert_eq!(self.server.stat_commands(), 0);
+        saved
+    }
+
+    /// Has the worker attempt the one repair job that is due, which must be `owner`'s.
+    async fn attempt(&self, owner: Owner, verify: bool) -> Job {
+        let db = self.queue.db();
         let job = db.claim_par2(i64::MAX).await.unwrap().unwrap();
         let health = Arc::new(
             infinidysk_health::Health::new(
@@ -156,13 +165,12 @@ impl Case {
         )
         .await
         .unwrap();
-        let saved = db.par2_result(owner, false).await.unwrap().unwrap();
+        let saved = db.par2_result(owner, verify).await.unwrap().unwrap();
         assert_eq!(
             (saved.claim(), saved.generation, saved.attempts),
             (job.claim(), job.generation, 1)
         );
         assert_eq!(db.par2_pending().await.unwrap(), 0);
-        assert_eq!(self.server.stat_commands(), 0);
         saved
     }
 
@@ -372,4 +380,103 @@ async fn definitive_password_failures_request_no_repair() {
         assert!(message.contains(reason), "{name}: {message}");
         f.close().await;
     }
+}
+
+/// Its recovery volume, with the complete index, protects `posted(100_000)` and
+/// `posted(8192)`.
+const MEDIA: &[u8] = include_bytes!("../../../tests/fixtures/repair.vol0+3.par2");
+/// The same for the bytes of `binary`, which differ from `posted` only at the start.
+const BINARY: &[u8] = include_bytes!("../../../../par2/tests/fixtures/set.vol0+3.par2");
+
+fn binary(length: usize) -> Vec<u8> {
+    (0..length)
+        .map(|i| (i * 31 + i / 251).to_le_bytes()[0])
+        .collect()
+}
+
+#[tokio::test]
+async fn an_availability_check_does_not_claim_the_bytes_that_a_repair_then_fixes() {
+    let f = Fixture::new().await;
+    let original = posted(100_000);
+    // Outside the first, middle and last articles, whose bodies the check reads.
+    let damaged = damaged(&original, 5 * 4096);
+    let media = post("a", "source.mkv", &damaged, 4096);
+    let changed = media[5].message_id.clone();
+    let files = [
+        ("source.mkv", media),
+        ("other.bin", post("b", "other.bin", &posted(8192), 4096)),
+        (
+            "proof.par2",
+            post("proof", "proof.par2", MEDIA, MEDIA.len()),
+        ),
+    ];
+    let case = Case::new(&f, &files, None, true).await;
+    let history = case.finish(&[]).await;
+    let failure = history.fail_message;
+    assert_eq!(history.status, JobStatus::Completed, "{failure:?}");
+    let children = f.db.children(history.download_dir.unwrap()).await.unwrap();
+    let item = children
+        .iter()
+        .find(|c| c.size == Some(100_000))
+        .unwrap()
+        .id;
+    let request = async |verify| {
+        let vfs = &case.publisher.vfs;
+        let accepted = api::enqueue(&case.repairs, vfs, item.0, verify).await;
+        assert!(matches!(accepted, Ok(axum::http::StatusCode::ACCEPTED)));
+        case.attempt(Owner::Item(item), verify).await
+    };
+
+    let check = request(true).await;
+    assert_eq!(check.state, 2, "{}", check.reason);
+    assert_eq!((check.checked_articles, check.total_articles), (25, 25));
+    assert_eq!(check.verified_bytes, 0);
+    let reason = &check.reason;
+    assert!(
+        reason.contains("full byte integrity was not checked"),
+        "{reason}"
+    );
+    assert!(!case.server.body_counts().contains_key(&changed));
+    assert_eq!(f.db.repair_files(None).await.unwrap(), []);
+
+    let repair = request(false).await;
+    assert_eq!(repair.state, 3, "{}", repair.reason);
+    assert_eq!(repair.verified_bytes, 108_192);
+    assert_eq!(f.db.repair_files(None).await.unwrap().len(), 1);
+    case.check_patch(&changed, &original, 5 * 4096, 4096).await;
+    f.close().await;
+}
+
+#[tokio::test]
+async fn sets_that_rebuild_one_article_differently_publish_nothing() {
+    let f = Fixture::new().await;
+    // The first article matches neither set, and each would restore its own bytes there.
+    let source = post("a", "a.bin", &damaged(&binary(100_000), 4), 4096);
+    let changed = source[0].message_id.clone();
+    let files = [
+        ("a.bin", source),
+        ("b.bin", post("b", "b.bin", &binary(8192), 4096)),
+        ("one.par2", post("one", "one.par2", BINARY, BINARY.len())),
+        ("two.par2", post("two", "two.par2", MEDIA, MEDIA.len())),
+    ];
+    let case = Case::new(&f, &files, None, true).await;
+    let owner = Owner::Queue(case.id);
+    f.db.request_par2(owner, false, 0).await.unwrap().unwrap();
+    let saved = case.attempt(owner, false).await;
+    assert_eq!(saved.state, 5, "{}", saved.reason);
+    let reason = &saved.reason;
+    assert!(
+        reason.contains("sets disagree on reconstructed article bytes"),
+        "{reason}"
+    );
+    assert_eq!((saved.verified_bytes, saved.stored_bytes), (0, 0));
+    assert_eq!(f.db.repair_files(None).await.unwrap(), []);
+    assert!(
+        case.client
+            .repaired(&changed, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    f.close().await;
 }
