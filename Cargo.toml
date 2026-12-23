@@ -37,7 +37,7 @@ infinidysk-fuse = { version = "0.14.0", features = ["tokio-runtime", "unprivileg
 ipnet = "2.12.2"
 jiff = { version = "1.0.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-always"] }
 loom = "0.7.3"
-lzma-rust2 = { version = "0.26.0", default-features = false, features = ["std"] }
+lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std"] }
 md-5 = "0.11.0"
 minisign-verify = "0.3.0"
 nix = { version = "0.32.0", default-features = false, features = ["mount", "user"] }
