@@ -47,6 +47,15 @@ export function usePatchSettings() {
       void client.invalidateQueries({ queryKey: ["settings"] });
     }
   };
+  /** Reads again what the server derives from the settings, once they are known to have changed. */
+  const refreshDependents = (changes: Partial<Settings>) => {
+    void client.invalidateQueries({ queryKey: ["auth"] });
+    // Turning the version check off or on changes the offer the sidebar and System show.
+    if (changes.update) {
+      void client.invalidateQueries({ queryKey: ["status"] });
+      void client.invalidateQueries({ queryKey: ["update"] });
+    }
+  };
   const mutation = useMutation({
     mutationFn: async ({ revision, changes }: { revision: string; changes: Partial<Settings> }) => {
       try {
@@ -79,6 +88,8 @@ export function usePatchSettings() {
           show(fresh, revision);
           setUnreadSince(0);
         } else setUnreadSince(Date.now());
+        // The save may be what moved the revision, even when a masked secret hides that.
+        if (moved) refreshDependents(changes);
         if (!conflict || refused) throw error;
         // Reloaded before the user is asked to retry, so the retry carries the new revision.
         throw new StaleSettings(409, fresh ? i18n.t("settings.conflict.reloaded") : i18n.t("settings.conflict.reload_failed"));
@@ -95,12 +106,7 @@ export function usePatchSettings() {
         void client.invalidateQueries({ queryKey: ["par2"] });
         void client.invalidateQueries({ queryKey: ["par2-jobs"] });
       }
-      void client.invalidateQueries({ queryKey: ["auth"] });
-      // Turning the version check off or on changes the offer the sidebar and System show.
-      if (changes.update) {
-        void client.invalidateQueries({ queryKey: ["status"] });
-        void client.invalidateQueries({ queryKey: ["update"] });
-      }
+      refreshDependents(changes);
     },
   });
   return { ...mutation, unreadSince };

@@ -189,6 +189,17 @@ test("a maintenance job waits after Discard until the settings are read", async 
   await expect(waits).toBeHidden();
 });
 
+test("a stored save that loses its reply refreshes what depends on it", async ({ signedIn: page }) => {
+  const { release, error } = await loseReplies(page, { reads: true });
+  release();
+  await page.goto("/settings/webdav");
+  await webdavUser(page).fill("first");
+  const auth = page.waitForResponse((r) => r.url().endsWith("/api/v1/auth"));
+  await page.getByRole("button", { name: msg("settings.save.save") }).click();
+  await expect(error).toBeVisible();
+  await auth;
+});
+
 test("a save that loses its reply does not hide what someone else changed after it", async ({ signedIn: page }) => {
   const { saved, release, error } = await loseReplies(page, { reads: true });
   await page.goto("/settings/webdav");
