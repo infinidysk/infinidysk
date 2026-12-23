@@ -5034,6 +5034,55 @@ async fn a_damaged_repair_behind_a_wrong_provider_copy_is_retried() {
     ));
 }
 
+#[tokio::test]
+async fn an_omitted_first_article_uses_the_set_its_repair_names() {
+    use infinidysk_queue::import::Imported;
+
+    let mut bytes = data(100_000);
+    bytes[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
+    let posted = post("b", "abc123", &bytes, 20_000);
+    let blocks: Vec<_> = bytes.chunks(4_000).map(<[u8]>::to_vec).collect();
+    // Both sets protect the file. The second one also lists another file.
+    let first = build_set(&[("b.mkv", blocks.clone())], 1, &[]);
+    let notes = vec![vec![7; 4_000]];
+    let second = build_set(&[("b.mkv", blocks), ("notes.txt", notes)], 1, &[]);
+    assert_ne!(first.id, second.id);
+    let file = infinidysk_par2::read(&first.index).files[0].id;
+    let indexes = [
+        post("p", "first.par2", &first.index, 20_000),
+        post("q", "second.par2", &second.index, 20_000),
+    ];
+    let nzb = document(&[
+        ("abc123", &posted[1..]),
+        ("first.par2", &indexes[0]),
+        ("second.par2", &indexes[1]),
+    ]);
+    let served = [&posted[1..], &indexes[0], &indexes[1]].concat();
+    let server = LoopbackServer::start(served).await.unwrap();
+    for set in [first.id, second.id] {
+        let key = infinidysk_core::repair::Omitted {
+            nzb: infinidysk_core::BlobId::new(),
+            generation: 0,
+            set,
+            file,
+            file_length: 100_000,
+            range: infinidysk_core::ByteRange {
+                start: 0,
+                end: 20_000,
+            },
+        };
+        let result = retry_import(&server, &nzb, key, &bytes[..20_000], None).await;
+        let Ok(Imported::Files { outputs, .. }) = result else {
+            panic!("the repair names the set that proves the file");
+        };
+        assert_eq!(outputs.len(), 1);
+        let infinidysk_core::FileMeta::Nzb(file) = &outputs[0].meta else {
+            panic!("plain file")
+        };
+        assert_eq!(file.proof.as_ref().unwrap().set_id, Some(set));
+    }
+}
+
 #[path = "support/sevenzip.rs"]
 mod archive_fixture;
 

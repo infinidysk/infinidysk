@@ -531,10 +531,10 @@ pub(super) async fn recovered(
     // Equal-sized volumes can have distinct prefixes. A short patch still
     // needs a unique length until the posted bytes complete the prefix.
     let hash = (prefix.len() >= HEAD).then(|| infinidysk_par2::hash_16k(prefix));
-    let mut candidates = par2
-        .files
-        .iter()
-        .filter(|(_, _, f)| f.length == length && hash.is_none_or(|h| h == f.hash_16k));
+    // Several sets can protect this one file. The repair names the set that proves it.
+    let mut candidates = par2.files.iter().filter(|(set, _, f)| {
+        *set == Some(start.set) && f.length == length && hash.is_none_or(|h| h == f.hash_16k)
+    });
     let (Some((Some(set), size, file)), None) = (candidates.next(), candidates.next()) else {
         return Err(refuse(lacks(name)));
     };
