@@ -504,7 +504,7 @@ fn joined(parts: &[Part<'_>]) -> Result<Vec<Vec<usize>>, Error> {
         }
         // A part of the same name joins whatever sizes the headers give; the member
         // fails once whole if any two disagree.
-        let step = |m: &Started<'_>, sized| {
+        let step = |m: &Started<'_>, p: &Part<'_>, sized| {
             let last = &parts[*m.chain.last()?];
             let pos = m.chain.len() as u64;
             (m.open && last.vol != p.vol && !skips(last, p))
@@ -515,23 +515,33 @@ fn joined(parts: &[Part<'_>]) -> Result<Vec<Vec<usize>>, Error> {
             .iter()
             .rposition(|m| m.open && m.head.name() == p.name());
         let join = if let Some(j) = own {
-            step(&members[j], false).map(|state| (j, state))
+            step(&members[j], p, false).map(|state| (j, state))
         } else if starts.contains(p.name()) {
             None
         } else {
-            let sized = members.iter().enumerate().filter(|(_, m)| m.sized);
-            let fits: Vec<_> = sized
-                .filter_map(|(j, m)| Some((j, step(m, true)?)))
-                .collect();
+            // When the volume after an open member continues nothing, the file names are
+            // wrong and do not keep the part from that member. Blocked members that
+            // compete only for blocked or sidecar parts concern no output.
+            let free = Part { place: None, ..*p };
+            let sized = || members.iter().enumerate().filter(|(_, m)| m.sized);
+            let astray = |m: &Started<'_>| {
+                let next = m.state.place.and_then(|n| n.checked_add(1));
+                uncut(parts, next, |e| e.split_before) && step(m, &free, true).is_some()
+            };
+            let rivals = sized().filter(|(_, m)| astray(m) || step(m, p, true).is_some());
+            let rivals: Vec<_> = rivals.map(|(_, m)| &m.head).collect();
+            let lost = |q: &Part<'_>| (q.blocked, optional(q.name()));
+            if rivals.len() > 1 && (rivals.iter().any(|h| !h.blocked) || lost(p) == (false, false))
+            {
+                let first = rivals.into_iter().chain([p]).min_by_key(|q| lost(q));
+                return Err(ambiguous(first.unwrap_or(p).name()));
+            }
+            let fit = sized().find_map(|(j, m)| Some((j, step(m, p, true)?)));
             // Blocked members and sidecars whose headers disagree are left out anyway.
             let open = members
                 .iter()
                 .filter(|m| m.open && !m.head.blocked && (m.sized || !optional(m.head.name())));
-            match fits[..] {
-                [fit] if open.count() <= 1 => Some(fit),
-                [(j, _), _, ..] => return Err(ambiguous(members[j].head.name())),
-                _ => None,
-            }
+            fit.filter(|_| open.count() <= 1)
         };
         let Some((j, state)) = join else {
             headless.push(i);
@@ -586,6 +596,26 @@ fn part_place(name: &str) -> Option<u64> {
         .all(|b| b.is_ascii_digit())
         .then(|| n.parse().ok())??;
     Some(u64::from(n) | 1 << 32)
+}
+
+/// Whether the volume with this file number has split parts but none that is `cut`, for
+/// parts in file order.
+fn uncut(parts: &[Part<'_>], place: Option<u64>, cut: fn(&rar::Entry) -> bool) -> bool {
+    let from = parts.partition_point(|p| p.place < place);
+    let there = || parts[from..].iter().take_while(|p| p.place == place);
+    place.is_some() && there().next().is_some() && !there().any(|p| cut(p.e))
+}
+
+/// Whether the file names are wrong about a middle part: they put it in the first volume,
+/// or next to a volume that has split parts but none to join it with.
+fn misplaced(parts: &[Part<'_>], p: &Part<'_>) -> bool {
+    let Some(place) = p.place else { return false };
+    let before = place.checked_sub(1);
+    // `.part00` or, if there is none, `.part01`; `.rar` in the other scheme.
+    let first = place & u64::from(u32::MAX) <= place >> 32;
+    first && !parts.iter().any(|q| q.place == before)
+        || uncut(parts, before, |e| e.split_after)
+        || uncut(parts, place.checked_add(1), |e| e.split_before)
 }
 
 /// Whether the file names do not show that `p` is in the file after `q`, and a header
@@ -772,25 +802,33 @@ fn unrivalled(
     // Whether one of `rivals` could be part `pos` of `chain` for some `pos`.
     let contested = |chain: &[usize], rivals: &[usize]| {
         let mut state = Chain::new(&parts[chain[0]]);
+        let whole = (1..).zip(&chain[1..]).fold(state, |state, (pos, &i)| {
+            state.step(pos, &parts[i], false).unwrap_or(state)
+        });
         (1..chain.len()).any(|pos| {
-            // A rival middle must follow the previous part as surely as a join; the file
-            // names do not place a rival last part.
+            // A rival middle must follow the previous part as surely as a join. The file
+            // names do not place a rival last part, nor a middle that they misplace and
+            // that could replace the one in the chain.
+            let held = &parts[chain[pos]];
             let fits = |&r: &usize| {
-                let free = Part {
-                    place: None,
-                    ..parts[r]
+                let (q, prev) = (&parts[r], &parts[chain[pos - 1]]);
+                let step = |q| state.step(pos as u64, q, true);
+                let swaps = |next: Chain| {
+                    held.e.split_after
+                        && held.len() == q.len()
+                        && next.base.zip(whole.base).is_none_or(|(a, b)| a == b)
+                        && next.full().is_none_or(|full| full == whole.len)
+                        && misplaced(parts, q)
                 };
-                let q = if free.e.split_after { &parts[r] } else { &free };
                 (named || q.name() == parts[chain[0]].name())
-                    && state.step(pos as u64, q, true).is_some()
-                    && !(q.e.split_after && skips(&parts[chain[pos - 1]], q))
+                    && step(&Part { place: None, ..*q }).is_some_and(|next| {
+                        !q.e.split_after || step(q).is_some() && !skips(prev, q) || swaps(next)
+                    })
                     && !chain.contains(&r)
                     && chain[..pos].iter().all(|&j| parts[j].vol != q.vol)
             };
             let found = rivals.iter().any(fits);
-            state = state
-                .step(pos as u64, &parts[chain[pos]], false)
-                .unwrap_or(state);
+            state = state.step(pos as u64, held, false).unwrap_or(state);
             found
         })
     };

@@ -515,6 +515,120 @@ async fn a_renamed_video_closer_imports_beside_a_sidecar_that_is_left_out() {
     }
 }
 
+// File names alone must not choose between two members a renamed part completes, or
+// between two parts that fill one gap. Each volume is `(number, name, total, bytes, split
+// before, split after)`; without a number, only its file name places it.
+#[tokio::test]
+async fn file_names_alone_do_not_settle_a_renamed_part() {
+    type Volume<'a> = (Option<u16>, &'a str, usize, &'a [u8], bool, bool);
+    let video = noisy_mkv(85, 40_000);
+    let (head, tail) = video.split_at(20_000);
+    let (first, second) = head.split_at(10_000);
+    let side = noisy_mkv(86, 20_000);
+    let start = |name, total| (None, name, total, &side[..], false, true);
+    let clip = (None, "clip.mkv", 40_000, head, false, true);
+    let end = |name| (None, name, 40_000, tail, true, false);
+    let healthy = [
+        (Some(7), "whole.mkv", 40_000, head, false, true),
+        (Some(8), "whole.mkv", 40_000, tail, true, false),
+    ];
+    let middle = |data| (None, "new.bin", 40_000, data, true, true);
+    let gap = |spare| {
+        vec![
+            (Some(0), "clip.mkv", 40_000, first, false, true),
+            middle(second),
+            (Some(2), "new.bin", 40_000, tail, true, false),
+            middle(spare),
+        ]
+    };
+    let cases: [(Vec<Volume<'_>>, Option<&str>); 9] = [
+        // A blocked or a required start before the video fits the renamed end too.
+        (
+            vec![start("a.nfo", 40_000), clip, end("new.mkv")],
+            Some("clip.mkv"),
+        ),
+        (
+            vec![start("a.mkv", 40_000), clip, end("new.mkv")],
+            Some("a.mkv"),
+        ),
+        // Two blocked starts must not hide a video's end.
+        (
+            [
+                &[
+                    start("a.nfo", 40_000),
+                    start("b.nfo", 40_000),
+                    end("clip.mkv"),
+                ],
+                &healthy[..],
+            ]
+            .concat(),
+            Some("clip.mkv"),
+        ),
+        (gap(&side[..10_000]), Some("clip.mkv")),
+        // Nothing comes before the first volume, so the names are wrong about its part.
+        (
+            vec![
+                middle(&side[..10_000]),
+                (Some(0), "clip.mkv", 40_000, first, false, true),
+                middle(second),
+                (Some(2), "new.bin", 40_000, tail, true, false),
+            ],
+            Some("clip.mkv"),
+        ),
+        // Another size, length or number rules the other start or part out, and a doubt
+        // between blocked members only does not concern the video.
+        (vec![start("a.nfo", 40_001), clip, end("new.mkv")], None),
+        (gap(&side[..9_000]), None),
+        (
+            vec![
+                (None, "clip.mkv", 40_000, first, false, true),
+                (Some(1), "clip.mkv", 40_000, second, true, true),
+                (Some(2), "clip.mkv", 40_000, tail, true, false),
+                (Some(4), "new.bin", 40_000, &side[..10_000], true, true),
+            ],
+            None,
+        ),
+        (
+            [
+                &[start("a.nfo", 40_000), start("b.nfo", 40_000), end("c.nfo")],
+                &healthy[..],
+            ]
+            .concat(),
+            None,
+        ),
+    ];
+    for (case, (volumes, doubtful)) in cases.into_iter().enumerate() {
+        let files: Vec<_> = volumes
+            .iter()
+            .enumerate()
+            .map(|(i, &(number, name, total, data, before, after))| {
+                let part = rar4_part(name, total, data, before, after);
+                let mut volume = rar4_volume(number.unwrap_or(0), !after, &[part]);
+                if number.is_none() {
+                    // The end-of-archive header holds the volume number.
+                    volume.truncate(volume.len() - 9);
+                }
+                (format!("s.part{:02}.rar", i + 1), volume)
+            })
+            .collect();
+        let (xml, articles) = post_files(&files, 16_384);
+        let (server, queue) = setup(articles).await;
+        queue.enable_par2();
+        let db = queue.db();
+        let history = run(&queue, db, &xml).await;
+        assert_eq!(db.par2_pending().await.unwrap(), 0, "case {case}");
+        let message =
+            doubtful.map(|name| format!("{name}: RAR continuation is ambiguous across volumes"));
+        assert_eq!(history.fail_message, message, "case {case}");
+        if message.is_some() {
+            assert_eq!(db.children(ItemId::CONTENT).await.unwrap().len(), 0);
+        } else {
+            assert_eq!(published(db).await, [("job.mkv".to_owned(), 40_000)]);
+            check_reads(&vfs_on(&server, db), "job.mkv", &video, 20_000).await;
+        }
+    }
+}
+
 // The sidecar after the video misses a middle volume, or every volume after its first.
 #[tokio::test]
 async fn a_sidecar_with_a_gap_or_no_closer_leaves_the_video_to_import() {
