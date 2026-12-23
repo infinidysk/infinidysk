@@ -20,7 +20,7 @@ import { type Page, expect } from "@playwright/test";
 import type { components } from "../src/api/schema";
 import { api, confined } from "./guard";
 import { msg } from "./messages";
-import { type Admin, type Server, startServer } from "./stack";
+import { type Admin, type Build, type Server, startServer } from "./stack";
 
 // `admin` is also the name the server gives the account when none is set. The setup spec types another name.
 export const ADMIN: Admin = { username: "admin", password: "placeholder-e2e-admin" };
@@ -35,6 +35,8 @@ const QUARANTINE_DAYS = 14;
 interface Fixtures {
   /** `false` starts a fresh install, which asks for the admin account. */
   account: boolean;
+  /** Which server binary runs. Only the release smoke test changes it. */
+  build: Build;
   /** This test's own server, on an empty config folder inside the test's output folder. */
   server: Server;
   /** The page, in a browser context that is signed in as `ADMIN`. */
@@ -44,6 +46,7 @@ interface Fixtures {
 
 export const test = confined.extend<Fixtures>({
   account: [true, { option: true }],
+  build: ["debug", { option: true }],
 
   // A flaky test is fixed or put in quarantine, never retried until green. A quarantined test
   // carries two annotations: `issue` with the link and `quarantine-until` with the end date.
@@ -67,12 +70,14 @@ export const test = confined.extend<Fixtures>({
   ],
 
   server: [
-    async ({ account }, use, testInfo) => {
+    async ({ account, build }, use, testInfo) => {
+      // The suite tests the debug build. A spec of the suite cannot switch itself to the release build.
+      if (build !== "debug" && testInfo.project.name !== "release") throw new Error(`only the project "release" may run the build "${build}"`);
       const dir = testInfo.outputPath("server");
       const attachLog = () => testInfo.attach("server.log", { path: `${dir}/server.log`, contentType: "text/plain" });
       let server: Server;
       try {
-        server = await startServer(dir, { admin: account ? ADMIN : undefined });
+        server = await startServer(dir, { admin: account ? ADMIN : undefined, build });
       } catch (error) {
         await attachLog().catch(() => {});
         throw error;

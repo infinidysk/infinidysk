@@ -462,6 +462,26 @@ jobs:
             exit 1
           fi
           echo "linux-x64: no test hook in the binary"
+      # Last, and only when the real UI was built: the binary must serve the UI it embeds.
+      - name: Install the browser for the smoke test
+        if: github.event_name == 'push' || needs.changes.outputs.ui == 'true'
+        run: npx playwright install --with-deps --only-shell chromium
+        working-directory: ui
+      - name: Smoke-test the embedded UI
+        if: github.event_name == 'push' || needs.changes.outputs.ui == 'true'
+        run: |
+          set -euo pipefail
+          # Take the build output away: the page must come from the binary itself.
+          mv dist "$RUNNER_TEMP/ui-dist"
+          npx playwright test -c playwright.release.config.ts
+        working-directory: ui
+      - name: Upload the smoke test report
+        if: failure() && (github.event_name == 'push' || needs.changes.outputs.ui == 'true')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-smoke-report
+          path: ui/playwright-report
+          retention-days: 7
 
   docker:
     needs: changes

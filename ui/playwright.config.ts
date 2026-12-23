@@ -41,14 +41,14 @@ export default defineConfig({
     {
       name: "desktop",
       use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 } },
-      testIgnore: /pages\.spec\.ts$/,
+      testIgnore: /(pages|release-smoke)\.spec\.ts$/,
     },
     {
       name: "mobile",
       // DESIGN.md › Responsive Behavior: every page works at 360px wide.
       use: { ...devices["Pixel 7"], viewport: { width: 360, height: 800 } },
       // The proof of the guard does not depend on the viewport.
-      testIgnore: /(guard|pages)\.spec\.ts$/,
+      testIgnore: /(guard|pages|release-smoke)\.spec\.ts$/,
     },
     {
       // The regression pages in `tests/*.html`, served by a Vite dev server. They need no server binary

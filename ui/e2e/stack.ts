@@ -2,14 +2,24 @@
 // folder. Nothing here reaches a Usenet provider or a folder outside `dir`.
 
 import { type ChildProcess, spawn } from "node:child_process";
-import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { copyFileSync, createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { finished } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 
 const repo = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
-/** `cargo build --bin infinidysk` puts the server here. The path is fixed: no variable names another binary. */
-const BIN = join(repo, "target/debug/infinidysk");
+/**
+ * Which server runs. Both paths are fixed: no variable names another binary.
+ *  - `debug`: what `cargo build --bin infinidysk` makes. It reads `ui/dist` from disk. The suite runs this one.
+ *  - `release-copy`: a copy of what `cargo build --profile ci-release -p infinidysk` makes, which embeds the
+ *    UI. Only the copy runs, inside the test's folder, so whatever a release build does beside its own file
+ *    happens there. The release smoke test is its one user.
+ */
+export type Build = "debug" | "release-copy";
+const DEBUG_BIN = join(repo, "target/debug/infinidysk");
+const RELEASE_BIN = join(repo, "target/ci-release/infinidysk");
+/** Where the UI build goes. */
+export const UI_DIST = join(repo, "ui/dist");
 /** Both are shorter than the `server` fixture's own limit, so this file reports the failure and cleans up. */
 const READY_MS = 30_000;
 const STOP_MS = 10_000;
@@ -31,6 +41,7 @@ export interface Server {
 export interface Options {
   /** The admin account the server creates at startup. Without it the install is fresh and asks for one. */
   admin?: Admin;
+  build?: Build;
 }
 
 const exited = (child: ChildProcess) => child.exitCode !== null || child.signalCode !== null;
@@ -82,7 +93,7 @@ let uiChecked = false;
 /** A debug binary reads `ui/dist` from disk. Fails when that build is missing or older than the UI source. */
 function checkUiBuild(): void {
   if (uiChecked) return;
-  const index = join(repo, "ui/dist/index.html");
+  const index = join(UI_DIST, "index.html");
   // Without a build, `cargo build` puts a page there that says so. That page loads no script.
   if (!existsSync(index) || !readFileSync(index, "utf8").includes('src="')) throw new Error('no UI build in ui/dist; run "npm run build" in ui/');
   const sources = ["src", "public"]
@@ -139,11 +150,24 @@ function stop(child: ChildProcess): Promise<string | null> {
   });
 }
 
+/** The binary to run for `build`, after the checks that belong to it. */
+function binary(dir: string, build: Build): string {
+  if (build === "debug") {
+    if (!existsSync(DEBUG_BIN)) throw new Error(`no server binary at ${DEBUG_BIN}; run "cargo build --bin infinidysk"`);
+    checkUiBuild();
+    return DEBUG_BIN;
+  }
+  if (!existsSync(RELEASE_BIN)) throw new Error(`no server binary at ${RELEASE_BIN}; run "cargo build --profile ci-release -p infinidysk"`);
+  const copy = join(dir, "bin/infinidysk");
+  mkdirSync(join(dir, "bin"));
+  copyFileSync(RELEASE_BIN, copy);
+  return copy;
+}
+
 /** Starts the server on `dir`, which must be a folder only this test uses. */
 export async function startServer(dir: string, options: Options = {}): Promise<Server> {
-  if (!existsSync(BIN)) throw new Error(`no server binary at ${BIN}; run "cargo build --bin infinidysk"`);
-  checkUiBuild();
   mkdirSync(join(dir, "tmp"), { recursive: true });
+  const bin = binary(dir, options.build ?? "debug");
   const logPath = join(dir, "server.log");
   const out = createWriteStream(logPath);
   // A log that cannot be written fails the start or the stop of this test; it never ends the worker.
@@ -156,7 +180,7 @@ export async function startServer(dir: string, options: Options = {}): Promise<S
     out.once("error", fail);
   });
   let printed = "";
-  const child = spawn(BIN, [], { cwd: dir, env: environment(dir, options.admin), stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(bin, [], { cwd: dir, env: environment(dir, options.admin), stdio: ["ignore", "pipe", "pipe"] });
   running.add(child);
   child.once("exit", () => running.delete(child));
   // `close` comes after the child is gone and its output is read to the end, so the log is whole.
