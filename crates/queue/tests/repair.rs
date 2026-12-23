@@ -413,6 +413,41 @@ async fn reconstruction_replaces_crc_valid_corruption_beside_a_missing_article()
     }
 }
 
+/// Import accepts an article without `size=`, but repair cannot place one: PAR2 rebuilds it.
+#[tokio::test]
+async fn an_article_without_a_posted_size_is_rebuilt() {
+    let original = data(100_000);
+    let mut a = post("sizeless-a", "a.bin", &original, 1024);
+    let b = post("sizeless-b", "b.bin", &data(8192), 3000);
+    replace_wire(&mut a[1], b" size=100000 name=", b" name=");
+    let rebuilt = a[1].message_id.clone();
+    let nzb = Arc::new(document(&[("one", &a), ("two", &b)]));
+    let server = LoopbackServer::start(a.into_iter().chain(b))
+        .await
+        .expect("loopback server");
+    let result = infinidysk_queue::repair::execute(
+        &client(&server),
+        nzb,
+        Arc::new(metadata()),
+        infinidysk_par2::read(INDEX).set_id.expect("set ID"),
+        Limits {
+            requests: 1000,
+            ..limits()
+        },
+        false,
+        infinidysk_queue::repair::Context::default(),
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("one damaged article is reconstructed");
+    let (_, bytes) = result
+        .patches
+        .iter()
+        .find(|(patch, _)| patch.source.message_id.as_deref() == Some(rebuilt.as_str()))
+        .expect("the article without a size is published");
+    assert_eq!(bytes, &original[1024..2048]);
+}
+
 #[tokio::test]
 async fn recovery_rows_read_during_discovery_repair_after_the_volume_disappears() {
     let original = data(100_000);
@@ -911,42 +946,17 @@ async fn discovery_keeps_reading_metadata_after_a_recovery_packet() {
 
 #[tokio::test]
 async fn verification_can_use_whole_file_hashes_without_slice_packets() {
-    for (sizeless, corrupt) in [(false, false), (true, false), (true, true)] {
-        verify_without_slice_packets(sizeless, corrupt).await;
-    }
-}
-
-/// `sizeless`: the 8192-byte source posts no `size=`, so only its complete bytes identify it.
-/// `corrupt`: its whole-file hash in the index is wrong, though its 16 KiB hash still matches.
-async fn verify_without_slice_packets(sizeless: bool, corrupt: bool) {
     let a = post("a", "obfuscated", &data(100_000), 7000);
-    let mut b = post("b", "obfuscated", &data(8192), 3000);
-    if sizeless {
-        for article in &mut b {
-            replace_wire(article, b" size=8192 name=", b" name=");
-        }
-    }
+    let b = post("b", "obfuscated", &data(8192), 3000);
     let nzb = document(&[("one", &a), ("two", &b)]);
     let expected_reads = a.len() + b.len();
-    let server = LoopbackServer::start(a.into_iter().chain(b))
-        .await
-        .expect("loopback server");
+    let server = LoopbackServer::start(a.into_iter().chain(b)).await.unwrap();
     let mut reader = Reader::default();
     let mut packets = INDEX;
     while !packets.is_empty() {
-        let len = u64::from_le_bytes(packets[8..16].try_into().expect("8-byte length field"));
-        let len = usize::try_from(len).expect("packet length fits in usize");
-        let mut packet = packets[..len].to_vec();
-        if corrupt
-            && &packet[48..64] == b"PAR 2.0\0FileDesc"
-            && packet[112..120] == 8192u64.to_le_bytes()
-        {
-            packet[80] ^= 1;
-            let hash = infinidysk_par2::hash_16k(&packet[32..]);
-            packet[16..32].copy_from_slice(&hash);
-        }
-        if &packet[48..64] != b"PAR 2.0\0IFSC\0\0\0\0" {
-            reader.push(&packet);
+        let len = usize::try_from(u64::from_le_bytes(packets[8..16].try_into().unwrap())).unwrap();
+        if &packets[48..64] != b"PAR 2.0\0IFSC\0\0\0\0" {
+            reader.push(&packets[..len]);
         }
         packets = &packets[len..];
     }
@@ -961,12 +971,8 @@ async fn verify_without_slice_packets(sizeless: bool, corrupt: bool) {
         infinidysk_queue::repair::Context::default(),
         &CancellationToken::new(),
     )
-    .await;
-    if corrupt {
-        assert!(matches!(result, Err(Error::Unavailable("slice checksums"))));
-        return;
-    }
-    let result = result.expect("whole-file hashes verify both sources");
+    .await
+    .unwrap();
     assert_eq!(result.verified_bytes, 108_192);
     assert_eq!(server.body_commands(), expected_reads);
     assert_eq!(

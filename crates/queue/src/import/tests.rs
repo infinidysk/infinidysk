@@ -1345,79 +1345,6 @@ fn descriptions(data: &[u8], files: &[(&str, u64)]) -> Vec<u8> {
     index
 }
 
-#[tokio::test]
-async fn a_posting_without_a_size_takes_no_name_from_ambiguous_omissions() {
-    let data: Vec<u8> = (0..60_000u32).map(|i| (i % 251) as u8).collect();
-    let mut posted = infinidysk_testkit::post("v", "clip.mkv", &data, 20_000);
-    for article in &mut posted {
-        let at = article.wire.windows(6).position(|w| w == b" size=");
-        let at = at.unwrap();
-        let len = article.wire[at + 1..].iter().position(|&b| b == b' ');
-        article.wire.drain(at..=at + len.unwrap());
-    }
-    for (files, expected) in [
-        // One committed gap identifies the source, whose length then disproves the listing.
-        (&[("first.mkv", 80_000)][..], None),
-        // Either source could be this posting.
-        (
-            &[("first.mkv", 80_000), ("second.mkv", 100_000)],
-            Some("clip.mkv"),
-        ),
-        // Only one of them fits the listed size.
-        (
-            &[("first.mkv", 80_000), ("second.mkv", 60_000)],
-            Some("second.mkv"),
-        ),
-    ] {
-        let index = descriptions(&data, files);
-        let set = infinidysk_par2::read(&index);
-        assert_eq!(set.files.len(), files.len());
-        let index = infinidysk_testkit::post("p", "set.par2", &index, 20_000);
-        let (_server, job, nzb, _) = plan_articles(
-            vec![
-                ("clip.mkv".into(), posted.clone()),
-                ("set.par2".into(), index),
-            ],
-            20_000,
-            None,
-        )
-        .await;
-        let omitted: Vec<_> = set
-            .files
-            .iter()
-            .map(|file| Omitted {
-                nzb: BlobId::new(),
-                generation: 0,
-                set: set.set_id.unwrap(),
-                file: file.id,
-                file_length: file.length,
-                range: ByteRange {
-                    start: 40_000,
-                    end: 60_000,
-                },
-            })
-            .collect();
-        let planned = plan(
-            &job,
-            &nzb,
-            0,
-            Instant::now(),
-            &mut Timings::default(),
-            &omitted,
-        )
-        .await;
-        let Some(expected) = expected else {
-            assert!(matches!(planned, Err(Error::Missing(_))));
-            continue;
-        };
-        let (outputs, _) = planned.unwrap();
-        let [output] = &outputs[..] else {
-            panic!("one file is posted")
-        };
-        assert_eq!(output.path, [expected]);
-    }
-}
-
 /// Below 16 KiB the PAR2 prefix hash covers the whole source, so it proves an article without
 /// `size=` complete even when its `total=` claims more parts.
 #[tokio::test]
@@ -1476,4 +1403,28 @@ async fn uneven_sizeless_articles_with_a_higher_part_count_are_measured_against_
         panic!("one file is posted")
     };
     assert_eq!(output.path, ["first.mkv"]);
+}
+
+/// Nothing in the articles says how long the file is, so a listing that lost its last one looks
+/// whole. PAR2 describes a source with this opening, and its length shows the loss.
+#[tokio::test]
+async fn a_par2_length_shows_that_a_sizeless_listing_lost_its_tail() {
+    let data: Vec<u8> = (0..80_000u32).map(|i| (i % 251) as u8).collect();
+    let mut posted = infinidysk_testkit::post("v", "clip.mkv", &data, 20_000);
+    for article in &mut posted {
+        for field in [&b" total=4"[..], b" size=80000"] {
+            let at = article.wire.windows(field.len()).position(|w| w == field);
+            let at = at.unwrap();
+            article.wire.drain(at..at + field.len());
+        }
+    }
+    let index = descriptions(&data, &[("first.mkv", data.len() as u64)]);
+    let index = infinidysk_testkit::post("p", "set.par2", &index, 20_000);
+    let files = vec![("clip.mkv".into(), posted), ("set.par2".into(), index)];
+    let (_server, job, mut nzb, outputs) = plan_articles(files, 20_000, None).await;
+    assert_eq!(outputs[0].path, ["first.mkv"]);
+
+    nzb.files[0].segments.pop();
+    let planned = plan(&job, &nzb, 0, Instant::now(), &mut Timings::default(), &[]).await;
+    assert!(matches!(planned, Err(Error::Missing(_))));
 }

@@ -975,8 +975,7 @@ impl Fetch {
         if read.as_ref().is_ok_and(|body| {
             body.offset != article.range.start
                 || body.data.len() as u64 != article.range.end - article.range.start
-                || (body.file_size != 0
-                    && body.file_size != set.sources()[layout.source()].file.length)
+                || body.file_size != set.sources()[layout.source()].file.length
         }) {
             return Err(Error::Changed("article layout changed"));
         }
@@ -1029,7 +1028,7 @@ async fn fetch_article(
     if let Some(body) = &body
         && (body.offset != article.range.start
             || body.data.len() as u64 != article.range.end - article.range.start
-            || (body.file_size != 0 && body.file_size != file_length))
+            || body.file_size != file_length)
     {
         return Err(Error::Changed("article layout changed"));
     }

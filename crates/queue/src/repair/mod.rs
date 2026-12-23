@@ -1249,6 +1249,14 @@ impl Budget {
             () = self.cancel.cancelled() => return Err(Error::Cancelled),
             result = read => result,
         };
+        // Repair places and proves articles by their posted file size. A copy without one is
+        // corrupt here, so PAR2 rebuilds it.
+        let result = match result {
+            Ok(body) if body.file_size == 0 && !body.data.is_empty() => {
+                Err(infinidysk_nntp::Error::Yenc("missing =ybegin size"))
+            }
+            result => result,
+        };
         // The run's limit: no verdict on the article, like the decoded-byte limit.
         if matches!(result, Err(infinidysk_nntp::Error::BudgetSpent)) {
             return Err(Error::Limit("provider download"));
@@ -1613,9 +1621,9 @@ impl<'a> Early<'a> {
         budget.limits.requests = requests;
         budget.limits.decoded_bytes = decoded;
         match result {
-            Ok(body) if body.file_size > 0 => Ok(Some(Probed::Length(body.file_size))),
+            Ok(body) => Ok(Some(Probed::Length(body.file_size))),
             Err(Error::Cancelled) => Err(Error::Cancelled),
-            Ok(_) | Err(_) => Ok(Some(Probed::Unknown)),
+            Err(_) => Ok(Some(Probed::Unknown)),
         }
     }
 }
@@ -1821,16 +1829,12 @@ async fn observe(
             }
             match results.next().expect("one result per requested article") {
                 Ok(body) => {
-                    if !length_checked && body.file_size != 0 {
-                        if !sources.iter().any(|source| source.length == body.file_size) {
-                            return Ok(Observed::Other);
-                        }
-                        length_checked = true;
-                    }
-                    // A later posted size can contradict a length inferred from the prefix.
-                    if identity.disproved_by(body.file_size) {
+                    if !length_checked
+                        && !sources.iter().any(|source| source.length == body.file_size)
+                    {
                         return Ok(Observed::Other);
                     }
+                    length_checked = true;
                     if !reorder
                         && (body.part.is_some_and(|part| part as usize != i + 1)
                             || body
@@ -1953,15 +1957,6 @@ async fn observe(
     else {
         return Ok(Observed::Other);
     };
-    // A source under 16 KiB posted without a size is identified only once every article is
-    // read, so its bytes are all still in `prefix`.
-    if verifier.is_none() && intact && !prefix.is_empty() {
-        let file = &sources[source];
-        let mut check = Verifier::new(file.length, file.hash, size as u64, &[])?;
-        if check.push(&prefix, || budget.cancel.is_cancelled()).is_ok() {
-            verifier = Some(check);
-        }
-    }
     let verified = verifier
         .is_some_and(|verifier| intact && verifier.finish(|| budget.cancel.is_cancelled()).is_ok());
     budget.check()?;

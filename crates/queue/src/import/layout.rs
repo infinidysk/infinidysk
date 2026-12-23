@@ -488,22 +488,12 @@ pub(super) async fn recovered(
         }
         bodies.push(None);
     };
-    let known_length = (first.file_size > 0)
-        .then_some(first.file_size)
-        .or_else(|| input.proof.as_ref().map(|p| p.file_length));
+    let length = first.file_size;
     // ponytail: without an existing proof, reject multiple first patches of
     // this length. Distinguishing them needs repair's surviving-slice checks.
     let mut starts = omitted.iter().filter(|k| {
         k.range.start == 0
-            && known_length.map_or_else(
-                || {
-                    first
-                        .offset
-                        .checked_add(first.data.len() as u64)
-                        .is_some_and(|end| end <= k.file_length)
-                },
-                |len| k.file_length == len,
-            )
+            && k.file_length == length
             && input
                 .proof
                 .as_ref()
@@ -514,7 +504,6 @@ pub(super) async fn recovered(
         (None, _) if !bodies.is_empty() => return Err(missing(name)),
         _ => return Err(lacks(name)),
     };
-    let length = start.file_length;
     let (header, begin) = if first.offset == 0 {
         (first.data.clone(), 0)
     } else {
@@ -569,7 +558,7 @@ pub(super) async fn recovered(
             continue;
         };
         let len = body.data.len() as u64;
-        if (body.file_size != 0 && body.file_size != length)
+        if body.file_size != length
             || (body.offset < begin && (body.offset != 0 || body.data != header))
             || body.offset.checked_add(len).is_none_or(|n| n > length)
             || len == 0
@@ -593,16 +582,8 @@ pub(super) async fn recovered(
             total: body.total,
         }));
     }
-    let (mut sizes, _) = arrange(
-        job,
-        name,
-        ids,
-        &bodies,
-        |c: Coverage| c.end == length,
-        &repairs,
-        true,
-    )
-    .await?;
+    let (mut sizes, _) =
+        arrange(job, name, ids, &bodies, |c| c.end == length, &repairs, true).await?;
     if sizes.len() < checked.len() || sizes.iter().zip(&checked).any(|(s, c)| s.1 != c.1) {
         return Err(lacks(name));
     }
@@ -623,7 +604,7 @@ pub(super) async fn recovered(
             let body = fetch(job, id, Some(Expect::at(end)))
                 .await?
                 .ok_or_else(|| missing(name))?;
-            if (body.file_size != 0 && body.file_size != length) || body.data.len() as u64 != *len {
+            if body.file_size != length || body.data.len() as u64 != *len {
                 return Err(lacks(name));
             }
             body.data
