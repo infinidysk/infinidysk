@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useSyncExternalStore } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, body, HttpError, type Schemas } from "./api/client";
 import i18n from "./i18n";
@@ -29,16 +29,30 @@ const merged = (doc: unknown, changes: unknown): unknown =>
     ? { ...doc, ...Object.fromEntries(Object.entries(changes).map(([key, value]) => [key, merged(doc[key], value)])) }
     : changes;
 
+// Outside the components, because the cached settings outlive the page that sent the save. All saves share it.
+let unreadSince = 0;
+const unreadListeners = new Set<() => void>();
+
+function setUnreadSince(at: number) {
+  unreadSince = at;
+  for (const listener of unreadListeners) listener();
+}
+
+function subscribeUnread(listener: () => void) {
+  unreadListeners.add(listener);
+  return () => unreadListeners.delete(listener);
+}
+
 /**
  * Changes only the given settings, on top of the `revision` they were read at, so a stale
  * page never reverts what someone else saved meanwhile. A conflict reloads the settings.
  * Any other failure may follow a save that was stored, so it reads the settings again too.
  * `unreadSince` is when a save last failed without a read that tells what the server stored: until
- * the settings are read after it, nobody knows.
+ * the settings are read after it, nobody knows. While a save runs it is `Infinity`, since no read settles that.
  */
 export function usePatchSettings() {
   const client = useQueryClient();
-  const [unreadSince, setUnreadSince] = useState(0);
+  const since = useSyncExternalStore(subscribeUnread, () => unreadSince);
   const show = (view: Schemas["SettingsView"], sent: string) => {
     const cached = client.getQueryData<Schemas["SettingsView"]>(["settings"])?.revision;
     client.setQueryData(["settings"], view);
@@ -58,6 +72,7 @@ export function usePatchSettings() {
   };
   const mutation = useMutation({
     mutationFn: async ({ revision, changes }: { revision: string; changes: Partial<Settings> }) => {
+      setUnreadSince(Infinity);
       try {
         return await body(api.PATCH("/api/v1/settings", { body: { revision, changes } }));
       } catch (error) {
@@ -109,7 +124,7 @@ export function usePatchSettings() {
       refreshDependents(changes);
     },
   });
-  return { ...mutation, unreadSince };
+  return { ...mutation, unreadSince: since };
 }
 
 /** The server sends this in place of stored secrets. */

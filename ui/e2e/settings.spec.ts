@@ -1,6 +1,7 @@
 import type { Page } from "@playwright/test";
-import { api, expect, savedSettings, type Schemas, test } from "./fixtures";
+import { api, expect, openNavigation, savedSettings, type Schemas, test } from "./fixtures";
 import { msg } from "./messages";
+import { arrived, MAIN } from "./routes";
 
 // The WebDAV user name a fresh install has. The server sets it, so it is not in the catalog.
 const DEFAULT_USER = "admin";
@@ -187,6 +188,64 @@ test("a maintenance job waits after Discard until the settings are read", async 
   await discard.click();
   await expect(days).toHaveValue("200");
   await expect(waits).toBeHidden();
+});
+
+async function openOverview(page: Page) {
+  await openNavigation(page);
+  await page.getByRole("navigation", { name: msg("layout.main_nav") }).getByRole("link", { name: msg("layout.nav.overview"), exact: true }).click();
+}
+
+/** Goes back from the Overview inside the app, so Settings starts again on the cached settings. The status of the read it starts with. */
+async function backToSettings(page: Page): Promise<number> {
+  // The address changes before the page does, and Settings must be gone first.
+  await arrived(page, MAIN.overview);
+  const read = page.waitForResponse((r) => r.url().endsWith("/api/v1/settings") && r.request().method() === "GET");
+  await page.goBack();
+  return (await read).status();
+}
+
+test("a maintenance job still waits after leaving the page until the settings are read", async ({ signedIn: page }) => {
+  const network = { reads: true };
+  const { release, error } = await loseReplies(page, network);
+  release();
+  await page.goto("/settings/maintenance");
+  const days = page.getByLabel(msg("maintenance.unread.days"), { exact: true });
+  const waits = page.getByText(msg("maintenance.job.save_first_to_run"));
+  const old = await days.inputValue();
+  network.reads = false;
+  await days.fill("200");
+  await page.getByRole("button", { name: msg("settings.save.save") }).click();
+  await expect(error).toBeVisible();
+  const discard = page.getByRole("button", { name: msg("settings.save.discard") });
+  await discard.click();
+  await expect(discard).toBeHidden();
+
+  await openOverview(page);
+  expect(await backToSettings(page)).toBe(502);
+  await expect(days).toHaveValue(old);
+  await expect(waits).toBeVisible();
+
+  network.reads = true;
+  await page.goForward();
+  expect(await backToSettings(page)).toBe(200);
+  await expect(days).toHaveValue("200");
+  await expect(waits).toBeHidden();
+});
+
+test("a maintenance job waits for a save that still runs after leaving the page", async ({ signedIn: page }) => {
+  const { saved, release } = await loseReplies(page, { reads: true });
+  await page.goto("/settings/maintenance");
+  const days = page.getByLabel(msg("maintenance.unread.days"), { exact: true });
+  await days.fill("200");
+  await page.getByRole("button", { name: msg("settings.save.save") }).click();
+  await saved;
+
+  await openOverview(page);
+  await page.getByRole("alertdialog").getByRole("button", { name: msg("common.discard.confirm") }).click();
+  expect(await backToSettings(page)).toBe(200);
+  await expect(days).toHaveValue("200");
+  await expect(page.getByText(msg("maintenance.job.save_first_to_run"))).toBeVisible();
+  release();
 });
 
 test("a stored save that loses its reply refreshes what depends on it", async ({ signedIn: page }) => {

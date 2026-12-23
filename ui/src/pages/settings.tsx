@@ -715,8 +715,8 @@ export function Settings() {
   }, [draft]);
   const saving = save.isPending;
   // A save failed and no read told how it ended, so the server may hold what it sent. Only a read ends this, not
-  // Discard. Browsers may round the clock; a read at the same time counts as older, which only keeps the buttons
-  // enabled and the maintenance jobs waiting.
+  // Discard or leaving the page. Browsers may round the clock; a read at the same time counts as older, which only
+  // keeps the buttons enabled and the maintenance jobs waiting.
   const unread = settings.dataUpdatedAt <= save.unreadSince;
   // Discard drops the error and the draft, so nothing is left to save even while the settings are unread.
   const unconfirmed = save.isError && unread;
