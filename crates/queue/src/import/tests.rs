@@ -922,6 +922,48 @@ async fn import_stat_uses_providers_during_a_repair_storage_outage() {
     ));
 }
 
+/// A stored repair that is lost or corrupt says nothing about the providers, and trying
+/// again cannot bring it back: the import carries on as if it had never been stored.
+#[tokio::test]
+async fn a_damaged_repair_leaves_the_answer_to_the_providers() {
+    use infinidysk_nntp::Error as E;
+    use infinidysk_testkit::{LoopbackServer, post};
+
+    let server = LoopbackServer::start(post("present", "f.bin", &[1; 1000], 1000))
+        .await
+        .unwrap();
+    let client = check_client(&server, 4);
+    client.set_repairs(Box::new(|_| {
+        Some(Box::pin(async { Err(E::DamagedRepair(0)) }))
+    }));
+    let mut job = check_job(&client);
+    check_articles(&job, vec![sample_output("present", 1)], 100)
+        .await
+        .unwrap();
+    assert!(matches!(
+        check_articles(&job, vec![sample_output("missing", 1)], 100).await,
+        Err(Error::Missing(_))
+    ));
+    // Bytes this import already read from a provider stay usable.
+    job.bodies().entries.insert(
+        "held@loopback".into(),
+        Held::whole(0, Bytes::from_static(b"held")),
+    );
+    assert_eq!(job.body("held@loopback", None).await.unwrap(), "held");
+
+    let nzb = BlobId::new();
+    Arc::get_mut(&mut job).unwrap().source = Some((nzb, 0));
+    let omitted = Omitted {
+        nzb,
+        generation: 0,
+        set: [7; 16],
+        file: [1; 16],
+        range: ByteRange { start: 0, end: 3 },
+        file_length: 200,
+    };
+    assert!(matches!(job.omitted(&omitted).await, Err(E::NotFound)));
+}
+
 #[tokio::test]
 async fn repair_errors_keep_the_first_sample_error_and_the_retry_policy() {
     use infinidysk_nntp::Error as E;
@@ -941,7 +983,7 @@ async fn repair_errors_keep_the_first_sample_error_and_the_retry_policy() {
                     return Err(E::QuotaExhausted);
                 }
                 let _permit = wait.acquire().await.unwrap();
-                Err(E::DamagedRepair(0))
+                Err(E::Repair("stored article cannot be read"))
             }))
         }
     }));
@@ -954,7 +996,7 @@ async fn repair_errors_keep_the_first_sample_error_and_the_retry_policy() {
         tokio::time::timeout(Duration::from_secs(5), check)
             .await
             .unwrap(),
-        Err(Error::Retry(E::DamagedRepair(0)))
+        Err(Error::Retry(E::Repair(_)))
     ));
     assert_eq!(job.progress.answered(), 1 + STAT_ATTEMPTS as u64);
     assert_eq!(server.stat_commands(), 0);
