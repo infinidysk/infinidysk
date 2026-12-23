@@ -496,7 +496,10 @@ pub(super) async fn recovered(
     let mut read = Vec::with_capacity(2);
     let mut probes = ids.iter().take(2);
     let (first, mut hidden) = loop {
-        let id = probes.next().ok_or_else(|| missing(name))?;
+        let Some(id) = probes.next() else {
+            let mut outages = read.into_iter().filter_map(|(_, hidden)| hidden);
+            return Err(outages.next().unwrap_or_else(|| missing(name)));
+        };
         let expect = (input.first.is_some() && read.is_empty()).then_some(Expect::at(0));
         let (body, hidden) = prove_body(job, id, expect, false).await?;
         if let Some(body) = body {
@@ -504,8 +507,12 @@ pub(super) async fn recovered(
         }
         read.push((None, hidden));
     };
-    // A provider's copy read in an outage does not decide which posting this is.
-    let mut refuse = |error| hidden.take().unwrap_or(error);
+    // Nothing read or missed in an outage decides which posting this is.
+    let probed = !read.is_empty();
+    let mut refuse = |error| {
+        let mut outages = read.iter_mut().filter_map(|(_, hidden)| hidden.take());
+        hidden.take().or_else(|| outages.next()).unwrap_or(error)
+    };
     let length = first.file_size;
     // ponytail: without an existing proof, reject multiple first patches of
     // this length. Distinguishing them needs repair's surviving-slice checks.
@@ -519,7 +526,7 @@ pub(super) async fn recovered(
     });
     let start = match (starts.next(), starts.next()) {
         (Some(start), None) => start,
-        (None, _) if !read.is_empty() => return Err(refuse(missing(name))),
+        (None, _) if probed => return Err(refuse(missing(name))),
         _ => return Err(refuse(lacks(name))),
     };
     let header = if first.offset == 0 {

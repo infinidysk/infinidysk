@@ -5130,6 +5130,77 @@ async fn an_omitted_first_article_uses_the_file_its_repair_names() {
     }
 }
 
+// The lookup of a leading article fails once, and by then no provider has the article.
+#[tokio::test]
+async fn an_outage_while_a_repaired_posting_is_probed_is_retried() {
+    use infinidysk_nntp::{Error, RepairKey};
+    use infinidysk_queue::import::{self, Rules};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let bytes = data(100_000);
+    let posted = post("b", "abc123", &bytes, 20_000);
+    // No committed first article has the length of this posting.
+    let key = infinidysk_core::repair::Omitted {
+        nzb: infinidysk_core::BlobId::new(),
+        generation: 0,
+        set: [1; 16],
+        file: [2; 16],
+        file_length: 90_000,
+        range: infinidysk_core::ByteRange {
+            start: 0,
+            end: 20_000,
+        },
+    };
+    let nzb = document(&[("abc123", &posted)]);
+    // The second article answers, or it is gone too.
+    for served in [&posted[1..], &posted[2..]] {
+        for outage in [true, false] {
+            let server = LoopbackServer::start(served.to_vec()).await.unwrap();
+            let pool = client(&server);
+            let first = posted[0].message_id.clone();
+            let lookups = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&lookups);
+            pool.set_repairs(Box::new(move |wanted| {
+                if !matches!(wanted, RepairKey::Article(id) if id == first) {
+                    return None;
+                }
+                // The first lookup belongs to the header step, the second to the probe.
+                let failed = seen.fetch_add(1, Ordering::Relaxed) == 1 && outage;
+                Some(Box::pin(async move {
+                    if failed {
+                        Err(Error::RepairUnavailable)
+                    } else {
+                        Ok(None)
+                    }
+                }))
+            }));
+            let result = import::import(
+                &pool,
+                &nzb,
+                "input",
+                "tv",
+                &Rules::default(),
+                None,
+                Arc::default(),
+                None,
+                Some((key.nzb, 0)),
+                true,
+                &[key],
+            )
+            .await;
+            assert!(lookups.load(Ordering::Relaxed) >= 2);
+            if outage {
+                assert!(matches!(
+                    result,
+                    Err(import::Error::Retry(Error::RepairUnavailable))
+                ));
+            } else {
+                assert!(matches!(result, Err(import::Error::Missing(_))));
+            }
+        }
+    }
+}
+
 #[path = "support/sevenzip.rs"]
 mod archive_fixture;
 
