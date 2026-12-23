@@ -532,7 +532,7 @@ pub(super) async fn recovered(
     let header = if first.offset == 0 {
         None
     } else {
-        Some(patch(job, name, start).await?)
+        Some(patch(job, name, start).await.map_err(&mut refuse)?)
     };
     let prefix = header.as_ref().unwrap_or(&first.data);
     // A short prefix has no hash to compare. The whole-file proof below still decides.
@@ -584,7 +584,7 @@ async fn prove(
     ids: &[String],
     proof: &Par2Proof,
     omitted: &[Omitted],
-    read: Vec<(Option<Body>, Option<Error>)>,
+    mut read: Vec<(Option<Body>, Option<Error>)>,
     header: Option<Bytes>,
     unread: &mut Option<Error>,
 ) -> Result<(Vec<(String, u64)>, Vec<u8>), Error> {
@@ -594,6 +594,10 @@ async fn prove(
             *unread = error;
         }
     };
+    // The header is checked before these entries are.
+    for (_, hidden) in &mut read {
+        defer(hidden.take());
+    }
     let length = proof.file_length;
     let mut repairs: Vec<_> = omitted
         .iter()
