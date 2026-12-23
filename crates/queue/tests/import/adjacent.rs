@@ -5,7 +5,7 @@ use infinidysk_vfs::Vfs;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
 use super::{
-    Chunk, ItemId, JobStatus, Rar4Chunk, Submission, crc32, downloads::Budget, fixture,
+    Chunk, FileMeta, ItemId, JobStatus, Rar4Chunk, Submission, crc32, downloads::Budget, fixture,
     import_posted, meta, noisy_mkv, open, post_files, published, rar4_set, rar4_set_named,
     rar4_volume, rar5_set, rar5_volume, run, run_as, setup, vfs_on,
 };
@@ -842,4 +842,78 @@ fn listed(volumes: &[&Vec<u8>]) -> Vec<(String, Vec<u8>)> {
     named
         .map(|(i, volume)| (format!("x{i}"), (*volume).clone()))
         .collect()
+}
+
+#[tokio::test]
+async fn encrypted_rar_volumes_read_back_across_their_boundaries_without_the_padding() {
+    let expected: Vec<u8> = (0..9001u32)
+        .map(|i| (i * 7 + i / 251).to_le_bytes()[0])
+        .collect();
+    // RAR4 and RAR5, each with plain and with encrypted headers.
+    for set in ["aes-4v", "aes-4hpv", "aes-5v", "aes-5hpv"] {
+        let files = [1, 2, 3].map(|i| {
+            let bytes = fixture(&format!("archive/tests/fixtures/{set}.part{i}.rar"));
+            (format!("p.part{i}.rar"), bytes)
+        });
+        let (xml, articles) = post_files(&files, 1024);
+        let (server, queue) = setup(articles).await;
+        let db = queue.db();
+        let history = run_as(&queue, db, "job{{test}}.nzb", &xml).await;
+        let failure = history.fail_message;
+        assert_eq!(history.status, JobStatus::Completed, "{set}: {failure:?}");
+        let path = "/content/tv/job/data.bin";
+        let Some(FileMeta::Multipart(file)) = meta(db, path).await else {
+            panic!("{set}: one member over several volumes");
+        };
+        assert_eq!(file.parts.len(), 3, "{set}");
+
+        let vfs = vfs_on(&server, db);
+        let (size, mut reader) = open(&vfs, path).await;
+        assert_eq!(size, 9001, "{set}");
+        let mut end = 0;
+        for part in &file.parts[..2] {
+            end += usize::try_from(part.data.len()).unwrap();
+            let mut across = [0; 43];
+            let from = end - 19;
+            reader.seek(SeekFrom::Start(from as u64)).await.unwrap();
+            reader.read_exact(&mut across).await.unwrap();
+            assert_eq!(across, expected[from..from + 43], "{set}: boundary {end}");
+        }
+        // The last block holds seven bytes of padding.
+        reader.rewind().await.unwrap();
+        let mut whole = Vec::new();
+        reader.read_to_end(&mut whole).await.unwrap();
+        assert!(whole == expected, "{set}: wrong full read");
+    }
+}
+
+#[tokio::test]
+async fn a_rar4_volume_without_an_end_header_must_hold_its_whole_member() {
+    let video = noisy_mkv(71, 24_000);
+    let mut volume = rar4_volume(
+        0,
+        true,
+        &[rar4_part("clip.mkv", 24_000, &video, false, false)],
+    );
+    let end = volume.split_off(volume.len() - 9);
+    assert_eq!(end[2], 0x7b, "the end-of-archive header");
+    let post = |bytes: &[u8]| [("clip.rar".to_owned(), bytes.to_vec())];
+
+    let (server, db, history) = import_posted(&post(&volume), 8 << 10).await;
+    let failure = history.fail_message;
+    assert_eq!(history.status, JobStatus::Completed, "{failure:?}");
+    let files = published(&db).await;
+    let [(path, 24_000)] = &files[..] else {
+        panic!("one whole file: {files:?}");
+    };
+    check_reads(&vfs_on(&server, &db), path, &video, 12_000).await;
+
+    let short = &volume[..volume.len() - 1];
+    let (_server, db, history) = import_posted(&post(short), 8 << 10).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    assert_eq!(
+        history.fail_message.unwrap(),
+        "clip.rar: archive headers point past the end of the volume"
+    );
+    assert_eq!(db.children(ItemId::CONTENT).await.unwrap(), []);
 }
