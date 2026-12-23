@@ -714,9 +714,12 @@ export function Settings() {
     latest.current = draft;
   }, [draft]);
   const saving = save.isPending;
-  // The last save failed and no read told how it ended, so the server may hold what it sent. Browsers may round the
-  // clock; a read at the same time counts as older, which only keeps the buttons enabled.
-  const unconfirmed = save.isError && settings.dataUpdatedAt <= save.unreadSince;
+  // A save failed and no read told how it ended, so the server may hold what it sent. Only a read ends this, not
+  // Discard. Browsers may round the clock; a read at the same time counts as older, which only keeps the buttons
+  // enabled and the maintenance jobs waiting.
+  const unread = settings.dataUpdatedAt <= save.unreadSince;
+  // Discard drops the error and the draft, so nothing is left to save even while the settings are unread.
+  const unconfirmed = save.isError && unread;
   useEffect(() => {
     // Server data waits while a save runs: only its end tells what the draft is based on.
     if (!settings.data || saving || unconfirmed) return;
@@ -769,7 +772,7 @@ export function Settings() {
     setRefused(null);
     save.reset();
     // The settings on the page may be older than what the failed save stored.
-    if (unconfirmed) void settings.refetch();
+    if (unread) void settings.refetch();
   };
   const saved = view.settings;
   const ssoSaved = saved.auth.oidc.issuer !== "";
@@ -1343,14 +1346,15 @@ export function Settings() {
                   value={draft.maintenance}
                   locked={locked}
                   invalid={invalid}
-                  // Until the end of a save is known, neither is what the server holds, so the jobs wait then too.
+                  // Until the end of a save is known, neither is what the server holds, so the jobs wait then too,
+                  // also after Discard.
                   unreadScopeDirty={
                     saving ||
-                    unconfirmed ||
+                    unread ||
                     draft.maintenance.unread_days !== saved.maintenance.unread_days ||
                     !same(draft.maintenance.unread_categories, saved.maintenance.unread_categories)
                   }
-                  recoveryBudgetDirty={saving || unconfirmed || draft.maintenance.recovery_download_mb !== saved.maintenance.recovery_download_mb}
+                  recoveryBudgetDirty={saving || unread || draft.maintenance.recovery_download_mb !== saved.maintenance.recovery_download_mb}
                   onChange={(maintenance) => setDraft((d) => (d ? { ...d, maintenance } : d))}
                 />
               </Section>

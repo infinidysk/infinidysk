@@ -157,6 +157,38 @@ test("a stored save that loses its reply can be dismissed when nothing is left t
   await expect(webdavUser(page)).toHaveValue("first");
 });
 
+test("a maintenance job waits after Discard until the settings are read", async ({ signedIn: page }) => {
+  const network = { reads: true };
+  const { saved, release, error } = await loseReplies(page, network);
+  await page.goto("/settings/maintenance");
+  const days = page.getByLabel(msg("maintenance.unread.days"), { exact: true });
+  const waits = page.getByText(msg("maintenance.job.save_first_to_run"));
+  const old = await days.inputValue();
+  await expect(waits).toBeHidden();
+  await days.fill("200");
+  await page.getByRole("button", { name: msg("settings.save.save") }).click();
+  await saved;
+  await days.fill(old);
+  network.reads = false;
+  release();
+  await expect(error).toBeVisible();
+
+  const discard = page.getByRole("button", { name: msg("settings.save.discard") });
+  const failedRead = page.waitForResponse((r) => r.url().endsWith("/api/v1/settings") && r.request().method() === "GET");
+  await discard.click();
+  expect((await failedRead).status()).toBe(502);
+  await expect(discard).toBeHidden();
+  await expect(days).toHaveValue(old);
+  await expect(waits).toBeVisible();
+
+  // Discarding a new edit reads the settings again.
+  network.reads = true;
+  await days.fill("300");
+  await discard.click();
+  await expect(days).toHaveValue("200");
+  await expect(waits).toBeHidden();
+});
+
 test("a save that loses its reply does not hide what someone else changed after it", async ({ signedIn: page }) => {
   const { saved, release, error } = await loseReplies(page, { reads: true });
   await page.goto("/settings/webdav");

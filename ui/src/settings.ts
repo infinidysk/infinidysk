@@ -90,6 +90,7 @@ export function usePatchSettings() {
     },
     onSuccess: (view, { revision, changes }) => {
       show(view, revision);
+      setUnreadSince(0);
       if (changes.par2_bucket) {
         void client.invalidateQueries({ queryKey: ["par2"] });
         void client.invalidateQueries({ queryKey: ["par2-jobs"] });
