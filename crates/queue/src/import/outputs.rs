@@ -1,7 +1,7 @@
 //! The final output list: blocked files and samples dropped, the kinds the Arr imports
 //! required, obfuscated names replaced.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use infinidysk_core::{media, name::fold};
 
@@ -125,8 +125,20 @@ pub(super) async fn name(outputs: Vec<Output>, release: &str, limit: usize) -> V
 }
 
 /// Names obfuscated videos, and files sharing their stem such as subtitles, after the
-/// nearest folder with a readable name, or the release.
+/// nearest folder with a readable name, or the release. Videos with an episode tag keep
+/// their names when their folder holds different tags, since one shared name loses them.
 async fn deobfuscate(outputs: &mut [Output], release: &str) {
+    let mut tags: HashMap<&[String], HashSet<String>> = HashMap::new();
+    for output in outputs.iter() {
+        tokio::task::consume_budget().await;
+        let (file, dirs) = output.path.split_last().expect("paths are never empty");
+        if names::is_video(file)
+            && let Some((stem, _)) = file.rsplit_once('.')
+            && let Some(tag) = names::episode_tag(stem)
+        {
+            tags.entry(dirs).or_default().insert(tag);
+        }
+    }
     let mut renames: Vec<(Vec<String>, String, String)> = Vec::new();
     for output in outputs.iter() {
         tokio::task::consume_budget().await;
@@ -135,6 +147,9 @@ async fn deobfuscate(outputs: &mut [Output], release: &str) {
             continue;
         };
         if names::is_video(file) && names::is_obfuscated(stem) {
+            if tags.get(dirs).is_some_and(|t| t.len() > 1) && names::episode_tag(stem).is_some() {
+                continue;
+            }
             let name = dirs
                 .iter()
                 .rev()

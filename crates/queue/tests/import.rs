@@ -4013,6 +4013,36 @@ async fn an_inspection_lists_what_the_import_publishes_and_stores_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_pack_named_by_episode_tags_keeps_them() {
+    let (report, history, db) = inspect_then_import(&[
+        ("S01E01.mkv", mkv(20_000, 1)),
+        ("S01E02.mkv", mkv(25_000, 2)),
+        ("S01E02.en.srt", vec![3; 3000]),
+    ])
+    .await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert!(report.manifest_complete && report.failure.is_none());
+    let expected = [
+        ("S01E01.mkv".to_owned(), 20_000),
+        ("S01E02.en.srt".to_owned(), 3000),
+        ("S01E02.mkv".to_owned(), 25_000),
+    ];
+    let mut planned: Vec<_> = report
+        .files
+        .iter()
+        .map(|f| (f.planned_name.clone(), f.size.unwrap()))
+        .collect();
+    planned.sort();
+    assert_eq!(planned, expected);
+    assert_eq!(published(&db).await, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_inspection_fails_like_the_import() {
     use import::{FailureKind, Step};
 

@@ -1,5 +1,9 @@
 //! What a file name says about a file: archive volume, split part, or plain file.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 /// How a file takes part in an import.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
@@ -162,6 +166,18 @@ pub fn is_obfuscated(stem: &str) -> bool {
         || gaps >= 3
         || (upper + lower >= 4 && digits >= 4 && gaps >= 1)
         || titled)
+}
+
+/// The lowercase episode tag, such as `s01e02`, `s01e02-e03` or `1x02`, that a file stem
+/// has as a word of its own.
+pub fn episode_tag(stem: &str) -> Option<String> {
+    static TAG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)(?:^|[^\p{L}\p{N}])(s[0-9]{1,4}(?:[ ._-]?e[0-9]{1,4})+|[0-9]{1,2}x[0-9]{2,3})(?:$|[^\p{L}\p{N}])",
+        )
+        .expect("valid regex literal")
+    });
+    TAG.captures(stem).map(|tag| tag[1].to_ascii_lowercase())
 }
 
 /// Bytes in a path component: 255 less room for ` (n)` and `.rclonelink`.
