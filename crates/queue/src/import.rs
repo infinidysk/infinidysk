@@ -844,7 +844,13 @@ async fn plan(
         .map(|(i, (file, first))| {
             let head = first.as_ref().map(|_| job.head(&file.segments[0].id));
             let hash_16k = first.as_ref().zip(head.as_ref()).and_then(|(b, head)| {
-                if b.offset == 0 && (b.len >= HEAD as u64 || b.len == b.file_size) {
+                if b.offset == 0
+                    && (b.len >= HEAD as u64
+                        || b.len == b.file_size
+                        // Below 16 KiB the hash covers the whole source, so a match
+                        // outweighs a higher posted part count.
+                        || (b.file_size == 0 && file.segments.len() == 1))
+                {
                     Some(infinidysk_par2::hash_16k(head))
                 } else {
                     par2.split_hashes.get(&i).copied()
@@ -1085,6 +1091,13 @@ async fn plan(
     let mut volumes: BTreeMap<usize, Volume> = BTreeMap::new();
     let mut dropped_missing = None;
     for (&i, layout) in wanted.iter().zip(layouts) {
+        let sizeless = inputs[i].first.as_ref().is_some_and(|b| b.file_size == 0);
+        let layout = match layout {
+            Ok(volume) if sizeless => layout::check_length(job, &volume, &par2)
+                .await
+                .map(|()| volume),
+            layout => layout,
+        };
         match layout {
             Ok(volume) => {
                 volumes.insert(i, volume);

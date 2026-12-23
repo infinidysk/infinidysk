@@ -1319,6 +1319,87 @@ async fn every_par2_index_names_its_file() {
     }
 }
 
+/// One listed article without `size=` posts `total=2`. Alone it shows a lost part, but a PAR2
+/// length equal to its decoded length proves it is the whole file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_par2_length_overrides_the_count_of_a_sizeless_article() {
+    let data: Vec<u8> = (0..30_000usize)
+        .map(|i| ((i * 31 + i / 251) % 256).to_le_bytes()[0])
+        .collect();
+    let index = fixture("queue/tests/fixtures/one.par2");
+    let [article] = &post("a", "one.bin", &data, 32 << 10)[..] else {
+        panic!("one article")
+    };
+    let article = strip_ybegin_field(article.clone(), "size");
+    let at = article.wire.windows(8).position(|w| w == b" total=1");
+    let parity = post("p", "0.par2", &index, 32 << 10);
+    for (total, listed, status) in [
+        (b'2', 2, JobStatus::Completed),
+        (b'2', 1, JobStatus::Failed),
+        (b'1', 1, JobStatus::Completed),
+    ] {
+        let mut article = article.clone();
+        article.wire[at.unwrap() + 7] = total;
+        let articles = [article];
+        let files = [
+            ("one.bin", &articles[..], data.len(), 32 << 10),
+            ("\"0.par2\"", &parity[..], index.len(), 32 << 10),
+        ];
+        let xml = nzb(&files[..listed]);
+        let (_server, queue) = setup([&articles[..], &parity[..]].concat()).await;
+        let db = queue.db().clone();
+        let history = run(&queue, &db, &xml).await;
+        assert_eq!(history.status, status, "{:?}", history.fail_message);
+        let item = db.item_by_path("/content/tv/job/one.bin").await.unwrap();
+        assert_eq!(
+            item.and_then(|item| item.size),
+            (status == JobStatus::Completed).then_some(data.len() as u64)
+        );
+    }
+}
+
+/// Two articles without `size=` are numbered 1 and 3, as if part 2 were lost. A PAR2 length
+/// equal to where their decoded bytes end proves that nothing is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_par2_length_overrides_a_numbering_gap_of_sizeless_articles() {
+    let data: Vec<u8> = (0..30_000usize)
+        .map(|i| ((i * 31 + i / 251) % 256).to_le_bytes()[0])
+        .collect();
+    let index = fixture("queue/tests/fixtures/one.par2");
+    let parity = post("p", "0.par2", &index, 16 << 10);
+    let sizeless = |data: &[u8]| -> Vec<Article> {
+        post("a", "one.bin", data, 16 << 10)
+            .into_iter()
+            .map(|a| strip_ybegin_field(a, "size"))
+            .collect()
+    };
+    for (posted, listed, status) in [
+        (30_000, 2, JobStatus::Completed),
+        // Without the index nothing says that part 2 is not lost.
+        (30_000, 1, JobStatus::Failed),
+        // The articles end short of the proven length.
+        (20_000, 2, JobStatus::Failed),
+    ] {
+        let articles = sizeless(&data[..posted]);
+        assert_eq!(articles.len(), 2);
+        let files = [
+            ("one.bin", &articles[..], data.len(), 16 << 10),
+            ("\"0.par2\"", &parity[..], index.len(), 16 << 10),
+        ];
+        let xml = String::from_utf8(nzb(&files[..listed])).unwrap();
+        let xml = xml.replacen("number=\"2\"", "number=\"3\"", 1);
+        let (_server, queue) = setup([&articles[..], &parity[..]].concat()).await;
+        let db = queue.db().clone();
+        let history = run(&queue, &db, xml.as_bytes()).await;
+        assert_eq!(history.status, status, "{:?}", history.fail_message);
+        let item = db.item_by_path("/content/tv/job/one.bin").await.unwrap();
+        assert_eq!(
+            item.and_then(|item| item.size),
+            (status == JobStatus::Completed).then_some(data.len() as u64)
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn missing_media_fails_and_missing_sidecars_are_dropped() {
     let c = post("c", "Clip.mkv", &mkv(4000, 1), 1000);
@@ -1767,6 +1848,136 @@ async fn parts_without_a_byte_range_import_and_play() {
         assert!(read == data, "played bytes differ from the posted file");
     }
     assert_eq!(requests[0], requests[1], "no extra search for the parts");
+}
+
+/// Removes ` <key>=<value>` from an article's `=ybegin` line.
+fn strip_ybegin_field(mut a: Article, key: &str) -> Article {
+    let head_end = a.wire.iter().position(|&b| b == b'\n').unwrap() + 1;
+    let head = std::str::from_utf8(&a.wire[..head_end]).unwrap();
+    let start = head.find(&format!(" {key}=")).unwrap();
+    let end = start + 1 + head[start + 1..].find(' ').unwrap();
+    a.wire.drain(start..end);
+    a
+}
+
+/// Part 1 says neither `size=` nor `total=`; the later parts carry both but no `=ypart`,
+/// so each is placed by its number. Their size and count still bound a listing that
+/// lost its tail.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sizeless_first_part_is_bounded_by_the_later_parts_headers() {
+    use tokio::io::AsyncReadExt as _;
+    let data = noisy_mkv(47, 16_384);
+    let mut articles = post("h", "Clip.mkv", &data, 4096);
+    assert_eq!(articles.len(), 4);
+    let later = without_ypart(articles.split_off(1));
+    let first = strip_ybegin_field(strip_ybegin_field(articles.remove(0), "size"), "total");
+    let articles: Vec<Article> = std::iter::once(first).chain(later).collect();
+
+    let xml = nzb(&[("Clip.mkv", &articles, data.len(), 4096)]);
+    let (server, queue) = setup(articles.clone()).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    let vfs = vfs_on(&server, &db);
+    let (size, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
+    assert_eq!(size, data.len() as u64);
+    let mut read = Vec::new();
+    reader.read_to_end(&mut read).await.unwrap();
+    assert!(read == data, "played bytes differ from the posted file");
+
+    // The listing lost part 4: the later parts' `size=16384 total=4` show it is short.
+    let truncated = &articles[..3];
+    let xml = nzb(&[("Clip.mkv", truncated, 3 * 4096, 4096)]);
+    let (_server, queue) = setup(truncated.to_vec()).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &xml).await;
+    assert_eq!(history.status, JobStatus::Failed, "imported a short prefix");
+    assert!(meta(&db, "/content/tv/job/job.mkv").await.is_none());
+}
+
+/// Part 1 posts a lower `total=` than part 2 does, and no part says `size=`. The higher
+/// count shows that a listing of both lost its tail.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_part_raises_the_count_of_a_sizeless_first_part() {
+    let data = noisy_mkv(53, 12_288);
+    let articles: Vec<Article> = post("t", "Clip.mkv", &data, 4096)
+        .into_iter()
+        .map(|a| strip_ybegin_field(a, "size"))
+        .collect();
+    assert_eq!(articles.len(), 3);
+    for (count, status) in [(3, JobStatus::Completed), (2, JobStatus::Failed)] {
+        let mut listed = articles[..count].to_vec();
+        let wire = &mut listed[0].wire;
+        let at = wire.windows(8).position(|w| w == b" total=3").unwrap();
+        wire[at + 7] = b'2';
+        let xml = nzb(&[("Clip.mkv", &listed, count * 4096, 4096)]);
+        let (_server, queue) = setup(listed).await;
+        let db = queue.db().clone();
+        let history = run(&queue, &db, &xml).await;
+        assert_eq!(history.status, status, "{:?}", history.fail_message);
+        let item = db.item_by_path("/content/tv/job/job.mkv").await.unwrap();
+        assert_eq!(
+            item.and_then(|item| item.size),
+            (count == 3).then_some(data.len() as u64)
+        );
+    }
+}
+
+/// Part 3's ID serves part 2's bytes, which the file does not need twice. Its `total=`
+/// still says whether the listing lost a part, and another provider may hold that part.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_part_raises_the_count_of_a_sizeless_file() {
+    let data = noisy_mkv(59, 12_288);
+    let real: Vec<Article> = post("r", "Clip.mkv", &data, 4096)
+        .into_iter()
+        .map(|a| strip_ybegin_field(a, "size"))
+        .collect();
+    assert_eq!(real.len(), 3);
+    let with_total = |mut a: Article, total: u8| {
+        let at = a.wire.windows(8).position(|w| w == b" total=3").unwrap();
+        a.wire[at + 7] = total;
+        a
+    };
+    let xml = nzb(&[("Clip.mkv", &real, data.len(), 4096)]);
+    for (total, fallback, expected) in [
+        (b'2', false, Some(8192)),
+        (b'3', false, None),
+        (b'3', true, Some(12_288)),
+    ] {
+        let mut repeat = with_total(real[1].clone(), total);
+        repeat.message_id = real[2].message_id.clone();
+        let served = vec![
+            with_total(real[0].clone(), b'2'),
+            with_total(real[1].clone(), b'2'),
+            repeat,
+        ];
+        let first = LoopbackServer::start(served).await.unwrap();
+        let second = LoopbackServer::start(if fallback { real.clone() } else { Vec::new() })
+            .await
+            .unwrap();
+        let queue = queue_on(&[&first, &second]).await;
+        let db = queue.db().clone();
+        let history = run(&queue, &db, &xml).await;
+        let status = if expected.is_some() {
+            JobStatus::Completed
+        } else {
+            JobStatus::Failed
+        };
+        assert_eq!(history.status, status, "{:?}", history.fail_message);
+        if expected.is_none() {
+            assert_eq!(
+                history.fail_message.as_deref(),
+                Some("Clip.mkv: the NZB lacks segments of this file")
+            );
+        }
+        let item = db.item_by_path("/content/tv/job/job.mkv").await.unwrap();
+        assert_eq!(item.and_then(|item| item.size), expected);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5658,4 +5869,119 @@ async fn import_stat_sample_is_capped_below_full_and_uncapped_at_100_percent() {
     assert!(meta(&db, "/content/tv/job/Keep.srt").await.is_some());
     assert!(meta(&db, "/content/tv/job/Drop.srt").await.is_none());
     assert_eq!(server.stat_commands(), media::IMPORT_SAMPLE_CAP);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_files_without_ybegin_size_import_and_reject_missing_tail() {
+    let strip_size = |articles: Vec<Article>| -> Vec<Article> {
+        articles
+            .into_iter()
+            .map(|mut a| {
+                let first_end = a.wire.iter().position(|&b| b == b'\n').unwrap() + 1;
+                let head = std::str::from_utf8(&a.wire[..first_end]).unwrap();
+                let size_pos = head.find(" size=").unwrap();
+                let after = head[size_pos + 6..].find(' ').unwrap() + size_pos + 6;
+                let mut wire = Vec::with_capacity(a.wire.len());
+                wire.extend_from_slice(&a.wire[..size_pos]);
+                wire.extend_from_slice(&a.wire[after..]);
+                a.wire = wire;
+                a
+            })
+            .collect()
+    };
+
+    // Single-article plain file without `=ybegin size=` imports cleanly.
+    let single_data = mkv(4096, 0x33);
+    let single_articles = strip_size(post("s1", "clip.mkv", &single_data, 4096));
+    let single_xml = nzb(&[("clip.mkv", &single_articles, single_data.len(), 4096)]);
+    let (_server, queue) = setup(single_articles).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &single_xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert!(meta(&db, "/content/tv/job/job.mkv").await.is_some());
+
+    // Multi-article plain file without `=ybegin size=` imports cleanly.
+    let multi_data = mkv(12 * 1024, 0x55);
+    let multi_articles = strip_size(post("m1", "clip.mkv", &multi_data, 4096));
+    assert_eq!(multi_articles.len(), 3);
+    let multi_xml = nzb(&[("clip.mkv", &multi_articles, multi_data.len(), 4096)]);
+    let (_server, queue) = setup(multi_articles.clone()).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &multi_xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert!(meta(&db, "/content/tv/job/job.mkv").await.is_some());
+
+    // Dropping the tail article still fails with missing articles rather than accepting
+    // a short prefix.
+    let (_server, queue) = setup(multi_articles[..2].to_vec()).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &multi_xml).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    assert!(
+        history
+            .fail_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Missing articles")),
+        "{:?}",
+        history.fail_message
+    );
+
+    // Duplicate part 2 served under part 3's ID (or repeated part 2 ID in the NZB)
+    // must never silently import a truncated 2-part file when `=ybegin size=` is absent.
+    let mut wrong_third = multi_articles[1].clone();
+    wrong_third.message_id = multi_articles[2].message_id.clone();
+    let dup_served = vec![
+        multi_articles[0].clone(),
+        multi_articles[1].clone(),
+        wrong_third.clone(),
+    ];
+    let (_server, queue) = setup(dup_served.clone()).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &multi_xml).await;
+    assert_eq!(history.status, JobStatus::Failed);
+
+    let repeated_xml = nzb(&[(
+        "clip.mkv",
+        &[
+            multi_articles[0].clone(),
+            multi_articles[1].clone(),
+            multi_articles[1].clone(),
+        ],
+        multi_data.len(),
+        4096,
+    )]);
+    let (_server, queue) = setup(multi_articles[..2].to_vec()).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &repeated_xml).await;
+    assert_eq!(history.status, JobStatus::Failed);
+
+    // When priority 0 serves a duplicate copy for part 3 and priority 1 has the real
+    // part 3, layout must probe priority 1 and import the full 3-part file.
+    let p0 = LoopbackServer::start(dup_served).await.unwrap();
+    let p1 = LoopbackServer::start(multi_articles).await.unwrap();
+    let queue = queue_on(&[&p0, &p1]).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, &multi_xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    let item = db
+        .item_by_path("/content/tv/job/job.mkv")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(item.size, Some(multi_data.len() as u64));
 }

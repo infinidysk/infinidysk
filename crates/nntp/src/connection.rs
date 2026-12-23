@@ -1069,7 +1069,7 @@ impl Connection {
         expect: Option<Expect>,
         replied: impl FnOnce(),
     ) -> Result<Body, Error> {
-        self.read_body_for(Workload::Stream, progress, expect, |_| replied())
+        self.read_body_for(Workload::Stream, progress, expect, false, |_| replied())
             .await
     }
 
@@ -1078,11 +1078,13 @@ impl Connection {
     /// Passes the status-line wait into `replied`: socket wait from the head of the
     /// queue, without local bandwidth pacing. It is zero when the status line was
     /// already buffered, as it often is with pipelining, so it is no round trip.
+    /// With `needs_size`, an article without `=ybegin size=` fails as [`Error::Yenc`].
     pub(crate) async fn read_body_for(
         &mut self,
         workload: Workload,
         progress: Option<&Progress>,
         expect: Option<Expect>,
+        needs_size: bool,
         replied: impl FnOnce(Duration),
     ) -> Result<Body, Error> {
         let requested = self.take_pending()?;
@@ -1102,7 +1104,7 @@ impl Connection {
         let mut streamed: Option<Arc<Streamed>> = None;
         let mut replied = Some(replied);
         let mut body_more = false;
-        let mut framer = BodyFramer::new(requested, expect, workload);
+        let mut framer = BodyFramer::new(requested, expect, workload).needs_size(needs_size);
 
         // Pay any carried-over bandwidth debt before reading the status line.
         self.pay().await;
@@ -2803,7 +2805,7 @@ mod tests {
         conn.send_body(id).unwrap();
         conn.flush().await.unwrap();
         let mut status = (Duration::MAX, Instant::now());
-        conn.read_body_for(Workload::Stream, None, None, |wait| {
+        conn.read_body_for(Workload::Stream, None, None, false, |wait| {
             status = (wait, Instant::now());
         })
         .await
@@ -2863,7 +2865,7 @@ mod tests {
         conn.send_body(&id).unwrap();
         conn.flush().await.unwrap();
         let read = conn
-            .read_body_for(Workload::Stream, None, None, |_| {})
+            .read_body_for(Workload::Stream, None, None, false, |_| {})
             .await;
         assert!(matches!(read, Err(Error::Timeout)), "{read:?}");
         let body_wait = conn.timing().body_wait;
@@ -2949,7 +2951,7 @@ mod tests {
         let mut waits = Vec::new();
         for _ in &corpus.articles {
             let mut status = Duration::MAX;
-            conn.read_body_for(Workload::Stream, None, None, |wait| status = wait)
+            conn.read_body_for(Workload::Stream, None, None, false, |wait| status = wait)
                 .await
                 .unwrap();
             waits.push((status, conn.timing().body_wait));

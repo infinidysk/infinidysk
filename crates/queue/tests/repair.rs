@@ -413,6 +413,41 @@ async fn reconstruction_replaces_crc_valid_corruption_beside_a_missing_article()
     }
 }
 
+/// Import accepts an article without `size=`, but repair cannot place one: PAR2 rebuilds it.
+#[tokio::test]
+async fn an_article_without_a_posted_size_is_rebuilt() {
+    let original = data(100_000);
+    let mut a = post("sizeless-a", "a.bin", &original, 1024);
+    let b = post("sizeless-b", "b.bin", &data(8192), 3000);
+    replace_wire(&mut a[1], b" size=100000 name=", b" name=");
+    let rebuilt = a[1].message_id.clone();
+    let nzb = Arc::new(document(&[("one", &a), ("two", &b)]));
+    let server = LoopbackServer::start(a.into_iter().chain(b))
+        .await
+        .expect("loopback server");
+    let result = infinidysk_queue::repair::execute(
+        &client(&server),
+        nzb,
+        Arc::new(metadata()),
+        infinidysk_par2::read(INDEX).set_id.expect("set ID"),
+        Limits {
+            requests: 1000,
+            ..limits()
+        },
+        false,
+        infinidysk_queue::repair::Context::default(),
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("one damaged article is reconstructed");
+    let (_, bytes) = result
+        .patches
+        .iter()
+        .find(|(patch, _)| patch.source.message_id.as_deref() == Some(rebuilt.as_str()))
+        .expect("the article without a size is published");
+    assert_eq!(bytes, &original[1024..2048]);
+}
+
 #[tokio::test]
 async fn recovery_rows_read_during_discovery_repair_after_the_volume_disappears() {
     let original = data(100_000);

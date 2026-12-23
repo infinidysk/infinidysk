@@ -202,15 +202,36 @@ async fn plan_cached(
     Nzb,
     Vec<Output>,
 ) {
+    let posted = files
+        .iter()
+        .enumerate()
+        .map(|(i, (name, data))| {
+            let articles = infinidysk_testkit::post(&format!("v{i}"), name, data, article);
+            (name.clone(), articles)
+        })
+        .collect();
+    plan_articles(posted, article, cache).await
+}
+
+/// [`plan_cached`] for files already split into articles.
+async fn plan_articles(
+    files: Vec<(String, Vec<infinidysk_testkit::Article>)>,
+    article: usize,
+    cache: Option<Arc<Mutex<Vec<Bytes>>>>,
+) -> (
+    infinidysk_testkit::LoopbackServer,
+    Arc<Job>,
+    Nzb,
+    Vec<Output>,
+) {
     use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
-    use infinidysk_testkit::{LoopbackServer, post};
+    use infinidysk_testkit::LoopbackServer;
 
     let mut articles = Vec::new();
     let mut nzb = Nzb::default();
-    for (i, (name, data)) in files.iter().enumerate() {
-        let posted = post(&format!("v{i}"), name, data, article);
+    for (name, posted) in files {
         nzb.files.push(nzb::File {
-            subject: name.clone(),
+            subject: name,
             date: None,
             segments: posted
                 .iter()
@@ -1294,4 +1315,121 @@ async fn an_omitted_range_needs_one_posting_for_its_protected_file() {
     assert!(
         matches!(result, Err(Error::Missing(reason)) if reason.ends_with("the NZB lacks segments of this file"))
     );
+}
+
+/// One PAR2 set describing `files` by name and length, all opening with `data`'s 16 KiB.
+fn descriptions(data: &[u8], files: &[(&str, u64)]) -> Vec<u8> {
+    use md5::{Digest as _, Md5};
+
+    let hash_16k = infinidysk_par2::hash_16k(data);
+    let mut index = Vec::new();
+    for (name, length) in files {
+        let mut name = name.as_bytes().to_vec();
+        let id = Md5::digest([&hash_16k[..], &length.to_le_bytes(), &name].concat());
+        name.resize(name.len().next_multiple_of(4), 0);
+        let rest = [
+            &[7; 16][..],
+            b"PAR 2.0\0FileDesc",
+            &id,
+            &Md5::digest(&name),
+            &hash_16k,
+            &length.to_le_bytes(),
+            &name,
+        ]
+        .concat();
+        index.extend_from_slice(b"PAR2\0PKT");
+        index.extend_from_slice(&(32 + rest.len() as u64).to_le_bytes());
+        index.extend_from_slice(&Md5::digest(&rest));
+        index.extend_from_slice(&rest);
+    }
+    index
+}
+
+/// Below 16 KiB the PAR2 prefix hash covers the whole source, so it proves an article without
+/// `size=` complete even when its `total=` claims more parts.
+#[tokio::test]
+async fn a_short_sizeless_article_with_a_higher_part_count_takes_its_par2_name() {
+    let data: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+    let mut posted = infinidysk_testkit::post("v", "clip.mkv", &data, data.len());
+    assert_eq!(posted.len(), 1);
+    let head = b"=ybegin part=1 total=2 line=128 name=clip.mkv\r\n";
+    let wire = &mut posted[0].wire;
+    let end = wire.iter().position(|&b| b == b'\n').unwrap();
+    wire.splice(..=end, head.iter().copied());
+    let index = descriptions(&data, &[("first.mkv", data.len() as u64)]);
+    let index = infinidysk_testkit::post("p", "set.par2", &index, data.len());
+    let (_server, _job, _nzb, outputs) = plan_articles(
+        vec![("clip.mkv".into(), posted), ("set.par2".into(), index)],
+        data.len(),
+        None,
+    )
+    .await;
+    let [output] = &outputs[..] else {
+        panic!("one file is posted")
+    };
+    assert_eq!(output.path, ["first.mkv"]);
+}
+
+/// Two articles of different widths post `total=3` and no `size=`. The first one's width does
+/// not bound the file: the decoded bytes end exactly at the PAR2 length, so nothing is lost.
+#[tokio::test]
+async fn uneven_sizeless_articles_with_a_higher_part_count_are_measured_against_par2() {
+    let data: Vec<u8> = (0..60_000u32).map(|i| (i % 251) as u8).collect();
+    let mut posted = [(1, 0..20_000), (3, 20_000..60_000)].map(|(part, range)| {
+        let id = format!("u{part}@test");
+        infinidysk_testkit::placed(&id, part, 3, data.len(), range.start, &data[range])
+    });
+    for article in &mut posted {
+        let field = format!(" size={}", data.len());
+        let at = article
+            .wire
+            .windows(field.len())
+            .position(|w| w == field.as_bytes())
+            .unwrap();
+        article.wire.drain(at..at + field.len());
+    }
+    let index = descriptions(&data, &[("first.mkv", data.len() as u64)]);
+    let index = infinidysk_testkit::post("p", "set.par2", &index, 31_000);
+    let (_server, _job, _nzb, outputs) = plan_articles(
+        vec![
+            ("clip.mkv".into(), posted.to_vec()),
+            ("set.par2".into(), index),
+        ],
+        31_000,
+        None,
+    )
+    .await;
+    let [output] = &outputs[..] else {
+        panic!("one file is posted")
+    };
+    assert_eq!(output.path, ["first.mkv"]);
+}
+
+/// Nothing in the articles says how long the file is, so a listing that lost its last one looks
+/// whole. PAR2 describes a source with this opening, and its length shows the loss, also when
+/// the opening spans several articles.
+#[tokio::test]
+async fn a_par2_length_shows_that_a_sizeless_listing_lost_its_tail() {
+    let data: Vec<u8> = (0..20_480u32).map(|i| (i % 251) as u8).collect();
+    for (width, count) in [(17_000, 2), (4096, 5)] {
+        let mut posted = infinidysk_testkit::post("v", "clip.mkv", &data, width);
+        assert_eq!(posted.len(), count);
+        for article in &mut posted {
+            for field in [format!(" total={count}"), " size=20480".to_owned()] {
+                let field = field.as_bytes();
+                let at = article.wire.windows(field.len()).position(|w| w == field);
+                let at = at.unwrap();
+                article.wire.drain(at..at + field.len());
+            }
+        }
+        let index = descriptions(&data, &[("first.mkv", data.len() as u64)]);
+        let index = infinidysk_testkit::post("p", "set.par2", &index, width);
+        let files = vec![("clip.mkv".into(), posted), ("set.par2".into(), index)];
+        let (_server, job, mut nzb, outputs) = plan_articles(files, width, None).await;
+        assert_eq!(outputs.len(), 1);
+
+        nzb.files[0].segments.pop();
+        let planned = plan(&job, &nzb, 0, Instant::now(), &mut Timings::default(), &[]).await;
+        assert!(matches!(planned, Err(Error::Missing(_))));
+    }
 }

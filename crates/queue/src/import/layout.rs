@@ -117,6 +117,38 @@ async fn check_pair(
     Ok(None)
 }
 
+#[derive(Clone, Copy)]
+struct Coverage {
+    end: u64,
+    placed: usize,
+    all_present: bool,
+    unused_empty: bool,
+    /// What the copies placed so far, and unused repeats of them, posted about the whole file.
+    posted: Posted,
+}
+
+/// The `=ybegin size=` and `total=` that placed copies posted. A first part without them
+/// says nothing, but a later part that has them still bounds the file.
+#[derive(Clone, Copy, Default)]
+struct Posted {
+    /// Smallest and largest nonzero `size=`.
+    size: Option<(u64, u64)>,
+    /// Largest nonzero `total=`.
+    total: Option<u32>,
+}
+
+impl Posted {
+    fn add(&mut self, copy: &Placed) {
+        if copy.file_size > 0 {
+            let (low, high) = self.size.unwrap_or((copy.file_size, copy.file_size));
+            self.size = Some((low.min(copy.file_size), high.max(copy.file_size)));
+        }
+        if let Some(total) = copy.total.filter(|&t| t > 0) {
+            self.total = Some(self.total.map_or(total, |t| t.max(total)));
+        }
+    }
+}
+
 /// Decoded segment sizes. Posters split files into equal parts, so the first part's size
 /// and the file size give every offset; the last segment's yEnc header confirms it. Some
 /// posters write a wrong `=ybegin size=` but right offsets: a last segment ending past it
@@ -143,7 +175,6 @@ pub(super) async fn layout(
         .checked_sub(part * (n - 1))
         .filter(|&last| first.offset == 0 && last > 0 && last <= part);
     let proven = proof.as_ref().map(|p| p.file_length);
-    let complete = |end: u64| end == total || proven == Some(end) || (archive && end > total);
     let tail = usize::try_from(n - 1).expect("segment count came from a Vec");
     // The listing is then not the posted order, and only decoded offsets can place it.
     // For a RAR volume or a file PAR2 sizes, the last article is still read first: it can
@@ -162,17 +193,45 @@ pub(super) async fn layout(
         );
     }
     // Keep the early exit when both the numbering and size show a short
-    // listing. If the count fits, let the decoded offsets decide.
+    // listing. If the count fits, let the decoded offsets decide. Without a posted
+    // size, a PAR2 proof binds only when the listed bytes cover its length, so measure:
+    // `complete` then requires that exact length. The first article's width says nothing
+    // about the others.
     let gap = gap && !repeated;
     let unordered = repeated || gap || conflict;
     let count_short = first.total.is_some_and(|t| u64::from(t) > n);
-    let mut short = (gap || count_short) && !(last.is_some() && (gap || conflict));
+    let proof_decides = total == 0 && proven.is_some();
+    let mut short =
+        (gap || count_short) && !(last.is_some() && (gap || conflict)) && !proof_decides;
+    let can_complete_without_size = !gap && !count_short;
+    let complete = |c: Coverage| {
+        if total > 0 {
+            c.end == total || proven == Some(c.end) || (archive && c.end > total)
+        } else if proven == Some(c.end) {
+            true
+        } else if proven.is_none() && c.all_present && can_complete_without_size {
+            // Sizes that disagree leave no end to stop at, unless a RAR volume runs past them.
+            let sized = c.posted.size.is_none_or(|(low, high)| {
+                (low == high && c.end == high) || (archive && c.end > high)
+            });
+            sized
+                // The largest count posted: a later part can show the first one's too low.
+                && match first.total.filter(|&t| t > 0).max(c.posted.total) {
+                    Some(t) => c.placed >= t as usize,
+                    None => c.unused_empty,
+                }
+        } else {
+            false
+        }
+    };
     let verify = job.verify_article_offsets && n > 2;
     // Taken before the body is cut. Only offset verification compares it.
     let placed = |b: &Body| Placed {
         offset: b.offset,
         len: b.data.len() as u64,
         digest: verify.then(|| digest(&b.data)),
+        file_size: b.file_size,
+        total: b.total,
     };
     // A fitting tail proves the combined length of the preceding articles,
     // but two interior lengths can change by opposite amounts. `last_copy`
@@ -183,7 +242,7 @@ pub(super) async fn layout(
                 return measure(job, &name, &ids, complete, false, &[]).await;
             }
             // Infer only the unavailable tail. Prove every preceding byte.
-            let prefix = |end| end == total - last;
+            let prefix = |c: Coverage| c.end == total - last;
             let mut sizes = measure(job, &name, &ids[..tail], prefix, false, &[]).await?;
             sizes.push((ids[tail].clone(), last));
             Ok(sizes)
@@ -203,6 +262,8 @@ pub(super) async fn layout(
                     offset: 0,
                     len: part,
                     digest: first.digest,
+                    file_size: first.file_size,
+                    total: first.total,
                 }),
             );
             bodies.push(last_copy);
@@ -285,6 +346,16 @@ pub(super) async fn layout(
             trusted = true;
             ids.into_iter().map(|id| (id, last)).collect()
         }
+        // Single-article file without `=ybegin size=`: accept `first` directly when PAR2
+        // gives its exact length or, without PAR2, when nothing says more parts are missing.
+        _ if n == 1
+            && total == 0
+            && first.offset == 0
+            && proven.map_or(!short, |p| p == first.len) =>
+        {
+            trusted = true;
+            ids.into_iter().map(|id| (id, first.len)).collect()
+        }
         // No expected offset: a wrong part must reach `measure`, not look missing.
         _ if n > 1
             && first.offset == 0
@@ -312,9 +383,17 @@ pub(super) async fn layout(
                         && b.offset == part * (n - 1)
                         && (1..=part).contains(&(b.data.len() as u64))
                         && b.offset + b.data.len() as u64 > total
-                        && complete(b.offset + b.data.len() as u64) =>
+                        && complete(Coverage {
+                            end: b.offset + b.data.len() as u64,
+                            placed: 0,
+                            all_present: false,
+                            unused_empty: false,
+                            posted: Posted::default(),
+                        }) =>
                 {
-                    tracing::debug!(target: "infinidysk_queue::import", file = name, claimed = total, "posted size disproved");
+                    if total > 0 {
+                        tracing::debug!(target: "infinidysk_queue::import", file = name, claimed = total, "posted size disproved");
+                    }
                     let copy = placed(&b);
                     cached.push((ids[tail].clone(), last_held(b)));
                     trusted = true;
@@ -322,6 +401,7 @@ pub(super) async fn layout(
                 }
                 (_, b) => {
                     if (archive || proven.is_some())
+                        && total > 0
                         && let Some(b) = b
                         && b.offset + b.data.len() as u64 > total
                     {
@@ -351,6 +431,25 @@ pub(super) async fn layout(
         }
     }
     Ok(volume)
+}
+
+/// Without a posted size a listing that lost its tail looks whole. If PAR2 describes sources
+/// with this opening, the articles must add up to the length of one of them.
+pub(super) async fn check_length(job: &Job, volume: &Volume, par2: &Par2) -> Result<(), Error> {
+    if par2.files.is_empty() {
+        return Ok(());
+    }
+    let hash = infinidysk_par2::hash_16k(&volume.read(job, 0, HEAD as u64).await?);
+    let mut lengths = par2
+        .files
+        .iter()
+        .filter(|(_, _, f)| f.hash_16k == hash)
+        .map(|(_, _, f)| f.length)
+        .peekable();
+    if lengths.peek().is_some() && !lengths.any(|length| length == volume.size()) {
+        return Err(lacks(&volume.name));
+    }
+    Ok(())
 }
 
 fn volume(
@@ -498,9 +597,12 @@ pub(super) async fn recovered(
             offset: body.offset,
             len,
             digest: None,
+            file_size: body.file_size,
+            total: body.total,
         }));
     }
-    let (mut sizes, _) = arrange(job, name, ids, &bodies, |n| n == length, &repairs, true).await?;
+    let (mut sizes, _) =
+        arrange(job, name, ids, &bodies, |c| c.end == length, &repairs, true).await?;
     if sizes.len() < checked.len() || sizes.iter().zip(&checked).any(|(s, c)| s.1 != c.1) {
         return Err(lacks(name));
     }
@@ -553,7 +655,7 @@ async fn measure(
     job: &Arc<Job>,
     name: &str,
     ids: &[String],
-    complete: impl Fn(u64) -> bool,
+    complete: impl Fn(Coverage) -> bool,
     short: bool,
     repairs: &[Omitted],
 ) -> Result<Vec<(String, u64)>, Error> {
@@ -582,7 +684,7 @@ async fn place(
     name: &str,
     ids: &[String],
     bodies: &[Option<Placed>],
-    complete: impl Fn(u64) -> bool,
+    complete: impl Fn(Coverage) -> bool,
     repairs: &[Omitted],
     probe_copies: bool,
 ) -> Result<Vec<(String, u64)>, Error> {
@@ -602,7 +704,7 @@ async fn arrange(
     name: &str,
     ids: &[String],
     bodies: &[Option<Placed>],
-    complete: impl Fn(u64) -> bool,
+    complete: impl Fn(Coverage) -> bool,
     repairs: &[Omitted],
     probe_copies: bool,
 ) -> Result<(Vec<(String, u64)>, bool), Error> {
@@ -627,9 +729,23 @@ async fn arrange(
                 .any(|&i| bodies[i].is_some_and(|b| offset + b.len > end))
         })
     };
+    let lost = bodies.iter().any(Option::is_none);
+    let mut posted = Posted::default();
     let mut sizes = Vec::with_capacity(ids.len());
     // The copies used at an offset that other entries still claimed.
     let mut contested: HashSet<Placed> = HashSet::new();
+    // What the used copies posted, plus the unused ones that repeat their bytes: a repeat
+    // can show a higher part count. Counted when asked, as a probe can still replace a repeat.
+    let claims = |mut posted: Posted,
+                  unused: &HashMap<u64, BTreeSet<usize>>,
+                  contested: &HashSet<Placed>| {
+        for copy in unused.values().flatten().filter_map(|&i| bodies[i]) {
+            if contested.contains(&copy) {
+                posted.add(&copy);
+            }
+        }
+        posted
+    };
     let (mut end, mut next) = (0, 0);
     loop {
         // Unused entries from the one listed after the last used, wrapping around.
@@ -653,7 +769,13 @@ async fn arrange(
         // end nothing is asked unless an unused entry reaches past it.
         if probe_copies
             && found.is_none()
-            && (!complete(end) || beyond(&unused, end))
+            && (!complete(Coverage {
+                end,
+                placed: sizes.len(),
+                all_present: !lost,
+                unused_empty: unused.values().all(BTreeSet::is_empty),
+                posted: claims(posted, &unused, &contested),
+            }) || beyond(&unused, end))
             && !(end == 0 && repairs.iter().any(|k| k.range.start == 0))
         {
             let mut spare = true;
@@ -693,7 +815,13 @@ async fn arrange(
             continue;
         };
         if ordered
-            && !complete(end + copy.len)
+            && !complete(Coverage {
+                end: end + copy.len,
+                placed: sizes.len() + 1,
+                all_present: false,
+                unused_empty: false,
+                posted,
+            })
             && !unused.contains_key(&(end + copy.len))
             && let Some(Some(after)) = bodies.get(i + 1)
             && let Some(span) = after.offset.checked_sub(end)
@@ -711,10 +839,18 @@ async fn arrange(
         }
         end += copy.len;
         next = i + 1;
+        posted.add(&copy);
         sizes.push((ids[i].clone(), copy.len));
     }
-    if beyond(&unused, end) || !complete(end) {
-        let lost = bodies.iter().any(Option::is_none);
+    if beyond(&unused, end)
+        || !complete(Coverage {
+            end,
+            placed: sizes.len(),
+            all_present: !lost,
+            unused_empty: unused.values().all(BTreeSet::is_empty),
+            posted: claims(posted, &unused, &contested),
+        })
+    {
         return Err(if lost { missing(name) } else { lacks(name) });
     }
     let surplus: usize = unused.values().map(BTreeSet::len).sum();

@@ -46,3 +46,23 @@ pub(crate) fn loopback_client(server: &infinidysk_testkit::LoopbackServer) -> Cl
         backbone: None,
     }])
 }
+
+#[cfg(test)]
+mod tests {
+    use infinidysk_testkit::{LoopbackServer, post};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn an_article_without_a_posted_size_gives_no_geometry() {
+        let mut articles = post("p", "a.bin", &[7; 100], 100);
+        let wire = &mut articles[0].wire;
+        let at = wire.windows(9).position(|w| w == b" size=100").unwrap();
+        wire.drain(at..at + 9);
+        let id = articles[0].message_id.clone();
+        let server = LoopbackServer::start(articles).await.unwrap();
+        let error = article(&loopback_client(&server), &id).await.unwrap_err();
+        assert!(matches!(error, Error::Yenc("missing =ybegin size")));
+        assert!(!is_provider_error(&error));
+    }
+}
