@@ -151,11 +151,15 @@ async fn deobfuscate(outputs: &mut [Output], release: &str) {
         let Some((stem, _)) = file.rsplit_once('.') else {
             continue;
         };
-        if names::is_video(file) && names::is_obfuscated(stem) {
-            if names::episode(file).is_some() && episodes.contains_key(&folder(dirs)) {
-                kept.insert(format!("{}/{}", folder(dirs), fold(stem)));
-                continue;
-            }
+        if !names::is_video(file) {
+            continue;
+        }
+        // Readable names too: a rename of another video's shorter stem could claim them.
+        if names::episode(file).is_some() && episodes.contains_key(&folder(dirs)) {
+            kept.insert(format!("{}/{}", folder(dirs), fold(stem)));
+            continue;
+        }
+        if names::is_obfuscated(stem) {
             let name = dirs
                 .iter()
                 .rev()

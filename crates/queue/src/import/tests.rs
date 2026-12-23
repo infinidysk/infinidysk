@@ -1098,7 +1098,7 @@ async fn names_obfuscated_videos_after_their_folder_or_release() {
 
 #[tokio::test]
 async fn keeps_different_episode_tags_in_one_folder() {
-    let cases: [(&[&str], &[&str]); 8] = [
+    let cases: [(&[&str], &[&str]); 9] = [
         // A pack keeps its tags; its untagged video is still renamed, with its sidecar.
         (
             &[
@@ -1145,6 +1145,21 @@ async fn keeps_different_episode_tags_in_one_folder() {
                 "S01.e01.en.srt",
                 "S01.E02.mkv",
                 "S01.E02.en.srt",
+            ],
+        ),
+        // Nor a readable one.
+        (
+            &[
+                "S01.mkv",
+                "S01.E01.Some.Title.mkv",
+                "S01.E02.Some.Other.Title.mkv",
+                "S01.E02.Some.Other.Title.en.srt",
+            ],
+            &[
+                "Release.mkv",
+                "S01.E01.Some.Title.mkv",
+                "S01.E02.Some.Other.Title.mkv",
+                "S01.E02.Some.Other.Title.en.srt",
             ],
         ),
         // One episode takes the release name, also when it was posted twice.
