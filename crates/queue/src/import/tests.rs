@@ -1132,10 +1132,17 @@ async fn keeps_different_episode_tags_in_one_folder() {
         ),
         // Another video's shorter stem does not claim a kept file.
         (
-            &["S01.mkv", "S01.E01.mkv", "S01.E02.mkv", "S01.E02.en.srt"],
+            &[
+                "S01.mkv",
+                "S01.E01.mkv",
+                "S01.e01.en.srt",
+                "S01.E02.mkv",
+                "S01.E02.en.srt",
+            ],
             &[
                 "Release.mkv",
                 "S01.E01.mkv",
+                "S01.e01.en.srt",
                 "S01.E02.mkv",
                 "S01.E02.en.srt",
             ],

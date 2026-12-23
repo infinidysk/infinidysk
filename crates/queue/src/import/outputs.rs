@@ -142,7 +142,7 @@ async fn deobfuscate(outputs: &mut [Output], release: &str) {
         }
     }
     episodes.retain(|_, found| found.len() > 1);
-    // Paths without extension of the videos that keep their names.
+    // Folded paths without extension of the videos that keep their names.
     let mut kept: HashSet<String> = HashSet::new();
     let mut renames: Vec<(Vec<String>, String, String)> = Vec::new();
     for output in outputs.iter() {
@@ -153,7 +153,7 @@ async fn deobfuscate(outputs: &mut [Output], release: &str) {
         };
         if names::is_video(file) && names::is_obfuscated(stem) {
             if names::episode(file).is_some() && episodes.contains_key(&folder(dirs)) {
-                kept.insert(format!("{}/{stem}", dirs.join("/")));
+                kept.insert(format!("{}/{}", folder(dirs), fold(stem)));
                 continue;
             }
             let name = dirs
@@ -167,12 +167,11 @@ async fn deobfuscate(outputs: &mut [Output], release: &str) {
     for output in outputs {
         tokio::task::consume_budget().await;
         let (file, dirs) = output.path.split_last_mut().expect("paths are never empty");
-        let path = format!("{}/{file}", dirs.join("/"));
+        let parent = folder(dirs);
         // Another video's shorter stem, such as `S01`, must not claim the files of `S01.E01`.
-        let start = path.len() - file.len();
         if file
             .match_indices('.')
-            .any(|(at, _)| kept.contains(&path[..start + at]))
+            .any(|(at, _)| kept.contains(&format!("{parent}/{}", fold(&file[..at]))))
         {
             continue;
         }
