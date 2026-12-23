@@ -629,9 +629,10 @@ fn skips(q: &Part<'_>, p: &Part<'_>) -> bool {
     !next && (q.num.is_none() || p.num.is_none())
 }
 
-/// Joins parts by member name alone, for volumes their file names do not order. Each
-/// start needs exactly one complete chain of parts with its name, and a part that could
-/// belong elsewhere fails the set rather than risk a member made of two files' bytes.
+/// Joins parts by member name, for volumes their file names do not order. Each start needs
+/// exactly one complete chain of parts with its name or, in a named set, one that the
+/// headers prove with renamed parts; see [`proven`]. A part that could belong elsewhere
+/// fails the set rather than risk a member made of two files' bytes.
 fn by_name(parts: &[Part<'_>], named: bool) -> Result<Vec<Vec<usize>>, Error> {
     let mut names: BTreeMap<&str, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
     for (i, p) in parts.iter().enumerate() {
@@ -659,7 +660,7 @@ fn by_name(parts: &[Part<'_>], named: bool) -> Result<Vec<Vec<usize>>, Error> {
     };
     let unplaced: Vec<Part<'_>> = parts.iter().map(|p| Part { place: None, ..*p }).collect();
     let mut owners = vec![0_usize; parts.len()];
-    let (mut chains, mut error) = (Vec::new(), None);
+    let (mut chains, mut incomplete) = (Vec::new(), Vec::new());
     let mut open_heads = Vec::new();
     for (&name, (heads, rest)) in &names {
         let blocked = heads.iter().chain(rest).any(|&i| parts[i].blocked);
@@ -718,11 +719,13 @@ fn by_name(parts: &[Part<'_>], named: bool) -> Result<Vec<Vec<usize>>, Error> {
                 return Err(ambiguous(name));
             }
         }
-        if open.is_empty() && spare.iter().all(|&i| absorbed(i)) {
+        let left = spare.iter().copied().filter(|&i| !absorbed(i));
+        let left: Vec<usize> = open.iter().copied().chain(left).collect();
+        if left.is_empty() {
             continue;
         }
+        incomplete.push((name, left));
         if optional(name) {
-            warn_incomplete(name);
             continue;
         }
         // A middle part that could follow either of two open starts, or one of two that
@@ -739,7 +742,6 @@ fn by_name(parts: &[Part<'_>], named: bool) -> Result<Vec<Vec<usize>>, Error> {
                 return Err(ambiguous(name));
             }
         }
-        error.get_or_insert_with(|| missing(name, false));
     }
     let spare: Vec<usize> = (0..parts.len())
         .filter(|&i| !parts[i].head() && owners[i] == 0)
@@ -750,8 +752,9 @@ fn by_name(parts: &[Part<'_>], named: bool) -> Result<Vec<Vec<usize>>, Error> {
     // could use, is in doubt; the listing order settles neither. A blocked start only
     // competes, and a doubt names a required member first.
     let mut taken: HashMap<usize, usize> = HashMap::new();
+    let mut kept = HashSet::new();
     open_heads.sort_by_cached_key(|&h: &usize| (parts[h].blocked, optional(parts[h].name())));
-    for h in open_heads {
+    for &h in &open_heads {
         let blocked = parts[h].blocked;
         let chain = match complete(&unplaced, h, renamed) {
             Found::One(chain) => chain,
@@ -783,8 +786,45 @@ fn by_name(parts: &[Part<'_>], named: bool) -> Result<Vec<Vec<usize>>, Error> {
                 taken.insert(i, i);
             }
         }
+        // As in [`joined`], a part with the name of another start is not a renamed one.
+        let own = |&i: &usize| {
+            let name = parts[i].name();
+            name == parts[h].name() || names[name].0.is_empty()
+        };
+        if !blocked && chain[1..].iter().all(own) && proven(&unplaced, &chain, &open_heads, &spare)
+        {
+            kept.extend(chain.iter().copied());
+            chains.push(chain);
+        }
+    }
+    let mut error = None;
+    for (name, left) in incomplete {
+        if left.iter().all(|i| kept.contains(i)) {
+            continue;
+        }
+        if optional(name) {
+            warn_incomplete(name);
+        } else {
+            error.get_or_insert_with(|| missing(name, false));
+        }
     }
     unrivalled(&unplaced, chains, &spare, named, error)
+}
+
+/// Whether the headers alone prove a complete `chain` with renamed parts: each part has a
+/// volume number and the member's size, and no other open start or spare middle part could
+/// lead into one of them.
+fn proven(parts: &[Part<'_>], chain: &[usize], open_heads: &[usize], spare: &[usize]) -> bool {
+    let middles = spare.iter().filter(|&&i| parts[i].e.split_after);
+    let members: HashSet<usize> = chain.iter().copied().collect();
+    let mut others = open_heads
+        .iter()
+        .chain(middles)
+        .filter(|i| !members.contains(i));
+    chain
+        .iter()
+        .all(|&i| parts[i].num.is_some() && parts[i].e.size.is_some())
+        && !others.any(|&o| chain[1..].iter().any(|&i| leads(&parts[o], &parts[i])))
 }
 
 /// The complete `chains`, then `error`. A `spare` part that no complete chain uses and

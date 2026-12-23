@@ -645,6 +645,82 @@ async fn file_names_alone_do_not_settle_a_renamed_part() {
     }
 }
 
+// The file names contradict the header numbers, so only the headers can tell which member
+// a renamed part continues. Each volume is `(file number, header number, name, total, bytes,
+// split before, split after)`.
+#[tokio::test]
+async fn headers_alone_join_a_renamed_part_only_to_its_one_possible_owner() {
+    type Volume<'a> = (u8, Option<u16>, &'a str, usize, &'a [u8], bool, bool);
+    const MISSING: Option<&str> = Some("clip.mkv: RAR volumes are missing");
+    let video = noisy_mkv(87, 40_000);
+    let other = noisy_mkv(88, 40_000);
+    let (first, rest) = video.split_at(10_000);
+    let (second, tail) = rest.split_at(10_000);
+    let clip = (3, Some(0), "clip.mkv", 40_000, first, false, true);
+    let middle = (1, Some(1), "new.mkv", 40_000, second, true, true);
+    let end = |number, name| (2, number, name, 40_000, tail, true, false);
+    let last = end(Some(2), "new.mkv");
+    let cases: [(Vec<Volume<'_>>, Option<&str>); 6] = [
+        (vec![clip, middle, last], None),
+        // The rest of a sidecar's name does not make the video incomplete.
+        (vec![clip, middle, end(Some(2), "new.bin")], None),
+        // Without its number, the last part could come from anywhere.
+        (vec![clip, middle, end(None, "new.mkv")], MISSING),
+        // Another start of that size may have lost the volume before the last part.
+        (
+            vec![
+                clip,
+                middle,
+                last,
+                (4, Some(0), "a.nfo", 40_000, &other[..5_000], false, true),
+            ],
+            MISSING,
+        ),
+        // The last part has the name of another member's start.
+        (
+            vec![
+                clip,
+                middle,
+                last,
+                (4, Some(3), "new.mkv", 9_000, &other[..5_000], false, true),
+            ],
+            MISSING,
+        ),
+        // Two last parts fit.
+        (
+            vec![
+                clip,
+                middle,
+                last,
+                (4, Some(2), "new.mkv", 40_000, &other[20_000..], true, false),
+            ],
+            Some("clip.mkv: RAR continuation is ambiguous across volumes"),
+        ),
+    ];
+    for (case, (volumes, failure)) in cases.into_iter().enumerate() {
+        let files: Vec<_> = volumes
+            .iter()
+            .map(|&(file, number, name, total, data, before, after)| {
+                let part = rar4_part(name, total, data, before, after);
+                let mut volume = rar4_volume(number.unwrap_or(0), !after, &[part]);
+                if number.is_none() {
+                    // The end-of-archive header holds the volume number.
+                    volume.truncate(volume.len() - 9);
+                }
+                (format!("s.part{file:02}.rar"), volume)
+            })
+            .collect();
+        let (server, db, history) = import_posted(&files, 16_384).await;
+        assert_eq!(history.fail_message.as_deref(), failure, "case {case}");
+        if failure.is_some() {
+            assert_eq!(db.children(ItemId::CONTENT).await.unwrap().len(), 0);
+        } else {
+            assert_eq!(published(&db).await, [("job.mkv".to_owned(), 40_000)]);
+            check_reads(&vfs_on(&server, &db), "job.mkv", &video, 20_000).await;
+        }
+    }
+}
+
 // The sidecar after the video misses a middle volume, or every volume after its first.
 #[tokio::test]
 async fn a_sidecar_with_a_gap_or_no_closer_leaves_the_video_to_import() {
