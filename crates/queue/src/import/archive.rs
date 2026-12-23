@@ -433,7 +433,7 @@ impl<'a> RarAssembly<'a> {
                     (scan.vol.part(e.data.clone(), e.split_after)?, None)
                 };
                 let opened = if e.split_before {
-                    let matches = self.matching_members(scan, scan_idx, e);
+                    let matches = self.matching_members((scan_idx, entry_idx));
                     if matches.is_empty() {
                         if let Some(m) = self.ambiguous_renamed_target((scan_idx, entry_idx), e) {
                             return Err(Error::Unrepairable(format!(
@@ -538,7 +538,7 @@ impl<'a> RarAssembly<'a> {
                                             )
                                     }) || (other_entry.name != *dropped_name
                                         && !self
-                                            .renamed_candidates(&self.scans[cs], cs, other_entry)
+                                            .renamed_candidates((cs, ce), (scan_idx, entry_idx))
                                             .is_empty());
                                     let owned_by_other_opener = other_entry.name != *dropped_name
                                         && self.has_owner_for(
@@ -608,63 +608,47 @@ impl<'a> RarAssembly<'a> {
         Ok(self.members)
     }
 
-    /// Open members that continuation `e` plausibly continues.
-    fn matching_members(
-        &self,
-        scan: &ScannedVolume,
-        scan_idx: usize,
-        e: &rar::Entry,
-    ) -> Vec<usize> {
+    /// Open members that the continuation at `at` plausibly continues.
+    fn matching_members(&self, at: (usize, usize)) -> Vec<usize> {
+        let scan = &self.scans[at.0];
+        let e = &scan.entries[at.1];
         let same: Vec<usize> = self
             .open_members
             .iter()
             .copied()
             .filter(|&i| {
                 let m = &self.members[i];
-                m.name == e.name && fits(m, scan, scan_idx, e)
+                m.name == e.name && fits(m, scan, at.0, e)
             })
             .collect();
         if !same.is_empty() || !self.named {
             return same;
         }
-        self.renamed_target(scan, scan_idx, e).into_iter().collect()
+        self.renamed_target(at).into_iter().collect()
     }
 
-    /// In a named set, the one open member a renamed continuation `e` joins: no open
-    /// member carries its name and exactly one open member fits it, so an abandoned
-    /// member that cannot take `e` does not block the one that can.
-    fn renamed_target(
-        &self,
-        scan: &ScannedVolume,
-        scan_idx: usize,
-        e: &rar::Entry,
-    ) -> Option<usize> {
-        match self.renamed_candidates(scan, scan_idx, e)[..] {
+    /// In a named set, the one open member the renamed continuation at `at` joins: no open
+    /// member of its name can take it and exactly one open member fits it, so an abandoned
+    /// member that cannot take it does not block the one that can.
+    fn renamed_target(&self, at: (usize, usize)) -> Option<usize> {
+        match self.renamed_candidates(at, at)[..] {
             [i] => Some(i),
             _ => None,
         }
     }
 
-    /// In a named set, every open member a renamed continuation `e` fits, or none when an
-    /// open member carries its name.
-    fn renamed_candidates(
-        &self,
-        scan: &ScannedVolume,
-        scan_idx: usize,
-        e: &rar::Entry,
-    ) -> Vec<usize> {
-        if !self.named
-            || self
-                .open_members
-                .iter()
-                .any(|&i| self.members[i].name == e.name)
-        {
+    /// In a named set, every open member the renamed continuation at `coord` fits when
+    /// assembly reaches `at`, or none when an open member of its own name can take it.
+    fn renamed_candidates(&self, coord: (usize, usize), at: (usize, usize)) -> Vec<usize> {
+        if !self.named || self.has_open_owner_for(coord, at, at) {
             return Vec::new();
         }
+        let scan = &self.scans[coord.0];
+        let e = &scan.entries[coord.1];
         self.open_members
             .iter()
             .copied()
-            .filter(|&i| fits(&self.members[i], scan, scan_idx, e))
+            .filter(|&i| fits(&self.members[i], scan, coord.0, e))
             .collect()
     }
 
@@ -672,7 +656,7 @@ impl<'a> RarAssembly<'a> {
     /// at `at` fits several open members, so nothing tells which one it continues. A
     /// continuation that an opener still to come can reach by its own name is not renamed.
     fn ambiguous_renamed_target(&self, at: (usize, usize), e: &rar::Entry) -> Option<&Member> {
-        let fitting = self.renamed_candidates(&self.scans[at.0], at.0, e);
+        let fitting = self.renamed_candidates(at, at);
         if fitting.len() < 2 || self.has_owner_for(at, at, at) {
             return None;
         }
@@ -683,9 +667,9 @@ impl<'a> RarAssembly<'a> {
     }
 
     /// Whether the unread continuation at `coord` competes for `self.members[m_idx]` when
-    /// assembly reaches `at`: by name, or as a renamed continuation that fits it. One that
-    /// fits several open members competes for each, because closing the others would leave
-    /// it a single target, unless a member of its own name can take it.
+    /// assembly reaches `at`: by name, or as a renamed continuation that fits it, unless a
+    /// member of its own name can take it. One that fits several open members competes for
+    /// each, because closing the others would leave it a single target.
     fn competes_for(&self, m_idx: usize, coord: (usize, usize), at: (usize, usize)) -> bool {
         let m = &self.members[m_idx];
         let scan = &self.scans[coord.0];
@@ -693,8 +677,7 @@ impl<'a> RarAssembly<'a> {
         if other.name == m.name {
             return fits(m, scan, coord.0, other);
         }
-        let fitting = self.renamed_candidates(scan, coord.0, other);
-        fitting.contains(&m_idx) && (fitting.len() == 1 || !self.has_owner_for(coord, at, at))
+        self.renamed_candidates(coord, at).contains(&m_idx) && !self.has_owner_for(coord, at, at)
     }
 
     /// Unskipped continuations (after `at`, plus earlier headless entries when scans are
@@ -761,13 +744,25 @@ impl<'a> RarAssembly<'a> {
         taken: (usize, usize),
     ) -> bool {
         let name = self.scans[coord.0].entries[coord.1].name.as_str();
+        self.has_open_owner_for(coord, at, taken)
+            || self
+                .unread_split_openers(name, at)
+                .any(|m| self.can_reach(&m, coord, at, taken))
+    }
+
+    /// Whether a member still open can take the continuation at `coord` by its own name, as
+    /// in `has_owner_for`. An open member that cannot take it does not reserve it.
+    fn has_open_owner_for(
+        &self,
+        coord: (usize, usize),
+        at: (usize, usize),
+        taken: (usize, usize),
+    ) -> bool {
+        let name = self.scans[coord.0].entries[coord.1].name.as_str();
         self.open_members
             .iter()
             .map(|&i| &self.members[i])
             .any(|m| m.name == name && self.can_reach(m, coord, at, taken))
-            || self
-                .unread_split_openers(name, at)
-                .any(|m| self.can_reach(&m, coord, at, taken))
     }
 
     /// The members that unskipped split openers named `name` after `at` start.
@@ -865,24 +860,22 @@ impl<'a> RarAssembly<'a> {
         at: (usize, usize),
         taken: (usize, usize),
     ) -> (PartsBy<'_, u32>, PartsBy<'_, usize>) {
-        // The lowest volume that opens each name, or `None` when it can precede any part. A
-        // middle whose own name is open by then is not a renamed part of `owner`.
-        let mut opened: HashMap<&str, Option<u32>> = HashMap::new();
-        if self.named {
-            for (s_idx, e_idx) in self.entries_from(at) {
-                let scan = &self.scans[s_idx];
-                let e = &scan.entries[e_idx];
-                if !e.split_before && e.split_after && !self.skip_entries.contains(&(s_idx, e_idx))
-                {
-                    opened
-                        .entry(&e.name)
-                        .and_modify(|first| *first = (*first).min(scan.number))
-                        .or_insert(scan.number);
-                }
-            }
-            for &i in &self.open_members {
-                opened.insert(&self.members[i].name, None);
-            }
+        // The members each name can stand for: those still open and those unread openers
+        // start. A middle that one of its own name can take is not a renamed part of `owner`.
+        // ponytail: volumes and headers decide that, not whether parts lead there, because
+        // `can_reach` calls this. Upgrade to a bounded search if real sets need it.
+        let unread: Vec<Member> = if self.named {
+            self.entries_from(at)
+                .filter(|coord| !self.skip_entries.contains(coord))
+                .filter_map(|coord| self.split_opener(coord))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut by_name: HashMap<&str, Vec<&Member>> = HashMap::new();
+        let open = self.open_members.iter().map(|&i| &self.members[i]);
+        for m in open.chain(&unread) {
+            by_name.entry(&m.name).or_default().push(m);
         }
 
         let mut numbered: PartsBy<'_, u32> = BTreeMap::new();
@@ -903,9 +896,17 @@ impl<'a> RarAssembly<'a> {
             }
             let joins = other.name == owner.name
                 || (self.named
-                    && opened.get(other.name.as_str()).is_none_or(|first| {
-                        first.zip(scan.number).is_some_and(|(first, v)| first >= v)
-                    }));
+                    && !by_name
+                        .get(other.name.as_str())
+                        .into_iter()
+                        .flatten()
+                        .any(|m| {
+                            m.last_scan != s_idx
+                                && m.last_volume
+                                    .zip(scan.number)
+                                    .is_none_or(|(last, v)| last < v)
+                                && headers_agree(m, scan, other, true)
+                        }));
             if !joins {
                 continue;
             }
@@ -988,13 +989,11 @@ impl<'a> RarAssembly<'a> {
             self.split_opener(coord)
                 .filter(|opener| fits(opener, cur_scan, at.0, e))
         };
-        // As in `renamed_candidates`, an open member of its name rules a renamed join out.
-        // One that joins no open member can still belong to a later opener of its name.
+        // As in `renamed_candidates`, an open member of its name that can take it rules a
+        // renamed join out. One that joins no open member can still belong to a later opener
+        // of its name.
         let renamed = self.named
-            && !self
-                .open_members
-                .iter()
-                .any(|&i| self.members[i].name == e.name)
+            && !self.has_open_owner_for(at, at, at)
             && !(matches.is_empty() && self.has_owner_for(at, at, at));
         if renamed {
             return self.entries_from(at).filter_map(competing).collect();
@@ -1059,10 +1058,7 @@ impl<'a> RarAssembly<'a> {
 
         // A renamed `cand` that also fits another open member is not settled as `m`'s, so a
         // closer that member reaches through it by name stays with that member.
-        let contested = self
-            .renamed_candidates(&self.scans[cand.0], cand.0, e)
-            .len()
-            > 1;
+        let contested = self.renamed_candidates(cand, at).len() > 1;
         let taken = if contested { at } else { cand };
 
         // The scans of `cand` and `m`'s last part cannot hold another part of `m`.
@@ -2577,7 +2573,7 @@ mod tests {
         asm.members.push(clip);
         asm.open_members = vec![0, 1];
 
-        assert_eq!(asm.matching_members(&scans[2], 2, &closer), [1]);
+        assert_eq!(asm.matching_members((2, 0)), [1]);
         // The same eligibility makes the duplicate renamed closer a competitor.
         assert_eq!(asm.competing_continuations(1, (2, 0)), [(3, 0)]);
         assert_eq!(asm.competing_continuations(0, (2, 0)), []);
@@ -2585,10 +2581,61 @@ mod tests {
         // Control: when both open members fit, the renamed closer joins neither.
         asm.members[0].size = None;
         asm.members[0].stored = false;
+        assert_eq!(asm.matching_members((2, 0)), Vec::<usize>::new());
+        assert!(asm.ambiguous_renamed_target((2, 0), &closer).is_some());
+    }
+
+    #[test]
+    fn an_open_member_reserves_a_renamed_part_only_when_it_can_take_it() {
+        // Named, unsorted. The `clip.mkv` closer in volume 2 is listed before the volume 1
+        // middle part and fits `first.mkv`, which has reached volume 1.
+        let client = Arc::new(infinidysk_nntp::Client::new(Vec::new()));
+        let job = super::super::job(
+            &client,
+            &super::super::Rules::default(),
+            None,
+            Arc::new(super::super::Progress::default()),
+            None,
+            None,
+            false,
+        );
+        let closer = entry("clip.mkv", Some(40), 20, true, false);
+        let run = |open: &[(&str, u64, u64)], middle: &str| {
+            let scans = vec![
+                scanned(Format::Rar4, Some(2), vec![closer.clone()]),
+                scanned(
+                    Format::Rar4,
+                    Some(1),
+                    vec![entry(middle, Some(40), 10, true, true)],
+                ),
+            ];
+            let mut asm = RarAssembly::new(&job, &scans, true, false);
+            let mut first = open_member("first.mkv", Format::Rar4, Some(40), 20, Some(1), false);
+            first.last_scan = usize::MAX;
+            asm.members.push(first);
+            for &(name, size, len) in open {
+                let mut member = open_member(name, Format::Rar4, Some(size), len, Some(0), false);
+                member.last_scan = usize::MAX;
+                asm.members.push(member);
+            }
+            asm.open_members = (0..asm.members.len()).collect();
+            asm.matching_members((0, 0))
+        };
+        // The middle part leads the open `clip.mkv` to its closer, so `first.mkv` must not
+        // take it, although the closer does not fit `clip.mkv` yet.
         assert_eq!(
-            asm.matching_members(&scans[2], 2, &closer),
+            run(&[("clip.mkv", 40, 10)], "clip.mkv"),
             Vec::<usize>::new()
         );
-        assert!(asm.ambiguous_renamed_target((2, 0), &closer).is_some());
+        // An open `clip.mkv` of another size cannot take the closer.
+        assert_eq!(run(&[("clip.mkv", 999, 10)], "clip.mkv"), [0]);
+        // The middle part is renamed. An open member of its name keeps it from `clip.mkv`
+        // only when the headers agree.
+        let clip = ("clip.mkv", 40, 10);
+        assert_eq!(
+            run(&[clip, ("notes.txt", 999, 10)], "notes.txt"),
+            Vec::<usize>::new()
+        );
+        assert_eq!(run(&[clip, ("notes.txt", 40, 10)], "notes.txt"), [0]);
     }
 }

@@ -5692,6 +5692,137 @@ async fn a_renamed_closer_that_fits_a_differently_named_opener_is_ambiguous_in_a
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_closer_that_an_unread_rar_opener_owns_does_not_compete_in_any_order() {
+    // Named set with volumes numbered 0, 1, 0, 1 and one without a number, so it keeps its
+    // listing order. Each pair is one complete member.
+    const HALF: usize = 20_000;
+    let video = noisy_mkv(91, 2 * HALF);
+    let chunk = |name, split_before| Rar4Chunk {
+        name,
+        total: 2 * HALF,
+        data: if split_before {
+            &video[HALF..]
+        } else {
+            &video[..HALF]
+        },
+        split_before,
+        split_after: !split_before,
+        method: 0x30,
+        encrypted: false,
+    };
+    let opener = |name| rar4_volume(0, false, &[chunk(name, false)]);
+    let closer = |name| rar4_volume(1, true, &[chunk(name, true)]);
+    let (a, b) = ("clip-a.mkv", "clip-b.mkv");
+    for (order, volumes) in [
+        ("pairs", [opener(a), closer(a), opener(b), closer(b)]),
+        (
+            "openers first",
+            [opener(a), opener(b), closer(a), closer(b)],
+        ),
+    ] {
+        let padding = rar4_without_end(rar4_volume(
+            2,
+            true,
+            &[Rar4Chunk {
+                total: 10,
+                data: &[b'n'; 10],
+                split_after: false,
+                ..chunk("padding.txt", false)
+            }],
+        ));
+        let mut files: Vec<_> = volumes
+            .into_iter()
+            .map(|bytes| ("set.part02.rar".to_owned(), bytes))
+            .collect();
+        files.push(("set.part03.rar".to_owned(), padding));
+        let (_, db, history) = import_posted(&files, 16 << 10).await;
+        let msg = history.fail_message.unwrap_or_default();
+        assert_eq!(history.status, JobStatus::Completed, "{order}: {msg}");
+        let videos = published(&db)
+            .await
+            .into_iter()
+            .filter(|(_, size)| *size == 2 * HALF as u64)
+            .count();
+        assert_eq!(videos, 2, "{order}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_incompatible_sidecar_does_not_reserve_a_renamed_rar_continuation() {
+    const PART: usize = 20_000;
+    let video = noisy_mkv(92, 3 * PART);
+    let chunk = |name, total, part: usize, split_after| Rar4Chunk {
+        name,
+        total,
+        data: &video[part * PART..(part + 1) * PART],
+        split_before: part > 0,
+        split_after,
+        method: 0x30,
+        encrypted: false,
+    };
+    let sidecar = || Rar4Chunk {
+        data: &[b'n'; 10],
+        ..chunk("notes.txt", 999, 0, true)
+    };
+    let named = |parts: [(&str, Vec<u8>); 3]| parts.map(|(name, bytes)| (name.to_owned(), bytes));
+
+    // Volume 1 continues clip.mkv under the name of a notes.txt of another size.
+    let files = named([
+        (
+            "set.part01.rar",
+            rar4_volume(0, false, &[chunk("clip.mkv", 3 * PART, 0, true), sidecar()]),
+        ),
+        (
+            "set.part02.rar",
+            rar4_volume(1, false, &[chunk("notes.txt", 3 * PART, 1, true)]),
+        ),
+        (
+            "set.part03.rar",
+            rar4_volume(2, true, &[chunk("clip.mkv", 3 * PART, 2, false)]),
+        ),
+    ]);
+    let (_, db, history) = import_posted(&files, 16 << 10).await;
+    let msg = history.fail_message.unwrap_or_default();
+    assert_eq!(history.status, JobStatus::Completed, "{msg}");
+    assert_eq!(
+        published(&db).await,
+        [("job.mkv".to_owned(), 3 * PART as u64)]
+    );
+
+    // Two members of one size are open and both volume 1 copies fit either of them. The
+    // incomplete notes.txt must not hide that the copy with its name is a competitor.
+    let clip = rar4_volume(1, true, &[chunk("clip.mkv", 2 * PART, 1, false)]);
+    let renamed = rar4_volume(1, true, &[chunk("notes.txt", 2 * PART, 1, false)]);
+    for (order, copies) in [
+        ("clip first", [&clip, &renamed]),
+        ("renamed first", [&renamed, &clip]),
+    ] {
+        let opener = rar4_volume(
+            0,
+            false,
+            &[
+                chunk("clip.mkv", 2 * PART, 0, true),
+                chunk("other.txt", 2 * PART, 0, true),
+                sidecar(),
+            ],
+        );
+        let files = named([
+            ("set.part01.rar", opener),
+            ("set.part02.rar", copies[0].clone()),
+            ("set.part02.rar", copies[1].clone()),
+        ]);
+        let (_, db, history) = import_posted(&files, 16 << 10).await;
+        assert_eq!(history.status, JobStatus::Failed, "{order}");
+        let msg = history.fail_message.unwrap_or_default();
+        assert!(
+            msg.contains("clip.mkv: RAR continuation is ambiguous across volumes"),
+            "{order}: {msg}"
+        );
+        assert_eq!(db.children(ItemId::CONTENT).await.unwrap().len(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_retired_opener_does_not_hide_an_ambiguous_renamed_rar_continuation() {
     // Named set numbered [0, 1, 1, 2]. The volume 1 copies each open a member, and volume 2
     // closes one of them as `renamed.mkv`. A `renamed.mkv` opener in volume 0 has no volume 1
