@@ -1,4 +1,4 @@
 [toolchain]
 # Dependabot updates this dated nightly independently of the stable toolchain.
-channel = "nightly-2026-12-22"
+channel = "nightly-2026-12-23"
 components = ["llvm-tools-preview"]
