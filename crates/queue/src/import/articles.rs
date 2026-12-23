@@ -156,6 +156,25 @@ async fn read(
     }
 }
 
+/// A body for a proof, and why the article's patch could not be read. The client hides that
+/// error behind a provider's copy, which can be the wrong one the patch replaces.
+pub(super) async fn prove_body(
+    job: &Job,
+    id: &str,
+    expect: Option<Expect>,
+    scan: bool,
+) -> Result<(Option<Body>, Option<Error>), Error> {
+    use infinidysk_nntp::Error as E;
+    let hidden = match job.client.repaired(id, None).await {
+        Ok(Some(body)) if expect.is_none_or(|e| e.admits_body(&body)) => {
+            return Ok((Some(body), None));
+        }
+        Err(error @ (E::RepairUnavailable | E::Repair(_))) => Some(Error::Retry(error)),
+        _ => None,
+    };
+    Ok((read(job, id, expect, scan).await?, hidden))
+}
+
 /// Whether any provider has the article; inconclusive answers are retried.
 pub(super) async fn stat(job: &Job, id: &str, probe: &Probe) -> Result<bool, Error> {
     use infinidysk_nntp::Error as E;

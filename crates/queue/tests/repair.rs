@@ -4863,6 +4863,93 @@ async fn offset_verification_waits_for_repair_before_publishing_a_repost() {
     repair_duplicate(Duplicate::VerifiedRepost, None, 20_000, 100_000, 40_000).await;
 }
 
+// Without its first article nothing links the repaired file to its patch.
+#[tokio::test]
+async fn an_unrecognized_repaired_file_fails_the_import_unless_it_is_a_sidecar() {
+    use infinidysk_nntp::{Body, RepairKey};
+    use infinidysk_queue::import::{self, Imported, Rules};
+
+    let mut bytes = data(100_000);
+    bytes[..5].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3, 0xff]);
+    let mut altered = bytes.clone();
+    altered[100] ^= 1;
+    let mut clip = data(90_000);
+    clip[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
+    // An article under 16 KB cannot match the PAR2 prefix, so the archive's damaged start
+    // must not make it a sidecar.
+    for (name, size) in [("b.mkv", 20_000), ("b.bin", 20_000), ("b.rar", 10_000)] {
+        let clip = post("c", "clip.mkv", &clip, size);
+        let posted = post("b", "abc123", &bytes, size);
+        let changed = post("b", "abc123", &altered, size);
+        let blocks = bytes.chunks(4_000).map(<[u8]>::to_vec).collect();
+        let set = build_set(&[(name, blocks)], 1, &[]);
+        let index = post("p", "set.par2", &set.index, size);
+        let nzb = document(&[
+            ("clip.mkv", &clip),
+            ("abc123", &posted),
+            ("set.par2", &index),
+        ]);
+        let par2 = infinidysk_par2::read(&set.index);
+        let key = infinidysk_core::repair::Omitted {
+            nzb: infinidysk_core::BlobId::new(),
+            generation: 0,
+            set: par2.set_id.unwrap(),
+            file: par2.files[0].id,
+            file_length: 100_000,
+            range: infinidysk_core::ByteRange {
+                start: 40_000,
+                end: 40_000 + size as u64,
+            },
+        };
+        // The proved bytes say what an intact file is, whatever its name says.
+        for (first, intact) in [
+            (&[][..], false),
+            (&changed[..1], false),
+            (&posted[..1], true),
+        ] {
+            let served = [&clip, first, &posted[1..], &index].concat();
+            let server = LoopbackServer::start(served).await.unwrap();
+            let pool = client(&server);
+            let patch = Body {
+                data: bytes[40_000..40_000 + size].to_vec().into(),
+                offset: 40_000,
+                file_size: 100_000,
+                announced: size as u64,
+                part: None,
+                total: None,
+            };
+            pool.set_repairs(Box::new(move |wanted| {
+                let patch = matches!(wanted, RepairKey::Omitted(_)).then(|| patch.clone());
+                Some(Box::pin(async { Ok(patch) }))
+            }));
+            let result = import::import(
+                &pool,
+                &nzb,
+                "input",
+                "tv",
+                &Rules::default(),
+                None,
+                Arc::default(),
+                None,
+                Some((key.nzb, 0)),
+                true,
+                &[key],
+            )
+            .await;
+            if intact || name == "b.bin" {
+                let Ok(Imported::Files { outputs, .. }) = result else {
+                    panic!("neither a lost sidecar nor an intact file should fail the import");
+                };
+                assert_eq!(outputs.len(), 1 + usize::from(intact));
+                assert!(outputs.iter().any(|o| o.path == ["input.mkv"]));
+            } else {
+                assert!(matches!(result, Err(import::Error::Missing(reason))
+                    if reason == format!("{name}: the NZB lacks segments of this file")));
+            }
+        }
+    }
+}
+
 #[path = "support/sevenzip.rs"]
 mod archive_fixture;
 
@@ -4976,7 +5063,7 @@ async fn repair_duplicate(
         Vec::new()
     };
     served.extend(other.iter().chain(&copies).cloned());
-    let server = LoopbackServer::start(served.into_iter().chain(index).chain(rows))
+    let server = LoopbackServer::start(served.into_iter().chain(index.clone()).chain(rows.clone()))
         .await
         .unwrap();
     let root = std::env::temp_dir().join(format!("infinidysk-omitted-{}", ItemId::new()));
@@ -5102,6 +5189,106 @@ async fn repair_duplicate(
     assert_eq!(ranges.len(), 1);
     assert_eq!(ranges[0].range, patch.source.range);
     assert_eq!(ranges[0].generation, source.generation());
+    if listing_kind != Duplicate::VerifiedRepost && padding.is_none() && offset != 0 {
+        use infinidysk_queue::import::{self, Imported, Rules};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // The first article changes, which hides the file from PAR2, or the one after the
+        // gap: same ID, range and length, with a valid CRC.
+        // The one before the gap changes while no patch can be read. Storage answers again
+        // for that article after one failed read, which must not turn into a verdict.
+        let outage = Some(offset - 1);
+        let changes = [Some(100), outage, Some(offset + size + 143), None];
+        let nzb = nzb::parse(xml.as_bytes()).unwrap();
+        let source = Some((ranges[0].nzb, ranges[0].generation));
+        // Without its Main packet the index gives no slice size.
+        let main = usize::from(set.index[8]);
+        let bare = post("p", "set.par2", &set.index[main..], size);
+        assert_eq!(bare.len(), index.len());
+        for verify in [false, true] {
+            for change in changes {
+                let mut content = posted.clone();
+                if let Some(at) = change {
+                    content[at] ^= 1;
+                }
+                let mut survivors = post("a", name, &content, size);
+                survivors.remove(gap);
+                if listing_kind == Duplicate::Repost {
+                    let mut extra = listing[duplicate].clone();
+                    if verify {
+                        // It now serves other bytes in the gap, past the end of the file.
+                        let (id, bytes) = (extra.message_id, vec![7; length - offset + 1]);
+                        extra = infinidysk_testkit::placed(&id, 1, 1, length, offset, &bytes);
+                    }
+                    survivors.push(extra);
+                }
+                let index = if verify { &bare } else { &index };
+                survivors.extend(index.iter().chain(&rows).cloned());
+                let server = LoopbackServer::start(survivors).await.unwrap();
+                let pool = client(&server);
+                if change == outage {
+                    let before = format!("a-{}@loopback", gap - 1);
+                    let failed = AtomicBool::new(false);
+                    pool.set_repairs(Box::new(move |key| {
+                        if let RepairKey::Article(id) = key
+                            && (id != before || failed.swap(true, Ordering::Relaxed))
+                        {
+                            return None;
+                        }
+                        Some(Box::pin(async {
+                            Err(infinidysk_nntp::Error::RepairUnavailable)
+                        }))
+                    }));
+                } else {
+                    install(&pool, &db, store.clone());
+                }
+                let rules = Rules {
+                    verify_article_offsets: verify,
+                    ..Rules::default()
+                };
+                let result = import::import(
+                    &pool,
+                    &nzb,
+                    "input",
+                    "tv",
+                    &rules,
+                    None,
+                    Arc::default(),
+                    None,
+                    source,
+                    true,
+                    &ranges,
+                )
+                .await;
+                if change == outage {
+                    assert!(matches!(result, Err(import::Error::Retry(_))));
+                    continue;
+                }
+                if change.is_some() {
+                    assert!(matches!(result, Err(import::Error::Missing(reason))
+                        if reason.ends_with("the NZB lacks segments of this file")));
+                    continue;
+                }
+                let Ok(Imported::Files { outputs, .. }) = result else {
+                    panic!("the unchanged posting should verify");
+                };
+                let infinidysk_core::FileMeta::Nzb(file) = &outputs[0].meta else {
+                    panic!("plain file")
+                };
+                assert_eq!(file.segments.items.len(), length.div_ceil(size));
+                assert!(file.segments.items.iter().enumerate().all(|(i, s)| {
+                    if i == gap {
+                        s.id.is_empty()
+                    } else {
+                        s.id == format!("a-{i}@loopback")
+                    }
+                }));
+                // Hashed as it is measured, and never asked for the patched gap.
+                let after = format!("a-{}@loopback", gap + 1);
+                assert_eq!(server.body_counts()[&after], 1);
+            }
+        }
+    }
     if offset == 0 {
         check_header_retry(
             &pool,

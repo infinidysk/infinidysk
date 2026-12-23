@@ -871,6 +871,16 @@ async fn plan(
                     });
                     let candidate = matches.next()?;
                     let others: Vec<_> = matches.collect();
+                    // Several sets can protect this one file. Its committed repair names
+                    // the set that proves it.
+                    if others.iter().all(|other| other.2.hash == candidate.2.hash)
+                        && let Some((set, size, f)) =
+                            [candidate].iter().chain(&others).find(|(set, _, f)| {
+                                set.is_some_and(|id| repairs.contains_key(&(id, f.id, f.length)))
+                            })
+                    {
+                        return Some((*set, *size, f, true));
+                    }
                     // Disagreeing candidates still name the file. A proof binds only when every
                     // candidate carries the same one, and
                     // prefix matching cannot choose between recovery sets.
@@ -911,6 +921,9 @@ async fn plan(
             let kind = match (names::classify(&name), first.as_ref(), head.as_deref()) {
                 (Kind::Par2, _, _) => Kind::Par2,
                 (kind, None, _) | (kind, _, None) => kind,
+                // Matched by its length alone. The signature can be the damaged part, so
+                // the proof decides.
+                (kind @ Kind::Rar { .. }, ..) if matched.is_some() && hash_16k.is_none() => kind,
                 (kind, Some(b), Some(head)) => {
                     let protected = matched.is_some()
                         || (par2.parity[i]
@@ -998,16 +1011,18 @@ async fn plan(
             }
         })
         .collect();
+    // The repaired sidecars that no file claims.
+    let mut lost = HashSet::new();
     // A prefix can match more than one posting. Do not assign the same
     // committed omission to whichever file happened to be listed first.
     if !repairs.is_empty() {
+        let claim = |i: usize| match recovered.get(&i) {
+            Some(Ok(volume)) => volume.parts[0].proof.as_ref(),
+            _ => inputs[i].proof.as_ref(),
+        };
         let mut claimed = HashSet::new();
         for &i in &wanted {
-            let proof = match recovered.get(&i) {
-                Some(Ok(volume)) => &volume.parts[0].proof,
-                _ => &inputs[i].proof,
-            };
-            if let Some(proof) = proof
+            if let Some(proof) = claim(i)
                 && let Some(set) = proof.set_id
             {
                 let key = (set, proof.file_id, proof.file_length);
@@ -1018,6 +1033,29 @@ async fn plan(
                 if matches!(recovered.get(&i), Some(Ok(_))) {
                     headers.remove(&key);
                 }
+            }
+        }
+        // A changed first article hides which file a committed repair belongs to. It can
+        // even pass for another protected file. Never let other outputs hide lost media
+        // or a volume.
+        for key in repairs.keys() {
+            // Files that are not wanted count too.
+            let mut claims = (0..inputs.len()).filter_map(claim);
+            if claims.any(|p| (p.set_id, p.file_id, p.file_length) == (Some(key.0), key.1, key.2)) {
+                continue;
+            }
+            // The file ID binds the name, also when the set is ambiguous or unreadable.
+            let mut files = par2.files.iter().map(|(_, _, f)| f);
+            let file = files.find(|f| (f.id, f.length) == (key.1, key.2));
+            let name = file.map(|f| f.name.as_str());
+            if name.is_some_and(|name| match names::classify(name) {
+                Kind::Par2 => true,
+                Kind::Plain => media::kind(name).is_none() || job.blocks(name),
+                _ => false,
+            }) {
+                lost.insert((key.1, key.2));
+            } else if !headers.contains_key(key) {
+                return Err(lacks(name.unwrap_or("a repaired file")));
             }
         }
     }
@@ -1067,10 +1105,17 @@ async fn plan(
             .as_ref()
             .and_then(|p| repairs.remove(&(p.set_id?, p.file_id, p.file_length)))
             .unwrap_or_default();
+        // This is a lost sidecar, or can be one under another name, with its gap unseen.
+        // ponytail: one that now starts like another protected file keeps that file's
+        // proof unchecked. Hash files of about its length if that is ever seen.
+        let lost = lost.iter().any(|&(file, length)| match (&proof, &first) {
+            (Some(proof), _) => (proof.file_id, proof.file_length) == (file, length),
+            (None, first) => first.as_ref().is_some_and(|b| b.file_size == length),
+        });
         let recovered = recovered.remove(&i);
         async move {
             if let Some(result) = recovered {
-                return result;
+                return result.map(|volume| (volume, None));
             }
             let Some(first) = first else {
                 // The first listed segment may be a later part: the NZB, not the
@@ -1080,10 +1125,18 @@ async fn plan(
                     _ => missing(&name),
                 });
             };
-            layout(
-                &job, name, ids, &pairs, first, proof, gap, conflict, archive, &repairs,
-            )
-            .await
+            if lost {
+                return Err(lacks(&name));
+            }
+            // The original listing can still have a plausible count and both ends.
+            if !repairs.is_empty() {
+                let (volume, head) = layout::repaired(&job, name, &ids, proof, &repairs).await?;
+                return Ok((volume, Some(head)));
+            }
+            let volume = layout(
+                &job, name, ids, &pairs, first, proof, gap, conflict, archive,
+            );
+            volume.await.map(|volume| (volume, None))
         }
     }))
     .await;
@@ -1093,13 +1146,17 @@ async fn plan(
     for (&i, layout) in wanted.iter().zip(layouts) {
         let sizeless = inputs[i].first.as_ref().is_some_and(|b| b.file_size == 0);
         let layout = match layout {
-            Ok(volume) if sizeless => layout::check_length(job, &volume, &par2)
+            Ok((volume, head)) if sizeless => layout::check_length(job, &volume, &par2)
                 .await
-                .map(|()| volume),
+                .map(|()| (volume, head)),
             layout => layout,
         };
         match layout {
-            Ok(volume) => {
+            Ok((volume, head)) => {
+                // The first read can have had another signature than the proved bytes.
+                if let Some(head) = head {
+                    inputs[i].kind = classify(names::classify(&inputs[i].name), &head, false);
+                }
                 volumes.insert(i, volume);
             }
             // A sidecar may go missing; media files and archive volumes fail the release.
