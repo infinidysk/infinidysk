@@ -173,7 +173,7 @@ pub fn is_obfuscated(stem: &str) -> bool {
 pub fn episode(name: &str) -> Option<Vec<u16>> {
     static TAG: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?i)(?:^|[^\p{L}\p{N}])(s[0-9]{1,4}(?:[ ._-]?e[0-9]{1,4})+|[0-9]{1,2}x[0-9]{2,3})(?:v[0-9])?(?:$|[^\p{L}\p{N}])",
+            r"(?i)(?:^|[^\p{L}\p{N}])(s[0-9]{1,4}(?:[ ._-]{0,3}e[0-9]{1,4})+|[0-9]{1,2}x[0-9]{2,3})(?:v[0-9]+)?(?:$|[^\p{L}\p{N}])",
         )
         .expect("valid regex literal")
     });

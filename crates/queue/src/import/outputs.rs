@@ -125,9 +125,9 @@ pub(super) async fn name(outputs: Vec<Output>, release: &str, limit: usize) -> V
 }
 
 /// Names obfuscated videos, and files sharing their stem such as subtitles, after the
-/// nearest folder with a readable name, or the release. Files with an episode tag keep
-/// their names when their folder has videos of different episodes: one shared name would
-/// lose which is which.
+/// nearest folder with a readable name, or the release. Videos with an episode tag, and
+/// their sidecars, keep their names when their folder has videos of different episodes:
+/// one shared name would lose which is which.
 async fn deobfuscate(outputs: &mut [Output], release: &str) {
     // Folders that differ only in case are published as one.
     let folder = |dirs: &[String]| fold(&dirs.join("/"));
@@ -142,6 +142,8 @@ async fn deobfuscate(outputs: &mut [Output], release: &str) {
         }
     }
     episodes.retain(|_, found| found.len() > 1);
+    // Paths without extension of the videos that keep their names.
+    let mut kept: HashSet<String> = HashSet::new();
     let mut renames: Vec<(Vec<String>, String, String)> = Vec::new();
     for output in outputs.iter() {
         tokio::task::consume_budget().await;
@@ -150,6 +152,10 @@ async fn deobfuscate(outputs: &mut [Output], release: &str) {
             continue;
         };
         if names::is_video(file) && names::is_obfuscated(stem) {
+            if names::episode(file).is_some() && episodes.contains_key(&folder(dirs)) {
+                kept.insert(format!("{}/{stem}", dirs.join("/")));
+                continue;
+            }
             let name = dirs
                 .iter()
                 .rev()
@@ -161,9 +167,12 @@ async fn deobfuscate(outputs: &mut [Output], release: &str) {
     for output in outputs {
         tokio::task::consume_budget().await;
         let (file, dirs) = output.path.split_last_mut().expect("paths are never empty");
-        if !episodes.is_empty()
-            && names::episode(file).is_some()
-            && episodes.contains_key(&folder(dirs))
+        let path = format!("{}/{file}", dirs.join("/"));
+        // Another video's shorter stem, such as `S01`, must not claim the files of `S01.E01`.
+        let start = path.len() - file.len();
+        if file
+            .match_indices('.')
+            .any(|(at, _)| kept.contains(&path[..start + at]))
         {
             continue;
         }
