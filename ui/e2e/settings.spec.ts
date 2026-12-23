@@ -72,6 +72,111 @@ for (const later of ["second", DEFAULT_USER]) {
   });
 }
 
+/** Lets saves reach the server, but answers each with a 502 once `release` is called. With `reads` off, reads fail too. */
+async function loseReplies(page: Page, network: { reads: boolean }) {
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  let stored!: (view: Schemas["SettingsView"]) => void;
+  const saved = new Promise<Schemas["SettingsView"]>((resolve) => { stored = resolve; });
+  // Text a server would send, so it is not in the catalog.
+  const lost = { status: 502, json: { error: "the reply was lost" } };
+  await page.route("/api/v1/settings", async (route) => {
+    if (route.request().method() !== "PATCH") return network.reads ? route.fallback() : route.fulfill(lost);
+    const answer = await api(page).patch("/api/v1/settings", { data: route.request().postDataJSON() });
+    expect(answer.status).toBe(200);
+    stored(answer.json());
+    await released;
+    return route.fulfill(lost);
+  });
+  return { saved, release, error: page.getByRole("alert").filter({ hasText: lost.json.error }) };
+}
+
+test("the old value typed back stays unsaved when a stored save loses its reply", async ({ signedIn: page }) => {
+  const { saved, release, error } = await loseReplies(page, { reads: true });
+  await page.goto("/settings/webdav");
+  const save = page.getByRole("button", { name: msg("settings.save.save") });
+  await webdavUser(page).fill("first");
+  await save.click();
+  await saved;
+  await webdavUser(page).fill(DEFAULT_USER);
+  release();
+
+  await expect(error).toBeVisible();
+  await expect(webdavUser(page)).toHaveValue(DEFAULT_USER);
+  await expect(page.getByRole("button", { name: msg("settings.save.discard") })).toBeEnabled();
+  expect((await savedSettings(page)).webdav.user).toBe("first");
+
+  await page.unroute("/api/v1/settings");
+  await save.click();
+  await expect(page.getByText(msg("settings.save.done"))).toBeVisible();
+  expect((await savedSettings(page)).webdav.user).toBe(DEFAULT_USER);
+});
+
+for (const action of ["save", "discard"] as const) {
+  test(`${action} works when a stored save loses its reply and the settings cannot be read`, async ({ signedIn: page }) => {
+    const network = { reads: true };
+    const { saved, release, error } = await loseReplies(page, network);
+    await page.goto("/settings/webdav");
+    const save = page.getByRole("button", { name: msg("settings.save.save") });
+    await webdavUser(page).fill("first");
+    await save.click();
+    await saved;
+    await webdavUser(page).fill(DEFAULT_USER);
+    network.reads = false;
+    release();
+    await expect(error).toBeVisible();
+    await expect(webdavUser(page)).toHaveValue(DEFAULT_USER);
+
+    await page.unroute("/api/v1/settings");
+    if (action === "discard") {
+      await page.getByRole("button", { name: msg("settings.save.discard") }).click();
+      await expect(webdavUser(page)).toHaveValue("first");
+      await expect(page.getByText(msg("settings.save.unsaved"))).toBeHidden();
+      return;
+    }
+    // The page still has the old revision, so the server refuses this save and the page reads what it holds.
+    await save.click();
+    await expect(page.getByText(msg("settings.conflict.reloaded"))).toBeVisible();
+    await expect(webdavUser(page)).toHaveValue(DEFAULT_USER);
+    await save.click();
+    await expect(page.getByText(msg("settings.save.done"))).toBeVisible();
+    expect((await savedSettings(page)).webdav.user).toBe(DEFAULT_USER);
+  });
+}
+
+test("a stored save that loses its reply can be dismissed when nothing is left to save", async ({ signedIn: page }) => {
+  const { release, error } = await loseReplies(page, { reads: true });
+  release();
+  await page.goto("/settings/webdav");
+  await webdavUser(page).fill("first");
+  await page.getByRole("button", { name: msg("settings.save.save") }).click();
+  await expect(error).toBeVisible();
+  await expect(page.getByRole("button", { name: msg("settings.save.save") })).toBeDisabled();
+  await page.getByRole("button", { name: msg("settings.save.discard") }).click();
+  await expect(error).toBeHidden();
+  await expect(webdavUser(page)).toHaveValue("first");
+});
+
+test("a save that loses its reply does not hide what someone else changed after it", async ({ signedIn: page }) => {
+  const { saved, release, error } = await loseReplies(page, { reads: true });
+  await page.goto("/settings/webdav");
+  const save = page.getByRole("button", { name: msg("settings.save.save") });
+  await webdavUser(page).fill("first");
+  await save.click();
+  const { revision } = await saved;
+  const changes = { queue: { nzb_retention_days: 3 } };
+  expect((await api(page).patch("/api/v1/settings", { data: { revision, changes } })).status).toBe(200);
+  await webdavUser(page).fill("second");
+  release();
+  await expect(error).toBeVisible();
+
+  await page.unroute("/api/v1/settings");
+  await save.click();
+  await expect(page.getByText(msg("settings.conflict.reloaded"))).toBeVisible();
+  await expect(webdavUser(page)).toHaveValue("second");
+  expect((await savedSettings(page)).webdav.user).toBe("first");
+});
+
 test("a cleared number blocks the save, and a typed 0 is saved", async ({ signedIn: page }) => {
   await page.goto("/settings/imports");
   const days = page.getByLabel(msg("settings.imports.retention"), { exact: true });

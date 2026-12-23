@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, body, HttpError, type Schemas } from "./api/client";
 import i18n from "./i18n";
@@ -20,12 +21,24 @@ export function useCatalog() {
 /** A save refused because the settings changed elsewhere. Its message is the page's own, translated. */
 export class StaleSettings extends HttpError {}
 
+export const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** `doc` with `changes` on top, merged like the server does: objects merge, anything else is replaced. */
+const merged = (doc: unknown, changes: unknown): unknown =>
+  isObject(doc) && isObject(changes)
+    ? { ...doc, ...Object.fromEntries(Object.entries(changes).map(([key, value]) => [key, merged(doc[key], value)])) }
+    : changes;
+
 /**
  * Changes only the given settings, on top of the `revision` they were read at, so a stale
  * page never reverts what someone else saved meanwhile. A conflict reloads the settings.
+ * Any other failure may follow a save that was stored, so it reads the settings again too.
+ * `unreadSince` is when a save last failed without a read that tells what the server stored: until
+ * the settings are read after it, nobody knows.
  */
 export function usePatchSettings() {
   const client = useQueryClient();
+  const [unreadSince, setUnreadSince] = useState(0);
   const show = (view: Schemas["SettingsView"], sent: string) => {
     const cached = client.getQueryData<Schemas["SettingsView"]>(["settings"])?.revision;
     client.setQueryData(["settings"], view);
@@ -34,31 +47,46 @@ export function usePatchSettings() {
       void client.invalidateQueries({ queryKey: ["settings"] });
     }
   };
-  return useMutation({
+  const mutation = useMutation({
     mutationFn: async ({ revision, changes }: { revision: string; changes: Partial<Settings> }) => {
       try {
         return await body(api.PATCH("/api/v1/settings", { body: { revision, changes } }));
       } catch (error) {
-        if (!(error instanceof HttpError) || error.status !== 409) throw error;
-        // Reloaded before the user is asked to retry, so the retry carries the new revision.
+        const status = error instanceof HttpError ? error.status : 0;
+        const conflict = status === 409;
+        const before = client.getQueryData<Schemas["SettingsView"]>(["settings"]);
+        // A read from before the failure must not land later and pass for one that saw how the save ended.
+        await client.cancelQueries({ queryKey: ["settings"] });
         let fresh;
         try {
-          fresh = await body(api.GET("/api/v1/settings"));
+          // Limited, so a server that stopped answering does not hold back the save error.
+          fresh = await body(api.GET("/api/v1/settings", { signal: AbortSignal.timeout(POLL_REQUEST_MS) }));
         } catch {
-          throw new StaleSettings(409, i18n.t("settings.conflict.reload_failed"));
+          // The save error is the one to report.
         }
-        // Still the same revision: the server refused the change itself, such as a bucket that needs a passed test.
-        if (fresh.revision === revision) throw error;
-        show(fresh, revision);
-        throw new StaleSettings(409, i18n.t("settings.conflict.reloaded"));
+        const moved = !!fresh && fresh.revision !== revision;
+        // The server refused the change itself, such as a bucket that needs a passed test. After a 502 or a lost
+        // connection the same revision proves nothing: the server may still be working on the save.
+        const refused = status >= 400 && status < 500 && !!fresh && !moved;
+        // Exactly this change on top of what the page had. Anything else may be someone else's, and taking it in here
+        // would let the next save overwrite it: left out, that save gets a 409. A new secret comes back masked, so it
+        // is left out too. ponytail: someone else's new secret looks the same as the old one here. Telling them apart
+        // needs the server to name the save that made a revision.
+        const stored =
+          moved && before?.revision === revision && JSON.stringify(fresh?.settings) === JSON.stringify(merged(before.settings, changes));
+        // A bucket test only counts on the revision the page has, so a bucket change always takes in the new one.
+        if (fresh && (conflict || refused || stored || (moved && changes.par2_bucket))) {
+          show(fresh, revision);
+          setUnreadSince(0);
+        } else setUnreadSince(Date.now());
+        if (!conflict || refused) throw error;
+        // Reloaded before the user is asked to retry, so the retry carries the new revision.
+        throw new StaleSettings(409, fresh ? i18n.t("settings.conflict.reloaded") : i18n.t("settings.conflict.reload_failed"));
       }
     },
     onError: (_, { changes }) => {
       // A bucket change commits after the settings are saved, so a failure may follow a save that went through.
-      if (changes.par2_bucket) {
-        void client.invalidateQueries({ queryKey: ["settings"] });
-        void client.invalidateQueries({ queryKey: ["par2"] });
-      }
+      if (changes.par2_bucket) void client.invalidateQueries({ queryKey: ["par2"] });
     },
     onSuccess: (view, { revision, changes }) => {
       show(view, revision);
@@ -74,6 +102,7 @@ export function usePatchSettings() {
       }
     },
   });
+  return { ...mutation, unreadSince };
 }
 
 /** The server sends this in place of stored secrets. */

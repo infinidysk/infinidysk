@@ -23,6 +23,7 @@ import type { MessageKey } from "../i18n";
 import {
   copyPending,
   copyText,
+  isObject,
   MASK,
   notAPassword,
   type Settings as Doc,
@@ -102,7 +103,6 @@ function randomKey(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 /** The value at a dotted settings path, like `sab.api_key`. */
 const at = (doc: unknown, path: string): unknown => path.split(".").reduce((v, k) => (isObject(v) ? v[k] : undefined), doc);
@@ -702,35 +702,44 @@ export function Settings() {
   const bucketEstimate = useBucketEstimate(slug === "health" && !!settings.data && bucketShown(settings.data));
   const [preview, setPreview] = useState<PreviewRequest | null>(null);
   const [refused, setRefused] = useState<PreviewRequest | null>(null);
-  // The server document the draft started from, so updates from elsewhere keep the user's edits.
-  const base = useRef<Doc | null>(null);
+  // The server's answer the draft started from, so updates from elsewhere keep the user's edits.
+  const base = useRef<Schemas["SettingsView"] | null>(null);
   // The draft the last save sent, so a field error goes once the user edits that field.
   const submitted = useRef<Doc | null>(null);
-  // The same draft, only until the page has taken in how that save ended.
-  const inFlight = useRef<Doc | null>(null);
+  // The drafts sent since `base`, oldest first, until the page knows whether the server stored them.
+  const inFlight = useRef<Doc[]>([]);
   // The draft on the page now, so a finished save knows whether edits followed it.
   const latest = useRef(draft);
   useLayoutEffect(() => {
     latest.current = draft;
   }, [draft]);
   const saving = save.isPending;
+  // The last save failed and no read told how it ended, so the server may hold what it sent. Browsers may round the
+  // clock; a read at the same time counts as older, which only keeps the buttons enabled.
+  const unconfirmed = save.isError && settings.dataUpdatedAt <= save.unreadSince;
   useEffect(() => {
     // Server data waits while a save runs: only its end tells what the draft is based on.
-    if (!settings.data || saving) return;
+    if (!settings.data || saving || unconfirmed) return;
     const next = settings.data.settings;
     // React may run the updater after this effect returns, so it must not read the ref.
-    const prev = base.current;
+    const prev = base.current?.settings;
     const sent = inFlight.current;
     setDraft((d) => {
       if (!d || !prev) return next;
-      // An edit made after the save was sent stays, even one back to the old value.
-      return (sent ? rebase(d, sent, rebase(sent, prev, next)) : rebase(d, prev, next)) as Doc;
+      // An edit made after a save was sent stays, even one back to the old value.
+      let doc = next;
+      let from = prev;
+      for (const to of [...sent, d]) {
+        doc = rebase(to, from, doc) as Doc;
+        from = to;
+      }
+      return doc;
     });
-    base.current = next;
-    inFlight.current = null;
-  }, [settings.data, saving]);
-  // While a save runs, even the old value is a change from what is about to be saved.
-  const dirty = !!draft && !!settings.data && (saving || !same(draft, settings.data.settings));
+    base.current = settings.data;
+    inFlight.current = [];
+  }, [settings.data, saving, unconfirmed]);
+  // Until the end of a save is known, even the old value is a change from what it sent.
+  const dirty = !!draft && !!settings.data && (saving || unconfirmed || !same(draft, settings.data.settings));
   // An open notification sheet with unsaved edits. It saves on its own, so only leaving the page checks it.
   const [sheetDirty, setSheetDirty] = useState(false);
   const leaving = dirty || sheetDirty;
@@ -754,10 +763,13 @@ export function Settings() {
   const locked = (path: string) => view.locked.some((l) => l === path || path.startsWith(`${l}.`) || l.startsWith(`${path}.`));
   const patch = <K extends keyof Doc>(key: K, value: Partial<Doc[K]>) =>
     setDraft((d) => (d ? { ...d, [key]: { ...d[key], ...value } } : d));
-  const reset = (doc: Doc) => {
-    setDraft(doc);
-    inFlight.current = null;
+  const discard = () => {
+    setDraft(view.settings);
+    inFlight.current = [];
     setRefused(null);
+    save.reset();
+    // The settings on the page may be older than what the failed save stored.
+    if (unconfirmed) void settings.refetch();
   };
   const saved = view.settings;
   const ssoSaved = saved.auth.oidc.issuer !== "";
@@ -784,14 +796,17 @@ export function Settings() {
   const bucket = bucketGate(view.settings.par2_bucket, view.revision, draft.par2_bucket, tested(bucketCheck));
   const send = () => {
     // Only what this page changed, on the revision it was read at: a stale page must not
-    // revert the provider proxy or any other setting saved elsewhere.
+    // revert the provider proxy or any other setting saved elsewhere. That is `base`, not
+    // `view`, which may be newer than the draft while nobody knows how the last save ended.
+    const from = base.current ?? view;
     submitted.current = draft;
-    inFlight.current = draft;
-    save.mutate({ revision: view.revision, changes: changed(draft, view.settings) }, {
+    inFlight.current.push(draft);
+    save.mutate({ revision: from.revision, changes: changed(draft, from.settings) }, {
       onSuccess: () => {
         // What was sent is saved, so the effect above replaces it with the server's version (secrets come back
         // masked) and keeps the edits made since.
-        base.current = draft;
+        base.current = { ...from, settings: draft };
+        inFlight.current = [];
         setRefused(null);
         // The save moved the revision, so an earlier test no longer counts.
         bucketCheck.reset();
@@ -1328,13 +1343,14 @@ export function Settings() {
                   value={draft.maintenance}
                   locked={locked}
                   invalid={invalid}
-                  // While a save runs, what the server holds is not known, so the jobs wait then too.
+                  // Until the end of a save is known, neither is what the server holds, so the jobs wait then too.
                   unreadScopeDirty={
                     saving ||
+                    unconfirmed ||
                     draft.maintenance.unread_days !== saved.maintenance.unread_days ||
                     !same(draft.maintenance.unread_categories, saved.maintenance.unread_categories)
                   }
-                  recoveryBudgetDirty={saving || draft.maintenance.recovery_download_mb !== saved.maintenance.recovery_download_mb}
+                  recoveryBudgetDirty={saving || unconfirmed || draft.maintenance.recovery_download_mb !== saved.maintenance.recovery_download_mb}
                   onChange={(maintenance) => setDraft((d) => (d ? { ...d, maintenance } : d))}
                 />
               </Section>
@@ -1827,8 +1843,7 @@ export function Settings() {
         description={t(categoryDiscards[category.slug])}
         onKeep={() => blocker.reset?.()}
         onDiscard={() => {
-          reset(view.settings);
-          save.reset();
+          discard();
           blocker.proceed?.();
         }}
       />
@@ -1854,10 +1869,10 @@ export function Settings() {
           <Button
             type="button"
             variant="outline"
-            disabled={!dirty || save.isPending}
+            // After a failed save there may be nothing to discard but the error.
+            disabled={!(dirty || save.isError) || save.isPending}
             onClick={() => {
-              reset(view.settings);
-              save.reset();
+              discard();
               // The save bar goes away with the edits; keep focus on the category heading instead of <body>.
               document.querySelector<HTMLElement>('main [data-slot="section-title"]')?.focus();
             }}
