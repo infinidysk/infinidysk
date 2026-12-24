@@ -377,40 +377,75 @@ fn push(releases: &mut [Release], change: Option<String>) {
     }
 }
 
-/// `**scope:** text ([#41](url)) ([abc1234](url)), closes [#40](url) [#39](url)`.
+/// `**scope:** text ([#41](url)) ([@author](url)) ([abc1234](url)), closes [#40](url)`.
 fn parse_change(line: &str) -> ReleaseChange {
     let (scope, rest) = match line.strip_prefix("**").and_then(|l| l.split_once(":**")) {
         Some((scope, rest)) => (Some(scope.to_owned()), rest),
         None => (None, line),
     };
-    let (mut rest, closes) = split_closes(rest);
+    let (mut rest, references) = split_references(rest);
     let mut links = Vec::new();
-    while let Some(head) = rest.strip_suffix("))")
-        && let Some((head, link)) = head.rsplit_once(" ([")
+    // Each group is ` ([label](url))`; an app author is ` ([@name](url)[bot])`.
+    while let Some(group) = rest.strip_suffix(')')
+        && let Some((head, link)) = group.rsplit_once(" ([")
         && let Some((label, url)) = link.split_once("](")
+        && let Some((url, suffix)) = url.rsplit_once(')')
+        && (suffix.is_empty() || suffix == "[bot]")
         && let Some(url) = https(url)
     {
         links.push(ReleaseLink {
-            label: label.to_owned(),
+            label: format!("{label}{suffix}"),
             url,
         });
         rest = head;
     }
     links.reverse();
-    links.extend(closes);
+    links.extend(references);
     ReleaseChange {
         scope,
-        text: rest.trim().to_owned(),
+        text: unlink(rest.trim()),
         links,
     }
 }
 
-/// Splits release-please's `, closes [#40](url) [#39](url)` tail off a change. The tail stays
-/// in the text when any part of it is not an `https` link.
-fn split_closes(line: &str) -> (&str, Vec<ReleaseLink>) {
-    line.rsplit_once(", closes ")
-        .and_then(|(head, tail)| Some((head, closes_links(tail)?)))
+/// Splits release-please's reference tail off a change: `, closes [#40](url) [#39](url)` or
+/// `, refs [#40](url)`, named by the keyword of the commit's footer. The tail stays in the
+/// text when any part of it is not an `https` link.
+fn split_references(line: &str) -> (&str, Vec<ReleaseLink>) {
+    line.rmatch_indices(", ")
+        .find_map(|(at, sep)| {
+            let (action, tail) = line[at + sep.len()..].split_once(' ')?;
+            if action.is_empty() || !action.bytes().all(|b| b.is_ascii_lowercase()) {
+                return None;
+            }
+            Some((&line[..at], closes_links(tail)?))
+        })
         .unwrap_or((line, Vec::new()))
+}
+
+/// Keeps only the label of an `https` link in a commit subject: `since [#40](url)` reads
+/// `since #40`. Other links stay as written.
+fn unlink(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('[') {
+        out.push_str(&rest[..start]);
+        let link = &rest[start + 1..];
+        if let Some((label, after)) = link.split_once("](")
+            && !label.contains(['[', ']'])
+            && let Some((url, after)) = after.split_once(')')
+            && https(url).is_some()
+            && !url.contains(char::is_whitespace)
+        {
+            out.push_str(label);
+            rest = after;
+        } else {
+            out.push('[');
+            rest = link;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `[#40](url) [#39](url)`; `None` when anything else is in the list.
@@ -443,12 +478,30 @@ mod tests {
     #[test]
     fn a_closes_tail_with_plain_text_stays_in_the_text() {
         let line = "fix it, closes [plain text] [#40](https://example.com/issues/40)";
-        let (text, links) = split_closes(line);
+        let (text, links) = split_references(line);
         assert_eq!(text, line);
         assert_eq!(links, Vec::new());
-        let (text, links) = split_closes("fix it, closes [#40](https://example.com/issues/40)");
+        let (text, links) = split_references("fix it, closes [#40](https://example.com/issues/40)");
         assert_eq!(text, "fix it");
         assert_eq!(links.len(), 1);
+        let (text, links) = split_references("fix it, refs [#40](https://example.com/issues/40)");
+        assert_eq!(text, "fix it");
+        assert_eq!(links.len(), 1);
+    }
+
+    #[test]
+    fn reads_author_links_and_links_in_the_subject() {
+        let change = parse_change(
+            "**deps:** since [#7](https://example.com/issues/7) ([#9](https://example.com/issues/9)) \
+             ([@bot](https://example.com/bot)[bot]) ([0123abc](https://example.com/commit/0123abc))",
+        );
+        assert_eq!(change.text, "since #7");
+        let labels: Vec<_> = change.links.iter().map(|l| l.label.as_str()).collect();
+        assert_eq!(labels, ["#9", "@bot[bot]", "0123abc"]);
+        assert_eq!(
+            unlink("[x](javascript:alert(1)) [y] (z)"),
+            "[x](javascript:alert(1)) [y] (z)"
+        );
     }
 
     #[test]
