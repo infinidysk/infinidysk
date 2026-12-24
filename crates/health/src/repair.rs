@@ -77,6 +77,7 @@ impl Health {
         if !settings.auto_repair {
             return self.give_up(item, status, "automatic repair is off").await;
         }
+        let exhausted = status.repair_attempts >= REPAIR_BUDGET;
         // A repair that succeeded after the last check makes its verdict stale, also with
         // PAR2 off. A replacement a user asked for or already under way continues.
         if !status.manual_repair
@@ -86,16 +87,16 @@ impl Health {
             && status.last_check.unwrap_or(0) <= ended
         {
             // An Arr that already deleted its file still needs the search it was not sent.
+            // With the budget spent, none is sent.
             match self.released(writing, self.owner(item)).await? {
-                Lookup::Found { owner, .. } if !owner.holds_file() => {}
+                Lookup::Found { owner, .. } if !exhausted && !owner.holds_file() => {}
                 Lookup::Failed {
                     message,
                     transient: true,
-                } => return self.retry(item, status, &message, true).await,
+                } if !exhausted => return self.retry(item, status, &message, true).await,
                 _ => return self.check_again(item, status).await,
             }
         }
-        let exhausted = status.repair_attempts >= REPAIR_BUDGET;
         if !self.par2 && exhausted && status.hidden_until.is_none() {
             return self.give_up(item, status, BUDGET_SPENT).await;
         }
