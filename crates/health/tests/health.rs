@@ -663,7 +663,11 @@ fn mkv(prefix: &str) -> (Vec<Article>, usize) {
 }
 
 /// A fresh database holding `articles` imported as `/content/tv/job/job.mkv`.
-async fn import(server: &LoopbackServer, articles: &[Article], len: usize) -> (Db, Item, JobId) {
+async fn import(
+    server: &LoopbackServer,
+    articles: &[Article],
+    len: usize,
+) -> (TestDb, Item, JobId) {
     import_at(server, articles, len, "a.mkv", 5).await
 }
 
@@ -701,7 +705,7 @@ async fn import_at(
     len: usize,
     name: &str,
     percent: u8,
-) -> (Db, Item, JobId) {
+) -> (TestDb, Item, JobId) {
     let (db, queue) = checking_queue(server, percent).await;
     let (item, job) = import_through(&queue, &db, articles, len, name).await;
     (db, item, job)
@@ -709,15 +713,43 @@ async fn import_at(
 
 /// A queue on a fresh database, sampling `percent` and running the first health check of
 /// a 100 % import.
-async fn checking_queue(server: &LoopbackServer, percent: u8) -> (Db, Queue) {
-    let path = std::env::temp_dir().join(format!("infinidysk-health-{}.sqlite", ItemId::new()));
-    let db = Db::connect(&format!("sqlite:{}", path.display()))
+async fn checking_queue(server: &LoopbackServer, percent: u8) -> (TestDb, Queue) {
+    let dir = temp_db_dir();
+    let db = Db::connect(&format!("sqlite:{}", db_path(&dir).display()))
         .await
         .unwrap();
     let queue = Queue::new(db.clone(), client(server));
     queue.set_verifier(Arc::new(FirstCheck));
     queue.update_rules(|r| r.check_percent = percent);
-    (db, queue)
+    (TestDb { db, _dir: dir }, queue)
+}
+
+/// A test database and the temp folder that holds it. Dropping it removes the folder with
+/// the database and its `-wal` and `-shm` files, also when the test panics.
+struct TestDb {
+    // Declared first so the pool drops before its folder is removed.
+    db: Db,
+    _dir: tempfile::TempDir,
+}
+
+impl std::ops::Deref for TestDb {
+    type Target = Db;
+
+    fn deref(&self) -> &Db {
+        &self.db
+    }
+}
+
+/// A new temp folder for one test database. [`db_path`] names the file inside it.
+fn temp_db_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("infinidysk-health-")
+        .tempdir()
+        .expect("the temp folder is writable")
+}
+
+fn db_path(dir: &tempfile::TempDir) -> std::path::PathBuf {
+    dir.path().join("health.sqlite")
 }
 
 /// Imports `articles` of file `name` through `queue` as `/content/tv/job/job.<ext>`.
@@ -854,7 +886,8 @@ async fn missing_article_is_replaced_through_sonarr() {
     data[..4].copy_from_slice(&[0x1A, 0x45, 0xDF, 0xA3]);
     let articles = post("a", "a.mkv", &data, ARTICLE);
     let full = LoopbackServer::start(articles.clone()).await.unwrap();
-    let path = std::env::temp_dir().join(format!("infinidysk-health-{}.sqlite", ItemId::new()));
+    let db_dir = temp_db_dir();
+    let path = db_path(&db_dir);
     let db = Db::connect(&format!("sqlite:{}", path.display()))
         .await
         .unwrap();
@@ -1021,7 +1054,8 @@ async fn unreadable_file_does_not_block_the_next() {
     let server = LoopbackServer::start([bad.clone(), good.clone()].concat())
         .await
         .unwrap();
-    let path = std::env::temp_dir().join(format!("infinidysk-health-{}.sqlite", ItemId::new()));
+    let db_dir = temp_db_dir();
+    let path = db_path(&db_dir);
     let db = Db::connect(&format!("sqlite:{}", path.display()))
         .await
         .unwrap();
@@ -1419,7 +1453,8 @@ async fn carried_over_file_is_repaired_through_its_recorded_download() {
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
     let (source, item, job) = import(&server, &articles, len).await;
     // A copy into a fresh install, where the download folder has no job record.
-    let path = std::env::temp_dir().join(format!("infinidysk-health-{}.sqlite", ItemId::new()));
+    let db_dir = temp_db_dir();
+    let path = db_path(&db_dir);
     let db = Db::connect(&format!("sqlite:{}", path.display()))
         .await
         .unwrap();
@@ -1470,7 +1505,8 @@ async fn carried_over_file_without_a_download_is_replaced_by_search() {
     let (articles, len) = mkv("g");
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
     let (source, item, _) = import(&server, &articles, len).await;
-    let path = std::env::temp_dir().join(format!("infinidysk-health-{}.sqlite", ItemId::new()));
+    let db_dir = temp_db_dir();
+    let path = db_path(&db_dir);
     let db = Db::connect(&format!("sqlite:{}", path.display()))
         .await
         .unwrap();
@@ -2947,7 +2983,8 @@ async fn carried_over_file_waits_for_the_owner_backfill_before_deletion() {
     let (articles, len) = mkv("g");
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
     let (source, item, _) = import(&server, &articles, len).await;
-    let path = std::env::temp_dir().join(format!("infinidysk-health-{}.sqlite", ItemId::new()));
+    let db_dir = temp_db_dir();
+    let path = db_path(&db_dir);
     let db = Db::connect(&format!("sqlite:{}", path.display()))
         .await
         .unwrap();
@@ -2999,7 +3036,8 @@ async fn broken_mp4_container_is_confirmed_then_repaired() {
     data[20_000..20_008].copy_from_slice(&[0, 0x0f, 0x42, 0x40, b'm', b'o', b'o', b'v']);
     let articles = post("b", "b.mp4", &data, ARTICLE);
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
-    let path = std::env::temp_dir().join(format!("infinidysk-health-{}.sqlite", ItemId::new()));
+    let db_dir = temp_db_dir();
+    let path = db_path(&db_dir);
     let db = Db::connect(&format!("sqlite:{}", path.display()))
         .await
         .unwrap();
@@ -3282,7 +3320,8 @@ async fn replacements_of_one_episode_stop_at_the_cap_even_after_a_good_successor
     let server = LoopbackServer::start([a.clone(), b.clone()].concat())
         .await
         .unwrap();
-    let path = std::env::temp_dir().join(format!("infinidysk-health-{}.sqlite", ItemId::new()));
+    let db_dir = temp_db_dir();
+    let path = db_path(&db_dir);
     let db = Db::connect(&format!("sqlite:{}", path.display()))
         .await
         .unwrap();
@@ -4091,14 +4130,30 @@ async fn queue_held(at: &'static str) -> (Log, Arc<QueueGate>, watch::Receiver<V
 
 /// An owned file whose automatic repair is due, with a [`Health`] that repairs it through
 /// a [`queue_held`] Sonarr.
-async fn held_repair(prefix: &str) -> (Db, Item, Arc<Health>, Arc<QueueGate>, Log, LoopbackServer) {
+async fn held_repair(
+    prefix: &str,
+) -> (
+    TestDb,
+    Item,
+    Arc<Health>,
+    Arc<QueueGate>,
+    Log,
+    LoopbackServer,
+) {
     held_repair_at(prefix, "GET /api/v3/queue/details").await
 }
 
 async fn held_repair_at(
     prefix: &str,
     at: &'static str,
-) -> (Db, Item, Arc<Health>, Arc<QueueGate>, Log, LoopbackServer) {
+) -> (
+    TestDb,
+    Item,
+    Arc<Health>,
+    Arc<QueueGate>,
+    Log,
+    LoopbackServer,
+) {
     let (articles, len) = mkv(prefix);
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
     let (db, item, job) = import(&server, &articles, len).await;

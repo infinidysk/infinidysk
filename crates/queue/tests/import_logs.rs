@@ -9,7 +9,6 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use infinidysk_core::ItemId;
 use infinidysk_db::{Db, JobStatus};
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_queue::{Queue, Submission};
@@ -91,7 +90,12 @@ async fn import(server: &LoopbackServer, listed: &[Article]) -> JobStatus {
         priority: 0,
         backbone: None,
     }]);
-    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    // Removed with its database when this function returns, also on panic.
+    let db_dir = tempfile::Builder::new()
+        .prefix("infinidysk-queue-")
+        .tempdir()
+        .expect("the temp folder is writable");
+    let path = db_dir.path().join("queue.sqlite");
     let db = Db::connect(&format!("sqlite:{}", path.display()))
         .await
         .unwrap();

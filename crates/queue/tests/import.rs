@@ -92,19 +92,78 @@ fn nzb_segments<'a, S: IntoIterator<Item = (&'a Article, usize)>>(
     xml.into_bytes()
 }
 
-async fn setup(articles: Vec<Article>) -> (LoopbackServer, Queue) {
+async fn setup(articles: Vec<Article>) -> (LoopbackServer, TestQueue) {
     setup_on(LoopbackServer::start(articles).await.unwrap()).await
 }
 
-async fn setup_on(server: LoopbackServer) -> (LoopbackServer, Queue) {
+async fn setup_on(server: LoopbackServer) -> (LoopbackServer, TestQueue) {
     let queue = queue_on(&[&server]).await;
     (server, queue)
 }
 
+/// A test queue and the temp folder that holds its SQLite database. Dropping it removes the
+/// folder with the database and its `-wal` and `-shm` files, also when the test panics.
+struct TestQueue {
+    // Declared first so the queue drops before its folder is removed.
+    queue: Queue,
+    dir: tempfile::TempDir,
+}
+
+impl std::ops::Deref for TestQueue {
+    type Target = Queue;
+
+    fn deref(&self) -> &Queue {
+        &self.queue
+    }
+}
+
+impl TestQueue {
+    /// The queue in an `Arc` for a worker task, and the folder to keep until the test ends.
+    fn into_shared(self) -> (Arc<Queue>, tempfile::TempDir) {
+        (Arc::new(self.queue), self.dir)
+    }
+
+    /// The queue's database, for a helper that returns it after the queue is gone.
+    fn into_db(self) -> TestDb {
+        TestDb {
+            db: self.queue.db().clone(),
+            _dir: self.dir,
+        }
+    }
+}
+
+/// A test queue's database and the temp folder that holds it, removed when this drops.
+struct TestDb {
+    // Declared first so the pool drops before its folder is removed.
+    db: Db,
+    _dir: tempfile::TempDir,
+}
+
+impl std::ops::Deref for TestDb {
+    type Target = Db;
+
+    fn deref(&self) -> &Db {
+        &self.db
+    }
+}
+
+/// A new temp folder for one test database. [`db_path`] names the file inside it.
+fn temp_db_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("infinidysk-queue-")
+        .tempdir()
+        .expect("the temp folder is writable")
+}
+
+fn db_path(dir: &tempfile::TempDir) -> std::path::PathBuf {
+    dir.path().join("queue.sqlite")
+}
+
 /// A queue whose providers are `servers`, tried in order.
-async fn queue_on(servers: &[&LoopbackServer]) -> Queue {
-    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
-    queue_at(servers, &path).await
+async fn queue_on(servers: &[&LoopbackServer]) -> TestQueue {
+    let dir = temp_db_dir();
+    let queue = queue_at(servers, &db_path(&dir)).await;
+    TestQueue { queue, dir }
 }
 
 /// [`queue_on`] with its SQLite database at `path`.
@@ -394,12 +453,12 @@ async fn import_files(files: &[(String, Vec<u8>)]) -> infinidysk_db::HistoryEntr
 async fn import_posted(
     files: &[(String, Vec<u8>)],
     article: usize,
-) -> (LoopbackServer, Db, infinidysk_db::HistoryEntry) {
+) -> (LoopbackServer, TestDb, infinidysk_db::HistoryEntry) {
     let (xml, articles) = post_files(files, article);
     let (server, queue) = setup(articles).await;
     let db = queue.db().clone();
     let history = run(&queue, &db, &xml).await;
-    (server, db, history)
+    (server, queue.into_db(), history)
 }
 
 fn post_files(files: &[(impl AsRef<str>, Vec<u8>)], article: usize) -> (Vec<u8>, Vec<Article>) {
@@ -776,13 +835,16 @@ async fn rar_volumes_whose_posts_claim_wrong_sizes_import() {
 }
 
 /// Posts `data` as one file named `name` and imports it alone.
-async fn import_one(name: &str, data: &[u8]) -> (LoopbackServer, Db, infinidysk_db::HistoryEntry) {
+async fn import_one(
+    name: &str,
+    data: &[u8],
+) -> (LoopbackServer, TestDb, infinidysk_db::HistoryEntry) {
     let articles = post("o", name, data, 16 << 10);
     let xml = nzb(&[(name, &articles, data.len(), 16 << 10)]);
     let (server, queue) = setup(articles).await;
     let db = queue.db().clone();
     let history = run(&queue, &db, &xml).await;
-    (server, db, history)
+    (server, queue.into_db(), history)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1614,7 +1676,7 @@ async fn a_crashing_import_fails_its_job_and_the_queue_goes_on() {
         let xml = nzb(&[(name, articles, 4000, 1000)]);
         queue.enqueue(&job, &xml).await.unwrap();
     }
-    let queue = Arc::new(queue);
+    let (queue, _db_dir) = queue.into_shared();
     let worker = tokio::spawn({
         let queue = Arc::clone(&queue);
         async move { queue.run().await }
@@ -1655,7 +1717,8 @@ async fn a_job_whose_result_cannot_be_written_is_not_rerun_at_once() {
     // Not a Matroska signature: the import fails after its first article.
     let articles = post("c", "Clip.mkv", &[0x55; 3000], 1000);
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
-    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    let db_dir = temp_db_dir();
+    let path = db_path(&db_dir);
     let queue = Arc::new(queue_at(&[&server], &path).await);
     let job = Submission {
         file_name: "job.nzb",
@@ -2197,7 +2260,8 @@ async fn inaccurate_nzb_sizes_do_not_override_a_fitting_provider_copy() {
         let first = LoopbackServer::start(primary).await.unwrap();
         let second = LoopbackServer::start(parts).await.unwrap();
         let servers = [&first, &second];
-        let path = std::env::temp_dir().join(format!("{}.sqlite", ItemId::new()));
+        let db_dir = temp_db_dir();
+        let path = db_path(&db_dir);
         let (queue, client) = queue_budgeted(&servers, &path, 5, 32).await;
         // The repair filter can match an article with no stored repair.
         client.set_repairs(Box::new(|_| Some(Box::pin(async { Ok(None) }))));
@@ -2724,7 +2788,7 @@ async fn import_with_reposts(
     parts: usize,
     lacking: &[usize],
     reposts: &[(usize, usize)],
-) -> (Vec<u8>, Vec<usize>, LoopbackServer, Db) {
+) -> (Vec<u8>, Vec<usize>, LoopbackServer, TestDb) {
     let (data, mut c) = distinct_parts(55, parts);
     let mut order: Vec<usize> = (0..parts).filter(|i| !lacking.contains(i)).collect();
     for (i, &(part, at)) in reposts.iter().enumerate() {
@@ -2740,7 +2804,7 @@ async fn import_with_reposts(
     let xml = nzb(&[("Clip.mkv", &listed, listed.len() * 1000, 1000)]);
     let history = run(&queue, &db, &xml).await;
     assert_eq!(history.status, JobStatus::Completed, "{reposts:?}");
-    (data, order, server, db)
+    (data, order, server, queue.into_db())
 }
 
 /// [`import_with_reposts`], then reads the clip back: a segment whose listed article is
@@ -2881,7 +2945,8 @@ async fn a_stalled_job_does_not_hold_up_the_next_one() {
             .await
             .unwrap();
     // Enough connections that no request of the other job pipelines behind the stalled one.
-    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    let db_dir = temp_db_dir();
+    let path = db_path(&db_dir);
     let queue = queue_sized(&[&server], &path, 16).await;
     let db = queue.db().clone();
     let job = Submission {
@@ -2941,7 +3006,8 @@ async fn a_stuck_attempt_is_requeued_and_retried() {
         .unwrap();
     // The stalled connection outlives the first attempt: its abandoned reply is still
     // drained. Enough connections that no request of the retry pipelines behind it.
-    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    let db_dir = temp_db_dir();
+    let path = db_path(&db_dir);
     let queue = queue_sized(&[&server], &path, 16)
         .await
         .with_stall_timeout(Duration::from_millis(300));
@@ -2970,7 +3036,8 @@ async fn a_job_whose_hung_requests_hold_every_slot_is_requeued() {
     let server = LoopbackServer::start(c.clone()).await.unwrap();
     server.stall_article(&c[0].message_id, 1, Duration::from_secs(3));
     // One download slot: the job's first hung request holds all of them.
-    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    let db_dir = temp_db_dir();
+    let path = db_path(&db_dir);
     let (queue, _) = queue_budgeted(&[&server], &path, 4, 1).await;
     let queue = queue.with_stall_timeout(Duration::from_millis(300));
     let job = Submission {
@@ -3004,7 +3071,8 @@ async fn a_retry_behind_its_previous_attempts_hung_request_is_requeued() {
     server.stall_article(&c[0].message_id, 1, Duration::from_secs(3));
     // One download slot. The first attempt's hung request keeps it after the attempt ends,
     // so the retry holds no slot at all.
-    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    let db_dir = temp_db_dir();
+    let path = db_path(&db_dir);
     let (queue, client) = queue_budgeted(&[&server], &path, 4, 1).await;
     let queue = queue.with_stall_timeout(Duration::from_millis(300));
     let job = Submission {
@@ -3048,7 +3116,8 @@ async fn a_job_waiting_behind_another_jobs_hung_request_is_not_stuck() {
         .unwrap();
     server.stall_article(&c[0].message_id, 1, Duration::from_millis(1500));
     // One download slot. The first job's hung request keeps it after that job ends.
-    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    let db_dir = temp_db_dir();
+    let path = db_path(&db_dir);
     let (queue, client) = queue_budgeted(&[&server], &path, 4, 1).await;
     let queue = queue.with_stall_timeout(Duration::from_millis(300));
     let submission = |file_name| Submission {
@@ -3098,7 +3167,8 @@ async fn two_jobs_whose_hung_requests_share_every_slot_are_requeued() {
     for article in c.iter().chain(&d) {
         server.stall_article(&article.message_id, 1, Duration::from_secs(3));
     }
-    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    let db_dir = temp_db_dir();
+    let path = db_path(&db_dir);
     let (queue, _) = queue_budgeted(&[&server], &path, 4, 2).await;
     let queue = Arc::new(queue.with_stall_timeout(Duration::from_millis(300)));
     let db = queue.db().clone();
@@ -3142,7 +3212,8 @@ async fn a_job_waiting_behind_playback_for_every_slot_is_not_stuck() {
         .await
         .unwrap();
     server.stall_article(&x[0].message_id, 1, Duration::from_millis(1500));
-    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    let db_dir = temp_db_dir();
+    let path = db_path(&db_dir);
     let (queue, client) = queue_budgeted(&[&server], &path, 4, 1).await;
     let queue = queue.with_stall_timeout(Duration::from_millis(300));
     let job = Submission {
@@ -3219,7 +3290,8 @@ async fn a_job_waiting_on_a_backup_provider_behind_playback_is_not_stuck() {
         make(primary.addr().port(), 0, "p0", 4, 2),
         make(backup.addr().port(), 1, "p1", 1, 1),
     ]));
-    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    let db_dir = temp_db_dir();
+    let path = db_path(&db_dir);
     let db = Db::connect(&format!("sqlite:{}", path.display()))
         .await
         .unwrap();
@@ -3304,7 +3376,8 @@ async fn a_job_hung_on_a_backup_provider_is_requeued() {
         make(primary.addr().port(), 0, "p0", 4, 2),
         make(backup.addr().port(), 1, "p1", 1, 1),
     ]));
-    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    let db_dir = temp_db_dir();
+    let path = db_path(&db_dir);
     let db = Db::connect(&format!("sqlite:{}", path.display()))
         .await
         .unwrap();
@@ -3872,7 +3945,7 @@ fn release_of(files: &[(&str, Vec<u8>)]) -> (Vec<u8>, Vec<Article>) {
 /// imports it.
 async fn inspect_then_import(
     files: &[(&str, Vec<u8>)],
-) -> (Inspection, infinidysk_db::HistoryEntry, Db) {
+) -> (Inspection, infinidysk_db::HistoryEntry, TestDb) {
     let (xml, articles) = release_of(files);
     inspect_then_import_nzb(&xml, articles, None).await
 }
@@ -3883,7 +3956,7 @@ async fn inspect_then_import_nzb(
     xml: &[u8],
     articles: Vec<Article>,
     password: Option<&str>,
-) -> (Inspection, infinidysk_db::HistoryEntry, Db) {
+) -> (Inspection, infinidysk_db::HistoryEntry, TestDb) {
     let (_server, queue) = setup(articles).await;
     let db = queue.db().clone();
     let report = inspect(&queue, xml, password).await;
@@ -3892,7 +3965,7 @@ async fn inspect_then_import_nzb(
     let content = db.children(ItemId::CONTENT).await.unwrap();
     assert!(content.is_empty(), "published");
     let history = run(&queue, &db, xml).await;
-    (report, history, db)
+    (report, history, queue.into_db())
 }
 
 /// Paths and sizes of the files below `/content/tv/job`.
@@ -5010,7 +5083,7 @@ fn noisy_mkv(seed: u64, len: usize) -> Vec<u8> {
 /// `secret`.
 async fn import_encrypted_7z(
     members: &[(&str, &[u8])],
-) -> (LoopbackServer, Db, infinidysk_db::HistoryEntry) {
+) -> (LoopbackServer, TestDb, infinidysk_db::HistoryEntry) {
     const ARTICLE: usize = 16 << 10;
     let outer = sevenzip_aes(members, "secret");
     let cut = 32 + 50_007;
@@ -5044,7 +5117,7 @@ async fn import_encrypted_7z(
         .unwrap();
     assert!(queue.process_next().await);
     let history = db.history_entry(id).await.unwrap().unwrap();
-    (server, db, history)
+    (server, queue.into_db(), history)
 }
 
 /// A VFS over `db` that reads from `server`.
@@ -5298,7 +5371,8 @@ async fn the_watchdog_counts_a_hung_stat_but_not_waiting_for_a_check_slot() {
     let articles = post("sample", "media.mkv", &mkv(4000, 1), 1000);
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
     let (arrived, _release) = server.hold_stat(&articles[0].message_id);
-    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    let db_dir = temp_db_dir();
+    let path = db_path(&db_dir);
     let (queue, client) = queue_budgeted(&[&server], &path, 4, 1).await;
     let stall = Duration::from_millis(300);
     let queue = queue.with_stall_timeout(stall);
@@ -5672,7 +5746,8 @@ async fn inner_nzb_wrapper_ignores_disguised_par2() {
 type Results = Arc<Mutex<Vec<(infinidysk_core::JobId, String, Result<usize, &'static str>)>>>;
 
 /// A queue whose import observer records every call, in order.
-fn observed(queue: Queue) -> (Queue, Results) {
+fn observed(queue: TestQueue) -> (TestQueue, Results) {
+    let TestQueue { queue, dir } = queue;
     let seen = Arc::new(Mutex::new(Vec::new()));
     let queue = queue.with_import_observer({
         let seen = Arc::clone(&seen);
@@ -5682,7 +5757,7 @@ fn observed(queue: Queue) -> (Queue, Results) {
                 .push((job.id, job.name.to_owned(), job.result));
         }
     });
-    (queue, seen)
+    (TestQueue { queue, dir }, seen)
 }
 
 #[tokio::test(flavor = "multi_thread")]

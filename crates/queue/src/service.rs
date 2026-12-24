@@ -1778,9 +1778,16 @@ mod tests {
 
     use super::{Queue, Submission};
 
-    /// A queue importing from a loopback server holding one small posted file, its NZB and
-    /// a count of results told to the import observer.
-    async fn fixture() -> (LoopbackServer, Arc<Queue>, Vec<u8>, Arc<AtomicUsize>) {
+    /// A queue importing from a loopback server holding one small posted file, its NZB,
+    /// a count of results told to the import observer, and the temp folder holding the
+    /// queue's database. Dropping the folder removes the database, also on panic.
+    async fn fixture() -> (
+        LoopbackServer,
+        Arc<Queue>,
+        Vec<u8>,
+        Arc<AtomicUsize>,
+        tempfile::TempDir,
+    ) {
         let articles = post("c", "Clip.mkv", &[7; 4000], 1000);
         let mut xml = String::from("<nzb><file poster=\"p\" date=\"0\" subject=\"Clip.mkv\">");
         xml.push_str("<groups><group>a.b</group></groups><segments>");
@@ -1816,10 +1823,11 @@ mod tests {
             priority: 0,
             backbone: None,
         }]);
-        let path = std::env::temp_dir().join(format!(
-            "infinidysk-queue-{}.sqlite",
-            infinidysk_core::ItemId::new()
-        ));
+        let db_dir = tempfile::Builder::new()
+            .prefix("infinidysk-queue-")
+            .tempdir()
+            .expect("the temp folder is writable");
+        let path = db_dir.path().join("queue.sqlite");
         let db = Db::connect(&format!("sqlite:{}", path.display()))
             .await
             .unwrap();
@@ -1830,7 +1838,7 @@ mod tests {
                 observed.fetch_add(1, Ordering::Relaxed);
             }
         }));
-        (server, queue, xml.into_bytes(), observed)
+        (server, queue, xml.into_bytes(), observed, db_dir)
     }
 
     const JOB: Submission<'static> = Submission {
@@ -1842,7 +1850,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_removal_between_reading_and_claiming_a_job_fetches_and_records_nothing() {
-        let (server, queue, xml, observed) = fixture().await;
+        let (server, queue, xml, observed, _db_dir) = fixture().await;
         let job = JOB;
         let id = queue.enqueue(&job, &xml).await.unwrap();
 
@@ -1879,7 +1887,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_diagnostic_hold_stops_claims_only_until_dropped() {
-        let (_server, queue, xml, _) = fixture().await;
+        let (_server, queue, xml, _, _db_dir) = fixture().await;
         let hold = queue.try_hold_for_diagnostic().await.expect("idle queue");
         assert!(
             queue.try_hold_for_diagnostic().await.is_none(),
@@ -1901,7 +1909,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_hold_leaves_the_stored_pause_as_the_user_set_it() {
-        let (_server, queue, xml, _) = fixture().await;
+        let (_server, queue, xml, _, _db_dir) = fixture().await;
         queue.enqueue(&JOB, &xml).await.unwrap();
         queue.set_paused(true).await.unwrap();
         let hold = queue
@@ -1928,7 +1936,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn due_work_gets_its_turn_between_holds() {
-        let (_server, queue, xml, _) = fixture().await;
+        let (_server, queue, xml, _, _db_dir) = fixture().await;
         let hold = queue.try_hold_for_diagnostic().await.unwrap();
         queue.enqueue(&JOB, &xml).await.unwrap();
         drop(hold);
@@ -1945,7 +1953,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_running_import_refuses_the_hold_and_finishes_unhindered() {
-        let (server, queue, xml, observed) = fixture().await;
+        let (server, queue, xml, observed, _db_dir) = fixture().await;
         let id = queue.enqueue(&JOB, &xml).await.unwrap();
         let (job, running) = queue.claim().await.unwrap();
         assert!(queue.try_hold_for_diagnostic().await.is_none());
@@ -1959,7 +1967,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_claim_that_read_its_job_first_refuses_the_hold() {
-        let (_server, queue, xml, _) = fixture().await;
+        let (_server, queue, xml, _, _db_dir) = fixture().await;
         queue.enqueue(&JOB, &xml).await.unwrap();
 
         // The steps of `claim`, with the hold asked for after its read.
@@ -1978,7 +1986,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_hold_taken_first_refuses_a_claim_for_work_queued_after_it() {
-        let (_server, queue, xml, _) = fixture().await;
+        let (_server, queue, xml, _, _db_dir) = fixture().await;
         let hold = queue.try_hold_for_diagnostic().await.unwrap();
         queue.enqueue(&JOB, &xml).await.unwrap();
         assert!(queue.claim().await.is_none());
@@ -1989,7 +1997,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cancelled_hold_request_leaves_no_hold() {
-        let (_server, queue, xml, _) = fixture().await;
+        let (_server, queue, xml, _, _db_dir) = fixture().await;
         let serial = queue.serial.lock().await;
         let asked =
             tokio::time::timeout(Duration::from_millis(50), queue.try_hold_for_diagnostic()).await;
@@ -2001,7 +2009,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn dropping_the_hold_wakes_the_dispatcher() {
-        let (_server, queue, xml, _) = fixture().await;
+        let (_server, queue, xml, _, _db_dir) = fixture().await;
         let hold = queue.try_hold_for_diagnostic().await.unwrap();
         let dispatcher = tokio::spawn({
             let queue = Arc::clone(&queue);
