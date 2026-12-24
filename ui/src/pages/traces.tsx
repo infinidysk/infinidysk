@@ -419,7 +419,7 @@ export function TracePage() {
           </a>
         </Button>
       </PageHeader>
-      {trace.isPending ? <Loading /> : trace.isError ? <Failure error={trace.error} /> : <TraceBody {...trace.data} />}
+      {trace.isPending ? <Loading /> : trace.isError ? <Failure error={trace.error} /> : <TraceBody key={id} {...trace.data} />}
     </>
   );
 }
@@ -661,12 +661,16 @@ type Sample = Extract<TraceEvent, { type: "sample" }>;
 
 /** Keep both the low point and the peak of each interval, even on a phone. */
 function samplePlot(samples: Sample[]) {
-  const count = Math.min(96, samples.length);
-  const bars: { ready: number; total: number }[] = [];
+  // One sample per second. A trace may have dropped the middle of the read.
+  const start = samples[0]!.at_ns;
+  const duration = samples.at(-1)!.at_ns - start + 1e9;
+  const count = Math.min(96, Math.round(duration / 1e9));
+  const bucket = (x: Sample) => Math.floor(((x.at_ns - start) / duration) * count);
+  const bars = Array<{ ready: number; total: number } | null>(count).fill(null);
   let low = 0;
   let peak = 0;
   samples.forEach((x, i) => {
-    const index = Math.floor((i * count) / samples.length);
+    const index = bucket(x);
     const total = x.ready + x.in_flight;
     const bar = (bars[index] ??= { ready: x.ready, total });
     bar.ready = Math.min(bar.ready, x.ready);
@@ -674,16 +678,18 @@ function samplePlot(samples: Sample[]) {
     if (x.ready < samples[low]!.ready) low = i;
     peak = Math.max(peak, total);
   });
-  return { bars, low, peak };
+  return { bars, low, peak, bucket };
 }
 
 /** The overview shows the range. The scrubber always steps through individual seconds. */
 function Samples({ samples }: { samples: Sample[] }) {
   const { t } = useTranslation();
-  const { bars, low, peak } = useMemo(() => samplePlot(samples), [samples]);
-  const [selected, setSelected] = useState(low);
-  const index = Math.min(selected, samples.length - 1);
+  const { bars, low, peak, bucket } = useMemo(() => samplePlot(samples), [samples]);
   const min = samples[low]!;
+  const [selected, setSelected] = useState(min.at_ns);
+  const [sliding, setSliding] = useState(false);
+  const found = samples.findIndex((sample) => sample.at_ns === selected);
+  const index = found < 0 ? low : found;
   const x = samples[index]!;
   const detail = t("traces.samples.bar", {
     at: nanos(x.at_ns),
@@ -701,21 +707,23 @@ function Samples({ samples }: { samples: Sample[] }) {
       <p className="text-muted-foreground mb-3 text-xs">
         {t("traces.samples.range", { ready: min.ready, at: nanos(min.at_ns), peak, count: min.permits_free, budget: bytes(min.budget_free) })}
       </p>
-      <div aria-hidden className="bg-card flex h-16 gap-px rounded-lg border p-1">
-        {bars.map((bar, i) => (
+      <div aria-hidden data-testid="sample-plot" className="bg-card flex h-16 gap-px rounded-lg border p-1">
+        {bars.map((bar, i) => bar ? (
           <div key={i} className="relative flex-1">
-            <div className="bg-primary/30 absolute inset-x-0 bottom-0" style={{ height: `${(bar.total / Math.max(peak, 1)) * 100}%` }} />
+            {bar.total > 0 && (
+              <div className="bg-primary/30 border-primary absolute inset-x-0 bottom-0 border-t-2" style={{ height: `${(bar.total / peak) * 100}%` }} />
+            )}
             <div
               className={cn("absolute inset-x-0 bottom-0", bar.ready === 0 ? "bg-destructive" : "bg-primary")}
               style={{ height: `${bar.ready === 0 ? 4 : (bar.ready / peak) * 100}%` }}
             />
-            {i === Math.floor((index * bars.length) / samples.length) && <div className="bg-foreground absolute inset-x-0 top-0 h-0.5" />}
+            {i === bucket(x) && <div className="bg-foreground absolute inset-x-0 top-0 h-0.5" />}
           </div>
-        ))}
+        ) : <div key={i} className="flex-1" />)}
       </div>
       {samples.length > 1 && (
         <div className="mt-2 flex items-center gap-4">
-          <IconButton label={t("traces.samples.previous")} disabled={index === 0} onClick={() => setSelected(index - 1)}>
+          <IconButton label={t("traces.samples.previous")} disabled={index === 0} onClick={() => setSelected(samples[index - 1]!.at_ns)}>
             <ChevronLeft />
           </IconButton>
           <Slider
@@ -723,14 +731,16 @@ function Samples({ samples }: { samples: Sample[] }) {
             aria-valuetext={detail}
             value={[index]}
             max={samples.length - 1}
-            onValueChange={([i]) => setSelected(i!)}
+            onFocus={() => setSliding(true)}
+            onBlur={() => setSliding(false)}
+            onValueChange={([i]) => setSelected(samples[i!]!.at_ns)}
           />
-          <IconButton label={t("traces.samples.next")} disabled={index === samples.length - 1} onClick={() => setSelected(index + 1)}>
+          <IconButton label={t("traces.samples.next")} disabled={index === samples.length - 1} onClick={() => setSelected(samples[index + 1]!.at_ns)}>
             <ChevronRight />
           </IconButton>
         </div>
       )}
-      <p className="mt-2 text-xs tabular-nums" role="status">{detail}</p>
+      <p className="mt-2 text-xs tabular-nums" aria-live={sliding ? "off" : "polite"}>{detail}</p>
     </section>
   );
 }

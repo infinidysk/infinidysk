@@ -99,7 +99,7 @@ export function PerformanceSettings({
     <>
       <SinceStart view={view.data} />
       <div className="@container space-y-2">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-h-7 flex-wrap items-center justify-between gap-2">
           <Label>
             {t("performance.preset.label")}
             <Locked locked={locked("performance.preset")} />

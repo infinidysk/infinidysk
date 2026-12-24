@@ -687,7 +687,7 @@ export function SelectionBar({
   children: ReactNode;
 }) {
   const { t } = useTranslation();
-  const link = "h-auto p-0";
+  const link = "px-0";
   return (
     <div className="mb-3 flex flex-wrap items-center gap-2">
       <div className="text-muted-foreground mr-auto flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums" aria-live="polite">
