@@ -838,7 +838,8 @@ impl<R: AsyncRead + AsyncSeek + Unpin> OpenFile<R> {
         arrived: Instant,
     ) -> std::io::Result<ReplyData> {
         let lease = match &self.fence {
-            // Safe to wait: no kernel notification runs while a repair holds the file closed.
+            // Safe to wait: while a repair holds the file closed, it never waits for a kernel
+            // notification, which could wait for this read.
             Some(fence) => Some(fence.read().await?),
             None => None,
         };

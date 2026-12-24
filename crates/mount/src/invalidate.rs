@@ -1,4 +1,4 @@
-//! A mount's checked inode invalidation, called while item writers hold admission.
+//! A mount's checked inode invalidation, before and after a repair publication.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -101,16 +101,25 @@ impl Invalidator {
     /// publication, so this stops after [`FLUSH_LIMIT`]; [`Invalidation::finish`] drops the
     /// pages again after the commit.
     pub async fn flush(&self, items: impl Iterator<Item = ItemId>) -> io::Result<()> {
-        if self.offline() {
+        let Some(mounted) = self.snapshot()? else {
             return Ok(());
-        }
-        let mounted = self.session()?;
+        };
         let aliases = mounted.aliases(&items.collect());
         let flush = send_batch(self, &mounted, &aliases, None);
         match tokio::time::timeout(FLUSH_LIMIT, flush).await {
             Err(_) => Ok(()),
             Ok(Err(_)) if self.offline() => Ok(()),
             Ok(result) => result,
+        }
+    }
+
+    /// Reads the session once, so a mount that starts or stops meanwhile cannot look
+    /// like an error. `None` when the mount loop confirmed it is offline.
+    fn snapshot(&self) -> io::Result<Option<Arc<Mounted>>> {
+        match &*lock(&self.mounted) {
+            Session::Offline => Ok(None),
+            Session::Ready(mount) if !mount.stopping.is_cancelled() => Ok(Some(Arc::clone(mount))),
+            _ => Err(unavailable()),
         }
     }
 
@@ -131,10 +140,8 @@ impl Invalidator {
         &'a self,
         writers: &'w mut [WriteLease],
     ) -> io::Result<Option<Invalidation<'a, 'w>>> {
-        let mounted = match &*lock(&self.mounted) {
-            Session::Offline => return Ok(None),
-            Session::Ready(mount) if !mount.stopping.is_cancelled() => Arc::clone(mount),
-            _ => return Err(unavailable()),
+        let Some(mounted) = self.snapshot()? else {
+            return Ok(None);
         };
         let items: BTreeSet<_> = writers.iter().map(WriteLease::item).collect();
         let aliases = mounted.aliases(&items);
@@ -149,7 +156,7 @@ impl Invalidator {
 
 impl<'a> Invalidation<'a, '_> {
     /// Release admission only when SQL did not commit and delivery bytes did not change.
-    /// Never use this after an uncertain commit; reconcile with `apply` instead.
+    /// Never use this after an uncertain commit; reconcile with [`Self::finish`] instead.
     pub fn abort(self) {
         self.writers.abort();
     }
@@ -219,6 +226,8 @@ impl<'a> Invalidation<'a, '_> {
         })
     }
 
+    /// For tests: production flushes, commits and calls [`Self::finish`]. This keeps the
+    /// file closed until the kernel answers, so a read of it must not be waiting.
     /// Retire reader buffers and invalidate every captured inode alias.
     /// An error or cancellation retains reconciliation state even if writers drop.
     pub async fn apply(self) -> io::Result<()> {
@@ -594,8 +603,10 @@ mod tests {
             } else {
                 sent.unwrap();
             }
-            // One slow read of the file must not fail its repair.
+            // One slow read of the file must not fail its repair, or hold it up.
+            let start = tokio::time::Instant::now();
             invalidator.flush(std::iter::once(item)).await.unwrap();
+            assert!(start.elapsed() < FLUSH_LIMIT * 2);
         }
     }
 
@@ -887,6 +898,8 @@ mod tests {
             invalidator.capture(&mut writers).err().unwrap().kind(),
             io::ErrorKind::NotConnected
         );
+        let flushed = invalidator.flush(std::iter::once(item)).await;
+        assert_eq!(flushed.unwrap_err().kind(), io::ErrorKind::NotConnected);
         invalidator.starting();
         assert!(invalidator.capture(&mut writers).unwrap().is_none());
         let mount = mounted(Box::new(|_| Box::pin(async { Ok(()) })), item, &vfs);

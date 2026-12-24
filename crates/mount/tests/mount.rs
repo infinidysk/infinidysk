@@ -211,16 +211,27 @@ async fn reads_the_tree_through_the_kernel() {
         // the file closed waits, then gets the bytes; an I/O error would end a playback.
         let uncached = std::fs::File::open(&path).unwrap();
         let fence = read_vfs.read_fence(file.id);
-        let mut writers = [rt.block_on(fence.write())];
-        let publication = invalidator.prepare(&mut writers).unwrap();
+        rt.block_on(fence.write()).block(); // Selects this file for the publication.
+        let publication = read_vfs.begin_publication(BlobId::new(), &[]).unwrap();
+        rt.block_on(invalidator.flush(publication.items())).unwrap();
+        let mut writers = rt.block_on(publication.writers());
         let (sent, received) = std::sync::mpsc::channel();
         let reading = std::thread::spawn(move || {
             let result = std::os::unix::fs::FileExt::read_at(&uncached, &mut [0; 1], 0);
             sent.send(result).unwrap();
         });
         assert!(received.recv_timeout(Duration::from_millis(200)).is_err());
-        publication.abort();
+        let shutdown = CancellationToken::new();
+        let refresh = invalidator
+            .prepare(&mut writers)
+            .unwrap()
+            .finish(&publication, &shutdown)
+            .unwrap();
         drop(writers);
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), refresh).await })
+            .expect("the refresh and the READ cannot wait for each other")
+            .unwrap();
+        drop(publication);
         let reply = received.recv_timeout(Duration::from_secs(2));
         assert_eq!(reply.expect("the READ goes on").unwrap(), 1);
         reading.join().unwrap();
