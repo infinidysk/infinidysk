@@ -1,14 +1,17 @@
 //! Committed references to immutable repair files. File durability belongs to the caller.
 
+use std::collections::HashMap;
+
 use infinidysk_core::{
     BlobId, ByteRange, ItemId, JobId,
-    repair::{Omitted, Patch},
+    repair::{self, Omitted, Patch},
 };
 use sqlx::Connection as _;
 use uuid::Uuid;
 
 use crate::{
     DELETE_UNUSED_BLOB, Db, Error, Ordering, Pool, RELEASE_NZB, now_ms, on,
+    repair_bucket::MAX_FILE_REPAIRS,
     repair_jobs::{Claim, Settlement, WAKE_ITEMS, close_claim},
 };
 
@@ -108,6 +111,15 @@ impl Source {
     pub const fn generation(&self) -> i64 {
         self.generation
     }
+}
+
+/// The repairs committed for one NZB generation.
+#[derive(Clone, Debug, Default)]
+pub struct Committed {
+    /// Articles the NZB does not list, by their exact posted range.
+    pub omitted: Vec<Omitted>,
+    /// Articles the NZB lists, by message ID.
+    pub listed: HashMap<String, repair::Source>,
 }
 
 pub(crate) const ITEM: &str = "SELECT b.id, b.generation, m.id, m.generation FROM items i \
@@ -548,30 +560,34 @@ impl Db {
             .bind(item.0).bind(meta.0).bind(nzb.0).fetch_optional(pool).await?))
     }
 
-    /// Ranges that a queue retry must place before checking the original listing.
-    /// The reader still verifies the exact key and payload on use.
-    pub async fn omitted_ranges(&self, source: &Source) -> Result<Vec<Omitted>, Error> {
+    /// What a queue retry must place, or check in full, before it trusts the original
+    /// listing. The reader still verifies the exact key and payload on use.
+    pub async fn committed_repairs(&self, source: &Source) -> Result<Committed, Error> {
         let rows: Vec<Row> = on!(self, pool => sqlx::query_as(concat!(columns!(), active!(),
-            "AND p.message_id IS NULL ORDER BY p.start_byte LIMIT $3"))
+            "ORDER BY p.start_byte LIMIT $3"))
             .bind(source.nzb.0).bind(source.generation)
-            .bind(i64::try_from(MAX_PATCHES + 1).expect("patch limit fits i64"))
+            .bind(i64::try_from(MAX_FILE_REPAIRS + 1).expect("65537 fits i64"))
             .fetch_all(pool).await?);
-        if rows.len() > MAX_PATCHES {
-            return Err(Error::RepairBounds("omitted article count"));
+        if rows.len() > MAX_FILE_REPAIRS {
+            return Err(Error::RepairBounds("repaired article count"));
         }
-        rows.iter()
-            .map(|row| {
-                let patch = decode(row)?.source;
-                Ok(Omitted {
+        let mut committed = Committed::default();
+        for row in &rows {
+            let patch = decode(row)?.source;
+            if let Some(id) = patch.message_id.clone() {
+                committed.listed.insert(id, patch);
+            } else {
+                committed.omitted.push(Omitted {
                     nzb: source.nzb,
                     generation: source.generation,
                     set: patch.set,
                     file: patch.file,
                     range: patch.range,
                     file_length: patch.file_length,
-                })
-            })
-            .collect()
+                });
+            }
+        }
+        Ok(committed)
     }
 
     /// Exact omitted article only, never a global empty-message-ID lookup or an overlap.

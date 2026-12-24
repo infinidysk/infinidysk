@@ -13,6 +13,7 @@ use futures_util::FutureExt;
 use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, JobId, blob, media, name::fold};
 use infinidysk_db::{
     Change, Db, FirstCheck, Handoff, HistoryEntry, Item, JobStatus, QueueEntry, Rejection, now_ms,
+    repair::Committed,
 };
 use infinidysk_nntp::Client;
 use tokio::sync::Notify;
@@ -1247,8 +1248,9 @@ impl Queue {
         } else {
             None
         };
-        // Without PAR2 no repair can replace the NZB or serve omitted articles.
-        let loaded = if par2 {
+        // A committed repair still serves its articles once PAR2 is off, so its file still
+        // needs the full check. Only new repairs need PAR2.
+        let loaded = if par2 || self.db.may_have_repairs() {
             self.db
                 .queued_repair_nzb(job.id, job.nzb_blob)
                 .await?
@@ -1265,10 +1267,9 @@ impl Queue {
             }
             return Ok(Outcome::Failed("The NZB is missing from storage.".into()));
         };
-        let omitted = if let Some(source) = source.as_ref().filter(|_| prior_success.is_some()) {
-            self.db.omitted_ranges(source).await?
-        } else {
-            Vec::new()
+        let committed = match &source {
+            Some(source) if self.db.may_have_repairs() => self.db.committed_repairs(source).await?,
+            _ => Committed::default(),
         };
         let decoded =
             blocking(move || -> Result<_, Error> { Ok(nzb::parse(&blob::decode_nzb(&raw)?)?) })
@@ -1307,6 +1308,12 @@ impl Queue {
                 .as_ref()
                 .filter(|_| inner.is_none())
                 .map(|source| (source.nzb(), source.generation()));
+            // They belong to the queued NZB, never to one inside it.
+            let committed = if inner.is_none() {
+                &committed
+            } else {
+                &Committed::default()
+            };
             let imported = tokio::select! {
                 // A removal wins before the import sends its first request.
                 biased;
@@ -1315,15 +1322,32 @@ impl Queue {
                 imported = async {
                     // While the repair store cannot be read, a retry would read the whole
                     // file again.
-                    if let Some(key) = omitted.first().filter(|_| inner.is_none())
-                        && let Err(
-                            error @ (infinidysk_nntp::Error::Repair(_)
-                            | infinidysk_nntp::Error::RepairUnavailable),
-                        ) = self.client.repaired_omitted(key).await
+                    let unreadable = |read: Result<_, infinidysk_nntp::Error>| {
+                        use infinidysk_nntp::Error as E;
+                        let error = read.err()?;
+                        matches!(error, E::Repair(_) | E::RepairUnavailable).then_some(error)
+                    };
+                    if let Some(key) = committed.omitted.first()
+                        && let Some(error) = unreadable(self.client.repaired_omitted(key).await)
                     {
                         return Err(import::Error::Retry(error));
                     }
-                    import::import(
+                    // Some can be on disk and others only in a bucket. A provider that lists
+                    // such an article again can serve the bad copy that was repaired.
+                    if !committed.listed.is_empty() {
+                        // Few reads next to the import's own, so they never look like its end.
+                        let segments = parsed.files.iter().map(|f| f.segments.len()).sum();
+                        progress.plan(Step::Starting, segments);
+                    }
+                    for id in committed.listed.keys() {
+                        progress.request();
+                        let stored = self.client.repaired(id, None).await;
+                        progress.answer();
+                        if let Some(error) = unreadable(stored) {
+                            return Err(import::Error::Retry(error));
+                        }
+                    }
+                    Box::pin(import::import(
                         &self.client,
                         &parsed,
                         &job.job_name,
@@ -1333,9 +1357,9 @@ impl Queue {
                         Arc::clone(progress),
                         self.verifier.get().map(|v| &**v as &dyn Verifier),
                         repair_source,
-                        source.is_some(),
-                        if inner.is_none() { &omitted } else { &[] },
-                    )
+                        par2,
+                        committed,
+                    ))
                     .await
                 } => imported,
             };
@@ -1347,6 +1371,23 @@ impl Queue {
                         return Ok(Outcome::Retry(
                             "The stored NZB changed during the import.".to_owned(),
                         ));
+                    }
+                    // Library files can share this NZB. A repair of one of them may have
+                    // served an article to an import that did not check its file in full.
+                    if inner.is_none()
+                        && self.db.may_have_repairs()
+                        && let Some(source) = &source
+                    {
+                        let now = self.db.committed_repairs(source).await?;
+                        if now
+                            .listed
+                            .keys()
+                            .any(|id| !committed.listed.contains_key(id))
+                        {
+                            return Ok(Outcome::Retry(
+                                "PAR2 completed during the import.".to_owned(),
+                            ));
+                        }
                     }
                     return Ok(Outcome::Done {
                         outputs,
@@ -1362,7 +1403,7 @@ impl Queue {
                     | import::Error::Password(_)
                     | import::Error::Unsupported(_)),
                 ) => return Ok(Outcome::Failed(error.into())),
-                Err(error) if let Some(source) = &source => {
+                Err(error) if par2 && let Some(source) = &source => {
                     let mut failed = job.clone();
                     if let Some(inner) = inner {
                         let nzb_size = inner.xml.len() as u64;

@@ -4593,70 +4593,74 @@ async fn an_import_waits_for_an_unreadable_repair_without_provider_reads() {
     use infinidysk_testkit::LoopbackServer;
     use std::os::unix::fs::PermissionsExt as _;
 
-    let f = Fixture::new().await;
-    let (articles, mut xml) = protected_release("unreadable");
-    // The NZB does not list this article, so its patch belongs to the import's own repair.
-    let missing = articles[0][3].message_id.clone();
-    let id = xml.find(&missing).unwrap();
-    let start = xml[..id].rfind("<segment ").unwrap();
-    let end = id + xml[id..].find("</segment>").unwrap() + "</segment>".len();
-    xml.replace_range(start..end, "");
-    let posted = articles.into_iter().flatten();
-    let server = LoopbackServer::start(posted.filter(|a| a.message_id != missing))
-        .await
-        .unwrap();
-    let client = serial_client(&server, LIVENESS, infinidysk_nntp::Downloads::new(1));
-    let (repairs, publisher, health) = repair_services(&f, &client);
-    let queue = infinidysk_queue::Queue::new(f.db.clone(), Arc::clone(&client));
-    queue.enable_par2();
-    let submission = infinidysk_queue::Submission {
-        file_name: "input.nzb",
-        category: "test",
-        priority: 0,
-        post_processing: 0,
-    };
-    let importing = queue.enqueue(&submission, xml.as_bytes()).await.unwrap();
-    assert!(queue.process_next().await);
-    let job = f.db.claim_par2(i64::MAX).await.unwrap().unwrap();
-    let cancel = tokio_util::sync::CancellationToken::new();
-    repairs
-        .attempt(&client, &publisher, &health, &job, &cancel)
-        .await;
-    let repaired = f.db.par2_result(Owner::Queue(importing), false).await;
-    let repaired = repaired.unwrap().unwrap();
-    assert_eq!(repaired.state, 3, "{}", repaired.reason);
-    drop((queue, publisher, health, repairs, client));
-
-    // Another program opened the folder to its group. infinidysk restarts.
-    let folder = f.root.join("repairs");
-    let mode = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode));
-    mode(0o775).unwrap();
-    let client = serial_client(&server, LIVENESS, infinidysk_nntp::Downloads::new(1));
-    let services = repair_services(&f, &client);
-    let queue = infinidysk_queue::Queue::new(f.db.clone(), Arc::clone(&client));
-    queue.enable_par2();
-    let reads = server.body_commands();
-    for _ in 0..2 {
+    for listed in [false, true] {
+        let f = Fixture::new().await;
+        let (articles, mut xml) = protected_release("unreadable");
+        let missing = articles[0][3].message_id.clone();
+        if !listed {
+            let id = xml.find(&missing).unwrap();
+            let start = xml[..id].rfind("<segment ").unwrap();
+            let end = id + xml[id..].find("</segment>").unwrap() + "</segment>".len();
+            xml.replace_range(start..end, "");
+        }
+        let posted = articles.into_iter().flatten();
+        let server = LoopbackServer::start(posted.filter(|a| a.message_id != missing))
+            .await
+            .unwrap();
+        let client = serial_client(&server, LIVENESS, infinidysk_nntp::Downloads::new(1));
+        let (repairs, publisher, health) = repair_services(&f, &client);
+        let queue = infinidysk_queue::Queue::new(f.db.clone(), Arc::clone(&client));
+        queue.enable_par2();
+        queue.update_rules(|rules| rules.check_percent = 100);
+        let submission = infinidysk_queue::Submission {
+            file_name: "input.nzb",
+            category: "test",
+            priority: 0,
+            post_processing: 0,
+        };
+        let importing = queue.enqueue(&submission, xml.as_bytes()).await.unwrap();
         assert!(queue.process_next().await);
-        let waiting = f.db.queue().await.unwrap();
-        assert_eq!(
-            waiting[0].last_error.as_deref(),
-            Some("local repair unavailable: repair directory cannot be opened")
-        );
-        f.db.requeue_stuck(importing, "due now").await.unwrap();
-    }
-    assert_eq!(server.body_commands(), reads);
+        let job = f.db.claim_par2(i64::MAX).await.unwrap().unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        repairs
+            .attempt(&client, &publisher, &health, &job, &cancel)
+            .await;
+        let repaired = f.db.par2_result(Owner::Queue(importing), false).await;
+        let repaired = repaired.unwrap().unwrap();
+        assert_eq!(repaired.state, 3, "{}", repaired.reason);
+        drop((queue, publisher, health, repairs, client));
 
-    mode(0o700).unwrap();
-    assert!(queue.process_next().await);
-    let entry = f.db.history_entry(importing).await.unwrap().unwrap();
-    assert_eq!(
-        entry.status,
-        infinidysk_db::JobStatus::Completed,
-        "{entry:?}"
-    );
-    drop((queue, services, client));
-    f.close().await;
+        // Another program opened the folder to its group. infinidysk restarts.
+        let folder = f.root.join("repairs");
+        let mode = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode));
+        mode(0o775).unwrap();
+        let client = serial_client(&server, LIVENESS, infinidysk_nntp::Downloads::new(1));
+        let services = repair_services(&f, &client);
+        let queue = infinidysk_queue::Queue::new(f.db.clone(), Arc::clone(&client));
+        queue.enable_par2();
+        let reads = server.body_commands();
+        for _ in 0..2 {
+            assert!(queue.process_next().await);
+            let waiting = f.db.queue().await.unwrap();
+            assert_eq!(
+                waiting[0].last_error.as_deref(),
+                Some("local repair unavailable: repair directory cannot be opened")
+            );
+            f.db.requeue_stuck(importing, "due now").await.unwrap();
+        }
+        assert_eq!(server.body_commands(), reads);
+
+        mode(0o700).unwrap();
+        assert!(queue.process_next().await);
+        let entry = f.db.history_entry(importing).await.unwrap().unwrap();
+        assert_eq!(
+            entry.status,
+            infinidysk_db::JobStatus::Completed,
+            "{entry:?}"
+        );
+        drop((queue, services, client));
+        f.close().await;
+    }
 }
 
 /// Neither a store that cannot open nor a repair that never got to its end may read from
