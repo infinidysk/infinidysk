@@ -1,4 +1,4 @@
-import { type ComponentProps, type ReactNode, type Ref, useEffect, useId, useState } from "react";
+import { type ComponentProps, type ReactNode, type Ref, useEffect, useId, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { ChevronLeft, ChevronRight, CircleAlert, Ellipsis, Info, Loader2, Plus, Trash2 } from "lucide-react";
 import { RadioGroup } from "radix-ui";
@@ -34,6 +34,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { HttpError, type Schemas } from "./api/client";
 import type { MessageKey } from "./i18n";
+import { StaleSettings, useSettings } from "./settings";
 
 /** Sets the browser title, most specific part first, and restores the previous one on unmount. */
 export function useTitle(...parts: (string | undefined)[]) {
@@ -283,6 +284,7 @@ export function EditorSheet({
   saving,
   error,
   notice,
+  stale,
   submit,
   readOnly,
   onSubmit,
@@ -297,6 +299,8 @@ export function EditorSheet({
   error?: Error | null;
   /** Shown above the footer like `error`, for problems that come with their own action. */
   notice?: ReactNode;
+  /** Why the entry can no longer be saved, when it changed elsewhere. The form then only closes. */
+  stale?: string;
   submit: string;
   /** Shows the form without a submit button, for values set by the environment. */
   readOnly?: boolean;
@@ -306,12 +310,30 @@ export function EditorSheet({
 }) {
   const { t } = useTranslation();
   const guard = useDiscardGuard(dirty, onClose);
+  // `stale` already says what a conflict does, but not that a save failed for another reason.
+  const shown = stale && error instanceof StaleSettings ? null : error;
+  const closeOnly = readOnly || !!stale;
+  // The page shows this too, but the sheet covers it.
+  const refreshError = useSettings().error;
+  // A control loses focus when a save or a change elsewhere disables it. Give it back, or move on to Close.
+  const focused = useRef<HTMLElement | null>(null);
+  const close = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!open) focused.current = null;
+    const lost = () => document.activeElement === document.body || !!document.activeElement?.matches(":disabled");
+    if (saving || !focused.current || !lost()) return;
+    focused.current.focus();
+    if (lost()) close.current?.focus();
+  }, [open, saving, closeOnly]);
   return (
     <>
       <Sheet open={open} onOpenChange={(next) => !next && guard.requestClose()}>
         <SheetContent className="gap-0 data-[side=right]:w-full data-[side=right]:sm:max-w-xl">
           <form
             className="flex min-h-0 flex-1 flex-col"
+            onFocusCapture={(e) => {
+              focused.current = e.target;
+            }}
             onSubmit={(e) => {
               e.preventDefault();
               onSubmit();
@@ -322,18 +344,28 @@ export function EditorSheet({
               {description && <SheetDescription>{description}</SheetDescription>}
             </SheetHeader>
             <div className="flex-1 space-y-6 overflow-y-auto p-4">{children}</div>
-            {error ? (
+            {refreshError && (
               <div className="border-t p-4">
-                <Failure error={error} />
+                <Failure error={refreshError} />
+              </div>
+            )}
+            {shown || stale ? (
+              <div className="space-y-3 border-t p-4">
+                {shown && <Failure error={shown} />}
+                {stale && (
+                  <p role="alert" className="text-destructive text-sm">
+                    {stale}
+                  </p>
+                )}
               </div>
             ) : (
               notice && <div className="border-t p-4">{notice}</div>
             )}
             <SheetFooter className="flex-row justify-end border-t">
-              <Button type="button" variant="outline" onClick={guard.requestClose}>
-                {readOnly ? t("common.close") : t("common.cancel")}
+              <Button ref={close} type="button" variant="outline" onClick={guard.requestClose}>
+                {closeOnly ? t("common.close") : t("common.cancel")}
               </Button>
-              {!readOnly && (
+              {!closeOnly && (
                 <Button disabled={saving}>
                   {saving && <Loader2 className="animate-spin" />}
                   {submit}
