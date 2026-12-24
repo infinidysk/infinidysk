@@ -96,6 +96,8 @@ pub(super) enum Outcome {
     /// The saved articles or file metadata changed during verification.
     /// The check runs again at once and does not count.
     Restarted,
+    /// The files changed during a repair. It runs again at once, and the attempt counts.
+    Changed,
     /// A previous publication still holds an item or the last refresh slot.
     RefreshBusy,
     /// Repair storage blocks the attempt; it does not count and retries after the wait.
@@ -145,7 +147,7 @@ impl Outcome {
                 0,
             ),
             Self::Interrupted => (4, "interrupted; retrying".to_owned(), Some(now), 0),
-            Self::Restarted => (
+            Self::Restarted | Self::Changed => (
                 4,
                 "Saved articles or file metadata changed. Checking again.".to_owned(),
                 Some(now),
@@ -727,9 +729,14 @@ impl Repairs {
         cancel: &CancellationToken,
         progress: &Progress,
     ) -> Result<Outcome> {
+        // A claim keeps its attempt when infinidysk crashes or the files change while it runs.
+        anyhow::ensure!(job.attempts <= ATTEMPTS, "no attempt could finish");
         if job.verify_only {
             return self.check(health, job, cancel, progress).await;
         }
+        // An unusable store fails here, before any provider read.
+        let repairs = Arc::clone(self);
+        tokio::task::spawn_blocking(move || repairs.store(u64::MAX).map(drop)).await??;
         // Reading the whole source again cannot help while its batch still cannot fit.
         if self.still_short(job, progress.store_bytes).await {
             return Err(Blocked::Uploads.into());
@@ -975,7 +982,7 @@ impl Repairs {
         drop((reader, nzb, article_hashes));
         limits.memory_bytes = limits.memory_bytes.saturating_add(released);
         if self.db.repair_source(owner).await?.as_ref() != Some(&source) {
-            return Ok(Outcome::Restarted);
+            return Ok(Outcome::Changed);
         }
         if context.metadata.is_some() {
             anyhow::ensure!(
@@ -1097,8 +1104,8 @@ impl Repairs {
                 .await?;
             if !published {
                 // No part of the batch committed. A fresh claim must capture
-                // the new file generations without spending a repair attempt.
-                return Ok(Outcome::Restarted);
+                // the new file generations.
+                return Ok(Outcome::Changed);
             }
             progress.published.store(true, Ordering::Relaxed);
         } else if let Err(error) = self.db.wake_par2(source.nzb(), now_ms()).await {

@@ -459,8 +459,8 @@ async fn durable_requests(db: &mut Db, url: &str) {
         *db = Db::connect(url).await.unwrap();
         db.resume_par2(start).await.unwrap();
     }
-    // Failed attempts stay spent and the time spent stopped is not work.
-    for (claimed, verify, attempts, duration) in [(&job, false, 2, 3), (&checking, true, 1, 2)] {
+    // Every attempt stays spent and the time spent stopped is not work.
+    for (claimed, verify, attempts, duration) in [(&job, false, 3, 3), (&checking, true, 2, 2)] {
         let settled = saved(db, verify).await;
         assert_eq!(
             (settled.state, settled.attempts, settled.next_at),
@@ -503,12 +503,12 @@ async fn durable_requests(db: &mut Db, url: &str) {
     let settled = saved(db, false).await;
     assert_eq!(
         (settled.state, settled.attempts, settled.next_at),
-        (4, 2, 9_001)
+        (4, 4, 9_001)
     );
     assert_eq!((settled.started_at, settled.duration_ms), (None, 3));
     assert_eq!(settled.claim_generation, job.claim_generation + 1);
     let cancelled = saved(db, true).await;
-    assert_eq!((cancelled.state, cancelled.attempts), (6, 2));
+    assert_eq!((cancelled.state, cancelled.attempts), (6, 3));
     assert_eq!((cancelled.updated_at, cancelled.next_at), (9_000, 1_001));
     assert_eq!((cancelled.started_at, cancelled.duration_ms), (None, 2));
     assert_eq!(cancelled.claim_generation, checking.claim_generation + 1);
@@ -702,7 +702,6 @@ async fn stale_retries(db: &Db) {
         .unwrap();
     let owner = Owner::Item(item.id);
     let mut check = infinidysk_db::repair_jobs::DegradedCheck {
-        started: 9,
         repair_request: db.health(item.id).await.unwrap().unwrap().1.repair_request,
         metadata: db.item_meta_generation(item.id).await.unwrap().unwrap(),
     };
@@ -725,7 +724,6 @@ async fn stale_retries(db: &Db) {
         .await
         .unwrap();
     // A playback report can supersede a later check without changing metadata.
-    check.started = 12;
     let repeated = infinidysk_db::HealthMetadata {
         id: meta,
         generation: check.metadata.1,
@@ -733,11 +731,9 @@ async fn stale_retries(db: &Db) {
     };
     assert!(db.report_playback(item.id, Some(repeated)).await.unwrap());
     assert_eq!(db.queue_repair(owner, 12, Some(check)).await.unwrap(), None);
-    let observed = job(db).await;
-    assert_eq!(observed.state, 3);
+    assert_eq!(job(db).await.state, 3);
     db.restart_par2(id, 12).await.unwrap();
     db.cancel_par2(id, 13).await.unwrap();
-    assert!(!db.retry_par2(observed.claim(), 14).await.unwrap());
     assert_eq!(job(db).await.state, 6, "the cancellation stands");
 
     db.restart_par2(id, 15).await.unwrap();
@@ -745,13 +741,11 @@ async fn stale_retries(db: &Db) {
     db.finish_par2(claimed.claim(), 3, "repaired", 0, 0, 16, None, 0)
         .await
         .unwrap();
-    let observed = job(db).await;
     db.restart_par2(id, 17).await.unwrap();
     let claimed = db.claim_par2_lane(17, false, false).await.unwrap().unwrap();
     db.finish_par2(claimed.claim(), 4, "busy", 0, 0, 18, Some(1_000), 0)
         .await
         .unwrap();
-    assert!(!db.retry_par2(observed.claim(), 19).await.unwrap());
     let deferred = job(db).await;
     assert_eq!(
         (deferred.state, deferred.next_at),
@@ -768,8 +762,12 @@ async fn stale_retries(db: &Db) {
     db.finish_par2(claimed.claim(), 2, "verified", 0, 0, 22, None, 0)
         .await
         .unwrap();
-    assert!(db.retry_par2(job(db).await.claim(), 23).await.unwrap());
-    assert_eq!(job(db).await.state, 0, "an unchanged result queues again");
+    let unchanged = db.queue_repair(owner, i64::MAX, None).await.unwrap();
+    assert_eq!(
+        (unchanged, job(db).await.state),
+        (Some(id), 2),
+        "an unchanged result stands"
+    );
 }
 
 #[tokio::test]

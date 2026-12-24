@@ -4840,7 +4840,7 @@ async fn a_replacement_requested_with_automatic_repair_off_needs_action_again() 
 }
 
 #[tokio::test]
-async fn startup_protects_unowned_files_after_a_terminal_par2_result_until_an_explicit_request() {
+async fn an_unowned_file_is_kept_after_its_par2_repair_failed() {
     for terminal in [5, 6] {
         let (articles, len) = mkv("startup");
         let server = LoopbackServer::start(articles.clone()).await.unwrap();
@@ -4867,7 +4867,7 @@ async fn startup_protects_unowned_files_after_a_terminal_par2_result_until_an_ex
         assert!(health.step().await.unwrap());
         let (_, mut checked) = db.health(item.id).await.unwrap().unwrap();
         assert_eq!(checked.state, HealthState::Unchecked);
-        // Damage was confirmed after the PAR2 result. Deletion must wait.
+        // Damage was confirmed after the PAR2 result. The file must stay.
         checked.last_check = Some(3);
         checked.state = HealthState::Repairing;
         checked.next_check = Some(0);
@@ -4876,12 +4876,13 @@ async fn startup_protects_unowned_files_after_a_terminal_par2_result_until_an_ex
             .unwrap();
         assert!(health.step().await.unwrap());
         let (_, held) = db.health(item.id).await.unwrap().unwrap();
-        assert_eq!(held.state, HealthState::Repairing);
+        assert_eq!(held.state, HealthState::ActionNeeded);
         assert_eq!(held.repair_attempts, 0);
         assert!(held.next_check.unwrap() > infinidysk_db::now_ms());
         assert!(health.request_repair(item.id).await.unwrap());
         assert!(health.step().await.unwrap());
-        assert!(db.item(item.id).await.unwrap().is_none());
+        let (_, kept) = db.health(item.id).await.unwrap().unwrap();
+        assert_eq!(kept.state, HealthState::ActionNeeded);
     }
 }
 
@@ -5217,4 +5218,266 @@ async fn a_playback_report_of_a_shifted_run_queues_one_repair_during_confirmatio
         assert_eq!(*job.get_or_insert(repair.id), repair.id);
     }
     assert!(calls.0.lock().unwrap().is_empty());
+}
+
+/// PAR2 repaired the file after Health found it broken. The old verdict must not make the
+/// Arr replace it, unless a user asks for a replacement.
+#[tokio::test]
+async fn a_repair_that_ended_after_the_verdict_is_checked_before_the_arr_is_asked() {
+    // Answers like `sonarr` after a delete whose search was never sent.
+    async fn without_file(log: State<Log>, req: Request) -> Json<Value> {
+        let episode = req.uri().path() == "/api/v3/episode/5";
+        let answer = sonarr(log, req).await;
+        if episode {
+            return Json(json!({ "episodeFileId": 0 }));
+        }
+        answer
+    }
+    for (par2, repaired, asked, file, attempts) in [
+        (true, true, false, Some(7), 0),
+        (false, true, false, Some(7), 0),
+        (true, false, false, Some(7), 0),
+        (true, true, true, Some(7), 0),
+        (true, true, false, None, 0),
+        // The Arr already imported another file, so this repair ends without a search.
+        (true, true, false, Some(8), 0),
+        // With the budget spent, no search is owed.
+        (false, true, false, None, 3),
+    ] {
+        let (articles, len) = mkv("verdict");
+        let server = LoopbackServer::start(articles.clone()).await.unwrap();
+        let (db, item, job) = import(&server, &articles, len).await;
+        let path = "/tv/Show/S01E01.strm";
+        db.record_owner(uuid::Uuid::nil(), item.id, Some(7), path, Some(job))
+            .await
+            .unwrap();
+        let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+        status.state = HealthState::Repairing;
+        status.last_check = Some(1);
+        status.next_check = Some(0);
+        status.repair_attempts = attempts;
+        db.set_health(item.id, &status, Recheck::None)
+            .await
+            .unwrap();
+        if repaired {
+            let owner = infinidysk_db::repair::Owner::Item(item.id);
+            db.request_par2(owner, false, 2).await.unwrap().unwrap();
+            let claim = db.claim_par2(2).await.unwrap().unwrap().claim();
+            db.finish_par2(claim, 3, "", 0, 0, 3, None, 0)
+                .await
+                .unwrap();
+        }
+        let (calls, mut arr) = fake_sonarr().await;
+        calls.1.store(file == Some(8), Ordering::Relaxed);
+        if file.is_none() {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut instance = arr.borrow()[0].clone();
+            instance.url = format!("http://{}", listener.local_addr().unwrap());
+            arr = watch::channel(vec![instance]).1;
+            let app = axum::Router::new()
+                .fallback(without_file)
+                .with_state(Arc::clone(&calls));
+            tokio::spawn(async move { axum::serve(listener, app).await });
+        }
+        let (_tx, settings) = watch::channel(Settings::default());
+        let mut health = Health::new(db.clone(), client(&server), arr, settings)
+            .unwrap()
+            .with_arr_wait(Duration::ZERO);
+        if par2 {
+            health = health.with_par2();
+        }
+        if asked {
+            assert!(health.request_repair(item.id).await.unwrap());
+        }
+        assert!(health.step().await.unwrap());
+        let state = db.health(item.id).await.unwrap().unwrap().1.state;
+        let replaced = calls
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| !c.starts_with("GET"));
+        let expected = if file == Some(8) {
+            (HealthState::Hidden, false)
+        } else if repaired && !asked && (file.is_some() || attempts == 3) {
+            (HealthState::Unchecked, false)
+        } else {
+            (HealthState::Hidden, true)
+        };
+        assert_eq!(
+            (state, replaced),
+            expected,
+            "par2={par2} repaired={repaired} asked={asked} file={file:?} attempts={attempts}"
+        );
+    }
+}
+
+/// The default setting deletes a broken file no Arr owns. A file with a PAR2 job is kept,
+/// also when PAR2 is off, and when the job ends while Health asks the Arr for the owner.
+#[tokio::test]
+async fn an_unowned_file_with_a_par2_job_is_never_deleted() {
+    async fn repair_fails(
+        State((db, item)): State<(Db, infinidysk_core::ItemId)>,
+        _: Request,
+    ) -> Json<Value> {
+        let owner = infinidysk_db::repair::Owner::Item(item);
+        if db.par2_result(owner, false).await.unwrap().is_none() {
+            let now = infinidysk_db::now_ms();
+            db.request_par2(owner, false, now).await.unwrap().unwrap();
+            let claim = db.claim_par2(now).await.unwrap().unwrap().claim();
+            db.finish_par2(claim, 5, "too large", 0, 0, now, None, 0)
+                .await
+                .unwrap();
+        }
+        Json(json!({ "records": [] }))
+    }
+    for (par2, waiting) in [(true, false), (false, false), (false, true)] {
+        let (articles, len) = mkv("kept");
+        let full = LoopbackServer::start(articles.clone()).await.unwrap();
+        let (db, item, _) = import(&full, &articles, len).await;
+        let owner = infinidysk_db::repair::Owner::Item(item.id);
+        let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+        status.state = HealthState::Repairing;
+        status.last_check = Some(infinidysk_db::now_ms() + 60_000);
+        status.next_check = Some(0);
+        db.set_health(item.id, &status, Recheck::None)
+            .await
+            .unwrap();
+        let instances = if waiting {
+            db.request_par2(owner, false, 2).await.unwrap().unwrap();
+            Vec::new()
+        } else {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let app = axum::Router::new()
+                .fallback(repair_fails)
+                .with_state((db.clone(), item.id));
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            vec![Arr {
+                id: uuid::Uuid::nil(),
+                name: "sonarr".to_owned(),
+                profile: Profile::Sonarr,
+                url,
+                api_key: "k".to_owned(),
+            }]
+        };
+        let (_arr_tx, arr) = watch::channel(instances);
+        let (_tx, settings) = watch::channel(Settings::default());
+        let mut health = Health::new(db.clone(), client(&full), arr, settings)
+            .unwrap()
+            .with_arr_wait(Duration::ZERO);
+        if par2 {
+            health = health.with_par2();
+        }
+        assert!(health.step().await.unwrap());
+        let (_, kept) = db.health(item.id).await.unwrap().expect("kept");
+        assert_eq!(kept.state, HealthState::ActionNeeded);
+        let job = db.par2_result(owner, false).await.unwrap().unwrap();
+        assert_eq!(job.state, if waiting { 0 } else { 5 });
+        let checks = db.item_checks(item.id, 1).await.unwrap();
+        let paused = checks[0].message.as_deref() == Some("PAR2 repair is paused");
+        assert_eq!(paused, waiting, "{:?}", checks[0].message);
+    }
+}
+
+/// New damage after a finished repair is queued at once but starts six hours after it. A
+/// full queue asks again after an hour.
+#[tokio::test]
+async fn new_damage_waits_for_the_repair_cooldown_or_a_free_slot() {
+    const HOUR_MS: i64 = 3_600_000;
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Before {
+        Repaired(i64),
+        FullQueue,
+    }
+    for (degraded, before) in [
+        (true, Before::Repaired(1)),
+        (false, Before::Repaired(1)),
+        (true, Before::Repaired(7)),
+        (false, Before::Repaired(7)),
+        (true, Before::FullQueue),
+    ] {
+        let (mut articles, len) = mkv("cooldown");
+        let full = LoopbackServer::start(articles.clone()).await.unwrap();
+        let (db, item, _) = import(&full, &articles, len).await;
+        let owner = infinidysk_db::repair::Owner::Item(item.id);
+        let mut ended = 0;
+        match before {
+            Before::Repaired(hours) => {
+                ended = infinidysk_db::now_ms() - hours * HOUR_MS;
+                db.request_par2(owner, false, ended).await.unwrap().unwrap();
+                let claim = db.claim_par2(ended).await.unwrap().unwrap().claim();
+                db.finish_par2(claim, 3, "", 0, 0, ended, None, 0)
+                    .await
+                    .unwrap();
+            }
+            Before::FullQueue => {
+                let root = db.item(infinidysk_core::ItemId::CONTENT).await;
+                let root = root.unwrap().unwrap();
+                for n in 0..infinidysk_db::repair_jobs::QUEUE_CAPACITY {
+                    let kind = infinidysk_core::ItemKind::NzbFile;
+                    let mut other = Item::child(&root, &format!("{n}.bin"), kind).unwrap();
+                    let (meta, nzb) = (BlobId::new(), BlobId::new());
+                    (other.meta_blob, other.nzb_blob) = (Some(meta), Some(nzb));
+                    db.insert(&[other.clone()], &[(meta, b"meta"), (nzb, b"nzb")])
+                        .await
+                        .unwrap();
+                    let other = infinidysk_db::repair::Owner::Item(other.id);
+                    db.request_par2(other, false, 1).await.unwrap().unwrap();
+                }
+            }
+        }
+        articles.pop().unwrap();
+        let missing = articles.len();
+        let partial = LoopbackServer::start(articles).await.unwrap();
+        let (_arr_tx, arr) = watch::channel(Vec::new());
+        let (_tx, settings) = watch::channel(Settings {
+            degraded_tolerance: degraded,
+            ..Settings::default()
+        });
+        let health = Health::new(db.clone(), client(&partial), arr, settings)
+            .unwrap()
+            .with_par2();
+        health.report(item.id, &[missing], &[]).await.unwrap();
+        // A degraded file queues its repair with the check, a broken one in its repair step.
+        for step in 1.. {
+            assert!(health.step().await.unwrap(), "{before:?} step {step}");
+            let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+            let job = db.par2_result(owner, false).await.unwrap();
+            if status.state == HealthState::Degraded || job.is_some_and(|job| job.pending()) {
+                assert_eq!(
+                    status.state == HealthState::Degraded,
+                    degraded,
+                    "{before:?}"
+                );
+                break;
+            }
+            assert!(step < 4, "{before:?} {:?}", status.state);
+            status.suspect_since = status.suspect_since.map(|_| 0);
+            status.next_check = Some(0);
+            db.set_health(item.id, &status, Recheck::None)
+                .await
+                .unwrap();
+        }
+        let job = db.par2_result(owner, false).await.unwrap();
+        let now = infinidysk_db::now_ms();
+        match before {
+            Before::Repaired(1) => {
+                let (job, due) = (job.unwrap(), ended + 6 * HOUR_MS);
+                assert_eq!((job.state, job.next_at), (4, due), "degraded={degraded}");
+                assert!(db.claim_par2(due - 1).await.unwrap().is_none());
+                assert!(db.claim_par2(due).await.unwrap().is_some());
+            }
+            Before::Repaired(_) => {
+                assert_eq!(job.unwrap().state, 0, "degraded={degraded}");
+                assert!(db.claim_par2(now).await.unwrap().is_some());
+            }
+            Before::FullQueue => {
+                assert!(job.is_none());
+                let (_, status) = db.health(item.id).await.unwrap().unwrap();
+                let wait = status.next_check.unwrap() - now;
+                assert!((HOUR_MS / 2..=HOUR_MS).contains(&wait), "{wait}");
+            }
+        }
+    }
 }

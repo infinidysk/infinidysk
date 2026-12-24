@@ -4125,7 +4125,7 @@ async fn startup_settles_interrupted_repair_claims_with_par2_off() {
     assert_eq!(jobs.len(), claims.len(), "startup queues no new work");
     for claim in claims {
         let job = jobs.iter().find(|job| job.id == claim.id).unwrap();
-        assert_eq!((job.state, job.attempts, job.started_at), (4, 0, None));
+        assert_eq!((job.state, job.attempts, job.started_at), (4, 1, None));
         // One step closes the old claim; a second would be a new one.
         assert_eq!(job.claim_generation, claim.claim_generation + 1);
     }
