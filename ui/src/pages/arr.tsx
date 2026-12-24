@@ -126,9 +126,12 @@ export function ArrInstances({ title, description }: { title: string; descriptio
               </div>
               <div className="flex shrink-0 gap-0.5 max-sm:[&_button]:size-9">
                 <IconButton
-                  disabled={save.isPending}
+                  // Not `disabled`: a sheet cancelled while its save runs gives focus back to this button.
+                  aria-disabled={save.isPending}
+                  className="aria-disabled:opacity-50"
                   label={locked ? t("arr.view", { name: a.name }) : t("arr.edit", { name: a.name })}
                   onClick={() => {
+                    if (save.isPending) return;
                     save.reset();
                     setEditing({ initial: a, saved: true, revision: view.revision });
                   }}

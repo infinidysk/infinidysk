@@ -397,8 +397,12 @@ export function Providers({ title, description }: { title: string; description: 
                         </IconButton>
                         <IconButton
                           label={t("providers.row.edit", { name: p.name })}
-                          disabled={locked || save.isPending}
+                          disabled={locked}
+                          // Not `disabled`: a sheet cancelled while its save runs gives focus back to this button.
+                          aria-disabled={save.isPending}
+                          className="aria-disabled:opacity-50"
                           onClick={() => {
+                            if (save.isPending) return;
                             save.reset();
                             setEditing({ initial: p, saved: true, revision: view.revision });
                           }}
