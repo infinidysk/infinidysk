@@ -731,7 +731,7 @@ function Samples({ samples }: { samples: Sample[] }) {
           <IconButton
             label={t("traces.samples.previous")}
             aria-disabled={!previous}
-            className="aria-disabled:opacity-50"
+            className="aria-disabled:*:opacity-50"
             onClick={() => previous && setSelected(previous.at_ns)}
           >
             <ChevronLeft />
@@ -748,7 +748,7 @@ function Samples({ samples }: { samples: Sample[] }) {
           <IconButton
             label={t("traces.samples.next")}
             aria-disabled={!next}
-            className="aria-disabled:opacity-50"
+            className="aria-disabled:*:opacity-50"
             onClick={() => next && setSelected(next.at_ns)}
           >
             <ChevronRight />
