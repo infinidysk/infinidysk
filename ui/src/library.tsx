@@ -97,10 +97,10 @@ const panelStopped: Record<Strategy, MessageKey> = {
   strm: "library.panel.stopped.strm",
 };
 
-function Bar({ done, total }: { done: number; total: number }) {
+function Bar({ done, total, labelledBy }: { done: number; total: number; labelledBy: string }) {
   const pct = total > 0 ? Math.min(100, (done / total) * 100) : 0;
   return (
-    <div className="bg-muted h-1.5 w-full overflow-hidden rounded-full" role="progressbar" aria-valuenow={Math.round(pct)}>
+    <div className="bg-muted h-1.5 w-full overflow-hidden rounded-full" role="progressbar" aria-labelledby={labelledBy} aria-valuenow={Math.round(pct)}>
       <div className="bg-primary h-full transition-[width]" style={{ width: `${pct}%` }} />
     </div>
   );
@@ -405,6 +405,7 @@ export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) =
   const v = useLibrary().data;
   const [details, setDetails] = useState(false);
   const importedId = useId();
+  const progressId = useId();
   const cancel = useAction(() => body(api.POST("/api/v1/library/cancel")), t("library.toast.stopping"));
   const check = useAction(() => body(api.POST("/api/v1/library/check")), t("library.toast.checking"));
   const revoke = useAction(() => body(api.POST("/api/v1/library/keys/revoke")), t("library.toast.revoked"));
@@ -491,10 +492,10 @@ export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) =
       )}
       {(active || v.state === "cancelled") && (
         <div className="space-y-2 rounded-lg border p-3">
-          <span className="font-medium">
+          <span id={progressId} className="font-medium">
             {t(v.state === "cancelled" ? panelStopped[form(v.target)] : panelConverting[form(v.target)])}
           </span>
-          <Bar done={p.phase === "rescanning" ? p.rescans_done : p.done} total={p.phase === "rescanning" ? p.rescans_total : p.total} />
+          <Bar labelledBy={progressId} done={p.phase === "rescanning" ? p.rescans_done : p.done} total={p.phase === "rescanning" ? p.rescans_total : p.total} />
           <p className="text-muted-foreground text-xs">
             <Progress v={v} />
           </p>

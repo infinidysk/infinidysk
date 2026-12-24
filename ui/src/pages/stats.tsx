@@ -257,8 +257,8 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
                   {s && (s.failures > 0 || s.missing > 0 || s.trips > 0) && (
                     <div className="text-muted-foreground mt-0.5 text-xs whitespace-normal tabular-nums md:hidden">
                       <span className={cn(s.failures > 0 && "text-destructive")}>{t("stats.providers.error_count", { count: s.failures })}</span> ·{" "}
-                      <span className="whitespace-nowrap">
-                        {t("stats.providers.missing_count", { count: s.missing })}{" "}
+                      <span className="inline-flex max-w-full items-end gap-1 align-bottom">
+                        <span className="min-w-0 wrap-anywhere">{t("stats.providers.missing_count", { count: s.missing })}</span>
                         <InfoTip label={t("stats.providers.missing_about")}>{t("stats.providers.missing_tip")}</InfoTip>
                       </span>
                       {s.trips > 0 && <> · {t("stats.providers.trip_count", { count: s.trips })}</>}

@@ -1163,6 +1163,7 @@ export function Settings() {
                     <Slider
                       id="health-import-percent"
                       aria-label={t("settings.imports.sample")}
+                      aria-valuetext={draft.health.import_check_percent === 100 ? t("settings.every_segment") : pct(draft.health.import_check_percent)}
                       min={5}
                       max={100}
                       step={5}
@@ -1256,6 +1257,7 @@ export function Settings() {
                     <Slider
                       id="health-percent"
                       aria-label={t("settings.health.sample")}
+                      aria-valuetext={draft.health.check_percent === 100 ? t("settings.every_segment") : pct(draft.health.check_percent)}
                       min={5}
                       max={100}
                       step={5}
@@ -1286,7 +1288,6 @@ export function Settings() {
                   {draft.health.auto_repair && (
                     <Field
                       id="health-unowned"
-                      layout="row"
                       label={label(t("settings.health.unowned"), "health.unowned_action")}
                       hint={t("settings.health.unowned_hint")}
                     >
@@ -1295,7 +1296,7 @@ export function Settings() {
                         value={draft.health.unowned_action}
                         onValueChange={(v) => patch("health", { unowned_action: v as Doc["health"]["unowned_action"] })}
                       >
-                        <SelectTrigger id="health-unowned" className="w-full">
+                        <SelectTrigger id="health-unowned" className="min-h-8 w-full py-1 text-left whitespace-normal data-[size=default]:h-auto *:data-[slot=select-value]:line-clamp-none">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
@@ -1594,7 +1595,7 @@ export function Settings() {
             {category.slug === "access" && (
               <Section category={category}>
                 <SettingsPanel title={t("settings.access.sign_in")}>
-                  <div className="space-y-3">
+                  <div className="@container space-y-3">
                     <Label>{label(t("settings.access.mode.label"), "auth.mode")}</Label>
                     <OptionCards
                       label={t("settings.access.mode.label")}

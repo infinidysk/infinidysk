@@ -170,7 +170,7 @@ export function Field({
     </p>
   );
   const hintText = hint && (
-    <p id={`${base}-hint`} className="text-muted-foreground text-xs">
+    <p id={`${base}-hint`} className="text-muted-foreground text-xs wrap-anywhere">
       {hint}
     </p>
   );
@@ -460,10 +460,7 @@ export function InfoTip({ label, children }: { label: string; children: ReactNod
 }
 
 /** A selectable card: an option card, or an action card that starts a change. */
-export const choiceCard = cn(
-  "bg-card flex flex-col justify-start rounded-lg border p-3 text-left transition-colors disabled:opacity-50",
-  "focus-visible:border-ring focus-visible:ring-ring/50 outline-none focus-visible:ring-3",
-);
+export const choiceCard = "bg-card flex min-w-0 flex-col justify-start rounded-lg border p-3 text-left transition-colors disabled:opacity-50";
 
 /** One radio group of cards: one Tab stop, arrow keys move and select. */
 export function OptionCards<T extends string>({
@@ -487,7 +484,7 @@ export function OptionCards<T extends string>({
       value={value}
       disabled={disabled}
       onValueChange={(v) => onChange(v as T)}
-      className={cn("grid gap-2 sm:grid-cols-3", className)}
+      className={cn("grid gap-2 @xl:grid-cols-3", className)}
     >
       {options.map((o) => (
         <RadioGroup.Item
@@ -498,7 +495,7 @@ export function OptionCards<T extends string>({
             "hover:bg-accent/60 data-[state=checked]:border-primary data-[state=checked]:ring-primary data-[state=checked]:hover:bg-card data-[state=checked]:ring-1",
           )}
         >
-          <span className="flex items-center gap-1.5 font-medium">{o.title}</span>
+          <span className="flex flex-wrap items-center gap-1.5 font-medium wrap-anywhere">{o.title}</span>
           <span className="text-muted-foreground mt-1 block text-xs">{o.description}</span>
           {o.meta && <span className="text-muted-foreground mt-2 block font-mono text-xs tabular-nums">{o.meta}</span>}
         </RadioGroup.Item>
@@ -690,7 +687,7 @@ export function SelectionBar({
   children: ReactNode;
 }) {
   const { t } = useTranslation();
-  const link = "h-auto p-0";
+  const link = "px-0";
   return (
     <div className="mb-3 flex flex-wrap items-center gap-2">
       <div className="text-muted-foreground mr-auto flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums" aria-live="polite">

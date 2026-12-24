@@ -1166,7 +1166,7 @@ export function Explorer() {
             {t("explorer.filter.button")}
           </Button>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <ToggleGroup
             type="single"
             variant="outline"
@@ -1181,24 +1181,26 @@ export function Explorer() {
               {t("explorer.view.list")}
             </ToggleGroupItem>
           </ToggleGroup>
-          <Select value={sort} onValueChange={(v) => reset(setSort)(v as typeof sort)}>
-            <SelectTrigger className="w-28 sm:w-32" aria-label={t("explorer.sort.label")}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="name">{t("explorer.sort.name")}</SelectItem>
-              <SelectItem value="size">{t("explorer.sort.size")}</SelectItem>
-              <SelectItem value="added">{t("explorer.sort.added")}</SelectItem>
-            </SelectContent>
-          </Select>
-          <IconButton
-            variant="outline"
-            size="icon"
-            label={order === "asc" ? t("explorer.sort.descending") : t("explorer.sort.ascending")}
-            onClick={() => reset(setOrder)(order === "asc" ? "desc" : "asc")}
-          >
-            {order === "asc" ? <ArrowUpNarrowWide /> : <ArrowDownNarrowWide />}
-          </IconButton>
+          <div className="flex items-center gap-2">
+            <Select value={sort} onValueChange={(v) => reset(setSort)(v as typeof sort)}>
+              <SelectTrigger className="w-28 sm:w-32" aria-label={t("explorer.sort.label")}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="name">{t("explorer.sort.name")}</SelectItem>
+                <SelectItem value="size">{t("explorer.sort.size")}</SelectItem>
+                <SelectItem value="added">{t("explorer.sort.added")}</SelectItem>
+              </SelectContent>
+            </Select>
+            <IconButton
+              variant="outline"
+              size="icon"
+              label={order === "asc" ? t("explorer.sort.descending") : t("explorer.sort.ascending")}
+              onClick={() => reset(setOrder)(order === "asc" ? "desc" : "asc")}
+            >
+              {order === "asc" ? <ArrowUpNarrowWide /> : <ArrowDownNarrowWide />}
+            </IconButton>
+          </div>
           <IconButton variant="outline" size="icon" label={t("explorer.refresh")} onClick={() => void client.invalidateQueries({ queryKey: ["files"] })}>
             <RefreshCw />
           </IconButton>

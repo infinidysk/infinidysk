@@ -143,13 +143,13 @@ function Version({ status }: { status: Schemas["Status"] }) {
             />
           </>
         )}
-        <Button variant="link" size="sm" className="h-auto p-0" onClick={() => setNotes(true)}>
+        <Button variant="link" size="sm" className="px-0" onClick={() => setNotes(true)}>
           {t("system.version.release_notes")}
         </Button>
         <ReleaseNotesDialog installed={status.build ? undefined : status.version} open={notes} onOpenChange={setNotes} />
         {report && (
           <>
-            <Button variant="link" size="sm" className="h-auto p-0" onClick={() => setOpen(true)}>
+            <Button variant="link" size="sm" className="px-0" onClick={() => setOpen(true)}>
               {t("system.version.import_report")}
             </Button>
             <ImportReportDialog text={report} open={open} onOpenChange={setOpen} />
@@ -351,7 +351,7 @@ function Leftovers() {
         {measure.isError && <Failure error={measure.error} />}
         <p className="flex flex-wrap items-center gap-x-3">
           {scan && <span>{t("system.leftovers.measured", { time: ago(scan.at_ms) })}</span>}
-          <Button variant="link" size="sm" className="h-auto p-0 text-xs" disabled={measure.isPending} onClick={() => measure.mutate()}>
+          <Button variant="link" size="sm" className="px-0 text-xs" disabled={measure.isPending} onClick={() => measure.mutate()}>
             {t("system.leftovers.measure")}
           </Button>
         </p>
@@ -654,6 +654,7 @@ function Logs() {
         <ToggleGroup
           type="single"
           variant="outline"
+          className="max-w-full flex-wrap"
           aria-label={t("system.logs.level_label")}
           value={level}
           onValueChange={(value) => value && setLevel(value as Level)}
