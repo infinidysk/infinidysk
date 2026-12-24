@@ -86,14 +86,16 @@ impl Health {
             && let Some((2 | 3, ended)) = self.db.par2_last(item.id).await?
             && status.last_check.unwrap_or(0) <= ended
         {
+            if exhausted {
+                return self.check_again(item, status).await;
+            }
             // An Arr that already deleted its file still needs the search it was not sent.
-            // With the budget spent, none is sent.
             match self.released(writing, self.owner(item)).await? {
-                Lookup::Found { owner, .. } if !exhausted && !owner.holds_file() => {}
+                Lookup::Found { owner, .. } if !owner.holds_file() => {}
                 Lookup::Failed {
                     message,
                     transient: true,
-                } if !exhausted => return self.retry(item, status, &message, true).await,
+                } => return self.retry(item, status, &message, true).await,
                 _ => return self.check_again(item, status).await,
             }
         }
