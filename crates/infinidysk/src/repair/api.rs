@@ -296,7 +296,7 @@ async fn request(admin: &Admin, id: Uuid, verify: bool) -> Result<StatusCode, Fa
         // Missing files and directories keep their usual errors when disabled.
         owner(admin.queue.db(), id).await?;
         return Err(Fail::Conflict(
-            "Enable PAR2 repair in Settings → Experiments and restart first.".into(),
+            "Turn on PAR2 repair in Settings → Health monitoring and restart first.".into(),
         ));
     }
     enqueue(&admin.repairs, &admin.vfs, id, verify).await
@@ -339,7 +339,7 @@ pub(super) async fn enqueue(
     Ok(StatusCode::ACCEPTED)
 }
 
-/// Queues a PAR2 repair of one file; needs the `par2-repair` experiment.
+/// Queues a PAR2 repair of one file; needs `health.par2_repair`.
 #[utoipa::path(post, path = "/api/v1/files/{id}/par2", tag = "files",
     params(("id" = Uuid, Path)), responses((status = 202), (status = 404, body = ApiError), (status = 409, body = ApiError)))]
 pub async fn post_par2_repair(

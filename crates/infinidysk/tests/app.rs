@@ -1986,6 +1986,9 @@ async fn serves_every_api_on_one_port_and_applies_settings_live() {
     let mut exp = settings.clone();
     exp["experiments"] = json!(["win-floor"]);
     assert_eq!(restart_required(&exp).await, true);
+    let mut par2 = settings.clone();
+    par2["health"]["par2_repair"] = true.into();
+    assert_eq!(restart_required(&par2).await, true);
     assert_eq!(restart_required(&settings).await, false);
     remote["rclone_rc"] = json!({ "enabled": false, "url": format!("http://{rc}/") });
     assert_eq!(restart_required(&remote).await, false, "off stays off");

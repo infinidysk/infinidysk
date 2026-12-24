@@ -181,7 +181,7 @@ export function BucketSettings({
   const state = status?.connection;
   // Unknown until the status loads; the test itself then answers.
   const running = state?.state !== "disabled";
-  const repairOn = view.settings.experiments.includes("par2-repair") || view.env_experiments.includes("par2-repair");
+  const repairOn = view.settings.health.par2_repair;
   const fieldLocked = (field: keyof Bucket) => locked(`${PATH}.${field}`);
 
   const envKey = fieldLocked("access_key_id") || fieldLocked("secret_access_key");
@@ -335,7 +335,7 @@ export function BucketSettings({
                 <span className="mt-1 block">{t("settings.par2_bucket.recovery_needs_store")}</span>
               ) : (
                 draft.save_recovery &&
-                !repairOn && <span className="mt-1 block">{t("settings.par2_bucket.recovery_needs_repair")}</span>
+                !repairOn && <span className="mt-1 block">{t("settings.par2_bucket.recovery_needs_par2")}</span>
               )}
             </>
           }

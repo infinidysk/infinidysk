@@ -975,6 +975,81 @@ fn path_and_proxy_errors_leave_the_value_out() {
     }
 }
 
+#[tokio::test]
+async fn a_par2_experiment_opt_in_becomes_the_health_setting() {
+    let db = Db::connect("sqlite::memory:").await.expect("connect");
+    let load = async |pairs: &[(&str, &str)]| {
+        let vars = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));
+        ConfigStore::load(db.clone(), vars).await.expect("load")
+    };
+    let state = |store: &ConfigStore| {
+        let locked = store.locked().any(|path| path == "health.par2_repair");
+        (store.settings().health.par2_repair, locked)
+    };
+    assert_eq!(state(&load(&[]).await), (false, false));
+
+    // Either variable turns it on and locks the switch, also against the new variable.
+    let list = ("INFINIDYSK__EXPERIMENTS", r#"["par2-repair","win-floor"]"#);
+    let off = ("INFINIDYSK__HEALTH__PAR2_REPAIR", "false");
+    for old in [("INFINIDYSK_EXPERIMENTS", "win-floor, par2-repair"), list] {
+        assert_eq!(state(&load(&[old]).await), (true, true), "{old:?}");
+        assert_eq!(state(&load(&[old, off]).await), (true, true), "{old:?}");
+    }
+    assert_eq!(load(&[list]).await.settings().experiments, ["win-floor"]);
+
+    // Saved by an earlier version, or restored from its backup.
+    let saved = [
+        ("experiments", r#"["par2-repair","win-floor"]"#),
+        ("health", r#"{"check_percent":40}"#),
+    ];
+    db.write_config(&saved, &[]).await.expect("write");
+    let other = ("INFINIDYSK__EXPERIMENTS", r#"["win-floor"]"#);
+    assert_eq!(state(&load(&[other]).await), (false, false));
+    assert_eq!(state(&load(&[off]).await), (false, true));
+    let store = load(&[]).await;
+    assert_eq!(state(&store), (true, false));
+    assert_eq!(store.settings().health.check_percent, 40);
+    assert_eq!(store.settings().experiments, ["win-floor"]);
+
+    // A save while a variable owns the switch keeps the opt-in for when it is gone. A
+    // variable for the whole section does not block saves.
+    let whole = ("INFINIDYSK__HEALTH", r#"{"check_percent":30}"#);
+    for owned in [
+        &[off][..],
+        &[list],
+        &[whole, ("INFINIDYSK_EXPERIMENTS", "par2-repair")],
+    ] {
+        let mut store = load(owned).await;
+        assert_eq!(store.settings().health.par2_repair, owned != [off]);
+        let mut settings = store.settings().clone();
+        settings.queue.concurrency = 3;
+        store.save(settings).await.expect("save");
+        assert_eq!(state(&load(&[]).await), (true, false), "{owned:?}");
+        db.write_config(&saved, &[]).await.expect("write");
+    }
+    // The switch decides while a variable hides the saved list, and that lasts too.
+    let mut store = load(&[other]).await;
+    for on in [true, false] {
+        let mut settings = store.settings().clone();
+        settings.health.par2_repair = on;
+        store.save(settings).await.expect("save");
+        assert_eq!(state(&load(&[]).await), (on, false));
+    }
+    db.write_config(&saved, &[]).await.expect("write");
+
+    // Any save stores it as the setting, and turning it off lasts.
+    let mut store = load(&[]).await;
+    let mut settings = store.settings().clone();
+    settings.queue.concurrency = 4;
+    store.save(settings.clone()).await.expect("save");
+    assert_eq!(state(&load(&[]).await), (true, false));
+    settings.health.par2_repair = false;
+    store.save(settings).await.expect("save");
+    assert_eq!(state(&load(&[]).await), (false, false));
+}
+
 #[test]
 fn retired_idle_memory_trim_experiment_is_dropped_on_load() {
     let settings: Settings =

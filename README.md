@@ -100,8 +100,8 @@ Next steps in the docs:
 - Symlink or STRM import: symlinks for Plex and other apps on the mount host, STRM files for Emby, Jellyfin and Kodi without the mount
 - NZBs with plain files, multipart files and stored RAR4, RAR5 and 7z members, including encrypted members when the NZB name or metadata carries the password
 - Providers picked from a built-in catalog with backbones, priority levels, a download speed limit and per-provider quotas, optionally all through one SOCKS5 proxy
-- Health checks with media analysis, replacement through the Arr, and [PAR2 repair](https://www.infinidysk.com/v2/how-it-works/health/#par2-repair) as an experiment
-- Optional [private S3-compatible storage for PAR2 repairs](https://www.infinidysk.com/v2/operate/repair-bucket/) as a separate experiment
+- Health checks with media analysis, replacement through the Arr, and optional [PAR2 repair](https://www.infinidysk.com/v2/how-it-works/health/#par2-repair)
+- Optional [private S3-compatible storage for PAR2 repairs](https://www.infinidysk.com/v2/operate/repair-bucket/) as an experiment
 - Arr queue management, webhooks and a daily library reconciliation
 - [Notifications](https://www.infinidysk.com/v2/operate/notifications/) for imports, file health and provider outages
 - SQLite and PostgreSQL, with a move from SQLite to PostgreSQL in the UI
