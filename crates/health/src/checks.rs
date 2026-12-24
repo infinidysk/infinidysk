@@ -115,7 +115,6 @@ impl Health {
             source,
             meter: None,
         };
-        let started = now_ms();
         let (outcome, changed, head, misplaced) = self
             .released(
                 writing,
@@ -307,7 +306,6 @@ impl Health {
         if wants_par2 {
             let owner = infinidysk_db::repair::Owner::Item(item.id);
             let check = infinidysk_db::repair_jobs::DegradedCheck {
-                started,
                 repair_request: status.repair_request,
                 metadata: (blob_id, generation + i64::from(changed.is_some())),
             };
@@ -316,7 +314,9 @@ impl Health {
                 // The source or check changed. Leave its retry or newer wake-up intact.
                 Ok(None) => return Ok(()),
                 Err(infinidysk_db::Error::RepairQueueFull) => {
-                    (Some(now_ms() + MINUTE_MS), Recheck::Deferred)
+                    let later = now_ms() + 60 * MINUTE_MS;
+                    let date = routine.map_or(later, |routine| routine.min(later));
+                    (Some(date), Recheck::Deferred)
                 }
                 Err(error) => return Err(error.into()),
             };

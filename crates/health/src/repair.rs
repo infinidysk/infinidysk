@@ -77,6 +77,16 @@ impl Health {
         if !settings.auto_repair {
             return self.give_up(item, status, "automatic repair is off").await;
         }
+        // A repair that succeeded after the last check makes its verdict stale, also with
+        // PAR2 off. A replacement a user asked for or already under way continues.
+        if !status.manual_repair
+            && status.hidden_until.is_none()
+            && status.blocklisted.is_none()
+            && let Some((2 | 3, ended)) = self.db.par2_last(item.id).await?
+            && status.last_check.unwrap_or(0) <= ended
+        {
+            return self.check_again(item, status).await;
+        }
         let exhausted = status.repair_attempts >= REPAIR_BUDGET;
         if !self.par2 && exhausted && status.hidden_until.is_none() {
             return self.give_up(item, status, BUDGET_SPENT).await;
@@ -119,6 +129,18 @@ impl Health {
             _ if exhausted => return self.budget_spent(item, status).await,
             Lookup::Unowned(_) | Lookup::Unrepairable(_) if self.try_par2(item, status).await? => {
                 return Ok(());
+            }
+            // A file PAR2 worked on is never deleted automatically.
+            Lookup::Unowned(reason)
+                if let Some((state, _)) = self.db.par2_last(item.id).await? =>
+            {
+                let paused = !self.par2 && matches!(state, 0 | 1 | 4);
+                let reason = if paused {
+                    "PAR2 repair is paused"
+                } else {
+                    &reason
+                };
+                return self.give_up(item, status, reason).await;
             }
             Lookup::Unowned(reason) => {
                 return match settings.unowned_action {
@@ -445,6 +467,19 @@ impl Health {
         self.give_up(item, status, BUDGET_SPENT).await
     }
 
+    /// Checks the file now: a PAR2 result is newer than its verdict.
+    async fn check_again(&self, item: &Item, status: HealthStatus) -> Result<(), Error> {
+        let next = HealthStatus {
+            state: HealthState::Unchecked,
+            next_check: Some(now_ms()),
+            ..status
+        };
+        let finish = Finish::default();
+        self.finish(item, &next, status.recheck, Recheck::User, finish)
+            .await?;
+        Ok(())
+    }
+
     /// Whether the PAR2 fallback scheduled another step for the file.
     async fn try_par2(&self, item: &Item, status: HealthStatus) -> Result<bool, Error> {
         if !self.par2 {
@@ -459,23 +494,10 @@ impl Health {
                 if matches!(job.state, 2 | 3 | 5 | 6)
                     && status.last_check.unwrap_or(0) <= job.updated_at =>
             {
-                let next = HealthStatus {
-                    state: HealthState::Unchecked,
-                    next_check: Some(now),
-                    ..status
-                };
-                let finish = Finish::default();
-                self.finish(item, &next, status.recheck, Recheck::User, finish)
-                    .await?;
+                self.check_again(item, status).await?;
                 return Ok(true);
             }
-            // A loss confirmed after a success is new damage; failures and cancels stand.
-            Some(job) if matches!(job.state, 2 | 3) => {
-                match self.db.retry_par2(job.claim(), now).await {
-                    Ok(_) | Err(infinidysk_db::Error::RepairQueueFull) => true,
-                    Err(error) => return Err(error.into()),
-                }
-            }
+            // New damage changes the file's metadata, which clears this result.
             Some(_) => false,
             None => match self.db.request_par2(owner, false, now).await {
                 Ok(job) => job.is_some(),

@@ -123,7 +123,7 @@ macro_rules! wake_imports {
 pub(crate) use wake_imports;
 
 /// Ends claim `$job` after `$tx` saved its result. A success whose files changed since the
-/// claim is deferred with its attempt refunded, and imports keep waiting. Any other result
+/// claim is deferred, and imports keep waiting. Any other result
 /// is final. Evaluates to the number of imports woken; `$lock` is for `wake_imports!`.
 macro_rules! close_claim {
     ($db:expr, $lock:expr, $tx:ident, $nzb:expr, $job:expr, $success:expr, $now:expr) => {{
@@ -148,7 +148,7 @@ pub(crate) use close_claim;
 
 pub(crate) const DEFER_STALE: &str = concat!(
     "UPDATE repair_jobs SET state = 4, next_at = $2, \
-     reason = 'File metadata changed during verification', attempts = attempts - 1 \
+     reason = 'File metadata changed during verification' \
      WHERE id = $1 AND ",
     stale_coverage!()
 );
@@ -164,12 +164,11 @@ const READ_COMMITTED: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
 /// The accepted check and the metadata generation it left on disk.
 #[derive(Clone, Copy, Debug)]
 pub struct DegradedCheck {
-    pub started: i64,
     pub repair_request: i64,
     pub metadata: (BlobId, i64),
 }
 
-const RETRY: &str = "UPDATE repair_jobs SET state = 0, claim_generation = claim_generation + 1, attempts = 0, outcome = 0, reason = '', next_at = $2, updated_at = $2, verified_bytes = 0, duration_ms = 0, transferred_bytes = 0, stored_bytes = 0, started_at = NULL, scan_at = NULL, repair_on_failure = FALSE, checked_articles = 0, total_articles = 0, completed_requests = 0, missing_requests = 0 WHERE id = $1 AND claim_generation = $3 AND state IN (2, 3)";
+const RETRY: &str = "UPDATE repair_jobs SET state = CASE WHEN $4 > $2 THEN 4 ELSE 0 END, claim_generation = claim_generation + 1, attempts = 0, outcome = 0, reason = CASE WHEN $4 > $2 THEN 'New damage soon after a repair.' ELSE '' END, next_at = $4, updated_at = $2, verified_bytes = 0, duration_ms = 0, transferred_bytes = 0, stored_bytes = 0, started_at = NULL, scan_at = NULL, repair_on_failure = FALSE, checked_articles = 0, total_articles = 0, completed_requests = 0, missing_requests = 0 WHERE id = $1 AND claim_generation = $3 AND state IN (2, 3)";
 
 impl Db {
     pub async fn update_par2_requests(
@@ -516,25 +515,6 @@ impl Db {
             Ok(())
         })
     }
-    /// Queues a verified or repaired job again only while it still holds the result
-    /// `claim` observed; `false` when the job moved on since.
-    pub async fn retry_par2(&self, claim: Claim, now: i64) -> Result<bool, Error> {
-        let _serial = self.searches.lock().await;
-        on!(self, pool => {
-            let mut tx = pool.begin_with(self.begin_write()).await?;
-            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM repair_jobs WHERE state IN (0, 1, 4)")
-                .fetch_one(&mut *tx).await?;
-            if count >= QUEUE_CAPACITY { let _ = tx.rollback().await; return Err(Error::RepairQueueFull); }
-            let retried = sqlx::query(RETRY)
-                .bind(claim.id).bind(now).bind(claim.generation).execute(&mut *tx).await?.rows_affected() == 1;
-            tx.commit().await?;
-            if retried {
-                self.notify(crate::Change::Health);
-            }
-            Ok(retried)
-        })
-    }
-
     /// Recheck availability after a repair that had nothing to publish; a claimed
     /// publication does this itself. Imports waiting for the repair wake when its result
     /// is saved, not here.
@@ -607,13 +587,19 @@ impl Db {
                 "SELECT id FROM repair_jobs WHERE nzb_blob = $1 AND generation = $2 AND verify_only = $3")
                 .bind(source.nzb().0).bind(source.generation()).bind(verify).fetch_optional(&mut *tx).await?;
             if let Some(id) = existing {
-                let retry: Option<i64> = sqlx::query_scalar(concat!(
-                    "SELECT claim_generation FROM repair_jobs WHERE id = $1 AND (",
-                    stale_coverage!(), " OR (state IN (2, 3) AND updated_at < $2))"))
-                    .bind(id).bind(check.map(|c| c.started)).fetch_optional(&mut *tx).await?;
-                let Some(generation) = retry else { tx.rollback().await?; return Ok(Some(id)); };
+                let retry: Option<(i64, i64)> = sqlx::query_as(concat!(
+                    "SELECT claim_generation, updated_at FROM repair_jobs WHERE id = $1 AND ",
+                    stale_coverage!()))
+                    .bind(id).fetch_optional(&mut *tx).await?;
+                let Some((generation, ended)) = retry else { tx.rollback().await?; return Ok(Some(id)); };
                 if count >= QUEUE_CAPACITY { let _ = tx.rollback().await; return Err(Error::RepairQueueFull); }
-                sqlx::query(RETRY).bind(id).bind(now).bind(generation).execute(&mut *tx).await?;
+                // New damage in an imported release is repaired at most once in six hours.
+                let due = match owner {
+                    Owner::Item(_) => now.max(ended.saturating_add(6 * 3_600_000)),
+                    Owner::Queue(_) => now,
+                };
+                sqlx::query(RETRY).bind(id).bind(now).bind(generation).bind(due)
+                    .execute(&mut *tx).await?;
                 tx.commit().await?;
                 self.notify(crate::Change::Health);
                 return Ok(Some(id));
@@ -637,7 +623,7 @@ impl Db {
     /// anything can claim or read jobs. Only an open claim has `started_at`, so running it
     /// again changes nothing.
     ///
-    /// An interrupted job is due now, without the attempt it spent. A cancelled one stays
+    /// An interrupted job is due now and keeps the attempt it spent. A cancelled one stays
     /// cancelled. Both keep their counters. Earlier versions deferred interrupted jobs (4)
     /// with the claim still open. Work counts up to the last saved update, except that a
     /// cancel may have set that time long after the work stopped, so it adds none.
@@ -645,7 +631,6 @@ impl Db {
         on!(self, pool => sqlx::query(
             "UPDATE repair_jobs SET state = CASE WHEN state = 6 THEN 6 ELSE 4 END, \
              claim_generation = claim_generation + 1, \
-             attempts = CASE WHEN state <> 6 AND attempts > 0 THEN attempts - 1 ELSE attempts END, \
              next_at = CASE WHEN state = 6 THEN next_at ELSE $1 END, \
              reason = CASE WHEN state = 6 THEN reason ELSE 'Interrupted when infinidysk stopped.' END, \
              duration_ms = duration_ms + CASE WHEN state = 6 OR started_at IS NULL OR started_at > updated_at THEN 0 ELSE updated_at - started_at END, \
@@ -749,6 +734,15 @@ impl Db {
             " FROM repair_jobs WHERE nzb_blob = $1 AND generation = $2 AND verify_only = $3 AND NOT (", stale_coverage!(), ")"))
             .bind(source.nzb().0).bind(source.generation()).bind(verify).fetch_optional(pool).await?),
         )
+    }
+
+    /// State and last update of the repair of `item`'s NZB, also after its files changed.
+    pub async fn par2_last(&self, item: ItemId) -> Result<Option<(i16, i64)>, Error> {
+        Ok(on!(self, pool => sqlx::query_as(
+            "SELECT j.state, j.updated_at FROM items i JOIN blobs b ON b.id = i.nzb_blob \
+             JOIN repair_jobs j ON j.nzb_blob = b.id AND j.generation = b.generation \
+             WHERE i.id = $1 AND j.verify_only = FALSE")
+            .bind(item.0).fetch_optional(pool).await?))
     }
 
     pub async fn par2_owner(&self, nzb: BlobId) -> Result<Option<Owner>, Error> {

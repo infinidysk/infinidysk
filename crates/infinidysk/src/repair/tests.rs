@@ -548,7 +548,7 @@ async fn durable_worker_recovers_a_missing_article_and_upgrades_existing_proofs(
             .unwrap()
             .unwrap();
     assert_eq!(saved.claim(), job.claim());
-    assert_eq!((saved.state, saved.attempts), (4, 0));
+    assert_eq!((saved.state, saved.attempts), (4, 1));
     let other_owner =
         f.db.par2_owner(BlobId(repair_job.nzb_blob.unwrap()))
             .await
@@ -3713,7 +3713,7 @@ async fn sliced_repair(repost: bool) {
             .attempt(&client, &publisher, &health, &job, &cancel)
             .await;
         let stale = f.db.par2_result(owner, false).await.unwrap().unwrap();
-        assert_eq!((stale.state, stale.attempts), (4, 0), "{}", stale.reason);
+        assert_eq!((stale.state, stale.attempts), (4, 1), "{}", stale.reason);
         assert_eq!(f.db.repair_files(None).await.unwrap(), []);
         job = f.db.claim_par2(stale.next_at).await.unwrap().unwrap();
         assert_eq!(job.id, stale.id);
@@ -3722,7 +3722,13 @@ async fn sliced_repair(repost: bool) {
         .attempt(&client, &publisher, &health, &job, &cancel)
         .await;
     let saved = f.db.par2_result(owner, false).await.unwrap().unwrap();
-    assert_eq!((saved.state, saved.attempts), (3, 1), "{}", saved.reason);
+    let attempts = 1 + i32::from(repost);
+    assert_eq!(
+        (saved.state, saved.attempts),
+        (3, attempts),
+        "{}",
+        saved.reason
+    );
     let FileMeta::Sliced(file) =
         blob::decode_meta(&f.db.blob(meta_id).await.unwrap().unwrap()).unwrap()
     else {
@@ -4576,6 +4582,160 @@ async fn an_import_whose_repaired_article_is_lost_fails_instead_of_retrying() {
             "{stored:?}: {entry:?}"
         );
         drop((queue, publisher, repairs, client));
+        f.close().await;
+    }
+}
+
+/// The repairs folder breaks after the import's repair succeeded. The import waits for it,
+/// but must not read the whole file from the providers again on every retry.
+#[tokio::test]
+async fn an_import_waits_for_an_unreadable_repair_without_provider_reads() {
+    use infinidysk_testkit::LoopbackServer;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let f = Fixture::new().await;
+    let (articles, mut xml) = protected_release("unreadable");
+    // The NZB does not list this article, so its patch belongs to the import's own repair.
+    let missing = articles[0][3].message_id.clone();
+    let id = xml.find(&missing).unwrap();
+    let start = xml[..id].rfind("<segment ").unwrap();
+    let end = id + xml[id..].find("</segment>").unwrap() + "</segment>".len();
+    xml.replace_range(start..end, "");
+    let posted = articles.into_iter().flatten();
+    let server = LoopbackServer::start(posted.filter(|a| a.message_id != missing))
+        .await
+        .unwrap();
+    let client = serial_client(&server, LIVENESS, infinidysk_nntp::Downloads::new(1));
+    let (repairs, publisher, health) = repair_services(&f, &client);
+    let queue = infinidysk_queue::Queue::new(f.db.clone(), Arc::clone(&client));
+    queue.enable_par2();
+    let submission = infinidysk_queue::Submission {
+        file_name: "input.nzb",
+        category: "test",
+        priority: 0,
+        post_processing: 0,
+    };
+    let importing = queue.enqueue(&submission, xml.as_bytes()).await.unwrap();
+    assert!(queue.process_next().await);
+    let job = f.db.claim_par2(i64::MAX).await.unwrap().unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    repairs
+        .attempt(&client, &publisher, &health, &job, &cancel)
+        .await;
+    let repaired = f.db.par2_result(Owner::Queue(importing), false).await;
+    let repaired = repaired.unwrap().unwrap();
+    assert_eq!(repaired.state, 3, "{}", repaired.reason);
+    drop((queue, publisher, health, repairs, client));
+
+    // Another program opened the folder to its group. infinidysk restarts.
+    let folder = f.root.join("repairs");
+    let mode = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode));
+    mode(0o775).unwrap();
+    let client = serial_client(&server, LIVENESS, infinidysk_nntp::Downloads::new(1));
+    let services = repair_services(&f, &client);
+    let queue = infinidysk_queue::Queue::new(f.db.clone(), Arc::clone(&client));
+    queue.enable_par2();
+    let reads = server.body_commands();
+    for _ in 0..2 {
+        assert!(queue.process_next().await);
+        let waiting = f.db.queue().await.unwrap();
+        assert_eq!(
+            waiting[0].last_error.as_deref(),
+            Some("local repair unavailable: repair directory cannot be opened")
+        );
+        f.db.requeue_stuck(importing, "due now").await.unwrap();
+    }
+    assert_eq!(server.body_commands(), reads);
+
+    mode(0o700).unwrap();
+    assert!(queue.process_next().await);
+    let entry = f.db.history_entry(importing).await.unwrap().unwrap();
+    assert_eq!(
+        entry.status,
+        infinidysk_db::JobStatus::Completed,
+        "{entry:?}"
+    );
+    drop((queue, services, client));
+    f.close().await;
+}
+
+/// Neither a store that cannot open nor a repair that never got to its end may read from
+/// the providers for ever.
+#[tokio::test]
+async fn a_repair_that_cannot_finish_ends_without_provider_reads() {
+    use infinidysk_testkit::LoopbackServer;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Fault {
+        SharedFolder,
+        NoFolder,
+        Crash,
+    }
+    for fault in [Fault::SharedFolder, Fault::NoFolder, Fault::Crash] {
+        let f = Fixture::new().await;
+        let folder = f.root.join("repairs");
+        match fault {
+            Fault::SharedFolder => {
+                if !folder.exists() {
+                    std::fs::create_dir(&folder).unwrap();
+                }
+                std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o775)).unwrap();
+            }
+            Fault::NoFolder => {
+                if folder.exists() {
+                    std::fs::remove_dir_all(&folder).unwrap();
+                }
+                std::os::unix::fs::symlink(f.root.join("nowhere"), &folder).unwrap();
+            }
+            Fault::Crash => {}
+        }
+        let (articles, xml) = protected_release("unfinished");
+        let missing = articles[0][3].message_id.clone();
+        let posted = articles.into_iter().flatten();
+        let server = LoopbackServer::start(posted.filter(|a| a.message_id != missing))
+            .await
+            .unwrap();
+        let client = serial_client(&server, LIVENESS, infinidysk_nntp::Downloads::new(1));
+        let (repairs, publisher, health) = repair_services(&f, &client);
+        let submission = infinidysk_queue::Submission {
+            file_name: "input.nzb",
+            category: "test",
+            priority: 0,
+            post_processing: 0,
+        };
+        let queue = infinidysk_queue::Queue::new(f.db.clone(), Arc::clone(&client));
+        let owner = Owner::Queue(queue.enqueue(&submission, xml.as_bytes()).await.unwrap());
+        f.db.request_par2(owner, false, 0).await.unwrap().unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        for attempt in 1..=3 {
+            let job = f.db.claim_par2(i64::MAX).await.unwrap().unwrap();
+            assert_eq!(job.attempts, attempt, "{fault:?}");
+            if fault == Fault::Crash {
+                f.db.resume_par2(infinidysk_db::now_ms()).await.unwrap();
+            } else {
+                repairs
+                    .attempt(&client, &publisher, &health, &job, &cancel)
+                    .await;
+            }
+        }
+        if fault == Fault::Crash {
+            let job = f.db.claim_par2(i64::MAX).await.unwrap().unwrap();
+            repairs
+                .attempt(&client, &publisher, &health, &job, &cancel)
+                .await;
+        }
+        let ended = f.db.par2_result(owner, false).await.unwrap().unwrap();
+        assert_eq!(ended.state, 5, "{fault:?}: {}", ended.reason);
+        assert!(
+            ended.reason.starts_with("Retry limit reached: "),
+            "{fault:?}: {}",
+            ended.reason
+        );
+        assert!(f.db.claim_par2(i64::MAX).await.unwrap().is_none());
+        assert_eq!(server.body_commands(), 0, "{fault:?}");
+        assert_eq!(server.stat_commands(), 0, "{fault:?}");
+        drop((queue, repairs, publisher, health, client));
         f.close().await;
     }
 }

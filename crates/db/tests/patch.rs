@@ -1321,7 +1321,7 @@ async fn sibling_changes_before_or_after_settlement_require_a_new_check() {
         assert_eq!(fixture.source().await, original);
         assert_eq!(db.repair_files(None).await.unwrap(), []);
         // Valid articles alone still publish; the changed sibling defers the claim, keeps
-        // its import waiting and refunds the attempt.
+        // its import waiting and counts the attempt.
         let waiting = queue_entry();
         db.enqueue(&waiting, b"nzb").await.unwrap();
         let share =
@@ -1343,7 +1343,7 @@ async fn sibling_changes_before_or_after_settlement_require_a_new_check() {
             );
             assert_eq!(db.repair_files(None).await.unwrap(), article);
             let deferred = db.par2_result(owner, false).await.unwrap().unwrap();
-            assert_eq!((deferred.state, deferred.attempts), (4, 0));
+            assert_eq!((deferred.state, deferred.attempts), (4, 1));
         }
         assert_eq!(parked().await, Some(i64::MAX));
         let job = db.claim_par2(i64::MAX).await.unwrap().unwrap();
@@ -1373,7 +1373,8 @@ async fn sibling_changes_before_or_after_settlement_require_a_new_check() {
         db.update_blob(meta, b"after settlement").await.unwrap();
         assert!(db.par2_result(owner, false).await.unwrap().is_none());
         assert_eq!(db.request_par2(owner, false, 5).await.unwrap(), Some(id));
-        assert_eq!(db.claim_par2(6).await.unwrap().unwrap().id, id);
+        assert!(db.claim_par2(6).await.unwrap().is_none(), "six hours apart");
+        assert_eq!(db.claim_par2(i64::MAX).await.unwrap().unwrap().id, id);
         fixture.close().await;
     }
 }

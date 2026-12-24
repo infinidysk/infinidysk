@@ -1270,6 +1270,15 @@ impl Queue {
         } else {
             Vec::new()
         };
+        // While the repair store cannot be read, a retry would read the whole file again.
+        if let Some(key) = omitted.first()
+            && let Err(
+                error @ (infinidysk_nntp::Error::Repair(_)
+                | infinidysk_nntp::Error::RepairUnavailable),
+            ) = self.client.repaired_omitted(key).await
+        {
+            return Ok(Outcome::Retry(error.to_string()));
+        }
         let decoded =
             blocking(move || -> Result<_, Error> { Ok(nzb::parse(&blob::decode_nzb(&raw)?)?) })
                 .await;

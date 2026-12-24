@@ -349,6 +349,32 @@ fn temporary_recovery_preserves_durable_files_and_excludes_other_owners() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// A file manager or NAS can leave its own entries in the folder.
+#[test]
+fn entries_of_other_programs_are_ignored_and_kept() {
+    let root = directory();
+    let path = root.join("repairs");
+    let store = Store::open(&path, 1_000_000).unwrap();
+    let patch = descriptor(b"verified bytes");
+    store.write(&patch, b"verified bytes", || false).unwrap();
+    let used = store.used_bytes().unwrap();
+    drop(store);
+    let upper = format!("{}.patch", PatchId::new().to_string().to_uppercase());
+    let foreign = [".DS_Store", "x.part", "notes.txt", &upper].map(|name| path.join(name));
+    for file in &foreign {
+        fs::write(file, b"foreign").unwrap();
+    }
+    fs::create_dir(path.join("@eaDir")).unwrap();
+
+    let store = Store::open(&path, 1_000_000).unwrap();
+    assert_eq!(store.used_bytes().unwrap(), used);
+    assert_eq!(store.read(&patch).unwrap().data.as_ref(), b"verified bytes");
+    assert_eq!(store.prune(|_| Ok(Some(())), || false).unwrap(), 1);
+    assert!(foreign.iter().all(|file| file.exists()));
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn symlinks_cannot_redirect_store_or_payload_access() {
     use std::os::unix::fs::symlink;

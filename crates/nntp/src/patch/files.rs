@@ -1,3 +1,4 @@
+use std::ffi::CStr;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -63,6 +64,14 @@ pub(super) fn directory(path: &Path) -> Result<(File, File), Error> {
     Ok((dir, lease))
 }
 
+/// The ID in a name this store wrote. Files other programs leave here, such as
+/// `.DS_Store`, have none and are ignored.
+fn entry_id(name: &CStr, suffix: &str) -> Option<PatchId> {
+    let name = name.to_str().ok()?;
+    let id = name.strip_suffix(suffix)?.parse::<PatchId>().ok()?;
+    (format!("{id}{suffix}") == name).then_some(id)
+}
+
 pub(super) fn scan(dir: &File, recover: bool) -> Result<u64, Error> {
     let mut entries = Dir::openat(
         dir,
@@ -73,33 +82,17 @@ pub(super) fn scan(dir: &File, recover: bool) -> Result<u64, Error> {
     let mut used = 0u64;
     for entry in entries.iter() {
         let entry = entry?;
-        let name = entry
-            .file_name()
-            .to_str()
-            .map_err(|_| Error::Integrity("unexpected store entry"))?;
-        if matches!(name, "." | ".." | ".lock") {
+        let name = entry.file_name();
+        let part = entry_id(name, ".part").is_some();
+        if !part && entry_id(name, ".patch").is_none() {
             continue;
         }
-        let suffix = if Path::new(name).extension() == Some(std::ffi::OsStr::new("part")) {
-            ".part"
-        } else {
-            ".patch"
-        };
-        let id = name
-            .strip_suffix(suffix)
-            .and_then(|id| id.parse::<PatchId>().ok())
-            .filter(|id| format!("{id}{suffix}") == name)
-            .ok_or(Error::Integrity("unexpected store entry"))?;
         let metadata = fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
         if SFlag::from_bits_truncate(metadata.st_mode) != SFlag::S_IFREG {
             return Err(Error::Integrity("store entry is not a regular file"));
         }
-        if recover && suffix == ".part" {
-            unlinkat(
-                dir,
-                format!("{id}.part").as_str(),
-                UnlinkatFlags::NoRemoveDir,
-            )?;
+        if recover && part {
+            unlinkat(dir, name, UnlinkatFlags::NoRemoveDir)?;
         } else {
             used = u64::try_from(metadata.st_size)
                 .ok()
@@ -131,19 +124,10 @@ pub(super) fn prune<G>(
     for entry in entries.iter() {
         check(cancelled)?;
         let entry = entry?;
-        let name = entry
-            .file_name()
-            .to_str()
-            .map_err(|_| Error::Integrity("unexpected store entry"))?;
-        let Some(id) = name
-            .strip_suffix(".patch")
-            .and_then(|id| id.parse::<PatchId>().ok())
-        else {
+        let name = entry.file_name();
+        let Some(id) = entry_id(name, ".patch") else {
             continue;
         };
-        if format!("{id}.patch") != name {
-            return Err(Error::Integrity("unexpected store entry"));
-        }
         if let Some(_guard) = remove(id)? {
             unlinkat(dir, name, UnlinkatFlags::NoRemoveDir)?;
             removed += 1;
@@ -176,13 +160,7 @@ pub(super) fn by_age(dir: &File) -> Result<Vec<Aged>, Error> {
     )?;
     for entry in entries.iter() {
         let entry = entry?;
-        let Some(id) = entry
-            .file_name()
-            .to_str()
-            .ok()
-            .and_then(|name| name.strip_suffix(".patch"))
-            .and_then(|id| id.parse::<PatchId>().ok())
-        else {
+        let Some(id) = entry_id(entry.file_name(), ".patch") else {
             continue;
         };
         let name = format!("{id}.patch");
