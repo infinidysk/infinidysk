@@ -66,7 +66,7 @@ export function ArrInstances({ title, description }: { title: string; descriptio
   const locked = view.locked.some((l) => l === "arr_instances" || l.startsWith("arr_instances."));
   const arr = view.settings.arr_instances;
   const now = arr.find((a) => a.id === editing?.initial.id);
-  if (editing && !editing.saved && !editing.stored && now && !save.isPending) setEditing({ ...editing, stored: true });
+  if (editing && !editing.saved && !editing.stored && now) setEditing({ ...editing, stored: true });
   const stale = editing && !save.isPending ? staleEntry(editing, now) : null;
   // Only the list, on the revision it was read at: a stale page must not revert the
   // provider proxy or any other setting saved elsewhere.
@@ -76,9 +76,10 @@ export function ArrInstances({ title, description }: { title: string; descriptio
     const revision = draftRevision(editing, a.api_key !== editing.initial.api_key, view.revision);
     const next = editing.saved ? arr.map((x) => (x.id === a.id ? a : x)) : [...arr, a];
     save.mutate({ revision, changes: { arr_instances: next } }, {
-      onSuccess: () => setEditing((current) => (current === editing ? null : current)),
+      onSuccess: () => setEditing((current) => (current?.initial === editing.initial ? null : current)),
       onError: (error) => {
-        if (error instanceof StaleSettings) setEditing((current) => (current === editing ? rebased(editing, client) : current));
+        if (!(error instanceof StaleSettings)) return;
+        setEditing((current) => (current?.initial === editing.initial ? rebased(current, client) : current));
       },
     });
   };

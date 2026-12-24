@@ -737,8 +737,8 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 - Up to about five fields fit a `Dialog`. Longer forms, multi-section editors and detail views belong in a sheet from the right (`EditorSheet`, full width on phones; Supabase Modality). Its body scrolls between a fixed header and a footer with Cancel and the submit button; a save error sits just above the footer, so it stays in view.
 - Enter submits; the primary button is last in the footer; a submission error renders inside the dialog above the footer.
 - Dirty dismissal (Supabase): Escape, overlay click, the close button and Cancel all pass one guard. A clean form closes; a dirty one asks "Discard changes?" with "Keep editing" and "Discard changes". Cancel never discards silently.
-- While a save runs, its fields are disabled, because the sheet closes when it succeeds. A rejected save keeps the draft and gives focus back to the control it was sent from. A failed refresh keeps the draft too, and its error shows in the sheet, which covers the page.
-- An editor of one list entry remembers the entry it opened on. If that entry changes or goes away meanwhile, its fields are disabled, a `role="alert"` line above the footer says so, and only Close is left (`EditorSheet stale`): a draft never overwrites another change. A change to other settings keeps the draft editable.
+- While a save runs, its fields are disabled, because the sheet closes when it succeeds. A rejected save keeps the draft and gives focus back to the control that had it. A failed refresh keeps the draft too, and its error shows in the sheet, which covers the page.
+- The provider and Arr editors remember the entry they opened on. If that entry changes or goes away meanwhile, its fields are disabled, a `role="alert"` line above the footer says so, and only Close is left (`EditorSheet stale`): a draft never overwrites another change. Focus moves to Close when it was in a field. A change to other settings keeps the draft editable. The notification editor locks on any settings change.
 
 **Repeated values** (Supabase field arrays)
 

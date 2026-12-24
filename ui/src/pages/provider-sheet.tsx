@@ -74,7 +74,7 @@ export function ProviderSheet({
     mutationFn: ({ provider: p }: { provider: Provider; revision: string }) => body(api.POST("/api/v1/providers/check", { body: p })),
   });
   const [blocked, setBlocked] = useState<string | null>(null);
-  // The login whose passing check was set aside because the settings changed meanwhile.
+  // The login whose check was set aside because the settings changed meanwhile.
   const [superseded, setSuperseded] = useState<string | null>(null);
   // A new provider starts with nothing picked, so the catalog comes before a custom server.
   const [picked, setPicked] = useState(existing);

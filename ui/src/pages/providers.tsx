@@ -186,7 +186,7 @@ export function Providers({ title, description }: { title: string; description: 
   const lanes = lanesOf(levels.flat(), colors);
   // The sheet does not edit the priority, so a move elsewhere does not touch its draft.
   const now = view.settings.providers.find((p) => p.id === editing?.initial.id);
-  if (editing && !editing.saved && !editing.stored && now && !save.isPending) setEditing({ ...editing, stored: true });
+  if (editing && !editing.saved && !editing.stored && now) setEditing({ ...editing, stored: true });
   const stale =
     editing && !save.isPending ? staleEntry(editing, now && { ...now, priority: editing.initial.priority }) : null;
   const busy = active(job?.state);
@@ -294,13 +294,13 @@ export function Providers({ title, description }: { title: string; description: 
       : [...compact(providers), { ...provider, priority: levels.length }];
     store(next, {
       revision: draftRevision(editing, provider.password !== editing.initial.password, view.revision),
-      success: () => setEditing((current) => (current === editing ? null : current)),
+      success: () => setEditing((current) => (current?.initial === editing.initial ? null : current)),
       error: (error) => {
         if (error instanceof StaleSettings) rebase();
       },
     });
   };
-  const rebase = () => setEditing((current) => (current === editing && editing ? rebased(editing, queryClient) : current));
+  const rebase = () => setEditing((current) => (current && current.initial === editing?.initial ? rebased(current, queryClient) : current));
 
   return (
     <SettingsSection

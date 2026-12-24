@@ -315,22 +315,27 @@ export function EditorSheet({
   const closeOnly = readOnly || !!stale;
   // The page shows this too, but the sheet covers it.
   const refreshError = useSettings().error;
-  // Disabled while a save runs, the focused control loses focus. Give it back when the sheet stays open.
-  const submitter = useRef<Element | null>(null);
+  // A control loses focus when a save or a change elsewhere disables it. Give it back, or move on to Close.
+  const focused = useRef<HTMLElement | null>(null);
+  const close = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    if (saving) return;
-    if (document.activeElement === document.body && submitter.current instanceof HTMLElement) submitter.current.focus();
-    submitter.current = null;
-  }, [saving]);
+    if (!open) focused.current = null;
+    const lost = () => document.activeElement === document.body || !!document.activeElement?.matches(":disabled");
+    if (saving || !focused.current || !lost()) return;
+    focused.current.focus();
+    if (lost()) close.current?.focus();
+  }, [open, saving, closeOnly]);
   return (
     <>
       <Sheet open={open} onOpenChange={(next) => !next && guard.requestClose()}>
         <SheetContent className="gap-0 data-[side=right]:w-full data-[side=right]:sm:max-w-xl">
           <form
             className="flex min-h-0 flex-1 flex-col"
+            onFocusCapture={(e) => {
+              focused.current = e.target;
+            }}
             onSubmit={(e) => {
               e.preventDefault();
-              submitter.current = document.activeElement;
               onSubmit();
             }}
           >
@@ -357,7 +362,7 @@ export function EditorSheet({
               notice && <div className="border-t p-4">{notice}</div>
             )}
             <SheetFooter className="flex-row justify-end border-t">
-              <Button type="button" variant="outline" onClick={guard.requestClose}>
+              <Button ref={close} type="button" variant="outline" onClick={guard.requestClose}>
                 {closeOnly ? t("common.close") : t("common.cancel")}
               </Button>
               {!closeOnly && (

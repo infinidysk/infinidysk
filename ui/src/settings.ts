@@ -33,7 +33,7 @@ export type Editing<T> = { initial: T; saved: boolean; stored?: boolean; revisio
  * `stored` when someone then removes it, so adding it again does not bring it back.
  */
 export function staleEntry<T>(editing: Editing<T>, now: T | undefined): "changed" | "removed" | null {
-  if (!editing.saved) return now || editing.stored ? "changed" : null;
+  if (!editing.saved) return now ? "changed" : editing.stored ? "removed" : null;
   if (!now) return "removed";
   return JSON.stringify(now) === JSON.stringify(editing.initial) ? null : "changed";
 }
