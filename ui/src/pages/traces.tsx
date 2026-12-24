@@ -7,6 +7,7 @@ import { api, body, type Schemas } from "../api/client";
 import { ago, bytes, fixed, nanos, num, pct, stamp, time } from "../format";
 import type { MessageKey } from "../i18n";
 import { cn } from "@/lib/utils";
+import { Slider } from "@/components/ui/slider";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -561,7 +562,7 @@ export function TraceBody({ header, events }: { header: Header; events: TraceEve
       },
     );
   }
-  const samples = events.filter((e) => e.type === "sample");
+  const samples = useMemo(() => events.filter((e) => e.type === "sample"), [events]);
 
   return (
     <>
@@ -658,38 +659,78 @@ function Attribution({ summary }: { summary: Summary }) {
 
 type Sample = Extract<TraceEvent, { type: "sample" }>;
 
-/** Read-ahead state once a second: how far ahead the read was and what was free. */
+/** Keep both the low point and the peak of each interval, even on a phone. */
+function samplePlot(samples: Sample[]) {
+  const count = Math.min(96, samples.length);
+  const bars: { ready: number; total: number }[] = [];
+  let low = 0;
+  let peak = 0;
+  samples.forEach((x, i) => {
+    const index = Math.floor((i * count) / samples.length);
+    const total = x.ready + x.in_flight;
+    const bar = (bars[index] ??= { ready: x.ready, total });
+    bar.ready = Math.min(bar.ready, x.ready);
+    bar.total = Math.max(bar.total, total);
+    if (x.ready < samples[low]!.ready) low = i;
+    peak = Math.max(peak, total);
+  });
+  return { bars, low, peak };
+}
+
+/** The overview shows the range. The scrubber always steps through individual seconds. */
 function Samples({ samples }: { samples: Sample[] }) {
   const { t } = useTranslation();
-  const peak = Math.max(1, ...samples.map((x) => x.in_flight + x.ready));
-  const low = samples.reduce((a, b) => (b.ready < a.ready ? b : a));
+  const { bars, low, peak } = useMemo(() => samplePlot(samples), [samples]);
+  const [selected, setSelected] = useState(low);
+  const index = Math.min(selected, samples.length - 1);
+  const min = samples[low]!;
+  const x = samples[index]!;
+  const detail = t("traces.samples.bar", {
+    at: nanos(x.at_ns),
+    ready: x.ready,
+    in_flight: x.in_flight,
+    window: x.window,
+    idle: x.idle_connections,
+    connections: x.connections,
+    permits: x.permits_free,
+    budget: bytes(x.budget_free),
+  });
   return (
     <section className="mb-6">
       <h2 className="mb-1 font-medium">{t("traces.samples.title")}</h2>
       <p className="text-muted-foreground mb-3 text-xs">
-        {t("traces.samples.description", { ready: low.ready, at: nanos(low.at_ns), count: low.permits_free, budget: bytes(low.budget_free) })}
+        {t("traces.samples.range", { ready: min.ready, at: nanos(min.at_ns), peak, count: min.permits_free, budget: bytes(min.budget_free) })}
       </p>
-      <div className="bg-card flex h-16 items-end gap-px overflow-hidden rounded-lg border p-1">
-        {samples.map((x) => (
-          <div
-            key={x.at_ns}
-            className="flex min-w-px flex-1 flex-col justify-end"
-            title={t("traces.samples.bar", {
-              at: nanos(x.at_ns),
-              ready: x.ready,
-              in_flight: x.in_flight,
-              window: x.window,
-              idle: x.idle_connections,
-              connections: x.connections,
-              permits: x.permits_free,
-              budget: bytes(x.budget_free),
-            })}
-          >
-            <div className="bg-primary/30" style={{ height: `${(x.in_flight / peak) * 100}%` }} />
-            <div className={cn(x.ready === 0 ? "bg-destructive" : "bg-primary")} style={{ height: `${Math.max(x.ready === 0 ? 4 : 0, (x.ready / peak) * 100)}%` }} />
+      <div aria-hidden className="bg-card flex h-16 gap-px rounded-lg border p-1">
+        {bars.map((bar, i) => (
+          <div key={i} className="relative flex-1">
+            <div className="bg-primary/30 absolute inset-x-0 bottom-0" style={{ height: `${(bar.total / Math.max(peak, 1)) * 100}%` }} />
+            <div
+              className={cn("absolute inset-x-0 bottom-0", bar.ready === 0 ? "bg-destructive" : "bg-primary")}
+              style={{ height: `${bar.ready === 0 ? 4 : (bar.ready / peak) * 100}%` }}
+            />
+            {i === Math.floor((index * bars.length) / samples.length) && <div className="bg-foreground absolute inset-x-0 top-0 h-0.5" />}
           </div>
         ))}
       </div>
+      {samples.length > 1 && (
+        <div className="mt-2 flex items-center gap-4">
+          <IconButton label={t("traces.samples.previous")} disabled={index === 0} onClick={() => setSelected(index - 1)}>
+            <ChevronLeft />
+          </IconButton>
+          <Slider
+            aria-label={t("traces.samples.title")}
+            aria-valuetext={detail}
+            value={[index]}
+            max={samples.length - 1}
+            onValueChange={([i]) => setSelected(i!)}
+          />
+          <IconButton label={t("traces.samples.next")} disabled={index === samples.length - 1} onClick={() => setSelected(index + 1)}>
+            <ChevronRight />
+          </IconButton>
+        </div>
+      )}
+      <p className="mt-2 text-xs tabular-nums" role="status">{detail}</p>
     </section>
   );
 }

@@ -98,8 +98,8 @@ export function PerformanceSettings({
   return (
     <>
       <SinceStart view={view.data} />
-      <div className="space-y-2">
-        <div className="flex h-6 items-center justify-between">
+      <div className="@container space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <Label>
             {t("performance.preset.label")}
             <Locked locked={locked("performance.preset")} />
@@ -109,7 +109,7 @@ export function PerformanceSettings({
               type="button"
               variant="link"
               size="sm"
-              className="h-auto p-0"
+              className="px-0"
               disabled={locked("performance")}
               onClick={() => onChange({ ...value, ...cleared })}
             >
@@ -343,6 +343,7 @@ function DownloadLimit({ value, disabled, onChange }: { value: number; disabled:
       <Slider
         id="download-limit-speed"
         aria-label={t("performance.download.slider")}
+        aria-valuetext={mbps(value, 3, true)}
         min={0}
         max={DOWNLOAD_LIMIT_STOPS.length - 1}
         step={1}
@@ -413,6 +414,7 @@ function PowerSlider({
       <Slider
         id={id}
         aria-label={label}
+        aria-valuetext={setting(value, unit)}
         min={0}
         max={stops.length - 1}
         step={1}

@@ -1166,7 +1166,7 @@ export function Explorer() {
             {t("explorer.filter.button")}
           </Button>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <ToggleGroup
             type="single"
             variant="outline"

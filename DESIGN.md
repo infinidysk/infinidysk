@@ -149,7 +149,7 @@ components:
   button-secondary: { backgroundColor: "{colors.secondary}", textColor: "{colors.secondary-foreground}", typography: "{typography.button}", rounded: "{rounded.lg}", height: 32px }
   button-ghost: { textColor: "{colors.foreground}", typography: "{typography.button}", rounded: "{rounded.lg}" }
   button-ghost-hover: { backgroundColor: "{colors.muted}", textColor: "{colors.foreground}" }
-  button-destructive: { textColor: "{colors.destructive}", typography: "{typography.button}", rounded: "{rounded.lg}", height: 32px }
+  button-destructive: { textColor: "{colors.foreground}", typography: "{typography.button}", rounded: "{rounded.lg}", height: 32px }
   button-link: { textColor: "{colors.primary}", typography: "{typography.button}" }
   button-sm: { typography: "{typography.button-sm}", rounded: "{rounded.lg}", height: 28px, padding: 0 10px }
   button-icon-sm: { rounded: "{rounded.lg}", size: 28px }
@@ -262,7 +262,8 @@ The palette is the one already implemented in the app; keep it. It comes from th
 | Text | `foreground` | Primary text |
 | Secondary text | `muted-foreground` | Descriptions, hints, metadata, table heads, placeholders, inactive nav, icons |
 | Divider | `border` | Every 1px divider (`border`, `border-b`, `divide-y` default to it) |
-| Control outline | `input` | Inputs, selects, tag inputs, outline toggles, switch off-track |
+| Field outline | `muted-foreground/80` | Inputs, textareas, selects and tag inputs |
+| Control detail | `input` | Outline toggles, switch off-track, dark field fills |
 | Accent | `primary` | Main action, links, selection, in-progress state, health checks series |
 | Focus | `ring` | Focus rings (`border-ring` with `ring-ring/50`; the base `outline-ring`) |
 | Status | `success`, `warning`, `destructive`; `success-text`, `warning-text` | Healthy or completed; degraded or needs a look; failed, blocking or destructive. The `-text` pair is for status-colored text |
@@ -359,7 +360,7 @@ Supabase docs and examples use their own class names. Translate them:
 | `text-foreground` | `text-foreground` |
 | `text-foreground-light`, `-lighter`, `-muted` | `text-muted-foreground` (there is no third text tier) |
 | `border-default`, `border-muted`, `border-secondary` | `border-border` |
-| `border-strong`, `border-control` | `border-input` |
+| `border-strong`, `border-control` | `border-muted-foreground/80` for fields |
 | `brand`, `primary`, `primary-solid`, `primary-bright` | `primary` |
 | `ring-ring`, `focus-ring` | `ring-ring/50` (built into primitives) |
 | `--chart-1` … `--chart-8` | The series colors and data palettes (Data palettes) |
@@ -432,7 +433,7 @@ Pick the width by content, not by page type (Supabase).
 
 - Grid `md:grid-cols-[12rem_1fr] md:gap-10`; 24px gap when stacked.
 - Side nav: groups (Platform, Automation, System) with meta-label headings (`px-2 pb-1`) and 20px between groups; items `h-8 rounded-md px-2`, active `bg-accent text-accent-foreground font-medium`, inactive `text-muted-foreground hover:bg-accent/60 hover:text-foreground`. Below `md` it becomes a full-width `Select` with the same groups.
-- Each category renders a `Section`: header (`section-title` and description, `border-b pb-5 mb-6`), then its groups (`space-y-6`). A group is a `SettingsPanel`: an optional meta-label title, then a `bg-card` bordered panel with one field per row, rows split by 1px dividers and padded 16px. Short controls (inputs, selects, sliders) sit beside their label (`Field layout="row"`); long ones (lists, tag inputs, option cards, paths with previews) sit below it. Forms › Saving covers the save bar.
+- Each category renders a `Section`: header (`section-title` and description, `border-b pb-5 mb-6`), then its groups (`space-y-6`). A group is a `SettingsPanel`: an optional meta-label title, then a `bg-card` bordered panel with one field per row, rows split by 1px dividers and padded 16px. Selects with long choices such as the unowned file action use the full width. Short controls (inputs, selects, sliders) sit beside their label (`Field layout="row"`); long ones (lists, tag inputs, option cards, paths with previews) sit below it. Forms › Saving covers the save bar.
 - The parent stays compact (Supabase): the page header says "Settings" in one line; each category carries its own descriptive header.
 
 ### Where actions go
@@ -543,7 +544,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 | `outline` | `default` | The workhorse: other page actions, toolbar buttons, Cancel, Discard |
 | `ghost` | `text` | Row and panel icon actions, tertiary actions, menu triggers |
 | `secondary` | — | A toolbar toggle that is on (Filters open) |
-| `destructive` | `danger` | The confirm button of a destructive dialog; triggers stay `ghost` or `outline` |
+| `destructive` | `danger` | The confirm button of a destructive dialog uses `text-foreground`, a `destructive` border and a 10% destructive fill (20% on hover). Triggers stay `ghost` or `outline` |
 | `link` | `link` | Inline actions in running text |
 
 | Size | Height | Use |
@@ -566,7 +567,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 
 ### Text inputs and selects
 
-- `Input`: 32px, `rounded-lg`, `border-input`, transparent in light and `bg-input/30` in dark; 16px text below `md` so iOS doesn't zoom, 14px above. Focus `border-ring ring-3 ring-ring/50`; `aria-invalid` turns border and ring destructive.
+- `Input`: 32px, `rounded-lg`, `border-muted-foreground/80`, transparent in light and `bg-input/30` in dark; 16px text below `md` so iOS doesn't zoom, 14px above. Focus `border-ring ring-3 ring-ring/50`; `aria-invalid` turns border and ring destructive.
 - `Select`: same height and outline; the list is a `popover`; long lists group with `SelectGroup` and `SelectLabel`; filter selects start with an "Any …" option.
 - Search: `Search` icon inside on the left (`absolute left-2.5 size-4 text-muted-foreground`), input `pl-8`, a short placeholder naming the target ("Search file names", "Filter"), and an `aria-label` when there is no visible label.
 - Placeholders show an example value (`news.example.com`, `/media/tv`, `172.18.0.0/16`), never the label or an instruction.
@@ -581,11 +582,11 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 | One of 2–3 options that need a sentence each | `OptionCards` (Radix `RadioGroup`) |
 | A choice that runs a preview or conversion | Action cards, not a radio: the current option is a static card marked `Current`, each other is a button card ("Switch to …") |
 | One of many, or long labels | `Select` |
-| A value on a stepped scale | `Slider` with the value shown in the label row |
+| A value on a stepped scale | `Slider` with the value shown in the label row. For units or nonlinear steps, give the thumb the same formatted `aria-valuetext` |
 | A few free-form tokens | `TagInput` chips |
 
 - Segmented control (Supabase Toggle Group › Segmented): never empty (ignore deselection), filters get an explicit "All", `aria-label` names the axis. One look app-wide: `variant="outline"`, selected item `bg-primary/15 text-primary`. Swapping whole panels is navigation or tabs; persisted settings use a switch or option cards.
-- Option cards: `bg-card rounded-lg border p-3 text-left`, title `font-medium`, blurb `text-xs text-muted-foreground`, selected `border-primary ring-1 ring-primary`, hover `bg-accent/60`. One Tab stop with arrow keys between options (Accessibility).
+- Option cards: `bg-card rounded-lg border p-3 text-left`, title `font-medium`, blurb `text-xs text-muted-foreground`, selected `border-primary ring-1 ring-primary`, hover `bg-accent/60`. Use three columns when the group has at least 36rem available. Otherwise stack the cards. Wrap a badge below the title when space is tight. One Tab stop with arrow keys between options (Accessibility).
 - `Switch`: the off track (`input`) is 1.4:1 on a light card, so the off thumb carries the 3:1: `muted-foreground` in light, `foreground` in dark. `Slider`: a `muted` track with an inset `ring-muted-foreground/80` (3:1 on cards in both themes) that the `primary` range covers.
 
 ### Panels and cards
@@ -852,6 +853,7 @@ Modals interrupt, so use them sparingly: to confirm, to collect input an action 
 - Header metrics summarize the whole window in the plot's unit (Supabase `ChartMetric`) and stay put when a series is hidden. Per-series totals sit in the legend above the plot, which also toggles the series.
 - A problem count beside a plot in another unit (errors beside bandwidth) draws in its own lane under the plot, on its own scale, never on the plot's scale.
 - The bucket still filling draws at half opacity; its rates cover the time it has run, and its tooltip says "so far".
+- Read-ahead traces group samples into at most 96 intervals. Solid bars show minimum ready segments and the faint background shows peak total segments. Start at the lowest ready count. The slider and step buttons expose every original sample as text.
 - A window draws at most about 120 bars, so bars stay at least 2 px wide on a phone: all-time history switches from days to weeks past 120 days.
 - Series and category colors follow Colors › Data palettes; a series keeps its color on every chart (Supabase).
 - Status colors only for series that measure a problem (errors, stalls, missing articles, outages), never for neutral metrics; amber on a neutral metric reads as a problem (Supabase).
@@ -1028,6 +1030,7 @@ Before shipping: every interactive element is keyboard-focusable; unavailable ac
 - Native elements first (`button`, `a href`, inputs). `tabIndex={0}` only on custom interactive elements, with Enter and Space handlers.
 - One focus style, tinted by `ring`: controls use the primitives' `focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50`; everything else inherits the base layer's `:focus-visible` outline (2px full-strength `ring`, 2px offset). `ring-ring/50` alone is 2.2:1, so a custom ring also needs `border-ring` or the base outline. Variants never change the focus color.
 - `:focus-visible`, not `:focus`. Never `outline-none` or `outline-hidden` without a visible replacement.
+- Option cards and slider thumbs keep the base focus outline so selection never masks focus. Destructive buttons also use this outline.
 - Interactive table rows use an inset outline (`focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring`), never `ring-*`: box-shadow doesn't reliably paint on `<tr>`, notably in Safari.
 - Don't animate focus indicators; prefer `transition-colors` to `transition-all` on custom focusable elements.
 - Everything the mouse can do, the keyboard can: drag and drop has keyboard sensors; row links honor Ctrl and Cmd-click.
@@ -1048,7 +1051,7 @@ Before shipping: every interactive element is keyboard-focusable; unavailable ac
 - Meaningful standalone icons get `aria-label`, decorative ones `aria-hidden`; never hide a focusable element.
 - Icon-only buttons and columns without a visible head get an `aria-label` or `sr-only` text.
 - A control with visible text and an `aria-label` keeps the visible text, whole and in the same order, inside that name (WCAG 2.5.3); voice control goes by what is on screen. `aria-hidden` text still counts as visible, so a decorative glyph such as the avatar initial is CSS content (`before:content-[attr(…)]`). Where the name only adds words, prefer no `aria-label` and add them as `sr-only` text.
-- Visual-only values need a text equivalent: counters `sr-only` text, progress bars `role="progressbar"` with `aria-valuenow`, charts the same numbers as text nearby.
+- Visual-only values need a text equivalent: counters `sr-only` text, progress bars `role="progressbar"` with an accessible name and `aria-valuenow` when determinate, charts the same numbers as text nearby.
 - Errors that appear after an action use `role="alert"` (a `destructive` `Alert` already does).
 - A test result that succeeds (Test connection, Test proxy, Send test message) appears inside an always-mounted `role="status"` element, so it is announced; its failure uses `role="alert"`.
 - `Field` links its hint and error to the control inside it (`aria-describedby`, `aria-invalid`) through `FieldContext`; `Input`, `SelectTrigger`, `Switch` and `Slider` read it.
@@ -1057,7 +1060,7 @@ Before shipping: every interactive element is keyboard-focusable; unavailable ac
 
 - 4.5:1 for text; 3:1 for large text, icons, control borders, focus rings and chart marks (Colors › Contrast).
 - Sizes in rem; the layout holds at 200% zoom; no fixed-height boxes that clip text.
-- Motion stays short (the primitives' 100ms fades and zooms); wrap anything larger in `motion-safe:`. Spinners only for pending work.
+- Motion stays short (the primitives' 100ms fades and zooms); wrap anything larger in `motion-safe:`. Sheets use a 200ms slide and fade, reduced to a 100ms fade when the user prefers reduced motion. Spinners only for pending work.
 
 **Touch targets**
 

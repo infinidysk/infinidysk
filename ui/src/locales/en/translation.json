@@ -3585,8 +3585,10 @@
     },
     "samples": {
       "bar": "{{at}}: {{ready, number}} ready, {{in_flight, number}} downloading of a {{window, number}}-segment window, {{idle, number}} of {{connections, number}} connections idle, {{permits, number}} permits free, {{budget}} budget free",
-      "description_one": "Segments ready ahead of the reader (solid) and still downloading (faint), sampled each second. Fewest ready: {{ready, number}} at {{at}}, with {{count, number}} permit and {{budget}} budget free.",
-      "description_other": "Segments ready ahead of the reader (solid) and still downloading (faint), sampled each second. Fewest ready: {{ready, number}} at {{at}}, with {{count, number}} permits and {{budget}} budget free.",
+      "next": "Next sample",
+      "previous": "Previous sample",
+      "range_one": "Each interval shows the fewest segments ready (solid) and the most ready and downloading combined (faint). Peak total: {{peak, number}}. Fewest ready: {{ready, number}} at {{at}}, with {{count, number}} permit and {{budget}} budget free.",
+      "range_other": "Each interval shows the fewest segments ready (solid) and the most ready and downloading combined (faint). Peak total: {{peak, number}}. Fewest ready: {{ready, number}} at {{at}}, with {{count, number}} permits and {{budget}} budget free.",
       "title": "Read-ahead"
     },
     "segments": {
