@@ -206,7 +206,7 @@
       check(status().includes("repaired"), "Completion must replace running state");
       await act(async () => client.setQueryData(["par2", "file"], { enabled: false, repair: null, verification: null }));
       check(button("Check availability")?.disabled, "Disabled execution must disable verification");
-      check(document.querySelector('a[href="/settings/experiments"]'), "Explain how to enable PAR2 work");
+      check(document.querySelector('a[href="/settings/health"]'), "Explain how to enable PAR2 work");
 
       jobsView = {
         enabled: true,

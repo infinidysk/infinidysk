@@ -11,12 +11,10 @@ pub struct Experiment {
     pub description: &'static str,
 }
 
-pub const EXPERIMENTS: [Experiment; 5] = [
-    Experiment {
-        name: "par2-repair",
-        title: "Repair original articles with PAR2",
-        description: "Repairs damaged files with their PAR2 recovery data when Arr replacement cannot, and checks degraded files before they fail. Repairs are stored on disk. Kernel and throughput validation is still pending; back up your config before enabling.",
-    },
+/// The experiment `health.par2_repair` was until it became a setting.
+pub(super) const PAR2_REPAIR: &str = "par2-repair";
+
+pub const EXPERIMENTS: [Experiment; 4] = [
     Experiment {
         name: "par2-bucket",
         title: "Keep PAR2 repairs in S3-compatible storage",

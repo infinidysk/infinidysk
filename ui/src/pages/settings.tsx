@@ -600,7 +600,7 @@ function RestartBanner({ required }: { required: boolean }) {
             <AlertDialogDescription>
               {/* Whole sentences, each its own message, shown one after another. */}
               {[
-                t("settings.restart.description"),
+                t("settings.restart.applies"),
                 reads + imports === 0 && t("settings.restart.idle"),
                 reads > 0 && t("settings.restart.streams", { count: reads }),
                 imports > 0 && t("settings.restart.imports", { count: imports }),
@@ -1312,6 +1312,15 @@ export function Settings() {
                     disabled={locked("health.degraded_tolerance")}
                     checked={draft.health.degraded_tolerance}
                     onChange={(degraded_tolerance) => patch("health", { degraded_tolerance })}
+                  />
+                  <Toggle
+                    id="health-par2"
+                    label={label(t("settings.health.par2"), "health.par2_repair")}
+                    aside={<InfoTip label={t("settings.health.par2_about")}>{t("settings.health.par2_tip")}</InfoTip>}
+                    hint={t("settings.health.par2_hint")}
+                    disabled={locked("health.par2_repair")}
+                    checked={draft.health.par2_repair}
+                    onChange={(par2_repair) => patch("health", { par2_repair })}
                   />
                 </SettingsPanel>
                 {bucketShown(view) && (

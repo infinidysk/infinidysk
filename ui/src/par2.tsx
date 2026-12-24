@@ -642,11 +642,11 @@ function BucketSummary({ bucket, status }: { bucket: Schemas["BucketStorage"]; s
   );
 }
 
-/** "Enable PAR2 repair in Settings → Experiments and restart first." */
+/** "Turn on PAR2 repair in Settings → Health and restart first." */
 function EnableHint({ className }: { className: string }) {
   return (
     <p className={className}>
-      <Trans i18nKey="par2.enable_hint" components={{ link: <Link className="underline" to="/settings/experiments" /> }} />
+      <Trans i18nKey="par2.turn_on_hint" components={{ link: <Link className="underline" to="/settings/health" /> }} />
     </p>
   );
 }

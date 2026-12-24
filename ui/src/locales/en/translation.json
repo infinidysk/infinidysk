@@ -2008,7 +2008,6 @@
       "without_set_one": "{{count, number}} posted files this file reads name no PAR2 set",
       "without_set_other": "{{count, number}} posted files this file reads name no PAR2 set"
     },
-    "enable_hint": "Enable PAR2 repair in <link>Settings → Experiments</link> and restart first.",
     "jobs": {
       "cancel": "Cancel job",
       "current": "Current job",
@@ -2084,7 +2083,8 @@
       "cancel_requested": "Cancellation requested",
       "check_queued": "Availability check queued",
       "repair_queued": "PAR2 repair queued"
-    }
+    },
+    "turn_on_hint": "Turn on PAR2 repair in <link>Settings → Health</link> and restart first."
   },
   "performance": {
     "advanced": {
@@ -2886,6 +2886,10 @@
       "media_about": "About analyze media automatically",
       "media_hint": "Lists codecs, resolution and audio tracks once a file passes its first check.",
       "media_tip": "ffprobe reads each container once, only while nothing is streaming or importing. The Docker image includes ffprobe.",
+      "par2": "PAR2 repair",
+      "par2_about": "About PAR2 repair",
+      "par2_hint": "Rebuilds missing articles from the release’s PAR2 files when an import fails or no Arr can replace a broken file. Takes effect after a restart.",
+      "par2_tip": "A repair reads the whole release about three times, and an import can wait hours for it. Limits: 16 GB per release, 8 missing slices per PAR2 set, one hour per attempt and 4 GB of saved repairs. Broken files are repaired automatically only while Replace broken files automatically is on. If a repair fails, a file that no Arr imported stays in Needs action and is not deleted.",
       "repair": "Repair",
       "routine": "Routine checks",
       "routine_hint": "Checks every file on a schedule that slows as it ages. Re-checks you start and problems found during playback are handled either way.",
@@ -3083,7 +3087,7 @@
       },
       "recovery": "Save recovery data",
       "recovery_hint": "Keeps PAR2 recovery data that a repair already read, for damage found after the volumes expire. Downloads nothing extra from Usenet.",
-      "recovery_needs_repair": "Saves nothing until the PAR2 repair experiment is on.",
+      "recovery_needs_par2": "Saves nothing until PAR2 repair is on.",
       "recovery_needs_store": "Turn on Store repairs in my bucket first.",
       "region": "Region",
       "region_hint": "Use us-east-1 or auto when the service has no regions.",
@@ -3129,9 +3133,9 @@
     },
     "preview_change": "Preview change",
     "restart": {
+      "applies": "The mount directory, mount file dates, read-ahead memory, FUSE tuning, PAR2 repair and experiments apply after a restart, which takes a few seconds.",
       "banner": "Some changes take effect after a restart.",
       "confirm": "Restart now",
-      "description": "The mount directory, mount file dates, read-ahead memory, FUSE tuning and experiments apply after a restart, which takes a few seconds.",
       "done": "Restarted",
       "idle": "Nothing is streaming or importing right now.",
       "imports_one": "{{count, number}} import will continue after the restart.",

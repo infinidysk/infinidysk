@@ -20,6 +20,8 @@ pub struct Health {
     pub degraded_tolerance: bool,
     /// What happens to a broken file not imported by an Arr.
     pub unowned_action: UnownedAction,
+    /// Rebuild missing articles from the release's PAR2 data. Applies after a restart.
+    pub par2_repair: bool,
     /// Analyze each good media file once with ffprobe, when it is installed.
     pub media_probe: bool,
 }
@@ -33,6 +35,7 @@ impl Default for Health {
             auto_repair: true,
             degraded_tolerance: true,
             unowned_action: UnownedAction::Delete,
+            par2_repair: false,
             media_probe: true,
         }
     }

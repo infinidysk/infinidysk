@@ -36,8 +36,8 @@ mod webdav;
 
 pub use self::arr::{ArrInstance, ArrOptions, ArrProfile};
 pub use self::auth::{Auth, AuthMode, Oidc};
-use self::experiments::known_experiments;
 pub use self::experiments::{EXPERIMENTS, Experiment};
+use self::experiments::{PAR2_REPAIR, known_experiments};
 pub use self::health::{Health, UnownedAction};
 pub use self::imports::{ImportStrategy, Imports, LibraryDir};
 pub use self::maintenance::{
@@ -807,7 +807,11 @@ pub(crate) fn parse_overrides(
 ) -> Result<Vec<Override>, Error> {
     let defaults = serde_json::to_value(Settings::default())?;
     let mut named = Vec::new();
+    let mut old_par2 = None;
     for (name, raw) in vars {
+        if name == "INFINIDYSK_EXPERIMENTS" && raw.split(',').any(|e| e.trim() == PAR2_REPAIR) {
+            old_par2 = Some("INFINIDYSK_EXPERIMENTS");
+        }
         let Some(rest) = name.strip_prefix(ENV_PREFIX) else {
             continue;
         };
@@ -873,13 +877,15 @@ pub(crate) fn parse_overrides(
     }
     if let Some(o) = env.iter().find(|o| o.path == ["experiments"]) {
         // Counted, not named: the entries are free text and could hold a secret.
-        let dropped = o
-            .value
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter(|name| !EXPERIMENTS.iter().any(|e| e.name == *name))
+        let names = o.value.as_array().into_iter().flatten();
+        let names: Vec<_> = names.filter_map(Value::as_str).collect();
+        if names.contains(&PAR2_REPAIR) {
+            old_par2 = Some("INFINIDYSK__EXPERIMENTS");
+        }
+        let dropped = names
+            .iter()
+            .filter(|name| **name != PAR2_REPAIR)
+            .filter(|name| !EXPERIMENTS.iter().any(|e| e.name == **name))
             .count();
         if dropped > 0 {
             tracing::warn!(
@@ -911,6 +917,19 @@ pub(crate) fn parse_overrides(
             "must not be empty in the object a variable sets for its parent"
         };
         return Err(input(path.join("."), reason));
+    }
+    // An old variable that names the former experiment still turns PAR2 repair on.
+    if let Some(variable) = old_par2 {
+        tracing::warn!(
+            variable,
+            "PAR2 repair is no longer an experiment; set INFINIDYSK__HEALTH__PAR2_REPAIR=true instead"
+        );
+        let path = par2_repair_path();
+        env.retain(|o| o.path != path);
+        env.push(Override {
+            path,
+            value: Value::Bool(true),
+        });
     }
     Ok(env)
 }
@@ -1602,6 +1621,10 @@ pub(crate) async fn check_mixed_mount(old: &str, destination: &str) -> Result<()
     Ok(())
 }
 
+fn par2_repair_path() -> Vec<String> {
+    ["health", "par2_repair"].map(str::to_owned).to_vec()
+}
+
 fn effective(
     stored: &Map<String, Value>,
     env: &[Override],
@@ -1610,6 +1633,13 @@ fn effective(
     let defaults = serde_json::to_value(Settings::default())?;
     let mut tree = defaults.clone();
     merge(&mut tree, Value::Object(stored.clone()));
+    // A saved opt-in to the former experiment is the setting; the next save stores it there.
+    if !env_sets(env, ["experiments"])
+        && let Some(Value::Array(names)) = stored.get("experiments")
+        && names.iter().any(|name| name == PAR2_REPAIR)
+    {
+        set(&mut tree, &par2_repair_path(), Value::Bool(true));
+    }
     // A stored value that a variable replaces is not in effect.
     for o in env {
         if let Some(value) = lookup(&defaults, &o.path) {

@@ -583,8 +583,10 @@ pub async fn serve_with_primary(
         "playback-damage",
         record_playback_damage(fault_rx, Arc::clone(&health), db.clone()),
     );
-    if !infinidysk_core::experiments().is_empty() {
-        tracing::warn!(experiments = ?infinidysk_core::experiments(), "experiments on");
+    let mut experiments = infinidysk_core::experiments().to_vec();
+    experiments.retain(|name| name != "par2-repair");
+    if !experiments.is_empty() {
+        tracing::warn!(?experiments, "experiments on");
     }
     trace_reads(boot, &vfs);
     let unread = crate::metrics::unread::Unread::load(&db, replaced)
@@ -705,6 +707,7 @@ pub async fn serve_with_primary(
         tuning,
         default_cache_dir,
         experiments: settings.experiments.clone(),
+        par2_repair: settings.health.par2_repair,
         rclone_rc: settings.rclone_rc.clone(),
         handoff: Arc::clone(&handoff),
     };
@@ -1101,7 +1104,16 @@ async fn load_settings(
     crate::maintenance::schedule_dead_links(db, &mut store).await;
     // Keep the startup snapshot out of the server future as settings grow.
     let settings = Box::new(store.settings().clone());
-    infinidysk_core::enable_experiments(&settings.experiments);
+    // ponytail: the PAR2 setting still uses the switch it had as an experiment, which is
+    // read once per process. Pass it to each part when it should apply without a restart.
+    let mut on = settings.experiments.clone();
+    on.extend(
+        settings
+            .health
+            .par2_repair
+            .then(|| "par2-repair".to_owned()),
+    );
+    infinidysk_core::enable_experiments(&on);
     let tuning = effective_tuning(&settings.performance, default_cache_dir);
     Ok((store, settings, tuning))
 }
@@ -1580,6 +1592,7 @@ pub struct Live {
     /// The disk cache folder when none is saved: `cache` in the config folder.
     default_cache_dir: String,
     experiments: Vec<String>,
+    par2_repair: bool,
     /// The rclone RC client is built at startup.
     rclone_rc: config::RcloneRc,
     handoff: Arc<crate::handoff::Writer>,
@@ -1737,6 +1750,7 @@ impl Live {
             || tuning.fuse_max_readahead_kb != self.tuning.fuse_max_readahead_kb
             || tuning.fuse_max_background != self.tuning.fuse_max_background
             || settings.experiments != self.experiments
+            || settings.health.par2_repair != self.par2_repair
             || ((settings.rclone_rc.enabled || self.rclone_rc.enabled)
                 && settings.rclone_rc != self.rclone_rc)
     }

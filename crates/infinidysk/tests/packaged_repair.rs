@@ -414,7 +414,7 @@ async fn resume_after_shutdown(fuse: bool) {
             .env("INFINIDYSK_CONFIG_DIR", &root)
             .env("INFINIDYSK_LISTEN", addr.to_string())
             .env("INFINIDYSK_DATABASE_URL", &database)
-            .env("INFINIDYSK_EXPERIMENTS", "par2-repair")
+            .env("INFINIDYSK__HEALTH__PAR2_REPAIR", "true")
             .env("INFINIDYSK__MOUNT__FUSE", fuse.to_string())
             .env("INFINIDYSK__MOUNT__DIR", root.join("mount"))
             .env("INFINIDYSK__HEALTH__ENABLED", "false")

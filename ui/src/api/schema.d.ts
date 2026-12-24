@@ -599,7 +599,7 @@ export interface paths {
         /** The PAR2 repair and verification jobs of one file. */
         get: operations["get_par2_status"];
         put?: never;
-        /** Queues a PAR2 repair of one file; needs the `par2-repair` experiment. */
+        /** Queues a PAR2 repair of one file; needs `health.par2_repair`. */
         post: operations["post_par2_repair"];
         /** Cancels the PAR2 repair of one file; with none queued or running, nothing changes. */
         delete: operations["delete_par2_repair"];
@@ -3137,6 +3137,11 @@ export interface components {
              * @default true
              */
             media_probe: boolean;
+            /**
+             * @description Rebuild missing articles from the release's PAR2 data. Applies after a restart.
+             * @default false
+             */
+            par2_repair: boolean;
             /**
              * @description What happens to a broken file not imported by an Arr.
              * @default delete
@@ -5876,6 +5881,7 @@ export interface components {
              *       "enabled": true,
              *       "import_check_percent": 5,
              *       "media_probe": true,
+             *       "par2_repair": false,
              *       "unowned_action": "delete"
              *     }
              */
@@ -6055,7 +6061,8 @@ export interface components {
             locked: string[];
             /**
              * @description Saved changes that apply only after a restart (mount directory, built-in FUSE
-             *     mount on or off, read-ahead memory, FUSE tuning, experiments, remote rclone mount).
+             *     mount on or off, read-ahead memory, FUSE tuning, PAR2 repair, experiments, remote
+             *     rclone mount).
              */
             restart_required: boolean;
             /**

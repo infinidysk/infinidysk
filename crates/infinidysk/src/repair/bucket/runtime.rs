@@ -68,7 +68,7 @@ pub(crate) struct Session {
     pub(super) tested_mode: Option<WriteMode>,
     /// Cancelled when this session is replaced, the bucket is turned off, or at shutdown.
     pub(crate) cancel: CancellationToken,
-    /// Keep PAR2 recovery data: the bucket and the `par2-repair` experiment are both on.
+    /// Keep PAR2 recovery data: the bucket and `health.par2_repair` are both on.
     pub(crate) save_recovery: bool,
     /// One background transfer at a time, shared by every session of this runtime.
     pub(crate) background: Arc<Semaphore>,
@@ -99,7 +99,7 @@ pub enum State {
     Mismatch,
 }
 
-/// The `par2-bucket` and `par2-repair` experiments, as the process started with them.
+/// The `par2-bucket` experiment and PAR2 repair, as the process started with them.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Experiments {
     pub bucket: bool,
