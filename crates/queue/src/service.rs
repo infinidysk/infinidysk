@@ -1270,15 +1270,6 @@ impl Queue {
         } else {
             Vec::new()
         };
-        // While the repair store cannot be read, a retry would read the whole file again.
-        if let Some(key) = omitted.first()
-            && let Err(
-                error @ (infinidysk_nntp::Error::Repair(_)
-                | infinidysk_nntp::Error::RepairUnavailable),
-            ) = self.client.repaired_omitted(key).await
-        {
-            return Ok(Outcome::Retry(error.to_string()));
-        }
         let decoded =
             blocking(move || -> Result<_, Error> { Ok(nzb::parse(&blob::decode_nzb(&raw)?)?) })
                 .await;
@@ -1321,19 +1312,32 @@ impl Queue {
                 biased;
                 () = removed.cancelled() => return Ok(Outcome::Removed),
                 () = self.stalled(job.id, progress) => return Ok(Outcome::Stuck),
-                imported = import::import(
-                    &self.client,
-                    &parsed,
-                    &job.job_name,
-                    &job.category,
-                    &rules,
-                    password,
-                    Arc::clone(progress),
-                    self.verifier.get().map(|v| &**v as &dyn Verifier),
-                    repair_source,
-                    source.is_some(),
-                    if inner.is_none() { &omitted } else { &[] },
-                ) => imported,
+                imported = async {
+                    // While the repair store cannot be read, a retry would read the whole
+                    // file again.
+                    if let Some(key) = omitted.first().filter(|_| inner.is_none())
+                        && let Err(
+                            error @ (infinidysk_nntp::Error::Repair(_)
+                            | infinidysk_nntp::Error::RepairUnavailable),
+                        ) = self.client.repaired_omitted(key).await
+                    {
+                        return Err(import::Error::Retry(error));
+                    }
+                    import::import(
+                        &self.client,
+                        &parsed,
+                        &job.job_name,
+                        &job.category,
+                        &rules,
+                        password,
+                        Arc::clone(progress),
+                        self.verifier.get().map(|v| &**v as &dyn Verifier),
+                        repair_source,
+                        source.is_some(),
+                        if inner.is_none() { &omitted } else { &[] },
+                    )
+                    .await
+                } => imported,
             };
             let raw = match imported {
                 Ok(Imported::Files { outputs, checks }) => {

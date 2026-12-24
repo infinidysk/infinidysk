@@ -85,7 +85,15 @@ impl Health {
             && let Some((2 | 3, ended)) = self.db.par2_last(item.id).await?
             && status.last_check.unwrap_or(0) <= ended
         {
-            return self.check_again(item, status).await;
+            // An Arr that already deleted its file still needs the search it was not sent.
+            let unsent = match self.released(writing, self.owner(item)).await? {
+                Lookup::Found { owner, .. } => !owner.holds_file(),
+                Lookup::Failed { transient, .. } => transient,
+                _ => false,
+            };
+            if !unsent {
+                return self.check_again(item, status).await;
+            }
         }
         let exhausted = status.repair_attempts >= REPAIR_BUDGET;
         if !self.par2 && exhausted && status.hidden_until.is_none() {

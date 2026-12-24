@@ -5224,11 +5224,21 @@ async fn a_playback_report_of_a_shifted_run_queues_one_repair_during_confirmatio
 /// Arr replace it, unless a user asks for a replacement.
 #[tokio::test]
 async fn a_repair_that_ended_after_the_verdict_is_checked_before_the_arr_is_asked() {
-    for (par2, repaired, asked) in [
-        (true, true, false),
-        (false, true, false),
-        (true, false, false),
-        (true, true, true),
+    // Answers like `sonarr` after a delete whose search was never sent.
+    async fn without_file(log: State<Log>, req: Request) -> Json<Value> {
+        let episode = req.uri().path() == "/api/v3/episode/5";
+        let answer = sonarr(log, req).await;
+        if episode {
+            return Json(json!({ "episodeFileId": 0 }));
+        }
+        answer
+    }
+    for (par2, repaired, asked, gone) in [
+        (true, true, false, false),
+        (false, true, false, false),
+        (true, false, false, false),
+        (true, true, true, false),
+        (true, true, false, true),
     ] {
         let (articles, len) = mkv("verdict");
         let server = LoopbackServer::start(articles.clone()).await.unwrap();
@@ -5252,7 +5262,17 @@ async fn a_repair_that_ended_after_the_verdict_is_checked_before_the_arr_is_aske
                 .await
                 .unwrap();
         }
-        let (calls, arr) = fake_sonarr().await;
+        let (calls, mut arr) = fake_sonarr().await;
+        if gone {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut instance = arr.borrow()[0].clone();
+            instance.url = format!("http://{}", listener.local_addr().unwrap());
+            arr = watch::channel(vec![instance]).1;
+            let app = axum::Router::new()
+                .fallback(without_file)
+                .with_state(Arc::clone(&calls));
+            tokio::spawn(async move { axum::serve(listener, app).await });
+        }
         let (_tx, settings) = watch::channel(Settings::default());
         let mut health = Health::new(db.clone(), client(&server), arr, settings)
             .unwrap()
@@ -5271,7 +5291,7 @@ async fn a_repair_that_ended_after_the_verdict_is_checked_before_the_arr_is_aske
             .unwrap()
             .iter()
             .any(|c| !c.starts_with("GET"));
-        let expected = if repaired && !asked {
+        let expected = if repaired && !asked && !gone {
             (HealthState::Unchecked, false)
         } else {
             (HealthState::Hidden, true)
@@ -5279,7 +5299,7 @@ async fn a_repair_that_ended_after_the_verdict_is_checked_before_the_arr_is_aske
         assert_eq!(
             (state, replaced),
             expected,
-            "par2={par2} repaired={repaired} asked={asked}"
+            "par2={par2} repaired={repaired} asked={asked} gone={gone}"
         );
     }
 }
