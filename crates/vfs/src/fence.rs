@@ -20,8 +20,8 @@ struct State {
     entries: HashMap<ItemId, Weak<Inner>>,
     // Failed or cancelled publications outlive their delivery handles.
     blocked: HashMap<ItemId, Arc<Inner>>,
-    // SQL has settled. These publications still own their item writers while
-    // retrying kernel invalidation, but no longer need global admission.
+    // SQL has settled. These publications still retry kernel invalidation, but no
+    // longer need global admission.
     refreshing: HashMap<BlobId, Refresh>,
     stamp: u64,
     active: Option<Active>,
@@ -105,8 +105,8 @@ pub struct ArmedWrites<'a> {
     previously_blocked: Vec<bool>,
 }
 
-/// All reader revisions advanced; native invalidation must still succeed.
-#[must_use = "confirm native invalidation before reopening delivery"]
+/// All reader revisions advanced; the item is still closed.
+#[must_use = "reopen delivery, or it stays blocked"]
 pub struct RetiredWrites<'a> {
     writers: &'a mut [WriteLease],
 }
@@ -272,7 +272,7 @@ impl Fences {
                 inner: Arc::clone(inner),
             })
             .collect();
-        // A retry already owns these writers. Waiting for it with global admission
+        // A refresh of these files still runs. Waiting for it with global admission
         // closed would strand repairs of unrelated files.
         let mut busy = entries.refreshing.contains_key(&nzb);
         for refresh in entries.refreshing.values_mut() {
@@ -411,8 +411,7 @@ impl ReadFence {
         Ok(lease)
     }
 
-    /// Native READ replies must not wait behind a writer that is invalidating
-    /// kernel pages: the kernel can be waiting for that same READ to finish.
+    /// [`Self::read`] without waiting; an error while a writer holds the item.
     pub fn try_read(&self) -> io::Result<ReadLease> {
         let guard = Arc::clone(&self.inner.gate)
             .try_read_owned()
@@ -427,8 +426,8 @@ impl ReadFence {
     }
 
     /// Wait for previously admitted reads, then block new reads of this item.
-    /// A coordinator must retire buffered data and complete kernel invalidation before
-    /// releasing this lease. This is admission, not a publication acknowledgement.
+    /// A coordinator must retire buffered data before releasing this lease. This is
+    /// admission, not a publication acknowledgement.
     pub async fn write(&self) -> WriteLease {
         WriteLease {
             _guard: Arc::clone(&self.inner.gate).write_owned().await,
@@ -629,8 +628,8 @@ impl WriteLease {
         }
     }
 
-    /// Retire userspace buffers after publication. The caller must still confirm
-    /// native invalidation before releasing exclusive admission.
+    /// Retire userspace buffers after publication. The caller must still drop the
+    /// kernel's pages.
     pub fn retire(&mut self) -> io::Result<RetiredWrites<'_>> {
         Self::arm(std::slice::from_mut(self)).retire()
     }
@@ -653,12 +652,6 @@ impl ArmedWrites<'_> {
             if !blocked {
                 writer.acknowledge();
             }
-        }
-    }
-
-    pub fn block(&mut self) {
-        for writer in self.writers.iter_mut() {
-            writer.block();
         }
     }
 }
@@ -715,17 +708,23 @@ impl RetiredWrites<'_> {
         Ok(self)
     }
 
-    /// Acknowledgement is reachable only after retirement and successful native
-    /// invalidation of the whole batch. Errors and cancellation retain the block.
+    /// Reopen the batch only after successful native invalidation of all of it.
+    /// Errors and cancellation retain the block.
     pub async fn acknowledge_after(
         self,
         invalidation: impl std::future::Future<Output = io::Result<()>>,
     ) -> io::Result<()> {
         invalidation.await?;
+        self.acknowledge();
+        Ok(())
+    }
+
+    /// Reopen the batch once its writers drop. Only for a caller that invalidates
+    /// kernel pages afterwards.
+    pub fn acknowledge(self) {
         for writer in self.writers.iter_mut() {
             writer.acknowledge();
         }
-        Ok(())
     }
 }
 

@@ -1,4 +1,4 @@
-//! A mount's checked inode invalidation, called while item writers hold admission.
+//! A mount's checked inode invalidation, before and after a repair publication.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -40,11 +40,11 @@ pub struct Invalidator {
 
 /// A session and its aliases captured before SQL publication, with writers retained.
 #[must_use = "apply after publication, or abort if no bytes changed"]
-pub struct Invalidation<'a> {
+pub struct Invalidation<'a, 'w> {
     registry: &'a Invalidator,
     mounted: Arc<Mounted>,
     aliases: BTreeSet<Inode>,
-    writers: ArmedWrites<'a>,
+    writers: ArmedWrites<'w>,
 }
 
 impl Invalidator {
@@ -95,24 +95,53 @@ impl Invalidator {
         }
     }
 
+    /// Drops the kernel's old pages of `items` before a publication closes them, so that a
+    /// commit leaves almost none behind. Reads go on meanwhile: the kernel waits for a read
+    /// in progress before it drops that page. A slow read must not hold up or fail the
+    /// publication, so this stops after [`FLUSH_LIMIT`]; [`Invalidation::finish`] drops the
+    /// pages again after the commit.
+    pub async fn flush(&self, items: impl Iterator<Item = ItemId>) -> io::Result<()> {
+        let Some(mounted) = self.snapshot()? else {
+            return Ok(());
+        };
+        let aliases = mounted.aliases(&items.collect());
+        let flush = send_batch(self, &mounted, &aliases, None);
+        match tokio::time::timeout(FLUSH_LIMIT, flush).await {
+            Err(_) => Ok(()),
+            Ok(Err(_)) if self.offline() => Ok(()),
+            Ok(result) => result,
+        }
+    }
+
+    /// Reads the session once, so a mount that starts or stops meanwhile cannot look
+    /// like an error. `None` when the mount loop confirmed it is offline.
+    fn snapshot(&self) -> io::Result<Option<Arc<Mounted>>> {
+        match &*lock(&self.mounted) {
+            Session::Offline => Ok(None),
+            Session::Ready(mount) if !mount.stopping.is_cancelled() => Ok(Some(Arc::clone(mount))),
+            _ => Err(unavailable()),
+        }
+    }
+
     /// Capture before publication, after the writers drain old replies.
     /// A remount during publication must fail instead of acknowledging another session.
-    pub fn prepare<'a>(&'a self, writers: &'a mut [WriteLease]) -> io::Result<Invalidation<'a>> {
+    pub fn prepare<'a, 'w>(
+        &'a self,
+        writers: &'w mut [WriteLease],
+    ) -> io::Result<Invalidation<'a, 'w>> {
         self.capture(writers)?.ok_or_else(unavailable)
     }
 
     /// Like `prepare`, but reads the session once: `None` when the mount loop
     /// confirmed it is offline. Admission is closed, so a later session cannot
     /// have cached the old bytes. A teardown after this read does not fail the
-    /// plan: `block` and `finish` accept a confirmed offline mount.
-    pub fn capture<'a>(
+    /// plan: `finish` accepts a confirmed offline mount.
+    pub fn capture<'a, 'w>(
         &'a self,
-        writers: &'a mut [WriteLease],
-    ) -> io::Result<Option<Invalidation<'a>>> {
-        let mounted = match &*lock(&self.mounted) {
-            Session::Offline => return Ok(None),
-            Session::Ready(mount) if !mount.stopping.is_cancelled() => Arc::clone(mount),
-            _ => return Err(unavailable()),
+        writers: &'w mut [WriteLease],
+    ) -> io::Result<Option<Invalidation<'a, 'w>>> {
+        let Some(mounted) = self.snapshot()? else {
+            return Ok(None);
         };
         let items: BTreeSet<_> = writers.iter().map(WriteLease::item).collect();
         let aliases = mounted.aliases(&items);
@@ -125,35 +154,24 @@ impl Invalidator {
     }
 }
 
-impl Invalidation<'_> {
-    /// Arm before SQL. Failed or cancelled finalization leaves delivery closed.
-    /// Also drops every alias's cached pages while the fence is closed, so a warm handle
-    /// cannot serve old bytes from the kernel if the publication never finishes. On an
-    /// error, do not commit; call `abort`.
-    pub async fn block(&mut self) -> io::Result<()> {
-        self.writers.block();
-        match invalidate(self.registry, &self.mounted, &self.aliases).await {
-            // The mount stopped after the snapshot; no kernel cache is left.
-            Err(_) if self.registry.offline() => Ok(()),
-            result => result,
-        }
-    }
-
+impl<'a> Invalidation<'a, '_> {
     /// Release admission only when SQL did not commit and delivery bytes did not change.
-    /// Never use this after an uncertain commit; reconcile with `apply` instead.
+    /// Never use this after an uncertain commit; reconcile with [`Self::finish`] instead.
     pub fn abort(self) {
         self.writers.abort();
     }
 
     /// SQL may have committed. Retire once, even if later notifications fail.
-    /// On shutdown, dropping the retired writes leaves delivery closed.
+    /// Drop the writers before the first poll: reads then continue with the new bytes.
+    /// The kernel can wait for such a read before it drops a page, so a file that stayed
+    /// closed until the refresh ends would have to fail that read.
     /// Register the refresh before returning the future so a new request
     /// cannot restart the job between SQL completion and the first poll.
-    pub fn finish(
+    pub fn finish<'p>(
         self,
-        publication: &Publication,
-        shutdown: &CancellationToken,
-    ) -> io::Result<impl Future<Output = io::Result<()>>> {
+        publication: &'p Publication,
+        shutdown: &'p CancellationToken,
+    ) -> io::Result<impl Future<Output = io::Result<()>> + use<'a, 'p>> {
         let Self {
             registry,
             mut mounted,
@@ -198,19 +216,18 @@ impl Invalidation<'_> {
                 delay = (delay * 2).min(Duration::from_secs(5));
             }
         };
-        let finalize = writers
-            .retire()?
-            .defer_refresh(publication)?
-            .acknowledge_after(refresh);
+        writers.retire()?.defer_refresh(publication)?.acknowledge();
         Ok(async move {
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => Ok(()),
-                result = finalize => result,
+                result = refresh => result,
             }
         })
     }
 
+    /// For tests: production flushes, commits and calls [`Self::finish`]. This keeps the
+    /// file closed until the kernel answers, so a read of it must not be waiting.
     /// Retire reader buffers and invalidate every captured inode alias.
     /// An error or cancellation retains reconciliation state even if writers drop.
     pub async fn apply(self) -> io::Result<()> {
@@ -226,6 +243,10 @@ impl Invalidation<'_> {
             .await
     }
 }
+
+/// How long a publication waits for the kernel before it starts; database writes are
+/// paused meanwhile.
+const FLUSH_LIMIT: Duration = Duration::from_millis(250);
 
 /// How long one kernel notification may take before the refresh counts as stalled.
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -394,7 +415,10 @@ mod tests {
                 mounted: Mutex::new(Session::Ready(Arc::clone(&old))),
             };
             let publication = vfs.begin_publication(nzb, &[]).unwrap();
+            invalidator.flush(publication.items()).await.unwrap();
             let mut writers = publication.writers().await;
+            let mut waiting = Box::pin(fence.read());
+            assert!(futures_util::FutureExt::now_or_never(&mut waiting).is_none());
             let shutdown = CancellationToken::new();
             let refreshed = Arc::new(Mutex::new(Vec::new()));
             let remount = || {
@@ -410,13 +434,20 @@ mod tests {
                 invalidator.stopped(&old.inodes);
             };
             let mut finish = {
-                let mut native = invalidator.prepare(&mut writers).unwrap();
-                native.block().await.unwrap();
+                let native = invalidator.prepare(&mut writers).unwrap();
                 if matches!(end, End::DuringCommit) {
                     remount();
                 }
                 Box::pin(native.finish(&publication, &shutdown).unwrap())
             };
+            drop(writers);
+            // The kernel can wait for this read, so it must not wait for the refresh.
+            let waited = futures_util::FutureExt::now_or_never(waiting);
+            drop(
+                waited
+                    .expect("a waiting read goes on before the refresh")
+                    .unwrap(),
+            );
             assert!(vfs.repair_refresh_pending(nzb));
             if matches!(end, End::DuringCommit) {
                 futures_util::FutureExt::now_or_never(finish)
@@ -446,7 +477,7 @@ mod tests {
                 );
             }
             assert!(after.is_current());
-            assert!(fence.try_read().is_err());
+            assert!(fence.try_read().is_ok());
             assert!(vfs.begin_publication(nzb, &[]).is_err());
             let other = vfs.begin_publication(BlobId::new(), &[]).unwrap();
             assert!(other.writers().await.is_empty());
@@ -460,13 +491,12 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            drop(writers);
             drop(publication);
             assert!(!vfs.repair_refresh_pending(nzb));
             assert!(vfs.begin_publication(BlobId::new(), &[]).is_err());
             drop(other);
             assert!(after.is_current());
-            assert_eq!(fence.try_read().is_err(), matches!(end, End::Shutdown));
+            assert!(fence.try_read().is_ok());
             if matches!(end, End::Remount) {
                 assert_eq!(*lock(&refreshed), [11, 22]);
             }
@@ -515,7 +545,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blocking_drops_every_alias_cache_before_an_unfinished_publication() {
+    async fn a_flush_drops_every_alias_cache_before_an_unfinished_publication() {
         let vfs = vfs().await;
         let item = ItemId::new();
         let sent = Arc::new(Mutex::new(Vec::new()));
@@ -531,10 +561,10 @@ mod tests {
         let invalidator = Invalidator {
             mounted: Mutex::new(Session::Ready(mount)),
         };
-        let mut writers = vec![vfs.read_fence(item).write().await];
-        let mut publication = invalidator.prepare(&mut writers).unwrap();
-        publication.block().await.unwrap();
+        invalidator.flush(std::iter::once(item)).await.unwrap();
         assert_eq!(*lock(&sent), [11, 22], "both warm aliases lose their pages");
+        let mut writers = vec![vfs.read_fence(item).write().await];
+        let publication = invalidator.prepare(&mut writers).unwrap();
         drop(publication);
         drop(writers);
         assert!(
@@ -564,15 +594,19 @@ mod tests {
                 &vfs,
             );
             let invalidator = Invalidator {
-                mounted: Mutex::new(Session::Ready(mount)),
+                mounted: Mutex::new(Session::Ready(Arc::clone(&mount))),
             };
-            let mut writers = vec![vfs.read_fence(item).write().await];
-            let blocked = invalidator.prepare(&mut writers).unwrap().block().await;
+            let aliases = mount.aliases(&[item].into());
+            let sent = invalidate(&invalidator, &mount, &aliases).await;
             if stalled {
-                assert_eq!(blocked.unwrap_err().kind(), io::ErrorKind::TimedOut);
+                assert_eq!(sent.unwrap_err().kind(), io::ErrorKind::TimedOut);
             } else {
-                blocked.unwrap();
+                sent.unwrap();
             }
+            // One slow read of the file must not fail its repair, or hold it up.
+            let start = tokio::time::Instant::now();
+            invalidator.flush(std::iter::once(item)).await.unwrap();
+            assert!(start.elapsed() < FLUSH_LIMIT * 2);
         }
     }
 
@@ -864,14 +898,16 @@ mod tests {
             invalidator.capture(&mut writers).err().unwrap().kind(),
             io::ErrorKind::NotConnected
         );
+        let flushed = invalidator.flush(std::iter::once(item)).await;
+        assert_eq!(flushed.unwrap_err().kind(), io::ErrorKind::NotConnected);
         invalidator.starting();
         assert!(invalidator.capture(&mut writers).unwrap().is_none());
         let mount = mounted(Box::new(|_| Box::pin(async { Ok(()) })), item, &vfs);
         *lock(&invalidator.mounted) = Session::Ready(Arc::clone(&mount));
-        let mut publication = invalidator.capture(&mut writers).unwrap().unwrap();
+        let publication = invalidator.capture(&mut writers).unwrap().unwrap();
         invalidator.stopped(&mount.inodes);
-        publication.block().await.unwrap();
         publication.abort();
+        invalidator.flush(std::iter::once(item)).await.unwrap();
         drop(writers);
     }
 
