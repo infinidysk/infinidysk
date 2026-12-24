@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.7.4](https://github.com/infinidysk/infinidysk/compare/v1.7.3...v1.7.4) (2026-12-24)
+
+
+### Bug Fixes
+
+* **deps:** Bump github/codeql-action ([#2394](https://github.com/infinidysk/infinidysk/issues/2394)) ([@dependabot](https://github.com/dependabot)[bot]) ([72262d3](https://github.com/infinidysk/infinidysk/commit/72262d392d435338cae2c996b059590b39b1e4a5))
+* **deps:** Bump the npm-patch group across 1 directory with 9 updates ([#2396](https://github.com/infinidysk/infinidysk/issues/2396)) ([@dependabot](https://github.com/dependabot)[bot]) ([c0866df](https://github.com/infinidysk/infinidysk/commit/c0866df3e242ff652c38010fc2734e67c25aea12))
+* **deps:** Bump the npm-patch group in /frontend with 3 updates ([#2167](https://github.com/infinidysk/infinidysk/issues/2167)) ([@dependabot](https://github.com/dependabot)[bot]) ([01006f8](https://github.com/infinidysk/infinidysk/commit/01006f8d4bbdc3055cc6148633ffc2bb71857726))
+* **deps:** Bump the nuget-patch group with 9 updates ([#2398](https://github.com/infinidysk/infinidysk/issues/2398)) ([@dependabot](https://github.com/dependabot)[bot]) ([384c31d](https://github.com/infinidysk/infinidysk/commit/384c31d3803d0a02ab6fee17f24a02fd408b7e4a))
+* **deps:** Bump the react-router group in /frontend with 5 updates ([#2393](https://github.com/infinidysk/infinidysk/issues/2393)) ([@dependabot](https://github.com/dependabot)[bot]) ([1b295c3](https://github.com/infinidysk/infinidysk/commit/1b295c39dbacf83acd8a55775635af9e48f7feb7))
+
 ## [1.7.3](https://github.com/infinidysk/infinidysk/compare/v1.7.2...v1.7.3) (2026-12-02)
 
 
