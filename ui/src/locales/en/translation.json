@@ -2084,7 +2084,7 @@
       "check_queued": "Availability check queued",
       "repair_queued": "PAR2 repair queued"
     },
-    "turn_on_hint": "Turn on PAR2 repair in <link>Settings → Health</link> and restart first."
+    "turn_on_hint": "Turn on PAR2 repair in <link>Settings → Health monitoring</link> and restart first."
   },
   "performance": {
     "advanced": {

@@ -924,12 +924,15 @@ pub(crate) fn parse_overrides(
             variable,
             "PAR2 repair is no longer an experiment; set INFINIDYSK__HEALTH__PAR2_REPAIR=true instead"
         );
-        let path = par2_repair_path();
-        env.retain(|o| o.path != path);
-        env.push(Override {
-            path,
-            value: Value::Bool(true),
-        });
+        // One variable may set the whole section; a second override inside it could not save.
+        if let Some(health) = env.iter_mut().find(|o| o.path == ["health"]) {
+            set(&mut health.value, &par2_repair_path()[1..], true.into());
+        } else {
+            let path = par2_repair_path();
+            env.retain(|o| o.path != path);
+            let value = true.into();
+            env.push(Override { path, value });
+        }
     }
     Ok(env)
 }
@@ -1438,7 +1441,7 @@ impl ConfigStore {
         }
         let mut tree = serde_json::to_value(&new)?;
         let current = serde_json::to_value(&self.settings)?;
-        let stored = Value::Object(self.stored.clone());
+        let stored = par2_opt_in_moved(&self.stored, &self.env);
         for o in &self.env {
             if lookup(&tree, &o.path) != lookup(&current, &o.path) {
                 return Err(Error::Locked(o.path.join(".")));
@@ -1625,6 +1628,23 @@ fn par2_repair_path() -> Vec<String> {
     ["health", "par2_repair"].map(str::to_owned).to_vec()
 }
 
+/// `stored` with an opt-in to the former PAR2 experiment as the setting it became. The
+/// next save writes it that way. While a variable sets `experiments`, the saved list is
+/// not in effect, so a switch that no variable locks decides instead.
+fn par2_opt_in_moved(stored: &Map<String, Value>, env: &[Override]) -> Value {
+    let mut tree = Value::Object(stored.clone());
+    if let Some(Value::Array(names)) = tree.get_mut("experiments") {
+        let saved = names.len();
+        names.retain(|name| name != PAR2_REPAIR);
+        let in_effect =
+            !env_sets(env, ["experiments"]) || overrides_path(env, &["health", "par2_repair"]);
+        if names.len() < saved && in_effect {
+            set(&mut tree, &par2_repair_path(), true.into());
+        }
+    }
+    tree
+}
+
 fn effective(
     stored: &Map<String, Value>,
     env: &[Override],
@@ -1632,14 +1652,7 @@ fn effective(
 ) -> Result<Settings, Error> {
     let defaults = serde_json::to_value(Settings::default())?;
     let mut tree = defaults.clone();
-    merge(&mut tree, Value::Object(stored.clone()));
-    // A saved opt-in to the former experiment is the setting; the next save stores it there.
-    if !env_sets(env, ["experiments"])
-        && let Some(Value::Array(names)) = stored.get("experiments")
-        && names.iter().any(|name| name == PAR2_REPAIR)
-    {
-        set(&mut tree, &par2_repair_path(), Value::Bool(true));
-    }
+    merge(&mut tree, par2_opt_in_moved(stored, env));
     // A stored value that a variable replaces is not in effect.
     for o in env {
         if let Some(value) = lookup(&defaults, &o.path) {

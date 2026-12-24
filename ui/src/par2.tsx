@@ -642,7 +642,7 @@ function BucketSummary({ bucket, status }: { bucket: Schemas["BucketStorage"]; s
   );
 }
 
-/** "Turn on PAR2 repair in Settings → Health and restart first." */
+/** "Turn on PAR2 repair in Settings → Health monitoring and restart first." */
 function EnableHint({ className }: { className: string }) {
   return (
     <p className={className}>

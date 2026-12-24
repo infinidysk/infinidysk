@@ -296,7 +296,7 @@ async fn request(admin: &Admin, id: Uuid, verify: bool) -> Result<StatusCode, Fa
         // Missing files and directories keep their usual errors when disabled.
         owner(admin.queue.db(), id).await?;
         return Err(Fail::Conflict(
-            "Turn on PAR2 repair in Settings → Health and restart first.".into(),
+            "Turn on PAR2 repair in Settings → Health monitoring and restart first.".into(),
         ));
     }
     enqueue(&admin.repairs, &admin.vfs, id, verify).await
