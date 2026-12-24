@@ -86,13 +86,13 @@ impl Health {
             && status.last_check.unwrap_or(0) <= ended
         {
             // An Arr that already deleted its file still needs the search it was not sent.
-            let unsent = match self.released(writing, self.owner(item)).await? {
-                Lookup::Found { owner, .. } => !owner.holds_file(),
-                Lookup::Failed { transient, .. } => transient,
-                _ => false,
-            };
-            if !unsent {
-                return self.check_again(item, status).await;
+            match self.released(writing, self.owner(item)).await? {
+                Lookup::Found { owner, .. } if !owner.holds_file() => {}
+                Lookup::Failed {
+                    message,
+                    transient: true,
+                } => return self.retry(item, status, &message, true).await,
+                _ => return self.check_again(item, status).await,
             }
         }
         let exhausted = status.repair_attempts >= REPAIR_BUDGET;

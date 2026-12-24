@@ -729,7 +729,7 @@ impl Repairs {
         cancel: &CancellationToken,
         progress: &Progress,
     ) -> Result<Outcome> {
-        // A claim keeps its attempt when infinidysk stops or the files change while it runs.
+        // A claim keeps its attempt when infinidysk crashes or the files change while it runs.
         anyhow::ensure!(job.attempts <= ATTEMPTS, "no attempt could finish");
         if job.verify_only {
             return self.check(health, job, cancel, progress).await;
