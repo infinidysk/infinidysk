@@ -75,6 +75,7 @@ sqlx = { version = "0.9.0", default-features = false, features = [
     "uuid",
 ] }
 tar = { version = "0.4.46", default-features = false }
+tempfile = "3"
 thiserror = "2"
 tokio = "1"
 tokio-rustls = "0.26.6"

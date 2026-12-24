@@ -37,6 +37,7 @@ md-5.workspace = true
 proptest.workspace = true
 simd-yenc.workspace = true
 sqlx.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tracing-subscriber.workspace = true
 
