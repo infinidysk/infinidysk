@@ -90,8 +90,9 @@ impl Health {
                 return self.check_again(item, status).await;
             }
             // An Arr that already deleted its file still needs the search it was not sent.
+            // One that already imported another file ends this repair below.
             match self.released(writing, self.owner(item)).await? {
-                Lookup::Found { owner, .. } if !owner.holds_file() => {}
+                Lookup::Found { owner, .. } if !owner.holds_file() || owner.replaced() => {}
                 Lookup::Failed {
                     message,
                     transient: true,

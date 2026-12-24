@@ -5233,14 +5233,16 @@ async fn a_repair_that_ended_after_the_verdict_is_checked_before_the_arr_is_aske
         }
         answer
     }
-    for (par2, repaired, asked, gone, attempts) in [
-        (true, true, false, false, 0),
-        (false, true, false, false, 0),
-        (true, false, false, false, 0),
-        (true, true, true, false, 0),
-        (true, true, false, true, 0),
+    for (par2, repaired, asked, file, attempts) in [
+        (true, true, false, Some(7), 0),
+        (false, true, false, Some(7), 0),
+        (true, false, false, Some(7), 0),
+        (true, true, true, Some(7), 0),
+        (true, true, false, None, 0),
+        // The Arr already imported another file, so this repair ends without a search.
+        (true, true, false, Some(8), 0),
         // With the budget spent, no search is owed.
-        (false, true, false, true, 3),
+        (false, true, false, None, 3),
     ] {
         let (articles, len) = mkv("verdict");
         let server = LoopbackServer::start(articles.clone()).await.unwrap();
@@ -5266,7 +5268,8 @@ async fn a_repair_that_ended_after_the_verdict_is_checked_before_the_arr_is_aske
                 .unwrap();
         }
         let (calls, mut arr) = fake_sonarr().await;
-        if gone {
+        calls.1.store(file == Some(8), Ordering::Relaxed);
+        if file.is_none() {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut instance = arr.borrow()[0].clone();
             instance.url = format!("http://{}", listener.local_addr().unwrap());
@@ -5294,7 +5297,9 @@ async fn a_repair_that_ended_after_the_verdict_is_checked_before_the_arr_is_aske
             .unwrap()
             .iter()
             .any(|c| !c.starts_with("GET"));
-        let expected = if repaired && !asked && (!gone || attempts == 3) {
+        let expected = if file == Some(8) {
+            (HealthState::Hidden, false)
+        } else if repaired && !asked && (file.is_some() || attempts == 3) {
             (HealthState::Unchecked, false)
         } else {
             (HealthState::Hidden, true)
@@ -5302,7 +5307,7 @@ async fn a_repair_that_ended_after_the_verdict_is_checked_before_the_arr_is_aske
         assert_eq!(
             (state, replaced),
             expected,
-            "par2={par2} repaired={repaired} asked={asked} gone={gone} attempts={attempts}"
+            "par2={par2} repaired={repaired} asked={asked} file={file:?} attempts={attempts}"
         );
     }
 }
