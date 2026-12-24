@@ -207,6 +207,15 @@ impl Publisher {
                 Err(error) => return Err(error.into()),
             }
         };
+        #[cfg(target_os = "linux")]
+        if let Some(mount) = &self.mount {
+            tokio::select! {
+                flushed = mount.flush(publication.items()) => {
+                    flushed.context("repair publication could not refresh the mount")?;
+                }
+                () = stopped.cancelled() => return Err(refused()),
+            }
+        }
         let mut writers = tokio::select! {
             writers = publication.writers() => writers,
             () = stopped.cancelled() => return Err(refused()),
@@ -214,26 +223,15 @@ impl Publisher {
         let commit = self.commit(receipts, &source, &patches, metadata, &mut lifecycle);
         #[cfg(target_os = "linux")]
         if let Some(mount) = &self.mount
-            && let Some(mut native) = mount.capture(&mut writers)?
+            && let Some(native) = mount.capture(&mut writers)?
         {
-            let blocked = tokio::select! {
-                result = native.block() => result,
-                () = stopped.cancelled() => {
-                    native.abort();
-                    return Err(refused());
-                }
-            };
-            if let Err(error) = blocked {
-                native.abort();
-                return Err(error).context("repair publication could not close delivery");
-            }
             // The last point that may refuse. From here on the caller observes the result.
             if stopped.is_cancelled() {
                 native.abort();
                 return Err(refused());
             }
             let committed = commit.await;
-            // Writes resume once SQL settles; delivery stays fenced until invalidation.
+            // Writes resume once SQL settles.
             drop(paused);
             if matches!(committed, Ok(false)) {
                 native.abort();
@@ -242,6 +240,8 @@ impl Publisher {
             // A SQL error can leave the outcome uncertain. Reconcile those
             // writes too, independent of a caller cancelling after COMMIT.
             let refresh = native.finish(&publication, &self.shutdown);
+            // Waiting reads continue, now with the repaired bytes.
+            drop(writers);
             // COMMIT announced the result before this refresh was pending.
             if refresh.is_ok() && self.settlement.is_some() {
                 self.repairs.db.notify(infinidysk_db::Change::Health);

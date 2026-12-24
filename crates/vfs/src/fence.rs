@@ -411,8 +411,7 @@ impl ReadFence {
         Ok(lease)
     }
 
-    /// Native READ replies must not wait behind a writer that is invalidating
-    /// kernel pages: the kernel can be waiting for that same READ to finish.
+    /// [`Self::read`] without waiting; an error while a writer holds the item.
     pub fn try_read(&self) -> io::Result<ReadLease> {
         let guard = Arc::clone(&self.inner.gate)
             .try_read_owned()
@@ -655,12 +654,6 @@ impl ArmedWrites<'_> {
             }
         }
     }
-
-    pub fn block(&mut self) {
-        for writer in self.writers.iter_mut() {
-            writer.block();
-        }
-    }
 }
 
 impl<'a> ArmedWrites<'a> {
@@ -722,10 +715,16 @@ impl RetiredWrites<'_> {
         invalidation: impl std::future::Future<Output = io::Result<()>>,
     ) -> io::Result<()> {
         invalidation.await?;
+        self.acknowledge();
+        Ok(())
+    }
+
+    /// Reopen the batch once its writers drop. Only for a caller that invalidates
+    /// kernel pages afterwards.
+    pub fn acknowledge(self) {
         for writer in self.writers.iter_mut() {
             writer.acknowledge();
         }
-        Ok(())
     }
 }
 

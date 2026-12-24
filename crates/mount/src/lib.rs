@@ -838,7 +838,8 @@ impl<R: AsyncRead + AsyncSeek + Unpin> OpenFile<R> {
         arrived: Instant,
     ) -> std::io::Result<ReplyData> {
         let lease = match &self.fence {
-            Some(fence) => Some(fence.try_read()?),
+            // Safe to wait: no kernel notification runs while a repair holds the file closed.
+            Some(fence) => Some(fence.read().await?),
             None => None,
         };
         let listed = self
@@ -1962,16 +1963,15 @@ mod tests {
         };
         let file = open(fence.clone());
         let writing = fence.write().await;
+        let mut waiting = Box::pin(file.read(1, 0, 10, Instant::now()));
         assert!(
-            tokio::time::timeout(
-                Duration::from_millis(20),
-                file.read(1, 0, 10, Instant::now())
-            )
-            .await
-            .unwrap()
-            .is_err()
+            tokio::time::timeout(Duration::from_millis(20), &mut waiting)
+                .await
+                .is_err(),
+            "a read waits for the publication, it does not fail"
         );
         drop(writing);
+        drop(waiting.await.unwrap());
         let reply = file.read(2, 0, 10, Instant::now()).await.unwrap();
         let clone = reply.data.clone();
         let slice = clone.slice(1..5);
