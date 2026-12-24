@@ -391,7 +391,7 @@ pub struct DatabaseUnreachable(String);
 /// 11. The task that saves read times, then metrics.
 /// 12. The counter of C# STRM key uses, `WebDAV`, the live settings, the admin account,
 ///     the SAB API, the Arr client.
-/// 13. Cleanup, the library, repairs (an experiment), the repair bucket connection (an
+/// 13. Cleanup, the library, repairs (when they are on), the repair bucket connection (an
 ///     experiment; it does not wait for the bucket), backups, maintenance, Arr discovery,
 ///     the update check, the PostgreSQL migration worker.
 /// 14. The admin API and the routes, then the HTTP server.

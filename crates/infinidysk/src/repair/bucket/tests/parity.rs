@@ -129,7 +129,7 @@ async fn repair(provider_parity: bool) {
     .unwrap();
     let client = connect(&nntp);
 
-    // The bucket and PAR2 repair experiments on, through the runtime's own session.
+    // The bucket experiment and PAR2 repair on, through the runtime's own session.
     let bucket = server().await;
     let shutdown = CancellationToken::new();
     let repairs = install_with(
