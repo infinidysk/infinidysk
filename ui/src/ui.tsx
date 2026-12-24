@@ -34,6 +34,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { HttpError, type Schemas } from "./api/client";
 import type { MessageKey } from "./i18n";
+import { StaleSettings } from "./settings";
 
 /** Sets the browser title, most specific part first, and restores the previous one on unmount. */
 export function useTitle(...parts: (string | undefined)[]) {
@@ -283,6 +284,7 @@ export function EditorSheet({
   saving,
   error,
   notice,
+  stale,
   submit,
   readOnly,
   onSubmit,
@@ -297,6 +299,8 @@ export function EditorSheet({
   error?: Error | null;
   /** Shown above the footer like `error`, for problems that come with their own action. */
   notice?: ReactNode;
+  /** Why the entry can no longer be saved, when it changed elsewhere. The form then only closes. */
+  stale?: string;
   submit: string;
   /** Shows the form without a submit button, for values set by the environment. */
   readOnly?: boolean;
@@ -306,6 +310,9 @@ export function EditorSheet({
 }) {
   const { t } = useTranslation();
   const guard = useDiscardGuard(dirty, onClose);
+  // `stale` already says what a conflict does, but not that a save failed for another reason.
+  const shown = stale && error instanceof StaleSettings ? null : error;
+  const closeOnly = readOnly || !!stale;
   return (
     <>
       <Sheet open={open} onOpenChange={(next) => !next && guard.requestClose()}>
@@ -322,18 +329,23 @@ export function EditorSheet({
               {description && <SheetDescription>{description}</SheetDescription>}
             </SheetHeader>
             <div className="flex-1 space-y-6 overflow-y-auto p-4">{children}</div>
-            {error ? (
-              <div className="border-t p-4">
-                <Failure error={error} />
+            {shown || stale ? (
+              <div className="space-y-3 border-t p-4">
+                {shown && <Failure error={shown} />}
+                {stale && (
+                  <p role="alert" className="text-destructive text-sm">
+                    {stale}
+                  </p>
+                )}
               </div>
             ) : (
               notice && <div className="border-t p-4">{notice}</div>
             )}
             <SheetFooter className="flex-row justify-end border-t">
               <Button type="button" variant="outline" onClick={guard.requestClose}>
-                {readOnly ? t("common.close") : t("common.cancel")}
+                {closeOnly ? t("common.close") : t("common.cancel")}
               </Button>
-              {!readOnly && (
+              {!closeOnly && (
                 <Button disabled={saving}>
                   {saving && <Loader2 className="animate-spin" />}
                   {submit}

@@ -44,17 +44,23 @@ export function blankProvider(priority: number): Provider {
 export function ProviderSheet({
   provider,
   existing,
+  stale,
   catalog,
   error,
   saving,
+  onCheck,
   onSave,
   onClose,
 }: {
   provider: Provider | null;
   existing: boolean;
+  /** Whether the saved provider changed or was removed since the sheet opened. */
+  stale: "changed" | "removed" | null;
   catalog: Catalog;
   error: Error | null;
   saving: boolean;
+  /** Save starts with a login check, so the error of an earlier save no longer counts. */
+  onCheck: () => void;
   onSave: (provider: Provider) => void;
   onClose: () => void;
 }) {
@@ -97,10 +103,14 @@ export function ProviderSheet({
   const current =
     draft && check.variables && check.variables.revision === revision && loginOf(check.variables.provider) === loginOf(draft) ? check : null;
   const failed = current?.error?.message ?? current?.data?.error;
+  // Save checks the login first and marks it as blocked until that passes; Test connection does not.
+  const submitting = saving || (check.isPending && blocked !== null);
+  // Closing on success would drop an edit made while the save runs.
+  const frozen = submitting || !!stale;
   const showBlocked = !!draft && !!failed && blocked === loginOf(draft);
 
   const submit = () => {
-    if (!draft || !revision) return;
+    if (!draft || !revision || frozen) return;
     if (!picked) {
       setUnpicked(true);
       document.getElementById("profile")?.focus();
@@ -111,6 +121,7 @@ export function ProviderSheet({
     setSuperseded(null);
     if (!draft.enabled || !changed || verified) return onSave(draft);
     setBlocked(loginOf(draft));
+    onCheck();
     check.mutate({ provider: draft, revision }, {
       onSuccess: (result, sent) => {
         if (result.error) return;
@@ -129,6 +140,7 @@ export function ProviderSheet({
       dirty={dirty}
       saving={saving || check.isPending}
       error={error}
+      stale={stale ? (stale === "removed" ? t("providers.sheet.removed") : t("providers.sheet.stale")) : undefined}
       notice={
         draft && superseded === loginOf(draft) && !showBlocked ? (
           <Alert variant="destructive">
@@ -147,7 +159,7 @@ export function ProviderSheet({
                     components={{ server: <span lang="en" /> }}
                   />
                 </p>
-                <Button type="button" variant="outline" size="sm" className="mt-2" onClick={() => draft && onSave(draft)}>
+                <Button type="button" variant="outline" size="sm" className="mt-2" disabled={saving} onClick={() => draft && onSave(draft)}>
                   {isNew ? t("providers.sheet.add_anyway") : t("providers.sheet.save_anyway")}
                 </Button>
               </AlertDescription>
@@ -160,7 +172,7 @@ export function ProviderSheet({
       onClose={onClose}
     >
       {draft && (
-        <>
+        <fieldset disabled={frozen} className="space-y-6">
           <FieldGroup title={t("providers.sheet.group.server")}>
             <Field
               id="profile"
@@ -257,7 +269,7 @@ export function ProviderSheet({
                     onChange={(e) => set({ port: Number(e.target.value) })}
                   />
                 </Field>
-                <Toggle id="tls" label={t("providers.sheet.tls")} checked={draft.tls} onChange={(tls) => set({ tls })} />
+                <Toggle id="tls" label={t("providers.sheet.tls")} disabled={frozen} checked={draft.tls} onChange={(tls) => set({ tls })} />
                 <Field
                   id="backbone"
                   label={t("providers.sheet.backbone")}
@@ -354,7 +366,7 @@ export function ProviderSheet({
                 onChange={(e) => set({ max_connections: Number(e.target.value) })}
               />
             </Field>
-            <Toggle id="enabled" label={t("common.enabled")} checked={draft.enabled} onChange={(enabled) => set({ enabled })} />
+            <Toggle id="enabled" label={t("common.enabled")} disabled={frozen} checked={draft.enabled} onChange={(enabled) => set({ enabled })} />
           </FieldGroup>
 
           <FieldGroup title={t("providers.sheet.group.quota")}>
@@ -368,6 +380,7 @@ export function ProviderSheet({
                     : t("providers.sheet.quota_hint_block")
                   : t("providers.sheet.quota_hint_off")
               }
+              disabled={frozen}
               checked={!!draft.quota}
               onChange={(on) => set({ quota: on ? { gb: 1000, period: "monthly", reset_day: 1 } : null })}
             />
@@ -430,7 +443,7 @@ export function ProviderSheet({
               />
             </Field>
           </AdvancedSettings>
-        </>
+        </fieldset>
       )}
     </EditorSheet>
   );

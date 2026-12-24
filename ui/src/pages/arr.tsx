@@ -5,7 +5,7 @@ import { CircleAlert, Info, Loader2, Pencil, PlugZap, Plus, RefreshCw, Trash2, T
 import { api, body, type Schemas } from "../api/client";
 import { ago } from "../format";
 import type { MessageKey } from "../i18n";
-import { MASK, notAPassword, usePatchSettings, useSettings, uuid } from "../settings";
+import { draftRevision, type Editing, MASK, notAPassword, rebased, staleEntry, usePatchSettings, useSettings, uuid } from "../settings";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -46,14 +46,16 @@ export function ArrInstances({ title, description }: { title: string; descriptio
   const { t } = useTranslation();
   const settings = useSettings();
   const save = usePatchSettings();
-  const [editing, setEditing] = useState<Arr | null>(null);
+  const client = useQueryClient();
+  const [editing, setEditing] = useState<Editing<Arr> | null>(null);
   const status = useQuery({
     queryKey: ["arr-status"],
     queryFn: () => body(api.GET("/api/v1/arr/status")),
     refetchInterval: 5000,
   }).data;
 
-  if (settings.isPending || settings.isError)
+  // A failed refresh keeps the cached settings, and with them an open editor. Settings shows the error above.
+  if (!settings.data)
     return (
       <SettingsSection title={title} description={description}>
         {settings.isError ? <Failure error={settings.error} /> : <Loading />}
@@ -63,14 +65,26 @@ export function ArrInstances({ title, description }: { title: string; descriptio
   const view = settings.data;
   const locked = view.locked.some((l) => l === "arr_instances" || l.startsWith("arr_instances."));
   const arr = view.settings.arr_instances;
-  const existing = editing !== null && arr.some((a) => a.id === editing.id);
+  const stale = editing && !save.isPending ? staleEntry(editing, arr.find((a) => a.id === editing.initial.id)) : null;
   // Only the list, on the revision it was read at: a stale page must not revert the
   // provider proxy or any other setting saved elsewhere.
-  const store = (next: Arr[], after?: () => void) =>
-    save.mutate({ revision: view.revision, changes: { arr_instances: next } }, { onSuccess: after });
+  const store = (next: Arr[]) => save.mutate({ revision: view.revision, changes: { arr_instances: next } });
+  const onSave = (a: Arr) => {
+    if (!editing) return;
+    const revision = draftRevision(editing, a.api_key !== editing.initial.api_key, view.revision);
+    const next = editing.saved ? arr.map((x) => (x.id === a.id ? a : x)) : [...arr, a];
+    save.mutate({ revision, changes: { arr_instances: next } }, {
+      onSuccess: () => setEditing(null),
+      onError: (error) => setEditing((current) => current && rebased(current, error, client)),
+    });
+  };
   const add = () => {
     save.reset();
-    setEditing({ id: uuid(), name: "", profile: "sonarr", url: "", api_key: "", enabled: true });
+    setEditing({
+      initial: { id: uuid(), name: "", profile: "sonarr", url: "", api_key: "", enabled: true },
+      saved: false,
+      revision: view.revision,
+    });
   };
   const addButton = (variant: "default" | "outline") => (
     <Button variant={variant} disabled={locked} onClick={add}>
@@ -110,7 +124,7 @@ export function ArrInstances({ title, description }: { title: string; descriptio
                   label={locked ? t("arr.view", { name: a.name }) : t("arr.edit", { name: a.name })}
                   onClick={() => {
                     save.reset();
-                    setEditing(a);
+                    setEditing({ initial: a, saved: true, revision: view.revision });
                   }}
                 >
                   <Pencil />
@@ -131,13 +145,14 @@ export function ArrInstances({ title, description }: { title: string; descriptio
         </ul>
       )}
       <ArrSheet
-        arr={editing}
-        existing={existing}
+        arr={editing?.initial ?? null}
+        existing={!!editing?.saved}
+        stale={stale}
         locked={locked}
-        status={status?.instances.find((s) => s.id === editing?.id)}
+        status={status?.instances.find((s) => s.id === editing?.initial.id)}
         error={editing ? save.error : null}
         saving={save.isPending}
-        onSave={(a) => store(existing ? arr.map((x) => (x.id === a.id ? a : x)) : [...arr, a], () => setEditing(null))}
+        onSave={onSave}
         onClose={() => setEditing(null)}
       />
     </SettingsSection>
@@ -210,6 +225,7 @@ function Retry({ size }: { size: "xs" | "sm" }) {
 function ArrSheet({
   arr,
   existing,
+  stale,
   locked,
   status,
   error,
@@ -219,6 +235,8 @@ function ArrSheet({
 }: {
   arr: Arr | null;
   existing: boolean;
+  /** Whether the saved instance changed or was removed since the sheet opened. */
+  stale: "changed" | "removed" | null;
   locked: boolean;
   status?: ArrStatus;
   error: Error | null;
@@ -231,6 +249,8 @@ function ArrSheet({
   useEffect(() => setDraft(arr), [arr]);
   const set = (patch: Partial<Arr>) => setDraft((d) => (d ? { ...d, ...patch } : d));
   const isNew = arr !== null && !existing;
+  // Closing on success would drop an edit made while the save runs.
+  const frozen = locked || saving || !!stale;
 
   return (
     <EditorSheet
@@ -240,14 +260,15 @@ function ArrSheet({
       dirty={JSON.stringify(draft) !== JSON.stringify(arr)}
       saving={saving}
       error={error}
+      stale={stale ? (stale === "removed" ? t("arr.sheet.removed") : t("arr.sheet.stale")) : undefined}
       submit={isNew ? t("arr.sheet.submit_add") : t("common.save_changes")}
       readOnly={locked}
-      onSubmit={() => draft && !locked && onSave(draft)}
+      onSubmit={() => draft && !frozen && onSave(draft)}
       onClose={onClose}
     >
       {draft && (
         <>
-          <fieldset disabled={locked} className="space-y-4">
+          <fieldset disabled={frozen} className="space-y-4">
             <Field id="arr-type" label={t("arr.sheet.type")} layout="horizontal">
               <Select value={draft.profile} onValueChange={(profile) => set({ profile: profile as Arr["profile"] })}>
                 <SelectTrigger id="arr-type" className="w-full">
@@ -292,12 +313,12 @@ function ArrSheet({
             <Toggle
               id="arr-enabled"
               label={t("common.enabled")}
-              disabled={locked}
+              disabled={frozen}
               checked={draft.enabled ?? true}
               onChange={(enabled) => set({ enabled })}
             />
           </fieldset>
-          <ArrTest key={`${draft.profile}|${draft.url}|${draft.api_key}`} arr={draft} />
+          {!stale && <ArrTest key={`${draft.profile}|${draft.url}|${draft.api_key}`} arr={draft} />}
           {existing && draft.enabled !== false && status && (
             <FieldGroup title={t("arr.sheet.discovered")}>
               <Discovered status={status} />

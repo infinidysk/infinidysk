@@ -737,6 +737,8 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 - Up to about five fields fit a `Dialog`. Longer forms, multi-section editors and detail views belong in a sheet from the right (`EditorSheet`, full width on phones; Supabase Modality). Its body scrolls between a fixed header and a footer with Cancel and the submit button; a save error sits just above the footer, so it stays in view.
 - Enter submits; the primary button is last in the footer; a submission error renders inside the dialog above the footer.
 - Dirty dismissal (Supabase): Escape, overlay click, the close button and Cancel all pass one guard. A clean form closes; a dirty one asks "Discard changes?" with "Keep editing" and "Discard changes". Cancel never discards silently.
+- While a save runs, its fields are disabled, because the sheet closes when it succeeds. A rejected save and a failed refresh keep the draft.
+- An editor of one list entry remembers the entry it opened on. If that entry changes or goes away meanwhile, its fields are disabled, a `role="alert"` line above the footer says so, and only Close is left (`EditorSheet stale`): a draft never overwrites another change. A change to other settings keeps the draft editable.
 
 **Repeated values** (Supabase field arrays)
 
