@@ -433,7 +433,7 @@ Pick the width by content, not by page type (Supabase).
 
 - Grid `md:grid-cols-[12rem_1fr] md:gap-10`; 24px gap when stacked.
 - Side nav: groups (Platform, Automation, System) with meta-label headings (`px-2 pb-1`) and 20px between groups; items `h-8 rounded-md px-2`, active `bg-accent text-accent-foreground font-medium`, inactive `text-muted-foreground hover:bg-accent/60 hover:text-foreground`. Below `md` it becomes a full-width `Select` with the same groups.
-- Each category renders a `Section`: header (`section-title` and description, `border-b pb-5 mb-6`), then its groups (`space-y-6`). A group is a `SettingsPanel`: an optional meta-label title, then a `bg-card` bordered panel with one field per row, rows split by 1px dividers and padded 16px. Selects with long choices such as the unowned file action use the full width. Short controls (inputs, selects, sliders) sit beside their label (`Field layout="row"`); long ones (lists, tag inputs, option cards, paths with previews) sit below it. Forms › Saving covers the save bar.
+- Each category renders a `Section`: header (`section-title` and description, `border-b pb-5 mb-6`), then its groups (`space-y-6`). A group is a `SettingsPanel`: an optional meta-label title, then a `bg-card` bordered panel with one field per row, rows split by 1px dividers and padded 16px. Selects with long choices such as the unowned file action use the full width and wrap the selected text. Short controls (inputs, selects, sliders) sit beside their label (`Field layout="row"`); long ones (lists, tag inputs, option cards, paths with previews) sit below it. Forms › Saving covers the save bar.
 - The parent stays compact (Supabase): the page header says "Settings" in one line; each category carries its own descriptive header.
 
 ### Where actions go
@@ -853,7 +853,7 @@ Modals interrupt, so use them sparingly: to confirm, to collect input an action 
 - Header metrics summarize the whole window in the plot's unit (Supabase `ChartMetric`) and stay put when a series is hidden. Per-series totals sit in the legend above the plot, which also toggles the series.
 - A problem count beside a plot in another unit (errors beside bandwidth) draws in its own lane under the plot, on its own scale, never on the plot's scale.
 - The bucket still filling draws at half opacity; its rates cover the time it has run, and its tooltip says "so far".
-- Read-ahead traces group samples into at most 96 time intervals. Leave gaps without samples blank. Solid bars show minimum ready segments and the top edge of the tinted bar marks peak total segments. Start at the lowest ready count. The slider and step buttons expose every original sample as text.
+- Read-ahead traces group samples into at most 96 time intervals of at least two seconds each. Leave intervals without samples blank. Solid bars show minimum ready segments and the top edge of the tinted bar marks peak total segments. Keep zero markers below the bars and selection above them. Start at the lowest ready count. The slider and step buttons expose every original sample as text.
 - A window draws at most about 120 bars, so bars stay at least 2 px wide on a phone: all-time history switches from days to weeks past 120 days.
 - Series and category colors follow Colors › Data palettes; a series keeps its color on every chart (Supabase).
 - Status colors only for series that measure a problem (errors, stalls, missing articles, outages), never for neutral metrics; amber on a neutral metric reads as a problem (Supabase).

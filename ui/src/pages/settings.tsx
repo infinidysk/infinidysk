@@ -1296,7 +1296,7 @@ export function Settings() {
                         value={draft.health.unowned_action}
                         onValueChange={(v) => patch("health", { unowned_action: v as Doc["health"]["unowned_action"] })}
                       >
-                        <SelectTrigger id="health-unowned" className="w-full">
+                        <SelectTrigger id="health-unowned" className="min-h-8 w-full py-1 text-left whitespace-normal data-[size=default]:h-auto *:data-[slot=select-value]:line-clamp-none">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>

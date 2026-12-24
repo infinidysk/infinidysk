@@ -661,11 +661,13 @@ type Sample = Extract<TraceEvent, { type: "sample" }>;
 
 /** Keep both the low point and the peak of each interval, even on a phone. */
 function samplePlot(samples: Sample[]) {
-  // One sample per second. A trace may have dropped the middle of the read.
+  // Samples depend on reader polls and stalls. Allow a second of drift between
+  // regular polls without showing a gap. Keep longer unsampled intervals blank.
   const start = samples[0]!.at_ns;
-  const duration = samples.at(-1)!.at_ns - start + 1e9;
-  const count = Math.min(96, Math.round(duration / 1e9));
-  const bucket = (x: Sample) => Math.floor(((x.at_ns - start) / duration) * count);
+  const last = samples.at(-1)!;
+  const width = Math.max(2e9, Math.ceil((last.at_ns - start + 1) / 96));
+  const bucket = (x: Sample) => Math.floor((x.at_ns - start) / width);
+  const count = bucket(last) + 1;
   const bars = Array<{ ready: number; total: number } | null>(count).fill(null);
   let low = 0;
   let peak = 0;
@@ -681,7 +683,7 @@ function samplePlot(samples: Sample[]) {
   return { bars, low, peak, bucket };
 }
 
-/** The overview shows the range. The scrubber always steps through individual seconds. */
+/** The overview shows the range. The scrubber steps through individual samples. */
 function Samples({ samples }: { samples: Sample[] }) {
   const { t } = useTranslation();
   const { bars, low, peak, bucket } = useMemo(() => samplePlot(samples), [samples]);
@@ -691,6 +693,8 @@ function Samples({ samples }: { samples: Sample[] }) {
   const found = samples.findIndex((sample) => sample.at_ns === selected);
   const index = found < 0 ? low : found;
   const x = samples[index]!;
+  const previous = samples[index - 1];
+  const next = samples[index + 1];
   const detail = t("traces.samples.bar", {
     at: nanos(x.at_ns),
     ready: x.ready,
@@ -713,17 +717,23 @@ function Samples({ samples }: { samples: Sample[] }) {
             {bar.total > 0 && (
               <div className="bg-primary/30 border-primary absolute inset-x-0 bottom-0 border-t-2" style={{ height: `${(bar.total / peak) * 100}%` }} />
             )}
-            <div
-              className={cn("absolute inset-x-0 bottom-0", bar.ready === 0 ? "bg-destructive" : "bg-primary")}
-              style={{ height: `${bar.ready === 0 ? 4 : (bar.ready / peak) * 100}%` }}
-            />
-            {i === bucket(x) && <div className="bg-foreground absolute inset-x-0 top-0 h-0.5" />}
+            {bar.ready === 0 ? (
+              <div className="bg-destructive absolute inset-x-0 -bottom-1 h-0.5" />
+            ) : (
+              <div className="bg-primary absolute inset-x-0 bottom-0" style={{ height: `${(bar.ready / peak) * 100}%` }} />
+            )}
+            {i === bucket(x) && <div className="bg-foreground absolute inset-x-0 -top-1 h-0.5" />}
           </div>
         ) : <div key={i} className="flex-1" />)}
       </div>
       {samples.length > 1 && (
         <div className="mt-2 flex items-center gap-4">
-          <IconButton label={t("traces.samples.previous")} disabled={index === 0} onClick={() => setSelected(samples[index - 1]!.at_ns)}>
+          <IconButton
+            label={t("traces.samples.previous")}
+            aria-disabled={!previous}
+            className="aria-disabled:opacity-50"
+            onClick={() => previous && setSelected(previous.at_ns)}
+          >
             <ChevronLeft />
           </IconButton>
           <Slider
@@ -735,7 +745,12 @@ function Samples({ samples }: { samples: Sample[] }) {
             onBlur={() => setSliding(false)}
             onValueChange={([i]) => setSelected(samples[i!]!.at_ns)}
           />
-          <IconButton label={t("traces.samples.next")} disabled={index === samples.length - 1} onClick={() => setSelected(samples[index + 1]!.at_ns)}>
+          <IconButton
+            label={t("traces.samples.next")}
+            aria-disabled={!next}
+            className="aria-disabled:opacity-50"
+            onClick={() => next && setSelected(next.at_ns)}
+          >
             <ChevronRight />
           </IconButton>
         </div>
