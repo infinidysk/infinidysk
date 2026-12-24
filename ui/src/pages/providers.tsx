@@ -42,7 +42,7 @@ import {
 } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { api, body, type Schemas } from "../api/client";
-import { draftRevision, type Editing, rebased, staleEntry, useCatalog, usePatchSettings, useSettings } from "../settings";
+import { draftRevision, type Editing, rebased, staleEntry, StaleSettings, useCatalog, usePatchSettings, useSettings } from "../settings";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
@@ -186,13 +186,14 @@ export function Providers({ title, description }: { title: string; description: 
   const lanes = lanesOf(levels.flat(), colors);
   // The sheet does not edit the priority, so a move elsewhere does not touch its draft.
   const now = view.settings.providers.find((p) => p.id === editing?.initial.id);
+  if (editing && !editing.saved && !editing.stored && now && !save.isPending) setEditing({ ...editing, stored: true });
   const stale =
     editing && !save.isPending ? staleEntry(editing, now && { ...now, priority: editing.initial.priority }) : null;
   const busy = active(job?.state);
   const speeds = tests.data?.speeds ?? {};
   const add = () => {
     save.reset();
-    setEditing({ initial: blankProvider(levels.length), saved: false, revision: view.revision });
+    setEditing({ initial: blankProvider(), saved: false, revision: view.revision });
   };
 
   const store = (
@@ -287,16 +288,19 @@ export function Providers({ title, description }: { title: string; description: 
   };
   const onSave = (provider: Provider) => {
     if (!editing) return;
-    // The list knows the levels, not the draft: they may have moved since the sheet opened.
+    // The list knows the levels, not the draft: they may have moved since the sheet opened. A new provider goes last.
     const next = editing.saved
       ? providers.map((p) => (p.id === provider.id ? { ...provider, priority: p.priority } : p))
-      : [...providers, { ...provider, priority: levels.length }];
+      : [...compact(providers), { ...provider, priority: levels.length }];
     store(next, {
       revision: draftRevision(editing, provider.password !== editing.initial.password, view.revision),
-      success: () => setEditing(null),
-      error: (error) => setEditing((current) => current && rebased(current, error, queryClient)),
+      success: () => setEditing((current) => (current === editing ? null : current)),
+      error: (error) => {
+        if (error instanceof StaleSettings) rebase();
+      },
     });
   };
+  const rebase = () => setEditing((current) => (current === editing && editing ? rebased(editing, queryClient) : current));
 
   return (
     <SettingsSection
@@ -370,8 +374,6 @@ export function Providers({ title, description }: { title: string; description: 
                       .slice(0, i)
                       .flat()
                       .find((q) => q.enabled && p.backbone != null && q.backbone === p.backbone);
-                    // Not the pending save: the editor starts from what the server holds. A provider still being added has none.
-                    const saved = view.settings.providers.find((q) => q.id === p.id);
                     return (
                       <Row
                         key={p.id}
@@ -395,11 +397,10 @@ export function Providers({ title, description }: { title: string; description: 
                         </IconButton>
                         <IconButton
                           label={t("providers.row.edit", { name: p.name })}
-                          disabled={locked || !saved}
+                          disabled={locked || save.isPending}
                           onClick={() => {
-                            if (!saved) return;
                             save.reset();
-                            setEditing({ initial: saved, saved: true, revision: view.revision });
+                            setEditing({ initial: p, saved: true, revision: view.revision });
                           }}
                         >
                           <Pencil />
@@ -500,8 +501,13 @@ export function Providers({ title, description }: { title: string; description: 
         error={editing ? save.error : null}
         saving={save.isPending}
         onCheck={save.reset}
+        onSuperseded={rebase}
         onSave={onSave}
-        onClose={() => setEditing(null)}
+        onClose={() => {
+          // A settled save belongs to the closed sheet; a pending one still reports on the list.
+          if (!save.isPending) save.reset();
+          setEditing(null);
+        }}
       />
       <ProviderTestDialog target={testing} onClose={() => setTesting(null)} />
       <ResetUsageDialog key={resetting?.id} provider={resetting} locked={locked} onClose={() => setResetting(null)} />

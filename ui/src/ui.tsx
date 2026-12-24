@@ -1,4 +1,4 @@
-import { type ComponentProps, type ReactNode, type Ref, useEffect, useId, useState } from "react";
+import { type ComponentProps, type ReactNode, type Ref, useEffect, useId, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { ChevronLeft, ChevronRight, CircleAlert, Ellipsis, Info, Loader2, Plus, Trash2 } from "lucide-react";
 import { RadioGroup } from "radix-ui";
@@ -34,7 +34,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { HttpError, type Schemas } from "./api/client";
 import type { MessageKey } from "./i18n";
-import { StaleSettings } from "./settings";
+import { StaleSettings, useSettings } from "./settings";
 
 /** Sets the browser title, most specific part first, and restores the previous one on unmount. */
 export function useTitle(...parts: (string | undefined)[]) {
@@ -313,6 +313,15 @@ export function EditorSheet({
   // `stale` already says what a conflict does, but not that a save failed for another reason.
   const shown = stale && error instanceof StaleSettings ? null : error;
   const closeOnly = readOnly || !!stale;
+  // The page shows this too, but the sheet covers it.
+  const refreshError = useSettings().error;
+  // Disabled while a save runs, the focused control loses focus. Give it back when the sheet stays open.
+  const submitter = useRef<Element | null>(null);
+  useEffect(() => {
+    if (saving) return;
+    if (document.activeElement === document.body && submitter.current instanceof HTMLElement) submitter.current.focus();
+    submitter.current = null;
+  }, [saving]);
   return (
     <>
       <Sheet open={open} onOpenChange={(next) => !next && guard.requestClose()}>
@@ -321,6 +330,7 @@ export function EditorSheet({
             className="flex min-h-0 flex-1 flex-col"
             onSubmit={(e) => {
               e.preventDefault();
+              submitter.current = document.activeElement;
               onSubmit();
             }}
           >
@@ -329,6 +339,11 @@ export function EditorSheet({
               {description && <SheetDescription>{description}</SheetDescription>}
             </SheetHeader>
             <div className="flex-1 space-y-6 overflow-y-auto p-4">{children}</div>
+            {refreshError && (
+              <div className="border-t p-4">
+                <Failure error={refreshError} />
+              </div>
+            )}
             {shown || stale ? (
               <div className="space-y-3 border-t p-4">
                 {shown && <Failure error={shown} />}

@@ -21,15 +21,19 @@ export function useCatalog() {
 /** A save refused because the settings changed elsewhere. Its message is the page's own, translated. */
 export class StaleSettings extends HttpError {}
 
-/** One entry of a settings list, open in an editor. A new entry is not `saved`. `revision` is the one the draft is based on. */
-export type Editing<T> = { initial: T; saved: boolean; revision: string };
+/**
+ * One entry of a settings list, open in an editor. A new entry is not `saved`; it is `stored` once the list held it
+ * anyway. `revision` is the one the draft is based on.
+ */
+export type Editing<T> = { initial: T; saved: boolean; stored?: boolean; revision: string };
 
 /**
  * Why a draft must not be saved any more, given the entry the server holds `now`: someone changed or removed it
- * since the editor opened. A new entry that is already there was stored by a save that lost its reply.
+ * since the editor opened. A new entry that is already there was stored by a save that lost its reply. It stays
+ * `stored` when someone then removes it, so adding it again does not bring it back.
  */
 export function staleEntry<T>(editing: Editing<T>, now: T | undefined): "changed" | "removed" | null {
-  if (!editing.saved) return now ? "changed" : null;
+  if (!editing.saved) return now || editing.stored ? "changed" : null;
   if (!now) return "removed";
   return JSON.stringify(now) === JSON.stringify(editing.initial) ? null : "changed";
 }
@@ -42,10 +46,10 @@ export function staleEntry<T>(editing: Editing<T>, now: T | undefined): "changed
 export const draftRevision = (editing: Editing<unknown>, replacesSecret: boolean, latest: string) =>
   editing.saved && replacesSecret ? editing.revision : latest;
 
-/** `editing` after a refused save: the user was told that the settings changed, so the next save goes on top of them. */
-export function rebased<T>(editing: Editing<T>, error: Error, client: QueryClient): Editing<T> {
+/** `editing` once the user was told that the settings changed: the next save goes on top of them. */
+export function rebased<T>(editing: Editing<T>, client: QueryClient): Editing<T> {
   const latest = client.getQueryData<Schemas["SettingsView"]>(["settings"])?.revision;
-  return error instanceof StaleSettings && latest ? { ...editing, revision: latest } : editing;
+  return latest ? { ...editing, revision: latest } : editing;
 }
 
 export const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);

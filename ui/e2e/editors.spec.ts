@@ -129,11 +129,11 @@ for (const slug of ["providers", "arr"] as const) {
     const failure = "the settings could not be read"; // Text a server would send, so it is not in the catalog.
     await page.route(PATH, (route) => route.fulfill({ status: 502, json: { error: failure } }));
     expect(await reconnect(page)).toBe(502);
-    await expect(page.getByText(failure)).toBeAttached();
+    await expect(sheet.getByText(failure)).toBeVisible();
     await expect(name).toHaveValue("Renamed");
     await page.unroute(PATH);
 
-    // Someone else's new secret comes back masked like the old one, so a typed one needs a second save.
+    // Any change may include a new secret for this entry, which comes back masked, so a typed one needs a second save.
     await saveElsewhere(page, { webdav: { user: "other" } });
     expect(await reconnect(page)).toBe(200);
     await sheet.getByLabel(editor.secret, { exact: true }).fill("placeholder-second");
@@ -191,10 +191,11 @@ test("a refused new provider keeps its form and can be added again", async ({ si
   // The login check comes first, and the fields wait for it too.
   const { sent, release } = await hold(page, "/api/v1/providers/check", "POST");
   const add = sheet.getByRole("button", { name: msg("providers.sheet.submit_add"), exact: true });
-  await add.click();
+  await name.press("Enter");
   await sent;
   await expect(name).toBeDisabled();
   release();
+  await expect(name).toBeFocused();
   const anyway = sheet.getByRole("button", { name: msg("providers.sheet.add_anyway") });
   await anyway.click();
   await expect(sheet.getByText(msg("settings.conflict.reloaded"))).toBeVisible();

@@ -5,7 +5,7 @@ import { CircleAlert, Info, Loader2, Pencil, PlugZap, Plus, RefreshCw, Trash2, T
 import { api, body, type Schemas } from "../api/client";
 import { ago } from "../format";
 import type { MessageKey } from "../i18n";
-import { draftRevision, type Editing, MASK, notAPassword, rebased, staleEntry, usePatchSettings, useSettings, uuid } from "../settings";
+import { draftRevision, type Editing, MASK, notAPassword, rebased, staleEntry, StaleSettings, usePatchSettings, useSettings, uuid } from "../settings";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -65,7 +65,9 @@ export function ArrInstances({ title, description }: { title: string; descriptio
   const view = settings.data;
   const locked = view.locked.some((l) => l === "arr_instances" || l.startsWith("arr_instances."));
   const arr = view.settings.arr_instances;
-  const stale = editing && !save.isPending ? staleEntry(editing, arr.find((a) => a.id === editing.initial.id)) : null;
+  const now = arr.find((a) => a.id === editing?.initial.id);
+  if (editing && !editing.saved && !editing.stored && now && !save.isPending) setEditing({ ...editing, stored: true });
+  const stale = editing && !save.isPending ? staleEntry(editing, now) : null;
   // Only the list, on the revision it was read at: a stale page must not revert the
   // provider proxy or any other setting saved elsewhere.
   const store = (next: Arr[]) => save.mutate({ revision: view.revision, changes: { arr_instances: next } });
@@ -74,8 +76,10 @@ export function ArrInstances({ title, description }: { title: string; descriptio
     const revision = draftRevision(editing, a.api_key !== editing.initial.api_key, view.revision);
     const next = editing.saved ? arr.map((x) => (x.id === a.id ? a : x)) : [...arr, a];
     save.mutate({ revision, changes: { arr_instances: next } }, {
-      onSuccess: () => setEditing(null),
-      onError: (error) => setEditing((current) => current && rebased(current, error, client)),
+      onSuccess: () => setEditing((current) => (current === editing ? null : current)),
+      onError: (error) => {
+        if (error instanceof StaleSettings) setEditing((current) => (current === editing ? rebased(editing, client) : current));
+      },
     });
   };
   const add = () => {
@@ -121,6 +125,7 @@ export function ArrInstances({ title, description }: { title: string; descriptio
               </div>
               <div className="flex shrink-0 gap-0.5 max-sm:[&_button]:size-9">
                 <IconButton
+                  disabled={save.isPending}
                   label={locked ? t("arr.view", { name: a.name }) : t("arr.edit", { name: a.name })}
                   onClick={() => {
                     save.reset();
@@ -153,7 +158,11 @@ export function ArrInstances({ title, description }: { title: string; descriptio
         error={editing ? save.error : null}
         saving={save.isPending}
         onSave={onSave}
-        onClose={() => setEditing(null)}
+        onClose={() => {
+          // A settled save belongs to the closed sheet; a pending one still reports on the list.
+          if (!save.isPending) save.reset();
+          setEditing(null);
+        }}
       />
     </SettingsSection>
   );
@@ -247,7 +256,8 @@ function ArrSheet({
   const { t } = useTranslation();
   const [draft, setDraft] = useState<Arr | null>(arr);
   useEffect(() => setDraft(arr), [arr]);
-  const set = (patch: Partial<Arr>) => setDraft((d) => (d ? { ...d, ...patch } : d));
+  // An open select menu is outside the fieldset, so `frozen` stops it here.
+  const set = (patch: Partial<Arr>) => !frozen && setDraft((d) => (d ? { ...d, ...patch } : d));
   const isNew = arr !== null && !existing;
   // Closing on success would drop an edit made while the save runs.
   const frozen = locked || saving || !!stale;

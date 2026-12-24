@@ -21,7 +21,7 @@ const NONE = "__none";
 /** The fields a login check depends on. */
 const loginOf = (p: Provider) => JSON.stringify([p.profile, p.hostname, p.port, p.tls, p.username, p.password]);
 
-export function blankProvider(priority: number): Provider {
+export function blankProvider(): Provider {
   return {
     id: uuid(),
     name: "",
@@ -33,7 +33,7 @@ export function blankProvider(priority: number): Provider {
     password: "",
     max_connections: 10,
     pipeline_depth: 4,
-    priority,
+    priority: 0,
     backbone: null,
     enabled: true,
     quota: null,
@@ -49,6 +49,7 @@ export function ProviderSheet({
   error,
   saving,
   onCheck,
+  onSuperseded,
   onSave,
   onClose,
 }: {
@@ -61,6 +62,8 @@ export function ProviderSheet({
   saving: boolean;
   /** Save starts with a login check, so the error of an earlier save no longer counts. */
   onCheck: () => void;
+  /** The settings changed during the login check, and the sheet tells the user. */
+  onSuperseded: () => void;
   onSave: (provider: Provider) => void;
   onClose: () => void;
 }) {
@@ -91,7 +94,8 @@ export function ProviderSheet({
     reset();
   }, [provider, existing, reset]);
 
-  const set = (patch: Partial<Provider>) => setDraft((d) => (d ? { ...d, ...patch } : d));
+  // An open select menu is outside the fieldset, so `frozen` stops it here.
+  const set = (patch: Partial<Provider>) => !frozen && setDraft((d) => (d ? { ...d, ...patch } : d));
   const profile = catalog.profiles.find((p) => p.id === draft?.profile);
   const server = profile?.servers.find((s) => s.hostname === draft?.hostname);
   const backbone = profile ? server?.backbone : draft?.backbone;
@@ -123,11 +127,13 @@ export function ProviderSheet({
     setBlocked(loginOf(draft));
     onCheck();
     check.mutate({ provider: draft, revision }, {
-      onSuccess: (result, sent) => {
-        if (result.error) return;
+      onSettled: (result, _error, sent) => {
         const latest = queryClient.getQueryData<Schemas["SettingsView"]>(["settings"]);
-        if (sent.revision === latest?.revision) onSave(draft);
-        else setSuperseded(loginOf(sent.provider));
+        // Also after a failed check: its result is stale, so nothing else would tell that the save stopped.
+        if (sent.revision !== latest?.revision) {
+          setSuperseded(loginOf(sent.provider));
+          onSuperseded();
+        } else if (result && !result.error) onSave(draft);
       },
     });
   };
@@ -172,7 +178,7 @@ export function ProviderSheet({
       onClose={onClose}
     >
       {draft && (
-        <fieldset disabled={frozen} className="space-y-6">
+        <fieldset disabled={frozen} className="min-w-0 space-y-6">
           <FieldGroup title={t("providers.sheet.group.server")}>
             <Field
               id="profile"
