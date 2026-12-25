@@ -664,7 +664,8 @@ impl Lanes {
     }
 
     /// The slots the oldest blocking waiter takes, if it fits. Hedges and fetches without
-    /// a demand have no id and stay within the capacity.
+    /// a demand have no id and stay within the capacity. Its reader may have left a moment
+    /// ago, before `sync_lane` ran. That is the same as leaving right after the grant.
     fn blocking_fit(&self, front: &Waiter) -> Option<usize> {
         let free = if front.id == 0 {
             self.free()

@@ -1044,11 +1044,15 @@ pub struct Completion {
 }
 
 impl Request {
-    /// A reader waits for it now.
+    /// A reader waits for it now, or it is a recovery probe: its provider is not tested
+    /// again before the answer.
     fn is_awaited(&self) -> bool {
+        let tag = &self.tag;
         self.diag.is_none()
-            && self.tag.workload == Workload::Stream
-            && self.tag.demand.as_ref().is_none_or(Demand::is_blocking)
+            && tag.workload == Workload::Stream
+            && (tag.demand.as_ref().is_none_or(Demand::is_blocking)
+                || tag.attempt.as_ref().is_some_and(Attempt::is_probe)
+                || tag.stall.as_ref().is_some_and(StallAttempt::is_probe))
     }
 
     /// Its decoded size, a few percent less than the reply on the wire. `None` when the
@@ -5829,6 +5833,36 @@ mod tests {
         assert!(pipeline.next_due(1_001).unwrap().is_awaited());
     }
 
+    /// Until it is answered, nothing else tests whether the provider recovered.
+    #[test]
+    fn a_recovery_probe_is_not_held_back_as_read_ahead() {
+        const SIZE: u64 = 800 * 1024;
+        let breaker = Arc::new(Breaker::new());
+        let ordinary = breaker.attempt(false).unwrap();
+        breaker
+            .attempt(false)
+            .unwrap()
+            .finish(BreakerOutcome::Fatal);
+        breaker.lapse();
+        let stall = Arc::new(StallGuard::new());
+        stall.demote();
+        stall.lapse();
+        let probes = [(breaker.attempt(false), None), (None, stall.attempt(false))];
+        for (attempt, stall) in probes {
+            assert!(attempt.is_some() || stall.is_some());
+            let unsent = vec![Demand::read_ahead(), Demand::read_ahead()];
+            let (mut pipeline, _callers) = reading(Some(SIZE), unsent);
+            pipeline.pace.delivered(SIZE, Duration::from_millis(80));
+            pipeline.unsent[0].tag.attempt = Some(ordinary.clone());
+            assert!(pipeline.next_due(1_001).is_none(), "both are read-ahead");
+            let probe = &mut pipeline.unsent[1];
+            probe.message_id = "probe@test".into();
+            (probe.tag.attempt, probe.tag.stall) = (attempt, stall);
+            assert_eq!(pipeline.next_due(1_001).unwrap().message_id, "probe@test");
+            assert!(pipeline.next_due(1_001).is_none(), "the other still waits");
+        }
+    }
+
     #[test]
     fn the_backlog_counts_waiting_fetches_and_is_never_zero_while_reading() {
         const SIZE: u64 = 200 * 1024;
@@ -5848,10 +5882,15 @@ mod tests {
 
     #[tokio::test]
     async fn read_ahead_stays_unsent_until_the_wire_runs_low() {
-        tokio::join!(
-            a_reader_overtakes_unsent_read_ahead(false),
-            a_reader_overtakes_unsent_read_ahead(true),
-        );
+        let both = async {
+            tokio::join!(
+                a_reader_overtakes_unsent_read_ahead(false),
+                a_reader_overtakes_unsent_read_ahead(true),
+            )
+        };
+        tokio::time::timeout(Duration::from_secs(20), both)
+            .await
+            .expect("no step waits forever");
     }
 
     /// A reader's fetch overtakes read-ahead that is still unsent, an abandoned one is
@@ -5971,9 +6010,15 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// What was not sent is tried elsewhere at once, not after the replies to come.
     #[tokio::test]
     async fn a_connection_that_cannot_write_lets_go_of_unsent_requests() {
+        tokio::time::timeout(Duration::from_secs(20), unsent_requests_move_on())
+            .await
+            .expect("no step waits forever");
+    }
+
+    /// What was not sent is tried elsewhere at once, not after the replies to come.
+    async fn unsent_requests_move_on() {
         let corpus = infinidysk_testkit::Corpus::generate(1025, 3, 64 * 1024);
         let server = infinidysk_testkit::LoopbackServer::start(corpus.articles.clone())
             .await
