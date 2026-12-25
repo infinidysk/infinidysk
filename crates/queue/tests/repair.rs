@@ -4933,7 +4933,7 @@ async fn an_unrecognized_repaired_file_fails_the_import_unless_it_is_a_sidecar()
                 None,
                 Some((key.nzb, 0)),
                 true,
-                &[key],
+                &omitted(&[key]),
             )
             .await;
             if intact || name == "b.bin" {
@@ -4947,6 +4947,13 @@ async fn an_unrecognized_repaired_file_fails_the_import_unless_it_is_a_sidecar()
                     if reason == format!("{name}: the NZB lacks segments of this file")));
             }
         }
+    }
+}
+
+fn omitted(keys: &[infinidysk_core::repair::Omitted]) -> infinidysk_db::repair::Committed {
+    infinidysk_db::repair::Committed {
+        omitted: keys.to_vec(),
+        ..Default::default()
     }
 }
 
@@ -4992,7 +4999,7 @@ async fn retry_import(
         None,
         Some((key.nzb, key.generation)),
         true,
-        &[key],
+        &omitted(&[key]),
     )
     .await
 }
@@ -5210,7 +5217,7 @@ async fn an_outage_while_a_repaired_posting_is_probed_is_retried() {
                     None,
                     Some((key.nzb, 0)),
                     true,
-                    &[key],
+                    &omitted(&[key]),
                 )
                 .await;
                 assert!(lookups.load(Ordering::Relaxed) >= 2);
@@ -5441,7 +5448,7 @@ async fn repair_duplicate(
     assert!(patch.source.message_id.is_none());
     assert!(payload == &posted[offset..offset + size]);
     let receipt = store.write(patch, payload, || false).unwrap();
-    assert_eq!(db.omitted_ranges(&source).await.unwrap(), []);
+    assert_eq!(db.committed_repairs(&source).await.unwrap().omitted, []);
     let refreshed = metadata.map(|mut meta| {
         let mut covered = Vec::new();
         assert!(repair::refresh_metadata(
@@ -5462,7 +5469,7 @@ async fn repair_duplicate(
         .await
         .unwrap()
     );
-    let ranges = db.omitted_ranges(&source).await.unwrap();
+    let ranges = db.committed_repairs(&source).await.unwrap().omitted;
     assert_eq!(ranges.len(), 1);
     assert_eq!(ranges[0].range, patch.source.range);
     assert_eq!(ranges[0].generation, source.generation());
@@ -5534,7 +5541,7 @@ async fn repair_duplicate(
                     None,
                     source,
                     true,
-                    &ranges,
+                    &omitted(&ranges),
                 )
                 .await;
                 if change == outage {
@@ -5641,7 +5648,7 @@ async fn check_header_retry(
             None,
             Some((key.nzb, generation)),
             true,
-            &[key],
+            &omitted(&[key]),
         )
         .await
     };
@@ -5890,4 +5897,287 @@ async fn a_repost_cannot_cover_conflicting_bytes_or_insufficient_parity() {
             );
         }
     }
+}
+
+/// A repair of an article that the NZB lists says nothing about the other articles of the
+/// file. The retry checks them all, also once PAR2 is off.
+#[tokio::test]
+async fn a_repaired_listed_article_never_publishes_a_changed_neighbour() {
+    use infinidysk_db::{Db, JobStatus, repair::Owner};
+    use infinidysk_nntp::{RepairKey, patch::Store};
+    use infinidysk_queue::{Queue, Submission, repair};
+
+    let mut bytes = data(100_000);
+    bytes[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
+    let blocks = bytes.chunks(4_000).map(<[u8]>::to_vec).collect();
+    let set = build_set(&[("clip.mkv", blocks)], 1, &[0, 1, 2, 3, 4]);
+    let listing = post("a", "clip.mkv", &bytes, 20_000);
+    let index = post("p", "set.par2", &set.index, 20_000);
+    let rows = post("r", "set.vol0+5.par2", &set.recovery.concat(), 20_000);
+    let mut xml = document_xml(&[
+        ("clip.mkv", &listing),
+        ("set.par2", &index),
+        ("set.vol0+5.par2", &rows),
+    ]);
+    for article in listing.iter().chain(&index).chain(&rows) {
+        let size = format!("bytes=\"{}\"", article.wire.len());
+        xml = xml.replacen("bytes=\"1\"", &size, 1);
+    }
+    let missing = &listing[2].message_id;
+    // Every other article of the file as a provider serves it, with one byte changed.
+    let serve = |change: Option<usize>| {
+        let mut now = bytes.clone();
+        if let Some(at) = change {
+            now[at] ^= 1;
+        }
+        let articles = post("a", "clip.mkv", &now, 20_000).into_iter();
+        let left = articles.filter(|a| a.message_id != *missing);
+        LoopbackServer::start(left.chain(index.clone()).chain(rows.clone()))
+    };
+    // The first article hides the file from PAR2. No sample reads the one after the gap.
+    for change in [None, Some(100), Some(60_143)] {
+        for (offsets, still_on) in [(false, true), (true, true), (false, false)] {
+            let case = format!("change {change:?}, offsets {offsets}, PAR2 {still_on}");
+            let server = serve(None).await.unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let url = format!("sqlite:{}", root.path().join("data.sqlite").display());
+            let db = Db::connect(&url).await.unwrap();
+            let store = Store::open(&root.path().join("store"), 1_000_000).unwrap();
+            let pool = client(&server);
+            let queue = Queue::new(db.clone(), Arc::clone(&pool));
+            queue.enable_par2();
+            queue.update_rules(|rules| rules.check_percent = 100);
+            let submission = Submission {
+                file_name: "input.nzb",
+                category: "tv",
+                priority: 0,
+                post_processing: 0,
+            };
+            let id = queue.enqueue(&submission, xml.as_bytes()).await.unwrap();
+            assert!(queue.process_next().await);
+            let now = infinidysk_db::now_ms();
+            let job = db.claim_par2(now).await.unwrap().unwrap();
+            let source = db.repair_source(Owner::Queue(id)).await.unwrap().unwrap();
+            let nzb = Arc::new(nzb::parse(xml.as_bytes()).unwrap());
+            let cancel = CancellationToken::new();
+            let (reader, remaining, _) = repair::discover(&pool, &nzb, limits(), &cancel)
+                .await
+                .unwrap();
+            let context = repair::Context {
+                source: Some((source.nzb(), source.generation())),
+                ..repair::Context::default()
+            };
+            let reader = Arc::new(reader);
+            let result = repair::execute(
+                &pool, nzb, reader, set.id, remaining, false, context, &cancel,
+            )
+            .await
+            .unwrap();
+            let [(patch, payload)] = &result.patches[..] else {
+                panic!("one article is missing")
+            };
+            assert_eq!(patch.source.message_id.as_ref(), Some(missing));
+            let receipt = store.write(patch, payload, || false).unwrap();
+            let patches = std::slice::from_ref(patch);
+            assert!(
+                db.publish_repair(receipt, &source, patches, None)
+                    .await
+                    .unwrap()
+            );
+            db.finish_par2(job.claim(), 3, "repaired", 0, 0, now, None, 0)
+                .await
+                .unwrap();
+
+            let server = serve(change).await.unwrap();
+            // Nothing is read again while the storage of the repair is out of reach.
+            let pool = client(&server);
+            pool.set_repairs(Box::new(|_| {
+                Some(Box::pin(async {
+                    Err(infinidysk_nntp::Error::RepairUnavailable)
+                }))
+            }));
+            let queue = Queue::new(db.clone(), pool);
+            assert!(queue.process_next().await);
+            assert!(db.history_entry(id).await.unwrap().is_none(), "{case}");
+            assert_eq!(server.body_commands(), 0, "{case}");
+            db.requeue_stuck(id, "due now").await.unwrap();
+
+            let pool = client(&server);
+            let patches = db.clone();
+            pool.set_repairs(Box::new(move |key| {
+                let RepairKey::Article(id) = key else {
+                    return None;
+                };
+                let (db, store, id) = (patches.clone(), store.clone(), id.to_owned());
+                Some(Box::pin(async move {
+                    let found = db.article_repairs(&id).await.unwrap();
+                    Ok(found.first().map(|patch| store.read(patch).unwrap()))
+                }))
+            }));
+            let queue = Queue::new(db.clone(), Arc::clone(&pool));
+            if still_on {
+                queue.enable_par2();
+            }
+            queue.update_rules(|rules| {
+                rules.check_percent = 5;
+                rules.verify_article_offsets = offsets;
+            });
+            assert!(queue.process_next().await);
+            let history = db.history_entry(id).await.unwrap().unwrap();
+            if change.is_some() {
+                assert_eq!(history.status, JobStatus::Failed, "{case}");
+                let message = history.fail_message.unwrap();
+                assert!(
+                    message.ends_with("the NZB lacks segments of this file"),
+                    "{case}: {message}"
+                );
+            } else {
+                assert_eq!(history.status, JobStatus::Completed, "{case}: {history:?}");
+                check_read(&db, pool, &bytes, 39_999).await;
+            }
+            db.close().await;
+        }
+    }
+}
+
+/// The repair names the file by its PAR2 ID and one listed article. Neither a short first
+/// article nor the lost index of its set may refuse an intact file.
+#[tokio::test]
+async fn a_repaired_listed_article_finds_its_file_without_a_prefix_or_an_index() {
+    use infinidysk_nntp::{Body, RepairKey};
+    use infinidysk_queue::import::{self, Imported, Rules};
+
+    let mut bytes = data(100_000);
+    bytes[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
+    let blocks = bytes.chunks(4_000).map(<[u8]>::to_vec).collect();
+    let set = build_set(&[("clip.mkv", blocks)], 1, &[0]);
+    // The other set describes a file of the same name, length and start, so of the same ID.
+    let mut later = bytes.clone();
+    later[90_000] ^= 1;
+    let blocks = later.chunks(4_000).map(<[u8]>::to_vec).collect();
+    let notes = vec![vec![7; 4_000]];
+    let other = build_set(&[("clip.mkv", blocks), ("notes.txt", notes)], 1, &[]);
+    assert_ne!(set.id, other.id);
+    let posted = post("a", "abc123", &bytes, 10_000);
+    // The description follows a recovery slice longer than an article.
+    let volume = [&set.recovery[0][..], &set.index].concat();
+    let volume = post("v", "one.vol0+1.par2", &volume, 3_000);
+    let index = post("p", "two.par2", &other.index, 20_000);
+    let nzb = document(&[
+        ("abc123", &posted),
+        ("two.par2", &index),
+        ("one.vol0+1.par2", &volume),
+    ]);
+    let missing = posted[4].message_id.clone();
+    let served = [&posted[..4], &posted[5..], &index, &volume].concat();
+    let server = LoopbackServer::start(served).await.unwrap();
+    let pool = client(&server);
+    let patch = Body {
+        data: bytes[40_000..50_000].to_vec().into(),
+        offset: 40_000,
+        file_size: 100_000,
+        announced: 10_000,
+        part: Some(5),
+        total: Some(10),
+    };
+    let id = missing.clone();
+    pool.set_repairs(Box::new(move |key| {
+        if !matches!(key, RepairKey::Article(wanted) if wanted == id) {
+            return None;
+        }
+        let patch = patch.clone();
+        Some(Box::pin(async { Ok(Some(patch)) }))
+    }));
+    let source = infinidysk_core::repair::Source {
+        set: set.id,
+        file: infinidysk_par2::read(&set.index).files[0].id,
+        range: infinidysk_core::ByteRange {
+            start: 40_000,
+            end: 50_000,
+        },
+        file_length: 100_000,
+        message_id: Some(missing.clone()),
+        part: Some(5),
+        total: Some(10),
+    };
+    let result = import::import(
+        &pool,
+        &nzb,
+        "input",
+        "tv",
+        &Rules::default(),
+        None,
+        Arc::default(),
+        None,
+        Some((infinidysk_core::BlobId::new(), 0)),
+        true,
+        &infinidysk_db::repair::Committed {
+            listed: [(missing, source)].into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let Ok(Imported::Files { outputs, .. }) = result else {
+        panic!("an intact repaired file should import: {:?}", result.err())
+    };
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].path, ["input.mkv"]);
+}
+
+/// Another file of the same NZB can be repaired while the import runs. The article it saved
+/// may have been served to this import, whose file was not checked in full.
+#[tokio::test]
+async fn a_repair_saved_during_the_import_sends_it_back() {
+    use infinidysk_core::{ByteRange, PatchId, repair::Patch};
+    use infinidysk_db::{Db, repair::Owner};
+    use infinidysk_queue::{Queue, Submission};
+
+    let mut bytes = data(100_000);
+    bytes[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
+    let articles = post("a", "clip.mkv", &bytes, 20_000);
+    let xml = document_xml(&[("clip.mkv", &articles)]);
+    let ids: Vec<_> = articles.iter().map(|a| a.message_id.clone()).collect();
+    let server = LoopbackServer::start(articles).await.unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", root.path().join("data.sqlite").display());
+    let db = Db::connect(&url).await.unwrap();
+    let queue = Queue::new(db.clone(), client(&server));
+    queue.enable_par2();
+    let submission = Submission {
+        file_name: "input.nzb",
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    let id = queue.enqueue(&submission, xml.as_bytes()).await.unwrap();
+    let source = db.repair_source(Owner::Queue(id)).await.unwrap().unwrap();
+    let patch = Patch {
+        id: PatchId::new(),
+        source: infinidysk_core::repair::Source {
+            set: [1; 16],
+            file: [2; 16],
+            range: ByteRange {
+                start: 40_000,
+                end: 60_000,
+            },
+            file_length: 100_000,
+            message_id: Some(ids[2].clone()),
+            part: Some(3),
+            total: Some(5),
+        },
+        sha256: [3; 32],
+    };
+    let (arrived, release) = server.hold_article(&ids[0]);
+    let (ran, ()) = tokio::join!(queue.process_next(), async {
+        arrived.await.unwrap();
+        assert!(db.publish_patches((), &source, &[patch]).await.unwrap());
+        release.send(()).unwrap();
+    });
+    assert!(ran);
+    assert!(db.history_entry(id).await.unwrap().is_none());
+    assert_eq!(
+        db.queue().await.unwrap()[0].last_error.as_deref(),
+        Some("PAR2 completed during the import.")
+    );
+    db.close().await;
 }

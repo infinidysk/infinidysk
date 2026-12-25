@@ -282,9 +282,16 @@ async fn plan_articles(
         None,
         false,
     );
-    let (outputs, _) = plan(&job, &nzb, 0, Instant::now(), &mut Timings::default(), &[])
-        .await
-        .unwrap();
+    let (outputs, _) = plan(
+        &job,
+        &nzb,
+        0,
+        Instant::now(),
+        &mut Timings::default(),
+        &Committed::default(),
+    )
+    .await
+    .unwrap();
     (server, job, nzb, outputs)
 }
 
@@ -506,9 +513,16 @@ async fn blocked_file_sharing_a_first_article_preserves_the_wanted_body() {
     let mut blocked = nzb.files[0].clone();
     blocked.subject = "a.nfo".into();
     nzb.files.push(blocked);
-    let (outputs, _) = plan(&job, &nzb, 0, Instant::now(), &mut Timings::default(), &[])
-        .await
-        .unwrap();
+    let (outputs, _) = plan(
+        &job,
+        &nzb,
+        0,
+        Instant::now(),
+        &mut Timings::default(),
+        &Committed::default(),
+    )
+    .await
+    .unwrap();
     let [output] = &outputs[..] else {
         panic!("only the wanted file is imported")
     };
@@ -1451,7 +1465,10 @@ async fn an_omitted_range_needs_one_posting_for_its_protected_file() {
         0,
         Instant::now(),
         &mut Timings::default(),
-        &[key],
+        &Committed {
+            omitted: vec![key],
+            ..Committed::default()
+        },
     )
     .await;
     assert!(
@@ -1571,7 +1588,15 @@ async fn a_par2_length_shows_that_a_sizeless_listing_lost_its_tail() {
         assert_eq!(outputs.len(), 1);
 
         nzb.files[0].segments.pop();
-        let planned = plan(&job, &nzb, 0, Instant::now(), &mut Timings::default(), &[]).await;
+        let planned = plan(
+            &job,
+            &nzb,
+            0,
+            Instant::now(),
+            &mut Timings::default(),
+            &Committed::default(),
+        )
+        .await;
         assert!(matches!(planned, Err(Error::Missing(_))));
     }
 }

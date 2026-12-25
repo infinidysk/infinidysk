@@ -17,6 +17,9 @@ use crate::nzb::Nzb;
 /// PAR2 postings from their already-fetched bytes.
 pub(super) struct Par2 {
     pub(super) files: Vec<(Option<infinidysk_par2::Id>, u64, infinidysk_par2::File)>,
+    /// Where each set's description of a file is in `files`, also when an unread volume
+    /// cleared the set there. Descriptions of one set that disagree are left out.
+    pub(super) by_id: HashMap<(Option<infinidysk_par2::Id>, infinidysk_par2::Id), usize>,
     pub(super) parity: Vec<bool>,
     /// Files whose interior bodies already contradict uniform placement.
     pub(super) nonuniform: HashSet<usize>,
@@ -25,11 +28,14 @@ pub(super) struct Par2 {
 }
 
 /// Files described by every PAR2 index file of the release, with their set's slice size;
-/// the smallest recovery volume stands in when no index file describes any.
+/// the smallest recovery volume stands in when no index file describes any. A volume is also
+/// read, past its recovery slices, while its set has not described a file of that set in
+/// `repaired`: the set may have lost its index.
 pub(super) async fn read_par2(
     job: &Job,
     nzb: &Nzb,
     firsts: &[Option<First>],
+    repaired: &HashSet<(infinidysk_par2::Id, infinidysk_par2::Id)>,
 ) -> Result<Par2, Error> {
     // PAR2 bodies are held whole.
     let par2 = |i: usize| {
@@ -55,18 +61,22 @@ pub(super) async fn read_par2(
     let mut parity = vec![false; nzb.files.len()];
     let mut split_hashes = HashMap::new();
     let mut nonuniform = HashSet::new();
-    let mut seen: HashMap<_, usize> = HashMap::new();
+    let mut by_id: HashMap<_, usize> = HashMap::new();
     let (mut articles, mut bytes) = (0, 0);
     let mut skipped = Vec::new();
     for i in candidates {
         let vol = nzb.files[i].name().to_ascii_lowercase().contains(".vol");
-        if vol && !files.is_empty() {
-            skipped.push(i);
-            continue;
-        }
         let Some((data, file_size)) = par2(i) else {
             continue;
         };
+        let wanted = repaired.iter().filter(|(set, file)| {
+            data.get(32..48) == Some(&set[..]) && !by_id.contains_key(&(Some(*set), *file))
+        });
+        let wanted: Vec<_> = wanted.map(|(_, file)| *file).collect();
+        if vol && !files.is_empty() && wanted.is_empty() {
+            skipped.push(i);
+            continue;
+        }
         let max_size = file_size.max(nzb.files[i].bytes());
         let mut reader = infinidysk_par2::Reader::default();
         let limit = PAR2_MAX_BYTES.min(PAR2_TOTAL_BYTES - bytes);
@@ -87,7 +97,15 @@ pub(super) async fn read_par2(
             .skip(1)
             .take(PAR2_MAX_ARTICLES - 1)
         {
-            if reader.reached_recovery()
+            let described = || {
+                let index = reader.index();
+                let whole = |id| {
+                    let mut files = index.files.iter();
+                    files.any(|f| f.id == id && !f.slices.is_empty())
+                };
+                index.slice_size != 0 && wanted.iter().all(|&id| whole(id))
+            };
+            if (reader.reached_recovery() && (wanted.is_empty() || described()))
                 || reader.buffered() >= PAR2_MAX_BYTES
                 || articles >= PAR2_TOTAL_ARTICLES
             {
@@ -124,7 +142,7 @@ pub(super) async fn read_par2(
         let index = reader.index();
         for f in index.files {
             let key = (index.set_id, f.id);
-            if let Some(&at) = seen.get(&key) {
+            if let Some(&at) = by_id.get(&key) {
                 let previous = &mut files[at];
                 // A copy without the IFSC or Main packet lacks slices or their size;
                 // it does not disagree. The file ID binds the FileDesc name, so names
@@ -143,11 +161,12 @@ pub(super) async fn read_par2(
                     previous.0 = None;
                 }
             } else {
-                seen.insert(key, files.len());
+                by_id.insert(key, files.len());
                 files.push((index.set_id, index.slice_size, f));
             }
         }
     }
+    by_id.retain(|_, at| files[*at].0.is_some());
     // A skipped recovery volume of a set no index described may describe a matching
     // file too; its already buffered header shows the set without a download.
     let known: Vec<_> = files.iter().filter_map(|f| f.0).collect();
@@ -176,6 +195,7 @@ pub(super) async fn read_par2(
     }
     Ok(Par2 {
         files,
+        by_id,
         parity,
         nonuniform,
         split_hashes,

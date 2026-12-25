@@ -135,12 +135,12 @@ impl Progress {
         self.held.active_providers()
     }
 
-    pub(super) fn request(&self) {
+    pub(crate) fn request(&self) {
         let issued = self.issued.fetch_add(1, Ordering::Relaxed) + 1;
         self.expected.fetch_max(issued, Ordering::Relaxed);
     }
 
-    pub(super) fn answer(&self) {
+    pub(crate) fn answer(&self) {
         self.answered.fetch_add(1, Ordering::Relaxed);
     }
 
