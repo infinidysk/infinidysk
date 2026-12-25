@@ -4881,8 +4881,7 @@ async fn run_loop(mut state: WorkerRun) {
             return;
         }
         if link.write_broken.load(Ordering::Relaxed) {
-            // Only the failed command remains. Drop it before the queued requests.
-            if pipeline.in_flight.len() == 1 {
+            if pipeline.in_flight.is_empty() {
                 return;
             }
             continue;
@@ -5043,9 +5042,14 @@ impl Pipeline {
                         reason = %error,
                         "provider pipeline write failed"
                     );
-                    // Keep the failed tail and rx alive until earlier replies finish.
-                    // Closing rx now would also hide this worker from abort and release.
+                    // Keep rx alive until earlier replies finish. Closing it now would
+                    // also hide this worker from abort and release.
                     conn.link().write_broken.store(true, Ordering::Relaxed);
+                    // The failed command is the tail, in front of the unsent requests.
+                    let tail = [self.parked.take(), self.in_flight.pop_back()];
+                    for request in tail.into_iter().flatten() {
+                        self.unsent.push_front(request);
+                    }
                     self.changed.notify_waiters();
                     break;
                 }
@@ -5068,7 +5072,20 @@ impl Pipeline {
             };
             self.enqueue(conn, request, true);
         }
+        if conn.link().write_broken.load(Ordering::Relaxed) {
+            self.release_unsent(cx);
+        }
         conn.link().set_backlog(self.backlog(conn.consumed()));
+    }
+
+    /// Nothing more can be sent here, so what was not sent is tried elsewhere now and
+    /// not after the replies to come. A diagnostic must report its end in order, when
+    /// the connection closes.
+    fn release_unsent(&mut self, cx: &mut Context<'_>) {
+        while let Poll::Ready(Some(request)) = self.rx.poll_recv(cx) {
+            self.unsent.push_back(request);
+        }
+        self.unsent.retain(|request| request.diag.is_some());
     }
 
     /// When a fetch a reader waits for could be answered here: after the replies to
@@ -5952,6 +5969,120 @@ mod tests {
         released(&pool, &[&ahead_tag, &left_tag]).await;
         pool.abort();
         server.await.unwrap();
+    }
+
+    /// What was not sent is tried elsewhere at once, not after the replies to come.
+    #[tokio::test]
+    async fn a_connection_that_cannot_write_lets_go_of_unsent_requests() {
+        let corpus = infinidysk_testkit::Corpus::generate(1025, 3, 64 * 1024);
+        let server = infinidysk_testkit::LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let pool = Arc::new(plain_pool(server.addr().port(), 2));
+        let fetch = |index: usize| {
+            let (pool, id) = (Arc::clone(&pool), corpus.articles[index].message_id.clone());
+            let tag = Tag {
+                workload: Workload::Stream,
+                demand: Some(Demand::blocking()),
+                ..Tag::UNTRACKED
+            };
+            tokio::spawn(async move { pool.fetch(Command::Body, &id, &tag).await })
+        };
+        // Both connections are in the middle of a reply.
+        let mut heads = Vec::new();
+        for (index, article) in corpus.articles.iter().enumerate().take(2) {
+            let (seen, release) = server.hold_trailer(&article.message_id);
+            heads.push((fetch(index), release));
+            seen.await.unwrap();
+        }
+        let links: Vec<_> = {
+            let state = pool.lock();
+            state.workers.iter().map(|w| Arc::clone(&w.link)).collect()
+        };
+        assert_eq!(links.len(), 2);
+        for link in &links {
+            link.fail_followers.store(true, Ordering::Relaxed);
+        }
+        let next = fetch(2);
+        let within = Duration::from_secs(2);
+        tokio::time::timeout(within, async {
+            while !links.iter().all(|l| l.write_broken.load(Ordering::Relaxed)) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the request moves on to the other connection");
+        // The first connection to finish its reply makes room for a new one.
+        let (slow, last) = heads.pop().unwrap();
+        let (head, release) = heads.pop().unwrap();
+        release.send(()).unwrap();
+        for (fetch, index) in [(head, 0), (next, 2)] {
+            let reply = tokio::time::timeout(within, fetch).await;
+            let body = reply.expect("in time").unwrap().ok().unwrap().unwrap();
+            assert_eq!(body.data[..], corpus.data[index * 64 * 1024..][..64 * 1024]);
+        }
+        assert!(!slow.is_finished());
+        last.send(()).unwrap();
+        assert!(slow.await.unwrap().is_ok(), "its reply still arrived");
+        assert_eq!(server.body_commands(), 3, "nothing was sent twice");
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_keeps_only_sent_requests_and_diagnostics() {
+        let server = infinidysk_testkit::LoopbackServer::start(Vec::new())
+            .await
+            .unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        conn.link().fail_followers.store(true, Ordering::Relaxed);
+        let unsent = [(); 6].map(|()| Demand::read_ahead());
+        let (mut pipeline, mut callers) = reading(Some(1), unsent.into());
+        let (tx, rx) = mpsc::channel(1);
+        pipeline.rx = rx;
+        let mut take = || pipeline.unsent.pop_front().unwrap();
+        let (sent, failed, parked, received) = (take(), take(), take(), take());
+        conn.send_body(&failed.message_id).unwrap();
+        pipeline.in_flight.extend([sent, failed]);
+        pipeline.parked = Some(parked);
+        assert!(tx.try_send(received).is_ok());
+        // Left in `unsent`: an ordinary request and a diagnostic.
+        let (done, mut completions) = mpsc::unbounded_channel();
+        pipeline.unsent[1].diag = Some(Box::new(Diag::new(
+            0,
+            0,
+            0,
+            Arc::default(),
+            false,
+            done,
+            CancellationToken::new(),
+            Arc::from([]),
+            Arc::default(),
+            Arc::default(),
+        )));
+        poll_fn(|cx| {
+            pipeline.drive(&mut conn, cx);
+            Poll::Ready(())
+        })
+        .await;
+        let let_go: Vec<_> = callers
+            .iter_mut()
+            .map(|c| matches!(c.try_recv(), Err(oneshot::error::TryRecvError::Closed)))
+            .collect();
+        assert_eq!(let_go, [false, true, true, true, true, false]);
+        assert_eq!(pipeline.in_flight.len(), 1);
+        assert!(completions.try_recv().is_err());
+        drop(pipeline);
+        assert!(
+            completions.try_recv().is_ok(),
+            "it ends with the connection"
+        );
     }
 
     #[tokio::test]

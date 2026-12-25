@@ -206,6 +206,9 @@ pub(crate) struct Link {
     phase: AtomicU8,
     /// Still draining earlier replies, but no longer eligible for dispatch.
     pub(crate) write_broken: AtomicBool,
+    /// Commands sent behind other replies fail while those still arrive.
+    #[cfg(test)]
+    pub(crate) fail_followers: AtomicBool,
     /// Nanoseconds until the replies it was asked for have arrived, as its worker last
     /// estimated. `0` when it owes none or has not counted its last fetch yet.
     backlog: AtomicU64,
@@ -266,6 +269,8 @@ impl Link {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             phase: AtomicU8::new(Phase::Idle as u8),
             write_broken: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_followers: AtomicBool::new(false),
             backlog: AtomicU64::new(0),
             since: AtomicU64::new(now_ns()),
             last_byte: AtomicU64::new(0),
@@ -1106,6 +1111,10 @@ impl Connection {
                 }
             }
             if self.stream.writing_follower() {
+                #[cfg(test)]
+                if self.link().fail_followers.load(Ordering::Relaxed) {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
                 self.stream.flush_tx().await?;
             }
             Ok(())
