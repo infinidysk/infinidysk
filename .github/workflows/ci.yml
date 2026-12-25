@@ -319,8 +319,7 @@ jobs:
       - run: npm ci && npm run build && npm test && npm run i18n
         working-directory: ui
 
-  # Browser tests of the admin UI against the real server. Not in `ci-gate` yet: the job joins
-  # it after 20 green runs in a row on main.
+  # Browser tests of the admin UI against the real server.
   e2e:
     needs: changes
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.ui == 'true'
@@ -560,7 +559,7 @@ jobs:
   ci-gate:
     name: CI gate
     if: always()
-    needs: [changes, fmt, clippy, tokio-console, test-linux, test-linux-arm64, macos-check, test-macos, loom, deny, ui, helm, scripts, release-check, docker, fuzz-build]
+    needs: [changes, fmt, clippy, tokio-console, test-linux, test-linux-arm64, macos-check, test-macos, loom, deny, ui, e2e, helm, scripts, release-check, docker, fuzz-build]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
