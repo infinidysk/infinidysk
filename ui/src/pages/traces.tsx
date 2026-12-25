@@ -659,16 +659,21 @@ function Attribution({ summary }: { summary: Summary }) {
 
 type Sample = Extract<TraceEvent, { type: "sample" }>;
 
-/** Keep both the low point and the peak of each interval, even on a phone. */
+// Samples depend on reader polls and stalls. Allow a second of drift between
+// regular polls without showing a gap.
+const SAMPLE_GAP_NS = 2e9;
+
+/** Keep the low point, the peak and any sampling gap of each interval, even on a phone. */
 function samplePlot(samples: Sample[]) {
-  // Samples depend on reader polls and stalls. Allow a second of drift between
-  // regular polls without showing a gap. Keep longer unsampled intervals blank.
   const start = samples[0]!.at_ns;
   const last = samples.at(-1)!;
-  const width = Math.max(2e9, Math.ceil((last.at_ns - start + 1) / 96));
+  const width = Math.max(SAMPLE_GAP_NS, Math.ceil((last.at_ns - start + 1) / 96));
   const bucket = (x: Sample) => Math.floor((x.at_ns - start) / width);
   const count = bucket(last) + 1;
   const bars = Array<{ ready: number; total: number } | null>(count).fill(null);
+  // On a long read an interval can hold both samples and a gap, so its bar cannot show the gap.
+  const unsampled = Array<boolean>(count).fill(false);
+  const gaps = { count: 0, longest: 0, at: 0 };
   let low = 0;
   let peak = 0;
   samples.forEach((x, i) => {
@@ -679,14 +684,24 @@ function samplePlot(samples: Sample[]) {
     bar.total = Math.max(bar.total, total);
     if (x.ready < samples[low]!.ready) low = i;
     peak = Math.max(peak, total);
+    const before = samples[i - 1];
+    const gap = before ? x.at_ns - before.at_ns : 0;
+    if (before && gap > SAMPLE_GAP_NS) {
+      unsampled.fill(true, bucket(before), Math.ceil((x.at_ns - start) / width));
+      gaps.count += 1;
+      if (gap > gaps.longest) {
+        gaps.longest = gap;
+        gaps.at = before.at_ns;
+      }
+    }
   });
-  return { bars, low, peak, bucket };
+  return { bars, unsampled, gaps, low, peak, bucket };
 }
 
 /** The overview shows the range. The scrubber steps through individual samples. */
 function Samples({ samples }: { samples: Sample[] }) {
   const { t } = useTranslation();
-  const { bars, low, peak, bucket } = useMemo(() => samplePlot(samples), [samples]);
+  const { bars, unsampled, gaps, low, peak, bucket } = useMemo(() => samplePlot(samples), [samples]);
   const min = samples[low]!;
   const [selected, setSelected] = useState(min.at_ns);
   const [sliding, setSliding] = useState(false);
@@ -711,21 +726,35 @@ function Samples({ samples }: { samples: Sample[] }) {
       <p className="text-muted-foreground mb-3 text-xs">
         {t("traces.samples.range", { ready: min.ready, at: nanos(min.at_ns), peak, count: min.permits_free, budget: bytes(min.budget_free) })}
       </p>
-      <div aria-hidden data-testid="sample-plot" className="bg-card flex h-16 gap-px rounded-lg border p-1">
-        {bars.map((bar, i) => bar ? (
-          <div key={i} className="relative flex-1">
-            {bar.total > 0 && (
-              <div className="bg-primary/30 border-primary absolute inset-x-0 bottom-0 border-t-2" style={{ height: `${(bar.total / peak) * 100}%` }} />
-            )}
-            {bar.ready === 0 ? (
-              <div className="bg-destructive absolute inset-x-0 -bottom-1 h-0.5" />
-            ) : (
-              <div className="bg-primary absolute inset-x-0 bottom-0" style={{ height: `${(bar.ready / peak) * 100}%` }} />
-            )}
-            {i === bucket(x) && <div className="bg-foreground absolute inset-x-0 -top-1 h-0.5" />}
+      <div aria-hidden className="bg-card rounded-lg border p-1">
+        <div data-testid="sample-plot" className="flex h-13.5 gap-px">
+          {bars.map((bar, i) => bar ? (
+            <div key={i} className="relative flex-1">
+              {bar.total > 0 && (
+                <div className="bg-primary/30 border-primary absolute inset-x-0 bottom-0 border-t-2" style={{ height: `${(bar.total / peak) * 100}%` }} />
+              )}
+              {bar.ready === 0 ? (
+                <div className="bg-destructive absolute inset-x-0 -bottom-1 h-0.5" />
+              ) : (
+                <div className="bg-primary absolute inset-x-0 bottom-0" style={{ height: `${(bar.ready / peak) * 100}%` }} />
+              )}
+              {i === bucket(x) && <div className="bg-foreground absolute inset-x-0 -top-1 h-0.5" />}
+            </div>
+          ) : <div key={i} className="flex-1" />)}
+        </div>
+        {gaps.count > 0 && (
+          <div data-testid="sample-gaps" className="mt-1.5 flex h-0.5 gap-px">
+            {unsampled.map((gap, i) => (
+              <div key={i} className="flex-1">{gap && <div className="bg-muted-foreground h-full" />}</div>
+            ))}
           </div>
-        ) : <div key={i} className="flex-1" />)}
+        )}
       </div>
+      {gaps.count > 0 && (
+        <p className="text-muted-foreground mt-2 text-xs">
+          {t("traces.samples.gaps", { count: gaps.count, longest: nanos(gaps.longest), at: nanos(gaps.at) })}
+        </p>
+      )}
       {samples.length > 1 && (
         <div className="mt-2 flex items-center gap-4">
           <IconButton

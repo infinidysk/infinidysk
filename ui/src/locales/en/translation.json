@@ -3593,6 +3593,8 @@
     },
     "samples": {
       "bar": "{{at}}: {{ready, number}} ready, {{in_flight, number}} downloading of a {{window, number}}-segment window, {{idle, number}} of {{connections, number}} connections idle, {{permits, number}} permits free, {{budget}} budget free",
+      "gaps_one": "Gray marks show intervals with missing samples: {{count, number}} gap over 2 s, longest {{longest}} after {{at}}. A gap proves neither a stall nor zero ready segments.",
+      "gaps_other": "Gray marks show intervals with missing samples: {{count, number}} gaps over 2 s, longest {{longest}} after {{at}}. A gap proves neither a stall nor zero ready segments.",
       "next": "Next sample",
       "previous": "Previous sample",
       "range_one": "Each interval shows the fewest segments ready (solid) and the most ready and downloading combined (faint). Peak total: {{peak, number}}. Fewest ready: {{ready, number}} at {{at}}, with {{count, number}} permit and {{budget}} budget free.",
