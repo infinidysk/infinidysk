@@ -3,7 +3,7 @@ use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
-use std::task::Poll;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use infinidysk_core::trace::{Outcome, Probe, Reason, SlotTracker, Step};
@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::article::{Body, Expect};
 use crate::breaker::{Attempt, Breaker, Outcome as BreakerOutcome};
 use crate::client::{BodySink, HedgeHint};
-use crate::connection::{ConnectionStats, Link, Phase, Timing, validate_message_id};
+use crate::connection::{ConnectionStats, Link, Phase, validate_message_id};
 use crate::downloads::{self, Demand, Downloads, Lane, Permit};
 use crate::io_runtime::{IoRuntime, ShardContext, ShardLease};
 use crate::sim::Instant;
@@ -612,6 +612,24 @@ impl State {
         self.workers.iter().filter(|w| !w.tx.is_closed()).count()
     }
 
+    /// Failed writers still hold slots until their earlier replies drain.
+    fn writable(&self) -> impl Iterator<Item = &Worker> {
+        self.workers.iter().filter(|w| w.is_writable())
+    }
+
+    /// Workers available for dispatch and how many of those are idle.
+    fn writable_counts(&self) -> (usize, usize) {
+        let mut live = 0;
+        let mut idle = 0;
+        for worker in self.writable() {
+            live += 1;
+            if worker.load.load(Ordering::Relaxed) == 0 {
+                idle += 1;
+            }
+        }
+        (live, idle)
+    }
+
     /// Sockets that hold a slot and finished their handshake, closing ones included.
     const fn open_sockets(&self) -> usize {
         self.slots - self.connecting
@@ -699,6 +717,10 @@ fn attribution_owner(placement: &Attribution) -> Owner {
 }
 
 impl Worker {
+    fn is_writable(&self) -> bool {
+        !self.tx.is_closed() && !self.link.write_broken.load(Ordering::Relaxed)
+    }
+
     /// Lends it to a lease, or with `None` gives it back to production.
     fn place(&mut self, lease: u64, placement: Attribution) {
         self.lease = lease;
@@ -1020,6 +1042,25 @@ pub struct Completion {
 }
 
 impl Request {
+    /// A reader waits for it now.
+    fn is_awaited(&self) -> bool {
+        self.diag.is_none()
+            && self.tag.workload == Workload::Stream
+            && self.tag.demand.as_ref().is_none_or(Demand::is_blocking)
+    }
+
+    /// Expected size of its reply. Best effort: a posted size can be wrong or missing.
+    fn reply_size(&self) -> u64 {
+        const USUAL: u32 = 750_000;
+        match self.command {
+            Command::Stat => 0,
+            Command::Body => {
+                let size = self.tag.probe.as_ref().map_or(0, |probe| probe.size);
+                u64::from(if size == 0 { USUAL } else { size })
+            }
+        }
+    }
+
     /// The caller stopped waiting: the reply is drained, or skipped if not yet sent.
     fn left(&self) -> bool {
         match &self.diag {
@@ -1766,16 +1807,7 @@ impl Pool {
         }
         let limit = self.limit(&state);
         let room = limit.saturating_sub(state.total_occupied());
-        let mut live = 0;
-        let mut idle = 0;
-        for worker in &state.workers {
-            if !worker.tx.is_closed() {
-                live += 1;
-                if worker.load.load(Ordering::Relaxed) == 0 {
-                    idle += 1;
-                }
-            }
-        }
+        let (live, idle) = state.writable_counts();
         drop(state);
         let hold_headroom = State::hold_background_headroom(limit, idle, room);
         let usable_live = if hold_headroom { live - idle } else { live };
@@ -1818,7 +1850,7 @@ impl Pool {
     /// Whether requests skip this provider: new connects wait and none is open.
     pub(crate) fn blocked(&self) -> bool {
         let state = self.lock();
-        !state.may_dial(Instant::now()) && state.live() == 0
+        !state.may_dial(Instant::now()) && state.writable().next().is_none()
     }
 
     /// Tries a login now, as the next probe of a paused provider would, and ends the
@@ -1842,17 +1874,20 @@ impl Pool {
                     return Err("The provider settings changed; try again.".into());
                 }
                 state.workers.retain(|w| !w.tx.is_closed());
-                if !state.workers.is_empty() {
+                if state.writable().next().is_some() {
                     return Ok(());
                 }
                 let now = Instant::now();
                 let recovery = state.recovery(now).copied();
                 let probing = state.pause.as_ref().is_some_and(|p| p.probing.is_some())
                     || recovery.is_some_and(|r| r.probing.is_some());
-                let local_busy =
-                    probing || state.retrying > 0 || state.slots >= self.config.max_connections;
-                if joined && !local_busy {
-                    // The probe this joined ended without opening a connection.
+                let full = state.slots >= self.config.max_connections;
+                // Join an ordinary login when full. Keep waiting for it even
+                // if an unrelated draining socket frees a slot first.
+                let joining =
+                    probing || state.retrying > 0 || (state.connecting > 0 && (full || joined));
+                if joined && !joining {
+                    // The login this joined ended without opening a connection.
                     return Err(state.connect_error.clone().unwrap_or_else(|| {
                         if recovery.is_some_and(|r| r.refused) {
                             "The provider is still releasing a closed connection; try again shortly."
@@ -1862,10 +1897,10 @@ impl Pool {
                         }
                     }));
                 }
-                if local_busy {
+                if joining {
                     joined = true;
                     Action::Wait
-                } else if state.dial_hold {
+                } else if full || state.dial_hold {
                     Action::Wait
                 } else if let Some(wait_until) = recovery
                     .filter(|r| r.refused && now < r.next_at)
@@ -2027,7 +2062,7 @@ impl Pool {
             return false;
         }
         let idle = state.workers.iter().any(|w| {
-            !w.tx.is_closed() && avoid != Some(w.link.id) && w.load.load(Ordering::Relaxed) == 0
+            w.is_writable() && avoid != Some(w.link.id) && w.load.load(Ordering::Relaxed) == 0
         });
         let spare = !idle && {
             let open = state.slots;
@@ -2074,7 +2109,7 @@ impl Pool {
             return None;
         }
         let mut idle = state.workers.iter().filter(|w| {
-            w.link.id != avoided && !w.tx.is_closed() && w.load.load(Ordering::Relaxed) == 0
+            w.link.id != avoided && w.is_writable() && w.load.load(Ordering::Relaxed) == 0
         });
         let worker = idle.next()?;
         // Leave one idle worker for a head, including one arriving just after us.
@@ -2641,8 +2676,7 @@ impl Pool {
                 let dial = state.may_dial(Instant::now());
                 let spare = state.total_occupied() < limit && held.is_none() && dial;
                 let idle = state
-                    .workers
-                    .iter()
+                    .writable()
                     .any(|w| w.load.load(Ordering::Relaxed) == 0 && fresh.avoid != Some(w.link.id));
                 if idle || spare {
                     return Ok(());
@@ -2650,7 +2684,8 @@ impl Pool {
                 if deadline.is_some_and(|d| now >= d) {
                     return Err(Failure::Request(Error::Unavailable));
                 }
-                if !dial && state.workers.is_empty() {
+                let n = state.writable().count();
+                if !dial && n == 0 {
                     return Err(Failure::Paused(Error::Unavailable));
                 }
                 if open == 0
@@ -2664,7 +2699,6 @@ impl Pool {
                         Failure::Connect(Error::Unavailable)
                     });
                 }
-                let n = state.workers.len();
                 let has_fallback = state
                     .workers
                     .iter()
@@ -2801,21 +2835,18 @@ impl Pool {
                 let held = state.held(open);
                 let now_std = Instant::now();
                 let dial = state.may_dial(now_std);
-                let idle_count = state
-                    .workers
-                    .iter()
-                    .filter(|worker| worker.load.load(Ordering::Relaxed) == 0)
-                    .count();
+                let (writable, idle_count) = state.writable_counts();
                 let hold_headroom =
                     !stream && State::hold_background_headroom(limit, idle_count, room);
                 let spare = room > 0 && !hold_headroom && held.is_none() && dial;
-                let live = !state.workers.is_empty();
+                let live = writable > 0;
+                // Tie breaking uses indices into the full worker list.
                 let n = state.workers.len();
                 let usable_live = if is_fresh {
                     state
                         .workers
                         .iter()
-                        .any(|w| fresh_fallback_candidate(w, n, avoid_connection, stall_age))
+                        .any(|w| fresh_fallback_candidate(w, writable, avoid_connection, stall_age))
                 } else {
                     live
                 };
@@ -2823,10 +2854,9 @@ impl Pool {
                 // avoids it leaves it to ordinary requests.
                 let reserve_for_fresh = !is_fresh
                     && idle_count == 1
-                    && state.workers.len() > 1
+                    && writable > 1
                     && state
-                        .workers
-                        .iter()
+                        .writable()
                         .find(|w| w.load.load(Ordering::Relaxed) == 0)
                         .is_some_and(|idle| {
                             state
@@ -2844,6 +2874,7 @@ impl Pool {
                     .workers
                     .iter()
                     .enumerate()
+                    .filter(|(_, worker)| worker.is_writable())
                     .filter(|(_, worker)| !hold_headroom || worker.load.load(Ordering::Relaxed) > 0)
                     .min_by_key(|&(i, w)| {
                         let load = w.load.load(Ordering::Relaxed);
@@ -2886,7 +2917,12 @@ impl Pool {
                             || (!is_fresh && (impatient || (!spare && state.connecting == 0)))
                             || (is_fresh
                                 && fallback_armed
-                                && fresh_fallback_candidate(w, n, avoid_connection, stall_age)
+                                && fresh_fallback_candidate(
+                                    w,
+                                    writable,
+                                    avoid_connection,
+                                    stall_age,
+                                )
                                 && (impatient || !spare)) =>
                     {
                         let ahead = w.load.load(Ordering::Relaxed);
@@ -3137,9 +3173,9 @@ impl Pool {
     fn has_fresh_fallback(&self, avoid: Option<u32>, stall_age: Duration) -> bool {
         let mut state = self.lock();
         state.workers.retain(|w| !w.tx.is_closed());
-        let n = state.workers.len();
+        let n = state.writable().count();
         state.workers.iter().any(|w| {
-            (w.load.load(Ordering::Relaxed) == 0 && avoid != Some(w.link.id))
+            (w.is_writable() && w.load.load(Ordering::Relaxed) == 0 && avoid != Some(w.link.id))
                 || fresh_fallback_candidate(w, n, avoid, stall_age)
         })
     }
@@ -3897,7 +3933,7 @@ impl Member {
     }
 
     pub(crate) fn is_closed(&self) -> bool {
-        self.tx.is_closed()
+        self.tx.is_closed() || self.link.write_broken.load(Ordering::Relaxed)
     }
 }
 
@@ -4264,9 +4300,7 @@ impl Slot {
     fn retire(&self, rx: &mut mpsc::Receiver<Request>, floor: usize) -> bool {
         let state = self.lock();
         // A diagnostic's worker waits for its owner, however long it is idle.
-        if state.lent.iter().any(|w| w.link.id == self.id)
-            || state.workers.iter().filter(|w| !w.tx.is_closed()).count() <= floor
-        {
+        if state.lent.iter().any(|w| w.link.id == self.id) || state.writable().count() <= floor {
             return false;
         }
         // Remove it from dispatch under the same lock that protects the warm floor.
@@ -4328,14 +4362,15 @@ impl Drop for Retrying<'_> {
 /// when the caller did not identify which socket it is racing.
 fn fresh_fallback_candidate(
     worker: &Worker,
-    workers_len: usize,
+    writable_count: usize,
     avoid: Option<u32>,
     stall_age: Duration,
 ) -> bool {
-    avoid != Some(worker.link.id)
+    worker.is_writable()
+        && avoid != Some(worker.link.id)
         && !worker.link.is_suspected_stalled(stall_age)
         && !owes_diagnostic(worker)
-        && (avoid.is_some() || workers_len > 1)
+        && (avoid.is_some() || writable_count > 1)
 }
 
 /// Whether a production worker still owes replies to a diagnostic lease: a request
@@ -4421,15 +4456,11 @@ async fn settle(
 /// lease finish tearing down before `Slot::drop` frees occupancy and sends `Goodbye::Lost`.
 struct WorkerRun {
     conn: Connection,
-    rx: mpsc::Receiver<Request>,
     config: PoolConfig,
     usage: Option<Arc<Usage>>,
-    host: String,
-    owner: Owner,
+    pipeline: Pipeline,
     placed: watch::Receiver<Attribution>,
     detached: bool,
-    in_flight: VecDeque<Request>,
-    parked: Option<Request>,
     placing: bool,
     handover_deadline: Option<tokio::time::Instant>,
     shard: Option<ShardContext>,
@@ -4463,17 +4494,24 @@ async fn run(
 ) {
     let in_flight = VecDeque::with_capacity(config.pipeline_depth);
     run_loop(WorkerRun {
-        slot,
         conn,
-        rx,
         config,
         usage,
-        host,
-        owner,
+        pipeline: Pipeline {
+            rx,
+            in_flight,
+            unsent: VecDeque::new(),
+            parked: None,
+            owner,
+            depth: config.pipeline_depth,
+            host,
+            changed: Arc::clone(&slot.changed),
+            reading: Reading::default(),
+            pace: Pace::default(),
+        },
+        slot,
         placed,
         detached,
-        in_flight,
-        parked: None,
         placing: true,
         handover_deadline: None,
         shard,
@@ -4541,19 +4579,23 @@ fn try_migrate(
 
 async fn run_loop(mut state: WorkerRun) {
     loop {
-        if state.in_flight.is_empty() {
-            let request = if let Some(request) = state.parked.take() {
+        // Nothing was sent ahead of the next reply: its status wait is a full latency.
+        let mut idle_wire = false;
+        let pipeline = &mut state.pipeline;
+        if pipeline.in_flight.is_empty() {
+            idle_wire = true;
+            let request = if let Some(request) = pipeline.next_waiting() {
                 request
             } else {
-                settle(&mut state.conn, &mut state.owner, &mut state.placed).await;
-                if state.owner.is_none() {
+                settle(&mut state.conn, &mut pipeline.owner, &mut state.placed).await;
+                if pipeline.owner.is_none() {
                     state.handover_deadline = None;
                 }
                 state.conn.link().set(Phase::Idle);
                 let mut received = None;
                 let idle = tokio::select! {
                     biased;
-                    request = state.rx.recv() => {
+                    request = pipeline.rx.recv() => {
                         received = request;
                         Idle::Received
                     }
@@ -4569,7 +4611,7 @@ async fn run_loop(mut state: WorkerRun) {
                     Idle::Received => {
                         let Some(request) = received else {
                             state.slot.closing();
-                            settle(&mut state.conn, &mut state.owner, &mut state.placed).await;
+                            settle(&mut state.conn, &mut pipeline.owner, &mut state.placed).await;
                             let quit = state.conn.quit_verified().await;
                             drop(state.shard);
                             state.slot.goodbye(quit);
@@ -4578,11 +4620,12 @@ async fn run_loop(mut state: WorkerRun) {
                         request
                     }
                     Idle::HungUp => {
-                        drop(state.rx);
+                        let host = std::mem::take(&mut pipeline.host);
+                        drop(state.pipeline);
                         state.slot.changed.notify_waiters();
                         let reason = state.conn.hang_up_reason().await;
                         tracing::debug!(
-                            host = state.host.as_str(),
+                            host = host.as_str(),
                             %reason,
                             "provider closed an idle connection"
                         );
@@ -4594,11 +4637,12 @@ async fn run_loop(mut state: WorkerRun) {
                         } else {
                             state.config.min_connections
                         };
-                        if state.slot.retire(&mut state.rx, floor) {
-                            // Closed before QUIT, so no request is sent to this connection.
-                            drop(state.rx);
+                        if state.slot.retire(&mut pipeline.rx, floor) {
+                            // A request racing retirement can retry before QUIT.
+                            let mut owner = pipeline.owner;
+                            drop(state.pipeline);
                             state.slot.closing();
-                            settle(&mut state.conn, &mut state.owner, &mut state.placed).await;
+                            settle(&mut state.conn, &mut owner, &mut state.placed).await;
                             let quit = state.conn.quit_verified().await;
                             drop(state.shard);
                             state.slot.goodbye(quit);
@@ -4618,7 +4662,10 @@ async fn run_loop(mut state: WorkerRun) {
                 }
             };
             let next = request.owner();
-            if next != state.owner {
+            if next != pipeline.owner {
+                if request.left() {
+                    continue;
+                }
                 // Nothing is in flight: the switch falls between two owners' replies.
                 state
                     .conn
@@ -4627,29 +4674,21 @@ async fn run_loop(mut state: WorkerRun) {
                         next.is_some_and(|(_, uncapped)| uncapped),
                     )
                     .await;
-                state.owner = next;
+                pipeline.owner = next;
                 state.handover_deadline = None;
             }
-            enqueue(&mut state.conn, &mut state.in_flight, request);
-        }
-        while state.in_flight.len() < state.config.pipeline_depth && state.parked.is_none() {
-            match state.rx.try_recv() {
-                Ok(request) if request.owner() == state.owner || request.left() => {
-                    enqueue(&mut state.conn, &mut state.in_flight, request);
-                }
-                Ok(request) => state.parked = Some(request),
-                Err(_) => break,
-            }
+            pipeline.enqueue(&mut state.conn, request, false);
         }
         if let Err(error) = state.conn.flush().await {
-            let head = state.in_flight.pop_front();
-            dropped(&state.host, &error, state.in_flight.len() + state.rx.len());
+            pipeline.rx.close();
+            let head = pipeline.in_flight.pop_front();
+            dropped(&pipeline.host, &error, pipeline.queued());
             if let Some(request) = head {
                 request.answer(Err(error), Duration::ZERO, None, false);
             }
             return;
         }
-        let Some(mut request) = state.in_flight.pop_front() else {
+        let Some(mut request) = pipeline.in_flight.pop_front() else {
             continue;
         };
         let provider = request.tag.provider;
@@ -4666,27 +4705,47 @@ async fn run_loop(mut state: WorkerRun) {
         let progress = request.diag.as_ref().map(|d| Arc::clone(&d.progress));
         state.conn.serve(wait, abandoned, diag, progress);
         let before = state.conn.consumed();
+        pipeline.reading = Reading {
+            size: request.reply_size(),
+            from: before,
+        };
         let head = diag.then(Instant::now);
         let mut reply_wait = None;
+        let mut body_from = None;
         let (result, cut) = {
             let (command, tag) = (&request.command, &request.tag);
             let read = async {
+                if pipeline.in_flight.is_empty() {
+                    state.conn.finish_follower().await?;
+                }
+                // Even a fully buffered reply should refill the window.
+                poll_fn(|cx| {
+                    pipeline.drive(&mut state.conn, cx);
+                    Poll::Ready(())
+                })
+                .await;
                 match command {
                     Command::Body => state
                         .conn
-                        .read_body_for(
+                        .read_body_pipelined(
                             tag.workload,
                             tag.progress.as_ref(),
                             tag.expect,
                             tag.needs_size,
+                            Some(&mut *pipeline),
                             |wait| {
                                 reply_wait = Some(wait);
+                                body_from = Some(Instant::now());
                                 tag.step(Step::Receiving { provider });
                             },
                         )
                         .await
                         .map(Some),
-                    Command::Stat => state.conn.read_stat().await.map(|()| None),
+                    Command::Stat => state
+                        .conn
+                        .read_stat_pipelined(Some(&mut *pipeline))
+                        .await
+                        .map(|()| None),
                 }
             };
             let mut read = pin!(read);
@@ -4742,17 +4801,22 @@ async fn run_loop(mut state: WorkerRun) {
                 (None, None) => (read.await, false),
             }
         };
-        let drain_cut = state.conn.served();
-        let timing = match request.command {
-            Command::Body => state.conn.timing(),
-            Command::Stat => Timing::default(),
-        };
+        let (drain_cut, timing) = state.conn.served();
+        if let (Some(wait), Some(from)) = (reply_wait, body_from) {
+            if idle_wire {
+                pipeline.pace.answered(wait);
+            }
+            pipeline
+                .pace
+                .delivered(state.conn.consumed() - before, from.elapsed());
+        }
         if let Some(diag) = request.diag.as_mut() {
             diag.head = head;
             diag.body_wait = timing.body_wait;
             diag.wire_bytes = state.conn.consumed() - before;
         }
         if cut {
+            pipeline.rx.close();
             if let Some(diag) = request.diag.as_ref()
                 && (!state.detached || !diag.detached_armed.load(Ordering::Acquire))
             {
@@ -4772,12 +4836,20 @@ async fn run_loop(mut state: WorkerRun) {
         if let Err(error) = &result
             && !reusable
         {
-            dropped(&state.host, error, state.in_flight.len() + state.rx.len());
+            pipeline.rx.close();
+            dropped(&pipeline.host, error, pipeline.queued());
         }
         // A dropped receiver means the caller was cancelled; the reply is drained anyway.
         request.answer(result, timing.decode, reply_wait, drain_cut);
         if !reusable {
             return;
+        }
+        if link.write_broken.load(Ordering::Relaxed) {
+            // Only the failed command remains. Drop it before the queued requests.
+            if pipeline.in_flight.len() == 1 {
+                return;
+            }
+            continue;
         }
         if let Some(ctx) = state.shard.as_mut()
             && let Some((target, target_lease)) = ctx.maybe_rebalance()
@@ -4795,24 +4867,205 @@ fn dropped(host: &str, error: &Error, requeued: usize) {
     tracing::debug!(host, reason = %error, requeued, "provider connection dropped");
 }
 
-fn enqueue(conn: &mut Connection, in_flight: &mut VecDeque<Request>, mut request: Request) {
-    // The caller left while it was queued: sending it would only delay the requests
-    // behind it. Dropping records it cancelled.
-    if request.left() {
-        return;
+/// The current reply is outside the queue. Its worker alone drives both
+/// directions, including across cancellation and diagnostic handover.
+pub(crate) struct Pipeline {
+    in_flight: VecDeque<Request>,
+    /// Received but not sent, so a caller that leaves costs nothing here.
+    unsent: VecDeque<Request>,
+    parked: Option<Request>,
+    rx: mpsc::Receiver<Request>,
+    owner: Owner,
+    depth: usize,
+    host: String,
+    changed: Arc<Notify>,
+    reading: Reading,
+    pace: Pace,
+}
+
+/// The reply being read: its expected size and the connection's byte count before it.
+#[derive(Default)]
+struct Reading {
+    size: u64,
+    from: u64,
+}
+
+/// How one connection answers and delivers. A command cannot be taken back once sent:
+/// when its caller leaves, the whole reply is still drained, in front of the next seek.
+/// So a command nobody waits for goes out only when the wire is about to run dry.
+#[derive(Debug, Default)]
+struct Pace {
+    /// From a BODY sent on an idle connection to its status line.
+    latency: Option<Duration>,
+    /// What 1 KiB of a reply takes, with decoding and local bandwidth pacing.
+    kib: Option<Duration>,
+}
+
+impl Pace {
+    /// A reply shorter than this says little about the transfer rate.
+    const MIN_SAMPLE: u64 = 64 * 1024;
+    /// About 10 MB/s, to compare connections before their first reply.
+    const ASSUMED_KIB: Duration = Duration::from_micros(100);
+
+    fn answered(&mut self, wait: Duration) {
+        self.latency = Some(Self::smooth(self.latency, wait));
     }
-    let sent = match request.command {
-        Command::Body => conn.send_body(&request.message_id),
-        Command::Stat => conn.send_stat(&request.message_id),
-    };
-    match sent {
-        Ok(()) => {
-            if let Some(diag) = request.diag.as_mut() {
-                diag.sent = true;
-            }
-            in_flight.push_back(request);
+
+    fn delivered(&mut self, bytes: u64, took: Duration) {
+        if bytes >= Self::MIN_SAMPLE {
+            let kib = u32::try_from(bytes / 1024).unwrap_or(u32::MAX);
+            self.kib = Some(Self::smooth(self.kib, took / kib));
         }
-        Err(error) => request.answer(Err(error), Duration::ZERO, None, false),
+    }
+
+    fn smooth(old: Option<Duration>, sample: Duration) -> Duration {
+        old.map_or(sample, |old| (old * 3 + sample) / 4)
+    }
+
+    /// Expected time until `bytes` of replies have arrived.
+    fn time_for(&self, bytes: u64) -> Duration {
+        let kib = u32::try_from(bytes / 1024).unwrap_or(u32::MAX);
+        self.kib.unwrap_or(Self::ASSUMED_KIB).saturating_mul(kib)
+    }
+
+    /// Whether the next command must go out now, with `owed` reply bytes still to come,
+    /// for its reply to follow without a gap. Half a latency of margin covers replies
+    /// that take longer than usual. An unmeasured connection does not hold back.
+    ///
+    /// Until the current reply has `started`, the wire is not running low yet. Its first
+    /// bytes are early enough to send the next command if the rest takes a latency.
+    fn is_due(&self, owed: u64, started: bool) -> bool {
+        match (self.latency, self.kib) {
+            (Some(latency), Some(_)) => {
+                let margin = if started { latency / 2 } else { Duration::ZERO };
+                self.time_for(owed) <= latency + margin
+            }
+            _ => true,
+        }
+    }
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        // Stop dispatch before any ticket wakes a waiter. Fields then drop
+        // in wire order, followed by the parked request and the channel.
+        self.rx.close();
+    }
+}
+
+impl Pipeline {
+    /// Sends what is due while the current reply arrives. A blocked write registers
+    /// this task alongside the socket read. Keep exactly one unfinished command at the
+    /// tail, even on a partial TLS write.
+    ///
+    /// Every read of the socket calls this, so a request a reader catches up with, or
+    /// one whose caller leaves, is noticed with the next bytes.
+    pub(crate) fn drive(&mut self, conn: &mut Connection, cx: &mut Context<'_>) {
+        while !conn.link().write_broken.load(Ordering::Relaxed) {
+            match conn.poll_follower(cx) {
+                Poll::Pending => break,
+                Poll::Ready(Err(error)) => {
+                    tracing::debug!(
+                        host = self.host.as_str(),
+                        reason = %error,
+                        "provider pipeline write failed"
+                    );
+                    // Keep the failed tail and rx alive until earlier replies finish.
+                    // Closing rx now would also hide this worker from abort and release.
+                    conn.link().write_broken.store(true, Ordering::Relaxed);
+                    self.changed.notify_waiters();
+                    break;
+                }
+                Poll::Ready(Ok(())) => {}
+            }
+            // The current reply counts towards the depth.
+            if self.in_flight.len() + 1 >= self.depth || self.parked.is_some() {
+                break;
+            }
+            while let Poll::Ready(Some(request)) = self.rx.poll_recv(cx) {
+                self.unsent.push_back(request);
+            }
+            let Some(request) = self.next_due(conn.consumed()) else {
+                break;
+            };
+            self.enqueue(conn, request, true);
+        }
+    }
+
+    /// Reply bytes still to come for the commands already sent.
+    fn owed(&self, consumed: u64) -> u64 {
+        let read = consumed.saturating_sub(self.reading.from);
+        let queued: u64 = self.in_flight.iter().map(Request::reply_size).sum();
+        self.reading.size.saturating_sub(read) + queued
+    }
+
+    /// The next request to send behind the replies still to come, if one is due.
+    fn next_due(&mut self, consumed: u64) -> Option<Request> {
+        // Unsent, so dropping it frees its permits now. A diagnostic must still
+        // report its end in order.
+        self.unsent.retain(|r| r.diag.is_some() || !r.left());
+        let next = self.next_index();
+        let request = self.unsent.get(next)?;
+        let held_back = request.diag.is_none() && !request.is_awaited();
+        let started = consumed > self.reading.from;
+        if held_back && !self.pace.is_due(self.owed(consumed), started) {
+            return None;
+        }
+        self.unsent.remove(next)
+    }
+
+    /// Requests that are lost with the connection, behind the current one.
+    fn queued(&self) -> usize {
+        self.in_flight.len()
+            + self.unsent.len()
+            + usize::from(self.parked.is_some())
+            + self.rx.len()
+    }
+
+    /// The first request of an idle connection, received earlier or parked.
+    fn next_waiting(&mut self) -> Option<Request> {
+        self.reading = Reading::default();
+        self.parked
+            .take()
+            .or_else(|| self.unsent.remove(self.next_index()))
+    }
+
+    /// Where the next request to send is in `unsent`: what a reader waits for goes
+    /// first, the rest in order.
+    fn next_index(&self) -> usize {
+        self.unsent
+            .iter()
+            .position(Request::is_awaited)
+            .unwrap_or(0)
+    }
+
+    fn enqueue(&mut self, conn: &mut Connection, mut request: Request, following: bool) {
+        if request.left() {
+            // Unsent production requests can release their permits immediately.
+            // A cancelled diagnostic must publish its completion behind earlier
+            // replies on this worker. Drop it when it reaches the head.
+            if following && request.diag.is_some() {
+                self.parked = Some(request);
+            }
+            return;
+        }
+        if request.owner() != self.owner {
+            self.parked = Some(request);
+            return;
+        }
+        let sent = match request.command {
+            Command::Body => conn.send_body(&request.message_id),
+            Command::Stat => conn.send_stat(&request.message_id),
+        };
+        match sent {
+            Ok(()) => {
+                if let Some(diag) = request.diag.as_mut() {
+                    diag.sent = true;
+                }
+                self.in_flight.push_back(request);
+            }
+            Err(error) => request.answer(Err(error), Duration::ZERO, None, false),
+        }
     }
 }
 
@@ -5282,6 +5535,289 @@ mod tests {
             let held = tag.probe.as_ref().and_then(|p| p.held.as_ref()).unwrap();
             assert_eq!(held.total_held(), 0);
         }
+    }
+
+    /// Serves one connection with a pipeline of `depth`, holds BODY `<a@test>` after its
+    /// first body line, and reports whether BODY `<b@test>` reached the wire before
+    /// `a@test` ended. `size` sets the expected article size of both, so their weight.
+    async fn follower_overlaps_head(depth: usize, size: u32) -> bool {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        const OVERLAP_WINDOW: Duration = Duration::from_millis(500);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 1,
+            pipeline_depth: depth,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        let pool = Arc::new(Pool::new(endpoint, config, Downloads::new(depth)).unwrap());
+        let wire = |id: &str, data: &[u8]| {
+            infinidysk_testkit::post(id, "x.bin", data, 4)
+                .pop()
+                .unwrap()
+                .wire
+        };
+        let (body_a, body_b) = (wire("a", b"aaaa"), wire("b", b"bbbb"));
+        let (mid_body_tx, mid_body_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(b"200 ready\r\n").await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            assert_eq!(lines.next_line().await.unwrap().unwrap(), "BODY <a@test>");
+            let split = body_a.iter().position(|&b| b == b'\n').unwrap() + 1;
+            write
+                .write_all(b"222 0 <a@test> body follows\r\n")
+                .await
+                .unwrap();
+            write.write_all(&body_a[..split]).await.unwrap();
+            write.flush().await.unwrap();
+            let _ = mid_body_tx.send(());
+            let early = tokio::time::timeout(OVERLAP_WINDOW, lines.next_line()).await;
+            let overlapped = early.is_ok();
+            write.write_all(&body_a[split..]).await.unwrap();
+            write.flush().await.unwrap();
+            let second = match early {
+                Ok(line) => line.unwrap().unwrap(),
+                Err(_) => lines.next_line().await.unwrap().unwrap(),
+            };
+            assert_eq!(second, "BODY <b@test>");
+            write
+                .write_all(b"222 0 <b@test> body follows\r\n")
+                .await
+                .unwrap();
+            write.write_all(&body_b).await.unwrap();
+            write.flush().await.unwrap();
+            overlapped
+        });
+
+        let trace = Arc::new(infinidysk_core::trace::Trace::new(1024));
+        let (mut ta, mut tb) = (traced(&trace, 0), traced(&trace, 1));
+        for tag in [&mut ta, &mut tb] {
+            tag.probe.as_mut().unwrap().size = size;
+            tag.workload = Workload::Stream;
+        }
+
+        let fa = tokio::spawn({
+            let (pool, ta) = (Arc::clone(&pool), ta.clone());
+            async move { pool.fetch(Command::Body, "a@test", &ta).await }
+        });
+        tokio::time::timeout(Duration::from_secs(3), mid_body_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let rb = pool.fetch(Command::Body, "b@test", &tb).await;
+        let ra = fa.await.unwrap();
+        assert_eq!(&ra.ok().unwrap().unwrap().data[..], b"aaaa");
+        assert_eq!(&rb.ok().unwrap().unwrap().data[..], b"bbbb");
+        released(&pool, &[&ta, &tb]).await;
+        let overlapped = server.await.unwrap();
+        pool.abort();
+        assert_eq!(attempts(&trace, 0), (1, vec![Outcome::Retrieved]));
+        assert_eq!(attempts(&trace, 1), (1, vec![Outcome::Retrieved]));
+        overlapped
+    }
+
+    #[tokio::test]
+    async fn a_follower_reaches_the_wire_mid_body_only_when_depth_and_weight_allow() {
+        // Small articles weigh 1: depth 2 sends the follower during the head's body;
+        // depth 1 holds it until the head ends.
+        assert!(
+            !follower_overlaps_head(1, 0).await,
+            "depth 1 must not overlap"
+        );
+        assert!(follower_overlaps_head(2, 0).await, "depth 2 must overlap");
+        // 1.5 MB articles weigh 2: two exceed depth 3 and wait; depth 4 fits both.
+        assert!(
+            !follower_overlaps_head(3, 1_500_000).await,
+            "weight 2+2 > 3"
+        );
+        assert!(
+            follower_overlaps_head(4, 1_500_000).await,
+            "weight 2+2 <= 4"
+        );
+    }
+
+    #[test]
+    fn a_measured_connection_asks_for_more_one_and_a_half_latencies_early() {
+        let mut pace = Pace::default();
+        assert!(
+            pace.is_due(u64::MAX, true),
+            "unmeasured: as before, up to the depth"
+        );
+        pace.answered(Duration::from_millis(40));
+        pace.delivered(1024, Duration::from_secs(1));
+        assert!(pace.is_due(u64::MAX, true), "a short reply is no measure");
+        // 10 MB/s: 60 ms are 600 KiB.
+        pace.delivered(1_000 * 1024, Duration::from_millis(100));
+        assert!(pace.is_due(600 * 1024, true));
+        assert!(!pace.is_due(601 * 1024, true));
+        // The current reply has not started: its first bytes come early enough.
+        assert!(pace.is_due(400 * 1024, false));
+        assert!(!pace.is_due(401 * 1024, false));
+        assert_eq!(pace.time_for(1_000 * 1024), Duration::from_millis(100));
+        // One slow reply moves both a quarter of the way.
+        pace.answered(Duration::from_millis(80));
+        pace.delivered(1_000 * 1024, Duration::from_millis(500));
+        assert_eq!(pace.latency, Some(Duration::from_millis(50)));
+        assert_eq!(pace.time_for(1_000 * 1024), Duration::from_millis(200));
+    }
+
+    #[test]
+    fn a_burst_on_an_idle_connection_waits_for_the_first_reply_to_start() {
+        const SIZE: u64 = 500 * 1024;
+        let (reply, _caller) = oneshot::channel();
+        let ahead = Request {
+            command: Command::Body,
+            message_id: "ahead@test".into(),
+            reply: Some(reply),
+            tag: Tag {
+                workload: Workload::Stream,
+                demand: Some(Demand::read_ahead()),
+                ..Tag::UNTRACKED
+            },
+            started: Instant::now(),
+            recorded: false,
+            ticket: None,
+            diag: None,
+        };
+        let mut pipeline = Pipeline {
+            in_flight: VecDeque::new(),
+            unsent: VecDeque::from([ahead]),
+            parked: None,
+            rx: mpsc::channel(1).1,
+            owner: None,
+            depth: 4,
+            host: String::new(),
+            changed: Arc::default(),
+            reading: Reading {
+                size: SIZE,
+                from: 1_000,
+            },
+            pace: Pace::default(),
+        };
+        // The reply takes 50 ms: longer than one latency, shorter than one and a half.
+        pipeline.pace.answered(Duration::from_millis(40));
+        pipeline.pace.delivered(SIZE, Duration::from_millis(50));
+        assert!(pipeline.next_due(1_000).is_none(), "nothing arrived yet");
+        assert!(pipeline.next_due(1_001).is_some(), "the reply started");
+    }
+
+    /// A reader's fetch overtakes read-ahead that is still unsent, an abandoned one is
+    /// never sent, and the rest goes out before the wire runs dry.
+    #[tokio::test]
+    async fn read_ahead_stays_unsent_until_the_wire_runs_low() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        const SIZE: usize = 256 * 1024;
+        let corpus = infinidysk_testkit::Corpus::generate(1025, 5, SIZE);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 1,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        let pool = Arc::new(Pool::with_own_downloads(endpoint, config).unwrap());
+        let [measured, head, ahead, left, seek] = [0, 1, 2, 3, 4].map(|i| {
+            let article = &corpus.articles[i];
+            (article.message_id.clone(), article.wire.clone())
+        });
+        let (mid_head, reached) = oneshot::channel();
+        let (nothing_sent, quiet) = oneshot::channel();
+        let server = {
+            let (measured, head) = (measured.clone(), head.clone());
+            let (ahead, seek) = (ahead.clone(), seek.clone());
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut lines = tokio::io::BufReader::new(read).lines();
+                write.write_all(b"200 ready\r\n").await.unwrap();
+                let asks = |(id, _): &(String, Vec<u8>)| format!("BODY <{id}>");
+                let status = |(id, _): &(String, Vec<u8>)| format!("222 0 <{id}>\r\n");
+
+                // Answered after about 20 ms, delivered in about 400 ms.
+                assert_eq!(lines.next_line().await.unwrap().unwrap(), asks(&measured));
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                write.write_all(status(&measured).as_bytes()).await.unwrap();
+                for chunk in measured.1.chunks(measured.1.len() / 8 + 1) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    write.write_all(chunk).await.unwrap();
+                }
+
+                // A quarter of the head: about 300 ms are still to come.
+                assert_eq!(lines.next_line().await.unwrap().unwrap(), asks(&head));
+                write.write_all(status(&head).as_bytes()).await.unwrap();
+                let (first, rest) = head.1.split_at(SIZE / 4);
+                write.write_all(first).await.unwrap();
+                mid_head.send(()).unwrap();
+                let early = tokio::time::timeout(Duration::from_millis(150), lines.next_line());
+                assert!(early.await.is_err(), "read-ahead was sent too early");
+                nothing_sent.send(()).unwrap();
+                assert_eq!(lines.next_line().await.unwrap().unwrap(), asks(&seek));
+                write.write_all(rest).await.unwrap();
+
+                // The last bytes of the seek's reply make the read-ahead due.
+                write.write_all(status(&seek).as_bytes()).await.unwrap();
+                let (most, last) = seek.1.split_at(seek.1.len() - 1024);
+                write.write_all(most).await.unwrap();
+                assert_eq!(lines.next_line().await.unwrap().unwrap(), asks(&ahead));
+                write.write_all(last).await.unwrap();
+                write.write_all(status(&ahead).as_bytes()).await.unwrap();
+                write.write_all(&ahead.1).await.unwrap();
+                assert!(lines.next_line().await.unwrap().is_none(), "nothing else");
+            })
+        };
+
+        let trace = Arc::new(infinidysk_core::trace::Trace::new(1024));
+        let tag = |segment, demand: Demand| {
+            let mut tag = traced(&trace, segment);
+            tag.probe.as_mut().unwrap().size = u32::try_from(SIZE).unwrap();
+            tag.workload = Workload::Stream;
+            tag.demand = Some(demand);
+            tag
+        };
+        let fetch = |(id, _): &(String, Vec<u8>), tag: &Tag| {
+            let (pool, id, tag) = (Arc::clone(&pool), id.clone(), tag.clone());
+            tokio::spawn(async move { pool.fetch(Command::Body, &id, &tag).await })
+        };
+        let tags = [0, 1, 4].map(|segment| tag(segment, Demand::blocking()));
+        let [ahead_tag, left_tag] = [2, 3].map(|segment| tag(segment, Demand::read_ahead()));
+        assert!(fetch(&measured, &tags[0]).await.unwrap().is_ok());
+        let head = fetch(&head, &tags[1]);
+        reached.await.unwrap();
+        let ahead = fetch(&ahead, &ahead_tag);
+        let left = fetch(&left, &left_tag);
+        while pool.busy() < 3 {
+            tokio::task::yield_now().await;
+        }
+        left.abort();
+        let _ = left.await;
+        quiet.await.unwrap();
+        let seek = fetch(&seek, &tags[2]);
+        for (fetch, index) in [(head, 1), (seek, 4), (ahead, 2)] {
+            let body = fetch.await.unwrap().ok().unwrap().unwrap();
+            assert_eq!(body.data[..], corpus.data[index * SIZE..][..SIZE]);
+        }
+        released(&pool, &[&ahead_tag, &left_tag]).await;
+        pool.abort();
+        server.await.unwrap();
     }
 
     /// Greets, then answers each STAT with `223 0 <answer(id)>` until the socket closes.
