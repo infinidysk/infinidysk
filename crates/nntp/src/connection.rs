@@ -207,7 +207,7 @@ pub(crate) struct Link {
     /// Still draining earlier replies, but no longer eligible for dispatch.
     pub(crate) write_broken: AtomicBool,
     /// Nanoseconds until the replies it was asked for have arrived, as its worker last
-    /// estimated. `0` when it owes none.
+    /// estimated. `0` when it owes none or has not counted its last fetch yet.
     backlog: AtomicU64,
     /// [`now_ns`] stamps: when `phase` began, when the last byte arrived, and when the
     /// connection last resumed after local bandwidth pacing.
@@ -1114,6 +1114,10 @@ impl Connection {
         if matches!(&result, Poll::Ready(Err(_))) {
             self.pending.pop_back();
             self.stream.clear_tx();
+        }
+        if result.is_ready() && self.stream.control_pending() {
+            // TLS wants to answer first, so a next command could not leave yet.
+            return Poll::Pending;
         }
         result
     }

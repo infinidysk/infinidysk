@@ -1049,14 +1049,14 @@ impl Request {
             && self.tag.demand.as_ref().is_none_or(Demand::is_blocking)
     }
 
-    /// Expected size of its reply. Best effort: a posted size can be wrong or missing.
-    fn reply_size(&self) -> u64 {
-        const USUAL: u32 = 750_000;
+    /// Its decoded size, a few percent less than the reply on the wire. `None` when the
+    /// caller did not state it, as for an import.
+    fn reply_size(&self) -> Option<u64> {
         match self.command {
-            Command::Stat => 0,
+            Command::Stat => Some(0),
             Command::Body => {
                 let size = self.tag.probe.as_ref().map_or(0, |probe| probe.size);
-                u64::from(if size == 0 { USUAL } else { size })
+                (size > 0).then_some(u64::from(size))
             }
         }
     }
@@ -2949,6 +2949,11 @@ impl Pool {
                             ahead,
                             w.link.id,
                         );
+                        if soonest && ahead > 0 {
+                            // Its worker has not counted this fetch yet. Until it does,
+                            // the next one goes elsewhere.
+                            w.link.set_backlog(Duration::ZERO);
+                        }
                         if ahead > 0 {
                             state.next_pick = index.wrapping_add(1);
                         }
@@ -4598,6 +4603,7 @@ async fn run_loop(mut state: WorkerRun) {
         let pipeline = &mut state.pipeline;
         if pipeline.in_flight.is_empty() {
             idle_wire = true;
+            state.conn.link().set_backlog(Duration::ZERO);
             let request = if let Some(request) = pipeline.next_waiting() {
                 request
             } else {
@@ -4606,7 +4612,6 @@ async fn run_loop(mut state: WorkerRun) {
                     state.handover_deadline = None;
                 }
                 state.conn.link().set(Phase::Idle);
-                state.conn.link().set_backlog(Duration::ZERO);
                 let mut received = None;
                 let idle = tokio::select! {
                     biased;
@@ -4886,9 +4891,10 @@ fn dropped(host: &str, error: &Error, requeued: usize) {
 /// directions, including across cancellation and diagnostic handover.
 pub(crate) struct Pipeline {
     in_flight: VecDeque<Request>,
+    /// Taken from `unsent` as the next to send, but it has to wait for an empty wire.
+    parked: Option<Request>,
     /// Received but not sent, so a caller that leaves costs nothing here.
     unsent: VecDeque<Request>,
-    parked: Option<Request>,
     rx: mpsc::Receiver<Request>,
     owner: Owner,
     depth: usize,
@@ -4898,10 +4904,10 @@ pub(crate) struct Pipeline {
     pace: Pace,
 }
 
-/// The reply being read: its expected size and the connection's byte count before it.
+/// The reply being read: its stated size and the connection's byte count before it.
 #[derive(Default)]
 struct Reading {
-    size: u64,
+    size: Option<u64>,
     from: u64,
 }
 
@@ -4914,6 +4920,8 @@ struct Pace {
     latency: Option<Duration>,
     /// What 1 KiB of a reply takes, with decoding and local bandwidth pacing.
     kib: Option<Duration>,
+    /// What a BODY reply brought lately, for requests that do not state their size.
+    size: u64,
 }
 
 impl Pace {
@@ -4927,6 +4935,11 @@ impl Pace {
     }
 
     fn delivered(&mut self, bytes: u64, took: Duration) {
+        self.size = if self.size == 0 {
+            bytes
+        } else {
+            (self.size * 3 + bytes) / 4
+        };
         if bytes >= Self::MIN_SAMPLE {
             let kib = u32::try_from(bytes / 1024).unwrap_or(u32::MAX);
             self.kib = Some(Self::smooth(self.kib, took / kib));
@@ -4963,7 +4976,7 @@ impl Pace {
 impl Drop for Pipeline {
     fn drop(&mut self) {
         // Stop dispatch before any ticket wakes a waiter. Fields then drop
-        // in wire order, followed by the parked request and the channel.
+        // in the order their requests would have been answered.
         self.rx.close();
     }
 }
@@ -4993,27 +5006,42 @@ impl Pipeline {
                 }
                 Poll::Ready(Ok(())) => {}
             }
-            // The current reply counts towards the depth.
-            if self.in_flight.len() + 1 >= self.depth || self.parked.is_some() {
+            if self.parked.is_some() {
                 break;
             }
             while let Poll::Ready(Some(request)) = self.rx.poll_recv(cx) {
                 self.unsent.push_back(request);
+            }
+            // The current reply counts towards the depth.
+            if self.in_flight.len() + 1 >= self.depth {
+                break;
             }
             let Some(request) = self.next_due(conn.consumed()) else {
                 break;
             };
             self.enqueue(conn, request, true);
         }
-        let backlog = self.pace.time_for(self.owed(conn.consumed()));
-        conn.link().set_backlog(backlog);
+        conn.link().set_backlog(self.backlog(conn.consumed()));
+    }
+
+    /// When a fetch a reader waits for could be answered here: after the replies to
+    /// come and the fetches other readers wait for. Never zero, which means unknown.
+    fn backlog(&self, consumed: u64) -> Duration {
+        let awaited = self.unsent.iter().filter(|r| r.is_awaited());
+        let awaited: u64 = awaited.map(|r| self.size_of(r.reply_size())).sum();
+        let time = self.pace.time_for(self.owed(consumed) + awaited);
+        time.max(Duration::from_nanos(1))
+    }
+
+    fn size_of(&self, stated: Option<u64>) -> u64 {
+        stated.unwrap_or(self.pace.size)
     }
 
     /// Reply bytes still to come for the commands already sent.
     fn owed(&self, consumed: u64) -> u64 {
         let read = consumed.saturating_sub(self.reading.from);
-        let queued: u64 = self.in_flight.iter().map(Request::reply_size).sum();
-        self.reading.size.saturating_sub(read) + queued
+        let queued = self.in_flight.iter().map(|r| self.size_of(r.reply_size()));
+        self.size_of(self.reading.size).saturating_sub(read) + queued.sum::<u64>()
     }
 
     /// The next request to send behind the replies still to come, if one is due.
@@ -5689,44 +5717,90 @@ mod tests {
         assert_eq!(pace.time_for(1_000 * 1024), Duration::from_millis(200));
     }
 
-    #[test]
-    fn a_burst_on_an_idle_connection_waits_for_the_first_reply_to_start() {
-        const SIZE: u64 = 500 * 1024;
-        let (reply, _caller) = oneshot::channel();
-        let ahead = Request {
-            command: Command::Body,
-            message_id: "ahead@test".into(),
-            reply: Some(reply),
-            tag: Tag {
-                workload: Workload::Stream,
-                demand: Some(Demand::read_ahead()),
-                ..Tag::UNTRACKED
-            },
-            started: Instant::now(),
-            recorded: false,
-            ticket: None,
-            diag: None,
-        };
+    /// A connection reading a reply of `size` from byte 1,000 on, with requests that
+    /// have this demand unsent. 40 ms latency, 10 MB/s.
+    fn reading(
+        size: Option<u64>,
+        unsent: Vec<Demand>,
+    ) -> (Pipeline, Vec<oneshot::Receiver<Reply>>) {
+        let mut callers = Vec::new();
+        let unsent = unsent.into_iter().map(|demand| {
+            let (reply, caller) = oneshot::channel();
+            callers.push(caller);
+            Request {
+                command: Command::Body,
+                message_id: "unsent@test".into(),
+                reply: Some(reply),
+                tag: Tag {
+                    workload: Workload::Stream,
+                    demand: Some(demand),
+                    ..Tag::UNTRACKED
+                },
+                started: Instant::now(),
+                recorded: false,
+                ticket: None,
+                diag: None,
+            }
+        });
         let mut pipeline = Pipeline {
             in_flight: VecDeque::new(),
-            unsent: VecDeque::from([ahead]),
             parked: None,
+            unsent: unsent.collect(),
             rx: mpsc::channel(1).1,
             owner: None,
             depth: 4,
             host: String::new(),
             changed: Arc::default(),
-            reading: Reading {
-                size: SIZE,
-                from: 1_000,
-            },
+            reading: Reading { size, from: 1_000 },
             pace: Pace::default(),
         };
-        // The reply takes 50 ms: longer than one latency, shorter than one and a half.
         pipeline.pace.answered(Duration::from_millis(40));
+        (pipeline, callers)
+    }
+
+    #[test]
+    fn a_burst_on_an_idle_connection_waits_for_the_first_reply_to_start() {
+        const SIZE: u64 = 500 * 1024;
+        let (mut pipeline, _callers) = reading(Some(SIZE), vec![Demand::read_ahead()]);
+        // The reply takes 50 ms: longer than one latency, shorter than one and a half.
         pipeline.pace.delivered(SIZE, Duration::from_millis(50));
         assert!(pipeline.next_due(1_000).is_none(), "nothing arrived yet");
         assert!(pipeline.next_due(1_001).is_some(), "the reply started");
+    }
+
+    /// An import does not state sizes. Guessing too much would leave the wire dry
+    /// between small articles.
+    #[test]
+    fn an_unstated_size_counts_as_the_usual_reply_of_this_connection() {
+        let (mut pipeline, _callers) = reading(None, vec![Demand::read_ahead()]);
+        // 10 MB/s and 200 KiB each: 20 ms are less than a latency, 80 ms are not.
+        pipeline
+            .pace
+            .delivered(200 * 1024, Duration::from_millis(20));
+        assert_eq!(pipeline.owed(1_000), 200 * 1024);
+        assert!(pipeline.next_due(1_000).is_some());
+        let (mut pipeline, _callers) = reading(None, vec![Demand::read_ahead()]);
+        pipeline
+            .pace
+            .delivered(800 * 1024, Duration::from_millis(80));
+        assert!(pipeline.next_due(1_001).is_none());
+    }
+
+    #[test]
+    fn the_backlog_counts_waiting_fetches_and_is_never_zero_while_reading() {
+        const SIZE: u64 = 200 * 1024;
+        let wait = |unsent| {
+            let (mut pipeline, _callers) = reading(Some(SIZE), unsent);
+            pipeline.pace.delivered(SIZE, Duration::from_millis(20));
+            (pipeline.backlog(1_000), pipeline.backlog(1_000 + SIZE * 2))
+        };
+        let last_bytes = Duration::from_nanos(1);
+        assert_eq!(wait(vec![]), (Duration::from_millis(20), last_bytes));
+        assert_eq!(
+            wait(vec![Demand::read_ahead()]).0,
+            Duration::from_millis(20)
+        );
+        assert_eq!(wait(vec![Demand::blocking()]).0, Duration::from_millis(40));
     }
 
     /// A reader's fetch overtakes read-ahead that is still unsent, an abandoned one is
@@ -5878,8 +5952,7 @@ mod tests {
             (1, long.id),
             "least load"
         );
-        // A worker that was just given work has not said how long it takes.
-        short.set_backlog(Duration::ZERO);
+        // The first pick is not counted there yet, so a second reader goes elsewhere.
         assert_eq!(choose(Demand::blocking()).await, (1, long.id));
         drop(held);
         pool.abort();
