@@ -4836,9 +4836,15 @@ async fn run_loop(mut state: WorkerRun) {
                     .pace
                     .followed(wait, from.saturating_duration_since(sent));
             }
-            pipeline
-                .pace
-                .delivered(state.conn.consumed() - before, from.elapsed());
+            // A missing article says nothing about the size of the others.
+            if !matches!(result, Err(Error::NotFound | Error::Status { .. })) {
+                pipeline
+                    .pace
+                    .delivered(state.conn.consumed() - before, from.elapsed());
+            }
+        } else if idle_wire {
+            // A STAT is not measured, and must not hold back the next one either.
+            pipeline.pace.doubtful = false;
         }
         if let Some(diag) = request.diag.as_mut() {
             diag.head = head;
@@ -4971,9 +4977,6 @@ impl Pace {
     }
 
     fn delivered(&mut self, bytes: u64, took: Duration) {
-        if bytes < 1024 {
-            return; // Only a status line, such as a missing article.
-        }
         self.size = if self.size == 0 {
             bytes
         } else {
@@ -5086,9 +5089,13 @@ impl Pipeline {
 
     /// The next request to send behind the replies still to come, if one is due.
     fn next_due(&mut self, consumed: u64) -> Option<Request> {
+        let gone = |r: &Request| r.diag.is_none() && r.left();
+        if self.unsent.front().is_some_and(gone) {
+            self.overtaken = 0;
+        }
         // Unsent, so dropping it frees its permits now. A diagnostic must still
         // report its end in order.
-        self.unsent.retain(|r| r.diag.is_some() || !r.left());
+        self.unsent.retain(|r| !gone(r));
         // The current reply counts towards the depth.
         if self.in_flight.len() + 1 >= self.depth {
             return None;
@@ -5755,8 +5762,6 @@ mod tests {
         pipeline
             .pace
             .delivered(800 * 1024, Duration::from_millis(80));
-        // A missing article says nothing about the size of the others.
-        pipeline.pace.delivered(20, Duration::ZERO);
         assert!(pipeline.next_due(1_001).is_none());
     }
 
