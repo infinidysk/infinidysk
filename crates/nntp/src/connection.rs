@@ -206,6 +206,9 @@ pub(crate) struct Link {
     phase: AtomicU8,
     /// Still draining earlier replies, but no longer eligible for dispatch.
     pub(crate) write_broken: AtomicBool,
+    /// Nanoseconds until the replies it was asked for have arrived, as its worker last
+    /// estimated. `0` when it owes none.
+    backlog: AtomicU64,
     /// [`now_ns`] stamps: when `phase` began, when the last byte arrived, and when the
     /// connection last resumed after local bandwidth pacing.
     since: AtomicU64,
@@ -263,6 +266,7 @@ impl Link {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             phase: AtomicU8::new(Phase::Idle as u8),
             write_broken: AtomicBool::new(false),
+            backlog: AtomicU64::new(0),
             since: AtomicU64::new(now_ns()),
             last_byte: AtomicU64::new(0),
             resumed: AtomicU64::new(0),
@@ -341,6 +345,16 @@ impl Link {
         self.diagnostic.load(Ordering::Relaxed)
             && self.left.load(Ordering::Relaxed)
             && !self.wanted.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_backlog(&self, time: Duration) {
+        let nanos = u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+        self.backlog.store(nanos, Ordering::Relaxed);
+    }
+
+    /// When a command sent now could be answered at the earliest, in nanoseconds.
+    pub(crate) fn backlog(&self) -> u64 {
+        self.backlog.load(Ordering::Relaxed)
     }
 
     /// The caller of the reply being read has left: the rest of it is drained, and a

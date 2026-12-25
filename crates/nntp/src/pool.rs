@@ -2870,6 +2870,12 @@ impl Pool {
                 // ahead of a clean one: promoting an indebted socket under a cap would
                 // spend shared download bandwidth draining abandoned diagnostic replies.
                 let avoid_indebted = is_fresh || self.endpoint.is_bandwidth_limited();
+                // A reader waits for this fetch. Sockets that owe test replies hold it back
+                // until those are read, so their backlog says too little: count load then.
+                let soonest = stream
+                    && !is_fresh
+                    && deadline.is_some()
+                    && !state.workers.iter().any(owes_diagnostic);
                 let best = state
                     .workers
                     .iter()
@@ -2888,6 +2894,13 @@ impl Pool {
                         let indebted = owes_diagnostic(w);
                         let effective_load = load.saturating_add(usize::from(indebted));
                         let yield_idle = reserve_for_fresh && load == 0;
+                        // Pipeline behind the replies that end soonest, not the fewest.
+                        // A worker that has not reported its backlog yet comes last.
+                        let backlog = match w.link.backlog() {
+                            _ if !soonest || load == 0 => 0,
+                            0 => u64::MAX,
+                            backlog => backlog,
+                        };
                         // Prefer the lowest-index healthy idle socket (matching v2.1.0) so
                         // low-concurrency bursts reuse warm TCP congestion windows under
                         // Linux tcp_slow_start_after_idle without favoring slow finishers;
@@ -2902,6 +2915,7 @@ impl Pool {
                             stalled,
                             avoid_indebted && indebted,
                             yield_idle,
+                            backlog,
                             effective_load,
                             indebted,
                             tie,
@@ -4592,6 +4606,7 @@ async fn run_loop(mut state: WorkerRun) {
                     state.handover_deadline = None;
                 }
                 state.conn.link().set(Phase::Idle);
+                state.conn.link().set_backlog(Duration::ZERO);
                 let mut received = None;
                 let idle = tokio::select! {
                     biased;
@@ -4990,6 +5005,8 @@ impl Pipeline {
             };
             self.enqueue(conn, request, true);
         }
+        let backlog = self.pace.time_for(self.owed(conn.consumed()));
+        conn.link().set_backlog(backlog);
     }
 
     /// Reply bytes still to come for the commands already sent.
@@ -5818,6 +5835,54 @@ mod tests {
         released(&pool, &[&ahead_tag, &left_tag]).await;
         pool.abort();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_waiting_reader_gets_the_connection_that_clears_first() {
+        let server = infinidysk_testkit::LoopbackServer::start(Vec::new())
+            .await
+            .unwrap();
+        let pool = plain_pool(server.addr().port(), 2);
+        pool.prewarm(2).await;
+        // The first connection owes one long reply, the second two short ones.
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let Ok((_, load, ..)) = pool.worker(true, None, None).await else {
+                panic!("a warm worker");
+            };
+            held.push(load);
+        }
+        let workers: Vec<_> = pool
+            .lock()
+            .workers
+            .iter()
+            .map(|w| (Arc::clone(&w.link), Arc::clone(&w.load)))
+            .collect();
+        let [(long, _), (short, short_load)] = &workers[..] else {
+            panic!("two workers");
+        };
+        long.set_backlog(Duration::from_millis(300));
+        short.set_backlog(Duration::from_millis(30));
+        held.push(Load::watched(short_load, &pool.changed));
+        let choose = async |demand: Demand| {
+            let mut budget = AdmissionBudget::new(true, Some(&demand), STREAM_WAIT);
+            let step = pool.worker_with_budget(true, None, &mut budget, None, None, None, None);
+            match step.await {
+                Ok(WorkerStep::Worker((_, _, ahead, id))) => (ahead, id),
+                _ => panic!("no worker"),
+            }
+        };
+        assert_eq!(choose(Demand::blocking()).await, (2, short.id));
+        assert_eq!(
+            choose(Demand::read_ahead()).await,
+            (1, long.id),
+            "least load"
+        );
+        // A worker that was just given work has not said how long it takes.
+        short.set_backlog(Duration::ZERO);
+        assert_eq!(choose(Demand::blocking()).await, (1, long.id));
+        drop(held);
+        pool.abort();
     }
 
     /// Greets, then answers each STAT with `223 0 <answer(id)>` until the socket closes.
