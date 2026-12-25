@@ -661,6 +661,13 @@ impl Metered {
         self.tx_pos = 1;
     }
 
+    /// Later writes fail while TLS still has a control message to answer.
+    #[cfg(test)]
+    pub(crate) async fn break_write(&mut self) {
+        self.tcp.shutdown().await.unwrap();
+        self.tls_needs_poll = true;
+    }
+
     pub(crate) fn clear_tx(&mut self) {
         self.tx_buf.clear();
         self.tx_pos = 0;

@@ -625,7 +625,7 @@ impl Lanes {
 
     /// Whether a fetch its reader already waits for may go a quarter over the capacity.
     /// After a seek, replies nobody wants any more hold their slots until they are
-    /// drained. This one then adds a command to an open connection, never a connection.
+    /// drained. Connection limits still hold.
     fn can_exceed(&self, lane: Lane, weight: usize) -> bool {
         let limit = self.capacity.saturating_add(self.capacity / 4);
         lane == Lane::Blocking

@@ -1111,15 +1111,16 @@ impl Connection {
             Ok(())
         };
         let result = std::pin::pin!(write).poll(cx);
-        if matches!(&result, Poll::Ready(Err(_))) {
-            self.pending.pop_back();
-            self.stream.clear_tx();
-        }
-        if result.is_ready() && self.stream.control_pending() {
+        match result {
+            Poll::Ready(Err(error)) => {
+                self.pending.pop_back();
+                self.stream.clear_tx();
+                Poll::Ready(Err(error))
+            }
             // TLS wants to answer first, so a next command could not leave yet.
-            return Poll::Pending;
+            Poll::Ready(Ok(())) if self.stream.control_pending() => Poll::Pending,
+            result => result,
         }
-        result
     }
 
     /// One deadline covers all wakeups, including new commands and write
@@ -3370,6 +3371,28 @@ mod tests {
         assert!(matches!(conn.read_stat().await, Err(Error::NotFound)));
         conn.quit_verified().await.unwrap();
         assert_eq!(server.stat_commands(), 2);
+    }
+
+    /// Without the error the worker would keep a command that never left.
+    #[tokio::test]
+    async fn a_failed_follower_is_reported_while_tls_has_something_to_answer() {
+        let server = LoopbackServer::start_tls(Vec::new()).await.unwrap();
+        let endpoint = Endpoint::new(
+            "localhost",
+            server.addr().port(),
+            TlsMode::Unverified,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        conn.send_stat("next@test").unwrap();
+        conn.stream.stage_follower(&conn.write_buf).unwrap();
+        conn.write_buf.clear();
+        conn.stream.break_write().await;
+        let sent = std::future::poll_fn(|cx| Poll::Ready(conn.poll_follower(cx))).await;
+        assert!(matches!(sent, Poll::Ready(Err(_))), "{sent:?}");
+        assert!(conn.pending.is_empty());
     }
 
     #[tokio::test]
