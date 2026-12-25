@@ -76,9 +76,10 @@ impl Preset {
     #[must_use]
     pub fn tuning(self) -> Tuning {
         // Read-ahead memory = read-ahead x streams at full depth (10, ~13, 5).
+        // Balanced: 256 FUSE requests keep kernel read-ahead on for 16 streams at full speed (#2403).
         let (read_ahead_mb, memory_cache_mb, read_ahead_memory_mb, fuse_kb, fuse_background) =
             match self {
-                Self::Balanced => (60, 600, 600, 5000, 64),
+                Self::Balanced => (60, 600, 600, 5000, 256),
                 Self::MaxPlayback => (150, 1250, 2000, 10_000, 128),
                 Self::LowResources => (20, 150, 100, 1250, 32),
             };
