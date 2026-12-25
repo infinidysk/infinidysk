@@ -10,6 +10,7 @@ use std::sync::{
     Mutex, MutexGuard,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+use std::task::{Context, Poll, Waker};
 
 use tokio::sync::{Notify, oneshot};
 
@@ -106,6 +107,8 @@ struct DemandState {
     blocked_leader: Option<(u64, Weak<DemandInner>)>,
     /// Joiners waiting for this fetch's connection claim (drained when `connected` fires).
     connected_followers: Vec<Weak<DemandInner>>,
+    /// The connection worker that holds this fetch unsent.
+    worker: Option<Waker>,
 }
 
 /// Serializes [`Demand::follow`] cycle checks with linking, so two concurrent joins
@@ -275,6 +278,30 @@ impl Demand {
         notified.await;
     }
 
+    /// [`wait_blocking`](Self::wait_blocking) for the worker that holds this fetch unsent.
+    /// Only the last caller is woken.
+    pub(crate) fn poll_blocking(&self, cx: &Context<'_>) -> Poll<()> {
+        let mut state = self.lock();
+        // Read under the lock: a `block` that follows takes the waker stored here.
+        if self.is_blocking() {
+            return Poll::Ready(());
+        }
+        match &mut state.worker {
+            Some(worker) => worker.clone_from(cx.waker()),
+            None => state.worker = Some(cx.waker().clone()),
+        }
+        Poll::Pending
+    }
+
+    /// Wakes whoever waits for this fetch to become blocking, after `blockers` rose.
+    fn notify_promoted(&self) {
+        self.0.promoted.notify_waiters();
+        let worker = self.lock().worker.take();
+        if let Some(worker) = worker {
+            worker.wake();
+        }
+    }
+
     /// Marks this fetch as blocking while the returned [`Blocker`] is alive. Moves any
     /// queued read-ahead permit wait to the blocking lane and blocks any shared flight
     /// this fetch is following.
@@ -302,7 +329,7 @@ impl Demand {
             }
         };
         if promoted {
-            self.0.promoted.notify_waiters();
+            self.notify_promoted();
             if let Some((weak, id)) = queued
                 && let Some(downloads) = weak.upgrade()
             {
@@ -494,7 +521,7 @@ impl Demand {
                 }
             };
             if promoted {
-                leader.0.promoted.notify_waiters();
+                leader.notify_promoted();
                 if let Some((weak, id)) = queued
                     && let Some(downloads) = weak.upgrade()
                 {
@@ -623,19 +650,34 @@ impl Lanes {
         }
     }
 
-    /// Whether a fetch its reader already waits for may go a quarter over the capacity.
-    /// After a seek, replies nobody wants any more hold their slots until they are
-    /// drained. Connection limits still hold.
+    /// [`free`](Self::free) for a fetch its reader already waits for, which may go a
+    /// quarter over the capacity. After a seek, replies nobody wants any more hold their
+    /// slots until they are drained. Connection limits still hold.
+    const fn reader_free(&self) -> usize {
+        self.capacity
+            .saturating_add(self.capacity / 4)
+            .saturating_sub(self.held)
+    }
+
     fn can_exceed(&self, lane: Lane, weight: usize) -> bool {
-        let limit = self.capacity.saturating_add(self.capacity / 4);
-        lane == Lane::Blocking
-            && self.blocking.is_empty()
-            && limit.saturating_sub(self.held) >= weight
+        lane == Lane::Blocking && self.blocking.is_empty() && self.reader_free() >= weight
+    }
+
+    /// The slots the oldest blocking waiter takes, if it fits. Hedges and fetches without
+    /// a demand have no id and stay within the capacity.
+    fn blocking_fit(&self, front: &Waiter) -> Option<usize> {
+        let free = if front.id == 0 {
+            self.free()
+        } else {
+            self.reader_free()
+        };
+        let need = front.weight.clamp(1, self.capacity.max(1));
+        (need <= free).then_some(need)
     }
 
     fn can_dispatch_front(&self) -> bool {
         if let Some(front) = self.blocking.front() {
-            return front.weight.clamp(1, self.capacity.max(1)) <= self.free();
+            return self.blocking_fit(front).is_some();
         }
         if let Some(front) = self.readahead.front() {
             return front.weight.clamp(1, self.capacity.max(1)) <= self.free();
@@ -650,13 +692,10 @@ impl Lanes {
     fn pop_next(&mut self) -> Option<(usize, oneshot::Sender<Permit>)> {
         self.prune_fronts();
         if let Some(front) = self.blocking.front() {
-            let need = front.weight.clamp(1, self.capacity.max(1));
-            if need <= self.free() {
-                let waiter = self.blocking.pop_front().expect("front was just checked");
-                self.held += need;
-                return Some((need, waiter.tx));
-            }
-            return None;
+            let need = self.blocking_fit(front)?;
+            let waiter = self.blocking.pop_front().expect("front was just checked");
+            self.held += need;
+            return Some((need, waiter.tx));
         }
         if let Some(front) = self.readahead.front() {
             let need = front.weight.clamp(1, self.capacity.max(1));
@@ -967,7 +1006,7 @@ impl Downloads {
                 readahead_weight,
                 tx,
             });
-            let wake = lanes.free() > 0 && lanes.can_dispatch_front();
+            let wake = lanes.can_dispatch_front();
             drop(lanes);
             (rx, wake, queued)
         };
@@ -1128,6 +1167,36 @@ mod tests {
         assert_eq!(downloads.available_permits(), 7);
         drop(second);
         assert_eq!(downloads.available_permits(), 8);
+    }
+
+    /// The same rule for a fetch that was queued before its reader got there.
+    #[tokio::test]
+    async fn a_queued_fetch_goes_over_the_capacity_once_its_reader_waits() {
+        let downloads = Downloads::new(8);
+        let held = downloads.acquire(Request::Blocking, 8).await.unwrap();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let demands = [(); 3].map(|()| Demand::read_ahead());
+        let mut waiting: Vec<_> = demands
+            .iter()
+            .map(|demand| Box::pin(downloads.acquire(Request::Stream(demand), 1)))
+            .collect();
+        for waiter in &mut waiting {
+            assert!(waiter.as_mut().poll(&mut cx).is_pending(), "read-ahead");
+        }
+        let _readers = demands.each_ref().map(Demand::block);
+        let mut admitted: Vec<_> = waiting
+            .iter_mut()
+            .map(|waiter| waiter.as_mut().poll(&mut cx))
+            .collect();
+        assert!(admitted[0].is_ready() && admitted[1].is_ready());
+        assert!(admitted[2].is_pending(), "a quarter is two slots");
+        // A hedge behind them stays within the capacity.
+        admitted.clear();
+        let mut hedge = Box::pin(downloads.acquire(Request::Blocking, 1));
+        assert!(waiting[2].as_mut().poll(&mut cx).is_ready());
+        assert!(hedge.as_mut().poll(&mut cx).is_pending());
+        drop(held);
+        assert!(hedge.await.is_some());
     }
 
     #[tokio::test]

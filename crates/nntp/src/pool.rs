@@ -5030,8 +5030,9 @@ impl Pipeline {
     /// this task alongside the socket read. Keep exactly one unfinished command at the
     /// tail, even on a partial TLS write.
     ///
-    /// Every read of the socket calls this, so a request a reader catches up with, or
-    /// one whose caller leaves, is noticed with the next bytes.
+    /// Every read of the socket calls this, so a request whose caller leaves is noticed
+    /// with the next bytes. One that a reader catches up with wakes this task itself,
+    /// since the wire can be silent just then.
     pub(crate) fn drive(&mut self, conn: &mut Connection, cx: &mut Context<'_>) {
         while !conn.link().write_broken.load(Ordering::Relaxed) {
             match conn.poll_follower(cx) {
@@ -5055,6 +5056,12 @@ impl Pipeline {
             }
             while let Poll::Ready(Some(request)) = self.rx.poll_recv(cx) {
                 self.unsent.push_back(request);
+            }
+            // Before `next_due` looks, so a reader that arrives in between is not missed.
+            for request in &self.unsent {
+                if let Some(demand) = &request.tag.demand {
+                    let _ = demand.poll_blocking(cx);
+                }
             }
             let Some(request) = self.next_due(conn.consumed()) else {
                 break;
@@ -5822,10 +5829,19 @@ mod tests {
         assert_eq!(wait(vec![Demand::blocking()]).0, Duration::from_millis(40));
     }
 
-    /// A reader's fetch overtakes read-ahead that is still unsent, an abandoned one is
-    /// never sent, and the rest goes out before the wire runs dry.
     #[tokio::test]
     async fn read_ahead_stays_unsent_until_the_wire_runs_low() {
+        tokio::join!(
+            a_reader_overtakes_unsent_read_ahead(false),
+            a_reader_overtakes_unsent_read_ahead(true),
+        );
+    }
+
+    /// A reader's fetch overtakes read-ahead that is still unsent, an abandoned one is
+    /// never sent, and the rest goes out before the wire runs dry. The reader's fetch is
+    /// new, or with `promoted` unsent read-ahead itself until its reader gets there. The
+    /// wire is silent then, so only the promotion can wake the worker.
+    async fn a_reader_overtakes_unsent_read_ahead(promoted: bool) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         const SIZE: usize = 256 * 1024;
         let corpus = infinidysk_testkit::Corpus::generate(1025, 5, SIZE);
@@ -5907,20 +5923,28 @@ mod tests {
             let (pool, id, tag) = (Arc::clone(&pool), id.clone(), tag.clone());
             tokio::spawn(async move { pool.fetch(Command::Body, &id, &tag).await })
         };
-        let tags = [0, 1, 4].map(|segment| tag(segment, Demand::blocking()));
+        let tags = [0, 1].map(|segment| tag(segment, Demand::blocking()));
+        let demand = if promoted {
+            Demand::read_ahead()
+        } else {
+            Demand::blocking()
+        };
+        let seek_tag = tag(4, demand.clone());
         let [ahead_tag, left_tag] = [2, 3].map(|segment| tag(segment, Demand::read_ahead()));
         assert!(fetch(&measured, &tags[0]).await.unwrap().is_ok());
         let head = fetch(&head, &tags[1]);
         reached.await.unwrap();
         let ahead = fetch(&ahead, &ahead_tag);
         let left = fetch(&left, &left_tag);
-        while pool.busy() < 3 {
+        let early = promoted.then(|| fetch(&seek, &seek_tag));
+        while pool.busy() < 3 + usize::from(promoted) {
             tokio::task::yield_now().await;
         }
         left.abort();
         let _ = left.await;
         quiet.await.unwrap();
-        let seek = fetch(&seek, &tags[2]);
+        let _reader = demand.block();
+        let seek = early.unwrap_or_else(|| fetch(&seek, &seek_tag));
         for (fetch, index) in [(head, 1), (seek, 4), (ahead, 2)] {
             let body = fetch.await.unwrap().ok().unwrap().unwrap();
             assert_eq!(body.data[..], corpus.data[index * SIZE..][..SIZE]);
