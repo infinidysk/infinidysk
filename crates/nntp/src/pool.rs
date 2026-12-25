@@ -3,7 +3,7 @@ use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
-use std::task::Poll;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use infinidysk_core::trace::{Outcome, Probe, Reason, SlotTracker, Step};
@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::article::{Body, Expect};
 use crate::breaker::{Attempt, Breaker, Outcome as BreakerOutcome};
 use crate::client::{BodySink, HedgeHint};
-use crate::connection::{ConnectionStats, Link, Phase, Timing, validate_message_id};
+use crate::connection::{ConnectionStats, Link, Phase, validate_message_id};
 use crate::downloads::{self, Demand, Downloads, Lane, Permit};
 use crate::io_runtime::{IoRuntime, ShardContext, ShardLease};
 use crate::sim::Instant;
@@ -612,6 +612,24 @@ impl State {
         self.workers.iter().filter(|w| !w.tx.is_closed()).count()
     }
 
+    /// Failed writers still hold slots until their earlier replies drain.
+    fn writable(&self) -> impl Iterator<Item = &Worker> {
+        self.workers.iter().filter(|w| w.is_writable())
+    }
+
+    /// Workers available for dispatch and how many of those are idle.
+    fn writable_counts(&self) -> (usize, usize) {
+        let mut live = 0;
+        let mut idle = 0;
+        for worker in self.writable() {
+            live += 1;
+            if worker.load.load(Ordering::Relaxed) == 0 {
+                idle += 1;
+            }
+        }
+        (live, idle)
+    }
+
     /// Sockets that hold a slot and finished their handshake, closing ones included.
     const fn open_sockets(&self) -> usize {
         self.slots - self.connecting
@@ -699,6 +717,10 @@ fn attribution_owner(placement: &Attribution) -> Owner {
 }
 
 impl Worker {
+    fn is_writable(&self) -> bool {
+        !self.tx.is_closed() && !self.link.write_broken.load(Ordering::Relaxed)
+    }
+
     /// Lends it to a lease, or with `None` gives it back to production.
     fn place(&mut self, lease: u64, placement: Attribution) {
         self.lease = lease;
@@ -900,6 +922,8 @@ struct Request {
     ticket: Option<Ticket>,
     /// A diagnostic request pinned to one worker; its completion goes to the lease.
     diag: Option<Box<Diag>>,
+    /// When its command was handed to the connection.
+    sent: Option<Instant>,
 }
 
 /// One diagnostic BODY or STAT: its completion, meter and timing travel with the request.
@@ -1020,6 +1044,29 @@ pub struct Completion {
 }
 
 impl Request {
+    /// A reader waits for it now, or it is a recovery probe: its provider is not tested
+    /// again before the answer.
+    fn is_awaited(&self) -> bool {
+        let tag = &self.tag;
+        self.diag.is_none()
+            && tag.workload == Workload::Stream
+            && (tag.demand.as_ref().is_none_or(Demand::is_blocking)
+                || tag.attempt.as_ref().is_some_and(Attempt::is_probe)
+                || tag.stall.as_ref().is_some_and(StallAttempt::is_probe))
+    }
+
+    /// Its decoded size, a few percent less than the reply on the wire. `None` when the
+    /// caller did not state it, as for an import.
+    fn reply_size(&self) -> Option<u64> {
+        match self.command {
+            Command::Stat => Some(0),
+            Command::Body => {
+                let size = self.tag.probe.as_ref().map_or(0, |probe| probe.size);
+                (size > 0).then_some(u64::from(size))
+            }
+        }
+    }
+
     /// The caller stopped waiting: the reply is drained, or skipped if not yet sent.
     fn left(&self) -> bool {
         match &self.diag {
@@ -1766,16 +1813,7 @@ impl Pool {
         }
         let limit = self.limit(&state);
         let room = limit.saturating_sub(state.total_occupied());
-        let mut live = 0;
-        let mut idle = 0;
-        for worker in &state.workers {
-            if !worker.tx.is_closed() {
-                live += 1;
-                if worker.load.load(Ordering::Relaxed) == 0 {
-                    idle += 1;
-                }
-            }
-        }
+        let (live, idle) = state.writable_counts();
         drop(state);
         let hold_headroom = State::hold_background_headroom(limit, idle, room);
         let usable_live = if hold_headroom { live - idle } else { live };
@@ -1818,7 +1856,7 @@ impl Pool {
     /// Whether requests skip this provider: new connects wait and none is open.
     pub(crate) fn blocked(&self) -> bool {
         let state = self.lock();
-        !state.may_dial(Instant::now()) && state.live() == 0
+        !state.may_dial(Instant::now()) && state.writable().next().is_none()
     }
 
     /// Tries a login now, as the next probe of a paused provider would, and ends the
@@ -1842,17 +1880,20 @@ impl Pool {
                     return Err("The provider settings changed; try again.".into());
                 }
                 state.workers.retain(|w| !w.tx.is_closed());
-                if !state.workers.is_empty() {
+                if state.writable().next().is_some() {
                     return Ok(());
                 }
                 let now = Instant::now();
                 let recovery = state.recovery(now).copied();
                 let probing = state.pause.as_ref().is_some_and(|p| p.probing.is_some())
                     || recovery.is_some_and(|r| r.probing.is_some());
-                let local_busy =
-                    probing || state.retrying > 0 || state.slots >= self.config.max_connections;
-                if joined && !local_busy {
-                    // The probe this joined ended without opening a connection.
+                let full = state.slots >= self.config.max_connections;
+                // Join an ordinary login when full. Keep waiting for it even
+                // if an unrelated draining socket frees a slot first.
+                let joining =
+                    probing || state.retrying > 0 || (state.connecting > 0 && (full || joined));
+                if joined && !joining {
+                    // The login this joined ended without opening a connection.
                     return Err(state.connect_error.clone().unwrap_or_else(|| {
                         if recovery.is_some_and(|r| r.refused) {
                             "The provider is still releasing a closed connection; try again shortly."
@@ -1862,10 +1903,10 @@ impl Pool {
                         }
                     }));
                 }
-                if local_busy {
+                if joining {
                     joined = true;
                     Action::Wait
-                } else if state.dial_hold {
+                } else if full || state.dial_hold {
                     Action::Wait
                 } else if let Some(wait_until) = recovery
                     .filter(|r| r.refused && now < r.next_at)
@@ -2027,7 +2068,7 @@ impl Pool {
             return false;
         }
         let idle = state.workers.iter().any(|w| {
-            !w.tx.is_closed() && avoid != Some(w.link.id) && w.load.load(Ordering::Relaxed) == 0
+            w.is_writable() && avoid != Some(w.link.id) && w.load.load(Ordering::Relaxed) == 0
         });
         let spare = !idle && {
             let open = state.slots;
@@ -2074,7 +2115,7 @@ impl Pool {
             return None;
         }
         let mut idle = state.workers.iter().filter(|w| {
-            w.link.id != avoided && !w.tx.is_closed() && w.load.load(Ordering::Relaxed) == 0
+            w.link.id != avoided && w.is_writable() && w.load.load(Ordering::Relaxed) == 0
         });
         let worker = idle.next()?;
         // Leave one idle worker for a head, including one arriving just after us.
@@ -2119,6 +2160,7 @@ impl Pool {
             recorded: false,
             ticket: Some(ticket),
             diag: None,
+            sent: None,
         });
         drop(state);
         Some(rx)
@@ -2575,6 +2617,7 @@ impl Pool {
                 recorded: false,
                 ticket: Some(ticket),
                 diag: None,
+                sent: None,
             };
             if let Some(charge) = &mut charge {
                 charge.send();
@@ -2641,8 +2684,7 @@ impl Pool {
                 let dial = state.may_dial(Instant::now());
                 let spare = state.total_occupied() < limit && held.is_none() && dial;
                 let idle = state
-                    .workers
-                    .iter()
+                    .writable()
                     .any(|w| w.load.load(Ordering::Relaxed) == 0 && fresh.avoid != Some(w.link.id));
                 if idle || spare {
                     return Ok(());
@@ -2650,7 +2692,8 @@ impl Pool {
                 if deadline.is_some_and(|d| now >= d) {
                     return Err(Failure::Request(Error::Unavailable));
                 }
-                if !dial && state.workers.is_empty() {
+                let n = state.writable().count();
+                if !dial && n == 0 {
                     return Err(Failure::Paused(Error::Unavailable));
                 }
                 if open == 0
@@ -2664,7 +2707,6 @@ impl Pool {
                         Failure::Connect(Error::Unavailable)
                     });
                 }
-                let n = state.workers.len();
                 let has_fallback = state
                     .workers
                     .iter()
@@ -2801,21 +2843,18 @@ impl Pool {
                 let held = state.held(open);
                 let now_std = Instant::now();
                 let dial = state.may_dial(now_std);
-                let idle_count = state
-                    .workers
-                    .iter()
-                    .filter(|worker| worker.load.load(Ordering::Relaxed) == 0)
-                    .count();
+                let (writable, idle_count) = state.writable_counts();
                 let hold_headroom =
                     !stream && State::hold_background_headroom(limit, idle_count, room);
                 let spare = room > 0 && !hold_headroom && held.is_none() && dial;
-                let live = !state.workers.is_empty();
+                let live = writable > 0;
+                // Tie breaking uses indices into the full worker list.
                 let n = state.workers.len();
                 let usable_live = if is_fresh {
                     state
                         .workers
                         .iter()
-                        .any(|w| fresh_fallback_candidate(w, n, avoid_connection, stall_age))
+                        .any(|w| fresh_fallback_candidate(w, writable, avoid_connection, stall_age))
                 } else {
                     live
                 };
@@ -2823,10 +2862,9 @@ impl Pool {
                 // avoids it leaves it to ordinary requests.
                 let reserve_for_fresh = !is_fresh
                     && idle_count == 1
-                    && state.workers.len() > 1
+                    && writable > 1
                     && state
-                        .workers
-                        .iter()
+                        .writable()
                         .find(|w| w.load.load(Ordering::Relaxed) == 0)
                         .is_some_and(|idle| {
                             state
@@ -2840,10 +2878,17 @@ impl Pool {
                 // ahead of a clean one: promoting an indebted socket under a cap would
                 // spend shared download bandwidth draining abandoned diagnostic replies.
                 let avoid_indebted = is_fresh || self.endpoint.is_bandwidth_limited();
+                // A reader waits for this fetch. Sockets that owe test replies hold it back
+                // until those are read, so their backlog says too little: count load then.
+                let soonest = stream
+                    && !is_fresh
+                    && deadline.is_some()
+                    && !state.workers.iter().any(owes_diagnostic);
                 let best = state
                     .workers
                     .iter()
                     .enumerate()
+                    .filter(|(_, worker)| worker.is_writable())
                     .filter(|(_, worker)| !hold_headroom || worker.load.load(Ordering::Relaxed) > 0)
                     .min_by_key(|&(i, w)| {
                         let load = w.load.load(Ordering::Relaxed);
@@ -2857,6 +2902,13 @@ impl Pool {
                         let indebted = owes_diagnostic(w);
                         let effective_load = load.saturating_add(usize::from(indebted));
                         let yield_idle = reserve_for_fresh && load == 0;
+                        // Pipeline behind the replies that end soonest, not the fewest.
+                        // A worker that has not reported its backlog yet comes last.
+                        let backlog = match w.link.backlog() {
+                            _ if !soonest || load == 0 => 0,
+                            0 => u64::MAX,
+                            backlog => backlog,
+                        };
                         // Prefer the lowest-index healthy idle socket (matching v2.1.0) so
                         // low-concurrency bursts reuse warm TCP congestion windows under
                         // Linux tcp_slow_start_after_idle without favoring slow finishers;
@@ -2871,6 +2923,7 @@ impl Pool {
                             stalled,
                             avoid_indebted && indebted,
                             yield_idle,
+                            backlog,
                             effective_load,
                             indebted,
                             tie,
@@ -2886,7 +2939,12 @@ impl Pool {
                             || (!is_fresh && (impatient || (!spare && state.connecting == 0)))
                             || (is_fresh
                                 && fallback_armed
-                                && fresh_fallback_candidate(w, n, avoid_connection, stall_age)
+                                && fresh_fallback_candidate(
+                                    w,
+                                    writable,
+                                    avoid_connection,
+                                    stall_age,
+                                )
                                 && (impatient || !spare)) =>
                     {
                         let ahead = w.load.load(Ordering::Relaxed);
@@ -2899,6 +2957,11 @@ impl Pool {
                             ahead,
                             w.link.id,
                         );
+                        if soonest && ahead > 0 {
+                            // Its worker has not counted this fetch yet. Until it does,
+                            // the next one goes elsewhere.
+                            w.link.set_backlog(Duration::ZERO);
+                        }
                         if ahead > 0 {
                             state.next_pick = index.wrapping_add(1);
                         }
@@ -3137,9 +3200,9 @@ impl Pool {
     fn has_fresh_fallback(&self, avoid: Option<u32>, stall_age: Duration) -> bool {
         let mut state = self.lock();
         state.workers.retain(|w| !w.tx.is_closed());
-        let n = state.workers.len();
+        let n = state.writable().count();
         state.workers.iter().any(|w| {
-            (w.load.load(Ordering::Relaxed) == 0 && avoid != Some(w.link.id))
+            (w.is_writable() && w.load.load(Ordering::Relaxed) == 0 && avoid != Some(w.link.id))
                 || fresh_fallback_candidate(w, n, avoid, stall_age)
         })
     }
@@ -3865,6 +3928,7 @@ impl Pool {
             recorded: false,
             ticket: Some(ticket),
             diag: Some(Box::new(diag)),
+            sent: None,
         };
         member.tx.try_send(request).map_err(|error| {
             let closed = matches!(error, mpsc::error::TrySendError::Closed(_));
@@ -3897,7 +3961,7 @@ impl Member {
     }
 
     pub(crate) fn is_closed(&self) -> bool {
-        self.tx.is_closed()
+        self.tx.is_closed() || self.link.write_broken.load(Ordering::Relaxed)
     }
 }
 
@@ -4264,9 +4328,7 @@ impl Slot {
     fn retire(&self, rx: &mut mpsc::Receiver<Request>, floor: usize) -> bool {
         let state = self.lock();
         // A diagnostic's worker waits for its owner, however long it is idle.
-        if state.lent.iter().any(|w| w.link.id == self.id)
-            || state.workers.iter().filter(|w| !w.tx.is_closed()).count() <= floor
-        {
+        if state.lent.iter().any(|w| w.link.id == self.id) || state.writable().count() <= floor {
             return false;
         }
         // Remove it from dispatch under the same lock that protects the warm floor.
@@ -4328,14 +4390,15 @@ impl Drop for Retrying<'_> {
 /// when the caller did not identify which socket it is racing.
 fn fresh_fallback_candidate(
     worker: &Worker,
-    workers_len: usize,
+    writable_count: usize,
     avoid: Option<u32>,
     stall_age: Duration,
 ) -> bool {
-    avoid != Some(worker.link.id)
+    worker.is_writable()
+        && avoid != Some(worker.link.id)
         && !worker.link.is_suspected_stalled(stall_age)
         && !owes_diagnostic(worker)
-        && (avoid.is_some() || workers_len > 1)
+        && (avoid.is_some() || writable_count > 1)
 }
 
 /// Whether a production worker still owes replies to a diagnostic lease: a request
@@ -4421,15 +4484,11 @@ async fn settle(
 /// lease finish tearing down before `Slot::drop` frees occupancy and sends `Goodbye::Lost`.
 struct WorkerRun {
     conn: Connection,
-    rx: mpsc::Receiver<Request>,
     config: PoolConfig,
     usage: Option<Arc<Usage>>,
-    host: String,
-    owner: Owner,
+    pipeline: Pipeline,
     placed: watch::Receiver<Attribution>,
     detached: bool,
-    in_flight: VecDeque<Request>,
-    parked: Option<Request>,
     placing: bool,
     handover_deadline: Option<tokio::time::Instant>,
     shard: Option<ShardContext>,
@@ -4463,17 +4522,25 @@ async fn run(
 ) {
     let in_flight = VecDeque::with_capacity(config.pipeline_depth);
     run_loop(WorkerRun {
-        slot,
         conn,
-        rx,
         config,
         usage,
-        host,
-        owner,
+        pipeline: Pipeline {
+            rx,
+            in_flight,
+            unsent: VecDeque::new(),
+            parked: None,
+            owner,
+            overtaken: 0,
+            depth: config.pipeline_depth,
+            host,
+            changed: Arc::clone(&slot.changed),
+            reading: Reading::default(),
+            pace: Pace::default(),
+        },
+        slot,
         placed,
         detached,
-        in_flight,
-        parked: None,
         placing: true,
         handover_deadline: None,
         shard,
@@ -4541,19 +4608,24 @@ fn try_migrate(
 
 async fn run_loop(mut state: WorkerRun) {
     loop {
-        if state.in_flight.is_empty() {
-            let request = if let Some(request) = state.parked.take() {
+        // Nothing was sent ahead of the next reply: its status wait is a full latency.
+        let mut idle_wire = false;
+        let pipeline = &mut state.pipeline;
+        if pipeline.in_flight.is_empty() {
+            idle_wire = true;
+            state.conn.link().set_backlog(Duration::ZERO);
+            let request = if let Some(request) = pipeline.next_waiting() {
                 request
             } else {
-                settle(&mut state.conn, &mut state.owner, &mut state.placed).await;
-                if state.owner.is_none() {
+                settle(&mut state.conn, &mut pipeline.owner, &mut state.placed).await;
+                if pipeline.owner.is_none() {
                     state.handover_deadline = None;
                 }
                 state.conn.link().set(Phase::Idle);
                 let mut received = None;
                 let idle = tokio::select! {
                     biased;
-                    request = state.rx.recv() => {
+                    request = pipeline.rx.recv() => {
                         received = request;
                         Idle::Received
                     }
@@ -4569,7 +4641,7 @@ async fn run_loop(mut state: WorkerRun) {
                     Idle::Received => {
                         let Some(request) = received else {
                             state.slot.closing();
-                            settle(&mut state.conn, &mut state.owner, &mut state.placed).await;
+                            settle(&mut state.conn, &mut pipeline.owner, &mut state.placed).await;
                             let quit = state.conn.quit_verified().await;
                             drop(state.shard);
                             state.slot.goodbye(quit);
@@ -4578,11 +4650,12 @@ async fn run_loop(mut state: WorkerRun) {
                         request
                     }
                     Idle::HungUp => {
-                        drop(state.rx);
+                        let host = std::mem::take(&mut pipeline.host);
+                        drop(state.pipeline);
                         state.slot.changed.notify_waiters();
                         let reason = state.conn.hang_up_reason().await;
                         tracing::debug!(
-                            host = state.host.as_str(),
+                            host = host.as_str(),
                             %reason,
                             "provider closed an idle connection"
                         );
@@ -4594,11 +4667,12 @@ async fn run_loop(mut state: WorkerRun) {
                         } else {
                             state.config.min_connections
                         };
-                        if state.slot.retire(&mut state.rx, floor) {
-                            // Closed before QUIT, so no request is sent to this connection.
-                            drop(state.rx);
+                        if state.slot.retire(&mut pipeline.rx, floor) {
+                            // A request racing retirement can retry before QUIT.
+                            let mut owner = pipeline.owner;
+                            drop(state.pipeline);
                             state.slot.closing();
-                            settle(&mut state.conn, &mut state.owner, &mut state.placed).await;
+                            settle(&mut state.conn, &mut owner, &mut state.placed).await;
                             let quit = state.conn.quit_verified().await;
                             drop(state.shard);
                             state.slot.goodbye(quit);
@@ -4618,7 +4692,10 @@ async fn run_loop(mut state: WorkerRun) {
                 }
             };
             let next = request.owner();
-            if next != state.owner {
+            if next != pipeline.owner {
+                if request.left() {
+                    continue;
+                }
                 // Nothing is in flight: the switch falls between two owners' replies.
                 state
                     .conn
@@ -4627,29 +4704,21 @@ async fn run_loop(mut state: WorkerRun) {
                         next.is_some_and(|(_, uncapped)| uncapped),
                     )
                     .await;
-                state.owner = next;
+                pipeline.owner = next;
                 state.handover_deadline = None;
             }
-            enqueue(&mut state.conn, &mut state.in_flight, request);
-        }
-        while state.in_flight.len() < state.config.pipeline_depth && state.parked.is_none() {
-            match state.rx.try_recv() {
-                Ok(request) if request.owner() == state.owner || request.left() => {
-                    enqueue(&mut state.conn, &mut state.in_flight, request);
-                }
-                Ok(request) => state.parked = Some(request),
-                Err(_) => break,
-            }
+            pipeline.enqueue(&mut state.conn, request, false);
         }
         if let Err(error) = state.conn.flush().await {
-            let head = state.in_flight.pop_front();
-            dropped(&state.host, &error, state.in_flight.len() + state.rx.len());
+            pipeline.rx.close();
+            let head = pipeline.in_flight.pop_front();
+            dropped(&pipeline.host, &error, pipeline.queued());
             if let Some(request) = head {
                 request.answer(Err(error), Duration::ZERO, None, false);
             }
             return;
         }
-        let Some(mut request) = state.in_flight.pop_front() else {
+        let Some(mut request) = pipeline.in_flight.pop_front() else {
             continue;
         };
         let provider = request.tag.provider;
@@ -4666,27 +4735,47 @@ async fn run_loop(mut state: WorkerRun) {
         let progress = request.diag.as_ref().map(|d| Arc::clone(&d.progress));
         state.conn.serve(wait, abandoned, diag, progress);
         let before = state.conn.consumed();
+        pipeline.reading = Reading {
+            size: request.reply_size(),
+            from: before,
+        };
         let head = diag.then(Instant::now);
         let mut reply_wait = None;
+        let mut body_from = None;
         let (result, cut) = {
             let (command, tag) = (&request.command, &request.tag);
             let read = async {
+                if pipeline.in_flight.is_empty() {
+                    state.conn.finish_follower().await?;
+                }
+                // Even a fully buffered reply should refill the window.
+                poll_fn(|cx| {
+                    pipeline.drive(&mut state.conn, cx);
+                    Poll::Ready(())
+                })
+                .await;
                 match command {
                     Command::Body => state
                         .conn
-                        .read_body_for(
+                        .read_body_pipelined(
                             tag.workload,
                             tag.progress.as_ref(),
                             tag.expect,
                             tag.needs_size,
+                            Some(&mut *pipeline),
                             |wait| {
                                 reply_wait = Some(wait);
+                                body_from = Some(Instant::now());
                                 tag.step(Step::Receiving { provider });
                             },
                         )
                         .await
                         .map(Some),
-                    Command::Stat => state.conn.read_stat().await.map(|()| None),
+                    Command::Stat => state
+                        .conn
+                        .read_stat_pipelined(Some(&mut *pipeline))
+                        .await
+                        .map(|()| None),
                 }
             };
             let mut read = pin!(read);
@@ -4742,17 +4831,32 @@ async fn run_loop(mut state: WorkerRun) {
                 (None, None) => (read.await, false),
             }
         };
-        let drain_cut = state.conn.served();
-        let timing = match request.command {
-            Command::Body => state.conn.timing(),
-            Command::Stat => Timing::default(),
-        };
+        let (drain_cut, timing) = state.conn.served();
+        if let (Some(wait), Some(from)) = (reply_wait, body_from) {
+            if idle_wire {
+                pipeline.pace.answered(wait);
+            } else if let Some(sent) = request.sent {
+                pipeline
+                    .pace
+                    .followed(wait, from.saturating_duration_since(sent));
+            }
+            // A missing article says nothing about the size of the others.
+            if !matches!(result, Err(Error::NotFound | Error::Status { .. })) {
+                pipeline
+                    .pace
+                    .delivered(state.conn.consumed() - before, from.elapsed());
+            }
+        } else if idle_wire {
+            // A STAT is not measured, and must not hold back the next one either.
+            pipeline.pace.doubtful = false;
+        }
         if let Some(diag) = request.diag.as_mut() {
             diag.head = head;
             diag.body_wait = timing.body_wait;
             diag.wire_bytes = state.conn.consumed() - before;
         }
         if cut {
+            pipeline.rx.close();
             if let Some(diag) = request.diag.as_ref()
                 && (!state.detached || !diag.detached_armed.load(Ordering::Acquire))
             {
@@ -4772,12 +4876,19 @@ async fn run_loop(mut state: WorkerRun) {
         if let Err(error) = &result
             && !reusable
         {
-            dropped(&state.host, error, state.in_flight.len() + state.rx.len());
+            pipeline.rx.close();
+            dropped(&pipeline.host, error, pipeline.queued());
         }
         // A dropped receiver means the caller was cancelled; the reply is drained anyway.
         request.answer(result, timing.decode, reply_wait, drain_cut);
         if !reusable {
             return;
+        }
+        if link.write_broken.load(Ordering::Relaxed) {
+            if pipeline.in_flight.is_empty() {
+                return;
+            }
+            continue;
         }
         if let Some(ctx) = state.shard.as_mut()
             && let Some((target, target_lease)) = ctx.maybe_rebalance()
@@ -4795,24 +4906,302 @@ fn dropped(host: &str, error: &Error, requeued: usize) {
     tracing::debug!(host, reason = %error, requeued, "provider connection dropped");
 }
 
-fn enqueue(conn: &mut Connection, in_flight: &mut VecDeque<Request>, mut request: Request) {
-    // The caller left while it was queued: sending it would only delay the requests
-    // behind it. Dropping records it cancelled.
-    if request.left() {
-        return;
+/// The current reply is outside the queue. Its worker alone drives both
+/// directions, including across cancellation and diagnostic handover.
+pub(crate) struct Pipeline {
+    in_flight: VecDeque<Request>,
+    /// Taken from `unsent` as the next to send, but it has to wait for an empty wire.
+    parked: Option<Request>,
+    /// Received but not sent, so a caller that leaves costs nothing here.
+    unsent: VecDeque<Request>,
+    rx: mpsc::Receiver<Request>,
+    owner: Owner,
+    /// How many requests went out ahead of the oldest unsent one.
+    overtaken: u8,
+    depth: usize,
+    host: String,
+    changed: Arc<Notify>,
+    reading: Reading,
+    pace: Pace,
+}
+
+/// The reply being read: its stated size and the connection's byte count before it.
+#[derive(Default)]
+struct Reading {
+    size: Option<u64>,
+    from: u64,
+}
+
+/// How one connection answers and delivers. A command cannot be taken back once sent:
+/// when its caller leaves, the whole reply is still drained, in front of the next seek.
+/// So a command nobody waits for goes out only when the wire is about to run dry.
+#[derive(Debug, Default)]
+struct Pace {
+    /// From a BODY sent on an idle connection to its status line.
+    latency: Option<Duration>,
+    /// What 1 KiB of a reply takes, with decoding and local bandwidth pacing.
+    kib: Option<Duration>,
+    /// What a BODY reply brought lately, for requests that do not state their size.
+    size: u64,
+    /// How long the wire usually waits for a reply that was asked for ahead. Not zero
+    /// when the provider looks each article up only after the previous reply.
+    gap: Duration,
+    /// A reply came later than `latency` and `gap` explain. Nothing is sent ahead until
+    /// the wire was idle once and the latency is measured again.
+    doubtful: bool,
+}
+
+impl Pace {
+    /// A reply shorter than this says little about the transfer rate.
+    const MIN_SAMPLE: u64 = 64 * 1024;
+    /// About 10 MB/s, to compare connections before their first reply.
+    const ASSUMED_KIB: Duration = Duration::from_micros(100);
+    /// The usual article, until the first reply shows what this connection reads.
+    const ASSUMED_SIZE: u64 = 750_000;
+
+    /// The status line of a BODY sent on an idle connection came after `wait`.
+    fn answered(&mut self, wait: Duration) {
+        let doubted = std::mem::take(&mut self.doubtful);
+        self.latency = Some(match self.latency {
+            // The second late reply in a row: the latency did go up.
+            Some(known) if doubted && wait > known => wait,
+            known => Self::smooth(known, wait),
+        });
     }
-    let sent = match request.command {
-        Command::Body => conn.send_body(&request.message_id),
-        Command::Stat => conn.send_stat(&request.message_id),
-    };
-    match sent {
-        Ok(()) => {
-            if let Some(diag) = request.diag.as_mut() {
-                diag.sent = true;
-            }
-            in_flight.push_back(request);
+
+    /// The status line of a BODY sent behind other replies came `wait` after the last of
+    /// them. A busy connection is never idle, so only this shows that latency went up.
+    fn followed(&mut self, wait: Duration, since_sent: Duration) {
+        if let Some(known) = self.latency {
+            // A command that had to go out late also waits, but not longer than `known`.
+            self.doubtful |= wait > self.gap + known / 2 && since_sent > known + known / 2;
+            self.gap = Self::smooth(Some(self.gap), wait);
         }
-        Err(error) => request.answer(Err(error), Duration::ZERO, None, false),
+    }
+
+    fn delivered(&mut self, bytes: u64, took: Duration) {
+        self.size = if self.size == 0 {
+            bytes
+        } else {
+            (self.size * 3 + bytes) / 4
+        };
+        if bytes >= Self::MIN_SAMPLE {
+            let kib = u32::try_from(bytes / 1024).unwrap_or(u32::MAX);
+            self.kib = Some(Self::smooth(self.kib, took / kib));
+        }
+    }
+
+    fn smooth(old: Option<Duration>, sample: Duration) -> Duration {
+        old.map_or(sample, |old| (old * 3 + sample) / 4)
+    }
+
+    /// Expected time until `bytes` of replies have arrived.
+    fn time_for(&self, bytes: u64) -> Duration {
+        let kib = u32::try_from(bytes / 1024).unwrap_or(u32::MAX);
+        self.kib.unwrap_or(Self::ASSUMED_KIB).saturating_mul(kib)
+    }
+
+    /// Whether the next command must go out now, with `owed` reply bytes still to come,
+    /// for its reply to follow without a gap. Half a latency of margin covers replies
+    /// that take longer than usual. An unmeasured connection does not hold back.
+    ///
+    /// Until the current reply has `started`, the wire is not running low yet. Its first
+    /// bytes are early enough to send the next command if the rest takes a latency.
+    fn is_due(&self, owed: u64, started: bool) -> bool {
+        match (self.latency, self.kib) {
+            (Some(latency), Some(_)) => {
+                let margin = if started { latency / 2 } else { Duration::ZERO };
+                !self.doubtful && self.time_for(owed) <= latency + margin
+            }
+            _ => true,
+        }
+    }
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        // Stop dispatch before any ticket wakes a waiter. Fields then drop
+        // in the order their requests would have been answered.
+        self.rx.close();
+    }
+}
+
+impl Pipeline {
+    const MAX_OVERTAKEN: u8 = 2;
+
+    /// Sends what is due while the current reply arrives. A blocked write registers
+    /// this task alongside the socket read. Keep exactly one unfinished command at the
+    /// tail, even on a partial TLS write.
+    ///
+    /// Every read of the socket calls this, so a request whose caller leaves is noticed
+    /// with the next bytes. One that a reader catches up with wakes this task itself,
+    /// since the wire can be silent just then.
+    pub(crate) fn drive(&mut self, conn: &mut Connection, cx: &mut Context<'_>) {
+        while !conn.link().write_broken.load(Ordering::Relaxed) {
+            match conn.poll_follower(cx) {
+                Poll::Pending => break,
+                Poll::Ready(Err(error)) => {
+                    tracing::debug!(
+                        host = self.host.as_str(),
+                        reason = %error,
+                        "provider pipeline write failed"
+                    );
+                    // Keep rx alive until earlier replies finish. Closing it now would
+                    // also hide this worker from abort and release.
+                    conn.link().write_broken.store(true, Ordering::Relaxed);
+                    // The failed command is the tail, in front of the unsent requests.
+                    let tail = [self.parked.take(), self.in_flight.pop_back()];
+                    for request in tail.into_iter().flatten() {
+                        self.unsent.push_front(request);
+                    }
+                    self.changed.notify_waiters();
+                    break;
+                }
+                Poll::Ready(Ok(())) => {}
+            }
+            if self.parked.is_some() {
+                break;
+            }
+            while let Poll::Ready(Some(request)) = self.rx.poll_recv(cx) {
+                self.unsent.push_back(request);
+            }
+            // Before `next_due` looks, so a reader that arrives in between is not missed.
+            for request in &self.unsent {
+                if let Some(demand) = &request.tag.demand {
+                    let _ = demand.poll_blocking(cx);
+                }
+            }
+            let Some(request) = self.next_due(conn.consumed()) else {
+                break;
+            };
+            self.enqueue(conn, request, true);
+        }
+        if conn.link().write_broken.load(Ordering::Relaxed) {
+            self.release_unsent(cx);
+        }
+        conn.link().set_backlog(self.backlog(conn.consumed()));
+    }
+
+    /// Nothing more can be sent here, so what was not sent is tried elsewhere now and
+    /// not after the replies to come. A diagnostic must report its end in order, when
+    /// the connection closes.
+    fn release_unsent(&mut self, cx: &mut Context<'_>) {
+        while let Poll::Ready(Some(request)) = self.rx.poll_recv(cx) {
+            self.unsent.push_back(request);
+        }
+        self.unsent.retain(|request| request.diag.is_some());
+    }
+
+    /// When a fetch a reader waits for could be answered here: after the replies to
+    /// come and the fetches other readers wait for. Never zero, which means unknown.
+    fn backlog(&self, consumed: u64) -> Duration {
+        let awaited = self.unsent.iter().filter(|r| r.is_awaited());
+        let awaited: u64 = awaited.map(|r| self.size_of(r.reply_size())).sum();
+        let time = self.pace.time_for(self.owed(consumed) + awaited);
+        time.max(Duration::from_nanos(1))
+    }
+
+    fn size_of(&self, stated: Option<u64>) -> u64 {
+        stated.unwrap_or(match self.pace.size {
+            0 => Pace::ASSUMED_SIZE,
+            usual => usual,
+        })
+    }
+
+    /// Reply bytes still to come for the commands already sent.
+    fn owed(&self, consumed: u64) -> u64 {
+        let read = consumed.saturating_sub(self.reading.from);
+        let queued = self.in_flight.iter().map(|r| self.size_of(r.reply_size()));
+        self.size_of(self.reading.size).saturating_sub(read) + queued.sum::<u64>()
+    }
+
+    /// The next request to send behind the replies still to come, if one is due.
+    fn next_due(&mut self, consumed: u64) -> Option<Request> {
+        let gone = |r: &Request| r.diag.is_none() && r.left();
+        if self.unsent.front().is_some_and(gone) {
+            self.overtaken = 0;
+        }
+        // Unsent, so dropping it frees its permits now. A diagnostic must still
+        // report its end in order.
+        self.unsent.retain(|r| !gone(r));
+        // The current reply counts towards the depth.
+        if self.in_flight.len() + 1 >= self.depth {
+            return None;
+        }
+        let next = self.next_index();
+        let request = self.unsent.get(next)?;
+        let held_back =
+            request.diag.is_none() && !request.is_awaited() && self.overtaken < Self::MAX_OVERTAKEN;
+        let started = consumed > self.reading.from;
+        if held_back && !self.pace.is_due(self.owed(consumed), started) {
+            return None;
+        }
+        self.take_unsent(next)
+    }
+
+    /// Requests that are lost with the connection, behind the current one.
+    fn queued(&self) -> usize {
+        self.in_flight.len()
+            + self.unsent.len()
+            + usize::from(self.parked.is_some())
+            + self.rx.len()
+    }
+
+    /// The first request of an idle connection, received earlier or parked.
+    fn next_waiting(&mut self) -> Option<Request> {
+        self.reading = Reading::default();
+        self.parked
+            .take()
+            .or_else(|| self.take_unsent(self.next_index()))
+    }
+
+    /// Where the next request to send is in `unsent`: what a reader waits for goes
+    /// first, the rest in order. A diagnostic keeps its place, and readers cannot hold
+    /// up an older request forever.
+    fn next_index(&self) -> usize {
+        if self.overtaken >= Self::MAX_OVERTAKEN {
+            return 0;
+        }
+        self.unsent
+            .iter()
+            .take_while(|r| r.diag.is_none())
+            .position(Request::is_awaited)
+            .unwrap_or(0)
+    }
+
+    fn take_unsent(&mut self, index: usize) -> Option<Request> {
+        self.overtaken = if index == 0 { 0 } else { self.overtaken + 1 };
+        self.unsent.remove(index)
+    }
+
+    fn enqueue(&mut self, conn: &mut Connection, mut request: Request, following: bool) {
+        if request.left() {
+            // Unsent production requests can release their permits immediately.
+            // A cancelled diagnostic must publish its completion behind earlier
+            // replies on this worker. Drop it when it reaches the head.
+            if following && request.diag.is_some() {
+                self.parked = Some(request);
+            }
+            return;
+        }
+        if request.owner() != self.owner {
+            self.parked = Some(request);
+            return;
+        }
+        let sent = match request.command {
+            Command::Body => conn.send_body(&request.message_id),
+            Command::Stat => conn.send_stat(&request.message_id),
+        };
+        match sent {
+            Ok(()) => {
+                if let Some(diag) = request.diag.as_mut() {
+                    diag.sent = true;
+                }
+                request.sent = Some(Instant::now());
+                self.in_flight.push_back(request);
+            }
+            Err(error) => request.answer(Err(error), Duration::ZERO, None, false),
+        }
     }
 }
 
@@ -5282,6 +5671,510 @@ mod tests {
             let held = tag.probe.as_ref().and_then(|p| p.held.as_ref()).unwrap();
             assert_eq!(held.total_held(), 0);
         }
+    }
+
+    #[test]
+    fn a_measured_connection_asks_for_more_one_and_a_half_latencies_early() {
+        let mut pace = Pace::default();
+        assert!(
+            pace.is_due(u64::MAX, true),
+            "unmeasured: as before, up to the depth"
+        );
+        pace.answered(Duration::from_millis(40));
+        pace.delivered(1024, Duration::from_secs(1));
+        assert!(pace.is_due(u64::MAX, true), "a short reply is no measure");
+        // 10 MB/s: 60 ms are 600 KiB.
+        pace.delivered(1_000 * 1024, Duration::from_millis(100));
+        assert!(pace.is_due(600 * 1024, true));
+        assert!(!pace.is_due(601 * 1024, true));
+        // The current reply has not started: its first bytes come early enough.
+        assert!(pace.is_due(400 * 1024, false));
+        assert!(!pace.is_due(401 * 1024, false));
+        assert_eq!(pace.time_for(1_000 * 1024), Duration::from_millis(100));
+        // One slow reply moves both a quarter of the way.
+        pace.answered(Duration::from_millis(80));
+        pace.delivered(1_000 * 1024, Duration::from_millis(500));
+        assert_eq!(pace.latency, Some(Duration::from_millis(50)));
+        assert_eq!(pace.time_for(1_000 * 1024), Duration::from_millis(200));
+    }
+
+    #[test]
+    fn a_late_reply_has_the_latency_measured_again() {
+        let ms = Duration::from_millis;
+        let mut pace = Pace::default();
+        pace.answered(ms(20));
+        pace.delivered(1_000 * 1024, ms(100));
+        // Its command went out late, or the usual wait of this provider.
+        pace.followed(ms(20), ms(25));
+        assert!(pace.is_due(0, true));
+        // 100 ms after it was sent: the latency went up. Nothing more is sent ahead.
+        pace.followed(ms(70), ms(100));
+        assert!(!pace.is_due(0, true));
+        pace.answered(ms(100));
+        assert_eq!(pace.latency, Some(ms(100)));
+        assert!(pace.is_due(0, true));
+        // A provider that always makes the wire wait is not measured again each time.
+        for _ in 0..20 {
+            pace.followed(ms(60), ms(200));
+        }
+        pace.answered(ms(100));
+        pace.followed(ms(80), ms(200));
+        assert!(pace.is_due(0, true));
+    }
+
+    /// A connection reading a reply of `size` from byte 1,000 on, with requests that
+    /// have this demand unsent. 40 ms latency, 10 MB/s.
+    fn reading(
+        size: Option<u64>,
+        unsent: Vec<Demand>,
+    ) -> (Pipeline, Vec<oneshot::Receiver<Reply>>) {
+        let mut callers = Vec::new();
+        let unsent = unsent.into_iter().map(|demand| {
+            let (reply, caller) = oneshot::channel();
+            callers.push(caller);
+            Request {
+                command: Command::Body,
+                message_id: "unsent@test".into(),
+                reply: Some(reply),
+                tag: Tag {
+                    workload: Workload::Stream,
+                    demand: Some(demand),
+                    ..Tag::UNTRACKED
+                },
+                started: Instant::now(),
+                recorded: false,
+                ticket: None,
+                diag: None,
+                sent: None,
+            }
+        });
+        let mut pipeline = Pipeline {
+            in_flight: VecDeque::new(),
+            parked: None,
+            unsent: unsent.collect(),
+            rx: mpsc::channel(1).1,
+            owner: None,
+            overtaken: 0,
+            depth: 4,
+            host: String::new(),
+            changed: Arc::default(),
+            reading: Reading { size, from: 1_000 },
+            pace: Pace::default(),
+        };
+        pipeline.pace.answered(Duration::from_millis(40));
+        (pipeline, callers)
+    }
+
+    #[test]
+    fn a_burst_on_an_idle_connection_waits_for_the_first_reply_to_start() {
+        const SIZE: u64 = 500 * 1024;
+        let (mut pipeline, _callers) = reading(Some(SIZE), vec![Demand::read_ahead()]);
+        // The reply takes 50 ms: longer than one latency, shorter than one and a half.
+        pipeline.pace.delivered(SIZE, Duration::from_millis(50));
+        assert!(pipeline.next_due(1_000).is_none(), "nothing arrived yet");
+        assert!(pipeline.next_due(1_001).is_some(), "the reply started");
+    }
+
+    /// An import does not state sizes. Guessing too much would leave the wire dry
+    /// between small articles.
+    #[test]
+    fn an_unstated_size_counts_as_the_usual_reply_of_this_connection() {
+        let (mut pipeline, _callers) = reading(None, vec![Demand::read_ahead()]);
+        // 10 MB/s and 200 KiB each: 20 ms are less than a latency, 80 ms are not.
+        pipeline
+            .pace
+            .delivered(200 * 1024, Duration::from_millis(20));
+        assert_eq!(pipeline.owed(1_000), 200 * 1024);
+        assert!(pipeline.next_due(1_000).is_some());
+        let (mut pipeline, _callers) = reading(None, vec![Demand::read_ahead()]);
+        pipeline
+            .pace
+            .delivered(800 * 1024, Duration::from_millis(80));
+        assert!(pipeline.next_due(1_001).is_none());
+    }
+
+    #[test]
+    fn readers_overtake_an_older_request_only_so_often() {
+        const SIZE: u64 = 800 * 1024;
+        let overtakes = usize::from(Pipeline::MAX_OVERTAKEN);
+        let mut unsent = vec![Demand::read_ahead()];
+        unsent.extend((0..=overtakes).map(|_| Demand::blocking()));
+        let (mut pipeline, _callers) = reading(Some(SIZE), unsent);
+        pipeline.pace.delivered(SIZE, Duration::from_millis(80));
+        pipeline.depth = 1;
+        assert!(pipeline.next_due(1_001).is_none(), "the pipeline is full");
+        pipeline.depth = 2;
+        for _ in 0..overtakes {
+            assert!(pipeline.next_due(1_001).unwrap().is_awaited());
+        }
+        assert!(!pipeline.next_due(1_001).unwrap().is_awaited());
+        assert!(pipeline.next_due(1_001).unwrap().is_awaited());
+    }
+
+    /// Its completion ends the lease, so playback must not keep it waiting.
+    #[test]
+    fn a_reader_does_not_overtake_a_diagnostic() {
+        let unsent = vec![Demand::read_ahead(), Demand::blocking()];
+        let (mut pipeline, _callers) = reading(Some(1), unsent);
+        let (done, _completions) = mpsc::unbounded_channel();
+        pipeline.unsent[0].diag = Some(Box::new(Diag::new(
+            0,
+            0,
+            0,
+            Arc::default(),
+            false,
+            done,
+            CancellationToken::new(),
+            Arc::from([]),
+            Arc::default(),
+            Arc::default(),
+        )));
+        assert!(pipeline.next_due(1_001).unwrap().diag.is_some());
+        assert!(pipeline.next_due(1_001).unwrap().is_awaited());
+    }
+
+    /// Until it is answered, nothing else tests whether the provider recovered.
+    #[test]
+    fn a_recovery_probe_is_not_held_back_as_read_ahead() {
+        const SIZE: u64 = 800 * 1024;
+        let breaker = Arc::new(Breaker::new());
+        let ordinary = breaker.attempt(false).unwrap();
+        breaker
+            .attempt(false)
+            .unwrap()
+            .finish(BreakerOutcome::Fatal);
+        breaker.lapse();
+        let stall = Arc::new(StallGuard::new());
+        stall.demote();
+        stall.lapse();
+        let probes = [(breaker.attempt(false), None), (None, stall.attempt(false))];
+        for (attempt, stall) in probes {
+            assert!(attempt.is_some() || stall.is_some());
+            let unsent = vec![Demand::read_ahead(), Demand::read_ahead()];
+            let (mut pipeline, _callers) = reading(Some(SIZE), unsent);
+            pipeline.pace.delivered(SIZE, Duration::from_millis(80));
+            pipeline.unsent[0].tag.attempt = Some(ordinary.clone());
+            assert!(pipeline.next_due(1_001).is_none(), "both are read-ahead");
+            let probe = &mut pipeline.unsent[1];
+            probe.message_id = "probe@test".into();
+            (probe.tag.attempt, probe.tag.stall) = (attempt, stall);
+            assert_eq!(pipeline.next_due(1_001).unwrap().message_id, "probe@test");
+            assert!(pipeline.next_due(1_001).is_none(), "the other still waits");
+        }
+    }
+
+    #[test]
+    fn the_backlog_counts_waiting_fetches_and_is_never_zero_while_reading() {
+        const SIZE: u64 = 200 * 1024;
+        let wait = |unsent| {
+            let (mut pipeline, _callers) = reading(Some(SIZE), unsent);
+            pipeline.pace.delivered(SIZE, Duration::from_millis(20));
+            (pipeline.backlog(1_000), pipeline.backlog(1_000 + SIZE * 2))
+        };
+        let last_bytes = Duration::from_nanos(1);
+        assert_eq!(wait(vec![]), (Duration::from_millis(20), last_bytes));
+        assert_eq!(
+            wait(vec![Demand::read_ahead()]).0,
+            Duration::from_millis(20)
+        );
+        assert_eq!(wait(vec![Demand::blocking()]).0, Duration::from_millis(40));
+    }
+
+    #[tokio::test]
+    async fn read_ahead_stays_unsent_until_the_wire_runs_low() {
+        let both = async {
+            tokio::join!(
+                a_reader_overtakes_unsent_read_ahead(false),
+                a_reader_overtakes_unsent_read_ahead(true),
+            )
+        };
+        tokio::time::timeout(Duration::from_secs(20), both)
+            .await
+            .expect("no step waits forever");
+    }
+
+    /// A reader's fetch overtakes read-ahead that is still unsent, an abandoned one is
+    /// never sent, and the rest goes out before the wire runs dry. The reader's fetch is
+    /// new, or with `promoted` unsent read-ahead itself until its reader gets there. The
+    /// wire is silent then, so only the promotion can wake the worker.
+    async fn a_reader_overtakes_unsent_read_ahead(promoted: bool) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        const SIZE: usize = 256 * 1024;
+        let corpus = infinidysk_testkit::Corpus::generate(1025, 5, SIZE);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 1,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        let pool = Arc::new(Pool::with_own_downloads(endpoint, config).unwrap());
+        let [measured, head, ahead, left, seek] = [0, 1, 2, 3, 4].map(|i| {
+            let article = &corpus.articles[i];
+            (article.message_id.clone(), article.wire.clone())
+        });
+        let (mid_head, reached) = oneshot::channel();
+        let (nothing_sent, quiet) = oneshot::channel();
+        let server = {
+            let (measured, head) = (measured.clone(), head.clone());
+            let (ahead, seek) = (ahead.clone(), seek.clone());
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut lines = tokio::io::BufReader::new(read).lines();
+                write.write_all(b"200 ready\r\n").await.unwrap();
+                let asks = |(id, _): &(String, Vec<u8>)| format!("BODY <{id}>");
+                let status = |(id, _): &(String, Vec<u8>)| format!("222 0 <{id}>\r\n");
+
+                // Answered after about 20 ms, delivered in about 400 ms.
+                assert_eq!(lines.next_line().await.unwrap().unwrap(), asks(&measured));
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                write.write_all(status(&measured).as_bytes()).await.unwrap();
+                for chunk in measured.1.chunks(measured.1.len() / 8 + 1) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    write.write_all(chunk).await.unwrap();
+                }
+
+                // A quarter of the head: about 300 ms are still to come.
+                assert_eq!(lines.next_line().await.unwrap().unwrap(), asks(&head));
+                write.write_all(status(&head).as_bytes()).await.unwrap();
+                let (first, rest) = head.1.split_at(SIZE / 4);
+                write.write_all(first).await.unwrap();
+                mid_head.send(()).unwrap();
+                let early = tokio::time::timeout(Duration::from_millis(150), lines.next_line());
+                assert!(early.await.is_err(), "read-ahead was sent too early");
+                nothing_sent.send(()).unwrap();
+                assert_eq!(lines.next_line().await.unwrap().unwrap(), asks(&seek));
+                write.write_all(rest).await.unwrap();
+
+                // The last bytes of the seek's reply make the read-ahead due.
+                write.write_all(status(&seek).as_bytes()).await.unwrap();
+                let (most, last) = seek.1.split_at(seek.1.len() - 1024);
+                write.write_all(most).await.unwrap();
+                assert_eq!(lines.next_line().await.unwrap().unwrap(), asks(&ahead));
+                write.write_all(last).await.unwrap();
+                write.write_all(status(&ahead).as_bytes()).await.unwrap();
+                write.write_all(&ahead.1).await.unwrap();
+                assert!(lines.next_line().await.unwrap().is_none(), "nothing else");
+            })
+        };
+
+        let trace = Arc::new(infinidysk_core::trace::Trace::new(1024));
+        let tag = |segment, demand: Demand| {
+            let mut tag = traced(&trace, segment);
+            tag.probe.as_mut().unwrap().size = u32::try_from(SIZE).unwrap();
+            tag.workload = Workload::Stream;
+            tag.demand = Some(demand);
+            tag
+        };
+        let fetch = |(id, _): &(String, Vec<u8>), tag: &Tag| {
+            let (pool, id, tag) = (Arc::clone(&pool), id.clone(), tag.clone());
+            tokio::spawn(async move { pool.fetch(Command::Body, &id, &tag).await })
+        };
+        let tags = [0, 1].map(|segment| tag(segment, Demand::blocking()));
+        let demand = if promoted {
+            Demand::read_ahead()
+        } else {
+            Demand::blocking()
+        };
+        let seek_tag = tag(4, demand.clone());
+        let [ahead_tag, left_tag] = [2, 3].map(|segment| tag(segment, Demand::read_ahead()));
+        assert!(fetch(&measured, &tags[0]).await.unwrap().is_ok());
+        let head = fetch(&head, &tags[1]);
+        reached.await.unwrap();
+        let ahead = fetch(&ahead, &ahead_tag);
+        let left = fetch(&left, &left_tag);
+        let early = promoted.then(|| fetch(&seek, &seek_tag));
+        while pool.busy() < 3 + usize::from(promoted) {
+            tokio::task::yield_now().await;
+        }
+        left.abort();
+        let _ = left.await;
+        quiet.await.unwrap();
+        let _reader = demand.block();
+        let seek = early.unwrap_or_else(|| fetch(&seek, &seek_tag));
+        for (fetch, index) in [(head, 1), (seek, 4), (ahead, 2)] {
+            let body = fetch.await.unwrap().ok().unwrap().unwrap();
+            assert_eq!(body.data[..], corpus.data[index * SIZE..][..SIZE]);
+        }
+        released(&pool, &[&ahead_tag, &left_tag]).await;
+        pool.abort();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_cannot_write_lets_go_of_unsent_requests() {
+        tokio::time::timeout(Duration::from_secs(20), unsent_requests_move_on())
+            .await
+            .expect("no step waits forever");
+    }
+
+    /// What was not sent is tried elsewhere at once, not after the replies to come.
+    async fn unsent_requests_move_on() {
+        let corpus = infinidysk_testkit::Corpus::generate(1025, 3, 64 * 1024);
+        let server = infinidysk_testkit::LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let pool = Arc::new(plain_pool(server.addr().port(), 2));
+        let fetch = |index: usize| {
+            let (pool, id) = (Arc::clone(&pool), corpus.articles[index].message_id.clone());
+            let tag = Tag {
+                workload: Workload::Stream,
+                demand: Some(Demand::blocking()),
+                ..Tag::UNTRACKED
+            };
+            tokio::spawn(async move { pool.fetch(Command::Body, &id, &tag).await })
+        };
+        // Both connections are in the middle of a reply.
+        let mut heads = Vec::new();
+        for (index, article) in corpus.articles.iter().enumerate().take(2) {
+            let (seen, release) = server.hold_trailer(&article.message_id);
+            heads.push((fetch(index), release));
+            seen.await.unwrap();
+        }
+        let links: Vec<_> = {
+            let state = pool.lock();
+            state.workers.iter().map(|w| Arc::clone(&w.link)).collect()
+        };
+        assert_eq!(links.len(), 2);
+        for link in &links {
+            link.fail_followers.store(true, Ordering::Relaxed);
+        }
+        let next = fetch(2);
+        let within = Duration::from_secs(2);
+        tokio::time::timeout(within, async {
+            while !links.iter().all(|l| l.write_broken.load(Ordering::Relaxed)) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the request moves on to the other connection");
+        // The first connection to finish its reply makes room for a new one.
+        let (slow, last) = heads.pop().unwrap();
+        let (head, release) = heads.pop().unwrap();
+        release.send(()).unwrap();
+        for (fetch, index) in [(head, 0), (next, 2)] {
+            let reply = tokio::time::timeout(within, fetch).await;
+            let body = reply.expect("in time").unwrap().ok().unwrap().unwrap();
+            assert_eq!(body.data[..], corpus.data[index * 64 * 1024..][..64 * 1024]);
+        }
+        assert!(!slow.is_finished());
+        last.send(()).unwrap();
+        assert!(slow.await.unwrap().is_ok(), "its reply still arrived");
+        assert_eq!(server.body_commands(), 3, "nothing was sent twice");
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_keeps_only_sent_requests_and_diagnostics() {
+        let server = infinidysk_testkit::LoopbackServer::start(Vec::new())
+            .await
+            .unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        conn.link().fail_followers.store(true, Ordering::Relaxed);
+        let unsent = [(); 6].map(|()| Demand::read_ahead());
+        let (mut pipeline, mut callers) = reading(Some(1), unsent.into());
+        let (tx, rx) = mpsc::channel(1);
+        pipeline.rx = rx;
+        let mut take = || pipeline.unsent.pop_front().unwrap();
+        let (sent, failed, parked, received) = (take(), take(), take(), take());
+        conn.send_body(&failed.message_id).unwrap();
+        pipeline.in_flight.extend([sent, failed]);
+        pipeline.parked = Some(parked);
+        assert!(tx.try_send(received).is_ok());
+        // Left in `unsent`: an ordinary request and a diagnostic.
+        let (done, mut completions) = mpsc::unbounded_channel();
+        pipeline.unsent[1].diag = Some(Box::new(Diag::new(
+            0,
+            0,
+            0,
+            Arc::default(),
+            false,
+            done,
+            CancellationToken::new(),
+            Arc::from([]),
+            Arc::default(),
+            Arc::default(),
+        )));
+        poll_fn(|cx| {
+            pipeline.drive(&mut conn, cx);
+            Poll::Ready(())
+        })
+        .await;
+        let let_go: Vec<_> = callers
+            .iter_mut()
+            .map(|c| matches!(c.try_recv(), Err(oneshot::error::TryRecvError::Closed)))
+            .collect();
+        assert_eq!(let_go, [false, true, true, true, true, false]);
+        assert_eq!(pipeline.in_flight.len(), 1);
+        assert!(completions.try_recv().is_err());
+        drop(pipeline);
+        assert!(
+            completions.try_recv().is_ok(),
+            "it ends with the connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_waiting_reader_gets_the_connection_that_clears_first() {
+        let server = infinidysk_testkit::LoopbackServer::start(Vec::new())
+            .await
+            .unwrap();
+        let pool = plain_pool(server.addr().port(), 2);
+        pool.prewarm(2).await;
+        // The first connection owes one long reply, the second two short ones.
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let Ok((_, load, ..)) = pool.worker(true, None, None).await else {
+                panic!("a warm worker");
+            };
+            held.push(load);
+        }
+        let workers: Vec<_> = pool
+            .lock()
+            .workers
+            .iter()
+            .map(|w| (Arc::clone(&w.link), Arc::clone(&w.load)))
+            .collect();
+        let [(long, _), (short, short_load)] = &workers[..] else {
+            panic!("two workers");
+        };
+        long.set_backlog(Duration::from_millis(300));
+        short.set_backlog(Duration::from_millis(30));
+        held.push(Load::watched(short_load, &pool.changed));
+        let choose = async |demand: Demand| {
+            let mut budget = AdmissionBudget::new(true, Some(&demand), STREAM_WAIT);
+            let step = pool.worker_with_budget(true, None, &mut budget, None, None, None, None);
+            match step.await {
+                Ok(WorkerStep::Worker((_, _, ahead, id))) => (ahead, id),
+                _ => panic!("no worker"),
+            }
+        };
+        assert_eq!(choose(Demand::blocking()).await, (2, short.id));
+        assert_eq!(
+            choose(Demand::read_ahead()).await,
+            (1, long.id),
+            "least load"
+        );
+        // The first pick is not counted there yet, so a second reader goes elsewhere.
+        assert_eq!(choose(Demand::blocking()).await, (1, long.id));
+        drop(held);
+        pool.abort();
     }
 
     /// Greets, then answers each STAT with `223 0 <answer(id)>` until the socket closes.

@@ -84,16 +84,23 @@ async fn a_silent_reply_whose_caller_left_frees_its_connection_soon() {
         let silent = connection(&client);
         fetch.abort();
 
-        let idle = time_to_idle(&client, TIMEOUT / 2).await;
-        assert!(idle >= Duration::from_secs(1), "midway={midway}: {idle:?}");
-
-        // The silent connection is gone; the next request gets a new one.
+        // Queue a follower just before the 2 s drain cutoff: flushing it must not
+        // restart the abandoned head's drain deadline.
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(connection(&client), silent, "midway={midway}");
         let body = client
             .body(&corpus.articles[1].message_id, Workload::Stream, None)
             .await
             .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            (Duration::from_millis(1800)..Duration::from_secs(3)).contains(&elapsed),
+            "midway={midway}: follower waited {elapsed:?} (drain cutoff should stay near 2 s)"
+        );
         assert_eq!(body.data.len(), 64 * 1024);
         assert_ne!(connection(&client), silent, "midway={midway}");
+        time_to_idle(&client, Duration::from_secs(1)).await;
     }
 }
 
