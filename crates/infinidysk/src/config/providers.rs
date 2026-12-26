@@ -116,10 +116,7 @@ impl Provider {
             let server = if self.hostname.is_empty() {
                 profile.servers.first()
             } else {
-                profile
-                    .servers
-                    .iter()
-                    .find(|s| s.hostname.eq_ignore_ascii_case(&self.hostname))
+                profile.server(&self.hostname)
             }
             .ok_or_else(|| {
                 invalid(

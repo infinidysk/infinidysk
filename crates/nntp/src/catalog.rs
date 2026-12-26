@@ -18,6 +18,22 @@ pub struct Profile {
     pub servers: &'static [Server],
 }
 
+impl Profile {
+    /// Match saved and imported hosts without advertising retired names to new users.
+    #[must_use]
+    pub fn server(&self, host: &str) -> Option<&'static Server> {
+        if self.id == "supernews"
+            && (host.eq_ignore_ascii_case("news.us.supernews.com")
+                || host.eq_ignore_ascii_case("news.eu.supernews.com"))
+        {
+            return self.servers.first();
+        }
+        self.servers
+            .iter()
+            .find(|s| s.hostname.eq_ignore_ascii_case(host))
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Server {
     pub hostname: &'static str,

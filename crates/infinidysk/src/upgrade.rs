@@ -508,13 +508,9 @@ fn providers(
     notes: &mut Vec<String>,
 ) -> Vec<Provider> {
     let server = |host: &str| {
-        catalog::PROFILES.iter().find_map(|profile| {
-            profile
-                .servers
-                .iter()
-                .find(|s| s.hostname.eq_ignore_ascii_case(host))
-                .map(|s| (profile, s))
-        })
+        catalog::PROFILES
+            .iter()
+            .find_map(|profile| profile.server(host).map(|s| (profile, s)))
     };
     let group = |p: &infinidysk_import::Provider| p.storage_group.trim().to_lowercase();
     let group_backbones: HashMap<String, &str> = list
@@ -3859,6 +3855,20 @@ mod tests {
             quota_period_hours: None,
             proxy_url: None,
             retention_days: None,
+        }
+    }
+
+    #[test]
+    fn imported_supernews_hosts_keep_their_profile_and_resolve_to_the_tls_name() {
+        for host in ["news.us.supernews.com", "news.eu.supernews.com"] {
+            let mut source = provider(ProviderKind::Pooled, 0);
+            source.host = host.into();
+            let mut imported = providers(vec![source], &mut Vec::new(), &mut Vec::new());
+            let p = &mut imported[0];
+            assert_eq!(p.profile.as_deref(), Some("supernews"));
+            p.resolve("provider 1").unwrap();
+            assert_eq!(p.hostname, "news.supernews.com");
+            assert_eq!(p.backbone.as_deref(), Some("giganews"));
         }
     }
 

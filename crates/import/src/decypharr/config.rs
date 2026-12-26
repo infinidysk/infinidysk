@@ -384,12 +384,9 @@ impl Config {
                 summary.incomplete_credentials += 1;
             }
             let port_u16 = u16::try_from(p.port).ok();
-            let catalog_hit = catalog::PROFILES.iter().find_map(|profile| {
-                profile
-                    .servers
-                    .iter()
-                    .find(|s| s.hostname.eq_ignore_ascii_case(&p.host))
-            });
+            let catalog_hit = catalog::PROFILES
+                .iter()
+                .find_map(|profile| profile.server(&p.host));
             match catalog_hit {
                 Some(server) if Some(server.port) == port_u16 => {
                     summary.catalog_matched += 1;
