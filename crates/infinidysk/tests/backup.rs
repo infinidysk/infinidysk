@@ -481,7 +481,6 @@ async fn repaired(root: &Path, name: &str, data: &[u8]) -> PathBuf {
     dir.join(format!("{}.patch", patch.id))
 }
 
-/// Reads `/content/<name>` over WebDAV.
 async fn dav(addr: SocketAddr, name: &str) -> Reply {
     let auth = STANDARD.encode(format!("admin:{DAV_PASSWORD}"));
     let headers = [("Authorization", format!("Basic {auth}"))];
