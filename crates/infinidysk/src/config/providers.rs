@@ -113,17 +113,10 @@ impl Provider {
         if let Some(id) = &self.profile {
             let profile = catalog::profile(id)
                 .ok_or_else(|| invalid(P, format!("{label}: unknown catalog profile")))?;
-            // Saved Supernews profiles can still name regional hosts outside its TLS certificate.
-            let legacy_supernews = id == "supernews"
-                && (self.hostname.eq_ignore_ascii_case("news.us.supernews.com")
-                    || self.hostname.eq_ignore_ascii_case("news.eu.supernews.com"));
-            let server = if self.hostname.is_empty() || legacy_supernews {
+            let server = if self.hostname.is_empty() {
                 profile.servers.first()
             } else {
-                profile
-                    .servers
-                    .iter()
-                    .find(|s| s.hostname.eq_ignore_ascii_case(&self.hostname))
+                profile.server(&self.hostname)
             }
             .ok_or_else(|| {
                 invalid(
@@ -159,23 +152,5 @@ impl Provider {
             }
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn supernews_resolves_default_and_saved_regional_hosts_to_the_tls_name() {
-        for hostname in ["", "news.us.supernews.com", "news.eu.supernews.com"] {
-            let mut provider = Provider {
-                profile: Some("supernews".into()),
-                hostname: hostname.into(),
-                ..Provider::default()
-            };
-            provider.resolve("provider 1").unwrap();
-            assert_eq!(provider.hostname, "news.supernews.com");
-        }
     }
 }
