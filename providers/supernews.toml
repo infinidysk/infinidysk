@@ -5,9 +5,4 @@ backbone = "giganews"
 port = 563
 
 [[servers]]
-hostname = "news.us.supernews.com"
-region = "US"
-
-[[servers]]
-hostname = "news.eu.supernews.com"
-region = "NL"
+hostname = "news.supernews.com"
