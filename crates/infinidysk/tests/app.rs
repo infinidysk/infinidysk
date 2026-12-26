@@ -4898,3 +4898,108 @@ async fn saving_provider_settings_during_a_read_does_not_exceed_its_connection_l
         .unwrap()
         .unwrap();
 }
+
+/// An unrelated save sends every provider back through the masked password, so this covers
+/// the whole path from the request to the pools, not only their comparison.
+#[tokio::test]
+async fn saving_an_unrelated_setting_during_a_read_keeps_the_provider_connections() {
+    use infinidysk_core::{BlobId, FileMeta, NzbFile, Segment, Segments, blob};
+    use infinidysk_testkit::{Corpus, LoopbackServer};
+
+    const PART_SIZE: usize = 16 * 1024;
+    let corpus = Corpus::generate(1025, 3, PART_SIZE);
+    let provider = LoopbackServer::start_limited(corpus.articles.clone(), 2)
+        .await
+        .unwrap();
+    let (a0, r0) = provider.hold_article(&corpus.articles[0].message_id);
+    let (a1, r1) = provider.hold_article(&corpus.articles[1].message_id);
+
+    let (addr, cancel, server, url) = start().await;
+    let patch = async |revision: &Value, changes: Value| -> Value {
+        let request = admin_request(
+            "PATCH",
+            "/api/v1/settings",
+            &json!({"revision": revision, "changes": changes}).to_string(),
+        );
+        let (code, body) = tokio::time::timeout(Duration::from_secs(5), send(addr, &request))
+            .await
+            .unwrap();
+        assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let (_, body) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+    let opened: Value = serde_json::from_str(&body).unwrap();
+    let saved = patch(
+        &opened["revision"],
+        json!({"providers": [{
+            "id": "0190f6c4-0000-7000-8000-0000000000a2",
+            "hostname": "127.0.0.1",
+            "port": provider.addr().port(),
+            "tls": false,
+            "username": "user",
+            "password": "placeholder-provider",
+            "max_connections": 2,
+            "pipeline_depth": 1,
+        }]}),
+    )
+    .await;
+
+    let db = infinidysk_db::Db::connect(&url).await.unwrap();
+    let parent = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let mut item = Item::child(&parent, "read.bin", ItemKind::NzbFile).unwrap();
+    let blob_id = BlobId::new();
+    let meta = FileMeta::Nzb(NzbFile {
+        segments: Segments {
+            items: corpus
+                .articles
+                .iter()
+                .map(|a| Segment {
+                    id: a.message_id.clone(),
+                    size: u32::try_from(PART_SIZE).unwrap(),
+                    fallbacks: Vec::new(),
+                })
+                .collect(),
+            sizes_trusted: true,
+            ..Segments::default()
+        },
+        proof: None,
+    });
+    item.meta_blob = Some(blob_id);
+    item.size = Some(corpus.data.len() as u64);
+    db.insert(&[item], &[(blob_id, &blob::encode_meta(&meta).unwrap())])
+        .await
+        .unwrap();
+
+    let read = tokio::spawn(async move {
+        exchange(addr, "GET /content/read.bin HTTP/1.1\r\nHost: x\r\nAuthorization: Basic YWRtaW46cHc=\r\nConnection: close\r\n\r\n").await
+    });
+    for arrived in [a0, a1] {
+        tokio::time::timeout(Duration::from_secs(5), arrived)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(provider.logins(), 2, "both connections carry the read");
+
+    let view = patch(&saved["revision"], json!({"queue": {"concurrency": 3}})).await;
+    assert_eq!(view["settings"]["queue"]["concurrency"], 3);
+
+    // Both connections are busy, so the last article is requested after the save. Pools
+    // replaced by it would log in again for that article.
+    r0.send(()).unwrap();
+    r1.send(()).unwrap();
+    let (head, bytes) = tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(head.starts_with("http/1.1 200 ok"), "{head}");
+    assert_eq!(bytes, corpus.data);
+    assert_eq!(provider.logins(), 2, "the save kept both connections");
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
