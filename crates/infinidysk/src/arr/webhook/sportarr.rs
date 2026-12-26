@@ -224,9 +224,15 @@ async fn sportarr_imports_follow_links_without_releasing_items() {
     fs::remove_file(&path).unwrap();
     symlink(format!("/mnt/test/{}", next.id.ids_path()), &path).unwrap();
     // An id that is not one of our jobs changes no owner, even with our link on disk.
-    let before = db.owners(arr.id).await.unwrap();
+    let owners = || async {
+        let mut owners = db.owners(arr.id).await.unwrap();
+        owners.sort_unstable_by_key(|o| o.file_id);
+        owners
+    };
+    let before = owners().await;
+    assert_eq!(before.len(), 3);
     deliver(&discovery, &arr, "foreign-1").await;
-    assert_eq!(db.owners(arr.id).await.unwrap(), before);
+    assert_eq!(owners().await, before);
     deliver(&discovery, &arr, replacement).await;
     assert_eq!(
         db.owner_jobs(next.id).await.unwrap(),

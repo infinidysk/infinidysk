@@ -23,7 +23,7 @@ fn sonarr(name: &str) -> Arr {
         profile: Profile::Sonarr,
         // Never contacted: every delivery names its `sourcePath`.
         url: "http://127.0.0.1:9".to_owned(),
-        api_key: "test".to_owned(),
+        api_key: "placeholder-arr".to_owned(),
     }
 }
 
@@ -51,9 +51,10 @@ async fn import(
     );
 }
 
-/// The files `arr` owns: item, file id and path.
+/// The files `arr` owns, by file id: item, file id and path.
 async fn claims(db: &Db, arr: &Arr) -> Vec<(ItemId, Option<i64>, String)> {
-    let owners = db.owners(arr.id).await.unwrap();
+    let mut owners = db.owners(arr.id).await.unwrap();
+    owners.sort_unstable_by_key(|o| o.file_id);
     owners
         .into_iter()
         .map(|o| (o.item, o.file_id, o.path))
@@ -118,7 +119,6 @@ async fn an_import_from_another_client_releases_what_it_replaced_and_adopts_noth
     // The same delivery naming our job is adopted.
     let ours = waiting_job.to_string();
     import(&discovery, &arr, &ours, "waiting", new, &json!([])).await;
-    let mut owned = claims(&db, &arr).await;
-    owned.sort_unstable_by_key(|(_, file, _)| *file);
-    assert_eq!(owned, [kept, (waiting.id, Some(4), new.1.to_owned())]);
+    let adopted = (waiting.id, Some(4), new.1.to_owned());
+    assert_eq!(claims(&db, &arr).await, [kept, adopted]);
 }
