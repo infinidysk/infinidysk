@@ -196,9 +196,14 @@ fn spawn(root: &Path) -> Process {
     let logs = root.join("logs");
     let log = logs.join("infinidysk.log");
     let seen = addresses(&log).len();
+    // Ambient settings must not reach the server. `TZ` keeps `closed_window` closed there.
+    let kept = ["PATH", "HOME", "TMPDIR", "TZ"]
+        .into_iter()
+        .filter_map(|key| Some((key, std::env::var_os(key)?)));
     let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_infinidysk"))
+        .env_clear()
+        .envs(kept)
         .env("INFINIDYSK_DATABASE_URL", db_url(root))
-        // An inherited value would put the repair store outside this test's root.
         .env("INFINIDYSK_CONFIG_DIR", root)
         .env("INFINIDYSK_LISTEN", "127.0.0.1:0")
         .env("INFINIDYSK_METRICS_PATH", root.join("metrics.sqlite"))
@@ -207,6 +212,7 @@ fn spawn(root: &Path) -> Process {
         .env("INFINIDYSK__AUTH__API_KEY", "adminkey")
         .env("INFINIDYSK__WEBDAV__PASSWORD", DAV_PASSWORD)
         .env("INFINIDYSK__MOUNT__DIR", root.join("mnt"))
+        .env("INFINIDYSK__MOUNT__FUSE", "false")
         .envs(closed_window())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
