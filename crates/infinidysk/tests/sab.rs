@@ -425,7 +425,7 @@ async fn addurl_follows_redirects_and_records_failures() {
             route(|headers: header::HeaderMap| async move {
                 if headers
                     .get(header::USER_AGENT)
-                    .is_some_and(|ua| ua == "SABnzbd/5.1.3")
+                    .is_some_and(|ua| ua == "SABnzbd/5.2.0")
                 {
                     Ok(NZB)
                 } else {
