@@ -3475,6 +3475,43 @@ async fn a_backup_keeps_an_embedded_payload_when_the_store_cannot_open() {
     f.close().await;
 }
 
+#[tokio::test]
+async fn a_backup_fails_instead_of_dropping_repairs_when_the_store_cannot_open() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new().await;
+    f.publish().await;
+    let folder = f.root.join("repairs");
+    let mode = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode));
+    mode(0o775).unwrap();
+    let client = Arc::new(Client::new([]));
+    let repairs = install(&client, f.db.clone(), folder.clone());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let error = repairs
+        .backup_into(&f.root.join("refused.sqlite"), &cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "the repair folder {} cannot be opened: invalid repair storage: store directory is \
+             writable by another user. Check its owner and permissions, then back up again",
+            folder.display()
+        )
+    );
+
+    // The repair was intact all along: the next backup carries it.
+    mode(0o700).unwrap();
+    let backup = f.root.join("backup.sqlite");
+    repairs.backup_into(&backup, &cancel).await.unwrap();
+    let snapshot = Db::connect(&crate::app::sqlite_url(&backup)).await.unwrap();
+    let saved = snapshot.repair_payload(f.patch.id).await.unwrap();
+    assert_eq!(saved.as_deref(), Some(DATA));
+    snapshot.close().await;
+    drop(repairs);
+    drop(client);
+    f.close().await;
+}
+
 /// A sliced file over two encrypted volumes the PAR2 fixtures protect: availability finds
 /// the article missing from the second slice, repair restores it, and the file reads back
 /// as the expected plaintext.

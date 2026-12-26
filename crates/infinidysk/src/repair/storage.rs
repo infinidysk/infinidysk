@@ -201,6 +201,7 @@ impl Repairs {
 
     /// Embeds the local or previously embedded bytes of every repair in `snapshot`. Leaves
     /// repairs with a confirmed bucket copy for [`Self::embed_remote`] and drops the rest.
+    /// If the store itself cannot open, a repair with no other copy fails the backup.
     async fn embed_local(
         self: &Arc<Self>,
         snapshot: &Db,
@@ -218,13 +219,14 @@ impl Repairs {
                 after = Some(patch.id);
                 let repairs = Arc::clone(self);
                 // A backup is not a client read, so it keeps the eviction order.
-                let (patch, data) = tokio::task::spawn_blocking(move || {
+                let (patch, opened, data) = tokio::task::spawn_blocking(move || {
                     // A store that cannot open is a failed read; an embedded copy may remain.
-                    let data = repairs
-                        .store(u64::MAX)
+                    let store = repairs.store(u64::MAX);
+                    let opened = store.is_ok();
+                    let data = store
                         .and_then(|store| store.read_untouched(&patch))
                         .map(|body| body.data);
-                    (patch, data)
+                    (patch, opened, data)
                 })
                 .await?;
                 let error = match data {
@@ -253,6 +255,16 @@ impl Repairs {
                 });
                 if remote {
                     continue;
+                }
+                // Nothing shows that this repair is damaged. Publishing without it could
+                // prune the last backup that has it.
+                if !opened {
+                    anyhow::bail!(
+                        "the repair folder {} cannot be opened: {:#}. Check its owner and \
+                         permissions, then back up again",
+                        self.path.display(),
+                        anyhow::Error::from(error)
+                    );
                 }
                 // A restore has no live store, so the backup drops the reference
                 // as eviction would, and its files are checked again after restore.
