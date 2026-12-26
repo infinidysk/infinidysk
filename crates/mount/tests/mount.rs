@@ -880,3 +880,189 @@ async fn buffered_fuse_reads_never_cache_a_failed_copy_before_crc() {
     assert_eq!(primary.body_counts().get(id), Some(&1));
     assert_eq!(backup.body_counts().get(id), Some(&1));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs /dev/fuse"]
+async fn killing_a_blocked_reader_cancels_only_its_own_request() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    use nix::fcntl::{OFlag, open};
+
+    const LIMIT: Duration = Duration::from_secs(10);
+    let data: Vec<u8> = (0..2 * ARTICLE + 77)
+        .map(|i| u8::try_from(i * 13 % 251).unwrap())
+        .collect();
+    let articles = post("kill", "sample.mkv", &data, ARTICLE);
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let config = PoolConfig {
+        max_connections: 4,
+        pipeline_depth: 4,
+        idle_timeout: Duration::from_secs(5),
+        min_connections: 0,
+    };
+    let client = Arc::new(Client::new([Provider {
+        pool: Pool::new(endpoint, config, Downloads::new(16)).unwrap(),
+        key: String::new(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]));
+
+    let tmp = std::env::temp_dir().join(format!("infinidysk-fuse-{}", ItemId::new()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let db = Db::connect(&format!("sqlite:{}", tmp.join("db.sqlite").display()))
+        .await
+        .unwrap();
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let meta = FileMeta::Nzb(NzbFile {
+        segments: Segments {
+            items: articles
+                .iter()
+                .enumerate()
+                .map(|(i, a)| Segment {
+                    id: a.message_id.clone(),
+                    size: u32::try_from(ARTICLE.min(data.len() - i * ARTICLE)).unwrap(),
+                    fallbacks: Vec::new(),
+                })
+                .collect(),
+            ..Segments::default()
+        },
+        proof: None,
+    });
+    let mut file = Item::child(&content, "sample.mkv", ItemKind::NzbFile).unwrap();
+    let blob_id = BlobId::new();
+    file.size = Some(meta.size());
+    file.meta_blob = Some(blob_id);
+    let encoded = blob::encode_meta(&meta).unwrap();
+    db.insert(std::slice::from_ref(&file), &[(blob_id, &encoded)])
+        .await
+        .unwrap();
+
+    let mount = tmp.join("mnt");
+    let vfs = Arc::new(
+        Vfs::new(
+            db.clone(),
+            client,
+            Budget::new(1 << 20),
+            1 << 20,
+            mount.to_str().unwrap(),
+        )
+        .with_repair_publisher(),
+    );
+    vfs.sessions().set_tracing(Some(Tracing {
+        until: Instant::now() + Duration::from_secs(600),
+        capacity: 10_000,
+    }));
+    let cancel = CancellationToken::new();
+    let (state, mut kernel) = tokio::sync::watch::channel(Err(String::new()));
+    let task = tokio::spawn(run(
+        Arc::clone(&vfs),
+        Arc::new(infinidysk_mount::Invalidator::default()),
+        Config {
+            mount_dir: mount.clone(),
+            uid: nix::unistd::geteuid().as_raw(),
+            gid: nix::unistd::getegid().as_raw(),
+            max_read: 1 << 20,
+            max_readahead: 1_000_000,
+            max_background: 16,
+            epoch_times: false,
+        },
+        state,
+        cancel.clone(),
+    ));
+    tokio::time::timeout(LIMIT, kernel.wait_for(Result::is_ok))
+        .await
+        .expect("mount starts")
+        .unwrap();
+
+    let path = mount.join("content/sample.mkv");
+    // In its own task, so a failed check still unmounts below. Its panic drops `held`,
+    // which lets every blocked open finish.
+    let checks = tokio::spawn(async move {
+        let opens = || -> Vec<u64> {
+            let pending = vfs.sessions().pending_ops().into_iter();
+            pending
+                .filter(|p| p.op == "open")
+                .map(|p| p.request)
+                .collect()
+        };
+        let blocked = async |count| {
+            tokio::time::timeout(LIMIT, async {
+                while opens().len() != count {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+        };
+        // An open waits here, as it does while a repair is saved. The kernel keeps even a
+        // killed caller waiting for the reply, so only an answered INTERRUPT frees it.
+        let fence = vfs.read_fence(file.id);
+        let held = fence.write().await;
+        let mut victim = tokio::process::Command::new("cat")
+            .arg(&path)
+            .stdout(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        blocked(1).await.expect("the victim's open waits");
+        let killed = opens()[0];
+        // Not `File::open`, which would retry an `EINTR` meant for the victim.
+        let survivor = tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || {
+                open(
+                    &path,
+                    OFlag::O_RDONLY | OFlag::O_CLOEXEC,
+                    nix::sys::stat::Mode::empty(),
+                )
+            }
+        });
+        blocked(2).await.expect("the survivor's open waits too");
+        let mut left = opens();
+        left.retain(|request| *request != killed);
+
+        victim.start_kill().unwrap();
+        let status = tokio::time::timeout(LIMIT, victim.wait())
+            .await
+            .expect("a killed reader exits while its open is still blocked")
+            .unwrap();
+        assert_eq!(status.signal(), Some(9), "{status}");
+        assert_eq!(opens(), left, "only the victim's request ended");
+
+        drop(held);
+        let survivor = tokio::time::timeout(LIMIT, survivor)
+            .await
+            .expect("the survivor's open finishes")
+            .unwrap()
+            .expect("the kill leaves the other open alone");
+        let read = tokio::task::spawn_blocking(move || {
+            let mut bytes = Vec::new();
+            std::fs::File::from(survivor).read_to_end(&mut bytes)?;
+            std::io::Result::Ok((bytes, std::fs::read(path)?))
+        });
+        let (survivor, reopened) = tokio::time::timeout(LIMIT, read)
+            .await
+            .expect("reads finish after the kill")
+            .unwrap()
+            .unwrap();
+        assert_eq!(survivor, data, "the surviving handle");
+        assert_eq!(reopened, data, "a handle opened after the kill");
+    });
+    let result = checks.await;
+    cancel.cancel();
+    tokio::time::timeout(LIMIT, task)
+        .await
+        .expect("mount stops after cancellation")
+        .unwrap();
+    db.close().await;
+    std::fs::remove_dir_all(&tmp).ok();
+    result.unwrap();
+}
