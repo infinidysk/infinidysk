@@ -569,4 +569,6 @@ mod tests {
 }
 
 #[cfg(test)]
+mod replacement;
+#[cfg(test)]
 mod sportarr;

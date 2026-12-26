@@ -2,6 +2,7 @@
 //! league listing against the same library, including an upgrade at a reused path.
 
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
@@ -66,7 +67,7 @@ async fn sportarr(truncate: Arc<AtomicBool>) -> Arr {
     }
 }
 
-async fn download(db: &Db, parent: &Item, name: &str) -> (Item, JobId) {
+pub(super) async fn download(db: &Db, parent: &Item, name: &str) -> (Item, JobId) {
     let dir = Item::child(parent, name, ItemKind::Directory).unwrap();
     let file = Item::child(&dir, "a.mkv", ItemKind::NzbFile).unwrap();
     db.import_items(
@@ -83,8 +84,8 @@ async fn download(db: &Db, parent: &Item, name: &str) -> (Item, JobId) {
     (file, job)
 }
 
-async fn deliver(discovery: &Discovery, arr: &Arr, job: JobId) {
-    let body = json!({"eventType":"Download", "downloadId":job.to_string(),
+async fn deliver(discovery: &Discovery, arr: &Arr, download_id: impl Display) {
+    let body = json!({"eventType":"Download", "downloadId":download_id.to_string(),
         "episodeFile":{"path":"/data/a.mkv"}, "deletedFiles":[{"path":"/data/a.mkv"}]});
     assert!(
         discovery
@@ -222,6 +223,10 @@ async fn sportarr_imports_follow_links_without_releasing_items() {
 
     fs::remove_file(&path).unwrap();
     symlink(format!("/mnt/test/{}", next.id.ids_path()), &path).unwrap();
+    // An id that is not one of our jobs changes no owner, even with our link on disk.
+    let before = db.owners(arr.id).await.unwrap();
+    deliver(&discovery, &arr, "foreign-1").await;
+    assert_eq!(db.owners(arr.id).await.unwrap(), before);
     deliver(&discovery, &arr, replacement).await;
     assert_eq!(
         db.owner_jobs(next.id).await.unwrap(),
