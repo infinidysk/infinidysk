@@ -285,8 +285,8 @@ async fn a_viewer_that_disconnects_mid_read_leaves_the_other_viewer_its_shared_f
     let data: Vec<u8> = (0..=250).cycle().take(2 * ARTICLE).collect();
     for leader_leaves in [true, false] {
         let (server, _, file, _, stored) = setup(&data).await;
-        // One connection and no article after the held one: no hedge can get the bytes
-        // around the shared fetch.
+        // One connection: a hedge may start if the article is held for long, but it never
+        // uses the connection it avoids, so only the shared fetch can deliver the article.
         let downloads = Downloads::new(4);
         let endpoint = Endpoint::new(
             "127.0.0.1",
@@ -323,7 +323,7 @@ async fn a_viewer_that_disconnects_mid_read_leaves_the_other_viewer_its_shared_f
         );
         let app = router(Arc::new(WebDav {
             vfs: Arc::clone(&vfs),
-            queue: Arc::new(Queue::new(db, client)),
+            queue: Arc::new(Queue::new(db, Arc::clone(&client))),
             access: RwLock::new(Access {
                 auth: Auth::Disabled,
                 download_key: None,
@@ -340,14 +340,18 @@ async fn a_viewer_that_disconnects_mid_read_leaves_the_other_viewer_its_shared_f
         // viewer opens the file, so the second one joins it.
         let held = post("a", "a.mkv", &data, ARTICLE)[1].message_id.clone();
         let (arrived, release) = server.hold_article(&held);
-        let leader = send(&app, "GET", URI, &[], Vec::new()).await;
+        let leader = tokio::time::timeout(bound, send(&app, "GET", URI, &[], Vec::new()))
+            .await
+            .expect("the first viewer gets the first article");
         assert_eq!(leader.status(), StatusCode::OK);
         let leader = tokio::spawn(body(leader));
         tokio::time::timeout(bound, arrived)
             .await
             .expect("the first viewer fetches the last article")
             .unwrap();
-        let joiner = send(&app, "GET", URI, &[], Vec::new()).await;
+        let joiner = tokio::time::timeout(bound, send(&app, "GET", URI, &[], Vec::new()))
+            .await
+            .expect("the second viewer gets the first article");
         assert_eq!(joiner.status(), StatusCode::OK);
         let joiner = tokio::spawn(body(joiner));
         let open = vfs.sessions().open();
@@ -407,8 +411,11 @@ async fn a_viewer_that_disconnects_mid_read_leaves_the_other_viewer_its_shared_f
             ended,
             [(left.id, ARTICLE as u64), (stayed.id, data.len() as u64)]
         );
-        observed("every download permit and all memory return", || {
+        observed("every permit, the connection and all memory return", || {
             downloads.available_permits() == downloads.total_permits()
+                && client.free_permits() == client.total_permits()
+                && client.connections() == (1, 1)
+                && client.stats().iter().all(|provider| provider.busy == 0)
                 && vfs.budget().available() == vfs.budget().capacity()
         })
         .await;
