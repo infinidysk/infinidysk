@@ -4754,9 +4754,39 @@ async fn cache_pin_serves_offline_after_restart_and_releases_only_the_last_sourc
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Adds `/content/read.bin`, whose segments are the articles of `corpus`.
+async fn seed_read_file(url: &str, corpus: &infinidysk_testkit::Corpus, part_size: usize) {
+    use infinidysk_core::{BlobId, FileMeta, NzbFile, Segment, Segments, blob};
+
+    let db = infinidysk_db::Db::connect(url).await.unwrap();
+    let parent = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let mut item = Item::child(&parent, "read.bin", ItemKind::NzbFile).unwrap();
+    let blob_id = BlobId::new();
+    let meta = FileMeta::Nzb(NzbFile {
+        segments: Segments {
+            items: corpus
+                .articles
+                .iter()
+                .map(|a| Segment {
+                    id: a.message_id.clone(),
+                    size: u32::try_from(part_size).unwrap(),
+                    fallbacks: Vec::new(),
+                })
+                .collect(),
+            sizes_trusted: true,
+            ..Segments::default()
+        },
+        proof: None,
+    });
+    item.meta_blob = Some(blob_id);
+    item.size = Some(corpus.data.len() as u64);
+    db.insert(&[item], &[(blob_id, &blob::encode_meta(&meta).unwrap())])
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn saving_provider_settings_during_a_read_does_not_exceed_its_connection_limit() {
-    use infinidysk_core::{BlobId, FileMeta, NzbFile, Segment, Segments, blob};
     use infinidysk_testkit::{Corpus, LoopbackServer};
 
     const PART_SIZE: usize = 16 * 1024;
@@ -4806,32 +4836,7 @@ async fn saving_provider_settings_during_a_read_does_not_exceed_its_connection_l
     assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
     let saved: Value = serde_json::from_str(&body).unwrap();
 
-    // Seed a 3-segment file served over WebDAV.
-    let db = infinidysk_db::Db::connect(&url).await.unwrap();
-    let parent = db.item(ItemId::CONTENT).await.unwrap().unwrap();
-    let mut item = Item::child(&parent, "read.bin", ItemKind::NzbFile).unwrap();
-    let blob_id = BlobId::new();
-    let meta = FileMeta::Nzb(NzbFile {
-        segments: Segments {
-            items: corpus
-                .articles
-                .iter()
-                .map(|a| Segment {
-                    id: a.message_id.clone(),
-                    size: u32::try_from(PART_SIZE).unwrap(),
-                    fallbacks: Vec::new(),
-                })
-                .collect(),
-            sizes_trusted: true,
-            ..Segments::default()
-        },
-        proof: None,
-    });
-    item.meta_blob = Some(blob_id);
-    item.size = Some(corpus.data.len() as u64);
-    db.insert(&[item], &[(blob_id, &blob::encode_meta(&meta).unwrap())])
-        .await
-        .unwrap();
+    seed_read_file(&url, &corpus, PART_SIZE).await;
 
     let read_req = "GET /content/read.bin HTTP/1.1\r\nHost: x\r\nAuthorization: Basic YWRtaW46cHc=\r\nConnection: close\r\n\r\n";
     let read_task = tokio::spawn(async move { exchange(addr, read_req).await });
@@ -4903,7 +4908,6 @@ async fn saving_provider_settings_during_a_read_does_not_exceed_its_connection_l
 /// the whole path from the request to the pools, not only their comparison.
 #[tokio::test]
 async fn saving_an_unrelated_setting_during_a_read_keeps_the_provider_connections() {
-    use infinidysk_core::{BlobId, FileMeta, NzbFile, Segment, Segments, blob};
     use infinidysk_testkit::{Corpus, LoopbackServer};
 
     const PART_SIZE: usize = 16 * 1024;
@@ -4927,7 +4931,13 @@ async fn saving_an_unrelated_setting_during_a_read_keeps_the_provider_connection
         assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
         serde_json::from_str(&body).unwrap()
     };
-    let (_, body) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+    let (code, body) = tokio::time::timeout(
+        Duration::from_secs(5),
+        send(addr, &admin_request("GET", "/api/v1/settings", "")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
     let opened: Value = serde_json::from_str(&body).unwrap();
     let saved = patch(
         &opened["revision"],
@@ -4944,31 +4954,7 @@ async fn saving_an_unrelated_setting_during_a_read_keeps_the_provider_connection
     )
     .await;
 
-    let db = infinidysk_db::Db::connect(&url).await.unwrap();
-    let parent = db.item(ItemId::CONTENT).await.unwrap().unwrap();
-    let mut item = Item::child(&parent, "read.bin", ItemKind::NzbFile).unwrap();
-    let blob_id = BlobId::new();
-    let meta = FileMeta::Nzb(NzbFile {
-        segments: Segments {
-            items: corpus
-                .articles
-                .iter()
-                .map(|a| Segment {
-                    id: a.message_id.clone(),
-                    size: u32::try_from(PART_SIZE).unwrap(),
-                    fallbacks: Vec::new(),
-                })
-                .collect(),
-            sizes_trusted: true,
-            ..Segments::default()
-        },
-        proof: None,
-    });
-    item.meta_blob = Some(blob_id);
-    item.size = Some(corpus.data.len() as u64);
-    db.insert(&[item], &[(blob_id, &blob::encode_meta(&meta).unwrap())])
-        .await
-        .unwrap();
+    seed_read_file(&url, &corpus, PART_SIZE).await;
 
     let read = tokio::spawn(async move {
         exchange(addr, "GET /content/read.bin HTTP/1.1\r\nHost: x\r\nAuthorization: Basic YWRtaW46cHc=\r\nConnection: close\r\n\r\n").await
