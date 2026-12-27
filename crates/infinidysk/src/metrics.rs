@@ -2022,8 +2022,7 @@ impl Metrics {
                 sessions.served(d)
             );
         }
-        family(&mut out, "open_reads", "gauge", "Files being read now.");
-        let _ = writeln!(out, "infinidysk_open_reads {}", sessions.open().len());
+        write_reads_prometheus(&mut out, &sessions.open());
 
         let providers = self.sources.client.stats();
         family(
@@ -2302,6 +2301,21 @@ impl Metrics {
         runtime::write_prometheus(&mut out, runtime::read().as_ref(), &self.probe);
         out
     }
+}
+
+/// Both gauges come from one snapshot, so waiting reads never exceed open reads.
+fn write_reads_prometheus(out: &mut String, open: &[Arc<Session>]) {
+    family(out, "open_reads", "gauge", "Files being read now.");
+    let _ = writeln!(out, "infinidysk_open_reads {}", open.len());
+    family(
+        out,
+        "waiting_reads",
+        "gauge",
+        "Open reads whose current stream read waits for data. Short waits are normal. Waits \
+         before the stream read starts, such as FUSE ordering, are not counted.",
+    );
+    let waiting = open.iter().filter(|s| s.waiting().is_some()).count();
+    let _ = writeln!(out, "infinidysk_waiting_reads {waiting}");
 }
 
 struct MemoryPrometheus<'a> {
@@ -4335,6 +4349,113 @@ mod tests {
         // Partial readings without RssAnon or VmSwap return None instead of assuming zero.
         assert_eq!(make(Some(20_000), None, 35_000), None);
         assert_eq!(make(None, Some(10_000), 10_000), None);
+    }
+
+    #[tokio::test]
+    async fn prometheus_counts_a_read_as_waiting_only_until_its_bytes_arrive() {
+        use infinidysk_core::{BlobId, FileMeta, ItemKind, NzbFile, Segment, Segments, blob};
+        use infinidysk_db::{Db, Item};
+        use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+        use infinidysk_stream::Budget;
+        use infinidysk_testkit::{LoopbackServer, post};
+        use infinidysk_vfs::{Node, Origin};
+        use tokio::io::AsyncReadExt as _;
+
+        const SIZE: usize = 4096;
+        const LIMIT: Duration = Duration::from_secs(5);
+        let articles = post("w", "f.bin", &[0x42; SIZE], SIZE);
+        let id = articles[0].message_id.clone();
+        let server = LoopbackServer::start(articles).await.unwrap();
+        let (arrived, release) = server.hold_article(&id);
+        let port = server.addr().port();
+        let pool = Pool::new(
+            Endpoint::new("127.0.0.1", port, TlsMode::Plain, None, LIMIT).unwrap(),
+            PoolConfig {
+                max_connections: 1,
+                pipeline_depth: 1,
+                idle_timeout: LIMIT,
+                min_connections: 0,
+            },
+            Downloads::new(1),
+        )
+        .unwrap();
+        let client = Client::new([Provider {
+            pool,
+            key: String::new(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]);
+
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let meta = FileMeta::Nzb(NzbFile {
+            segments: Segments {
+                items: vec![Segment {
+                    id,
+                    size: u32::try_from(SIZE).unwrap(),
+                    fallbacks: Vec::new(),
+                }],
+                sizes_trusted: true,
+                ..Segments::default()
+            },
+            proof: None,
+        });
+        let blob_id = BlobId::new();
+        let mut file = Item::child(&content, "f.bin", ItemKind::NzbFile).unwrap();
+        file.size = Some(SIZE as u64);
+        file.meta_blob = Some(blob_id);
+        let encoded = blob::encode_meta(&meta).unwrap();
+        db.insert(std::slice::from_ref(&file), &[(blob_id, &encoded)])
+            .await
+            .unwrap();
+        let vfs = Vfs::new(db, Arc::new(client), Budget::new(1 << 20), 0, "/mnt");
+        let node = Node::Item(file);
+        let open = async || {
+            let origin = Origin {
+                delivery: Delivery::WebDav,
+                client: "test".into(),
+                player: None,
+            };
+            vfs.open(&node, origin).await.unwrap().unwrap()
+        };
+        let gauges = || {
+            let mut out = String::new();
+            write_reads_prometheus(&mut out, &vfs.sessions().open());
+            let value = |name: &str| {
+                out.lines()
+                    .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap()
+            };
+            (
+                value("infinidysk_open_reads"),
+                value("infinidysk_waiting_reads"),
+            )
+        };
+
+        assert_eq!(gauges(), (0, 0));
+        let idle = open().await;
+        let mut reader = open().await;
+        assert_eq!(gauges(), (2, 0), "open, but nobody reads");
+
+        let mut bytes = [0; 64];
+        {
+            let mut read = std::pin::pin!(reader.read_exact(&mut bytes));
+            tokio::select! {
+                biased;
+                result = &mut read => panic!("read finished while its article was held: {result:?}"),
+                arrived = tokio::time::timeout(LIMIT, arrived) => arrived.unwrap().unwrap(),
+            }
+            assert_eq!(gauges(), (2, 1), "one read waits for its article");
+            release.send(()).unwrap();
+            tokio::time::timeout(LIMIT, read).await.unwrap().unwrap();
+        }
+        assert_eq!(bytes, [0x42; 64]);
+        assert_eq!(gauges(), (2, 0), "the bytes arrived");
+
+        drop((idle, reader));
+        assert_eq!(gauges(), (0, 0));
     }
 
     #[test]
