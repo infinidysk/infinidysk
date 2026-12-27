@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1540,7 +1540,8 @@ async fn an_nzb_missing_a_middle_segment_fails_without_downloading_the_rest() {
 }
 
 /// Fails its first write, then hands jobs off below `/strm`, where a folder `job` exists.
-struct Handoffs(AtomicBool);
+/// Counts discards.
+struct Handoffs(AtomicBool, AtomicUsize);
 
 impl HandoffWriter for Handoffs {
     fn taken<'a>(
@@ -1578,7 +1579,9 @@ impl HandoffWriter for Handoffs {
         })
     }
 
-    fn discard(&self, _: &Written) {}
+    fn discard(&self, _: &Written) {
+        self.1.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1587,7 +1590,10 @@ async fn a_job_completes_only_once_handed_off() {
     let xml = nzb(&[("Clip.mkv", &c, 4000, 1000)]);
     let (_server, queue) = setup(c).await;
     let db = queue.db().clone();
-    queue.set_handoff(Arc::new(Handoffs(AtomicBool::new(true))));
+    queue.set_handoff(Arc::new(Handoffs(
+        AtomicBool::new(true),
+        AtomicUsize::new(0),
+    )));
 
     let published = Arc::new(Mutex::new(Vec::new()));
     queue.set_metadata_sink({
@@ -1630,6 +1636,82 @@ async fn a_job_completes_only_once_handed_off() {
         db.handoff_item("/strm/tv/job (2)/job.mkv").await.unwrap(),
         item.map(|i| i.id)
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn handed_off_files_stay_unless_the_failed_commit_rolled_back() {
+    use sqlx::{ConnectOptions as _, sqlite::SqliteConnectOptions};
+
+    let c = post("c", "Clip.mkv", &mkv(4000, 1), 1000);
+    let xml = nzb(&[("Clip.mkv", &c, 4000, 1000)]);
+    let (_server, queue) = setup(c).await;
+    let mut conn = SqliteConnectOptions::new()
+        .filename(db_path(&queue.dir))
+        .connect()
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE child (id INTEGER REFERENCES parent DEFERRABLE INITIALLY DEFERRED);",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    // The missing parent refuses the COMMIT, not the DELETE. The check alone leaves
+    // `attempts` as it is, so its triggers do not stop the retry.
+    let commit =
+        "CREATE TRIGGER fail AFTER DELETE ON queue BEGIN INSERT INTO child VALUES (1); END;";
+    let delete = "CREATE TRIGGER fail BEFORE DELETE ON queue BEGIN SELECT RAISE(ABORT, 'delete refused'); END;";
+    let check = "CREATE TRIGGER checked BEFORE UPDATE ON queue WHEN NEW.attempts = OLD.attempts";
+    let no_row = format!("{check} BEGIN SELECT RAISE(IGNORE); END;");
+    let unknown = format!("{check} BEGIN SELECT RAISE(ABORT, 'no'); END;");
+    let writer = Arc::new(Handoffs(AtomicBool::new(false), AtomicUsize::new(0)));
+    queue.set_handoff(Arc::clone(&writer) as Arc<dyn HandoffWriter>);
+    let refused = "FOREIGN KEY constraint failed";
+    for (case, fail, check, discards, cause) in [
+        ("rolled back", commit, "", 1, refused),
+        (
+            "the check changes no row",
+            commit,
+            no_row.as_str(),
+            0,
+            refused,
+        ),
+        ("the check fails", commit, unknown.as_str(), 0, refused),
+        (
+            "failed before the commit",
+            delete,
+            unknown.as_str(),
+            1,
+            "delete refused",
+        ),
+    ] {
+        let job = Submission {
+            file_name: "job.nzb",
+            category: "tv",
+            priority: 0,
+            post_processing: 0,
+        };
+        let id = queue.enqueue(&job, &xml).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("{fail}{check}")))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert!(queue.process_next().await);
+        assert_eq!(writer.1.swap(0, Ordering::Relaxed), discards, "{case}");
+        assert_eq!(queue.db().history_entry(id).await.unwrap(), None, "{case}");
+        let queued = queue.db().queue().await.unwrap();
+        assert_eq!(queued[0].attempts, 1, "{case}: retried once");
+        let reason = queued[0].last_error.as_deref().unwrap();
+        assert!(reason.contains(cause), "{case}: {reason}");
+        let unconfirmed = reason.contains("did not confirm it");
+        assert_eq!(unconfirmed, discards == 0, "{case}: {reason}");
+        sqlx::raw_sql("DROP TRIGGER fail; DROP TRIGGER IF EXISTS checked;")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert!(queue.remove_job(id).await.unwrap());
+    }
 }
 
 /// Panics on its first write.

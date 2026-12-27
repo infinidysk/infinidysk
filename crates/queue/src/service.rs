@@ -1183,8 +1183,11 @@ impl Queue {
             .db
             .finish_job(&history, &items, &blobs, &checks, handoffs)
             .await;
-        if !matches!(finished, Ok(true))
-            && let (Some(writer), Some(written)) = (self.handoff.get(), &written)
+        // After an unconfirmed commit, history may point to these files.
+        if !matches!(
+            finished,
+            Ok(true) | Err(infinidysk_db::Error::CommitUnconfirmed(_))
+        ) && let (Some(writer), Some(written)) = (self.handoff.get(), &written)
         {
             writer.discard(written);
         }
