@@ -55,6 +55,23 @@ test("a stored key survives being typed over and emptied", async ({ signedIn: pa
   expect(await stored()).toBe(before);
 });
 
+test("a password field that appears does not hide a change made elsewhere", async ({ signedIn: page }) => {
+  await page.goto("/settings/webdav");
+  await webdavUser(page).fill("mine");
+  const { revision } = (await api(page).get("/api/v1/settings")).json<Schemas["SettingsView"]>();
+  const changes = { webdav: { user: "elsewhere" } };
+  expect((await api(page).patch("/api/v1/settings", { data: { revision, changes } })).status).toBe(200);
+
+  await page.getByRole("switch", { name: msg("settings.webdav.rclone_notify") }).click();
+  await expect(page.getByLabel(msg("settings.webdav.rc_password"), { exact: true })).toBeVisible();
+  await page.getByLabel(msg("settings.webdav.rc_url"), { exact: true }).fill("http://127.0.0.1:5572");
+  expect((await savedSettings(page)).webdav.user).toBe("elsewhere");
+  await page.getByRole("button", { name: msg("settings.save.save") }).click();
+  await expect(page.getByText(msg("settings.conflict.reloaded"))).toBeVisible();
+  await expect(webdavUser(page)).toHaveValue("mine");
+  expect((await savedSettings(page)).webdav.user).toBe("elsewhere");
+});
+
 /** Holds every settings save at the server's door until `release` is called. */
 async function holdSaves(page: Page): Promise<() => void> {
   let release!: () => void;

@@ -296,6 +296,8 @@ function SecretField({
   label,
   value,
   saved,
+  revision,
+  cleared,
   locked,
   readOnly,
   copyLabel,
@@ -314,6 +316,12 @@ function SecretField({
   value: string;
   /** The value the server holds, so an emptied field goes back to a stored secret instead of removing it. */
   saved: string;
+  /** Of the settings on the page. Passed in: a settings query of this field's own would refetch when the field
+   * appears and move the draft to a revision the user never saw. */
+  revision: string;
+  /** The IDs of the fields whose Clear button removed the stored key, so an emptied one does not go back to it. Kept
+   * with the draft, which outlives this field. */
+  cleared: Set<string>;
   locked: boolean;
   /** The label of the Copy button: "Copy API key". */
   copyLabel: string;
@@ -368,7 +376,6 @@ function SecretField({
     setFailed(undefined);
   };
   // Any change to the settings, here or elsewhere, may have replaced the key on the server.
-  const revision = useSettings().data?.revision;
   const latestRevision = useRef(revision);
   useLayoutEffect(() => {
     latestRevision.current = revision;
@@ -376,11 +383,9 @@ function SecretField({
   }, [revision]);
   // Counts the new keys this field was given, so a read of the stored one that is still running is dropped.
   const replaced = useRef(0);
-  // The Clear button removed the stored key, so an emptied field no longer goes back to it.
-  const cleared = useRef(false);
   const replace = (key: string) => {
     replaced.current++;
-    if (stored) cleared.current = false;
+    if (stored) cleared.delete(id);
     hide();
     onChange(key);
   };
@@ -476,7 +481,7 @@ function SecretField({
           onChange={(e) => {
             // A new value starts hidden, unless the stored one it replaces was revealed.
             if (stored || !value) setShown(stored && visible);
-            replace(e.target.value || (saved === MASK && (stored || !cleared.current) ? MASK : ""));
+            replace(e.target.value || (saved === MASK && (stored || !cleared.has(id)) ? MASK : ""));
           }}
         />
         {reveal && value && (
@@ -508,7 +513,7 @@ function SecretField({
             variant="outline"
             onClick={() => {
               replace("");
-              cleared.current = true;
+              cleared.add(id);
               // This button goes away with the stored value.
               input.current?.focus();
             }}
@@ -820,6 +825,8 @@ export function Settings() {
   const [refused, setRefused] = useState<PreviewRequest | null>(null);
   // Remounts the category input, whose unfinished text is not in the draft.
   const [discards, setDiscards] = useState(0);
+  // The secrets whose Clear button was used, for `SecretField`.
+  const [cleared] = useState(() => new Set<string>());
   // The server's answer the draft started from, so updates from elsewhere keep the user's edits.
   const base = useRef<Schemas["SettingsView"] | null>(null);
   // The draft the last save sent, so a field error goes once the user edits that field.
@@ -896,6 +903,7 @@ export function Settings() {
     if (unread) void settings.refetch();
   };
   const saved = view.settings;
+  const secrets = { revision: view.revision, cleared };
   const ssoSaved = saved.auth.oidc.issuer !== "";
   const proven = auth.data?.method === "sso" && auth.data.sso_current;
   // What the SSO proof covers: not the display name, and the public URL only while it supplies the redirect URI.
@@ -1057,6 +1065,7 @@ export function Settings() {
                 </SettingsPanel>
                 <SettingsPanel title={t("settings.sab.arr_access")}>
                   <SecretField
+                    {...secrets}
                     id="sab-key"
                     label={t("settings.sab.api_key")}
                     copyLabel={t("settings.sab.api_key_copy")}
@@ -1071,6 +1080,7 @@ export function Settings() {
                 </SettingsPanel>
                 <SettingsPanel title={t("settings.sab.streaming_access")}>
                   <SecretField
+                    {...secrets}
                     id="sab-unread-key"
                     label={t("settings.sab.unread_key")}
                     copyLabel={t("settings.sab.unread_key_copy")}
@@ -1240,6 +1250,7 @@ export function Settings() {
                       )}
                     </Field>
                     <SecretField
+                      {...secrets}
                       id="strm-key"
                       label={t("settings.library.strm.key")}
                       copyLabel={t("settings.library.strm.key_copy")}
@@ -1582,6 +1593,7 @@ export function Settings() {
                     />
                   </Field>
                   <SecretField
+                    {...secrets}
                     id="dav-password"
                     label={t("settings.webdav.password")}
                     copyLabel={t("settings.webdav.password_copy")}
@@ -1593,6 +1605,7 @@ export function Settings() {
                 </SettingsPanel>
                 <SettingsPanel title={t("settings.webdav.links")}>
                   <SecretField
+                    {...secrets}
                     id="dav-download-key"
                     label={t("settings.webdav.download_key")}
                     copyLabel={t("settings.webdav.download_key_copy")}
@@ -1653,6 +1666,7 @@ export function Settings() {
                         />
                       </Field>
                       <SecretField
+                        {...secrets}
                         id="rclone-rc-password"
                         label={t("settings.webdav.rc_password")}
                         copyLabel={t("settings.webdav.rc_password_copy")}
@@ -1817,6 +1831,7 @@ export function Settings() {
                     />
                   </Field>
                   <SecretField
+                    {...secrets}
                     id="oidc-client-secret"
                     label={t("settings.access.sso.client_secret")}
                     copyLabel={t("settings.access.sso.client_secret_copy")}
@@ -1895,6 +1910,7 @@ export function Settings() {
                 </SettingsPanel>
                 <SettingsPanel title={t("settings.access.api.panel")}>
                   <SecretField
+                    {...secrets}
                     id="admin-key"
                     label={t("settings.access.api.key")}
                     copyLabel={t("settings.access.api.key_copy")}
