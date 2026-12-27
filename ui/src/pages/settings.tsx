@@ -298,6 +298,7 @@ function SecretField({
   saved,
   revision,
   cleared,
+  saving,
   locked,
   readOnly,
   copyLabel,
@@ -322,6 +323,8 @@ function SecretField({
   /** The IDs of the fields whose Clear button removed the stored key, so an emptied one does not go back to it. Kept
    * with the draft, which outlives this field. */
   cleared: Set<string>;
+  /** The field waits for a running save: until that ends, nobody knows which key an emptied field goes back to. */
+  saving: boolean;
   locked: boolean;
   /** The label of the Copy button: "Copy API key". */
   copyLabel: string;
@@ -476,6 +479,8 @@ function SecretField({
           className={cn("flex-1 font-mono", !short && "min-w-64")}
           {...(reveal || noAutofill ? notAPassword : { autoComplete: "new-password" })}
           disabled={locked || readOnly}
+          // Not disabled, which would take the focus away.
+          readOnly={saving}
           placeholder={stored ? MASK_DOTS : t("settings.secret.not_set")}
           value={stored ? (revealed ?? "") : value}
           onChange={(e) => {
@@ -498,6 +503,7 @@ function SecretField({
           <Button
             type="button"
             variant="outline"
+            disabled={saving}
             onClick={() => {
               replace(randomKey());
               setShown(true);
@@ -511,6 +517,7 @@ function SecretField({
           <Button
             type="button"
             variant="outline"
+            disabled={saving}
             onClick={() => {
               replace("");
               cleared.add(id);
@@ -903,7 +910,7 @@ export function Settings() {
     if (unread) void settings.refetch();
   };
   const saved = view.settings;
-  const secrets = { revision: view.revision, cleared };
+  const secrets = { revision: view.revision, cleared, saving };
   const ssoSaved = saved.auth.oidc.issuer !== "";
   const proven = auth.data?.method === "sso" && auth.data.sso_current;
   // What the SSO proof covers: not the display name, and the public URL only while it supplies the redirect URI.

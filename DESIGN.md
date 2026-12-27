@@ -748,7 +748,7 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 
 **Secrets and copyable values** (Supabase Data Input)
 
-- Stored secrets show masked and typing replaces them; emptying the field again keeps the stored one, and only a "Clear saved …" button removes it. Emptying an optional notification secret removes it, and the hint says so. One icon button reveals and hides (`Eye`, `EyeOff`); Copy (`Copy`) is separate.
+- Stored secrets show masked and typing replaces them; emptying the field again keeps the stored one, and only a "Clear saved …" button removes it. The SSO client secret is the exception: it stays empty, and the server refuses to save that, so the old secret cannot reach a new issuer. While a save runs, a secret field is read-only and keeps the focus. Emptying an optional notification secret removes it, and the hint says so. One icon button reveals and hides (`Eye`, `EyeOff`); Copy (`Copy`) is separate.
 - A new key in place of a stored one says that the old key stops working once saved.
 - The hint of a key says what the key can do and who uses it.
 - Copying confirms with "Copied". Values users copy (keys, URLs) sit in a read-only input, not plain text. A value shown for reference that nobody copies (Use SSL, an empty URL base) is plain text beside its label, so it does not look editable.

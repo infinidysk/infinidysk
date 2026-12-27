@@ -83,6 +83,34 @@ async function holdSaves(page: Page): Promise<() => void> {
   return release;
 }
 
+test("an erased edit keeps the key that replaced a cleared one", async ({ signedIn: page }) => {
+  const { revision } = (await api(page).get("/api/v1/settings")).json<Schemas["SettingsView"]>();
+  const changes = { sab: { unread_api_key: "placeholder-old" } };
+  expect((await api(page).patch("/api/v1/settings", { data: { revision, changes } })).status).toBe(200);
+  const release = await holdSaves(page);
+  await page.goto("/settings/download-client");
+  const key = page.getByLabel(msg("settings.sab.unread_key"), { exact: true });
+  const save = page.getByRole("button", { name: msg("settings.save.save") });
+  await page.getByRole("button", { name: msg("settings.sab.clear_key") }).click();
+  await key.fill("placeholder-new");
+  await save.click();
+  await expect(page.getByRole("button", { name: msg("settings.save.saving") })).toBeVisible();
+  // Typed while the save runs, so the field must wait.
+  await key.press("End");
+  await page.keyboard.type("-more");
+  release();
+  await expect(page.getByText(msg("settings.save.done"))).toBeVisible();
+
+  await key.fill("placeholder-later");
+  await key.fill("");
+  const [name] = (await savedSettings(page)).sab.categories;
+  await page.getByRole("button", { name: msg("settings.sab.categories_remove", { name }), exact: true }).click();
+  await save.click();
+  await expect.poll(async () => (await savedSettings(page)).sab.categories).not.toContain(name);
+  const stored = await api(page).get("/api/v1/settings/keys/sab.unread_api_key");
+  expect(stored.json<{ value: string }>().value).toBe("placeholder-new");
+});
+
 // `DEFAULT_USER` puts the old value back, which must not look like an untouched field.
 for (const later of ["second", DEFAULT_USER]) {
   test(`changing a field to "${later}" while a save runs keeps that edit unsaved`, async ({ signedIn: page }) => {
