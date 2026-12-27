@@ -1506,8 +1506,11 @@ async fn a_kept_sso_client_secret_never_goes_to_another_issuer() {
     )];
     let mut store = ConfigStore::load(db.clone(), env).await.expect("reload");
     let moved = with_issuer(&store, "https://c.example.com");
-    let error = store.save(moved).await.expect_err("new issuer");
+    let error = store.save(moved.clone()).await.expect_err("new issuer");
     assert_eq!(error.path(), Some("auth.oidc.issuer"));
+    let off = with_issuer(&store, "");
+    store.save(off).await.expect("off");
+    store.save(moved).await.expect("set up SSO from off");
     drop_db(db, &path).await;
 }
 

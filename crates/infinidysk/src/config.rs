@@ -1425,8 +1425,10 @@ impl ConfigStore {
             });
         }
         let (sso, current_sso) = (&new.auth.oidc, &self.settings.auth.oidc);
-        // A kept or env client secret goes only to the issuer it was given for.
+        // A kept or env client secret goes only to the issuer it was given for. An env one
+        // cannot be entered again here, so while SSO is off it goes to the next issuer.
         if (sso.client_secret.0 == MASK || self.env_sets(SSO_SECRET))
+            && (current_sso.enabled() || !self.env_sets(SSO_SECRET))
             && !current_sso.client_secret.0.is_empty()
             && !sso.issuer.trim().is_empty()
             && !sso.same_issuer(&current_sso.issuer)
