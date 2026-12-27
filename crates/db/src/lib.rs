@@ -132,6 +132,9 @@ pub enum Error {
     /// the settings, which hold the password.
     #[error("the database driver refused its settings")]
     Settings,
+    /// A COMMIT failed and could not be shown to have rolled back. Holds its error.
+    #[error("the database may have saved this, but did not confirm it: {0}")]
+    CommitUnconfirmed(Box<Self>),
     /// A PostgreSQL connection failed. Holds no driver text; see [`ConnectFailure`].
     #[error("{0}")]
     PostgresConnect(ConnectFailure),

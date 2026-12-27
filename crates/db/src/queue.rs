@@ -374,6 +374,10 @@ impl Db {
     /// Moves a queued job to history, inserting its output, the first health `checks` of
     /// its files and the files it was handed off with in the same transaction. `false`,
     /// writing nothing, when the job is no longer queued (it was removed meanwhile).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::CommitUnconfirmed`] when the COMMIT failed and `handoffs` may be saved.
     pub async fn finish_job(
         &self,
         history: &HistoryEntry,
@@ -382,7 +386,7 @@ impl Db {
         checks: &[(ItemId, FirstCheck)],
         handoffs: &[Handoff],
     ) -> Result<bool, Error> {
-        let _announcing = self.announcing.read().await;
+        let announcing = self.announcing.read().await;
         let finished = on!(self, pool => {
             let mut tx = pool.begin().await?;
             let queued: Option<(Uuid, bool)> = sqlx::query_as("DELETE FROM queue WHERE id = $1 RETURNING nzb_blob, unread_consent")
@@ -457,7 +461,25 @@ impl Db {
                 }
                 // Usually history keeps it; a no-op then.
                 release_nzb!(self, tx, blob);
-                tx.commit().await?;
+                if let Err(error) = tx.commit().await {
+                    // Nothing is announced after an error, and the write below can wait long.
+                    drop(announcing);
+                    let error = Error::from(error);
+                    // PostgreSQL can still be committing when its reply is lost. This write
+                    // waits for that transaction, where a plain read would not, and finds
+                    // the job only if it rolled back.
+                    let rolled_back = handoffs.is_empty()
+                        || sqlx::query("UPDATE queue SET attempts = attempts WHERE id = $1")
+                            .bind(history.id.0)
+                            .execute(pool)
+                            .await
+                            .is_ok_and(|done| done.rows_affected() == 1);
+                    return Err(if rolled_back {
+                        error
+                    } else {
+                        Error::CommitUnconfirmed(Box::new(error))
+                    });
+                }
             } else {
                 tx.rollback().await?;
             }
