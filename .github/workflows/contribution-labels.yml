@@ -1,0 +1,115 @@
+name: Contribution labels
+
+on:
+  # These jobs run only default-branch scripts. The size job reads PR commits
+  # as Git data. Never check out, build or run the PR with these tokens.
+  pull_request_target: # zizmor: ignore[dangerous-triggers] Labels must work on forks. Only the default branch runs.
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
+  issues:
+    types: [opened, reopened]
+  issue_comment: # zizmor: ignore[dangerous-triggers] Comments only request a recheck. No comment text runs.
+    types: [created]
+  push:
+    branches: [main]
+    paths:
+      - .github/VOUCHED.td
+      - .github/scripts/contribution-labels.cjs
+      - .github/workflows/contribution-labels.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  collect:
+    name: Label issues and collect PR authors
+    if: >-
+      github.event_name != 'issue_comment' ||
+      (github.event.issue.pull_request && contains(github.event.comment.body, '/recheck-vouch'))
+    concurrency:
+      group: vouch-${{ github.event.issue.number || github.event.pull_request.number || 'all' }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write # label issues and close new reports from banned accounts
+      pull-requests: read # collect PR numbers and authors for the Vouch action
+    outputs:
+      targets: ${{ steps.collect.outputs.result }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - id: collect
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            return require('./.github/scripts/contribution-labels.cjs').collect(github, context);
+
+  pr-vouch:
+    name: Check author of PR ${{ matrix.target.number }}
+    needs: collect
+    if: needs.collect.outputs.targets != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.collect.outputs.targets) }}
+    concurrency:
+      group: pr-vouch-${{ matrix.target.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write # label PRs and close new ones from banned accounts
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - id: vouch
+        uses: mitchellh/vouch/action/check-user@d66fa29a64600490892131ad87597c30c91fcac4 # v1.5.0
+        with:
+          user: ${{ matrix.target.login }}
+          allow-fail: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          TARGET: ${{ toJSON(matrix.target) }}
+          VOUCH_STATUS: ${{ steps.vouch.outputs.status }}
+        with:
+          script: |
+            const { labelPR } = require('./.github/scripts/contribution-labels.cjs');
+            await labelPR(github, context, JSON.parse(process.env.TARGET), process.env.VOUCH_STATUS);
+
+  size:
+    name: Label PR size
+    if: >-
+      github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request_target' &&
+       contains(fromJSON('["opened","reopened","synchronize"]'), github.event.action))
+    concurrency:
+      group: pr-size-${{ github.event.pull_request.number || 'all' }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write # create and apply size labels
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+          filter: blob:none
+          fetch-depth: 0
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            await require('./.github/scripts/contribution-labels.cjs').size(github, context);

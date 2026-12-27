@@ -13,6 +13,27 @@ This policy is about our development process and scope discipline, not the quali
 
 Unsolicited pull requests will be closed without merging. Please open an issue instead of spending time preparing a pull request. If you have already traced a bug or prototyped a fix, share your findings or link to your branch in an issue; we may implement the change differently or decline it if it falls outside scope.
 
+## Contributor labels
+
+Maintainers use [the vouch list](.github/VOUCHED.td) to mark trusted and banned accounts. A vouch does not grant write access or change the pull request policy above.
+
+- The [Vouch action](https://github.com/mitchellh/vouch/tree/v1.5.0/action/check-user) checks each PR author. The PR gets one of `vouch:trusted`, `vouch:unvouched` or `vouch:denounced`. Bots and people with write access count as trusted. Anyone can comment `/recheck-vouch` on a PR to refresh the author's label.
+- Issues get a vouch label only when the author is on the list. Everyone else can report issues as usual.
+- A ban closes new issues and PRs from that account and those the author reopens. Adding a ban leaves existing work open. Maintainers can reopen a closed item.
+
+To update the list, add `github:username` to vouch for someone or `-github:username reason` to ban them. Remove the entry to clear the decision. CI checks the list for invalid or duplicate logins. Once the change reaches `main`, the **Contribution labels** workflow refreshes open issues and PRs. Maintainers can also run it manually.
+
+PR size counts added and deleted lines, ignoring whitespace and blank lines. Separate test files count only when there are no other changed lines. Inline tests count with their source file.
+
+| Label | Changed lines |
+| --- | --- |
+| `size:XS` | 0–9 |
+| `size:S` | 10–29 |
+| `size:M` | 30–99 |
+| `size:L` | 100–499 |
+| `size:XL` | 500–999 |
+| `size:XXL` | 1,000 or more |
+
 ## Report a bug
 
 Use the [bug report form](https://github.com/infinidysk/infinidysk/issues/new?template=bug_report.yml) (or pick from the [issue forms](https://github.com/infinidysk/infinidysk/issues/new/choose)). Search [existing issues](https://github.com/infinidysk/infinidysk/issues) first; if an issue already covers the problem, add what's new there instead of opening a duplicate.
