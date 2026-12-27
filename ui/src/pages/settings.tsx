@@ -373,8 +373,11 @@ function SecretField({
   }, [revision]);
   // Counts the new keys this field was given, so a read of the stored one that is still running is dropped.
   const replaced = useRef(0);
+  // The Clear button removed the stored key, so an emptied field no longer goes back to it.
+  const cleared = useRef(false);
   const replace = (key: string) => {
     replaced.current++;
+    if (stored) cleared.current = false;
     hide();
     onChange(key);
   };
@@ -470,7 +473,7 @@ function SecretField({
           onChange={(e) => {
             // A new value starts hidden, unless the stored one it replaces was revealed.
             if (stored || !value) setShown(stored && visible);
-            replace(e.target.value || (saved === MASK ? MASK : ""));
+            replace(e.target.value || (saved === MASK && (stored || !cleared.current) ? MASK : ""));
           }}
         />
         {reveal && value && (
@@ -502,6 +505,7 @@ function SecretField({
             variant="outline"
             onClick={() => {
               replace("");
+              cleared.current = true;
               // This button goes away with the stored value.
               input.current?.focus();
             }}
