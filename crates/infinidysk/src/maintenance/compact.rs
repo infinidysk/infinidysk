@@ -178,13 +178,20 @@ fn should_compact(
                 return Err(format!(
                     "{place} has {} free; compacting needs {} more",
                     format_decimal_bytes(f),
-                    format_decimal_bytes(need - f)
+                    format_decimal_bytes(round_up(need - f))
                 ));
             }
             Some(_) => {}
         }
     }
     Ok(())
+}
+
+/// `bytes` rounded up to the decimal [`format_decimal_bytes`] shows, so freeing the
+/// amount in the message is enough.
+fn round_up(bytes: u64) -> u64 {
+    let unit = 10_u64.pow(bytes.max(1).ilog10() / 3 * 3);
+    bytes.next_multiple_of((unit / 10).max(1))
 }
 
 /// Where SQLite writes `VACUUM`'s temporary copy on Unix.
@@ -225,5 +232,14 @@ mod tests {
         assert!(check(&stats(gb, 300 * MB), (Some(2 * gb), Some(gb - 1)), true).is_err());
         assert!(check(&stats(gb, 300 * MB), (Some(2 * gb), Some(gb)), true).is_ok());
         assert!(check(&stats(gb, 300 * MB), (None, Some(gb)), true).is_err());
+        // The shortfall is rounded up: freeing exactly what the message says is enough.
+        assert_eq!(
+            check(
+                &stats(gb, 300 * MB),
+                (Some(2 * gb - 1_090_000_001), Some(gb)),
+                true
+            ),
+            Err("its folder has 909.9 MB free; compacting needs 1.1 GB more".to_owned())
+        );
     }
 }
