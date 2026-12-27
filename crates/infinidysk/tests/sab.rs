@@ -595,6 +595,15 @@ async fn legacy_external_nzo_id_works_for_queue_and_history_lookup_and_responses
     assert_eq!(body["nzo_ids"], serde_json::json!([ext_id]));
     assert!(db.queue().await.unwrap()[0].paused);
 
+    // A bulk call skips ids it does not know and names a job once, whichever id it came by.
+    let bulk = |value: &str| get(&format!("mode=queue&name=resume&value={value}&apikey=key"));
+    let (_, body) = send(&app, bulk("unknown")).await;
+    assert_eq!(body["nzo_ids"], serde_json::json!([]), "{body}");
+    assert!(db.queue().await.unwrap()[0].paused);
+    let (_, body) = send(&app, bulk(&format!("unknown,{ext_id},{}", job.id))).await;
+    assert_eq!(body["nzo_ids"], serde_json::json!([ext_id]), "{body}");
+    assert!(!db.queue().await.unwrap()[0].paused);
+
     // Move the job to history and verify nzo_ids filter, response, and delete all work.
     let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
     let category = Item::child(&content, "tv", ItemKind::Directory).unwrap();
@@ -627,6 +636,19 @@ async fn legacy_external_nzo_id_works_for_queue_and_history_lookup_and_responses
     assert_eq!(code, StatusCode::OK, "{body}");
     assert_eq!(body["history"]["slots"].as_array().unwrap().len(), 1);
     assert_eq!(body["history"]["slots"][0]["nzo_id"], ext_id);
+
+    // A listing refuses an unknown id instead of leaving it out; a delete removes nothing.
+    let (code, body) = send(
+        &app,
+        get(&format!("mode=history&nzo_ids={ext_id},unknown&apikey=key")),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "Invalid nzo_ids parameter: 'unknown'");
+    let delete = get("mode=history&name=delete&value=unknown&apikey=key");
+    let (_, body) = send(&app, delete).await;
+    assert_eq!(body["status"], true, "{body}");
+    assert_eq!(db.history().await.unwrap().len(), 1);
 
     let (_, body) = send(
         &app,
