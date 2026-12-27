@@ -370,15 +370,22 @@ function SecretField({
   // Any change to the settings, here or elsewhere, may have replaced the key on the server.
   const revision = useSettings().data?.revision;
   useEffect(hide, [revision]);
-  /** The stored key, or nothing when it did not load, which shows the reason, or was replaced meanwhile. */
+  const kept = useRef(stored);
+  useLayoutEffect(() => {
+    kept.current = stored;
+  }, [stored]);
+  /** The stored key, or nothing when it did not load, which shows the reason, or the field holds a new one. */
   const load = async () => {
-    const now = ended.current;
-    setFailed(undefined);
-    try {
-      const key = await loadKey();
-      if (now === ended.current) return key;
-    } catch (e) {
-      if (now === ended.current) setFailed(reason(e));
+    // A save during the read may have replaced the key, so an answer from before it is read again.
+    while (kept.current) {
+      const now = ended.current;
+      setFailed(undefined);
+      try {
+        const key = await loadKey();
+        if (now === ended.current) return key;
+      } catch (e) {
+        if (now === ended.current) return void setFailed(reason(e));
+      }
     }
   };
   const toggle = () => {
@@ -422,8 +429,19 @@ function SecretField({
           hint
         )
       }
-      // Focus stays on the button that failed, so the reason is announced.
-      error={error ?? (failed && <span role="alert">{failed}</span>)}
+      error={
+        failed ? (
+          <>
+            {error}
+            {/* Focus stays on the button that failed, so the reason is announced. */}
+            <span role="alert" className="block">
+              {failed}
+            </span>
+          </>
+        ) : (
+          error
+        )
+      }
     >
       <div className="flex flex-wrap gap-2">
         <Input
@@ -1786,7 +1804,7 @@ export function Settings() {
                     clear={t("settings.access.sso.client_secret_clear")}
                     locked={locked("auth.oidc.client_secret")}
                     noAutofill
-                    error={fieldError("auth.oidc.client_secret")}
+                    error={fieldError("auth.oidc.client_secret", "auth.oidc.issuer")}
                     onChange={(client_secret) => oidc({ client_secret })}
                   />
                   <Field

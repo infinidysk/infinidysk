@@ -39,6 +39,7 @@ test("a stored key survives being typed over and emptied", async ({ signedIn: pa
   // The server makes a new key for an empty one, which would lock every Arr out.
   const stored = async () => (await api(page).get("/api/v1/settings/keys/sab.api_key")).json<{ value: string }>().value;
   const before = await stored();
+  expect(before).toBeTruthy();
   await page.goto("/settings/download-client");
   const key = page.getByLabel(msg("settings.sab.api_key"), { exact: true });
   await key.fill("placeholder-typed");
