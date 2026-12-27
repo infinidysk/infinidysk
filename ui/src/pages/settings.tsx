@@ -360,38 +360,52 @@ function SecretField({
     ) : (
       t("settings.secret.reveal_failed")
     );
-  // Counts what ends a reveal, so a late answer never shows or copies a key that was replaced meanwhile.
-  const ended = useRef(0);
   const hide = () => {
-    ended.current++;
     setRevealed(undefined);
     setFailed(undefined);
   };
   // Any change to the settings, here or elsewhere, may have replaced the key on the server.
   const revision = useSettings().data?.revision;
-  useEffect(hide, [revision]);
-  const kept = useRef(stored);
+  const latestRevision = useRef(revision);
   useLayoutEffect(() => {
-    kept.current = stored;
-  }, [stored]);
-  /** The stored key, or nothing when it did not load, which shows the reason, or the field holds a new one. */
+    latestRevision.current = revision;
+    hide();
+  }, [revision]);
+  // Counts the new keys this field was given, so a read of the stored one that is still running is dropped.
+  const replaced = useRef(0);
+  const replace = (key: string) => {
+    replaced.current++;
+    hide();
+    onChange(key);
+  };
+  /** The stored key; nothing when it did not load, which shows the reason, or when the field holds a new one. */
   const load = async () => {
-    // A save during the read may have replaced the key, so an answer from before it is read again.
-    while (kept.current) {
-      const now = ended.current;
-      setFailed(undefined);
-      try {
-        const key = await loadKey();
-        if (now === ended.current) return key;
-      } catch (e) {
-        if (now === ended.current) return void setFailed(reason(e));
-      }
+    const started = replaced.current;
+    setFailed(undefined);
+    for (;;) {
+      const read = latestRevision.current;
+      const answer = await loadKey().then(
+        (key) => ({ key, why: undefined }),
+        (e: unknown) => ({ key: undefined, why: reason(e) }),
+      );
+      if (started !== replaced.current) return;
+      if (read !== latestRevision.current) continue;
+      setFailed(answer.why);
+      return answer.key;
     }
   };
+  // Only the last click reveals, so no answer is left that could undo a Hide.
+  const reveals = useRef(0);
   const toggle = () => {
-    if (stored && !visible) return void load().then((key) => key && setRevealed(key));
-    hide();
-    setShown(!visible);
+    if (!stored || visible) {
+      hide();
+      setShown(!visible);
+      return;
+    }
+    const click = ++reveals.current;
+    void load().then((key) => {
+      if (key && click === reveals.current) setRevealed(key);
+    });
   };
   // A stored key copies without a Reveal first. Copy fetches it but leaves it masked; only Reveal shows it. The
   // clipboard write starts inside the click (copyPending), so Safari accepts it.
@@ -456,8 +470,7 @@ function SecretField({
           onChange={(e) => {
             // A new value starts hidden, unless the stored one it replaces was revealed.
             if (stored || !value) setShown(stored && visible);
-            hide();
-            onChange(e.target.value || (saved === MASK ? MASK : ""));
+            replace(e.target.value || (saved === MASK ? MASK : ""));
           }}
         />
         {reveal && value && (
@@ -475,8 +488,7 @@ function SecretField({
             type="button"
             variant="outline"
             onClick={() => {
-              hide();
-              onChange(randomKey());
+              replace(randomKey());
               setShown(true);
             }}
           >
@@ -489,8 +501,7 @@ function SecretField({
             type="button"
             variant="outline"
             onClick={() => {
-              hide();
-              onChange("");
+              replace("");
               // This button goes away with the stored value.
               input.current?.focus();
             }}
