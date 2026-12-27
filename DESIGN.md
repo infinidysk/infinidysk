@@ -636,7 +636,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 ### Dialogs
 
 - `Dialog`: `bg-popover rounded-xl ring-1 ring-foreground/10 p-4`, close button top right. Header: title and description. Footer: `border-t bg-muted/50`, buttons right-aligned with the primary last; stacked below `sm` with the primary on top.
-- Dialogs, alert dialogs and sheets return focus on close to the element that had it when they opened, or to the menu trigger when that element was a menu item (`useReturnFocus` in the primitives). An action that removes its own trigger moves focus to a stable element instead: Discard and a finished save focus the category heading, a "Clear saved …" button focuses its input, and removing a chip focuses the next chip's button. A button that starts a save uses `aria-disabled` while it runs, so a failed save leaves focus on it.
+- Dialogs, alert dialogs and sheets return focus on close to the element that had it when they opened, or to the menu trigger when that element was a menu item (`useReturnFocus` in the primitives). An action that removes its own trigger moves focus to a stable element instead: the save bar's Discard and Save focus the category heading, and a "Clear saved …" button focuses its input. The save bar's Save uses `aria-disabled`, so a failed save leaves focus on it.
 - Dialog content is one `minmax(0,1fr)` grid column, so long unbroken text wraps instead of widening the dialog.
 - Widths: `sm:max-w-sm` (default, confirmations); `sm:max-w-md` or `sm:max-w-lg` (short forms); `sm:max-w-2xl` or `sm:max-w-3xl` (previews, reports, lists); `sm:max-w-5xl` (player). The body scrolls within `100dvh - 2rem`.
 - Which dialog to use: UI Patterns › Modality.

@@ -2764,6 +2764,7 @@
       "sso": {
         "client_id": "Client ID",
         "client_secret": "Client secret",
+        "client_secret_clear": "Clear saved secret",
         "client_secret_copy": "Copy client secret",
         "display_name": "Display name",
         "display_name_hint": "Shown on the sign-in page as Sign in with this name.",
@@ -3182,7 +3183,7 @@
       "ssl_yes_hint": "Turn on Use SSL in the client.",
       "streaming_access": "Streaming client access (optional)",
       "unread_key": "Unread cleanup key",
-      "unread_key_access": "For streaming clients. Can only add NZBs by URL and read the queue and history. If you turn on <settings_link>Remove unread downloads</settings_link>, it can also delete the unread downloads they add to Arr folders.",
+      "unread_key_access": "For streaming clients. Can only add NZBs by URL and read the queue and history. If you turn on the <settings_link>Remove unread downloads</settings_link> job, that job can also delete unread downloads added with this key from Arr folders.",
       "unread_key_copy": "Copy unread cleanup key",
       "unread_key_hide": "Hide unread cleanup key",
       "unread_key_reveal": "Reveal unread cleanup key",

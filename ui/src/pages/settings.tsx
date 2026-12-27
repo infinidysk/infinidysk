@@ -365,9 +365,12 @@ function SecretField({
   const hide = () => {
     reveals.current++;
     setRevealed(undefined);
-  };
-  const toggle = () => {
     setFailed(undefined);
+  };
+  // Any change to the settings, here or elsewhere, may have replaced the key on the server.
+  const revision = useSettings().data?.revision;
+  useEffect(hide, [revision]);
+  const toggle = () => {
     hide();
     if (!stored || visible) return setShown(!visible);
     const now = reveals.current;
@@ -417,7 +420,8 @@ function SecretField({
           hint
         )
       }
-      error={failed ?? error}
+      // Focus stays on the button that failed, so the reason is announced.
+      error={failed ? <span role="alert">{failed}</span> : error}
     >
       <div className="flex flex-wrap gap-2">
         <Input
@@ -431,7 +435,7 @@ function SecretField({
           value={stored ? (revealed ?? "") : value}
           onChange={(e) => {
             // A new value starts hidden, unless the stored one it replaces was revealed.
-            if (stored) setShown(visible);
+            if (stored || !value) setShown(stored && visible);
             hide();
             onChange(e.target.value || (saved === MASK ? MASK : ""));
           }}
@@ -776,6 +780,8 @@ export function Settings() {
   const bucketEstimate = useBucketEstimate(slug === "health" && !!settings.data && bucketShown(settings.data));
   const [preview, setPreview] = useState<PreviewRequest | null>(null);
   const [refused, setRefused] = useState<PreviewRequest | null>(null);
+  // Remounts the category input, whose unfinished text is not in the draft.
+  const [discards, setDiscards] = useState(0);
   // The server's answer the draft started from, so updates from elsewhere keep the user's edits.
   const base = useRef<Schemas["SettingsView"] | null>(null);
   // The draft the last save sent, so a field error goes once the user edits that field.
@@ -842,6 +848,7 @@ export function Settings() {
     setDraft((d) => (d ? { ...d, [key]: { ...d[key], ...value } } : d));
   const discard = () => {
     setDraft(view.settings);
+    setDiscards((n) => n + 1);
     inFlight.current = [];
     setRefused(null);
     save.reset();
@@ -896,7 +903,7 @@ export function Settings() {
   };
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (save.isPending) return;
+    if (!dirty || save.isPending) return;
     if (passwordOffRefusal) {
       toast.error(passwordOffRefusal);
       return;
@@ -1050,6 +1057,7 @@ export function Settings() {
                     hint={t("settings.sab.categories_hint")}
                   >
                     <TagInput
+                      key={discards}
                       id="categories"
                       disabled={locked("sab.categories")}
                       remove={(name) => t("settings.sab.categories_remove", { name })}
@@ -1772,8 +1780,13 @@ export function Settings() {
                     label={t("settings.access.sso.client_secret")}
                     copyLabel={t("settings.access.sso.client_secret_copy")}
                     value={draft.auth.oidc.client_secret}
-                    // SSO needs a secret. Without an issuer SSO is off, and an emptied field removes the secret.
-                    saved={draft.auth.oidc.issuer.trim() ? saved.auth.oidc.client_secret : ""}
+                    saved={saved.auth.oidc.client_secret}
+                    // SSO needs a secret, so a stored one can go only while SSO is off.
+                    clear={
+                      !draft.auth.oidc.issuer.trim() && saved.auth.oidc.client_secret === MASK
+                        ? t("settings.access.sso.client_secret_clear")
+                        : undefined
+                    }
                     locked={locked("auth.oidc.client_secret")}
                     noAutofill
                     error={fieldError("auth.oidc.client_secret")}
@@ -1994,9 +2007,8 @@ export function Settings() {
           <Button
             ref={saveButton}
             form="settings"
-            disabled={!dirty}
-            // Not `disabled` while a save runs: focus would leave the button, and a failed save needs it again.
-            aria-disabled={save.isPending}
+            // Not `disabled`: focus would leave the button while a save runs, and after one that failed.
+            aria-disabled={!dirty || save.isPending}
             className="aria-disabled:opacity-50"
           >
             {save.isPending && <Loader2 className="animate-spin" />}
