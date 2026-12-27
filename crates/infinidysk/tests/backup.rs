@@ -9,15 +9,24 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use infinidysk::app::{Boot, Exit, serve};
-use infinidysk_core::{ItemId, ItemKind, JobId};
+use infinidysk_core::repair::{Patch, Source as Posted};
+use infinidysk_core::{
+    BlobId, ByteRange, FileMeta, ItemId, ItemKind, JobId, NzbFile, PatchId, Segment, Segments, blob,
+};
+use infinidysk_db::repair::Owner;
 use infinidysk_db::{Db, HistoryEntry, Item, JobStatus};
+use infinidysk_nntp::patch::Store;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+const DAV_PASSWORD: &str = "placeholder-webdav";
 const BACKUP_JOB: &str = "/api/v1/maintenance/backup-database/run";
 
 struct Reply {
@@ -46,11 +55,15 @@ async fn request(
         let _ = write!(head, "{k}: {v}\r\n");
     }
     head.push_str("\r\n");
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream.write_all(head.as_bytes()).await.unwrap();
-    stream.write_all(body).await.unwrap();
     let mut response = Vec::new();
-    stream.read_to_end(&mut response).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(body).await.unwrap();
+        stream.read_to_end(&mut response).await.unwrap();
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no answer to {method} {path}"));
     let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
     let head = String::from_utf8_lossy(&response[..split]).into_owned();
     let code = head.split_whitespace().nth(1).unwrap().parse().unwrap();
@@ -169,6 +182,75 @@ async fn start(root: &Path) -> (SocketAddr, Server, CancellationToken) {
     let (addr, server, cancel) = launch(root, Some(&root.join("mnt"))).await;
     backups(addr).await;
     (addr, server, cancel)
+}
+
+/// The binary in its own process, which restarts itself after a restore or an undo.
+struct Process {
+    child: tokio::process::Child,
+    log: PathBuf,
+    /// Starts already in the log: those of earlier processes and those waited for.
+    seen: usize,
+}
+
+fn spawn(root: &Path) -> Process {
+    let logs = root.join("logs");
+    let log = logs.join("infinidysk.log");
+    let seen = addresses(&log).len();
+    // Ambient settings must not reach the server. `TZ` keeps `closed_window` closed there.
+    let kept = ["PATH", "HOME", "TMPDIR", "TZ"]
+        .into_iter()
+        .filter_map(|key| Some((key, std::env::var_os(key)?)));
+    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_infinidysk"))
+        .env_clear()
+        .envs(kept)
+        .env("INFINIDYSK_DATABASE_URL", db_url(root))
+        .env("INFINIDYSK_CONFIG_DIR", root)
+        .env("INFINIDYSK_LISTEN", "127.0.0.1:0")
+        .env("INFINIDYSK_METRICS_PATH", root.join("metrics.sqlite"))
+        .env("INFINIDYSK_LOG_DIR", logs)
+        .env("RUST_LOG", "info")
+        .env("INFINIDYSK__AUTH__API_KEY", "adminkey")
+        .env("INFINIDYSK__WEBDAV__PASSWORD", DAV_PASSWORD)
+        .env("INFINIDYSK__MOUNT__DIR", root.join("mnt"))
+        .env("INFINIDYSK__MOUNT__FUSE", "false")
+        .envs(closed_window())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    Process { child, log, seen }
+}
+
+/// The address of every start in `log` that got as far as serving, oldest first.
+fn addresses(log: &Path) -> Vec<SocketAddr> {
+    let text = fs::read_to_string(log).unwrap_or_default();
+    text.lines()
+        // The last line may still be half written.
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["message"] == "listening")
+        .map(|event| {
+            let addr = event["fields"].as_str().unwrap().strip_prefix("addr=");
+            addr.unwrap().parse().unwrap()
+        })
+        .collect()
+}
+
+impl Process {
+    /// Waits for the next start and returns its address. Each start binds a free port and
+    /// logs it under this test's own root, so no other server can answer for it.
+    async fn ready(&mut self) -> SocketAddr {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(addr) = addresses(&self.log).get(self.seen) {
+                self.seen += 1;
+                return *addr;
+            }
+            assert_eq!(self.child.try_wait().unwrap(), None, "the server ended");
+            assert!(Instant::now() < deadline, "the server did not start");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
 }
 
 async fn ended(server: Server) -> Exit {
@@ -339,6 +421,118 @@ async fn backs_up_downloads_restores_and_undoes() {
         "an undo starts over"
     );
     stop(server, &cancel).await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Adds `/content/<name>`, one article long, whose only readable copy is a saved repair.
+/// Returns the repair's file. The server must be stopped: it owns the store.
+async fn repaired(root: &Path, name: &str, data: &[u8]) -> PathBuf {
+    let db = Db::connect(&db_url(root)).await.unwrap();
+    let parent = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let (nzb, meta) = (BlobId::new(), BlobId::new());
+    let mut item = Item::child(&parent, name, ItemKind::NzbFile).unwrap();
+    item.nzb_blob = Some(nzb);
+    item.meta_blob = Some(meta);
+    item.size = Some(data.len() as u64);
+    let message_id = format!("{name}@loopback");
+    let metadata = blob::encode_meta(&FileMeta::Nzb(NzbFile {
+        segments: Segments {
+            items: vec![Segment {
+                id: message_id.clone(),
+                size: u32::try_from(data.len()).unwrap(),
+                fallbacks: vec![],
+            }],
+            sizes_trusted: true,
+            missing: vec![0],
+            corrupt: vec![],
+        },
+        proof: None,
+    }))
+    .unwrap();
+    let blobs: [(_, &[u8]); 2] = [(nzb, b"nzb"), (meta, &metadata)];
+    db.insert(&[item.clone()], &blobs).await.unwrap();
+    let patch = Patch {
+        id: PatchId::new(),
+        source: Posted {
+            set: [1; 16],
+            file: [2; 16],
+            range: ByteRange {
+                start: 0,
+                end: data.len() as u64,
+            },
+            file_length: data.len() as u64,
+            message_id: Some(message_id),
+            part: Some(1),
+            total: Some(1),
+        },
+        sha256: Sha256::digest(data).into(),
+    };
+    let dir = root.join("repairs");
+    let store = Store::open(&dir, 1_000_000).unwrap();
+    store.write(&patch, data, || false).unwrap();
+    drop(store);
+    let source = db.repair_source(Owner::Item(item.id)).await.unwrap();
+    assert!(
+        db.publish_patches((), &source.unwrap(), std::slice::from_ref(&patch))
+            .await
+            .unwrap()
+    );
+    db.close().await;
+    dir.join(format!("{}.patch", patch.id))
+}
+
+async fn dav(addr: SocketAddr, name: &str) -> Reply {
+    let auth = STANDARD.encode(format!("admin:{DAV_PASSWORD}"));
+    let headers = [("Authorization", format!("Basic {auth}"))];
+    request(addr, "GET", &format!("/content/{name}"), &headers, b"").await
+}
+
+/// A database that opens is not enough: the files it lists must read back. No provider is
+/// configured, so every byte served here comes from repair storage. Each start is a real
+/// process, which gives up the store's lease when it ends or restarts.
+#[tokio::test]
+async fn restored_and_undone_libraries_serve_their_saved_repairs() {
+    const OLD: &[u8] = b"repaired before the backup";
+    const NEW: &[u8] = b"repaired after the backup";
+    let root = root();
+    let old = repaired(&root, "old.bin", OLD).await;
+    let mut process = spawn(&root);
+    let addr = process.ready().await;
+    let name = back_up(addr).await;
+    let listed = backups(addr).await["backups"][0].clone();
+    assert_eq!(listed["repair_files"], 1);
+    assert_eq!(listed["repair_bytes"], fs::metadata(&old).unwrap().len());
+    process.child.kill().await.unwrap();
+
+    // The live library loses one repair and gains another that the backup lacks.
+    fs::remove_file(&old).unwrap();
+    repaired(&root, "new.bin", NEW).await;
+    let mut process = spawn(&root);
+    let addr = process.ready().await;
+    // The first chunk is read before the status line, so a failed read is an empty 503.
+    let lost = dav(addr, "old.bin").await;
+    assert_eq!((lost.code, lost.body.as_slice()), (503, b"".as_slice()));
+    let reply = admin(addr, "POST", &format!("/api/v1/backups/{name}/restore"), "").await;
+    assert_eq!(reply.code, 202, "{}", reply.json());
+    let attempt = reply.json()["attempt"].clone();
+    let addr = process.ready().await;
+    let last = backups(addr).await["last_restore"].clone();
+    assert_eq!(last["attempt"], attempt);
+    assert!(last["failed"].is_null(), "{last}");
+    let served = dav(addr, "old.bin").await;
+    assert_eq!((served.code, served.body.as_slice()), (200, OLD));
+    assert_eq!(dav(addr, "new.bin").await.code, 404);
+
+    // The undone library has its own repair, and the restore healed the lost one.
+    let reply = admin(addr, "POST", "/api/v1/backups/undo", "").await;
+    assert_eq!(reply.code, 202, "{}", reply.json());
+    let addr = process.ready().await;
+    assert!(backups(addr).await["last_restore"].is_null());
+    for (name, data) in [("old.bin", OLD), ("new.bin", NEW)] {
+        let served = dav(addr, name).await;
+        assert_eq!((served.code, served.body.as_slice()), (200, data), "{name}");
+    }
+    process.child.kill().await.unwrap();
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -605,44 +799,15 @@ async fn a_restore_that_does_not_open_rolls_back_in_a_fresh_process() {
         assert!(fs::metadata(live(&root, "-wal")).unwrap().len() > 0);
         stage(&root, &restored);
 
-        let port = TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_infinidysk"))
-            .env("INFINIDYSK_DATABASE_URL", db_url(&root))
-            .env("INFINIDYSK_LISTEN", addr.to_string())
-            .env("INFINIDYSK_METRICS_PATH", root.join("metrics.sqlite"))
-            .env("INFINIDYSK_LOG_DIR", root.join("logs"))
-            .env("INFINIDYSK__AUTH__API_KEY", "adminkey")
-            .env("INFINIDYSK__MOUNT__DIR", root.join("mnt"))
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let view = loop {
-            // The process restarts once, so a request may be cut off; that panics the task.
-            let reply = tokio::spawn(admin(addr, "GET", "/api/v1/backups", "")).await;
-            if let Ok(reply) = reply
-                && reply.code == 200
-            {
-                break reply.json();
-            }
-            assert!(Instant::now() < deadline, "the server did not come back");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        };
+        let mut process = spawn(&root);
+        let view = backups(process.ready().await).await;
         assert!(view["last_restore"]["failed"].is_string(), "{view}");
         assert!(intent(&root).is_none());
         assert!(fs::metadata(live(&root, ".restore")).is_err());
         for s in ["", "-wal", "-shm", "-journal"] {
             assert!(fs::metadata(live(&root, &format!(".before-restore{s}"))).is_err());
         }
-        child.kill().await.unwrap();
+        process.child.kill().await.unwrap();
         assert!(has(&root, "a").await, "future: {future}");
         fs::remove_dir_all(root).unwrap();
     }
@@ -697,36 +862,9 @@ async fn an_exit_during_a_restore_copy_leaves_the_live_database_or_the_whole_bac
             .unwrap()
             .len();
 
-        let port = TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_infinidysk"))
-            .env("INFINIDYSK_DATABASE_URL", db_url(&root))
-            .env("INFINIDYSK_LISTEN", addr.to_string())
-            .env("INFINIDYSK_METRICS_PATH", root.join("metrics.sqlite"))
-            .env("INFINIDYSK_LOG_DIR", root.join("logs"))
-            .env("INFINIDYSK__AUTH__API_KEY", "adminkey")
-            .env("INFINIDYSK__MOUNT__DIR", root.join("mnt"))
-            .envs(closed_window())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let mut process = spawn(&root);
+        let addr = process.ready().await;
         let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            // A refused connection panics the request task.
-            let reply = tokio::spawn(admin(addr, "GET", "/api/v1/backups", "")).await;
-            if reply.is_ok_and(|r| r.code == 200) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "the server did not start");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
 
         let reply = admin(addr, "POST", &format!("/api/v1/backups/{name}/restore"), "").await;
         assert_eq!(reply.code, 202, "{}", reply.json());
@@ -739,13 +877,13 @@ async fn an_exit_during_a_restore_copy_leaves_the_live_database_or_the_whole_bac
             assert!(Instant::now() < deadline, "the copy did not start");
             tokio::time::sleep(Duration::from_millis(1)).await;
         };
-        let pid = child.id().unwrap().to_string();
+        let pid = process.child.id().unwrap().to_string();
         let sent = std::process::Command::new("kill")
             .args([&format!("-{signal}"), &pid])
             .status()
             .unwrap();
         assert!(sent.success(), "{signal}");
-        let status = tokio::time::timeout(Duration::from_secs(60), child.wait())
+        let status = tokio::time::timeout(Duration::from_secs(60), process.child.wait())
             .await
             .unwrap_or_else(|_| panic!("{signal}: the process did not end"))
             .unwrap();
