@@ -2805,6 +2805,100 @@ async fn rclone_forget_finishes_before_the_owning_arr_is_told() {
     server.await.unwrap().unwrap();
 }
 
+/// A file plays from its playback metadata alone. The NZB it came from is optional, and
+/// only its presence turns the export on.
+#[tokio::test]
+async fn a_file_without_its_nzb_still_plays_and_offers_no_export() {
+    use infinidysk_core::{BlobId, FileMeta, NzbFile, Segment, Segments, blob};
+
+    let scenario = async {
+        let home = ShutdownTempDir::new("nzb-export");
+        let path = home.0.join("app.sqlite");
+        let db = infinidysk_db::Db::connect(&format!("sqlite:{}", path.display()))
+            .await
+            .unwrap();
+        let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let (mut files, mut articles) = (Vec::new(), Vec::new());
+        for (name, data, kept) in [
+            ("bare.bin", "only playback metadata", false),
+            ("kept.bin", "playback metadata and the NZB", true),
+        ] {
+            let post = infinidysk_testkit::post(name, name, data.as_bytes(), data.len()).remove(0);
+            let meta = FileMeta::Nzb(NzbFile {
+                segments: Segments {
+                    items: vec![Segment {
+                        id: post.message_id.clone(),
+                        size: u32::try_from(data.len()).unwrap(),
+                        fallbacks: Vec::new(),
+                    }],
+                    sizes_trusted: true,
+                    ..Segments::default()
+                },
+                proof: None,
+            });
+            let mut item = Item::child(&content, name, ItemKind::NzbFile).unwrap();
+            item.size = Some(meta.size());
+            let (meta_id, nzb_id) = (BlobId::new(), BlobId::new());
+            item.meta_blob = Some(meta_id);
+            item.nzb_blob = kept.then_some(nzb_id);
+            let blobs = [
+                (meta_id, &*blob::encode_meta(&meta).unwrap()),
+                (nzb_id, &*blob::encode_nzb(NZB.as_bytes()).unwrap()),
+            ];
+            let stored = if kept { &blobs[..] } else { &blobs[..1] };
+            db.insert(std::slice::from_ref(&item), stored)
+                .await
+                .unwrap();
+            files.push((item, data, kept));
+            articles.push(post);
+        }
+        db.close().await;
+
+        let provider = infinidysk_testkit::LoopbackServer::start(articles)
+            .await
+            .unwrap();
+        let port = provider.addr().port();
+        let providers = json!([{"hostname": "127.0.0.1", "port": port, "tls": false}]);
+        let env = [
+            ("INFINIDYSK__PROVIDERS", providers.to_string()),
+            ("INFINIDYSK__MOUNT__FUSE", "false".to_owned()),
+            ("INFINIDYSK__UPDATE__CHECK", "false".to_owned()),
+            ("INFINIDYSK__HEALTH__ENABLED", "false".to_owned()),
+        ];
+        let (addr, cancel, server, _) = launch_at(path, None, env, false).await;
+        for (item, data, kept) in files {
+            let details = format!("/api/v1/files/{}", item.id);
+            let (code, body) = send(addr, &admin_request("GET", &details, "")).await;
+            assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+            let view: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(view["entry"]["size"], data.len(), "{body}");
+            assert!(view["segments"]["segments"].as_u64() > Some(0), "{body}");
+            assert_eq!(view["has_nzb"], kept, "{body}");
+
+            let export = admin_request("GET", &format!("{details}/nzb"), "");
+            let (code, body) = send(addr, &export).await;
+            if kept {
+                assert_eq!((code.as_str(), body.as_str()), ("HTTP/1.1 200 OK", NZB));
+            } else {
+                assert_eq!(code, "HTTP/1.1 404 Not Found", "{body}");
+            }
+
+            let read = format!(
+                "GET {} HTTP/1.1\r\nHost: x\r\nAuthorization: Basic YWRtaW46cHc=\r\nConnection: close\r\n\r\n",
+                item.path
+            );
+            let (head, body) = exchange(addr, &read).await;
+            assert!(head.starts_with("http/1.1 200 ok"), "{head}");
+            assert_eq!(body, data.as_bytes());
+        }
+        cancel.cancel();
+        server.await.unwrap().unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(30), scenario)
+        .await
+        .expect("the requests and the shutdown finish in time");
+}
+
 /// Downloads stuck in an Arr queue for a known reason are removed; others are shown.
 async fn queue_management(addr: SocketAddr, database_url: &str) {
     let db = infinidysk_db::Db::connect(database_url).await.unwrap();
