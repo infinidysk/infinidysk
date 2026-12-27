@@ -176,9 +176,9 @@ fn should_compact(
             None => return Err(format!("could not read the free space in {place}")),
             Some(f) if f < need => {
                 return Err(format!(
-                    "{place} has {} free; compacting needs {}",
+                    "{place} has {} free; compacting needs {} more",
                     format_decimal_bytes(f),
-                    format_decimal_bytes(need)
+                    format_decimal_bytes(need - f)
                 ));
             }
             Some(_) => {}
