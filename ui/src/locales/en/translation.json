@@ -2721,6 +2721,7 @@
         "hint_no_browser": "Scripts send the key above in an <code>X-Api-Key</code> header. The spec needs no sign-in. Start infinidysk with <code>INFINIDYSK_API_DOCS=true</code> to try calls in the API browser.",
         "key": "API key",
         "key_copy": "Copy API key",
+        "key_hide": "Hide API key",
         "key_hint": "For scripts and scrapers calling the admin API.",
         "key_reveal": "Reveal API key",
         "label": "API reference",
@@ -2780,7 +2781,7 @@
     },
     "address": {
       "browser": "As this browser reaches infinidysk.",
-      "public_url": "From the Public URL."
+      "public_url_link": "From the <settings_link>Public URL</settings_link>."
     },
     "category": {
       "access": {
@@ -2971,6 +2972,7 @@
         "key": "STRM key",
         "key_about": "About STRM key",
         "key_copy": "Copy STRM key",
+        "key_hide": "Hide STRM key",
         "key_hint": "Signs the playback link in each STRM file.",
         "key_reveal": "Reveal STRM key",
         "key_tip": "A new key rewrites every STRM file; the previous key keeps playing until nothing used it for 7 days.",
@@ -3154,15 +3156,18 @@
     "restore_failed": "The restore failed.",
     "sab": {
       "api_key": "API key",
+      "api_key_access": "Full access to the download client. Use it in Sonarr, Radarr and other Arrs.",
       "api_key_copy": "Copy API key",
-      "api_key_hint": "Use this key in Sonarr, Radarr and other Arrs.",
+      "api_key_hide": "Hide API key",
       "api_key_reveal": "Reveal API key",
-      "arr_connection": "Arr connection",
-      "categories": "Categories",
-      "categories_hint": "Categories available to SAB clients for organizing imported NZBs. Only letters, numbers, and dashes are allowed.",
+      "arr_access": "Arr access",
+      "categories": "Available categories",
+      "categories_hint": "Offered to Arrs and other clients. Letters, numbers and dashes only.",
+      "categories_invalid": "Use only letters, numbers and dashes.",
       "categories_remove": "Remove category {{name}}",
-      "categories_scope": "SABnzbd categories",
+      "categories_scope": "Categories",
       "clear_key": "Clear saved key",
+      "connection": "Connection",
       "copy_host": "Copy host",
       "copy_port": "Copy port",
       "copy_url_base": "Copy URL base",
@@ -3172,16 +3177,18 @@
       "port": "Port",
       "ssl": "Use SSL",
       "ssl_no": "No",
+      "ssl_no_hint": "Leave Use SSL off in the client.",
       "ssl_yes": "Yes",
+      "ssl_yes_hint": "Turn on Use SSL in the client.",
       "streaming_access": "Streaming client access (optional)",
       "unread_key": "Unread cleanup key",
-      "unread_key_about": "About unread cleanup key",
+      "unread_key_access": "For streaming clients. Can only add NZBs by URL and read the queue and history. If you turn on <settings_link>Remove unread downloads</settings_link>, it can also delete the unread downloads they add to Arr folders.",
       "unread_key_copy": "Copy unread cleanup key",
+      "unread_key_hide": "Hide unread cleanup key",
       "unread_key_reveal": "Reveal unread cleanup key",
-      "unread_key_tip": "URLs a client adds with this key may be removed by Remove unread downloads, even in category folders an Arr uses. The key can add URLs and read the queue and history, nothing else.",
-      "unread_key_use": "For streaming clients that add NZBs by URL with the same connection details. With this key, cleanup can also remove their unread downloads from Arr folders.",
       "url_base": "URL base",
-      "url_base_empty": "None. Leave URL base empty in the Arr."
+      "url_base_none": "None",
+      "url_base_none_hint": "Leave URL base empty in the client."
     },
     "save": {
       "discard": "Discard",
@@ -3200,9 +3207,9 @@
     },
     "secret": {
       "cannot_reveal": "This key cannot be revealed",
-      "copy_now": "Copy it now; it is hidden once saved.",
       "generate": "Generate",
       "not_set": "Not set",
+      "replaces": "Once you save, the old key stops working. Enter the new one everywhere you use it.",
       "reveal_failed": "Could not reveal the key"
     },
     "title": "Settings",
@@ -3213,6 +3220,7 @@
       "connection": "Connection",
       "download_key": "Download key",
       "download_key_copy": "Copy download key",
+      "download_key_hide": "Hide download key",
       "download_key_hint": "Lets /view links play without a login.",
       "download_key_reveal": "Reveal download key",
       "links": "Download links",

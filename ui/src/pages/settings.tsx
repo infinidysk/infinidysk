@@ -7,6 +7,7 @@ import {
   Copy,
   ExternalLink,
   Eye,
+  EyeOff,
   KeyRound,
   Loader2,
   Plus,
@@ -283,19 +284,24 @@ function CategoryNav({ current }: { current: Category }) {
   );
 }
 
+/** The server's own `sab.manual_category`, so it can be picked again after another choice was saved. */
+const DEFAULT_CATEGORY = "uncategorized";
+
 /** The placeholder of a stored secret. Dots read the same in every language. */
 const MASK_DOTS = "••••••••";
 
-/** A stored secret shows as hidden; typing replaces it, and keys can be revealed or generated. */
+/** A stored secret shows as hidden; typing replaces it, emptying the field again keeps it, and keys can be revealed or generated. */
 function SecretField({
   id,
   label,
   value,
+  saved,
   locked,
   readOnly,
   copyLabel,
   generate,
   reveal,
+  clear,
   noAutofill,
   hint,
   tip,
@@ -306,17 +312,25 @@ function SecretField({
   id: string;
   label: string;
   value: string;
+  /** The value the server holds, so an emptied field goes back to a stored secret instead of removing it. */
+  saved: string;
   locked: boolean;
   /** The label of the Copy button: "Copy API key". */
   copyLabel: string;
   /** Shown and copied only; `action` changes it. */
   readOnly?: boolean;
   generate?: boolean;
-  /** Settings path of a key the server may reveal, and the label of the Reveal button: "Reveal API key". */
-  reveal?: { path: "sab.api_key" | "sab.unread_api_key" | "auth.api_key" | "webdav.download_key" | "imports.strm_key"; label: string };
+  /** Settings path of a key the server may reveal, and the labels of its button: "Reveal API key" and "Hide API key". */
+  reveal?: {
+    path: "sab.api_key" | "sab.unread_api_key" | "auth.api_key" | "webdav.download_key" | "imports.strm_key";
+    label: string;
+    hide: string;
+  };
+  /** The label of the button that removes a stored secret: "Clear saved key". */
+  clear?: string;
   /** Not a sign-in password, so password managers stay away. */
   noAutofill?: boolean;
-  hint?: string;
+  hint?: ReactNode;
   /** `about` labels the tip button: "About STRM key". */
   tip?: { about: string; text: string };
   error?: ReactNode;
@@ -327,10 +341,12 @@ function SecretField({
   const [shown, setShown] = useState(false);
   const [revealed, setRevealed] = useState<string>();
   const [failed, setFailed] = useState<ReactNode>();
+  const input = useRef<HTMLInputElement>(null);
   const stored = value === MASK;
   const plain = stored ? revealed : value;
+  const visible = stored ? !!revealed : shown;
   // A plain password is a short control; keys with buttons need the full width.
-  const short = !generate && !reveal && !action;
+  const short = !generate && !reveal && !clear && !action;
   const loadKey = async (): Promise<string> => {
     if (!reveal) throw new Error(t("settings.secret.cannot_reveal"));
     return (await body(api.GET("/api/v1/settings/keys/{name}", { params: { path: { name: reveal.path } } }))).value;
@@ -344,9 +360,21 @@ function SecretField({
     ) : (
       t("settings.secret.reveal_failed")
     );
-  const show = () => {
+  // Counts what ends a reveal, so a late answer never shows a key that was hidden or replaced meanwhile.
+  const reveals = useRef(0);
+  const hide = () => {
+    reveals.current++;
+    setRevealed(undefined);
+  };
+  const toggle = () => {
     setFailed(undefined);
-    void loadKey().then(setRevealed, (e: unknown) => setFailed(reason(e)));
+    hide();
+    if (!stored || visible) return setShown(!visible);
+    const now = reveals.current;
+    const current = <T,>(set: (value: T) => void) => (value: T) => {
+      if (now === reveals.current) set(value);
+    };
+    void loadKey().then(current(setRevealed), current((e: unknown) => setFailed(reason(e))));
   };
   // A stored key copies without a Reveal first. Copy fetches it but leaves it masked; only Reveal shows it. The
   // clipboard write starts inside the click (copyPending), so Safari accepts it.
@@ -379,26 +407,38 @@ function SecretField({
         </>
       }
       aside={tip && <InfoTip label={tip.about}>{tip.text}</InfoTip>}
-      hint={!stored && value && generate && !reveal ? t("settings.secret.copy_now") : hint}
+      hint={
+        generate && saved === MASK && !stored && value ? (
+          <>
+            <span className="text-foreground block">{t("settings.secret.replaces")}</span>
+            {hint}
+          </>
+        ) : (
+          hint
+        )
+      }
       error={failed ?? error}
     >
       <div className="flex flex-wrap gap-2">
         <Input
+          ref={input}
           id={id}
-          type={shown || (stored && revealed) ? "text" : "password"}
+          type={visible ? "text" : "password"}
           className={cn("flex-1 font-mono", !short && "min-w-64")}
           {...(reveal || noAutofill ? notAPassword : { autoComplete: "new-password" })}
           disabled={locked || readOnly}
           placeholder={stored ? MASK_DOTS : t("settings.secret.not_set")}
           value={stored ? (revealed ?? "") : value}
           onChange={(e) => {
-            setRevealed(undefined);
-            onChange(e.target.value || (stored ? MASK : ""));
+            // A new value starts hidden, unless the stored one it replaces was revealed.
+            if (stored) setShown(visible);
+            hide();
+            onChange(e.target.value || (saved === MASK ? MASK : ""));
           }}
         />
-        {reveal && stored && !revealed && (
-          <IconButton variant="outline" size="icon" label={reveal.label} onClick={show}>
-            <Eye />
+        {reveal && value && (
+          <IconButton variant="outline" size="icon" label={visible ? reveal.hide : reveal.label} onClick={toggle}>
+            {visible ? <EyeOff /> : <Eye />}
           </IconButton>
         )}
         {(plain || (reveal && stored)) && (
@@ -411,7 +451,7 @@ function SecretField({
             type="button"
             variant="outline"
             onClick={() => {
-              setRevealed(undefined);
+              hide();
               onChange(randomKey());
               setShown(true);
             }}
@@ -420,19 +460,33 @@ function SecretField({
             {t("settings.secret.generate")}
           </Button>
         )}
+        {clear && stored && !locked && (
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => {
+              hide();
+              onChange("");
+              // This button goes away with the stored value.
+              input.current?.focus();
+            }}
+          >
+            {clear}
+          </Button>
+        )}
         {!locked && action}
       </div>
     </Field>
   );
 }
 
-/** A value to paste elsewhere: shown read-only beside its label, with a Copy button. */
+/** A value to paste elsewhere: shown read-only with a Copy button, beside its label, or below it when it may be `long`. */
 function CopyField({
   id,
   label,
   copyLabel,
   value,
-  placeholder,
+  long,
   hint,
 }: {
   id: string;
@@ -440,14 +494,14 @@ function CopyField({
   /** The label of the Copy button: "Copy host". */
   copyLabel: string;
   value: string;
-  placeholder?: string;
+  long?: boolean;
   hint?: ReactNode;
 }) {
   const { t } = useTranslation();
   return (
-    <Field id={id} layout="row" label={label} hint={hint}>
+    <Field id={id} layout={long ? undefined : "row"} label={label} hint={hint}>
       <div className="flex gap-2">
-        <Input id={id} readOnly className="font-mono" placeholder={placeholder} value={value} />
+        <Input id={id} readOnly className="font-mono" value={value} />
         {value && (
           <IconButton
             variant="outline"
@@ -463,6 +517,15 @@ function CopyField({
           </IconButton>
         )}
       </div>
+    </Field>
+  );
+}
+
+/** A value to set elsewhere that nobody copies: plain text beside its label, so it does not look like a field to edit. */
+function TextRow({ label, value, hint }: { label: string; value: string; hint?: ReactNode }) {
+  return (
+    <Field layout="row" label={label} hint={hint}>
+      <p className="md:pt-1.5">{value}</p>
     </Field>
   );
 }
@@ -510,19 +573,22 @@ function LibraryDirs({ value, locked, onChange }: { value: LibraryDir[]; locked:
   const { t } = useTranslation();
   const set = (i: number, dir: Partial<LibraryDir>) => onChange(value.map((d, j) => (j === i ? { ...d, ...dir } : d)));
   return (
-    <div className="space-y-2">
+    <div className="@container space-y-2">
       {value.length === 0 && <p className="text-muted-foreground text-xs">{t("settings.library.dirs.empty")}</p>}
       {value.length > 0 && (
-        <div className="text-muted-foreground hidden grid-cols-[1fr_1fr_2rem] gap-2 text-xs sm:grid" aria-hidden>
+        <div className="text-muted-foreground hidden grid-cols-[1fr_1fr_2rem] gap-2 text-xs @xl:grid" aria-hidden>
           <span>{t("settings.library.dirs.here")}</span>
           <span>{t("settings.library.dirs.arr")}</span>
         </div>
       )}
       {value.map((d, i) => (
-        <div key={i} className="grid grid-cols-[1fr_auto] gap-2 sm:grid-cols-[1fr_1fr_auto]">
+        <div key={i} className="grid grid-cols-[1fr_auto] gap-x-2 gap-y-1.5 pb-2 @xl:grid-cols-[1fr_1fr_auto] @xl:pb-0">
+          <span aria-hidden className="text-muted-foreground col-span-2 text-xs @xl:hidden">
+            {t("settings.library.dirs.here")}
+          </span>
           <Input
             aria-label={t("settings.library.dirs.here")}
-            className="font-mono"
+            className="col-span-2 font-mono @xl:col-span-1"
             // A path is the same in every language. i18next-instrument-ignore-next-line
             placeholder="/media/tv"
             pattern="/.*"
@@ -531,9 +597,12 @@ function LibraryDirs({ value, locked, onChange }: { value: LibraryDir[]; locked:
             value={d.path}
             onChange={(e) => set(i, { path: e.target.value })}
           />
+          <span aria-hidden className="text-muted-foreground col-span-2 text-xs @xl:hidden">
+            {t("settings.library.dirs.arr")}
+          </span>
           <Input
             aria-label={t("settings.library.dirs.arr_label")}
-            className="order-last col-span-2 font-mono sm:order-none sm:col-span-1"
+            className="font-mono"
             // Empty means the same path, so the folder here is the example.
             placeholder={d.path || "/tv"}
             pattern="/.*"
@@ -557,6 +626,10 @@ function LibraryDirs({ value, locked, onChange }: { value: LibraryDir[]; locked:
     </div>
   );
 }
+
+/** The save bar goes away with the edits; keep focus on the category heading instead of <body>. */
+const focusHeading = (options?: FocusOptions) =>
+  document.querySelector<HTMLElement>('main [data-slot="section-title"]')?.focus(options);
 
 /** Offers a restart when a save starts needing one, and keeps offering it until then. */
 function RestartBanner({ required }: { required: boolean }) {
@@ -698,6 +771,7 @@ export function Settings() {
   const [draft, setDraft] = useState<Doc | null>(null);
   const bucketCheck = useBucketCheck();
   const bucketTest = useRef<HTMLButtonElement>(null);
+  const saveButton = useRef<HTMLButtonElement>(null);
   const [bucketOff, setBucketOff] = useState(false);
   const bucketEstimate = useBucketEstimate(slug === "health" && !!settings.data && bucketShown(settings.data));
   const [preview, setPreview] = useState<PreviewRequest | null>(null);
@@ -813,6 +887,8 @@ export function Settings() {
         setRefused(null);
         // The save moved the revision, so an earlier test no longer counts.
         bucketCheck.reset();
+        // The save bar goes away unless edits followed; the page must not jump to its top on every save.
+        if (document.activeElement === saveButton.current && same(latest.current, draft)) focusHeading({ preventScroll: true });
         // The save bar stays for those edits, and the usual corner would cover its buttons.
         toast.success(t("settings.save.done"), same(latest.current, draft) ? undefined : { position: "top-right" });
       },
@@ -820,6 +896,7 @@ export function Settings() {
   };
   const submit = (event: FormEvent) => {
     event.preventDefault();
+    if (save.isPending) return;
     if (passwordOffRefusal) {
       toast.error(passwordOffRefusal);
       return;
@@ -863,7 +940,12 @@ export function Settings() {
     return message && <span lang="en">{message}</span>;
   };
   const address = new URL(URL.canParse(saved.network.public_url) ? saved.network.public_url : location.origin);
-  const addressHint = saved.network.public_url ? t("settings.address.public_url") : t("settings.address.browser");
+  const urlBase = address.pathname.replace(/\/+$/, "");
+  const addressHint = saved.network.public_url ? (
+    <Trans i18nKey="settings.address.public_url_link" components={{ settings_link: <Link to="/settings/network" className={inlineLink} /> }} />
+  ) : (
+    t("settings.address.browser")
+  );
   /** Changes that convert library files go through a preview of the saved settings. */
   const previewChange = (req: PreviewRequest) => {
     if (dirty) setRefused(req);
@@ -891,12 +973,13 @@ export function Settings() {
           <form id="settings" onSubmit={submit}>
             {category.slug === "download-client" && (
               <Section category={category}>
-                <SettingsPanel title={t("settings.sab.arr_connection")}>
+                <SettingsPanel title={t("settings.sab.connection")}>
                   <CopyField
                     id="sab-host"
                     label={t("settings.sab.host")}
                     copyLabel={t("settings.sab.copy_host")}
                     value={address.hostname}
+                    long
                     hint={addressHint}
                   />
                   <CopyField
@@ -905,27 +988,37 @@ export function Settings() {
                     copyLabel={t("settings.sab.copy_port")}
                     value={address.port || (address.protocol === "https:" ? "443" : "80")}
                   />
-                  <Field id="sab-ssl" layout="row" label={t("settings.sab.ssl")}>
-                    <Input id="sab-ssl" readOnly value={address.protocol === "https:" ? t("settings.sab.ssl_yes") : t("settings.sab.ssl_no")} />
-                  </Field>
-                  <CopyField
-                    id="sab-url-base"
-                    label={t("settings.sab.url_base")}
-                    copyLabel={t("settings.sab.copy_url_base")}
-                    value={address.pathname.replace(/\/+$/, "")}
-                    // The missing-value mark is the same in every language. i18next-instrument-ignore-next-line
-                    placeholder="–"
-                    hint={address.pathname.replace(/\/+$/, "") ? undefined : t("settings.sab.url_base_empty")}
-                  />
+                  {address.protocol === "https:" ? (
+                    <TextRow label={t("settings.sab.ssl")} value={t("settings.sab.ssl_yes")} hint={t("settings.sab.ssl_yes_hint")} />
+                  ) : (
+                    <TextRow label={t("settings.sab.ssl")} value={t("settings.sab.ssl_no")} hint={t("settings.sab.ssl_no_hint")} />
+                  )}
+                  {urlBase ? (
+                    <CopyField
+                      id="sab-url-base"
+                      label={t("settings.sab.url_base")}
+                      copyLabel={t("settings.sab.copy_url_base")}
+                      value={urlBase}
+                    />
+                  ) : (
+                    <TextRow
+                      label={t("settings.sab.url_base")}
+                      value={t("settings.sab.url_base_none")}
+                      hint={t("settings.sab.url_base_none_hint")}
+                    />
+                  )}
+                </SettingsPanel>
+                <SettingsPanel title={t("settings.sab.arr_access")}>
                   <SecretField
                     id="sab-key"
                     label={t("settings.sab.api_key")}
                     copyLabel={t("settings.sab.api_key_copy")}
                     value={draft.sab.api_key}
+                    saved={saved.sab.api_key}
                     locked={locked("sab.api_key")}
                     generate
-                    reveal={{ path: "sab.api_key", label: t("settings.sab.api_key_reveal") }}
-                    hint={t("settings.sab.api_key_hint")}
+                    reveal={{ path: "sab.api_key", label: t("settings.sab.api_key_reveal"), hide: t("settings.sab.api_key_hide") }}
+                    hint={t("settings.sab.api_key_access")}
                     onChange={(api_key) => patch("sab", { api_key })}
                   />
                 </SettingsPanel>
@@ -935,19 +1028,18 @@ export function Settings() {
                     label={t("settings.sab.unread_key")}
                     copyLabel={t("settings.sab.unread_key_copy")}
                     value={draft.sab.unread_api_key}
+                    saved={saved.sab.unread_api_key}
                     locked={locked("sab.unread_api_key")}
                     generate
-                    reveal={{ path: "sab.unread_api_key", label: t("settings.sab.unread_key_reveal") }}
-                    hint={t("settings.sab.unread_key_use")}
-                    tip={{ about: t("settings.sab.unread_key_about"), text: t("settings.sab.unread_key_tip") }}
-                    error={fieldError("sab.unread_api_key", "sab.api_key")}
-                    action={
-                      draft.sab.unread_api_key === MASK && (
-                        <Button type="button" variant="outline" onClick={() => patch("sab", { unread_api_key: "" })}>
-                          {t("settings.sab.clear_key")}
-                        </Button>
-                      )
+                    reveal={{ path: "sab.unread_api_key", label: t("settings.sab.unread_key_reveal"), hide: t("settings.sab.unread_key_hide") }}
+                    hint={
+                      <Trans
+                        i18nKey="settings.sab.unread_key_access"
+                        components={{ settings_link: <Link to="/settings/maintenance" className={inlineLink} /> }}
+                      />
                     }
+                    error={fieldError("sab.unread_api_key", "sab.api_key")}
+                    clear={t("settings.sab.clear_key")}
                     onChange={(unread_api_key) => patch("sab", { unread_api_key })}
                   />
                 </SettingsPanel>
@@ -961,6 +1053,7 @@ export function Settings() {
                       id="categories"
                       disabled={locked("sab.categories")}
                       remove={(name) => t("settings.sab.categories_remove", { name })}
+                      invalid={t("settings.sab.categories_invalid")}
                       value={draft.sab.categories}
                       onChange={(categories) => patch("sab", { categories })}
                     />
@@ -981,7 +1074,8 @@ export function Settings() {
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        {[...new Set([saved.sab.manual_category, ...draft.sab.categories])].map((c) => (
+                        {/* The choice in use stays listed after its category is removed, and clients are still offered it. */}
+                        {[...new Set([DEFAULT_CATEGORY, saved.sab.manual_category, draft.sab.manual_category, ...draft.sab.categories])].map((c) => (
                           <SelectItem key={c} value={c}>
                             {c}
                           </SelectItem>
@@ -1101,9 +1195,10 @@ export function Settings() {
                       label={t("settings.library.strm.key")}
                       copyLabel={t("settings.library.strm.key_copy")}
                       value={draft.imports.strm_key}
+                      saved={saved.imports.strm_key}
                       locked={locked("imports.strm_key")}
                       readOnly
-                      reveal={{ path: "imports.strm_key", label: t("settings.library.strm.key_reveal") }}
+                      reveal={{ path: "imports.strm_key", label: t("settings.library.strm.key_reveal"), hide: t("settings.library.strm.key_hide") }}
                       hint={t("settings.library.strm.key_hint")}
                       tip={{ about: t("settings.library.strm.key_about"), text: t("settings.library.strm.key_tip") }}
                       action={
@@ -1424,6 +1519,7 @@ export function Settings() {
                     label={t("settings.webdav.address")}
                     copyLabel={t("settings.webdav.address_copy")}
                     value={address.href}
+                    long
                     hint={addressHint}
                   />
                   <Field id="dav-user" layout="row" label={label(t("settings.webdav.user"), "webdav.user")} error={fieldError("webdav.user")}>
@@ -1441,6 +1537,7 @@ export function Settings() {
                     label={t("settings.webdav.password")}
                     copyLabel={t("settings.webdav.password_copy")}
                     value={draft.webdav.password}
+                    saved={saved.webdav.password}
                     locked={locked("webdav.password")}
                     onChange={(password) => patch("webdav", { password })}
                   />
@@ -1451,9 +1548,10 @@ export function Settings() {
                     label={t("settings.webdav.download_key")}
                     copyLabel={t("settings.webdav.download_key_copy")}
                     value={draft.webdav.download_key}
+                    saved={saved.webdav.download_key}
                     locked={locked("webdav.download_key")}
                     generate
-                    reveal={{ path: "webdav.download_key", label: t("settings.webdav.download_key_reveal") }}
+                    reveal={{ path: "webdav.download_key", label: t("settings.webdav.download_key_reveal"), hide: t("settings.webdav.download_key_hide") }}
                     hint={t("settings.webdav.download_key_hint")}
                     onChange={(download_key) => patch("webdav", { download_key })}
                   />
@@ -1510,16 +1608,11 @@ export function Settings() {
                         label={t("settings.webdav.rc_password")}
                         copyLabel={t("settings.webdav.rc_password_copy")}
                         value={draft.rclone_rc.password}
+                        saved={saved.rclone_rc.password}
                         locked={locked("rclone_rc.password")}
                         noAutofill
                         error={fieldError("rclone_rc.password")}
-                        action={
-                          draft.rclone_rc.password === MASK && (
-                            <Button type="button" variant="outline" onClick={() => patch("rclone_rc", { password: "" })}>
-                              {t("settings.webdav.clear_password")}
-                            </Button>
-                          )
-                        }
+                        clear={t("settings.webdav.clear_password")}
                         onChange={(password) => patch("rclone_rc", { password })}
                       />
                     </>
@@ -1679,6 +1772,8 @@ export function Settings() {
                     label={t("settings.access.sso.client_secret")}
                     copyLabel={t("settings.access.sso.client_secret_copy")}
                     value={draft.auth.oidc.client_secret}
+                    // SSO needs a secret. Without an issuer SSO is off, and an emptied field removes the secret.
+                    saved={draft.auth.oidc.issuer.trim() ? saved.auth.oidc.client_secret : ""}
                     locked={locked("auth.oidc.client_secret")}
                     noAutofill
                     error={fieldError("auth.oidc.client_secret")}
@@ -1755,9 +1850,10 @@ export function Settings() {
                     label={t("settings.access.api.key")}
                     copyLabel={t("settings.access.api.key_copy")}
                     value={draft.auth.api_key}
+                    saved={saved.auth.api_key}
                     locked={locked("auth.api_key")}
                     generate
-                    reveal={{ path: "auth.api_key", label: t("settings.access.api.key_reveal") }}
+                    reveal={{ path: "auth.api_key", label: t("settings.access.api.key_reveal"), hide: t("settings.access.api.key_hide") }}
                     hint={t("settings.access.api.key_hint")}
                     onChange={(api_key) => patch("auth", { api_key })}
                   />
@@ -1890,13 +1986,19 @@ export function Settings() {
             disabled={!(dirty || save.isError) || save.isPending}
             onClick={() => {
               discard();
-              // The save bar goes away with the edits; keep focus on the category heading instead of <body>.
-              document.querySelector<HTMLElement>('main [data-slot="section-title"]')?.focus();
+              focusHeading();
             }}
           >
             {t("settings.save.discard")}
           </Button>
-          <Button form="settings" disabled={!dirty || save.isPending}>
+          <Button
+            ref={saveButton}
+            form="settings"
+            disabled={!dirty}
+            // Not `disabled` while a save runs: focus would leave the button, and a failed save needs it again.
+            aria-disabled={save.isPending}
+            className="aria-disabled:opacity-50"
+          >
             {save.isPending && <Loader2 className="animate-spin" />}
             {save.isPending ? t("settings.save.saving") : t("settings.save.save")}
           </Button>

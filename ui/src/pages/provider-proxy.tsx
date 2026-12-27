@@ -239,7 +239,17 @@ function ProxyDialog({
                   onChange={(e) => set({ password: e.target.value || (saved.password ? MASK : "") })}
                 />
                 {draft.password === MASK && !fieldLocked("password") && (
-                  <Button type="button" variant="link" size="xs" disabled={save.isPending} onClick={() => set({ password: "" })}>
+                  <Button
+                    type="button"
+                    variant="link"
+                    size="xs"
+                    disabled={save.isPending}
+                    onClick={() => {
+                      set({ password: "" });
+                      // This button goes away with the stored password.
+                      document.getElementById("proxy-password")?.focus();
+                    }}
+                  >
                     {t("providers.proxy.clear_password")}
                   </Button>
                 )}

@@ -609,7 +609,7 @@ function UsageLine({ usage }: { usage: Usage }) {
           />
         </div>
       )}
-      <span className="text-muted-foreground truncate tabular-nums">
+      <span className="text-muted-foreground min-w-0 tabular-nums">
         {usage.cap != null
           ? t("providers.usage.of_cap", { used: gigabytes(usage.used), cap: gigabytes(usage.cap) })
           : t("providers.usage.since", { used: bytes(usage.used), date: monthDay(usage.since) })}
@@ -859,7 +859,9 @@ function Row({
       <div className={cn("min-w-0 flex-1", !provider.enabled && "opacity-60")}>
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
           {/* Badges wrap below a long name instead of squeezing it. */}
-          <span className="max-w-full shrink-0 truncate font-medium">{provider.name}</span>
+          <span className="max-w-full shrink-0 truncate font-medium" title={provider.name}>
+            {provider.name}
+          </span>
           {!provider.enabled && <Badge variant="outline">{t("common.disabled")}</Badge>}
           {backbone && (
             <Badge variant="secondary">
@@ -913,7 +915,7 @@ function Row({
         )}
         {usage && <UsageLine usage={usage} />}
       </div>
-      <div className="ml-auto flex shrink-0 gap-0.5 self-start max-sm:[&_button]:size-9">{children}</div>
+      <div className="ml-auto flex shrink-0 gap-2 self-start max-sm:[&_button]:size-9">{children}</div>
     </li>
   );
 }

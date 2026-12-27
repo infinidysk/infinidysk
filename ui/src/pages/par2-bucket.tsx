@@ -476,7 +476,16 @@ export function BucketSettings({
             onChange={(secret_access_key) => set({ secret_access_key })}
           />
           {(draft.access_key_id === MASK || draft.secret_access_key === MASK) && !envKey && (
-            <Button type="button" variant="link" size="xs" onClick={() => set({ access_key_id: "", secret_access_key: "" })}>
+            <Button
+              type="button"
+              variant="link"
+              size="xs"
+              onClick={() => {
+                set({ access_key_id: "", secret_access_key: "" });
+                // This button goes away with the stored keys.
+                document.getElementById("bucket-secret")?.focus();
+              }}
+            >
               {t("settings.par2_bucket.keys.clear")}
             </Button>
           )}

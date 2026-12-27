@@ -17,6 +17,8 @@ test("a saved setting survives a reload and is what the server holds", async ({ 
   await page.getByRole("button", { name: msg("settings.save.save") }).click();
   await expect(page.getByText(msg("settings.save.done"))).toBeVisible();
   await expect(page.getByRole("button", { name: msg("settings.save.save") })).toBeHidden();
+  // The Save button is gone, so focus must be somewhere the keyboard can go on from.
+  await expect(page.getByRole("heading", { name: msg("settings.category.webdav.title"), exact: true })).toBeFocused();
   expect((await savedSettings(page)).webdav.user).toBe("media-server");
 
   await page.reload();
@@ -31,6 +33,25 @@ test("discarding an edit puts the saved value back and saves nothing", async ({ 
   await expect(webdavUser(page)).toHaveValue(DEFAULT_USER);
   await expect(page.getByText(msg("settings.save.unsaved"))).toBeHidden();
   expect((await savedSettings(page)).webdav.user).toBe(DEFAULT_USER);
+});
+
+test("a stored key survives being typed over and emptied", async ({ signedIn: page }) => {
+  // The server makes a new key for an empty one, which would lock every Arr out.
+  const stored = async () => (await api(page).get("/api/v1/settings/keys/sab.api_key")).json<{ value: string }>().value;
+  const before = await stored();
+  await page.goto("/settings/download-client");
+  const key = page.getByLabel(msg("settings.sab.api_key"), { exact: true });
+  await key.fill("placeholder-typed");
+  await expect(page.getByText(msg("settings.secret.replaces"))).toBeVisible();
+  await key.fill("");
+  await expect(page.getByText(msg("settings.save.unsaved"))).toBeHidden();
+
+  // Another edit on the page saves without touching the key.
+  const [name] = (await savedSettings(page)).sab.categories;
+  await page.getByRole("button", { name: msg("settings.sab.categories_remove", { name }), exact: true }).click();
+  await page.getByRole("button", { name: msg("settings.save.save") }).click();
+  await expect(page.getByText(msg("settings.save.done"))).toBeVisible();
+  expect(await stored()).toBe(before);
 });
 
 /** Holds every settings save at the server's door until `release` is called. */

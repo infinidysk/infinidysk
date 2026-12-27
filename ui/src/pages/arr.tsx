@@ -118,13 +118,14 @@ export function ArrInstances({ title, description }: { title: string; descriptio
               <div className={a.enabled === false ? "min-w-0 flex-1 opacity-60" : "min-w-0 flex-1"}>
                 <div className="flex items-center gap-2">
                   <span className="truncate font-medium">{a.name}</span>
-                  <Badge variant="secondary">{typeName(a.profile)}</Badge>
+                  {/* An instance named after its type says it once. */}
+                  {a.name.toLowerCase() !== a.profile && <Badge variant="secondary">{typeName(a.profile)}</Badge>}
                   {a.enabled === false && <Badge variant="outline">{t("common.disabled")}</Badge>}
                 </div>
                 <div className="text-muted-foreground truncate font-mono text-xs">{a.url}</div>
                 {a.enabled !== false && <Summary status={status?.instances.find((s) => s.id === a.id)} />}
               </div>
-              <div className="flex shrink-0 gap-0.5 max-sm:[&_button]:size-9">
+              <div className="flex shrink-0 gap-2 max-sm:[&_button]:size-9">
                 <IconButton
                   // Not `disabled`: a sheet cancelled while its save runs gives focus back to this button.
                   aria-disabled={save.isPending}
