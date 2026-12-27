@@ -600,7 +600,7 @@ function UsageLine({ usage }: { usage: Usage }) {
   const { t } = useTranslation();
   const share = usage.cap ? Math.min(1, usage.used / usage.cap) : 0;
   return (
-    <div className="mt-1.5 flex items-center gap-2 text-xs">
+    <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
       {usage.cap != null && (
         <div className="bg-muted h-1.5 w-24 shrink-0 overflow-hidden rounded-full">
           <div

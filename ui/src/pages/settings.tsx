@@ -360,44 +360,46 @@ function SecretField({
     ) : (
       t("settings.secret.reveal_failed")
     );
-  // Counts what ends a reveal, so a late answer never shows a key that was hidden or replaced meanwhile.
-  const reveals = useRef(0);
+  // Counts what ends a reveal, so a late answer never shows or copies a key that was replaced meanwhile.
+  const ended = useRef(0);
   const hide = () => {
-    reveals.current++;
+    ended.current++;
     setRevealed(undefined);
     setFailed(undefined);
   };
   // Any change to the settings, here or elsewhere, may have replaced the key on the server.
   const revision = useSettings().data?.revision;
   useEffect(hide, [revision]);
+  /** The stored key, or nothing when it did not load, which shows the reason, or was replaced meanwhile. */
+  const load = async () => {
+    const now = ended.current;
+    setFailed(undefined);
+    try {
+      const key = await loadKey();
+      if (now === ended.current) return key;
+    } catch (e) {
+      if (now === ended.current) setFailed(reason(e));
+    }
+  };
   const toggle = () => {
+    if (stored && !visible) return void load().then((key) => key && setRevealed(key));
     hide();
-    if (!stored || visible) return setShown(!visible);
-    const now = reveals.current;
-    const current = <T,>(set: (value: T) => void) => (value: T) => {
-      if (now === reveals.current) set(value);
-    };
-    void loadKey().then(current(setRevealed), current((e: unknown) => setFailed(reason(e))));
+    setShown(!visible);
   };
   // A stored key copies without a Reveal first. Copy fetches it but leaves it masked; only Reveal shows it. The
   // clipboard write starts inside the click (copyPending), so Safari accepts it.
   const copy = () => {
-    setFailed(undefined);
-    let keyFailed = false;
-    const copied =
-      plain != null
-        ? copyText(plain)
-        : copyPending(
-            loadKey().catch((e: unknown) => {
-              keyFailed = true;
-              setFailed(reason(e));
-              throw e;
-            }),
-          );
-    void copied
+    let missing = false;
+    const pending = async () => {
+      const key = await load();
+      missing = !key;
+      if (!key) throw new Error("no key");
+      return key;
+    };
+    void (plain ? copyText(plain) : copyPending(pending()))
       .then(() => toast.success(t("common.copied")))
-      // A key that failed to load already shows its reason under the field.
-      .catch((e: Error) => keyFailed || toast.error(e.message));
+      // Without a key there is nothing to say here: the field shows why it did not load, or holds a new one.
+      .catch((e: Error) => missing || toast.error(e.message));
   };
   return (
     <Field
@@ -421,7 +423,7 @@ function SecretField({
         )
       }
       // Focus stays on the button that failed, so the reason is announced.
-      error={failed ? <span role="alert">{failed}</span> : error}
+      error={error ?? (failed && <span role="alert">{failed}</span>)}
     >
       <div className="flex flex-wrap gap-2">
         <Input
@@ -1781,12 +1783,7 @@ export function Settings() {
                     copyLabel={t("settings.access.sso.client_secret_copy")}
                     value={draft.auth.oidc.client_secret}
                     saved={saved.auth.oidc.client_secret}
-                    // SSO needs a secret, so a stored one can go only while SSO is off.
-                    clear={
-                      !draft.auth.oidc.issuer.trim() && saved.auth.oidc.client_secret === MASK
-                        ? t("settings.access.sso.client_secret_clear")
-                        : undefined
-                    }
+                    clear={t("settings.access.sso.client_secret_clear")}
                     locked={locked("auth.oidc.client_secret")}
                     noAutofill
                     error={fieldError("auth.oidc.client_secret")}
