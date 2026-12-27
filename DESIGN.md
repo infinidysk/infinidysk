@@ -718,7 +718,7 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 
 **Grouping**
 
-- Related fields form a group: a bordered panel whose fields are rows split by 1px dividers (`SettingsPanel`; Supabase: one `CardContent` per field in a `Card`), or a meta-label heading followed by its fields.
+- Related fields form a group: a bordered panel whose fields are rows split by 1px dividers (`SettingsPanel`; Supabase: one `CardContent` per field in a `Card`), or a meta-label heading followed by its fields. Download client shows its two credentials in separate visible panels, so people can compare their permissions before copying a key.
 - Optional and advanced fields sit behind a collapsible "Advanced settings" trigger in the meta-label style (`AdvancedSettings`; Supabase `CollapsibleCardSection`). In sheets, `FieldGroup` gives each group a meta-label heading.
 
 **Saving**

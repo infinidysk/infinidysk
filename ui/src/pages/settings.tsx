@@ -188,7 +188,7 @@ const categoryDescriptions: Record<Slug, MessageKey> = {
   library: "settings.category.library.description",
   imports: "settings.category.imports.description",
   health: "settings.category.health.description",
-  "download-client": "settings.category.download_client.description",
+  "download-client": "settings.category.download_client.overview",
   notifications: "settings.category.notifications.description",
   access: "settings.category.access.description",
   network: "settings.category.network.description",
@@ -891,7 +891,7 @@ export function Settings() {
           <form id="settings" onSubmit={submit}>
             {category.slug === "download-client" && (
               <Section category={category}>
-                <SettingsPanel title={t("settings.sab.connection")}>
+                <SettingsPanel title={t("settings.sab.arr_connection")}>
                   <CopyField
                     id="sab-host"
                     label={t("settings.sab.host")}
@@ -925,8 +925,11 @@ export function Settings() {
                     locked={locked("sab.api_key")}
                     generate
                     reveal={{ path: "sab.api_key", label: t("settings.sab.api_key_reveal") }}
+                    hint={t("settings.sab.api_key_hint")}
                     onChange={(api_key) => patch("sab", { api_key })}
                   />
+                </SettingsPanel>
+                <SettingsPanel title={t("settings.sab.streaming_access")}>
                   <SecretField
                     id="sab-unread-key"
                     label={t("settings.sab.unread_key")}
@@ -935,7 +938,7 @@ export function Settings() {
                     locked={locked("sab.unread_api_key")}
                     generate
                     reveal={{ path: "sab.unread_api_key", label: t("settings.sab.unread_key_reveal") }}
-                    hint={t("settings.sab.unread_key_hint")}
+                    hint={t("settings.sab.unread_key_use")}
                     tip={{ about: t("settings.sab.unread_key_about"), text: t("settings.sab.unread_key_tip") }}
                     error={fieldError("sab.unread_api_key", "sab.api_key")}
                     action={
@@ -948,7 +951,7 @@ export function Settings() {
                     onChange={(unread_api_key) => patch("sab", { unread_api_key })}
                   />
                 </SettingsPanel>
-                <SettingsPanel title={t("settings.sab.categories")}>
+                <SettingsPanel title={t("settings.sab.categories_scope")}>
                   <Field
                     id="categories"
                     label={label(t("settings.sab.categories"), "sab.categories")}
