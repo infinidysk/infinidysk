@@ -3163,8 +3163,8 @@
       "api_key_reveal": "Reveal API key",
       "arr_access": "Arr access",
       "categories": "Available categories",
-      "categories_hint": "Offered to Arrs and other clients. Letters, numbers and dashes only.",
-      "categories_invalid": "Use only letters, numbers and dashes.",
+      "categories_hint": "Offered to Arrs and other clients. Letters A to Z, numbers and dashes only.",
+      "categories_invalid": "Use only letters A to Z, numbers and dashes.",
       "categories_remove": "Remove category {{name}}",
       "categories_scope": "Categories",
       "clear_key": "Clear saved key",
@@ -3209,6 +3209,7 @@
     "secret": {
       "cannot_reveal": "This key cannot be revealed",
       "generate": "Generate",
+      "gone": "This key is no longer saved. It was removed since this page loaded.",
       "not_set": "Not set",
       "replaces": "Once you save, the old key stops working. Enter the new one everywhere you use it.",
       "reveal_failed": "Could not reveal the key"

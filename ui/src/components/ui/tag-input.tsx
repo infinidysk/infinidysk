@@ -15,6 +15,7 @@ function TagInput({
   disabled,
   remove,
   invalid,
+  onUnfinished,
   onChange,
 }: {
   id: string
@@ -24,11 +25,18 @@ function TagInput({
   remove: (tag: string) => string
   /** The error while the text has other characters than letters, numbers and dashes. */
   invalid: string
+  /** Whether the input holds text that is not a tag yet. Must be stable, such as a state setter. */
+  onUnfinished: (unfinished: boolean) => void
   onChange: (value: string[]) => void
 }) {
   const [text, setText] = React.useState("")
   const field = useField()
   const bad = !valid(text)
+  const unfinished = text !== ""
+  React.useEffect(() => {
+    onUnfinished(unfinished)
+    return () => onUnfinished(false)
+  }, [unfinished, onUnfinished])
   const add = () => {
     if (bad) return
     if (text && !value.includes(text)) onChange([...value, text])

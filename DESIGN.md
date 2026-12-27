@@ -743,7 +743,7 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 **Repeated values** (Supabase field arrays)
 
 - One value per row (`TextList`): an input per row with a ghost `Trash2` button (`aria-label="Remove path 2"`), an outline "Add …" button with `Plus` below, and a muted line when the list is empty.
-- Short tokens such as categories: chips (`TagInput`). Enter, comma or space adds; Backspace on an empty input removes the last chip; each chip has a labelled remove button. Text with characters that are not allowed stays in the input with an error; never drop them silently.
+- Short tokens such as categories: chips (`TagInput`). Enter, comma or space adds; Backspace on an empty input removes the last chip; each chip has a labelled remove button. Text with characters that are not allowed stays in the input with an error; never drop them silently. Leaving the page with text that is not a chip yet asks first, as for a dirty form.
 - Rows that mix controls (an input and a select) get a custom row with the same add and remove affordances. Validate rows in the form logic, not in the row; fully empty rows are drafts and are dropped on save.
 
 **Secrets and copyable values** (Supabase Data Input)

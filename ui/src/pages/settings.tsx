@@ -349,7 +349,10 @@ function SecretField({
   const short = !generate && !reveal && !clear && !action;
   const loadKey = async (): Promise<string> => {
     if (!reveal) throw new Error(t("settings.secret.cannot_reveal"));
-    return (await body(api.GET("/api/v1/settings/keys/{name}", { params: { path: { name: reveal.path } } }))).value;
+    const { value: key } = await body(api.GET("/api/v1/settings/keys/{name}", { params: { path: { name: reveal.path } } }));
+    // Removed elsewhere since this page read the settings.
+    if (!key) throw new Error(t("settings.secret.gone"));
+    return key;
   };
   // The server's reason, or the browser's when the request failed, is English; this page's own messages are not.
   const reason = (e: unknown): ReactNode =>
@@ -422,7 +425,7 @@ function SecretField({
     };
     void (plain ? copyText(plain) : copyPending(pending()))
       .then(() => toast.success(t("common.copied")))
-      // Without a key there is nothing to say here: the field shows why it did not load, or holds a new one.
+      // Without a key there is nothing to say here: the field shows why, or holds a new one.
       .catch((e: Error) => missing || toast.error(e.message));
   };
   return (
@@ -860,7 +863,9 @@ export function Settings() {
   const dirty = !!draft && !!settings.data && (saving || unconfirmed || !same(draft, settings.data.settings));
   // An open notification sheet with unsaved edits. It saves on its own, so only leaving the page checks it.
   const [sheetDirty, setSheetDirty] = useState(false);
-  const leaving = dirty || sheetDirty;
+  // Text in the category input that is not a category yet, so the draft does not have it.
+  const [unfinished, setUnfinished] = useState(false);
+  const leaving = dirty || sheetDirty || unfinished;
   const blocker = useBlocker(({ currentLocation, nextLocation }) => leaving && currentLocation.pathname !== nextLocation.pathname);
   useEffect(() => {
     if (!leaving) return;
@@ -1097,6 +1102,7 @@ export function Settings() {
                       disabled={locked("sab.categories")}
                       remove={(name) => t("settings.sab.categories_remove", { name })}
                       invalid={t("settings.sab.categories_invalid")}
+                      onUnfinished={setUnfinished}
                       value={draft.sab.categories}
                       onChange={(categories) => patch("sab", { categories })}
                     />
@@ -1815,7 +1821,8 @@ export function Settings() {
                     label={t("settings.access.sso.client_secret")}
                     copyLabel={t("settings.access.sso.client_secret_copy")}
                     value={draft.auth.oidc.client_secret}
-                    saved={saved.auth.oidc.client_secret}
+                    // The stored secret belongs to the saved issuer, so with another one an emptied field stays empty.
+                    saved={draft.auth.oidc.issuer.trim() === saved.auth.oidc.issuer ? saved.auth.oidc.client_secret : ""}
                     clear={t("settings.access.sso.client_secret_clear")}
                     locked={locked("auth.oidc.client_secret")}
                     noAutofill
