@@ -25,7 +25,7 @@ use infinidysk_nntp::{
 use infinidysk_queue::Queue;
 use infinidysk_queue::import::{self, Output, Verifier};
 use infinidysk_stream::{Budget, Cache, CacheConfig, DiskConfig, Fault};
-use infinidysk_vfs::{ReadVersion, Tracing, Vfs};
+use infinidysk_vfs::{ReadAhead, ReadVersion, Tracing, Vfs};
 use infinidysk_webdav::{Access, Auth as DavAuth, WebDav};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, RwLock, mpsc, watch};
@@ -1266,7 +1266,7 @@ fn build_vfs(
         Budget::new(
             usize::try_from(u64::from(tuning.read_ahead_memory_mb) * MB).unwrap_or(usize::MAX),
         ),
-        u64::from(tuning.read_ahead_mb) * MB,
+        read_ahead(&settings.performance),
         &settings.mount.dir,
     )
     .with_meta_cache_bytes(settings.performance.preset.meta_cache_bytes())
@@ -1716,7 +1716,7 @@ impl Live {
         let tuning = effective_tuning(&settings.performance, &self.default_cache_dir);
         self.dav
             .vfs
-            .set_read_ahead(u64::from(tuning.read_ahead_mb) * MB);
+            .set_read_ahead(read_ahead(&settings.performance));
         self.dav
             .vfs
             .set_meta_cache_bytes(settings.performance.preset.meta_cache_bytes());
@@ -1812,6 +1812,17 @@ const fn fuse_off_reason(setting: bool) -> &'static str {
         "FUSE mounts need Linux; use WebDAV"
     } else {
         "turned off in Settings → Mount"
+    }
+}
+
+fn read_ahead(performance: &config::Performance) -> ReadAhead {
+    if let Some(mb) = performance.read_ahead_mb {
+        return ReadAhead::Fixed(u64::from(mb) * MB);
+    }
+    let bytes = u64::from(performance.preset.tuning().read_ahead_mb) * MB;
+    match performance.preset {
+        config::Preset::LowResources => ReadAhead::Fixed(bytes),
+        config::Preset::Balanced | config::Preset::MaxPlayback => ReadAhead::Adaptive(bytes),
     }
 }
 
@@ -1970,6 +1981,19 @@ pub(crate) fn endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_read_ahead_respects_explicit_limits_and_low_resources() {
+        let mut performance = config::Performance::default();
+        assert_eq!(read_ahead(&performance), ReadAhead::Adaptive(60 * MB));
+        performance.read_ahead_mb = Some(60);
+        assert_eq!(read_ahead(&performance), ReadAhead::Fixed(60 * MB));
+        performance.read_ahead_mb = None;
+        performance.preset = config::Preset::LowResources;
+        assert_eq!(read_ahead(&performance), ReadAhead::Fixed(20 * MB));
+        performance.preset = config::Preset::MaxPlayback;
+        assert_eq!(read_ahead(&performance), ReadAhead::Adaptive(150 * MB));
+    }
 
     const PG: &str = "postgres://u:p@127.0.0.1:1/x";
 
