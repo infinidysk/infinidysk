@@ -2,6 +2,8 @@
 # when the main ruleset requires a code-owner review.
 
 /.github/workflows/ @hoivikaj
+# Controls contributor labels and automatic closures.
+/.github/VOUCHED.td @hoivikaj
 # Can switch a workflow audit off.
 /.github/zizmor.yml @hoivikaj
 # The release workflow runs these with the signing key.

@@ -69,7 +69,7 @@ jobs:
           re_deps='^((.*/)?Cargo\.toml$|Cargo\.lock$|deny\.toml$|\.cargo/|\.github/workflows/ci\.yml$)'
           re_ui='^(ui/|\.github/workflows/ci\.yml$)'
           re_charts='^(charts/|crates/(infinidysk|db|core|nntp|webdav)/|providers/|\.github/scripts/(test-helm\.py|requirements\.txt)$|\.github/workflows/ci\.yml$)'
-          re_scripts='^(\.github/scripts/|release-keys/|\.github/workflows/ci\.yml$)'
+          re_scripts='^(\.github/scripts/|release-keys/|\.github/VOUCHED\.td$|\.github/workflows/(ci|contribution-labels)\.yml$)'
           re_docker='^(Dockerfile$|\.dockerignore$)'
           re_fuzz='^(fuzz/|crates/(archive|nntp|par2|queue|core|testkit)/|vendor/|Cargo\.toml$|Cargo\.lock$|\.gitattributes$|\.github/workflows/(ci|fuzz)\.yml$)'
 
@@ -401,6 +401,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: node --test .github/scripts/contribution-labels.test.cjs
       - run: bash .github/scripts/test-post-discord-messages.sh
       - run: bash .github/scripts/test-release-summary.sh
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
