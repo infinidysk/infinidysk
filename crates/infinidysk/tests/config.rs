@@ -1512,6 +1512,44 @@ async fn a_kept_sso_client_secret_never_goes_to_another_issuer() {
 }
 
 #[tokio::test]
+async fn an_sso_env_issuer_never_gets_the_secret_of_the_saved_one() {
+    let (db, path) = temp_db().await;
+    let env = |key: &str, value: &str| (format!("INFINIDYSK__AUTH__OIDC__{key}"), value.to_owned());
+    let mut store = ConfigStore::load(db.clone(), []).await.expect("load");
+    let mut settings = store.settings().clone();
+    settings.auth.oidc.issuer = "https://a.example.com/realm/".into();
+    settings.auth.oidc.client_id = "dysk".into();
+    settings.auth.oidc.client_secret = Secret("placeholder-a".into());
+    store.save(settings).await.expect("save");
+
+    let other = || env("ISSUER", "https://b.example.com/realm/");
+    let error = ConfigStore::load(db.clone(), [other()])
+        .await
+        .err()
+        .expect("saved secret, env issuer elsewhere");
+    assert_eq!(error.path(), Some("auth.oidc.issuer"));
+    assert!(!error.to_string().contains("placeholder-a"));
+
+    let same = env("ISSUER", "https://a.example.com/realm");
+    let same = ConfigStore::load(db.clone(), [same]).await.expect("same");
+    assert_eq!(
+        same.settings().auth.oidc.client_secret,
+        Secret("placeholder-a".into())
+    );
+    ConfigStore::load(db.clone(), [env("ISSUER", "")])
+        .await
+        .expect("a variable turns SSO off");
+    let both = ConfigStore::load(db.clone(), [other(), env("CLIENT_SECRET", "placeholder-b")])
+        .await
+        .expect("env secret goes with the env issuer");
+    assert_eq!(
+        both.settings().auth.oidc.client_secret,
+        Secret("placeholder-b".into())
+    );
+    drop_db(db, &path).await;
+}
+
+#[tokio::test]
 async fn a_provider_proxy_env_address_never_carries_the_saved_password_elsewhere() {
     let (db, path) = temp_db().await;
     let env = |key: &str, value: &str| {
