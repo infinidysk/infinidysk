@@ -16,6 +16,7 @@
 
 <p align="center">
   <a href="https://www.infinidysk.com/">Docs</a> ·
+  <a href="#streaming-benchmarks">Benchmarks</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="https://www.infinidysk.com/v2/upgrade/">Upgrade from 1.x</a> ·
   <a href="https://discord.gg/DAya7W6QMa">Discord</a> ·
@@ -42,6 +43,59 @@ This is infinidysk **2.x**, rewritten in Rust. On 1.x? See [Looking for 1.x?](#l
 - **Files stay playable.** Health checks and PAR2 repair find and fix damaged files over time.
 - **Playback first.** Throughput and prefetch have priority over memory usage.
 - **Problems you can fix from the UI.** A failure shows one clear reason and a next step, and a read trace shows where playback stalled.
+
+## Streaming benchmarks
+
+On the five posts all six apps played, the infinidysk nightly had a median **forward seek time of 109.9 ms** and a median **read speed of 128.5 MB/s**. It led the group on forward seeks in all seven rounds and on read speed in six.
+
+<picture>
+  <source media="(max-width: 700px) and (prefers-color-scheme: dark)" srcset=".github/assets/benchmark-mobile-dark.png" />
+  <source media="(max-width: 700px)" srcset=".github/assets/benchmark-mobile-light.png" />
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/benchmark-dark.png" />
+  <img src=".github/assets/benchmark-light.png" alt="Six apps over seven rounds. The infinidysk nightly led on forward seek (109.9 ms), read speed (128.5 MB/s), CPU time (2.22 s/GB), time to first byte (1.50 ms), app startup (0.27 s) and idle memory (37 MB). Full results follow." />
+</picture>
+
+infinidysk played all eight test posts in every round. On both videos with large articles, nzbdav had a higher median read speed and decypharr had a shorter median playback start time.
+
+<details>
+<summary>Results, test conditions and trade-offs</summary>
+
+**Streaming.** The timing and speed figures cover the five standard posts. Plays count successful attempts across all eight playable posts.
+
+| App | Forward seek (ms) | Read speed (MB/s) | First byte (ms) | Plays |
+|---|---:|---:|---:|---:|
+| **infinidysk v2 (rust)** | **109.9** | **128.5** | **1.50** | 56/56 |
+| AIOStreams 2.39.3 | 141.7 | 110.1 | 2.59 | 56/56 |
+| altmount 0.4.0 | 157.1 | 77.9 | 4.53 | 49/56 |
+| decypharr 2.7.2 | 180.6 | 74.6 | 266.92 | 42/56 |
+| nzbdav 0.6.4 | 182.9 | 97.6 | 90.50 | 56/56 |
+| nzbdavex 1.10.0 | 207.5 | 71.5 | 123.07 | 56/56 |
+
+Time to first byte starts after import. Forward seek measures how long the first byte takes to arrive after jumping ahead. We took the median of five forward seeks per play, then the median across 35 plays per app. Read speed is the median of 512 MB sequential reads.
+
+**App startup and resource use.** CPU time is total app CPU seconds divided by GB delivered on the five standard posts. Startup and idle memory were measured before streaming. The infinidysk nightly used the least memory at idle and had the highest median peak during the full test.
+
+| App | CPU (s/GB) | Startup (s) | Idle memory (MB) | Peak memory (MB) |
+|---|---:|---:|---:|---:|
+| **infinidysk v2 (rust)** | **2.22** | **0.27** | **37** | 1,130 |
+| AIOStreams 2.39.3 | 2.36 | 12.36 | 528 | **593** |
+| altmount 0.4.0 | 3.86 | 1.75 | 50 | 740 |
+| decypharr 2.7.2 | 3.40 | 1.25 | 59 | 600 |
+| nzbdav 0.6.4 | 16.95 | 2.02 | 294 | 707 |
+| nzbdavex 1.10.0 | 13.35 | 2.50 | 320 | 986 |
+
+**Large articles.** These are medians for each video. Playback followed seeks, so cached data may have shortened playback starts.
+
+| Large-article video | infinidysk read | nzbdav read | infinidysk start | decypharr start |
+|---|---:|---:|---:|---:|
+| Standard name | 65.6 MB/s | 132.3 MB/s | 846 ms | 382 ms |
+| Scrambled name | 79.3 MB/s | 134.5 MB/s | 884 ms | 404 ms |
+
+**Coverage.** All six apps played the standard RAR4, RAR5, 7z, direct video and large-article video posts. Of the three posts with scrambled names, altmount failed the large-article video and decypharr failed the two RAR posts. Each result applies to that specific post. No app rebuffered across 315 successful plays. The harness checked three byte ranges per post.
+
+**Method.** On December 27, 2026, we tested infinidysk nightly `bb08fad9aec8` and the five other apps on one Linux ThinkPad and one home connection. We used each app's defaults, WebDAV or HTTP delivery and 20 TLS connections to Newshosting. Each app and a raw control took each position once across seven rounds. There was no duplicate build to measure noise. Zurg's Usenet support required a sponsor build, so we left it out.
+
+</details>
 
 ## Quick start
 
