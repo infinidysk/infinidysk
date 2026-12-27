@@ -17,7 +17,7 @@ Unsolicited pull requests will be closed without merging. Please open an issue i
 
 Maintainers use [the vouch list](.github/VOUCHED.td) to mark trusted and banned accounts. A vouch does not grant write access or change the pull request policy above.
 
-- PRs get one of `vouch:trusted`, `vouch:unvouched` or `vouch:denounced`. Bots and people with write access count as trusted. Anyone can comment `/recheck-vouch` on a PR to refresh the author's label.
+- The [Vouch action](https://github.com/mitchellh/vouch/tree/v1.5.0/action/check-user) checks each PR author. The PR gets one of `vouch:trusted`, `vouch:unvouched` or `vouch:denounced`. Bots and people with write access count as trusted. Anyone can comment `/recheck-vouch` on a PR to refresh the author's label.
 - Issues get a vouch label only when the author is on the list. Everyone else can report issues as usual.
 - A ban closes new issues and PRs from that account and those the author reopens. Adding a ban leaves existing work open. Maintainers can reopen a closed item.
 

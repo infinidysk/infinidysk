@@ -57,7 +57,8 @@ function parseVouches(text = readFileSync(".github/VOUCHED.td", "utf8")) {
   for (const [index, raw] of text.split("\n").entries()) {
     const line = raw.trim();
     if (!line || line.startsWith("#")) continue;
-    const match = /^(-?)github:([a-z0-9]+(?:-[a-z0-9]+)*)(?:\s+.*)?$/i.exec(line);
+    // Trustdown separates a handle from its details with a literal space.
+    const match = /^(-?)github:([a-z0-9]+(?:-[a-z0-9]+)*)(?: .*)?$/i.exec(line);
     const login = match?.[2].toLowerCase();
     if (!login || login.length > 39 || entries.has(login)) {
       throw new Error(`.github/VOUCHED.td:${index + 1}: invalid or duplicate GitHub login`);
@@ -77,8 +78,8 @@ function shouldClose(item, eventName, payload) {
     (payload.action === "reopened" && payload.sender.id === item.user.id);
 }
 
-async function vouch(github, context, entries = parseVouches()) {
-  const { repo, payload, eventName } = context;
+async function collect(github, context, entries = parseVouches()) {
+  const { repo, payload } = context;
   const api = github.rest.issues;
   await ensureLabels(github, repo, vouchLabels);
   const number = payload.issue?.number ?? payload.pull_request?.number;
@@ -86,35 +87,50 @@ async function vouch(github, context, entries = parseVouches()) {
     ? [(await api.get({ ...repo, issue_number: number })).data]
     : await github.paginate(api.listForRepo, { ...repo, state: "open", per_page: 100 });
 
-  // The issues API returns both issues and PRs. Only PRs get implicit trust
-  // from write access and an explicit label for an unlisted author.
+  // The issues API returns both kinds. Only issues use the list directly.
+  const targets = [];
   for (const item of items) {
     if (item.state !== "open" || !item.user) continue;
-    const { login, type } = item.user;
-    let label = entries.get(login.toLowerCase());
     if (item.pull_request) {
-      if (type === "Bot") {
-        label = trusted;
-      } else if (label !== trusted) {
-        const { data } = await github.rest.repos.getCollaboratorPermissionLevel({ ...repo, username: login });
-        label = ["admin", "write", "maintain"].includes(data.permission) ? trusted : label ?? unvouched;
-      }
-    }
-    await sync(github, repo, item, vouchLabels, label);
-
-    if (label !== denounced || !shouldClose(item, eventName, payload)) continue;
-    const params = { ...repo, issue_number: item.number };
-    if (item.pull_request) {
-      await github.rest.pulls.update({ ...repo, pull_number: item.number, state: "closed" });
+      targets.push({ number: item.number, login: item.user.login });
     } else {
-      await api.update({ ...params, state: "closed", state_reason: "not_planned" });
+      await applyVouch(github, context, item, entries.get(item.user.login.toLowerCase()));
     }
-    const guide = `${payload.repository.html_url}/blob/main/CONTRIBUTING.md#contributor-labels`;
-    await api.createComment({
-      ...params,
-      body: `Closed because this account is [banned from contributing](${guide}).`,
-    });
   }
+  return targets;
+}
+
+const prLabels = new Map([
+  ["bot", trusted],
+  ["collaborator", trusted],
+  ["vouched", trusted],
+  ["unknown", unvouched],
+  ["denounced", denounced],
+]);
+
+async function labelPR(github, context, target, status) {
+  const label = prLabels.get(status);
+  if (!label) throw new Error("Vouch returned a missing or unexpected status");
+  const { data: item } = await github.rest.issues.get({ ...context.repo, issue_number: target.number });
+  if (!item.pull_request || item.state !== "open" || item.user?.login !== target.login) return;
+  await applyVouch(github, context, item, label);
+}
+
+async function applyVouch(github, context, item, label) {
+  const { repo, payload, eventName } = context;
+  await sync(github, repo, item, vouchLabels, label);
+  if (label !== denounced || !shouldClose(item, eventName, payload)) return;
+  const params = { ...repo, issue_number: item.number };
+  if (item.pull_request) {
+    await github.rest.pulls.update({ ...repo, pull_number: item.number, state: "closed" });
+  } else {
+    await github.rest.issues.update({ ...params, state: "closed", state_reason: "not_planned" });
+  }
+  const guide = `${payload.repository.html_url}/blob/main/CONTRIBUTING.md#contributor-labels`;
+  await github.rest.issues.createComment({
+    ...params,
+    body: `Closed because this account is [banned from contributing](${guide}).`,
+  });
 }
 
 const testPaths = [
@@ -171,4 +187,4 @@ async function size(github, context) {
   }
 }
 
-module.exports = { vouch, size, parseVouches, changedLines, sizeLabel };
+module.exports = { collect, labelPR, size, parseVouches, changedLines, sizeLabel };
