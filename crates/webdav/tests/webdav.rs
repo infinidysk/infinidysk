@@ -17,7 +17,7 @@ use infinidysk_core::{
 use infinidysk_db::{Db, HistoryEntry, Item, JobStatus};
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_queue::Queue;
-use infinidysk_stream::Budget;
+use infinidysk_stream::{Budget, Cache};
 use infinidysk_testkit::{LoopbackServer, post};
 use infinidysk_vfs::{Delivery, Node, Origin, Removal, Vfs};
 use infinidysk_webdav::{
@@ -264,6 +264,167 @@ async fn publication_waits_for_http_bytes_then_refreshes_the_remaining_response(
         &replacement[received..]
     );
     drop(fence.write().await);
+}
+
+/// Polls `seen` until it holds, for state that has no notification.
+async fn observed(what: &str, seen: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(1));
+        while !seen() {
+            tick.tick().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("not seen in time: {what}"));
+}
+
+#[tokio::test]
+async fn a_viewer_that_disconnects_mid_read_leaves_the_other_viewer_its_shared_fetch() {
+    const URI: &str = "/content/tv/my%20job/a.mkv";
+    let bound = Duration::from_secs(10);
+    let data: Vec<u8> = (0..=250).cycle().take(2 * ARTICLE).collect();
+    for leader_leaves in [true, false] {
+        let (server, _, file, _, stored) = setup(&data).await;
+        // One connection: a hedge may start if the article is held for long, but it never
+        // uses the connection it avoids, so only the shared fetch can deliver the article.
+        let downloads = Downloads::new(4);
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_mins(1),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 1,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_mins(1),
+            min_connections: 0,
+        };
+        let client = Arc::new(Client::new([Provider {
+            pool: Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap(),
+            key: String::new(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]));
+        let db = stored.db().clone();
+        let vfs = Arc::new(
+            Vfs::new(
+                db.clone(),
+                Arc::clone(&client),
+                Budget::new(1 << 20),
+                1 << 20,
+                "/mnt",
+            )
+            .with_cache(Arc::new(Cache::new(true, 1 << 20)))
+            .with_repair_publisher(),
+        );
+        let app = router(Arc::new(WebDav {
+            vfs: Arc::clone(&vfs),
+            queue: Arc::new(Queue::new(db, Arc::clone(&client))),
+            access: RwLock::new(Access {
+                auth: Auth::Disabled,
+                download_key: None,
+                link_key: None,
+                strm_key: None,
+                previous_strm: Vec::new(),
+                legacy_strm: None,
+                altmount_strm: None,
+                trusted_proxies: Vec::new(),
+            }),
+        }));
+
+        // The first viewer's fetch of the last article is on the wire before the second
+        // viewer opens the file, so the second one joins it.
+        let held = post("a", "a.mkv", &data, ARTICLE)[1].message_id.clone();
+        let (arrived, release) = server.hold_article(&held);
+        let leader = tokio::time::timeout(bound, send(&app, "GET", URI, &[], Vec::new()))
+            .await
+            .expect("the first viewer gets the first article");
+        assert_eq!(leader.status(), StatusCode::OK);
+        let leader = tokio::spawn(body(leader));
+        tokio::time::timeout(bound, arrived)
+            .await
+            .expect("the first viewer fetches the last article")
+            .unwrap();
+        let joiner = tokio::time::timeout(bound, send(&app, "GET", URI, &[], Vec::new()))
+            .await
+            .expect("the second viewer gets the first article");
+        assert_eq!(joiner.status(), StatusCode::OK);
+        let joiner = tokio::spawn(body(joiner));
+        let open = vfs.sessions().open();
+        assert_eq!(open.len(), 2);
+        let waits = |viewer: usize| match open[viewer].watch().head() {
+            Some((1, Some(wait))) => wait.flight.map(|flight| (flight, wait.joined)),
+            _ => None,
+        };
+        observed("both viewers wait on one fetch", || {
+            matches!(
+                (waits(0), waits(1)),
+                (Some((led, false)), Some((joined, true))) if led == joined
+            )
+        })
+        .await;
+
+        let (leaving, staying, left, stayed) = if leader_leaves {
+            (leader, joiner, &open[0], &open[1])
+        } else {
+            (joiner, leader, &open[1], &open[0])
+        };
+        assert_eq!(left.served(), ARTICLE as u64);
+        assert!(left.watch().budget() > 0, "the pending read holds memory");
+        leaving.abort();
+        assert!(leaving.await.unwrap_err().is_cancelled());
+
+        // The viewer that left lets go while the article is still held.
+        let still_open = vfs.sessions().open();
+        assert_eq!(still_open.len(), 1);
+        assert_eq!(still_open[0].id, stayed.id);
+        observed("the abandoned read returns its memory", || {
+            left.watch().budget() == 0
+        })
+        .await;
+        assert!(!staying.is_finished(), "the other viewer still waits");
+
+        release.send(()).unwrap();
+        let received = tokio::time::timeout(bound, staying)
+            .await
+            .expect("the other viewer finishes")
+            .unwrap();
+        assert!(received == data, "the other viewer reads the exact file");
+        assert_eq!(
+            server.body_counts()[&held],
+            1,
+            "the shared fetch survived the disconnect"
+        );
+
+        assert!(vfs.sessions().open().is_empty());
+        let ended: Vec<_> = vfs
+            .sessions()
+            .take_ended()
+            .iter()
+            .map(|session| (session.id, session.served()))
+            .collect();
+        assert_eq!(
+            ended,
+            [(left.id, ARTICLE as u64), (stayed.id, data.len() as u64)]
+        );
+        observed("every permit, the connection and all memory return", || {
+            downloads.available_permits() == downloads.total_permits()
+                && client.free_permits() == client.total_permits()
+                && client.connections() == (1, 1)
+                && client.stats().iter().all(|provider| provider.busy == 0)
+                && vfs.budget().available() == vfs.budget().capacity()
+        })
+        .await;
+        let fence = vfs.read_fence(file.id);
+        let writer = tokio::time::timeout(bound, fence.write())
+            .await
+            .expect("no read lease outlives its viewer");
+        drop(writer);
+    }
 }
 
 #[tokio::test]
