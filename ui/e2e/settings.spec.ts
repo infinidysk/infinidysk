@@ -17,6 +17,8 @@ test("a saved setting survives a reload and is what the server holds", async ({ 
   await page.getByRole("button", { name: msg("settings.save.save") }).click();
   await expect(page.getByText(msg("settings.save.done"))).toBeVisible();
   await expect(page.getByRole("button", { name: msg("settings.save.save") })).toBeHidden();
+  // The Save button is gone, so focus must be somewhere the keyboard can go on from.
+  await expect(page.getByRole("heading", { name: msg("settings.category.webdav.title"), exact: true })).toBeFocused();
   expect((await savedSettings(page)).webdav.user).toBe("media-server");
 
   await page.reload();
@@ -33,6 +35,43 @@ test("discarding an edit puts the saved value back and saves nothing", async ({ 
   expect((await savedSettings(page)).webdav.user).toBe(DEFAULT_USER);
 });
 
+test("a stored key survives being typed over and emptied", async ({ signedIn: page }) => {
+  // The server makes a new key for an empty one, which would lock every Arr out.
+  const stored = async () => (await api(page).get("/api/v1/settings/keys/sab.api_key")).json<{ value: string }>().value;
+  const before = await stored();
+  expect(before).toBeTruthy();
+  await page.goto("/settings/download-client");
+  const key = page.getByLabel(msg("settings.sab.api_key"), { exact: true });
+  await key.fill("placeholder-typed");
+  await expect(page.getByText(msg("settings.secret.replaces"))).toBeVisible();
+  await key.fill("");
+  await expect(page.getByText(msg("settings.save.unsaved"))).toBeHidden();
+
+  // Another edit on the page saves without touching the key.
+  const [name] = (await savedSettings(page)).sab.categories;
+  await page.getByRole("button", { name: msg("settings.sab.categories_remove", { name }), exact: true }).click();
+  await page.getByRole("button", { name: msg("settings.save.save") }).click();
+  await expect(page.getByText(msg("settings.save.done"))).toBeVisible();
+  expect(await stored()).toBe(before);
+});
+
+test("a password field that appears does not hide a change made elsewhere", async ({ signedIn: page }) => {
+  await page.goto("/settings/webdav");
+  await webdavUser(page).fill("mine");
+  const { revision } = (await api(page).get("/api/v1/settings")).json<Schemas["SettingsView"]>();
+  const changes = { webdav: { user: "elsewhere" } };
+  expect((await api(page).patch("/api/v1/settings", { data: { revision, changes } })).status).toBe(200);
+
+  await page.getByRole("switch", { name: msg("settings.webdav.rclone_notify") }).click();
+  await expect(page.getByLabel(msg("settings.webdav.rc_password"), { exact: true })).toBeVisible();
+  await page.getByLabel(msg("settings.webdav.rc_url"), { exact: true }).fill("http://127.0.0.1:5572");
+  expect((await savedSettings(page)).webdav.user).toBe("elsewhere");
+  await page.getByRole("button", { name: msg("settings.save.save") }).click();
+  await expect(page.getByText(msg("settings.conflict.reloaded"))).toBeVisible();
+  await expect(webdavUser(page)).toHaveValue("mine");
+  expect((await savedSettings(page)).webdav.user).toBe("elsewhere");
+});
+
 /** Holds every settings save at the server's door until `release` is called. */
 async function holdSaves(page: Page): Promise<() => void> {
   let release!: () => void;
@@ -43,6 +82,34 @@ async function holdSaves(page: Page): Promise<() => void> {
   });
   return release;
 }
+
+test("an erased edit keeps the key that replaced a cleared one", async ({ signedIn: page }) => {
+  const { revision } = (await api(page).get("/api/v1/settings")).json<Schemas["SettingsView"]>();
+  const changes = { sab: { unread_api_key: "placeholder-old" } };
+  expect((await api(page).patch("/api/v1/settings", { data: { revision, changes } })).status).toBe(200);
+  const release = await holdSaves(page);
+  await page.goto("/settings/download-client");
+  const key = page.getByLabel(msg("settings.sab.unread_key"), { exact: true });
+  const save = page.getByRole("button", { name: msg("settings.save.save") });
+  await page.getByRole("button", { name: msg("settings.sab.clear_key") }).click();
+  await key.fill("placeholder-new");
+  await save.click();
+  await expect(page.getByRole("button", { name: msg("settings.save.saving") })).toBeVisible();
+  // Typed while the save runs, so the field must wait.
+  await key.press("End");
+  await page.keyboard.type("-more");
+  release();
+  await expect(page.getByText(msg("settings.save.done"))).toBeVisible();
+
+  await key.fill("placeholder-later");
+  await key.fill("");
+  const [name] = (await savedSettings(page)).sab.categories;
+  await page.getByRole("button", { name: msg("settings.sab.categories_remove", { name }), exact: true }).click();
+  await save.click();
+  await expect.poll(async () => (await savedSettings(page)).sab.categories).not.toContain(name);
+  const stored = await api(page).get("/api/v1/settings/keys/sab.unread_api_key");
+  expect(stored.json<{ value: string }>().value).toBe("placeholder-new");
+});
 
 // `DEFAULT_USER` puts the old value back, which must not look like an untouched field.
 for (const later of ["second", DEFAULT_USER]) {

@@ -287,7 +287,7 @@ export function Notifications({
                     store(list.map((x) => (x.id === d.id ? { ...x, enabled } : x)));
                   }}
                 />
-                <div className="flex gap-0.5 max-sm:[&_button]:size-9">
+                <div className="flex gap-2 max-sm:[&_button]:size-9">
                   <IconButton
                     disabled={save.isPending}
                     label={locked ? t("notifications.view", { name: d.name }) : t("notifications.edit", { name: d.name })}
@@ -663,7 +663,15 @@ function ServiceField({
           onChange={(e) => onChange(entered(field, e.target.value) || (keeps && !isOptional ? MASK : ""))}
         />
         {isOptional && value === MASK && clearLabel && (
-          <Button type="button" variant="outline" onClick={() => onChange("")}>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => {
+              onChange("");
+              // This button goes away with the stored value.
+              document.getElementById(id)?.focus();
+            }}
+          >
             {t(clearLabel)}
           </Button>
         )}

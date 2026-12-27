@@ -1184,14 +1184,14 @@ function Runs({ runs }: { runs: Schemas["MaintenanceRun"][] }) {
       {runs.length === 0 ? (
         <p className="text-muted-foreground text-xs">{t("maintenance.runs.empty")}</p>
       ) : (
-        <Panel>
+        <Panel className="@container">
           <ul className="divide-y text-xs">
             {runs.slice(0, limit).map((run) => (
-              <li key={`${run.job}-${run.started_ms}`} className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-0.5 px-3 py-2 sm:grid-cols-[10rem_1fr_auto_auto]">
+              <li key={`${run.job}-${run.started_ms}`} className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-0.5 px-3 py-2 @2xl:grid-cols-[10rem_1fr_auto_auto]">
                 <span className="text-muted-foreground tabular-nums" title={stamp(run.started_ms)}>
                   {ago(run.started_ms)}
                 </span>
-                <span className="order-first col-span-2 min-w-0 truncate sm:order-none sm:col-span-1">
+                <span className="order-first col-span-2 min-w-0 truncate @2xl:order-none @2xl:col-span-1">
                   {t(jobTitles[run.job])}
                   <span className="text-muted-foreground">
                     {" "}

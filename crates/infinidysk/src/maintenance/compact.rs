@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use infinidysk_core::format_decimal_bytes;
 use infinidysk_db::metrics::Metrics as Store;
 use infinidysk_db::{BUSY_TIMEOUT, Db, SqliteStats};
 use tokio_util::sync::CancellationToken;
@@ -160,10 +161,10 @@ fn should_compact(
     }
     if !manual && (free * 100 < size * COMPACT_MIN_FREE_PERCENT || free < COMPACT_MIN_FREE_BYTES) {
         return Err(format!(
-            "{} MB of its {} MB can be reclaimed; the window compacts at \
+            "{} of its {} can be reclaimed; the window compacts at \
              {COMPACT_MIN_FREE_PERCENT}% and {} MB",
-            free / MB,
-            size / MB,
+            format_decimal_bytes(free),
+            format_decimal_bytes(size),
             COMPACT_MIN_FREE_BYTES / MB
         ));
     }
@@ -175,15 +176,22 @@ fn should_compact(
             None => return Err(format!("could not read the free space in {place}")),
             Some(f) if f < need => {
                 return Err(format!(
-                    "{place} has {} MB free; compacting needs {} MB",
-                    f / MB,
-                    need / MB
+                    "{place} has {} free; compacting needs {} more",
+                    format_decimal_bytes(f),
+                    format_decimal_bytes(round_up(need - f))
                 ));
             }
             Some(_) => {}
         }
     }
     Ok(())
+}
+
+/// `bytes` rounded up to the decimal [`format_decimal_bytes`] shows, so freeing the
+/// amount in the message is enough.
+fn round_up(bytes: u64) -> u64 {
+    let unit = 10_u64.pow(bytes.max(1).ilog10() / 3 * 3);
+    bytes.next_multiple_of((unit / 10).max(1))
 }
 
 /// Where SQLite writes `VACUUM`'s temporary copy on Unix.
@@ -224,5 +232,14 @@ mod tests {
         assert!(check(&stats(gb, 300 * MB), (Some(2 * gb), Some(gb - 1)), true).is_err());
         assert!(check(&stats(gb, 300 * MB), (Some(2 * gb), Some(gb)), true).is_ok());
         assert!(check(&stats(gb, 300 * MB), (None, Some(gb)), true).is_err());
+        // The shortfall is rounded up: freeing exactly what the message says is enough.
+        assert_eq!(
+            check(
+                &stats(gb, 300 * MB),
+                (Some(2 * gb - 1_090_000_001), Some(gb)),
+                true
+            ),
+            Err("its folder has 909.9 MB free; compacting needs 1.1 GB more".to_owned())
+        );
     }
 }
