@@ -133,6 +133,28 @@ impl From<Kind> for MediaKind {
     }
 }
 
+/// What the rest of the app needs to know of an enabled download client.
+#[derive(Clone)]
+struct DiscoveredClient {
+    name: String,
+    /// The categories it downloads into, each with the media the Arr imports from it.
+    categories: Vec<(String, &'static [Kind])>,
+    /// A route of it sends no category.
+    uncategorized: bool,
+    binding: ArrBinding,
+}
+
+impl DiscoveredClient {
+    fn new(client: SabClient, binding: ArrBinding) -> Self {
+        Self {
+            name: client.name,
+            categories: client.categories,
+            uncategorized: client.uncategorized,
+            binding,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Known {
     arr: Arr,
@@ -143,8 +165,7 @@ struct Known {
     checking: bool,
     version: Option<String>,
     error: Option<Arc<arr::Error>>,
-    /// Enabled SAB clients, without their keys.
-    clients: Vec<(SabClient, ArrBinding)>,
+    clients: Vec<DiscoveredClient>,
     webhook_url: Option<String>,
     webhook_error: Option<String>,
     delivery_at_ms: Option<i64>,
@@ -418,7 +439,13 @@ impl Discovery {
     /// Stores a discovery result; a transient failure keeps what was found before.
     fn record(&self, arr: &Arr, found: Result<(String, Vec<(SabClient, ArrBinding)>), arr::Error>) {
         let (update, error) = match found {
-            Ok((version, clients)) => (Some((Some(version), clients)), None),
+            Ok((version, clients)) => {
+                let clients = clients
+                    .into_iter()
+                    .map(|(client, binding)| DiscoveredClient::new(client, binding))
+                    .collect();
+                (Some((Some(version), clients)), None)
+            }
             Err(error) => {
                 tracing::warn!(arr = %arr.name, reason = %error, "Arr discovery failed");
                 (
@@ -688,10 +715,10 @@ impl Discovery {
                 clients: k
                     .clients
                     .iter()
-                    .map(|(c, binding)| ArrClientStatus {
+                    .map(|c| ArrClientStatus {
                         name: c.name.clone(),
                         categories: c.categories.iter().map(|(c, _)| c.clone()).collect(),
-                        binding: *binding,
+                        binding: c.binding,
                     })
                     .collect(),
                 webhook_url: k.webhook_url.clone(),
@@ -760,7 +787,7 @@ fn unread_categories(
         {
             return None;
         }
-        for (client, _) in k.clients.iter().filter(|(_, b)| *b != ArrBinding::Other) {
+        for client in k.clients.iter().filter(|c| c.binding != ArrBinding::Other) {
             categories.extend(client.categories.iter().map(|(c, _)| c.clone()));
             if client.uncategorized {
                 categories.insert(String::new());
@@ -782,7 +809,7 @@ impl Known {
         let folder = folder.to_lowercase();
         let categories = |binding| {
             let mut categories = Vec::new();
-            for (client, _) in self.clients.iter().filter(|(_, b)| *b == binding) {
+            for client in self.clients.iter().filter(|c| c.binding == binding) {
                 categories.extend(client.categories.iter().map(|(name, _)| name.clone()));
                 if client.uncategorized {
                     categories.push(String::new());
@@ -842,7 +869,11 @@ pub(crate) fn protected_folders<'a>(
 fn owners(known: &[Known]) -> BTreeMap<String, (BTreeSet<Kind>, BTreeSet<Uuid>)> {
     let mut owners: BTreeMap<String, (BTreeSet<Kind>, BTreeSet<Uuid>)> = BTreeMap::new();
     for k in known {
-        for (client, _) in k.clients.iter().filter(|(_, b)| *b == ArrBinding::Verified) {
+        for client in k
+            .clients
+            .iter()
+            .filter(|c| c.binding == ArrBinding::Verified)
+        {
             for (category, kinds) in &client.categories {
                 let (media, ids) = owners.entry(category.to_lowercase()).or_default();
                 media.extend(kinds.iter().copied());
@@ -969,21 +1000,11 @@ mod tests {
             error: None,
             clients: clients
                 .iter()
-                .enumerate()
-                .map(|(i, (category, binding))| {
-                    let client = SabClient {
-                        id: i64::try_from(i).unwrap_or_default(),
-                        name: "sab".to_owned(),
-                        enabled: true,
-                        categories: vec![((*category).to_owned(), &[][..])],
-                        uncategorized: false,
-                        host: "h".to_owned(),
-                        port: 1,
-                        use_ssl: false,
-                        url_base: String::new(),
-                        api_key: None,
-                    };
-                    (client, *binding)
+                .map(|(category, binding)| DiscoveredClient {
+                    name: "sab".to_owned(),
+                    categories: vec![((*category).to_owned(), &[][..])],
+                    uncategorized: false,
+                    binding: *binding,
                 })
                 .collect(),
             webhook_url: None,
@@ -1029,13 +1050,13 @@ mod tests {
         for folder in ["manual", "old-manual", "unrelated"] {
             assert_eq!(state.owns_folder(&arr, &sab, folder), CategoryMatch::Owned);
         }
-        state.clients[3].0.categories.clear();
-        state.clients[3].0.uncategorized = true;
+        state.clients[3].categories.clear();
+        state.clients[3].uncategorized = true;
         for folder in ["manual", "old-manual"] {
             assert_eq!(state.owns_folder(&arr, &sab, folder), CategoryMatch::Owned);
         }
         // A masked key leaves the same folders uncertain instead of owned.
-        state.clients[3].1 = ArrBinding::Unverified;
+        state.clients[3].binding = ArrBinding::Unverified;
         for folder in ["manual", "old-manual", "unrelated"] {
             assert!(matches!(
                 state.owns_folder(&arr, &sab, folder),
@@ -1195,7 +1216,7 @@ mod tests {
             let client = infinidysk_arr::sab_client(&raw, profile).unwrap();
             let arr = arr(profile);
             let mut k = known(&arr, "k", &[]);
-            k.clients = vec![(client, ArrBinding::Verified)];
+            k.clients = vec![DiscoveredClient::new(client, ArrBinding::Verified)];
             let map = HashMap::from([(arr.id, k)]);
             protected_folders(&unread_categories(&map, &[arr], "k").unwrap(), "manual")
         };
