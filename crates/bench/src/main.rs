@@ -4,6 +4,7 @@
 //! `cargo run -p infinidysk-bench --release -- [--scenario <substring>] [--json <path>] [--trace]`
 //!
 //! `--trace` traces each timed read and prints where the last one stalled.
+//! Scenarios with several viewers also report each viewer's timing per repetition.
 //! `--scenario disk-` selects the disk-cache workloads documented in `disk_bench.rs`.
 
 #![allow(clippy::cast_precision_loss)] // Byte counts stay far below 2^52.
@@ -323,6 +324,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             scenario, &server_rt, &client_rt, &primary, corpus, layout, trace,
         )?;
         print_line(scenario, &result);
+        print_viewers(&result.viewers);
         for (index, summary) in result.traces.iter().enumerate() {
             let label = if result.traces.len() == 1 {
                 "  trace".to_owned()
@@ -457,6 +459,8 @@ struct Outcome {
     /// Why the last recorded read did not become idle.
     drain_error: Option<String>,
     timing: Timing,
+    /// Each viewer's timing per timed repetition; empty for single-viewer scenarios.
+    viewers: Vec<Vec<ViewerTiming>>,
     /// Process peak so far: compare it only across single-scenario runs.
     max_rss_bytes: u64,
     /// Dedicated NNTP I/O runtime stats from the last timed repetition, if enabled.
@@ -546,6 +550,7 @@ fn run(
         };
         let mut repetitions = Vec::with_capacity(REPETITIONS as usize);
         let mut total = Timing::default();
+        let mut viewers = Vec::new();
         let mut traces = Vec::new();
         let mut io_stats = None;
         while drain_error.is_none() && repetitions.len() < REPETITIONS as usize {
@@ -555,7 +560,7 @@ fn run(
             )?;
             let mig_before = client.io_runtime_stats().map_or(0, |s| s.migrations);
             let cpu = usage::cpu();
-            let (matched, mut timing, rep_traces) = if scenario.viewers <= 1 {
+            let (matched, mut timing, rep_chunks, rep_traces) = if scenario.viewers <= 1 {
                 // Room for every event, so the summary covers the whole read.
                 let traced = trace.then(|| Arc::new(Trace::new(scenario.articles * 16 + 64)));
                 let (_, matched, timing) = read_checked(
@@ -567,7 +572,7 @@ fn run(
                     traced.clone(),
                 )
                 .await?;
-                (matched, timing, traced.into_iter().collect())
+                (matched, timing, Vec::new(), traced.into_iter().collect())
             } else {
                 read_concurrent(
                     scenario,
@@ -598,6 +603,15 @@ fn run(
                 settled: drain_error.is_none(),
             });
             bodies_before = bodies;
+            // After every sample above, so the extra pass stays out of `cpu_ms_per_mb`.
+            if !rep_chunks.is_empty() {
+                viewers.push(
+                    rep_chunks
+                        .iter()
+                        .map(|chunks| ViewerTiming::from_chunks(chunks))
+                        .collect(),
+                );
+            }
         }
         if let Ok(count @ 1..) = u32::try_from(repetitions.len()) {
             total.divide(count);
@@ -609,6 +623,7 @@ fn run(
             repetitions,
             drain_error,
             timing: total,
+            viewers,
             max_rss_bytes: usage::max_rss_bytes(),
             io_stats,
             traces,
@@ -616,6 +631,10 @@ fn run(
     })
 }
 
+/// `(since request, bytes)` per completed read of one viewer.
+type Chunks = Vec<(Duration, u64)>;
+
+/// Also returns each viewer's chunks, so the caller can summarize them unmeasured.
 async fn read_concurrent(
     scenario: &Scenario,
     client: Arc<Client>,
@@ -623,7 +642,7 @@ async fn read_concurrent(
     corpus: Arc<Corpus>,
     viewers: usize,
     trace: bool,
-) -> std::io::Result<(bool, Timing, Vec<Arc<Trace>>)> {
+) -> std::io::Result<(bool, Timing, Vec<Chunks>, Vec<Arc<Trace>>)> {
     let start = Instant::now();
     let mut handles = Vec::with_capacity(viewers);
     for _ in 0..viewers {
@@ -656,7 +675,7 @@ async fn read_concurrent(
                 chunks.push((start.elapsed(), n as u64));
             }
             matched &= offset == corpus.data.len();
-            Ok::<(bool, Vec<(Duration, u64)>, Option<Arc<Trace>>), std::io::Error>((
+            Ok::<(bool, Chunks, Option<Arc<Trace>>), std::io::Error>((
                 matched,
                 chunks,
                 viewer_trace,
@@ -664,6 +683,7 @@ async fn read_concurrent(
         }));
     }
     let mut chunks = Vec::new();
+    let mut by_viewer = Vec::with_capacity(viewers);
     let mut traces = Vec::new();
     let mut all_matched = true;
     for handle in handles {
@@ -671,12 +691,19 @@ async fn read_concurrent(
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))??;
         all_matched &= matched;
-        chunks.extend(viewer_chunks);
+        chunks.extend_from_slice(&viewer_chunks);
+        by_viewer.push(viewer_chunks);
         if let Some(viewer_trace) = viewer_trace {
             traces.push(viewer_trace);
         }
     }
     let wall = start.elapsed();
+    let timing = concurrent_timing(chunks, wall);
+    Ok((all_matched, timing, by_viewer, traces))
+}
+
+/// Combined timing of every viewer's chunks.
+fn concurrent_timing(mut chunks: Chunks, wall: Duration) -> Timing {
     chunks.sort_by_key(|&(at, _)| at);
     let mut total = 0_u64;
     let points: Vec<(Duration, u64)> = chunks
@@ -686,7 +713,7 @@ async fn read_concurrent(
             (at, total)
         })
         .collect();
-    Ok((all_matched, Timing::from_points(&points, wall), traces))
+    Timing::from_points(&points, wall)
 }
 
 fn client(
@@ -809,6 +836,33 @@ async fn read_checked(
         matched,
         Timing::from_points(&points, start.elapsed()),
     ))
+}
+
+/// One viewer's share of a concurrent repetition. The combined [`Timing`] merges every
+/// viewer's reads, so there a busy viewer hides another one's stall.
+struct ViewerTiming {
+    /// From the shared start to this viewer's last read.
+    completion_seconds: f64,
+    first_read_ms: f64,
+    /// Longest elapsed gap between read completions, including startup from the shared
+    /// start. `longest_read_gap_ms` leaves startup out.
+    longest_wait_ms: f64,
+}
+
+impl ViewerTiming {
+    fn from_chunks(chunks: &[(Duration, u64)]) -> Self {
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        let (mut previous, mut longest) = (Duration::ZERO, Duration::ZERO);
+        for &(at, _) in chunks {
+            longest = longest.max(at.saturating_sub(previous));
+            previous = at;
+        }
+        Self {
+            completion_seconds: previous.as_secs_f64(),
+            first_read_ms: chunks.first().map_or(0.0, |&(at, _)| ms(at)),
+            longest_wait_ms: ms(longest),
+        }
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -968,7 +1022,7 @@ impl Outcome {
         // `sha256Match` keeps the original key; the bytes are compared directly.
         let _ = write!(
             out,
-            r#""deterministic":{{"expectedBytes":{},"actualBytes":{},"sha256Match":{},"bodyCommands":{}}},"timing":{{"wallSeconds":{:.3},"throughputMbps":{:.3},"timeTo8MbMs":{:.1},"timeTo64MbMs":{:.1},"longestReadGapMs":{:.1},"p05WindowThroughputMbps":{:.3},"p50WindowThroughputMbps":{:.3},"cpuMsPerMb":{:.3},"maxRssBytes":{}}}}}"#,
+            r#""deterministic":{{"expectedBytes":{},"actualBytes":{},"sha256Match":{},"bodyCommands":{}}},"timing":{{"wallSeconds":{:.3},"throughputMbps":{:.3},"timeTo8MbMs":{:.1},"timeTo64MbMs":{:.1},"longestReadGapMs":{:.1},"p05WindowThroughputMbps":{:.3},"p50WindowThroughputMbps":{:.3},"cpuMsPerMb":{:.3},"maxRssBytes":{}}}"#,
             self.expected_bytes,
             self.actual_bytes,
             self.data_match(),
@@ -983,6 +1037,27 @@ impl Outcome {
             t.cpu_ms_per_mb,
             self.max_rss_bytes,
         );
+        // One array per repetition, one entry per viewer.
+        if !self.viewers.is_empty() {
+            let repetitions: Vec<Vec<_>> = self
+                .viewers
+                .iter()
+                .map(|viewers| {
+                    viewers
+                        .iter()
+                        .map(|v| {
+                            serde_json::json!({
+                                "completionSeconds": v.completion_seconds,
+                                "firstReadMs": v.first_read_ms,
+                                "longestWaitMs": v.longest_wait_ms,
+                            })
+                        })
+                        .collect()
+                })
+                .collect();
+            let _ = write!(out, r#","viewerTiming":{}"#, serde_json::json!(repetitions));
+        }
+        out.push('}');
     }
 }
 
@@ -1012,6 +1087,20 @@ fn print_line(scenario: &Scenario, result: &Outcome) {
         result.body_commands(),
         result.data_match(),
     );
+}
+
+fn print_viewers(repetitions: &[Vec<ViewerTiming>]) {
+    for (repetition, viewers) in repetitions.iter().enumerate() {
+        for (index, v) in viewers.iter().enumerate() {
+            println!(
+                "{:<24} done={:.3}s first-read={:.0}ms longest-wait={:.0}ms",
+                format!("  rep{}[v{index}]", repetition + 1),
+                v.completion_seconds,
+                v.first_read_ms,
+                v.longest_wait_ms,
+            );
+        }
+    }
 }
 
 fn print_trace(label: &str, s: &Summary) {
@@ -1117,6 +1206,45 @@ mod tests {
                 .contains("repetition 2")
         );
         assert!(!result.data_match());
+    }
+
+    #[test]
+    fn a_fast_viewer_cannot_hide_a_stalled_one() {
+        let reads = |at_ms: &[u64]| -> Vec<_> {
+            at_ms
+                .iter()
+                .map(|&at| (Duration::from_millis(at), 1_000))
+                .collect()
+        };
+        let fast: Vec<u64> = (1..=30).map(|n| n * 100).collect();
+        let repetition = |slow: &[u64]| {
+            let viewers = [reads(&fast), reads(slow)];
+            let combined = concurrent_timing(viewers.concat(), Duration::from_secs(3));
+            let each = viewers.iter().map(|c| ViewerTiming::from_chunks(c));
+            (combined, each.collect())
+        };
+        // The slow viewer stalls after its first read, then before it.
+        let (stalled, stalled_viewers) = repetition(&[50, 2_550, 2_600]);
+        let (late, late_viewers) = repetition(&[2_750, 2_800]);
+        assert!((stalled.longest_read_gap_ms - 100.0).abs() < 1e-6);
+        assert!((late.longest_read_gap_ms - 100.0).abs() < 1e-6);
+
+        let scenario = sat_tls("concurrent", 8, KIB, 4, 2);
+        let mut result = valid_read(&scenario);
+        result.viewers = vec![stalled_viewers, late_viewers];
+        let mut json = String::new();
+        result.write_json(scenario.name, &mut json, &Ok(()));
+        let report: serde_json::Value = serde_json::from_str(&format!("{{{json}}}")).unwrap();
+        let fast = serde_json::json!(
+            { "completionSeconds": 3.0, "firstReadMs": 100.0, "longestWaitMs": 100.0 }
+        );
+        assert_eq!(
+            report[scenario.name]["viewerTiming"],
+            serde_json::json!([
+                [fast, { "completionSeconds": 2.6, "firstReadMs": 50.0, "longestWaitMs": 2500.0 }],
+                [fast, { "completionSeconds": 2.8, "firstReadMs": 2750.0, "longestWaitMs": 2750.0 }],
+            ])
+        );
     }
 
     #[test]
