@@ -701,8 +701,8 @@ impl Discovery {
         self.lock().get(&instance).map_or_else(Vec::new, |k| {
             k.clients
                 .iter()
-                .filter(|(_, b)| *b == ArrBinding::Verified)
-                .flat_map(|(c, _)| c.categories.iter().map(|(c, _)| c.to_lowercase()))
+                .filter(|c| c.binding == ArrBinding::Verified)
+                .flat_map(|c| c.categories.iter().map(|(c, _)| c.to_lowercase()))
                 .collect()
         })
     }

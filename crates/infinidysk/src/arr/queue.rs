@@ -56,8 +56,8 @@ impl Discovery {
                     let ours = k
                         .clients
                         .iter()
-                        .filter(|(_, b)| *b == ArrBinding::Verified)
-                        .map(|(c, _)| c.name.clone())
+                        .filter(|c| c.binding == ArrBinding::Verified)
+                        .map(|c| c.name.clone())
                         .collect();
                     (k.arr.clone(), ours)
                 })
