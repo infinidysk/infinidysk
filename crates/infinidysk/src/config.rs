@@ -1424,30 +1424,6 @@ impl ConfigStore {
                 )
             });
         }
-        let (sso, current_sso) = (&new.auth.oidc, &self.settings.auth.oidc);
-        // A kept or env client secret goes only to the issuer it was given for. An env one
-        // cannot be entered again here, so while SSO is off it goes to the next issuer.
-        if (sso.client_secret.0 == MASK || self.env_sets(SSO_SECRET))
-            && (current_sso.enabled() || !self.env_sets(SSO_SECRET))
-            && !current_sso.client_secret.0.is_empty()
-            && !sso.issuer.trim().is_empty()
-            && !sso.same_issuer(&current_sso.issuer)
-        {
-            return Err(if self.env_sets(SSO_SECRET) {
-                invalid(
-                    "auth.oidc.issuer",
-                    "The client secret comes from INFINIDYSK__AUTH__OIDC__CLIENT_SECRET, so it \
-                     only goes to the current issuer. Set INFINIDYSK__AUTH__OIDC__ISSUER to \
-                     point it somewhere new"
-                        .to_owned(),
-                )
-            } else {
-                invalid(
-                    "auth.oidc.client_secret",
-                    "The issuer changed: enter its client secret".to_owned(),
-                )
-            });
-        }
         let bucket = &new.par2_bucket;
         bucket.check_kept_keys(
             &self.settings.par2_bucket,
@@ -1704,7 +1680,6 @@ fn effective(
     }
     let mut settings: Settings = serde_json::from_value(tree)?;
     settings.validate_in(default_cache_dir)?;
-    check_sso_override(stored, env, &settings.auth.oidc)?;
     check_rc_url_override(stored, env, &settings.rclone_rc)?;
     check_proxy_override(stored, env, &settings.network.provider_proxy)?;
     check_bucket_override(stored, env, &settings.par2_bucket)?;
@@ -1713,9 +1688,6 @@ fn effective(
 
 const RC_URL: [&str; 2] = ["rclone_rc", "url"];
 const RC_PASSWORD: [&str; 2] = ["rclone_rc", "password"];
-
-const SSO_ISSUER: [&str; 3] = ["auth", "oidc", "issuer"];
-const SSO_SECRET: [&str; 3] = ["auth", "oidc", "client_secret"];
 
 const PROXY_HOST: [&str; 3] = ["network", "provider_proxy", "host"];
 const PROXY_PORT: [&str; 3] = ["network", "provider_proxy", "port"];
@@ -1800,36 +1772,6 @@ fn check_proxy_override(
          the saved one, so the saved proxy password is not sent there. Set \
          INFINIDYSK__NETWORK__PROVIDER_PROXY__PASSWORD too, or remove the variables and \
          clear the saved password"
-            .to_owned(),
-    ))
-}
-
-/// The saved SSO client secret belongs to the saved issuer; an env issuer that is
-/// another one stops startup instead of sending it there.
-fn check_sso_override(
-    stored: &Map<String, Value>,
-    env: &[Override],
-    sso: &Oidc,
-) -> Result<(), Error> {
-    if !env_sets(env, SSO_ISSUER)
-        || env_sets(env, SSO_SECRET)
-        || !sso.enabled()
-        || sso.client_secret.0.is_empty()
-    {
-        return Ok(());
-    }
-    let saved = stored
-        .get("auth")
-        .and_then(|auth| auth.get("oidc")?.get("issuer")?.as_str())
-        .unwrap_or_default();
-    if sso.same_issuer(saved) {
-        return Ok(());
-    }
-    Err(invalid(
-        "auth.oidc.issuer",
-        "INFINIDYSK__AUTH__OIDC__ISSUER is not the saved issuer, so the saved client secret \
-         is not sent there. Set INFINIDYSK__AUTH__OIDC__CLIENT_SECRET too, or remove \
-         INFINIDYSK__AUTH__OIDC__ISSUER and set the issuer and its secret in Settings"
             .to_owned(),
     ))
 }
