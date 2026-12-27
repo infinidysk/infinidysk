@@ -1470,6 +1470,48 @@ async fn a_kept_provider_proxy_password_never_goes_to_another_proxy() {
 }
 
 #[tokio::test]
+async fn a_kept_sso_client_secret_never_goes_to_another_issuer() {
+    let (db, path) = temp_db().await;
+    let mut store = ConfigStore::load(db.clone(), []).await.expect("load");
+    let mut settings = store.settings().clone();
+    settings.auth.oidc.issuer = "https://a.example.com/realm/".into();
+    settings.auth.oidc.client_id = "dysk".into();
+    settings.auth.oidc.client_secret = Secret("placeholder-a".into());
+    store.save(settings).await.expect("save");
+    let with_issuer = |store: &ConfigStore, issuer: &str| {
+        let mut s = store.settings().masked();
+        s.auth.oidc.issuer = issuer.into();
+        s
+    };
+
+    let moved = with_issuer(&store, "https://b.example.com/realm/");
+    let error = store.save(moved.clone()).await.expect_err("new issuer");
+    assert_eq!(error.path(), Some("auth.oidc.client_secret"));
+    let same = with_issuer(&store, " https://a.example.com/realm ");
+    store.save(same).await.expect("same issuer without a slash");
+
+    // Turning SSO off in between does not carry the secret over either.
+    let off = with_issuer(&store, "");
+    store.save(off).await.expect("off");
+    assert!(store.save(moved.clone()).await.is_err());
+
+    let mut entered = moved;
+    entered.auth.oidc.client_secret = Secret("placeholder-b".into());
+    store.save(entered).await.expect("new issuer, new secret");
+
+    // One a variable sets cannot be entered here, so the error is on the issuer.
+    let env = [(
+        "INFINIDYSK__AUTH__OIDC__CLIENT_SECRET".to_owned(),
+        "placeholder-env".to_owned(),
+    )];
+    let mut store = ConfigStore::load(db.clone(), env).await.expect("reload");
+    let moved = with_issuer(&store, "https://c.example.com");
+    let error = store.save(moved).await.expect_err("new issuer");
+    assert_eq!(error.path(), Some("auth.oidc.issuer"));
+    drop_db(db, &path).await;
+}
+
+#[tokio::test]
 async fn a_provider_proxy_env_address_never_carries_the_saved_password_elsewhere() {
     let (db, path) = temp_db().await;
     let env = |key: &str, value: &str| {

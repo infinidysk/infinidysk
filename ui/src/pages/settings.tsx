@@ -1821,8 +1821,7 @@ export function Settings() {
                     label={t("settings.access.sso.client_secret")}
                     copyLabel={t("settings.access.sso.client_secret_copy")}
                     value={draft.auth.oidc.client_secret}
-                    // The stored secret belongs to the saved issuer, so with another one an emptied field stays empty.
-                    saved={draft.auth.oidc.issuer.trim() === saved.auth.oidc.issuer ? saved.auth.oidc.client_secret : ""}
+                    saved={saved.auth.oidc.client_secret}
                     clear={t("settings.access.sso.client_secret_clear")}
                     locked={locked("auth.oidc.client_secret")}
                     noAutofill

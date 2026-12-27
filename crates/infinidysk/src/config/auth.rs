@@ -80,6 +80,13 @@ impl Oidc {
         !self.issuer.is_empty()
     }
 
+    /// Whether both point at one issuer. A missing or extra trailing slash is a typo, not
+    /// another issuer.
+    pub(super) fn same_issuer(&self, other: &Self) -> bool {
+        let [a, b] = [self, other].map(|o| o.issuer.trim().trim_end_matches('/'));
+        a == b
+    }
+
     /// The provider name the sign-in page shows.
     #[must_use]
     pub fn display_name(&self) -> &str {

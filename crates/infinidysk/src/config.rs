@@ -1424,6 +1424,28 @@ impl ConfigStore {
                 )
             });
         }
+        let (sso, current_sso) = (&new.auth.oidc, &self.settings.auth.oidc);
+        // A kept or env client secret goes only to the issuer it was given for.
+        if (sso.client_secret.0 == MASK || self.env_sets(SSO_SECRET))
+            && !current_sso.client_secret.0.is_empty()
+            && !sso.issuer.trim().is_empty()
+            && !sso.same_issuer(current_sso)
+        {
+            return Err(if self.env_sets(SSO_SECRET) {
+                invalid(
+                    "auth.oidc.issuer",
+                    "The client secret comes from INFINIDYSK__AUTH__OIDC__CLIENT_SECRET, so it \
+                     only goes to the current issuer. Set INFINIDYSK__AUTH__OIDC__ISSUER to \
+                     point it somewhere new"
+                        .to_owned(),
+                )
+            } else {
+                invalid(
+                    "auth.oidc.client_secret",
+                    "The issuer changed: enter its client secret".to_owned(),
+                )
+            });
+        }
         let bucket = &new.par2_bucket;
         bucket.check_kept_keys(
             &self.settings.par2_bucket,
@@ -1688,6 +1710,8 @@ fn effective(
 
 const RC_URL: [&str; 2] = ["rclone_rc", "url"];
 const RC_PASSWORD: [&str; 2] = ["rclone_rc", "password"];
+
+const SSO_SECRET: [&str; 3] = ["auth", "oidc", "client_secret"];
 
 const PROXY_HOST: [&str; 3] = ["network", "provider_proxy", "host"];
 const PROXY_PORT: [&str; 3] = ["network", "provider_proxy", "port"];
