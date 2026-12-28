@@ -1,8 +1,7 @@
 //! loom models of the [`Wait`] wire clock.
 //!
-//! Covers: the orderings and interleavings of the four atomics that [`Wait::view`] reads
-//! (`stage`, `wire_since`, `wire_ns`, `progress`) against `pacing` and `progressed`, with
-//! one writer.
+//! Covers: the wire and body clocks read by [`Wait::view`] against `pacing` and
+//! `progressed`, with one writer.
 //!
 //! Leaves out: real time (inside a model, [`now_ns`] is a tick counter), the `follow`
 //! mutex, and a second writer (see [`Wait`]). The elapsed-time bound includes paced
@@ -65,6 +64,9 @@ fn view_never_counts_a_wire_interval_twice() {
         let _clock = Clock::start();
         let wait = Arc::new(Wait::default());
         let begin = now_ns();
+        wait.step(Step::Permitted { provider: 0 });
+        advance(1_000);
+        let body = now_ns();
         wait.step(Step::Receiving { provider: 0 });
         let writer = {
             let wait = Arc::clone(&wait);
@@ -75,9 +77,14 @@ fn view_never_counts_a_wire_interval_twice() {
                 wait.progressed(now_ns());
             })
         };
-        let seen = wait.view().wire_elapsed;
+        let view = wait.view();
+        let seen = view.wire_elapsed;
         let end = now_ns();
         writer.join().unwrap();
+        assert_eq!(
+            view.body_elapsed,
+            seen.saturating_sub(Duration::from_nanos(body - begin))
+        );
         assert!(
             seen <= Duration::from_nanos(end - begin),
             "view counted {seen:?} of wire time in {} ticks",

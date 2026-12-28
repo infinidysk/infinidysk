@@ -347,12 +347,12 @@ impl Reader {
     }
 
     /// Waits for each article to finish decoding and validate any posted CRC before serving
-    /// any bytes.
+    /// any bytes. Only direct files map page offsets straight to one segment layout.
     #[must_use]
     pub(crate) fn with_whole_articles(self) -> Self {
         match self {
             Self::Memory(_) | Self::Live(_) => self,
-            Self::Segments(r) => Self::Segments(r.with_whole_articles()),
+            Self::Segments(r) => Self::Segments(r.with_paged_reads()),
             Self::Parts(mut r) => {
                 r.inner = r.inner.with_whole_articles();
                 Self::Parts(r)

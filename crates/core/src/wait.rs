@@ -165,6 +165,8 @@ pub struct Wait {
     /// Cumulative unpaced nanoseconds spent on the current provider-wire attempt across
     /// `Connection` -> `Pipeline` -> `Reply` -> `Transfer`; reset on any non-wire stage.
     wire_ns: AtomicU64,
+    /// Unpaced wire time already spent when the current body started.
+    before_body_ns: AtomicU64,
     provider: AtomicU16,
     connection: AtomicU32,
     /// The shared fetch this one started or joined; 0 for none.
@@ -183,6 +185,7 @@ impl Default for Wait {
             progress: AtomicU64::new(0),
             wire_since: AtomicU64::new(0),
             wire_ns: AtomicU64::new(0),
+            before_body_ns: AtomicU64::new(0),
             provider: AtomicU16::new(NONE16),
             connection: AtomicU32::new(NONE32),
             flight: AtomicU64::new(0),
@@ -227,9 +230,19 @@ impl Wait {
         if next.is_wire() {
             // Accumulate unpaced provider-wire time across wire stage transitions, and
             // resume the clock if the previous stage ended while locally paced.
-            let _ = self
+            let since = self
                 .wire_since
-                .compare_exchange(0, now, Ordering::AcqRel, Ordering::Relaxed);
+                .compare_exchange(0, now, Ordering::AcqRel, Ordering::Relaxed)
+                .err()
+                .unwrap_or(now);
+            if next == Stage::Transfer {
+                // The sole writer publishes this starting value with the stage below.
+                let prior = self.wire_ns.load(Ordering::Relaxed);
+                self.before_body_ns.store(
+                    prior.saturating_add(now.saturating_sub(since)),
+                    Ordering::Relaxed,
+                );
+            }
         } else {
             // Local/non-wire stages (Budget, Permit, Disk, Shared, Done) reset the wire
             // clock so local queue waits and retries onto another provider start fresh.
@@ -329,9 +342,17 @@ impl Wait {
         } else {
             Duration::ZERO
         };
+        let elapsed = age(from.since.load(Ordering::Relaxed)).unwrap_or_default();
+        let body_elapsed = if stage == Stage::Transfer {
+            let prior = Duration::from_nanos(from.before_body_ns.load(Ordering::Relaxed));
+            wire_elapsed.saturating_sub(prior).min(elapsed)
+        } else {
+            Duration::ZERO
+        };
         WaitView {
             stage,
-            elapsed: age(from.since.load(Ordering::Relaxed)).unwrap_or_default(),
+            elapsed,
+            body_elapsed,
             quiet: age(from.since.load(Ordering::Relaxed).max(progress)).unwrap_or_default(),
             pacing,
             wire_elapsed,
@@ -356,6 +377,8 @@ pub struct WaitView {
     /// Unpaced time spent on the current provider-wire attempt (`Connection` through
     /// `Transfer`), excluding local queue waits and local bandwidth-limiter pauses.
     pub wire_elapsed: Duration,
+    /// Unpaced time in the current body transfer, excluding all earlier stages.
+    pub body_elapsed: Duration,
     pub provider: Option<u16>,
     pub connection: Option<u32>,
     pub flight: Option<u64>,

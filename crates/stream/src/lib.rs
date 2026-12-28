@@ -53,6 +53,10 @@ const LAZY_CACHE_BYTES: u64 = 2_000_000;
 /// Open-ended read-ahead caps per-connection pipeline depth while delivered bytes are
 /// below this threshold, then restores full `pipeline_depth` for steady-state throughput.
 const PIPELINE_RAMP_BYTES: u64 = 12_000_000;
+/// Limit page rereads to two default kernel read-ahead windows. Bound the gap
+/// in articles as well, even when the file contains many small articles.
+const REREAD_BYTES: u64 = 10_000_000;
+const REREAD_SEGMENTS: usize = 16;
 /// Cap on initial segment bytes queued for `>= RAMP_SEGMENT_BYTES` articles before
 /// sequential reading ramps up.
 const INITIAL_AHEAD_BYTES: u64 = 16 * 1024 * 1024;
@@ -414,7 +418,7 @@ struct Fetch {
     expect: Arc<Mutex<Option<Expect>>>,
     /// The reader has needed this fetch as its head.
     waited: bool,
-    /// This segment already used its one retry after a final-article transfer timeout.
+    /// This segment already used its one transfer-timeout retry at a range or gap end.
     timeout_retried: bool,
     /// Bytes of a fetch the reader was already waiting on when it started, served
     /// before the whole article is in.
@@ -524,6 +528,14 @@ impl Partial {
 enum ArticleDelivery {
     Streamed,
     Whole,
+    Paged,
+}
+
+/// A contiguous prefix of finished fetches kept across a short page reread.
+/// Each still owns its original lease. No task here is waiting for the budget.
+struct Forward {
+    head: usize,
+    ready: Vec<Fetch>,
 }
 
 /// Progression of the current read-ahead window since the last out-of-window reset.
@@ -567,6 +579,7 @@ pub struct SegmentReader {
     pos: u64,
     /// Fetches for segments `head..next`, in order.
     pending: VecDeque<Fetch>,
+    forward: Option<Forward>,
     head: usize,
     next: usize,
     /// Bytes delivered to the caller since the window last reset on an out-of-window seek.
@@ -585,6 +598,8 @@ pub struct SegmentReader {
     /// slightly out of order (kernel readahead) do not reset the window.
     previous: Option<Buffered>,
     latencies: VecDeque<Duration>,
+    /// The last primary, if fast enough to expose a slow peer in this window.
+    last_primary: Option<(Instant, u16, u32)>,
     /// Cached median-based hedge threshold, recomputed on provider completions only.
     cached_hedge_delay: Duration,
     /// Duplicate request racing a slow head fetch; unbudgeted.
@@ -635,6 +650,7 @@ impl SegmentReader {
             acquired: None,
             pos: 0,
             pending: VecDeque::new(),
+            forward: None,
             // Outside any window, so the first read starts one like a far seek.
             head: usize::MAX,
             next: usize::MAX,
@@ -646,6 +662,7 @@ impl SegmentReader {
             current: None,
             previous: None,
             latencies: VecDeque::with_capacity(LATENCY_SAMPLES),
+            last_primary: None,
             cached_hedge_delay: MIN_HEDGE_DELAY,
             hedge: None,
             early: Early::default(),
@@ -706,6 +723,15 @@ impl SegmentReader {
         self
     }
 
+    /// Whole-article delivery for a direct file read through a kernel page cache.
+    /// A short reread need not throw away the work ahead of the original cursor.
+    #[must_use]
+    pub fn with_paged_reads(self) -> Self {
+        let mut reader = self.with_whole_articles();
+        reader.delivery = ArticleDelivery::Paged;
+        reader
+    }
+
     /// Shares `budget` with other readers to bound decoded bytes held in memory.
     #[must_use]
     pub fn with_budget(mut self, budget: Budget) -> Self {
@@ -730,6 +756,7 @@ impl SegmentReader {
     /// so archive wrappers whose inner layout includes trailing headers or other members
     /// keep open-ended progressive ramp and lazy cache behavior.
     pub fn set_end_bounded(&mut self, end: u64, bounded: bool) {
+        self.abandon_reread();
         self.bounded = bounded;
         self.end = match end.min(self.layout.len()) {
             0 => 0,
@@ -835,7 +862,7 @@ impl SegmentReader {
         let (connections, idle) = self.client.connections();
         trace.record(Event::Sample {
             in_flight: count(self.pending.len() - ready),
-            ready: count(ready),
+            ready: count(ready + self.forward.as_ref().map_or(0, |f| f.ready.len())),
             budget_free: self.budget.as_ref().map_or(0, |b| b.available() as u64),
             permits_free: count(self.client.free_permits().unwrap_or(0)),
             window: count(self.ahead()),
@@ -868,6 +895,10 @@ impl SegmentReader {
         if self.bounded || self.strict || self.consumed_bytes >= LAZY_CACHE_BYTES {
             return false;
         }
+        self.memory_hit(index)
+    }
+
+    fn memory_hit(&self, index: usize) -> bool {
         let Some(cache) = &self.cache else {
             return false;
         };
@@ -883,13 +914,86 @@ impl SegmentReader {
         cache.has_memory_hit(&segment.message_id, expect)
     }
 
-    /// Drops fetches before `index`, or all of them when `index` is outside the window.
+    fn retain_forward(&mut self, index: usize) -> Option<Forward> {
+        if self.delivery != ArticleDelivery::Paged
+            || self.strict
+            || self.bounded
+            || self.access.is_some()
+            || self.pending.front()?.waited
+            || self.early_target().is_some()
+            || index >= self.head
+            || self.head - index > REREAD_SEGMENTS
+            || self.layout.start(self.head).saturating_sub(self.pos) > REREAD_BYTES
+            // If the next article is still cached, release the leases as usual.
+            || self.memory_hit(self.head)
+        {
+            return None;
+        }
+        // Even a staircase of rewinds must fit in one read-ahead window.
+        let room = self.sequential_prefetch.saturating_sub(self.head - index);
+        let mut count = 0;
+        for (i, fetch) in self.pending.iter_mut().take(room).enumerate() {
+            if !fetch.task.is_finished() {
+                break;
+            }
+            // A pin can restore placement checks suspended by an earlier miss.
+            let segment = &self.layout.segments[self.head + i];
+            if !segment.trusted
+                && segment.expect != *fetch.expect.lock().unwrap_or_else(PoisonError::into_inner)
+            {
+                break;
+            }
+            match fetch.task.take_ready() {
+                Some(Ok(mut done))
+                    if !done.fetched.2 && (self.budget.is_none() || done.fetched.1.is_some()) =>
+                {
+                    // Do not tune this window's hedge delay with an old transfer.
+                    done.provider = None;
+                    fetch.task = FetchTask::Retained(Box::new(done));
+                }
+                Some(other) => {
+                    fetch.task = FetchTask::Ready(Box::new(other));
+                    break;
+                }
+                None => break,
+            }
+            count += 1;
+        }
+        if count == 0 {
+            return None;
+        }
+        let head = self.head;
+        // Leave the unfinished tail at its real indices for abort_all.
+        self.head += count;
+        Some(Forward {
+            head,
+            ready: self.pending.drain(..count).collect(),
+        })
+    }
+
+    /// Align read-ahead with the next segment the caller needs.
     fn align(&mut self, index: usize) {
+        // A seek can skip the gap. Align against the original prefix again
+        // so another rewind cannot stack a second one.
+        if let Some(forward) = self
+            .forward
+            .take_if(|queue| index >= queue.head || index < self.head || index > self.next)
+        {
+            self.abort_all();
+            self.head = forward.head;
+            self.pending = forward.ready.into();
+            self.next = self.head + self.pending.len();
+            if self.window == WindowState::LazyCache {
+                self.window = WindowState::Fresh;
+            }
+        }
         if self.early_target().is_some_and(|target| target < index) {
             self.cancel_early();
         }
         if index < self.head || index > self.next {
+            let forward = self.retain_forward(index);
             self.abort_all();
+            self.forward = forward;
             (self.head, self.next, self.consumed_bytes) = (index, index, 0);
             self.note(Event::Window {
                 segment: segment_id(index),
@@ -1039,6 +1143,13 @@ impl SegmentReader {
         // The segment being read is always fetched, even past the range end.
         let end = self.end.max(read_index + 1).min(self.layout.segments.len());
         while self.next < end && self.next - self.head < ahead {
+            // Normal read-ahead has reached work we already finished. Splice it
+            // back in before scheduling anything beyond it.
+            if let Some(forward) = self.forward.take_if(|q| self.next == q.head) {
+                self.next += forward.ready.len();
+                self.pending.extend(forward.ready);
+                continue;
+            }
             let (client, layout, cache, hole, index, strict) = (
                 Arc::clone(&self.client),
                 Arc::clone(&self.layout),
@@ -1245,7 +1356,18 @@ impl SegmentReader {
         }
     }
 
+    /// Release both parked and requeued articles when the range ends or a read fails.
+    fn abandon_reread(&mut self) {
+        if self.forward.is_some() || self.pending.iter().any(|f| f.task.is_retained()) {
+            self.abort_all();
+            self.head = usize::MAX;
+            self.next = usize::MAX;
+        }
+    }
+
     fn abort_all(&mut self) {
+        self.forward = None;
+        self.last_primary = None;
         self.cancel_early();
         for (i, fetch) in std::mem::take(&mut self.pending).into_iter().enumerate() {
             self.cancel(fetch, self.head + i);
@@ -1318,7 +1440,7 @@ impl SegmentReader {
             old.stopped = true;
             return (None, Some(old));
         }
-        if self.delivery == ArticleDelivery::Whole {
+        if self.delivery != ArticleDelivery::Streamed {
             return (None, None);
         }
         let wanted = Arc::new(AtomicBool::new(armed));
@@ -1443,7 +1565,6 @@ impl SegmentReader {
         head.waited = true;
         let started = head.started;
         let gap_epoch = head.gap_epoch;
-        let view = head.wait.as_ref().map(|wait| wait.view());
 
         // Poll an active hedge first so a winning hedge is never aborted by a concurrent
         // failure on the stalled head fetch.
@@ -1509,7 +1630,16 @@ impl SegmentReader {
                     }
                     self.drop_hedge();
                     self.clear_head();
-                    if let Some((_, took)) = provider {
+                    if let Some((at, took)) = provider {
+                        if self.delivery == ArticleDelivery::Paged {
+                            self.last_primary = self.pending[0].wait.as_ref().and_then(|wait| {
+                                let v = wait.view();
+                                (v.stage == Stage::Done
+                                    && !v.joined
+                                    && took.saturating_mul(HEDGE_FACTOR) <= self.hedge_delay())
+                                .then_some((at, v.provider?, v.connection?))
+                            });
+                        }
                         self.record_latency(took);
                     }
                     return Poll::Ready(Ok((fetched, from_provider)));
@@ -1541,6 +1671,8 @@ impl SegmentReader {
             return Poll::Pending;
         }
         // Do not hedge before the fetch has cleared budget, permit, disk or shared queue.
+        let wait = self.pending[0].wait.as_ref();
+        let view = wait.map(|w| w.view());
         let ineligible = view.is_none_or(|v| {
             matches!(
                 v.stage,
@@ -1573,34 +1705,54 @@ impl SegmentReader {
         let is_due = !ineligible && !cooling && stalled_for >= threshold;
         let can_use_spare = view
             .is_some_and(|v| matches!(v.stage, Stage::Pipeline | Stage::Reply | Stage::Transfer));
-        let later_finished = self.pending.iter().skip(1).any(|f| f.task.is_finished());
+        let mut later = self
+            .pending
+            .iter()
+            .skip(1)
+            .filter(|f| !f.task.is_retained())
+            .peekable();
+        let at_tail = later.peek().is_none();
+        let gap_tail = at_tail && (self.forward.is_some() || self.pending.len() > 1);
         let pacing = view.is_some_and(|v| v.pacing);
         // Measure unpaced provider-wire time over the active provider attempt (`from`),
         // excluding local gate/admission/budget/permit waits and local bandwidth pacing,
         // while keeping paused-clock test determinism via `total_elapsed`.
-        let wire_elapsed = view
-            .map_or(Duration::ZERO, |v| v.wire_elapsed)
-            .min(total_elapsed);
-        // When a later segment in this window already finished on another connection, the
-        // provider is not uniformly slow: a head still on the wire past `delay` is a slow
-        // outlier, even if bytes are trickling in or it crossed multiple wire stages.
+        // Only active body time can expose a trickle at the end of the gap.
+        let wire_elapsed = match (gap_tail, view) {
+            (true, Some(v)) if !v.pacing && !v.joined => v.body_elapsed,
+            (false, Some(v)) => v.wire_elapsed,
+            _ => Duration::ZERO,
+        }
+        .min(total_elapsed);
+        // A later completion exposes a slow head. If none can follow the gap,
+        // require a fast peer on another connection during this body transfer.
+        let peer_finished = match (gap_tail, self.last_primary, view) {
+            (true, Some((at, provider, connection)), Some(v)) => {
+                v.provider == Some(provider)
+                    && v.connection.is_some_and(|c| c != connection)
+                    && now.saturating_duration_since(at) < wire_elapsed
+            }
+            _ => later.any(|f| f.task.is_finished()),
+        };
         let slow_outlier =
-            later_finished && !ineligible && !cooling && !pacing && wire_elapsed >= delay;
-        // With nothing behind the head (end of file) there is no later arrival to wait for.
-        let later = self.pending.len() == 1 || later_finished;
+            peer_finished && !ineligible && !cooling && !pacing && wire_elapsed >= delay;
+        // Without a fresh comparison, wait the full stall interval and use only spare capacity.
+        let gap_trickle = gap_tail && !cooling && wire_elapsed >= threshold;
         let hint = HedgeHint {
             provider: view.and_then(|v| v.provider),
             connection: view.and_then(|v| v.connection),
         };
+        let silent_tail = at_tail
+            && (!gap_tail
+                || view.is_some_and(|v| matches!(v.stage, Stage::Reply | Stage::Transfer)));
         if slow_outlier
-            || (is_due
-                && (later
-                    || (can_use_spare
-                        && self.client.can_hedge_for(
-                            &self.layout.segments[self.head].message_id,
-                            u32::try_from(self.layout.segments[self.head].size).unwrap_or(u32::MAX),
-                            hint,
-                        ))))
+            || (is_due && (silent_tail || peer_finished))
+            || ((gap_trickle || (is_due && can_use_spare))
+                && self.client.can_hedge_for(
+                    &self.layout.segments[self.head].message_id,
+                    u32::try_from(self.layout.segments[self.head].size).unwrap_or(u32::MAX),
+                    hint,
+                ))
         {
             let (client, layout, cache, hole, index) = (
                 Arc::clone(&self.client),
@@ -1651,16 +1803,15 @@ impl SegmentReader {
         }
         let at = if let Some(after) = self.hedge_after.filter(|&after| now < after) {
             after
-        } else if ineligible || is_due {
+        } else if ineligible || is_due || gap_trickle {
             now + HEDGE_RECHECK
         } else {
-            let wait_for = if later_finished && !pacing {
-                threshold
-                    .saturating_sub(stalled_for)
-                    .min(delay.saturating_sub(wire_elapsed))
-            } else {
-                threshold.saturating_sub(stalled_for)
-            };
+            let mut wait_for = threshold.saturating_sub(stalled_for);
+            if peer_finished && !pacing {
+                wait_for = wait_for.min(delay.saturating_sub(wire_elapsed));
+            } else if gap_tail {
+                wait_for = wait_for.min(threshold.saturating_sub(wire_elapsed));
+            }
             now + wait_for
         };
         let recheck = self
@@ -1730,10 +1881,13 @@ impl SegmentReader {
             && !self.strict
             && is_transient(error)
         {
-            // No later completion can expose a trickle at the range end. Retry a
+            // No later completion can expose a trickle at the range or gap end. Retry a
             // transfer timeout once, even if a seek has yet to reach its first byte.
             // refetch_head keeps any served ranges for the divergence check.
-            let tail_timeout = self.head == self.end
+            // A lazy cache hit can turn into a transfer before the prefix rejoins.
+            let gap_tail = (self.forward.is_some() || !self.pending.is_empty())
+                && self.pending.iter().all(|f| f.task.is_retained());
+            let tail_timeout = (self.head == self.end || gap_tail)
                 && matches!(provider_error(error), Some(Error::Timeout))
                 && wait.is_some_and(|w| w.transfer_timed_out());
             // A replacement's second transfer timeout reaches the caller, even after a
@@ -1911,7 +2065,10 @@ impl SegmentReader {
         let index = self.layout.locate(self.pos);
         match self.poll_segment(cx, index) {
             Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Ready(Err(err)) => {
+                self.abandon_reread();
+                return Poll::Ready(Err(err));
+            }
             Poll::Pending => {
                 let n = self.read_partial(cx, index, buf, cap);
                 if n > 0 {
@@ -1946,7 +2103,10 @@ impl SegmentReader {
         let index = self.layout.locate(self.pos);
         match self.poll_segment(cx, index) {
             Poll::Ready(Ok(())) => {}
-            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Ready(Err(err)) => {
+                self.abandon_reread();
+                return Poll::Ready(Err(err));
+            }
             Poll::Pending => {
                 if let Some(chunk) = self.read_partial_chunk(cx, index, max) {
                     let n = chunk.len();
@@ -2037,6 +2197,9 @@ impl AsyncSeek for SegmentReader {
             io::Error::new(io::ErrorKind::InvalidInput, "seek before start of file")
         })?;
         if pos != self.pos {
+            if pos >= self.layout.len() {
+                self.abandon_reread();
+            }
             self.early.last = None;
             if let Some(target) = self.early_target()
                 && (pos >= self.layout.len() || self.layout.locate(pos) != target)
@@ -2522,6 +2685,75 @@ fn resized(data: &[u8], size: usize) -> Bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_short_page_reread_keeps_ready_forward_articles_after_eviction() {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+        const SIZE: usize = 1_000_000;
+        let cache = Arc::new(Cache::new(true, 100_000_000));
+        let after = Arc::new(Cache::new(true, 100_000_000));
+        let segments = (1..=6)
+            .map(|byte| {
+                let message_id = format!("{byte}@test");
+                let body = infinidysk_nntp::Body {
+                    data: Bytes::from(vec![byte; SIZE]),
+                    offset: 0,
+                    file_size: SIZE as u64,
+                    part: None,
+                    total: None,
+                    announced: SIZE as u64,
+                };
+                cache.insert(&message_id, &body);
+                if byte == 1 {
+                    after.insert(&message_id, &body);
+                }
+                Segment {
+                    message_id,
+                    size: SIZE as u64,
+                    expect: None,
+                    trusted: true,
+                }
+            })
+            .collect();
+        let budget = Budget::new(4 * SIZE);
+        let mut reader = SegmentReader::new(
+            Arc::new(Client::new([])),
+            Arc::new(Layout::new(segments)),
+            6,
+        )
+        .with_paged_reads()
+        .with_budget(budget.clone())
+        .with_cache(cache);
+        let mut buf = vec![0; 3 * SIZE];
+        reader.read_exact(&mut buf).await.unwrap();
+        // Finish the fetches before evicting them. Only their original leases
+        // and the queue still own the bytes. There is no provider to ask again.
+        assert_eq!(reader.pending.len(), 3);
+        for fetch in &mut reader.pending {
+            let result = tokio::time::timeout(
+                Duration::from_secs(3),
+                std::future::poll_fn(|cx| fetch.task.poll(cx)),
+            )
+            .await
+            .unwrap();
+            fetch.task = FetchTask::Ready(Box::new(result));
+        }
+        reader = reader.with_cache(after);
+        // This page is older than both reader buffers.
+        reader.rewind().await.unwrap();
+        reader.read_exact(&mut buf[..4096]).await.unwrap();
+        assert_eq!(buf[..4096], [1; 4096]);
+        reader.seek(SeekFrom::Start(3_000_000)).await.unwrap();
+        reader.read_exact(&mut buf[..2 * SIZE]).await.unwrap();
+        assert!(buf[..SIZE].iter().all(|&b| b == 4));
+        assert!(buf[SIZE..2 * SIZE].iter().all(|&b| b == 5));
+        assert_eq!(budget.held(), 2 * SIZE);
+        reader.seek(SeekFrom::End(0)).await.unwrap();
+        assert_eq!(budget.held(), SIZE, "only the current article is held");
+        drop(reader);
+        assert_eq!(budget.available(), budget.capacity());
+    }
 
     #[test]
     fn sequential_prefetch_preserves_opening_seek_and_bounded_windows() {

@@ -78,10 +78,16 @@ type ResultOfFetch = io::Result<Completed>;
 pub(super) enum FetchTask {
     Running(JoinHandle<ResultOfFetch>),
     Ready(Box<ResultOfFetch>),
+    /// Finished before the current window. Can serve a read but cannot justify a hedge.
+    Retained(Box<Completed>),
     Taken,
 }
 
 impl FetchTask {
+    pub(super) const fn is_retained(&self) -> bool {
+        matches!(self, Self::Retained(_))
+    }
+
     pub(super) fn is_finished(&self) -> bool {
         match self {
             Self::Running(task) => task.is_finished(),
@@ -101,10 +107,11 @@ impl FetchTask {
             *self = Self::Taken;
             return Poll::Ready(result.unwrap_or_else(|e| Err(io::Error::other(e))));
         }
-        let Self::Ready(result) = std::mem::replace(self, Self::Taken) else {
-            unreachable!("a settled fetch is removed or its failure is retained");
-        };
-        Poll::Ready(*result)
+        Poll::Ready(match std::mem::replace(self, Self::Taken) {
+            Self::Ready(result) => *result,
+            Self::Retained(done) => Ok(*done),
+            _ => unreachable!("a settled fetch is removed or its failure is retained"),
+        })
     }
 
     pub(super) fn take_ready(&mut self) -> Option<ResultOfFetch> {
@@ -118,6 +125,7 @@ impl FetchTask {
         }
     }
 
+    /// Only a completion in this window can be evidence for early rescue.
     fn completed(&mut self) -> Option<&ResultOfFetch> {
         if let Self::Running(task) = self
             && task.is_finished()
@@ -185,6 +193,7 @@ impl SegmentReader {
         let (provider, connection) = (view.provider?, view.connection?);
         // Avoid collecting and boxing a ready predecessor on the healthy path.
         if slot != first
+            && !self.pending[first].task.is_retained()
             && !self.pending[first]
                 .task
                 .completed()?
