@@ -18,10 +18,9 @@ use std::num::{NonZeroU16, NonZeroU32};
 use std::os::unix::fs::MetadataExt;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::pin::{Pin, pin};
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -29,6 +28,7 @@ use futures_util::future::BoxFuture;
 use futures_util::stream::{self, Stream};
 use futures_util::{FutureExt as _, StreamExt as _};
 use infinidysk_fuse::raw::MountHandle;
+use infinidysk_fuse::raw::flags::FOPEN_KEEP_CACHE;
 use infinidysk_fuse::raw::prelude::*;
 use infinidysk_fuse::{Errno, Inode, MountOptions, Result};
 use infinidysk_vfs::{
@@ -55,8 +55,6 @@ const ATTR_TTL: Duration = Duration::from_secs(30);
 /// library symlink walk through `/.ids` revalidates only its final, database-backed name.
 const FIXED_TTL: Duration = Duration::from_hours(1);
 const ROOT: Inode = 1;
-/// Kernel `FOPEN_KEEP_CACHE`: content at a path never changes, keep its page cache.
-const FOPEN_KEEP_CACHE: u32 = 1 << 1;
 /// `st_blksize`; stdio and copy tools size their reads from it.
 const BLOCK_SIZE: u32 = 1 << 20;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
@@ -296,7 +294,7 @@ async fn mount(
         .default_permissions(true)
         .nonempty(true)
         .force_readdir_plus(true)
-        .custom_options(format!("max_read={}", config.max_read));
+        .max_read(config.max_read);
     let (closed_tx, closed) = oneshot::channel();
     let mut fs = Fs::new(
         vfs,
@@ -795,7 +793,7 @@ impl AsRef<[u8]> for ReplyBytes {
 
 fn data_reply(buf: BytesMut, lease: Option<ReadLease>) -> ReplyData {
     let data = buf.freeze();
-    // fuse3 borrows these bytes through its awaited response write, including clones.
+    // Every clone keeps the lease until the kernel reply releases its bytes.
     let data = match lease {
         Some(lease) => Bytes::from_owner(ReplyBytes {
             data,
@@ -803,7 +801,7 @@ fn data_reply(buf: BytesMut, lease: Option<ReadLease>) -> ReplyData {
         }),
         None => data,
     };
-    ReplyData { data }
+    ReplyData::new(data)
 }
 
 /// A read's place among those waiting on its handle; leaves on drop.
@@ -1011,46 +1009,6 @@ impl Inodes {
                 self.owners.remove(&ino);
                 self.by_ino.remove(&ino);
             }
-        }
-    }
-}
-
-/// A readdirplus listing that gives back the lookups of entries the reply never sent:
-/// the one infinidysk-fuse pulls past a full buffer, or all of them when the reply fails.
-struct Counted<'a, S> {
-    entries: S,
-    inodes: &'a Mutex<Inodes>,
-    pulled: Vec<Inode>,
-}
-
-impl<S> Stream for Counted<'_, S>
-where
-    S: Stream<Item = Result<DirectoryEntryPlus>> + Unpin,
-{
-    type Item = Result<DirectoryEntryPlus>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        let next = ready!(this.entries.poll_next_unpin(cx));
-        match &next {
-            Some(Ok(entry)) => this.pulled.push(entry.inode),
-            Some(Err(_)) => {
-                let mut table = lock(this.inodes);
-                for ino in this.pulled.drain(..) {
-                    table.forget(ino, 1);
-                }
-            }
-            None => this.pulled.clear(),
-        }
-        Poll::Ready(next)
-    }
-}
-
-impl<S> Drop for Counted<'_, S> {
-    fn drop(&mut self) {
-        // infinidysk-fuse asks for the next entry only after packing the previous one.
-        if let Some(&ino) = self.pulled.last() {
-            lock(self.inodes).forget(ino, 1);
         }
     }
 }
@@ -1435,6 +1393,26 @@ impl Fs {
         }
     }
 
+    fn directory_reply(
+        &self,
+        entries: impl Stream<Item = Result<DirectoryEntryPlus>>,
+    ) -> ReplyDirectoryPlus<impl Stream<Item = Result<DirectoryEntryPlus>>> {
+        // The session pulls entries outside `guarded`. A panic ends the listing with EIO.
+        let entries = AssertUnwindSafe(entries).catch_unwind().map(|entry| {
+            entry.unwrap_or_else(|_| {
+                error!(op = "readdirplus", "FUSE request panicked; replying EIO");
+                Err(libc::EIO.into())
+            })
+        });
+        ReplyDirectoryPlus::new(entries).on_unsent(|inodes| {
+            let mut table = lock(&self.inodes);
+            // Each omitted entry had its own lookup, even for repeated inodes.
+            for ino in inodes {
+                table.forget(ino, 1);
+            }
+        })
+    }
+
     fn attr(&self, ino: Inode, node: &Node) -> FileAttr {
         if let Node::Item(item) | Node::IdFile(item) | Node::LegacyFile(item) = node
             && node.kind() == Kind::File
@@ -1524,12 +1502,8 @@ impl Filesystem for Fs {
             let path = child_path(&self.path(parent)?, name)?;
             let node = self.node(&path).await?;
             let ino = lock(&self.inodes).remember(&path);
-            Ok(ReplyEntry {
-                // infinidysk-fuse uses this for both the name and its attributes.
-                ttl: ttls(&node).0,
-                attr: self.attr(ino, &node),
-                generation: 0,
-            })
+            let (entry_ttl, attr_ttl) = ttls(&node);
+            Ok(ReplyEntry::new(entry_ttl, attr_ttl, self.attr(ino, &node)))
         })
         .await;
         let child = result.as_ref().ok().map(|e| e.attr.ino);
@@ -1565,16 +1539,10 @@ impl Filesystem for Fs {
             if let Some(fh) = fh
                 && let Handle::File(_, attr) = self.handle(fh)?
             {
-                return Ok(ReplyAttr {
-                    ttl: ATTR_TTL,
-                    attr,
-                });
+                return Ok(ReplyAttr::new(ATTR_TTL, attr));
             }
             let node = self.node(&self.path(inode)?).await?;
-            Ok(ReplyAttr {
-                ttl: ttls(&node).1,
-                attr: self.attr(inode, &node),
-            })
+            Ok(ReplyAttr::new(ttls(&node).1, self.attr(inode, &node)))
         })
         .await;
         self.traced(&req, "getattr", inode, None, None, started, result)
@@ -1588,9 +1556,7 @@ impl Filesystem for Fs {
             .begin_op("readlink", req.unique, inode, started);
         let result = guarded("readlink", async {
             match self.node(&self.path(inode)?).await? {
-                Node::Link { target, .. } => Ok(ReplyData {
-                    data: target.into(),
-                }),
+                Node::Link { target, .. } => Ok(ReplyData::new(target.into())),
                 _ => Err(libc::EINVAL.into()),
             }
         })
@@ -1624,10 +1590,7 @@ impl Filesystem for Fs {
         }
         guarded("setattr", async {
             let node = self.node(&self.path(inode)?).await?;
-            Ok(ReplyAttr {
-                ttl: ttls(&node).1,
-                attr: self.attr(inode, &node),
-            })
+            Ok(ReplyAttr::new(ttls(&node).1, self.attr(inode, &node)))
         })
         .await
     }
@@ -1649,6 +1612,7 @@ impl Filesystem for Fs {
         _name: &OsStr,
         _mode: u32,
         _rdev: u32,
+        _umask: u32,
     ) -> Result<ReplyEntry> {
         Err(libc::EROFS.into())
     }
@@ -1730,17 +1694,12 @@ impl Filesystem for Fs {
                     return Err(libc::EIO.into());
                 }
             };
-            Ok(ReplyOpen {
-                fh: {
-                    let session = file.session.clone();
-                    let fh = self.insert(Handle::File(Arc::new(file), attr));
-                    if let Some(session) = session {
-                        session.opened(req.unique, fh, inode, started);
-                    }
-                    fh
-                },
-                flags: FOPEN_KEEP_CACHE,
-            })
+            let session = file.session.clone();
+            let fh = self.insert(Handle::File(Arc::new(file), attr));
+            if let Some(session) = session {
+                session.opened(req.unique, fh, inode, started);
+            }
+            Ok(ReplyOpen::new(fh, FOPEN_KEEP_CACHE))
         };
         let result = guarded("open", self.interruptible(&req, open)).await;
         self.traced(&req, "open", inode, None, None, started, result)
@@ -1815,16 +1774,10 @@ impl Filesystem for Fs {
     }
 
     async fn statfs(&self, _req: Request, _inode: Inode) -> Result<ReplyStatFs> {
-        Ok(ReplyStatFs {
-            blocks: 0,
-            bfree: 0,
-            bavail: 0,
-            files: 0,
-            ffree: 0,
-            bsize: BLOCK_SIZE,
-            namelen: 255,
-            frsize: BLOCK_SIZE,
-        })
+        let mut reply = ReplyStatFs::new();
+        reply.bsize = BLOCK_SIZE;
+        reply.frsize = BLOCK_SIZE;
+        Ok(reply)
     }
 
     async fn opendir(&self, req: Request, inode: Inode, _flags: u32) -> Result<ReplyOpen> {
@@ -1843,10 +1796,7 @@ impl Filesystem for Fs {
                 warn!(path = &*path, reason = %error, "FUSE listing failed");
                 Errno::from(libc::EIO)
             })?;
-            Ok(ReplyOpen {
-                fh: self.insert(Handle::Dir(entries.into())),
-                flags: 0,
-            })
+            Ok(ReplyOpen::new(self.insert(Handle::Dir(entries.into())), 0))
         })
         .await;
         self.traced(&req, "opendir", inode, None, None, started, result)
@@ -1876,7 +1826,10 @@ impl Filesystem for Fs {
         let entries = (start..entries.len()).map(move |i| {
             let node = &entries[i];
             let name = OsString::from(node.name());
-            let ino = lock(&self.inodes).remember(&child_path(&parent, &name)?);
+            let path = child_path(&parent, &name)?;
+            // ponytail: a panic between remember and yield retains that inode until unmount.
+            // A per-entry guard could roll it back before on_unsent handles the yielded entries.
+            let ino = lock(&self.inodes).remember(&path);
             let attr = self.attr(ino, node);
             let (entry_ttl, attr_ttl) = ttls(node);
             Ok(DirectoryEntryPlus {
@@ -1885,29 +1838,12 @@ impl Filesystem for Fs {
                 kind: attr.kind,
                 attr,
                 name,
-                offset: i64::try_from(i + 1).unwrap_or(i64::MAX),
+                offset: u64::try_from(i + 1).unwrap_or(u64::MAX),
                 entry_ttl,
                 attr_ttl,
             })
         });
-        Ok(ReplyDirectoryPlus {
-            // The session pulls entries after this returns, outside `guarded`; a panic
-            // ends the listing with one EIO.
-            // ponytail: a lookup counted by the panicking entry itself stays counted until
-            // unmount; that only keeps its inode alive.
-            entries: Counted {
-                entries: AssertUnwindSafe(stream::iter(entries))
-                    .catch_unwind()
-                    .map(|entry| {
-                        entry.unwrap_or_else(|_| {
-                            error!(op = "readdirplus", "FUSE request panicked; replying EIO");
-                            Err(libc::EIO.into())
-                        })
-                    }),
-                inodes: &self.inodes,
-                pulled: Vec::new(),
-            },
-        })
+        Ok(self.directory_reply(stream::iter(entries)))
     }
 }
 
@@ -2042,22 +1978,36 @@ mod tests {
             .await
             .unwrap();
         let mut entries = Box::pin(reply.entries);
-        for _ in 0..3 {
-            entries.next().await.unwrap().unwrap();
-        }
+        entries.next().await.unwrap().unwrap();
+        let cookie = entries.next().await.unwrap().unwrap().offset;
+        entries.next().await.unwrap().unwrap();
         drop(entries);
         assert_eq!(count("/a"), Some(1));
         assert_eq!(count("/b"), Some(1));
         assert_eq!(count("/c"), None);
 
-        // The listing runs to its end: every entry was sent.
+        // Resume from the last packed entry. The remaining entry fits this time.
         let reply = fs
-            .readdirplus(Request::default(), ROOT, fh, 2, 0)
+            .readdirplus(Request::default(), ROOT, fh, cookie, 0)
             .await
             .unwrap();
         let mut entries = Box::pin(reply.entries);
-        entries.next().await.unwrap().unwrap();
+        let last = entries.next().await.unwrap().unwrap();
+        assert_eq!(last.name, "c");
         assert!(entries.next().await.is_none());
+        drop(entries);
+        assert_eq!(count("/c"), Some(1));
+
+        // A later listing fails after taking two more lookups of this same inode.
+        let repeated = (0..2).map(|_| {
+            assert_eq!(lock(&fs.inodes).remember("/c"), last.attr.ino);
+            Ok(last.clone())
+        });
+        let reply = fs.directory_reply(stream::iter(repeated.chain([Err(libc::EIO.into())])));
+        let mut entries = Box::pin(reply.entries);
+        entries.next().await.unwrap().unwrap();
+        entries.next().await.unwrap().unwrap();
+        assert_eq!(entries.next().await.unwrap().unwrap_err(), libc::EIO.into());
         drop(entries);
         assert_eq!(count("/c"), Some(1));
     }
@@ -2196,12 +2146,19 @@ mod tests {
         assert_eq!(first_busy, 0);
     }
 
-    #[test]
-    fn only_path_computed_nodes_keep_long_ttls() {
-        let shard = Node::Shard("ab".to_owned());
-        assert_eq!(ttls(&shard), (FIXED_TTL, FIXED_TTL));
-        let category = Node::NzbCategory("tv".to_owned());
-        assert_eq!(ttls(&category), (ENTRY_TTL, ATTR_TTL));
+    #[tokio::test]
+    async fn lookup_sets_separate_name_and_attribute_timeouts() {
+        let fs = test_fs().await;
+        for (name, ttls) in [
+            ("content", (ENTRY_TTL, ATTR_TTL)),
+            ("README", (FIXED_TTL, FIXED_TTL)),
+        ] {
+            let entry = fs
+                .lookup(Request::default(), ROOT, OsStr::new(name))
+                .await
+                .unwrap();
+            assert_eq!((entry.entry_ttl, entry.attr_ttl), ttls, "{name}");
+        }
     }
 
     #[test]

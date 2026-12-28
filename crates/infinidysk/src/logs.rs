@@ -67,8 +67,8 @@ pub fn started_ms() -> i64 {
     *RUN
 }
 
-/// The FUSE library's request session. It warns on locally rejected notifications (such as
-/// `ENOENT` for an already-evicted inode) and best-effort drop teardown on a busy mount.
+/// The FUSE library warns on some rejected notifications and busy cleanup on drop.
+/// An already-evicted inode (`ENOENT`) is logged at debug.
 const FUSE_SESSION: &str = "infinidysk_fuse::raw::session";
 
 /// The log filter for a `RUST_LOG` value (`None` when unset): `info` when unset or invalid.
