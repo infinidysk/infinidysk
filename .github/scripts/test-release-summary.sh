@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deterministic tests for release-body-summary.sh and summarize-release-notes.sh.
+# Deterministic tests for release summaries and Discord build notes.
 
 set -euo pipefail
 
@@ -242,5 +242,46 @@ for bad in \
   assert_eq "rejected summary exit code ($bad)" "1" "$rc"
   assert_eq "rejected summary stdout ($bad)" "" "$out"
 done
+
+# 12. Only commits since the previous nightly, even across a release.
+(
+  cd "$TMP"
+  git init -q
+  git config user.name Test
+  git config user.email test@example.invalid
+  git config commit.gpgSign false
+  git commit -qm 'feat(api): already shipped' --allow-empty
+  previous=$(git rev-parse HEAD)
+  git commit -qm 'fix(api): handle empty responses (#123)' --allow-empty
+  git tag v2.1.0
+  git commit -qm 'chore(ci): run checks' --allow-empty
+  GITHUB_SHA=$(git rev-parse HEAD)
+  git commit -qm 'feat(api): after the build' --allow-empty
+  later=$(git rev-parse HEAD)
+
+  export GITHUB_SHA GITHUB_REPOSITORY=infinidysk/infinidysk LABEL=nightly-20261228.0400
+  unset OPENAI_API_KEY
+  nightly_notes() {
+    bash "$ROOT/.github/scripts/dev-build-notes.sh" "$1" "the last nightly build"
+  }
+
+  repo="https://github.com/$GITHUB_REPOSITORY"
+  assert_eq "nightly range without a summary" "**Changes since the last nightly build**
+- fix(api): handle empty responses
+
+All changes: $repo/compare/${previous:0:12}...${GITHUB_SHA:0:12}" "$(nightly_notes "$previous")"
+  assert_eq "rebuild" "Rebuilt the same commit as the last nightly build.
+
+Commit: $repo/commit/$GITHUB_SHA" "$(nightly_notes "$GITHUB_SHA")"
+  for base in "" "$later"; do
+    assert_eq "missing or non-ancestor nightly" "Could not compare this build with the last nightly build.
+
+Commit: $repo/commit/$GITHUB_SHA" "$(nightly_notes "$base")"
+  done
+
+  assert_eq "edge after a release with only chores" "No user-facing changes since v2.1.0.
+
+All changes: $repo/compare/v2.1.0...${GITHUB_SHA:0:12}" "$(bash "$ROOT/.github/scripts/dev-build-notes.sh" v2.1.0 v2.1.0)"
+)
 
 echo "PASS"
