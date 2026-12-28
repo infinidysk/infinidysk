@@ -458,7 +458,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_waits_for_a_blocked_lookup_and_excludes_peers_until_mounted() {
+    async fn startup_waits_for_a_blocked_lookup_and_excludes_peers_during_mount_and_stop() {
         let mut recovery = super::Recovery::default();
         let lookup = std::sync::Arc::new(std::sync::OnceLock::new());
         recovery.probe = std::sync::Arc::downgrade(&lookup);
@@ -476,7 +476,23 @@ mod tests {
             peer.clear(&point).await.unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
-        drop(lock);
+        lock.unlock().unwrap();
+        assert!(peer.clear(&point).await.unwrap().is_some());
+
+        // A disconnected mount can disappear before the old owner's last unmount by
+        // path. A peer must not install a replacement there until that attempt ends.
+        let stop = async {
+            assert_eq!(
+                peer.clear(&point).await.unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            Ok(())
+        };
+        assert!(
+            super::super::wait_for_stop(Some(lock), stop, None)
+                .await
+                .is_none()
+        );
         assert!(peer.clear(&point).await.unwrap().is_some());
         std::fs::remove_dir(&point).unwrap();
         std::fs::remove_dir(&parent).unwrap();
