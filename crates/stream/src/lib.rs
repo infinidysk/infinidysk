@@ -228,6 +228,14 @@ impl Layout {
         index.checked_sub(1).map_or(0, |prev| self.ends[prev])
     }
 
+    /// Exclusive segment end for the half-open byte range ending at `end`.
+    fn end_index(&self, end: u64) -> usize {
+        match end.min(self.len()) {
+            0 => 0,
+            end => self.locate(end - 1) + 1,
+        }
+    }
+
     /// Segment holding `offset`, which must be below [`len`](Self::len).
     fn locate(&self, offset: u64) -> usize {
         self.ends.partition_point(|&end| end <= offset)
@@ -815,10 +823,7 @@ impl SegmentReader {
     pub fn set_end_bounded(&mut self, end: u64, bounded: bool) {
         self.deferred = None;
         self.bounded = bounded;
-        self.end = match end.min(self.layout.len()) {
-            0 => 0,
-            end => self.layout.locate(end - 1) + 1,
-        };
+        self.end = self.layout.end_index(end);
         if self.early_target().is_some_and(|target| target >= self.end) {
             self.cancel_early();
         }
@@ -1134,7 +1139,7 @@ impl SegmentReader {
             {
                 let stop = self.layout.start(read_index).saturating_add(limit as u64);
                 if stop < self.layout.start(end) {
-                    end = self.layout.locate(stop) + 1;
+                    end = self.layout.end_index(stop);
                     self.deferred = Some(ahead);
                 }
             }
@@ -2756,7 +2761,7 @@ mod tests {
         // Warm, disjoint entries remove provider timing. Even a cache hit needs
         // a byte lease before fetching. Each reader can fill the entire budget.
         const SIZE: usize = 1_000_000;
-        const AHEAD: usize = 8;
+        const AHEAD: usize = 7;
         // Observe successful prefetch without polling the head (which would
         // make it urgent and let it bypass the budget).
         async fn ready(fetch: &mut Fetch, tag: u8) {
@@ -2821,7 +2826,8 @@ mod tests {
             // Arm each successor before releasing the next article. The
             // first grant alone would pass even without the refill guard.
             let end = donor.next;
-            for fetch in peer.pending.range_mut(..3) {
+            // The fourth release leaves exactly half the budget with the donor.
+            for fetch in peer.pending.range_mut(..4) {
                 while budget.waiters() == 0 {
                     budget.waiter_entered.notified().await;
                 }
