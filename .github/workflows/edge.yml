@@ -219,23 +219,14 @@ jobs:
           if PREVIOUS=$(git rev-parse -q --verify 'refs/tags/edge-announced^{commit}') \
               && git merge-base --is-ancestor "$LATEST" "$PREVIOUS" \
               && git merge-base --is-ancestor "$PREVIOUS" "$GITHUB_SHA"; then
-            FROM="$PREVIOUS" FROM_REF="${PREVIOUS:0:12}" SINCE="the last edge build"
+            FROM="$PREVIOUS" SINCE="the last edge build"
           else
-            FROM="$LATEST" FROM_REF="$LATEST" SINCE="$LATEST"
+            FROM="$LATEST" SINCE="$LATEST"
           fi
-          COMPARE="https://github.com/${GITHUB_REPOSITORY}/compare/${FROM_REF}...${GITHUB_SHA:0:12}"
-          CHANGES=$(bash .github/scripts/edge-changes.sh "$FROM" "$GITHUB_SHA")
-
-          HEADING=$(printf '🧪 **infinidysk edge build `%s`**\nA test build of the next release. Image: `%s:edge`, or pin `%s:%s`' \
-            "$LABEL" "$IMAGE" "$IMAGE" "$LABEL")
-          if [ -z "$CHANGES" ]; then
-            BODY=$(printf '%s\n\nNo user-facing changes since %s.\n\nAll changes: %s' "$HEADING" "$SINCE" "$COMPARE")
-          elif SUMMARY=$(printf '%s\n' "$CHANGES" | bash .github/scripts/summarize-release-notes.sh --type dev --version "$LABEL"); then
-            BODY=$(printf '%s\n\n%s\n\nAll changes since %s: %s' "$HEADING" "$SUMMARY" "$SINCE" "$COMPARE")
-          else
-            BODY=$(printf '%s\n\n**Changes since %s**\n%s\n\nAll changes: %s' "$HEADING" "$SINCE" "$CHANGES" "$COMPARE")
-          fi
-          printf '%s' "$BODY" | bash .github/scripts/post-discord-messages.sh
+          NOTES=$(bash .github/scripts/dev-build-notes.sh "$FROM" "$SINCE")
+          printf '%s\n%s\n\n%s' "🧪 **infinidysk edge build \`$LABEL\`**" \
+            "A test build of the next release. Image: \`$IMAGE:edge\`, or pin \`$IMAGE:$LABEL\`" \
+            "$NOTES" | bash .github/scripts/post-discord-messages.sh
       # Only after the post went out. If this step fails, the next post repeats this one's changes.
       - name: Record the announced commit
         env:

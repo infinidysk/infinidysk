@@ -133,6 +133,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      previous: ${{ steps.publish.outputs.previous }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -143,7 +145,8 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - run: |
+      - id: publish
+        run: |
           set -euo pipefail
           # Only `nightly`: a `sha-<12>` or version tag would make the server's update check treat this build as a release.
           mapfile -t refs < <(sed "s|^|$IMAGE@|" digest-*)
@@ -154,4 +157,35 @@ jobs:
             --annotation "index:org.opencontainers.image.revision=$GITHUB_SHA"
             --annotation "index:org.opencontainers.image.version=nightly"
           )
+          # Read the tag just before replacing it. Manual builds skip the scheduled check,
+          # and a retry of this job can reuse a check from before another nightly shipped.
+          previous=$(docker buildx imagetools inspect --raw "$IMAGE:nightly" 2>/dev/null \
+            | jq -r '.annotations["org.opencontainers.image.revision"] // empty' || true)
+          if [[ "$previous" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "previous=$previous" >> "$GITHUB_OUTPUT"
+          fi
           docker buildx imagetools create "${annotations[@]}" -t "$IMAGE:nightly" "${refs[@]}"
+
+  announce:
+    needs: [changed, image-manifest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+          fetch-depth: 0
+      - name: Post the nightly build to Discord dev-announcements
+        env:
+          DISCORD_ANNOUNCEMENTS_WEBHOOK_URL: ${{ secrets.DISCORD_DEVANNOUNCEMENTS_WEBHOOK_URL }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
+          LABEL: ${{ needs.changed.outputs.label }}
+          PREVIOUS: ${{ needs.image-manifest.outputs.previous }}
+        run: |
+          set -euo pipefail
+          : "${DISCORD_ANNOUNCEMENTS_WEBHOOK_URL:?DISCORD_DEVANNOUNCEMENTS_WEBHOOK_URL secret is not set}"
+          NOTES=$(bash .github/scripts/dev-build-notes.sh "$PREVIOUS" "the last nightly build")
+          printf '%s\n%s\n\n%s' "🌙 **infinidysk nightly build \`$LABEL\`**" \
+            "Image: \`$IMAGE:nightly\`" "$NOTES" | bash .github/scripts/post-discord-messages.sh
