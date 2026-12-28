@@ -162,6 +162,20 @@ impl SegmentReader {
         self
     }
 
+    pub(super) fn has_ready_lead(&mut self, index: usize) -> bool {
+        // At 12 MB/s three 716,800-byte successors cover a 134 ms fetch.
+        // Also require the head if we have yet to hand it to the caller.
+        let count = 3 + usize::from(self.head == index);
+        self.pending.len() >= count
+            && self.pending.iter_mut().take(count).all(|f| {
+                f.failed.is_none()
+                    && !f.waited
+                    && f.task
+                        .completed()
+                        .is_some_and(|r| r.as_ref().is_ok_and(|c| !c.fetched.2))
+            })
+    }
+
     fn candidate(&mut self, index: usize, now: Instant) -> Option<Candidate> {
         // The head advances on whole-body handoff, but stays put during partial reads.
         let first = (index + 1).checked_sub(self.head)?;
