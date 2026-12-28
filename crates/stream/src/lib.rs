@@ -249,6 +249,8 @@ pub struct Budget {
     bytes: usize,
     waiting: Arc<AtomicUsize>,
     account: Account,
+    #[cfg(test)]
+    waiter_entered: Arc<Notify>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -295,17 +297,20 @@ impl Account {
 }
 
 impl Budget {
-    fn above_share(&self) -> bool {
-        let Some(id) = self.account.reader else {
-            return false;
-        };
+    /// Advisory window while a different playback reader waits. Stop
+    /// extending outright if our completed leases already exceed it.
+    fn refill_limit(&self) -> Option<usize> {
+        let id = self.account.reader?;
         if self.waiters() == 0 {
-            return false;
+            return None;
         }
         let usage = self.account.usage();
-        usage.readers.get(&id).is_some_and(|share| {
-            usage.playback.waiting > share.waiting && share.bytes > self.bytes / usage.readers.len()
-        })
+        let own = usage.readers.get(&id)?;
+        if usage.playback.waiting <= own.waiting {
+            return None;
+        }
+        let share = (self.bytes - usage.other.bytes) / usage.readers.len();
+        Some(if own.bytes > share { 0 } else { share })
     }
 
     fn hold(&self, permit: OwnedSemaphorePermit, watch: Option<Arc<Watch>>) -> Held {
@@ -329,6 +334,8 @@ impl Budget {
             bytes,
             waiting: Arc::default(),
             account: Account::default(),
+            #[cfg(test)]
+            waiter_entered: Arc::default(),
         }
     }
 
@@ -425,6 +432,8 @@ impl Lease {
             budget.waiting.fetch_add(1, Ordering::Relaxed);
             budget.account.update(|s| s.waiting += 1);
             waiting = Some(Waiting(&budget));
+            #[cfg(test)]
+            budget.waiter_entered.notify_one();
             semaphore.acquire_many_owned(bytes).await.ok()
         };
         let permit = tokio::select! {
@@ -623,9 +632,8 @@ pub struct SegmentReader {
     /// The caller's range ends before the file does, so it is read whole: the window
     /// opens fully at once.
     bounded: bool,
-    /// A tail refill skipped for this (head, target). Small reads of the
-    /// same segment must not immediately schedule the skipped work.
-    deferred: Option<(usize, usize)>,
+    /// Don't retry a deferred target on every small read of the same segment.
+    deferred: Option<usize>,
     /// Fires once the newest scheduled fetch holds its budget.
     acquired: Option<oneshot::Receiver<()>>,
     pos: u64,
@@ -777,14 +785,13 @@ impl SegmentReader {
     /// Shares `budget` with other readers to bound decoded bytes held in memory.
     #[must_use]
     pub fn with_budget(mut self, mut budget: Budget) -> Self {
-        if !self.strict {
-            let id = {
-                let mut usage = budget.account.usage();
-                usage.next_reader += 1;
-                usage.next_reader
-            };
-            budget.account.reader = Some(id);
-        }
+        budget.account.reader = if self.strict {
+            None
+        } else {
+            let mut usage = budget.account.usage();
+            usage.next_reader += 1;
+            Some(usage.next_reader)
+        };
         self.budget = Some(budget);
         self
     }
@@ -806,6 +813,7 @@ impl SegmentReader {
     /// so archive wrappers whose inner layout includes trailing headers or other members
     /// keep open-ended progressive ramp and lazy cache behavior.
     pub fn set_end_bounded(&mut self, end: u64, bounded: bool) {
+        self.deferred = None;
         self.bounded = bounded;
         self.end = match end.min(self.layout.len()) {
             0 => 0,
@@ -983,6 +991,7 @@ impl SegmentReader {
             }
             self.drop_hedge();
             self.head += 1;
+            self.deferred = None;
         }
     }
 
@@ -1114,18 +1123,21 @@ impl SegmentReader {
         };
         // The segment being read is always fetched, even past the range end.
         let mut end = self.end.max(read_index + 1).min(self.layout.segments.len());
-        // A later reader can stay one fetch behind even under FIFO: every
-        // released article also puts a fresh tail back in the queue. Let a
-        // waiting peer build lead while we have several usable articles.
-        if self.next < end
-            && self.next > read_index
-            && self.next - self.head < ahead
-            && (self.deferred == Some((self.head, ahead))
-                || (self.budget.as_ref().is_some_and(Budget::above_share)
-                    && self.has_ready_lead(read_index)))
-        {
-            self.deferred = Some((self.head, ahead));
-            end = self.next;
+        // FIFO protects the first grant, but a fresh tail can take every
+        // later one. Count queued bytes towards the window too, so dipping
+        // below our share doesn't put the whole tail back in line.
+        if self.next < end && self.next > read_index && self.next - self.head < ahead {
+            if self.deferred == Some(ahead) {
+                end = self.next;
+            } else if let Some(limit) = self.budget.as_ref().and_then(Budget::refill_limit)
+                && self.has_ready_lead(read_index)
+            {
+                let stop = self.layout.start(read_index).saturating_add(limit as u64);
+                if stop < self.layout.start(end) {
+                    end = self.layout.locate(stop) + 1;
+                    self.deferred = Some(ahead);
+                }
+            }
         }
         while self.next < end && self.next - self.head < ahead {
             let (client, layout, cache, hole, index, strict) = (
@@ -1816,6 +1828,7 @@ impl SegmentReader {
             .pop_front()
             .expect("poll_head completed the queued head");
         self.head += 1;
+        self.deferred = None;
         if let Err(error) = &result
             && !self.strict
             && is_transient(error)
@@ -1980,7 +1993,7 @@ impl SegmentReader {
             && self.next < self.end
             && {
                 let target = self.ahead();
-                self.next - self.head < target && self.deferred != Some((self.head, target))
+                self.next - self.head < target && self.deferred != Some(target)
             }
         {
             self.schedule(index);
@@ -2802,28 +2815,29 @@ mod tests {
                 peer.read_exact(&mut buf).await.unwrap();
             }
             assert_eq!(buf[0], 2);
-            assert_eq!(budget.waiters(), 1);
             assert_eq!(donor.window, WindowState::Steady);
             assert_eq!(peer.window, WindowState::Steady);
 
-            // FIFO protects the first grant. Newly scheduled donor work
-            // must not take the next release away from the peer.
+            // Arm each successor before releasing the next article. The
+            // first grant alone would pass even without the refill guard.
             let end = donor.next;
-            assert!(peer.pending.len() >= 3);
-            for fetch in peer.pending.iter_mut().take(3) {
+            for fetch in peer.pending.range_mut(..3) {
+                while budget.waiters() == 0 {
+                    budget.waiter_entered.notified().await;
+                }
                 donor.read_exact(&mut buf).await.unwrap();
                 assert_eq!(buf[0], 1);
-                tokio::select! {
-                    () = ready(fetch, 2) => {}
-                    () = async {
-                        if let Some(extra) = donor.pending.get_mut(end - donor.head) {
-                            ready(extra, 1).await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    } => panic!("donor replenished before peer built lead"),
-                }
+                assert_eq!(donor.next, end);
+                ready(fetch, 2).await;
             }
+            drop((donor, peer));
+            let _drained = budget
+                .semaphore
+                .acquire_many(u32::try_from(budget.capacity()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!((budget.held(), budget.waiters()), (0, 0));
+            assert!(budget.account.usage().readers.is_empty());
         })
         .await
         .unwrap();
@@ -2850,13 +2864,18 @@ mod tests {
         peer.account.reader = Some(2);
 
         let first = lease(&donor, 60).acquire().await.unwrap();
+        let small = lease(&peer, 1).acquire().await.unwrap();
         for other in [&budget, &donor, &peer] {
             let mut cancelled = std::pin::pin!(lease(other, 80).acquire());
             assert!(cancelled.as_mut().now_or_never().is_none());
             // Neither analysis nor our own waiter can ask us to yield.
-            assert_eq!(donor.above_share(), other.account.reader == Some(2));
+            assert_eq!(
+                donor.refill_limit(),
+                (other.account.reader == Some(2)).then_some(0)
+            );
         }
-        assert!(!donor.above_share());
+        drop(small);
+        assert_eq!(donor.refill_limit(), None);
         assert_eq!(budget.waiters(), 0);
         assert_eq!(budget.available(), 40);
         let mut waiter = std::pin::pin!(lease(&peer, 80).acquire());

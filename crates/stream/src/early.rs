@@ -163,11 +163,19 @@ impl SegmentReader {
     }
 
     pub(super) fn has_ready_lead(&mut self, index: usize) -> bool {
-        // At 12 MB/s three 716,800-byte successors cover a 134 ms fetch.
-        // Also require the head if we have yet to hand it to the caller.
-        let count = 3 + usize::from(self.head == index);
-        self.pending.len() >= count
-            && self.pending.iter_mut().take(count).all(|f| {
+        // ponytail: Keep at least three whole successors and 2 MB, enough
+        // for a 134 ms fetch at 12 MB/s. Shorter windows keep normal refill.
+        // Measure other rates before adapting this margin.
+        let first = self.head.max(index + 1);
+        let last = self.layout.start(first).saturating_add(2_000_000 - 1);
+        if self.next < first + 3 || last >= self.layout.start(self.next) {
+            return false;
+        }
+        let through = (first + 2).max(self.layout.locate(last));
+        self.pending
+            .iter_mut()
+            .take(through + 1 - self.head)
+            .all(|f| {
                 f.failed.is_none()
                     && !f.waited
                     && f.task
