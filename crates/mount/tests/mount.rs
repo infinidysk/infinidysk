@@ -17,6 +17,7 @@ use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, T
 use infinidysk_stream::Budget;
 use infinidysk_testkit::{LoopbackServer, post};
 use infinidysk_vfs::{Tracing, Vfs};
+use nix::sys::statvfs::{FsFlags, statvfs};
 use tokio_util::sync::CancellationToken;
 
 const ARTICLE: usize = 4096;
@@ -122,7 +123,12 @@ async fn reads_the_tree_through_the_kernel() {
     file.size = Some(meta.size());
     file.meta_blob = Some(blob_id);
     let encoded = blob::encode_meta(&meta).unwrap();
-    db.insert(std::slice::from_ref(&tv), &[]).await.unwrap();
+    // Larger than a single kernel READDIRPLUS reply, even with 64 KiB pages.
+    let mut directories: Vec<_> = (0..512)
+        .map(|i| Item::child(&content, &format!("dir-{i:04}"), ItemKind::Directory).unwrap())
+        .collect();
+    directories.push(tv);
+    db.insert(&directories, &[]).await.unwrap();
     let history = HistoryEntry {
         id: JobId::new(),
         created_at: 1,
@@ -196,6 +202,22 @@ async fn reads_the_tree_through_the_kernel() {
             [".ids", "README", "completed-symlinks", "content", "nzbs"]
         );
         infinidysk_mount::answers(&mount).unwrap();
+        let stats = statvfs(&mount).unwrap();
+        assert!(
+            stats
+                .flags()
+                .contains(FsFlags::ST_NOSUID | FsFlags::ST_NODEV)
+        );
+        assert_eq!(stats.block_size(), 1 << 20);
+        assert_eq!(stats.fragment_size(), 1 << 20);
+
+        let mut listed: Vec<_> = std::fs::read_dir(mount.join("content"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        listed.sort();
+        assert!(listed.iter().eq(directories.iter().map(|dir| &dir.name)));
+
         let plain = mount.parent().unwrap().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         assert!(
