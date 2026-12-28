@@ -162,26 +162,42 @@ impl SegmentReader {
         self
     }
 
-    pub(super) fn has_ready_lead(&mut self, index: usize) -> bool {
-        // ponytail: At 12 MB/s the measured fetch times need three
-        // 716,800-byte articles or two 3.84 MB articles. Keep at least
-        // two and 2 MB. Recheck the margin before tuning for higher rates.
+    pub(super) fn has_ready_lead(&mut self, index: usize, held: usize) -> bool {
+        // Keep two successors scheduled and 2 MB of complete successors.
+        // One large article can cover that while the next is still fetching.
+        // Require half the charged bytes ready from the current position too.
+        // A fast reader with most of its window in flight needs the full tail.
         let first = self.head.max(index + 1);
-        let last = self.layout.start(first).saturating_add(2_000_000 - 1);
-        if self.next < first + 2 || last >= self.layout.start(self.next) {
+        let last = self
+            .layout
+            .start(first)
+            .saturating_add(2_000_000 - 1)
+            .max(self.pos.saturating_add((held as u64).saturating_sub(1) / 2));
+        if self.next < first + 2
+            || last >= self.layout.start(self.next)
+            || self
+                .current
+                .as_ref()
+                .is_some_and(|(current, _)| current.filler_epoch.is_some())
+        {
             return false;
         }
-        let through = (first + 1).max(self.layout.locate(last));
-        self.pending
-            .iter_mut()
-            .take(through + 1 - self.head)
-            .all(|f| {
-                f.failed.is_none()
-                    && !f.waited
-                    && f.task
-                        .completed()
-                        .is_some_and(|r| r.as_ref().is_ok_and(|c| !c.fetched.2))
-            })
+        // Avoid collecting a long prefix when its last fetch is still running.
+        let through = self.layout.locate(last) - self.head;
+        if self
+            .pending
+            .get(through)
+            .is_none_or(|f| !f.task.is_finished())
+        {
+            return false;
+        }
+        self.pending.iter_mut().take(through + 1).all(|f| {
+            f.failed.is_none()
+                && !f.waited
+                && f.task
+                    .completed()
+                    .is_some_and(|r| r.as_ref().is_ok_and(|c| !c.fetched.2))
+        })
     }
 
     fn candidate(&mut self, index: usize, now: Instant) -> Option<Candidate> {

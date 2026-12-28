@@ -305,9 +305,9 @@ impl Account {
 }
 
 impl Budget {
-    /// Advisory window while a different playback reader waits. Stop
-    /// extending outright if our completed leases already exceed it.
-    fn refill_limit(&self) -> Option<usize> {
+    /// Return the advisory window and our charged bytes while a different
+    /// playback reader waits. Stop extending if we already exceed our share.
+    fn refill_limit(&self) -> Option<(usize, usize)> {
         let id = self.account.reader?;
         if self.waiters() == 0 {
             return None;
@@ -318,7 +318,7 @@ impl Budget {
             return None;
         }
         let share = (self.bytes - usage.other.bytes) / usage.readers.len();
-        Some(if own.bytes > share { 0 } else { share })
+        Some((if own.bytes > share { 0 } else { share }, own.bytes))
     }
 
     fn hold(&self, permit: OwnedSemaphorePermit, watch: Option<Arc<Watch>>) -> Held {
@@ -369,7 +369,7 @@ impl Budget {
         self.bytes
     }
 
-    /// Readers waiting for bytes to free up.
+    /// Lease acquisitions waiting for bytes to free up.
     pub fn waiters(&self) -> usize {
         self.waiting.load(Ordering::Relaxed)
     }
@@ -1134,8 +1134,8 @@ impl SegmentReader {
         if self.next < end && self.next > read_index && self.next - self.head < ahead {
             if self.deferred == Some(ahead) {
                 end = self.next;
-            } else if let Some(limit) = self.budget.as_ref().and_then(Budget::refill_limit)
-                && self.has_ready_lead(read_index)
+            } else if let Some((limit, held)) = self.budget.as_ref().and_then(Budget::refill_limit)
+                && self.has_ready_lead(read_index, held)
             {
                 let stop = self.layout.start(read_index).saturating_add(limit as u64);
                 if stop < self.layout.start(end) {
@@ -2877,7 +2877,7 @@ mod tests {
             // Neither analysis nor our own waiter can ask us to yield.
             assert_eq!(
                 donor.refill_limit(),
-                (other.account.reader == Some(2)).then_some(0)
+                (other.account.reader == Some(2)).then_some((0, 60))
             );
         }
         drop(small);
