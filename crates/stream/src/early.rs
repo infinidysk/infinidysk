@@ -163,15 +163,15 @@ impl SegmentReader {
     }
 
     pub(super) fn has_ready_lead(&mut self, index: usize) -> bool {
-        // ponytail: Keep at least three whole successors and 2 MB, enough
-        // for a 134 ms fetch at 12 MB/s. Shorter windows keep normal refill.
-        // Measure other rates before adapting this margin.
+        // ponytail: At 12 MB/s the measured fetch times need three
+        // 716,800-byte articles or two 3.84 MB articles. Keep at least
+        // two and 2 MB. Recheck the margin before tuning for higher rates.
         let first = self.head.max(index + 1);
         let last = self.layout.start(first).saturating_add(2_000_000 - 1);
-        if self.next < first + 3 || last >= self.layout.start(self.next) {
+        if self.next < first + 2 || last >= self.layout.start(self.next) {
             return false;
         }
-        let through = (first + 2).max(self.layout.locate(last));
+        let through = (first + 1).max(self.layout.locate(last));
         self.pending
             .iter_mut()
             .take(through + 1 - self.head)
