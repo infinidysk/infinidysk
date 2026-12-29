@@ -9,7 +9,7 @@ use infinidysk_core::{
 };
 use infinidysk_nntp::{Articles, Expect};
 
-use super::articles::fetch;
+use super::articles;
 use super::{Chain, Error, Held, Job, Volume, failed, misplaced, missing};
 
 impl Volume {
@@ -220,30 +220,29 @@ impl Volume {
             && job.bodies().entries.get(&segment.id).is_some_and(|held| {
                 held.offset == at && held.len == u64::from(segment.size) && held.data().is_some()
             });
-        let (data, part) = if let Some(bytes) = fallback {
+        let (data, part, searched) = if let Some(bytes) = fallback {
             // The job may only have kept the requested edge. Search for a better
             // copy without losing that edge or bypassing inspection limits.
-            match fetch(job, &segment.id, expect).await {
-                Ok(Some(body)) if expect.is_none_or(|e| !e.conflicts(body.part)) => {
-                    (body.data, body.part)
-                }
-                Ok(_) => {
-                    job.checked(&segment.id, bounds, None);
+            match articles::read(job, &segment.id, expect, false).await {
+                Ok((Some(body), _)) if !bounds.conflicts(body.part) => (body.data, body.part, None),
+                Ok((_, searched)) => {
+                    if searched.is_some() {
+                        job.checked(&segment.id, bounds, None);
+                    }
                     return Ok(bytes);
                 }
                 Err(Error::Retry(_)) => return Ok(bytes),
                 Err(error) => return Err(error),
             }
         } else if job.inspected() && !cached && !segment.id.is_empty() {
-            let body = fetch(job, &segment.id, expect)
-                .await?
-                .ok_or_else(|| missing(&self.name))?;
-            (body.data, body.part)
+            let (body, searched) = articles::read(job, &segment.id, expect, false).await?;
+            let body = body.ok_or_else(|| missing(&self.name))?;
+            (body.data, body.part, searched)
         } else {
             let result = if segment.id.is_empty() {
                 job.read(segment, expect, proof)
                     .await
-                    .map(|data| (data, None))
+                    .map(|data| (data, None, None))
             } else {
                 job.article(&segment.id, expect).await
             };
@@ -292,7 +291,7 @@ impl Volume {
                 held => {
                     let cut = held.map_or(0..0, |(_, cut)| cut);
                     let mut held = Held::cut(at, data, cut.start, cut.end).with_part(part);
-                    held.searched = segment.number;
+                    held.searched = searched;
                     job.hold(segment.id.clone(), held);
                 }
             }

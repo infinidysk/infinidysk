@@ -1222,24 +1222,28 @@ impl Client {
         self.select_body(message_id, tag).await
     }
 
-    /// [`body_with`](Self::body_with) for a dry run: a provider's miss is not remembered,
-    /// so later requests still ask that provider. Misses remembered earlier are skipped
-    /// as usual.
-    pub async fn body_unremembered(
+    /// Import may hold a fallback across reads. Only remember a conflicting
+    /// number after every eligible provider answered. Inspections skip miss writes.
+    pub async fn import_body(
         &self,
         message_id: &str,
-        workload: Workload,
-        probe: Option<&Probe>,
+        probe: &Probe,
         expect: Option<Expect>,
-    ) -> Result<Body, Error> {
+        inspect: bool,
+    ) -> (Result<Body, Error>, Option<std::num::NonZeroU32>) {
         let tag = Tag {
-            workload,
-            probe: probe.cloned(),
+            workload: Workload::Queue,
+            probe: Some(probe.clone()),
             expect,
-            cache: CachePolicy::SkipMiss,
+            cache: if inspect {
+                CachePolicy::SkipMiss
+            } else {
+                CachePolicy::Normal
+            },
             ..Tag::UNTRACKED
         };
-        self.body_tagged(message_id, tag).await
+        let (body, exhausted) = self.select_with_repairs(message_id, tag).await;
+        (body, expect.filter(|_| exhausted).and_then(|e| e.number))
     }
 
     /// A playback body racing a slow fetch of the same article: waits for an idle
@@ -1368,6 +1372,10 @@ impl Client {
     }
 
     async fn body_tagged(&self, message_id: &str, tag: Tag) -> Result<Body, Error> {
+        self.select_with_repairs(message_id, tag).await.0
+    }
+
+    async fn select_with_repairs(&self, message_id: &str, tag: Tag) -> (Result<Body, Error>, bool) {
         // During import the layout is still a guess. A valid repair at
         // another range is placement evidence if no provider can match it.
         let requested = tag.expect.filter(|_| tag.workload != Workload::Queue);
@@ -1384,36 +1392,36 @@ impl Client {
                     providers: 0,
                     agree: true,
                 };
-                return self.provider_body_tagged(message_id, tag).await.map_err(
-                    |error| match error {
-                        Error::Placement(mut p) => {
-                            // The framer rejects a wrong offset before decoding.
-                            // In that case only the posted headers can be compared.
-                            if p.decoded.is_none() {
-                                local.decoded = None;
-                            }
-                            p.agree &= same_place(&p, &local);
-                            Error::Placement(p)
+                let (body, exhausted) = self.select_body(message_id, tag).await;
+                let result = body.map_err(|error| match error {
+                    Error::Placement(mut p) => {
+                        // The framer rejects a wrong offset before decoding.
+                        // In that case only the posted headers can be compared.
+                        if p.decoded.is_none() {
+                            local.decoded = None;
                         }
-                        Error::NotFound => Error::Placement(Box::new(local)),
-                        e if e.is_bad_copy() => Error::Placement(Box::new(local)),
-                        e => e,
-                    },
-                );
+                        p.agree &= same_place(&p, &local);
+                        Error::Placement(p)
+                    }
+                    Error::NotFound => Error::Placement(Box::new(local)),
+                    e if e.is_bad_copy() => Error::Placement(Box::new(local)),
+                    e => e,
+                });
+                return (result, exhausted);
             }
-            Ok(Some(body)) => return Ok(body),
+            Ok(Some(body)) => return (Ok(body), false),
             Ok(None) => None,
             Err(error) => Some(error),
         };
         // A damaged local repair must not hide a provider's copy. If none has one, playback
         // reports the damage; an import or a check needs the providers' own answer.
         let playback = tag.workload == Workload::Stream;
-        self.provider_body_tagged(message_id, tag)
-            .await
-            .map_err(|error| match local {
-                Some(Error::DamagedRepair(_)) if !playback => error,
-                other => other.unwrap_or(error),
-            })
+        let (body, exhausted) = self.select_body(message_id, tag).await;
+        let result = body.map_err(|error| match local {
+            Some(Error::DamagedRepair(_)) if !playback => error,
+            other => other.unwrap_or(error),
+        });
+        (result, exhausted)
     }
 
     async fn provider_body_tagged(&self, message_id: &str, tag: Tag) -> Result<Body, Error> {

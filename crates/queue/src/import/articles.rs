@@ -91,7 +91,7 @@ pub(super) async fn fetch(
     id: &str,
     expect: Option<Expect>,
 ) -> Result<Option<Body>, Error> {
-    read(job, id, expect, false).await
+    read(job, id, expect, false).await.map(|(body, _)| body)
 }
 
 /// Only offset verification skips caching these bodies, including alternate
@@ -103,6 +103,7 @@ pub(super) async fn position(
 ) -> Result<Option<Placed>, Error> {
     Ok(read(job, id, expect, job.verify_article_offsets)
         .await?
+        .0
         .map(|b| Placed {
             offset: b.offset,
             len: b.data.len() as u64,
@@ -112,26 +113,22 @@ pub(super) async fn position(
         }))
 }
 
-async fn read(
+pub(super) async fn read(
     job: &Job,
     id: &str,
     expect: Option<Expect>,
     scan: bool,
-) -> Result<Option<Body>, Error> {
+) -> Result<(Option<Body>, Option<std::num::NonZeroU32>), Error> {
     use infinidysk_nntp::Error as E;
     let (_slot, probe) = job.slot().await;
     // After the slot: only the requests in flight can pass the budget.
     job.charge()?;
     job.progress.request();
-    let body = if scan {
-        job.client.scan_body(id, &probe, expect).await
-    } else if job.inspected() {
-        job.client
-            .body_unremembered(id, Workload::Queue, Some(&probe), expect)
-            .await
+    let (body, searched) = if scan {
+        (job.client.scan_body(id, &probe, expect).await, None)
     } else {
         job.client
-            .body_with(id, Workload::Queue, Some(&probe), None, expect)
+            .import_body(id, &probe, expect, job.inspected())
             .await
     };
     job.progress.answer();
@@ -139,11 +136,11 @@ async fn read(
     match body {
         Ok(body) => {
             job.received(body.data.len())?;
-            Ok(Some(body))
+            Ok((Some(body), searched))
         }
         Err(E::NotFound) => {
             job.missed(id);
-            Ok(None)
+            Ok((None, searched))
         }
         Err(
             E::CrcMismatch { .. }
@@ -151,7 +148,7 @@ async fn read(
             | E::TooLarge
             | E::InvalidArgument(_)
             | E::Placement(_),
-        ) => Ok(None),
+        ) => Ok((None, searched)),
         Err(error) => Err(Error::Retry(error)),
     }
 }
@@ -173,7 +170,7 @@ pub(super) async fn prove_body(
         Err(error @ (E::RepairUnavailable | E::Repair(_))) => Some(Error::Retry(error)),
         _ => None,
     };
-    Ok((read(job, id, expect, scan).await?, hidden))
+    Ok((read(job, id, expect, scan).await?.0, hidden))
 }
 
 /// Whether any provider has the article; inconclusive answers are retried.

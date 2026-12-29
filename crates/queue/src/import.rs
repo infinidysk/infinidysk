@@ -347,7 +347,7 @@ impl First {
         id: String,
         mut body: Body,
         segments: usize,
-        number: Option<NonZeroU32>,
+        searched: Option<NonZeroU32>,
         headers: &Mutex<HashMap<[u8; 32], Bytes>>,
     ) -> Self {
         let len = body.data.len();
@@ -381,7 +381,7 @@ impl First {
             _ => Held::whole(body.offset, body.data),
         };
         let mut held = held.with_part(body.part);
-        held.searched = number;
+        held.searched = searched;
         job.hold(id, held);
         Self {
             format,
@@ -663,7 +663,7 @@ impl Job {
         &self,
         id: &str,
         expect: Option<Expect>,
-    ) -> Result<(Bytes, Option<u32>), infinidysk_nntp::Error> {
+    ) -> Result<(Bytes, Option<u32>, Option<NonZeroU32>), infinidysk_nntp::Error> {
         let cached = self
             .bodies()
             .entries
@@ -671,7 +671,7 @@ impl Job {
             .filter(|held| expect.is_none_or(|e| e.admits(held.offset, held.len)))
             .and_then(|held| {
                 Some((
-                    (held.data()?.clone(), held.part),
+                    (held.data()?.clone(), held.part, held.searched),
                     expect.is_some_and(|e| held.conflicts(e)),
                 ))
             });
@@ -697,31 +697,34 @@ impl Job {
                     repair => repair?,
                 };
                 if let Some(b) = repair.filter(|b| expect.is_none_or(|e| e.admits_body(b))) {
-                    return Ok((b.data, None));
+                    return Ok((b.data, None, None));
                 }
                 if !search {
                     return Ok(hit.clone());
                 }
             }
-            let result = if self.inspected() {
-                self.client
-                    .body_unremembered(id, Workload::Queue, Some(&probe), expect)
-                    .await
-            } else {
-                self.client
-                    .body_with(id, Workload::Queue, Some(&probe), None, expect)
-                    .await
-            };
-            if search && let Some(e) = expect {
-                match &result {
-                    Ok(b) => self.checked(id, e, (!e.conflicts(b.part)).then_some(b)),
-                    Err(infinidysk_nntp::Error::NotFound) => self.checked(id, e, None),
-                    Err(_) => {}
-                }
-            }
+            let (result, searched) = self
+                .client
+                .import_body(id, &probe, expect, self.inspected())
+                .await;
             match result {
-                Ok(b) if expect.is_none_or(|e| !e.conflicts(b.part)) => Ok((b.data, b.part)),
-                other => cached.map_or_else(|| other.map(|b| (b.data, b.part)), Ok),
+                Ok(b) if expect.is_none_or(|e| !e.conflicts(b.part)) => {
+                    if search && let Some(e) = expect {
+                        self.checked(id, e, Some(&b));
+                    }
+                    Ok((b.data, b.part, None))
+                }
+                other => {
+                    if let Some((data, part, _)) = cached {
+                        if searched.is_some()
+                            && let Some(e) = expect
+                        {
+                            self.checked(id, e, None);
+                        }
+                        return Ok((data, part, searched));
+                    }
+                    other.map(|b| (b.data, b.part, searched))
+                }
             }
         }
         .await;
@@ -793,7 +796,7 @@ impl Articles for Job {
     }
 
     fn body<'a>(&'a self, id: &'a str, expect: Option<Expect>) -> ArticleFuture<'a, Bytes> {
-        Box::pin(async move { self.article(id, expect).await.map(|(data, _)| data) })
+        Box::pin(async move { self.article(id, expect).await.map(|(data, _, _)| data) })
     }
 
     fn repair_source(&self) -> Option<(BlobId, i64)> {
@@ -919,8 +922,9 @@ async fn plan(
         let number = numbers[0];
         let (job, id, n) = (Arc::clone(job), f.segments[0].id.clone(), f.segments.len());
         async move {
-            let body = fetch(&job, &id, Some(Expect::at(0).with_number(number))).await?;
-            Ok::<_, Error>(body.map(|body| First::keep(&job, id, body, n, number, &headers)))
+            let (body, searched) =
+                articles::read(&job, &id, Some(Expect::at(0).with_number(number)), false).await?;
+            Ok::<_, Error>(body.map(|body| First::keep(&job, id, body, n, searched, &headers)))
         }
     }))
     .await
