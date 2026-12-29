@@ -55,7 +55,7 @@ const ATTR_TTL: Duration = Duration::from_secs(30);
 /// library symlink walk through `/.ids` revalidates only its final, database-backed name.
 const FIXED_TTL: Duration = Duration::from_hours(1);
 const ROOT: Inode = 1;
-/// `st_blksize`; stdio and copy tools size their reads from it.
+/// File and symlink `st_blksize` and the block size reported by `statfs`.
 const BLOCK_SIZE: u32 = 1 << 20;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// `/proc/<pid>/status` is a few KB; never read more.
@@ -1480,7 +1480,13 @@ impl Fs {
             uid: self.uid,
             gid: self.gid,
             rdev: 0,
-            blksize: BLOCK_SIZE,
+            // glibc sizes getdents64 from this hint. A smaller buffer saves work on
+            // small directories and still fits 512 short names in one READDIRPLUS reply.
+            blksize: if kind == FileType::Directory {
+                128 * 1024
+            } else {
+                BLOCK_SIZE
+            },
         }
     }
 }
@@ -2166,6 +2172,27 @@ mod tests {
         assert_eq!(attempts, 1);
         assert_eq!(calls, 1);
         assert_eq!(first_busy, 0);
+    }
+
+    #[tokio::test]
+    async fn only_directories_advertise_smaller_reads() {
+        use infinidysk_core::ItemKind;
+        use infinidysk_db::Item;
+
+        let fs = test_fs().await;
+        let Node::Item(parent) = fs.vfs.lookup("/content").await.unwrap().unwrap() else {
+            panic!("expected the content directory");
+        };
+        let item = Item::child(&parent, "file", ItemKind::NzbFile).unwrap();
+        let link = Node::Link {
+            item: item.clone(),
+            target: item.path.clone(),
+        };
+
+        assert_eq!(fs.attr(ROOT, &Node::Root).blksize, 128 * 1024);
+        assert_eq!(fs.attr(2, &Node::Item(parent)).blksize, 128 * 1024);
+        assert_eq!(fs.attr(3, &Node::Item(item)).blksize, 1 << 20);
+        assert_eq!(fs.attr(4, &link).blksize, 1 << 20);
     }
 
     #[tokio::test]
