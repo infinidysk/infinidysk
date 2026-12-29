@@ -1929,6 +1929,7 @@ async fn import_with_an_early_repost(sizes: &[usize]) {
     let ids: Vec<_> = f.segments.items.iter().map(|s| s.id.as_str()).collect();
     let posted: Vec<_> = c.iter().map(|a| a.message_id.as_str()).collect();
     assert_eq!(ids, posted);
+    assert!(f.segments.items.iter().all(|s| s.number.is_none()));
     let got: Vec<_> = f.segments.items.iter().map(|s| s.size as usize).collect();
     assert_eq!(got, sizes);
     assert_eq!(f.segments.size(), len as u64);

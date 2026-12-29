@@ -322,6 +322,11 @@ impl Held {
 /// A file's first article: where yEnc places it. The job keeps its bytes.
 #[derive(Clone)]
 struct First {
+    // Two files can select different headers under the same message ID.
+    // Keep the facts used for classification with the file that selected them.
+    format: Option<Format>,
+    hash_16k: Option<infinidysk_par2::Id>,
+    par2: Option<Bytes>,
     offset: u64,
     file_size: u64,
     total: Option<u32>,
@@ -347,6 +352,15 @@ impl First {
         let len = body.data.len();
         let digest =
             (job.verify_article_offsets && segments > 2).then(|| articles::digest(&body.data));
+        let format = infinidysk_archive::detect(&body.data);
+        // A short article identifies the posting only if it covers the whole file.
+        let hash_16k = (body.offset == 0
+            && (len >= HEAD
+                || len as u64 == body.file_size
+                || (body.file_size == 0 && segments == 1)))
+            .then(|| infinidysk_par2::hash_16k(&body.data));
+        let par2 =
+            (body.offset == 0 && body.data.starts_with(PAR2_MAGIC)).then(|| body.data.clone());
         let scan = scan(&body.data);
         let held = match &scan {
             Some(s) if s.later && segments > 1 => {
@@ -359,6 +373,9 @@ impl First {
         held.searched = number;
         job.hold(id, held);
         Self {
+            format,
+            hash_16k,
+            par2,
             offset: body.offset,
             file_size: body.file_size,
             total: body.total,
@@ -595,17 +612,6 @@ impl Job {
         }
     }
 
-    /// What the job keeps of the start of article `id`: at least [`HEAD`] bytes, or all.
-    fn head(&self, id: &str) -> Bytes {
-        self.bodies()
-            .entries
-            .get_mut(id)
-            .map_or_else(Bytes::new, |held| {
-                held.settle();
-                held.head.clone()
-            })
-    }
-
     /// The requested slice and whether its number still needs checking.
     fn held(&self, id: &str, expect: Expect, range: Range<u64>) -> Option<(Vec<u8>, bool)> {
         if id.is_empty()
@@ -831,11 +837,8 @@ fn job(
     })
 }
 
-fn classify(kind: Kind, head: &[u8], is_par2: bool) -> Kind {
-    let is_rar = matches!(
-        infinidysk_archive::detect(head),
-        Some(Format::Rar4 | Format::Rar5)
-    );
+fn classify(kind: Kind, format: Option<Format>, is_par2: bool) -> Kind {
+    let is_rar = matches!(format, Some(Format::Rar4 | Format::Rar5));
     match kind {
         Kind::Par2 => Kind::Par2,
         Kind::Rar { .. } if is_rar => kind,
@@ -851,15 +854,14 @@ fn classify(kind: Kind, head: &[u8], is_par2: bool) -> Kind {
 
 /// The kind of a file whose bytes passed its PAR2 proof.
 fn proved_kind(name: &str, head: &[u8]) -> Kind {
+    let format = infinidysk_archive::detect(head);
     match names::classify(name) {
         // A verified standalone 7z can have two opaque names.
-        Kind::Plain if infinidysk_archive::detect(head) == Some(Format::SevenZip) => {
-            Kind::SevenZip {
-                set: name.to_owned(),
-                volume: 0,
-            }
-        }
-        kind => classify(kind, head, false),
+        Kind::Plain if format == Some(Format::SevenZip) => Kind::SevenZip {
+            set: name.to_owned(),
+            volume: 0,
+        },
+        kind => classify(kind, format, false),
     }
 }
 
@@ -953,20 +955,10 @@ async fn plan(
         .zip(firsts.into_iter().zip(numbers))
         .enumerate()
         .map(|(i, (file, (first, numbers)))| {
-            let head = first.as_ref().map(|_| job.head(&file.segments[0].id));
-            let hash_16k = first.as_ref().zip(head.as_ref()).and_then(|(b, head)| {
-                if b.offset == 0
-                    && (b.len >= HEAD as u64
-                        || b.len == b.file_size
-                        // Below 16 KiB the hash covers the whole source, so a match
-                        // outweighs a higher posted part count.
-                        || (b.file_size == 0 && file.segments.len() == 1))
-                {
-                    Some(infinidysk_par2::hash_16k(head))
-                } else {
-                    par2.split_hashes.get(&i).copied()
-                }
-            });
+            let hash_16k = first
+                .as_ref()
+                .and_then(|b| b.hash_16k)
+                .or_else(|| par2.split_hashes.get(&i).copied());
             // Only the set that the repair names proves its file. Another set can describe a
             // file of the same name, length and start.
             let bound = repaired[i].map(|source| {
@@ -1039,9 +1031,9 @@ async fn plan(
                 .or_else(|| bound.flatten());
             let name =
                 matched.map_or_else(|| file.name().to_owned(), |(_, _, f, _)| f.name.clone());
-            let kind = match (names::classify(&name), first.as_ref(), head.as_deref()) {
-                (Kind::Par2, _, _) => Kind::Par2,
-                (kind, None, _) | (kind, _, None) => kind,
+            let kind = match (names::classify(&name), first.as_ref()) {
+                (Kind::Par2, _) => Kind::Par2,
+                (kind, None) => kind,
                 // Not matched by its prefix. The signature can be the damaged part, so
                 // the proof decides.
                 (kind @ Kind::Rar { .. }, ..)
@@ -1049,7 +1041,7 @@ async fn plan(
                 {
                     kind
                 }
-                (kind, Some(b), Some(head)) => {
+                (kind, Some(b)) => {
                     let protected = matched.is_some()
                         || (par2.parity[i]
                             && hash_16k.is_some_and(|hash| {
@@ -1061,7 +1053,7 @@ async fn plan(
                                 })
                             }));
                     let is_par2 = !protected && par2.parity[i];
-                    classify(kind, head, is_par2)
+                    classify(kind, b.format, is_par2)
                 }
             };
             Input {

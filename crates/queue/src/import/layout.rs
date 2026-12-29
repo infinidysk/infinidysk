@@ -467,12 +467,15 @@ fn volume(
     proof: Option<Par2Proof>,
 ) -> Volume {
     let end = sizes.iter().map(|&(_, size)| size).sum();
+    // Dropping a surplus repost can shift the numbering of the whole listing.
+    // Reordering alone preserves the association with every original entry.
+    let complete = sizes.iter().filter(|(index, _)| index.is_some()).count() == listing.ids.len();
     let segments: Vec<Segment> = sizes
         .into_iter()
         .map(|(index, size)| Segment {
             id: index.map_or_else(String::new, |i| listing.ids[i].clone()),
             size: u32::try_from(size).unwrap_or(u32::MAX),
-            number: index.and_then(|i| listing.numbers[i]),
+            number: index.filter(|_| complete).and_then(|i| listing.numbers[i]),
             fallbacks: Vec::new(),
         })
         .collect();

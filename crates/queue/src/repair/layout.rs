@@ -238,6 +238,12 @@ impl Slots {
                 slots.parts[index].number = source;
             }
         }
+        // As during import, a discarded repost makes the numbering unreliable.
+        if !extra.is_empty() {
+            for slot in &mut slots.parts {
+                slot.number = None;
+            }
+        }
         for (_, id, _) in extra {
             budget.refund(id.len());
         }

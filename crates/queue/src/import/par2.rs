@@ -7,8 +7,8 @@ use infinidysk_core::Par2Proof;
 
 use super::articles::fetch;
 use super::{
-    Error, First, HEAD, Held, Job, PAR2_MAGIC, PAR2_MAX_ARTICLES, PAR2_MAX_BYTES,
-    PAR2_TOTAL_ARTICLES, PAR2_TOTAL_BYTES,
+    Error, First, HEAD, Job, PAR2_MAGIC, PAR2_MAX_ARTICLES, PAR2_MAX_BYTES, PAR2_TOTAL_ARTICLES,
+    PAR2_TOTAL_BYTES,
 };
 use crate::names::{self, Kind};
 use crate::nzb::Nzb;
@@ -37,17 +37,9 @@ pub(super) async fn read_par2(
     firsts: &[Option<First>],
     repaired: &HashSet<(infinidysk_par2::Id, infinidysk_par2::Id)>,
 ) -> Result<Par2, Error> {
-    // PAR2 bodies are held whole.
     let par2 = |i: usize| {
-        let first = firsts[i].as_ref().filter(|b| b.offset == 0)?;
-        let data = job
-            .bodies()
-            .entries
-            .get(&nzb.files[i].segments[0].id)
-            .and_then(Held::data)
-            .filter(|data| data.starts_with(PAR2_MAGIC))
-            .cloned()?;
-        Some((data, first.file_size))
+        let first = firsts[i].as_ref()?;
+        Some((first.par2.clone()?, first.file_size))
     };
     let mut candidates: Vec<usize> = (0..firsts.len()).filter(|&i| par2(i).is_some()).collect();
     candidates.sort_by_key(|&i| {
