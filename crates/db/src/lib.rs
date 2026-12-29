@@ -1212,6 +1212,54 @@ fn repair_action(v: i16) -> Result<Repair, Error> {
 /// `accounts.kind` of the single admin login.
 const ADMIN: i16 = 0;
 
+/// Replaces the password hash of the existing admin, returning false if there is none.
+/// The caller holds the config lock. Open the installed database without creating a
+/// file, running migrations or doing any of the backfills in `Db::connect`.
+pub async fn reset_admin_password(url: &str, password_hash: &str) -> Result<bool, Error> {
+    use sqlx::{ConnectOptions as _, Connection as _};
+
+    const UPDATE: &str = "UPDATE accounts SET password_hash = $2 WHERE kind = $1";
+
+    check_postgres_url(url)?;
+    let rows = if url.starts_with("sqlite:") {
+        let mut conn = SqliteConnectOptions::from_str(url)
+            .map_err(Error::Sqlx)?
+            .create_if_missing(false)
+            .busy_timeout(BUSY_TIMEOUT)
+            .connect()
+            .await?;
+        let result = sqlx::query(UPDATE)
+            .bind(ADMIN)
+            .bind(password_hash)
+            .execute(&mut conn)
+            .await;
+        // Wait for the SQLite worker even on error. Keep the result of the update.
+        let _ = conn.close().await;
+        result?.rows_affected()
+    } else if url.starts_with("postgres:") || url.starts_with("postgresql:") {
+        let mut conn = PgConnectOptions::from_str(url)
+            .map_err(|_| Error::PostgresConnect(ConnectFailure::InvalidUrl))?
+            .connect()
+            .await
+            .map_err(|e| Error::postgres_connect(&e))?;
+        let mut tx = conn.begin().await?;
+        // Limit lock waits without changing the startup options sent to a pooler.
+        sqlx::query("SET LOCAL lock_timeout = '10s'")
+            .execute(&mut *tx)
+            .await?;
+        let result = sqlx::query(UPDATE)
+            .bind(ADMIN)
+            .bind(password_hash)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        result.rows_affected()
+    } else {
+        return Err(Error::UnsupportedUrl);
+    };
+    Ok(rows == 1)
+}
+
 /// PostgreSQL READ COMMITTED can pass the `EXISTS` guard while a concurrent delete of the
 /// item commits; the FK check then fails, which means the item is gone.
 fn probe_item_gone(e: &sqlx::Error) -> bool {

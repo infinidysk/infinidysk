@@ -2301,6 +2301,57 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn reset_password_does_not_create_a_database_or_admin() {
+        let dir = Dir::new();
+        let url = sqlite_url(&dir.0);
+        let missing = format!("{url}?mode=rwc");
+        assert!(
+            infinidysk_db::reset_admin_password(&missing, "placeholder-hash")
+                .await
+                .is_err()
+        );
+        assert!(!dir.0.join(DEFAULT_SQLITE).try_exists().expect("stat"));
+
+        sqlite(&dir.0).await.close().await;
+        assert!(
+            !infinidysk_db::reset_admin_password(&url, "placeholder-hash")
+                .await
+                .expect("empty install")
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_password_updates_the_existing_postgres_admin() {
+        let Some(pg) = Pg::create().await else {
+            return;
+        };
+        assert!(
+            infinidysk_db::reset_admin_password(&pg.url, "placeholder-hash")
+                .await
+                .is_err()
+        );
+        let db = Db::connect(&pg.url).await.expect("create schema");
+        assert!(
+            db.create_admin("Admin", "placeholder-old-hash")
+                .await
+                .expect("create admin")
+        );
+        db.close().await;
+
+        assert!(
+            infinidysk_db::reset_admin_password(&pg.url, "placeholder-new-hash")
+                .await
+                .expect("reset")
+        );
+        let db = Db::connect(&pg.url).await.expect("reopen");
+        let (username, stored) = db.admin().await.expect("query").expect("existing admin");
+        assert_eq!(username, "Admin");
+        assert!(stored == "placeholder-new-hash");
+        db.close().await;
+        pg.drop().await;
+    }
+
     /// Captures, copies and verifies `db` into `pg`, as the worker's Copying step does.
     async fn copy_to(db: &Db, pg: &Pg) {
         db.start_capture().await.expect("capture");

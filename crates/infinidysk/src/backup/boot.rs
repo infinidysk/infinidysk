@@ -111,7 +111,7 @@ impl Paths {
     }
 
     /// The live file of `boot`, or where it would be on PostgreSQL.
-    fn of(boot: &Boot) -> (Self, bool) {
+    pub(crate) fn of(boot: &Boot) -> (Self, bool) {
         sqlite_path(&boot.database_url).map_or_else(
             || {
                 let live = boot.config_dir.join("infinidysk.sqlite");
