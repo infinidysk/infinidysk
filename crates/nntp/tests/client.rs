@@ -883,17 +883,31 @@ async fn a_body_ended_by_the_terminator_in_one_read_streams_its_last_bytes() {
     let data = b"abcdefgh";
     let head = [REPLY, b"=ybegin line=128 size=8 name=x\r\n"].concat();
     let port = raw_body_server(vec![trailerless(&head, data)]).await;
-    let client = Client::new([provider(port, 0, None, &Downloads::new(16))]);
+    let backup = LoopbackServer::start([]).await.unwrap();
+    let downloads = Downloads::new(16);
+    let client = Client::new([
+        provider(port, 0, None, &downloads),
+        provider(backup.addr().port(), 1, None, &downloads),
+    ]);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let progress = Progress {
         tx,
         wanted: Arc::new(AtomicBool::new(true)),
     };
+    let expect = Expect::exact(0, 8).with_number(std::num::NonZeroU32::new(3));
     let body = client
-        .body_with("a@test", Workload::Stream, None, Some(&progress), None)
+        .body_with(
+            "a@test",
+            Workload::Stream,
+            None,
+            Some(&progress),
+            Some(expect),
+        )
         .await
         .unwrap();
     assert_eq!(&*body.data, data);
+    assert_eq!(body.part, None);
+    assert_eq!(backup.body_commands(), 0);
     let mut last = None;
     while let Ok(streamed) = rx.try_recv() {
         last = Some(streamed);

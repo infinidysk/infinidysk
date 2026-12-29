@@ -621,17 +621,21 @@ async fn readers_sharing_a_fetch_keep_their_own_part_numbers() {
         let (arrived, release) = first.hold_article(&id(0));
         let a = numbered(leader, true);
         let b = numbered(follower, true);
-        let (a, b) = tokio::join!(read_cached(&client, &a, &cache), async {
-            arrived.await.unwrap();
-            let read = read_cached(&client, &b, &cache);
-            tokio::pin!(read);
-            tokio::select! {
-                biased;
-                _ = &mut read => panic!("leader is still held"),
-                () = std::future::ready(()) => release.send(()).unwrap(),
-            }
-            read.await
-        });
+        let (a, b) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(read_cached(&client, &a, &cache), async {
+                arrived.await.unwrap();
+                let read = read_cached(&client, &b, &cache);
+                tokio::pin!(read);
+                tokio::select! {
+                    biased;
+                    _ = &mut read => panic!("leader is still held"),
+                    () = std::future::ready(()) => release.send(()).unwrap(),
+                }
+                read.await
+            })
+        })
+        .await
+        .unwrap();
         assert_eq!(a, [u8::try_from(leader).unwrap(); SIZE]);
         assert_eq!(b, [u8::try_from(follower).unwrap(); SIZE]);
         assert_eq!((first.body_commands(), backup.body_commands()), requests);
