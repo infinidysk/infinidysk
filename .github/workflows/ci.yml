@@ -182,6 +182,62 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
       - run: cargo test --workspace --locked
 
+  test-fuse:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare the Linux FUSE mount
+        run: |
+          set -euo pipefail
+          uname -r
+          sudo -n apt-get update
+          sudo -n apt-get install -y --no-install-recommends fuse3
+          command -v fusermount3
+          if [[ ! -c /dev/fuse ]]; then
+            echo "::error::The Linux runner has no /dev/fuse character device"
+            exit 1
+          fi
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-debug
+          env-vars: CARGO_PROFILE_DEV_DEBUG
+          save-if: false
+      - name: Run the ignored mount tests as root
+        env:
+          # Only the test binaries need root. Cargo builds as the runner user.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -n --
+        run: |
+          set -euo pipefail
+          tests=(
+            stale::tests::a_stalled_probe_cannot_lock_out_recovery_after_manual_detach
+            stale::tests::cleanup_leaves_an_unrelated_mount_attached
+            reads_the_tree_through_the_kernel
+            the_smallest_background_limit_reaches_the_kernel
+            busy_unmount_retries_until_open_file_closes
+            restart_waits_for_a_live_mount_then_clears_it_with_a_directory_still_open
+            buffered_fuse_reads_never_cache_a_failed_copy_before_crc
+            killing_a_blocked_reader_cancels_only_its_own_request
+            committed_repairs_replace_cached_pages_for_both_open_aliases
+            a_library_check_does_not_freeze_the_mount_it_checks
+          )
+          args=(--ignored --exact --test-threads=1 --color never "${tests[@]}")
+          log="$RUNNER_TEMP/fuse.log"
+          cargo test --locked -p infinidysk-mount --lib --test mount -- "${args[@]}" | tee "$log"
+          cargo test --locked -p infinidysk --test repair_mount --test library -- "${args[@]}" | tee -a "$log"
+          # A filter that matches nothing can still exit successfully.
+          for name in "${tests[@]}"; do
+            if ! grep -Fxq "test $name ... ok" "$log"; then
+              echo "::error::No passing result for $name"
+              exit 1
+            fi
+          done
+
   # Provider outages and reader playback on turmoil's simulated network
   # (crates/nntp/tests/sim.rs, crates/stream/tests/sim.rs). The simulation cfg swaps the
   # socket and the clocks, so it has its own cache, which sim.yml shares.
@@ -560,7 +616,7 @@ jobs:
   ci-gate:
     name: CI gate
     if: always()
-    needs: [changes, fmt, clippy, tokio-console, test-linux, test-linux-arm64, macos-check, test-macos, loom, deny, ui, e2e, helm, scripts, release-check, docker, fuzz-build]
+    needs: [changes, fmt, clippy, tokio-console, test-linux, test-fuse, test-linux-arm64, macos-check, test-macos, loom, deny, ui, e2e, helm, scripts, release-check, docker, fuzz-build]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
