@@ -855,27 +855,48 @@ async fn fit_positions(
     let probe = |i: usize, offset, len| {
         let len = u32::try_from(len).expect("MAX_DECODED_LEN fits in u32");
         let expected = Expect::exact(offset, len);
+        // A later attempt can need the original copy again.
+        let original = bodies[i].filter(|b| expected.admits(b.offset, b.len));
         let (job, id) = (Arc::clone(job), ids[i].clone());
-        async move { (i, position(&job, &id, Some(expected), true).await) }
-    };
-    let ranges = bodies.iter().enumerate().filter_map(|(i, body)| {
-        let body = body.as_ref()?;
-        let len = span(body.offset)?;
-        (i != first.index && body.len != len).then(|| probe(i, body.offset, len))
-    });
-    let mut fitted = bodies.clone();
-    let mut replaced = false;
-    for (i, copy) in join_all(ranges).await {
-        if let Some(copy) = copy? {
-            fitted[i] = Some(copy);
-            replaced = true;
+        async move {
+            let copy = match original {
+                Some(body) => Ok(Some(body)),
+                None => position(&job, &id, Some(expected), true).await,
+            };
+            (i, copy)
         }
-    }
-    if replaced {
-        // Keep the complete ranges while looking for other missing parts.
-        match place(job, name, ids, &fitted, &complete, Copies::Scan).await {
-            Err(Error::Missing(_)) => {}
-            result => return result,
+    };
+    // A misplaced interior entry can suggest a boundary inside the
+    // last part. Also try the known end for every copy of that range,
+    // including a copy listed before the header.
+    let mut fitted = bodies.clone();
+    for to_end in [false, true] {
+        let ranges = fitted.iter().enumerate().filter_map(|(i, body)| {
+            let body = body.as_ref()?;
+            let len = if to_end {
+                let rest = file_size.checked_sub(body.offset)?;
+                if rest > first.len || rest <= span(body.offset)? {
+                    return None;
+                }
+                rest
+            } else {
+                span(body.offset)?
+            };
+            (i != first.index && body.len != len).then(|| probe(i, body.offset, len))
+        });
+        let mut replaced = false;
+        for (i, copy) in join_all(ranges).await {
+            if let Some(copy) = copy? {
+                fitted[i] = Some(copy);
+                replaced = true;
+            }
+        }
+        if replaced {
+            // Keep the complete ranges while looking for other missing parts.
+            match place(job, name, ids, &fitted, &complete, Copies::Scan).await {
+                Err(Error::Missing(_)) => {}
+                result => return result,
+            }
         }
     }
 

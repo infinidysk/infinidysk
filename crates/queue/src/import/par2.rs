@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use infinidysk_core::Par2Proof;
+use infinidysk_nntp::Body;
 
 use super::articles::fetch;
 use super::{
@@ -97,7 +98,7 @@ pub(super) async fn read_par2(
             .iter()
             .chain(&posting[start + 1..])
             .take(PAR2_MAX_ARTICLES.saturating_sub(start + 1));
-        let mut pending = HashMap::new();
+        let mut pending: HashMap<u64, Body> = HashMap::new();
         let mut admitted = data.len();
         loop {
             let described = || {
@@ -138,8 +139,14 @@ pub(super) async fn read_par2(
                 }
                 admitted += body.data.len();
                 if start != 0 && body.offset != at {
-                    if body.offset > at {
-                        pending.entry(body.offset).or_insert(body);
+                    // Prefer the posting's width when two copies are
+                    // waiting at the same offset. Keep the first on ties.
+                    if body.offset > at
+                        && pending.get(&body.offset).is_none_or(|saved| {
+                            saved.data.len() != data.len() && body.data.len() == data.len()
+                        })
+                    {
+                        pending.insert(body.offset, body);
                     }
                     continue;
                 }

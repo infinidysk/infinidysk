@@ -2827,6 +2827,33 @@ async fn check_displaced_backup(data: &[u8], listed: Vec<Article>, backup: Vec<A
 }
 
 #[tokio::test]
+async fn a_misplaced_interior_start_cannot_shorten_the_tail_backup() {
+    let data = noisy_mkv(1025, 5000);
+    for (end, short_first) in [(5000, false), (4750, false), (5000, true)] {
+        let data = &data[..end];
+        let mut backup = post("d", "Clip.mkv", data, 1000);
+        let mut listed = backup.clone();
+        // This apparent boundary disappears when the backup supplies part 2.
+        repost_range(&mut listed, data, 1, 4500..end);
+        repost_range(&mut listed, data, 4, 4000..4500);
+        let mut extra = backup[4].clone();
+        "extra@test".clone_into(&mut extra.message_id);
+        if short_first {
+            // The other ID also has a copy that fits the false boundary.
+            // Keep its original full copy available for the second pass.
+            let mut short = listed[4].clone();
+            short.message_id.clone_from(&extra.message_id);
+            backup.push(short);
+        }
+        listed.insert(0, extra);
+        if short_first {
+            listed.swap(0, 5);
+        }
+        check_displaced_backup(data, listed, backup).await;
+    }
+}
+
+#[tokio::test]
 async fn a_short_final_copy_uses_the_exact_remaining_range_from_a_backup() {
     use tokio::io::AsyncReadExt as _;
 
@@ -5929,6 +5956,54 @@ async fn a_displaced_par2_header_keeps_earlier_entries_in_decoded_order() {
         assert_eq!(proof.slice_size, 4096);
         assert_eq!(proof.slice_md5.len(), indexed.len().div_ceil(4096));
         assert_eq!(server.body_counts()[&parts[0].message_id], 1);
+    }
+}
+
+#[tokio::test]
+async fn a_displaced_par2_index_prefers_the_pending_copy_that_fits() {
+    let indexed = set_fixture_a_bin();
+    let source = post("a", "0123abcdef", &indexed, 20_000);
+    let index = fixture("par2/tests/fixtures/set.par2");
+    let expected = infinidysk_par2::read(&index).set_id.unwrap();
+    // Both copies at 200 arrive before the missing 100..200. On a tie
+    // the first must win, including when neither matches the header width.
+    for (good, bad, bad_first) in [
+        (100, 20, true),
+        (100, 20, false),
+        (100, 100, false),
+        (75, 80, false),
+    ] {
+        let next = 200 + good;
+        let len = index.len();
+        let mut listed = [
+            placed("good@test", 3, 4, len, 200, &index[200..next]),
+            placed("head@test", 1, 4, len, 0, &index[..100]),
+            placed("bad@test", 3, 4, len, 200, &vec![0; bad]),
+            placed("gap@test", 2, 4, len, 100, &index[100..200]),
+            placed("tail@test", 4, 4, len, next, &index[next..]),
+        ];
+        if bad_first {
+            listed.swap(0, 2);
+        }
+        let xml = nzb(&[
+            ("0123abcdef", &source, indexed.len(), 20_000),
+            ("set.par2", &listed, len, 100),
+        ]);
+        let (server, queue) = setup([source.clone(), listed.to_vec()].concat()).await;
+        let history = run(&queue, queue.db(), &xml).await;
+        assert_eq!(
+            history.status,
+            JobStatus::Completed,
+            "{:?}",
+            history.fail_message
+        );
+        let Some(FileMeta::Nzb(file)) = meta(queue.db(), "/content/tv/job/a.bin").await else {
+            panic!("lost PAR2 name for {good}, {bad}, {bad_first}");
+        };
+        let proof = file.proof.unwrap();
+        assert_eq!(proof.set_id, Some(expected));
+        assert_eq!(proof.slice_md5.len(), indexed.len().div_ceil(4096));
+        assert_eq!(server.body_counts()["head@test"], 1);
     }
 }
 
