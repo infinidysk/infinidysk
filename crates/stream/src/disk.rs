@@ -648,15 +648,19 @@ fn now() -> u64 {
 fn encode(message_id: &str, posted: Posted, data: &[u8]) -> Option<Vec<u8>> {
     let id_len = u16::try_from(message_id.len()).ok()?;
     let data_len = u32::try_from(data.len()).ok()?;
-    let mut file = Vec::with_capacity(HEADER + message_id.len() + data.len());
+    // A v2 copy promoted from memory still has no observed part header.
+    let version = if posted.part.is_some() { VERSION } else { 2 };
+    let mut file = Vec::with_capacity(posted.header_len() + message_id.len() + data.len());
     file.extend_from_slice(MAGIC);
-    file.extend_from_slice(&VERSION.to_le_bytes());
+    file.extend_from_slice(&version.to_le_bytes());
     file.extend_from_slice(&id_len.to_le_bytes());
     file.extend_from_slice(&data_len.to_le_bytes());
     file.extend_from_slice(&[0; 4]);
     file.extend_from_slice(&posted.offset.to_le_bytes());
     file.extend_from_slice(&posted.announced.to_le_bytes());
-    file.extend_from_slice(&posted.part?.to_le_bytes());
+    if let Some(part) = posted.part {
+        file.extend_from_slice(&part.to_le_bytes());
+    }
     file.extend_from_slice(message_id.as_bytes());
     file.extend_from_slice(data);
     let crc = checksum(&file);
@@ -862,9 +866,10 @@ impl Disk {
         if self.restoring.load(Ordering::Acquire) {
             return Err(PinError::Indexing);
         }
-        let bytes = (HEADER + write.message_id.len() + write.data.len()) as u64;
+        let bytes = (write.posted.header_len() + write.message_id.len() + write.data.len()) as u64;
+        let mut extra = 0;
         let (held, committed, ordinary) = {
-            let mut index = self.lock();
+            let index = self.lock();
             if let Some(p) = index.pins.get(&key) {
                 let required = p.required();
                 if !pin {
@@ -889,17 +894,16 @@ impl Disk {
                 if !write.posted.preferred(Some(required)) && write.pin_expect != Some(required) {
                     return Err(PinError::Placement(required));
                 }
-                // Charge an inexact tail before the writer allocates its file.
+                // The changes lock excludes other reservations until insert
+                // charges the extra bytes. A failed upgrade costs nothing.
                 if bytes > p.bytes {
-                    let extra = bytes - p.bytes;
+                    extra = bytes - p.bytes;
                     index.check_room(
                         self.max_bytes.load(Ordering::Relaxed),
                         free_space(&self.dir).ok_or(PinError::Unavailable)?,
                         extra,
                         extra,
                     )?;
-                    index.committed += extra;
-                    index.pins.get_mut(&key).ok_or(PinError::Conflict)?.bytes = bytes;
                 }
             } else if pin {
                 return Err(PinError::Conflict);
@@ -920,9 +924,8 @@ impl Disk {
             }
             // Count the incoming file, so a cache exactly at its limit
             // makes room instead of failing the free-space check below. A
-            // pin article is already in `committed`. `capacity` lowers
-            // `remaining` when the volume is short, so a pin still trims.
-            let incoming = if pin { 0 } else { bytes };
+            // pin only needs room beyond its existing reservation.
+            let incoming = if pin { extra } else { bytes };
             if ordinary.saturating_add(incoming) > remaining {
                 self.trim(incoming).await;
             }
@@ -1003,7 +1006,8 @@ mod tests {
         file.drain(V2_HEADER..HEADER);
         let crc = checksum(&file);
         file[12..16].copy_from_slice(&crc.to_le_bytes());
-        let (data, legacy) = decode(file, "a@b").unwrap();
+        let (data, legacy) = decode(file.clone(), "a@b").unwrap();
+        assert_eq!(encode("a@b", legacy, &data).unwrap(), file);
         let plain = infinidysk_nntp::Expect::exact(7, 4);
         let numbered = plain.with_number(std::num::NonZeroU32::new(3));
         assert_eq!(data, "body");

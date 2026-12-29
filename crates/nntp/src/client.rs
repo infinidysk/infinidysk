@@ -1124,8 +1124,8 @@ impl Client {
 
     /// [`provider_body_with`](Self::provider_body_with) charging every transfer, retries
     /// and other providers included, to `run` when given. Once `run` cannot cover another
-    /// transfer the request ends with [`Error::BudgetSpent`]: no further provider is
-    /// tried, and no miss or provider failure is recorded for it.
+    /// transfer, stop with a usable copy already received or [`Error::BudgetSpent`].
+    /// No miss or provider failure is recorded for the skipped transfer.
     pub async fn provider_body_within(
         &self,
         message_id: &str,
@@ -1516,9 +1516,13 @@ impl Client {
         // snapshots up to MAX_RETIRE_MOVES times while providers keep changing.
         let mut providers = self.snapshot();
         let mut moves = 0;
+        let mut fallback = None;
         loop {
-            let outcome = self.cascade(&providers, command, message_id, &base).await;
-            if matches!(outcome.result, Ok(_) | Err(Error::BudgetSpent)) {
+            let outcome = self
+                .cascade(&providers, command, message_id, &base, fallback.take())
+                .await;
+            let conflict = matches!(&outcome.result, Ok(Some(b)) if base.expect.is_some_and(|e| e.conflicts(b.part)));
+            if !conflict && matches!(outcome.result, Ok(_) | Err(Error::BudgetSpent)) {
                 return outcome.result.map(|body| (body, outcome.exhausted_part));
             }
             let retired = outcome.retired
@@ -1528,6 +1532,8 @@ impl Client {
             if retired && moves < MAX_RETIRE_MOVES {
                 let next = self.snapshot();
                 if !Arc::ptr_eq(&providers, &next) {
+                    // Keep the first playable copy while asking the replacement pools.
+                    fallback = outcome.result.ok().flatten();
                     providers = next;
                     moves += 1;
                     continue;
@@ -1553,7 +1559,7 @@ impl Client {
             {
                 stats.failed(base.workload);
             }
-            return result.map(|body| (body, None));
+            return result.map(|body| (body, outcome.exhausted_part.filter(|_| !retired)));
         }
     }
 
@@ -1567,11 +1573,12 @@ impl Client {
         command: Command,
         message_id: &str,
         base: &Tag,
+        fallback: Option<Body>,
     ) -> CascadeOutcome {
         let workload = base.workload;
         if providers.is_empty() {
             return CascadeOutcome {
-                result: Err(Error::Unavailable),
+                result: fallback.map(Some).ok_or(Error::Unavailable),
                 exhausted_part: None,
                 failed_stats: None,
                 retired: false,
@@ -1601,7 +1608,10 @@ impl Client {
         let mut order: Vec<_> = providers.iter().collect();
         order.sort_by_cached_key(|entry| entry.preference(&query));
 
-        let mut state = CascadeState::default();
+        let mut state = CascadeState {
+            fallback,
+            ..CascadeState::default()
+        };
         // When every circuit is open, try them anyway: the fault is likely ours.
         'pass: for force in [false, true] {
             let mut attempted = false;
@@ -1685,16 +1695,13 @@ impl Client {
             }
         }
         // A part number is a preference. Only fully decoded copies that passed the
-        // caller's byte bounds get here. A hedge must never settle for a conflict.
+        // caller's byte bounds get here. The reader defers a hedge's conflict
+        // until the primary fails.
         if let Some(body) = state.fallback {
             let complete = !(retired || state.skipped || state.failed || state.quota_skipped);
             return CascadeOutcome {
                 exhausted_part: body.part.filter(|_| complete),
-                result: if is_hedge {
-                    Err(Error::Unavailable)
-                } else {
-                    Ok(Some(body))
-                },
+                result: Ok(Some(body)),
                 failed_stats: None,
                 retired,
             };
@@ -1875,7 +1882,7 @@ impl Client {
             | Guarded::Finished {
                 result: Err(Failure::Request(Error::BudgetSpent)),
                 ..
-            } => return EntryStep::Done(Err(Error::BudgetSpent)),
+            } => return EntryStep::Done(state.fallback.take().map(Some).ok_or(Error::BudgetSpent)),
             Guarded::Unattempted(failure) => {
                 return match failure {
                     Failure::Request(Error::Closed) if entry.provider.pool.is_closing() => {
@@ -1929,7 +1936,9 @@ impl Client {
                 {
                     // This backbone answered successfully. Do not poison its miss
                     // cache, or let a later bad copy displace the first usable one.
-                    if !req.is_hedge && req.base.expect.is_some_and(|e| e.searched(copy.part)) {
+                    if state.fallback.is_none()
+                        && req.base.expect.is_some_and(|e| e.searched(copy.part))
+                    {
                         return EntryStep::Done(Ok(body));
                     }
                     state.missed.extend(backbone);

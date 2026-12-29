@@ -455,12 +455,12 @@ impl SegmentReader {
             };
             result
         };
-        let checked = race.expect.is_some_and(|e| e.offset.is_some());
+        let expect = race.expect;
         self.early.active = None;
         match result.unwrap_or(Err(Rescue::Failed)) {
             Ok((body, held)) => {
                 if let Some(cache) = &self.cache {
-                    cache.early_winner(&self.layout.segments[target].message_id, &body, checked);
+                    cache.hedge_winner(&self.layout.segments[target].message_id, &body, expect);
                 }
                 primary.task.abort();
                 primary.failed = None;

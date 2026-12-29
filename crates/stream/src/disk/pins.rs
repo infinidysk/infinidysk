@@ -18,8 +18,12 @@ impl PinArticle {
     // The last article of an untrusted run may extend beyond the file.
     // Reserve at least the required span, or the entire known copy.
     fn bytes(&self, entry: Option<&Entry>) -> u64 {
-        let minimum = (HEADER + self.id.len()) as u64 + u64::from(self.expect.min_len);
-        entry.map_or(minimum, |e| e.bytes.max(minimum))
+        let payload = self.id.len() as u64 + u64::from(self.expect.min_len);
+        // A v2 file can already cover the span at the old capacity limit.
+        // The writer checks any extra space before replacing the file.
+        entry
+            .filter(|e| e.bytes >= super::V2_HEADER as u64 + payload)
+            .map_or(HEADER as u64 + payload, |e| e.bytes)
     }
 }
 
@@ -224,8 +228,9 @@ impl Disk {
             return false;
         };
         let posted = super::posted_from_header(&header[..len]);
-        let fits = |e: Expect| e.admits(posted.offset, payload) && posted.preferred(Some(e));
-        fits(article.expect) && required.is_none_or(fits)
+        let fits = |e: Expect| e.admits(posted.offset, payload);
+        fits(article.expect)
+            && required.is_none_or(|e| overlap(e, article.expect).is_ok() && fits(e))
     }
 
     pub(crate) async fn reserve(
@@ -282,7 +287,7 @@ impl Disk {
                 {
                     return Err(PinError::Conflict);
                 }
-                let extra = a.bytes(None).saturating_sub(p.bytes);
+                let extra = a.bytes(p.entry.as_ref()).saturating_sub(p.bytes);
                 additional = additional.checked_add(extra).ok_or(PinError::Conflict)?;
                 missing += extra;
                 continue;
@@ -310,7 +315,7 @@ impl Disk {
             keys.push((k, a.expect));
             if let Some(p) = index.pins.get_mut(&k) {
                 p.shared.push(a.expect);
-                p.bytes = p.bytes.max(a.bytes(None));
+                p.bytes = p.bytes.max(a.bytes(p.entry.as_ref()));
             } else {
                 let entry = index.entries.remove(&k);
                 index.protected += entry.map_or(0, |e| e.bytes);

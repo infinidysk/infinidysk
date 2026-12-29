@@ -2476,8 +2476,12 @@ async fn head_failure_does_not_abort_active_rescue_hedge() {
     let layout = Arc::new(Layout::new(vec![Segment {
         message_id: corpus.articles[0].message_id.clone(),
         size: SIZE as u64,
-        expect: None,
-        trusted: false,
+        // The rescue is placed correctly, but only has part 1.
+        expect: Some(
+            Expect::exact(0, u32::try_from(SIZE).unwrap())
+                .with_number(std::num::NonZeroU32::new(2)),
+        ),
+        trusted: true,
     }]));
     let trace = Arc::new(Trace::new(1024));
     let mut reader = SegmentReader::new(client, layout, 1)

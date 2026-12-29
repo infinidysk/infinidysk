@@ -335,14 +335,12 @@ async fn fetch(
     begin: u64,
     proof: Option<&Par2Proof>,
 ) -> Result<Vec<u8>, String> {
-    let error = match articles
-        .read(
-            segment,
-            Some(Expect::exact(begin, segment.size).with_number(segment.number)),
-            proof,
-        )
-        .await
-    {
+    let bounds = if segment.number.is_some() {
+        Expect::exact(begin, segment.size).with_number(segment.number)
+    } else {
+        Expect::at(begin)
+    };
+    let error = match articles.read(segment, Some(bounds), proof).await {
         Ok(data) if data.len() == segment.size as usize => return Ok(data.into()),
         Ok(_) => "decoded size differs from the layout".to_owned(),
         Err(e) => e.to_string(),

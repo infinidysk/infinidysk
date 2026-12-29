@@ -15,9 +15,7 @@ use bytes::Bytes;
 use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
 use infinidysk_core::trace::{Event, Probe, Step, Tier};
 use infinidysk_core::wait::Wait;
-use infinidysk_nntp::{
-    Body, Client, Demand, Error, Expect, FollowGuard, HedgeHint, Progress, Workload,
-};
+use infinidysk_nntp::{Body, Client, Demand, Error, Expect, FollowGuard, Progress, Workload};
 use quick_cache::sync::DefaultLifecycle;
 use quick_cache::{OptionsBuilder, Weighter};
 
@@ -40,25 +38,36 @@ struct Hit {
 type Landed = Result<Hit, Arc<Error>>;
 type Flight = Shared<BoxFuture<'static, Landed>>;
 
-/// Only a preferred result displaces an earlier, correctly placed cache copy.
-/// A failed provider search stays eligible for a retry after recovery.
-fn prefer_first(
-    result: Landed,
-    fallback: Option<Entry>,
-    tier: Tier,
+/// Each reader keeps the first playable copy for its own expectation.
+#[derive(Default)]
+struct Lookup {
     expect: Option<Expect>,
-) -> Landed {
-    let Some(entry) = fallback else { return result };
-    match result {
-        Ok(hit) if hit.entry.fits(expect) => Ok(hit),
-        other => Ok(Hit {
-            exhausted_part: other
-                .ok()
-                .and_then(|hit| hit.exhausted_part)
-                .and(entry.posted.part),
-            entry,
-            tier: Some(tier),
-        }),
+    fallback: Option<(Entry, Tier)>,
+}
+
+impl Lookup {
+    fn retain(&mut self, entry: Entry, tier: Tier) {
+        if entry.placed(self.expect) {
+            self.fallback.get_or_insert((entry, tier));
+        }
+    }
+
+    /// Only a preferred result displaces an earlier, correctly placed copy.
+    fn select(self, result: Landed) -> Landed {
+        let Some((entry, tier)) = self.fallback else {
+            return result;
+        };
+        match result {
+            Ok(hit) if hit.entry.fits(self.expect) => Ok(hit),
+            other => Ok(Hit {
+                exhausted_part: other
+                    .ok()
+                    .and_then(|hit| hit.exhausted_part)
+                    .and(entry.posted.part),
+                entry,
+                tier: Some(tier),
+            }),
+        }
     }
 }
 
@@ -300,7 +309,7 @@ impl Cache {
                 if fits(&entry) {
                     local = Some(entry);
                 } else if entry.placed(Some(article.expect)) {
-                    fallback = Some(entry);
+                    fallback.get_or_insert(entry);
                 }
             }
         }
@@ -324,12 +333,23 @@ impl Cache {
                     }
                 });
             match body {
+                Ok(body) if article.expect.conflicts(body.part) => {
+                    fallback.unwrap_or_else(|| Entry::new(&body))
+                }
                 Ok(body) => Entry::new(&body),
                 Err(_) if offline && disk.verified_pin(article) => return Ok(()),
                 Err(error) => fallback.ok_or(error)?,
             }
         };
-        disk.write_pin(article, entry.posted, entry.data).await
+        match disk.write_pin(article, entry.posted, entry.data).await {
+            // An optional upgrade may be longer than the verified offline copy.
+            Err(PinError::Capacity { .. } | PinError::Unavailable)
+                if offline && disk.verified_pin(article) =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
     }
 }
 
@@ -498,10 +518,9 @@ impl Cache {
             // queue. Order its replacement behind it even before it is indexed.
             if checked
                 && (replace_disk
-                    || self
-                        .memory
-                        .peek(message_id)
-                        .is_some_and(|old| old.posted.part != entry.posted.part))
+                    || self.memory.peek(message_id).is_some_and(|old| {
+                        old.posted != entry.posted || old.data.len() != entry.data.len()
+                    }))
             {
                 disk.replace(message_id, entry.posted, entry.data.clone());
             } else {
@@ -584,22 +603,23 @@ impl Cache {
             .load(Ordering::Relaxed)
             .then(|| self.memory.get(message_id))
             .flatten();
-        let mut fallback = None;
+        let mut lookup = Lookup {
+            expect,
+            fallback: None,
+        };
         if let Some(entry) = cached {
             if entry.fits(expect) {
                 self.served(&self.memory_hits, &entry.data, Tier::Memory, probe);
                 return Ok((entry.data, false, None));
             }
             self.bypass(message_id, &entry, expect, Tier::Memory);
-            if entry.placed(expect) {
-                fallback = Some(entry);
-            }
+            lookup.retain(entry, Tier::Memory);
         }
         let (flight, joined) = self.flight(
             client,
             message_id,
             priority,
-            expect,
+            lookup,
             probe,
             progress.clone(),
         );
@@ -607,6 +627,7 @@ impl Cache {
         let result = if let Some(Joined {
             expect: theirs,
             follow,
+            mut lookup,
         }) = joined
         {
             drop(follow);
@@ -617,25 +638,22 @@ impl Cache {
                         hit.exhausted_part = None;
                     }
                     hit.tier = Some(Tier::Shared);
-                    return self
-                        .serve(prefer_first(Ok(hit), fallback, Tier::Memory, expect), probe);
+                    return self.serve(lookup.select(Ok(hit)), probe);
                 }
                 Ok(hit) => {
                     self.bypass(message_id, &hit.entry, expect, Tier::Shared);
-                    if hit.entry.placed(expect) {
-                        fallback.get_or_insert(hit.entry);
-                    }
+                    lookup.retain(hit.entry, Tier::Shared);
                 }
                 // Only a definitive miss is independent of the caller's layout.
                 Err(error) if theirs == expect || matches!(*error, Error::NotFound) => {
-                    return fallback.map(|entry| (entry.data, false, None)).ok_or(error);
+                    return self.serve(lookup.select(Err(error)), probe);
                 }
                 Err(_) => {}
             }
             leave(probe);
             self.provided(
                 message_id,
-                expect,
+                lookup,
                 true,
                 priority.provider_body(client, message_id, probe, progress.as_ref(), expect),
             )
@@ -643,7 +661,7 @@ impl Cache {
         } else {
             landed
         };
-        self.serve(prefer_first(result, fallback, Tier::Memory, expect), probe)
+        self.serve(result, probe)
     }
 
     fn serve(&self, result: Landed, probe: Option<&Probe>) -> Served {
@@ -659,50 +677,44 @@ impl Cache {
         Ok((hit.entry.data, hit.tier.is_none(), hit.exhausted_part))
     }
 
-    /// Keep only an accepted early winner, without replacing the shared flight.
-    pub(super) fn early_winner(&self, message_id: &str, body: &Body, checked: bool) {
+    /// Publish a hedge only after the reader accepts its result.
+    pub(super) fn hedge_winner(&self, message_id: &str, body: &Body, expect: Option<Expect>) {
         self.misses.fetch_add(1, Ordering::Relaxed);
-        self.keep(message_id, &Entry::new(body), checked, false);
+        let checked = expect.is_some_and(|e| e.offset.is_some() && !e.conflicts(body.part));
+        self.keep(message_id, &Entry::new(body), checked, true);
     }
 
-    /// Races a slow fetch from providers outside any shared flight, keeping the result.
-    pub(crate) async fn hedge(
-        &self,
-        client: &Client,
-        message_id: &str,
-        expect: Option<Expect>,
-        probe: Option<&Probe>,
-        hint: HedgeHint,
-    ) -> Served {
-        let fetched = self
-            .provided(message_id, expect, false, async {
-                client
-                    .provider_hedge_with(message_id, probe, None, expect, hint)
-                    .await
-                    .map(|body| (body, None))
-            })
-            .await;
-        fetched.map(|hit| (hit.entry.data, true, None))
-    }
-
-    /// The body `request` gets from providers, kept for later readers.
+    /// Select the winner before publishing it to either cache tier.
     async fn provided(
         &self,
         message_id: &str,
-        expect: Option<Expect>,
+        lookup: Lookup,
         replace_disk: bool,
         request: impl Future<Output = Result<(Body, Option<u32>), Error>>,
     ) -> Landed {
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let (body, exhausted_part) = request.await.map_err(Arc::new)?;
+        let expect = lookup.expect;
+        let (body, exhausted_part) = match request.await {
+            Ok(pair) => pair,
+            Err(error) => return lookup.select(Err(Arc::new(error))),
+        };
         let entry = Entry::new(&body);
-        let checked = expect.is_some_and(|e| e.offset.is_some() && !e.conflicts(body.part));
-        self.keep(message_id, &entry, checked, replace_disk);
-        Ok(Hit {
+        // An as-posted retry can improve the number for the same byte
+        // range, but cannot certify a change in placement.
+        let same_range = lookup.fallback.as_ref().is_some_and(|(old, _)| {
+            old.posted.offset == body.offset && old.data.len() == body.data.len()
+        });
+        let hit = lookup.select(Ok(Hit {
             entry,
             tier: None,
             exhausted_part,
-        })
+        }))?;
+        if hit.tier.is_none() {
+            let checked = expect
+                .is_some_and(|e| (e.offset.is_some() || same_range) && !e.conflicts(body.part));
+            self.keep(message_id, &hit.entry, checked, replace_disk);
+        }
+        Ok(hit)
     }
 
     fn served(&self, counter: &AtomicU64, data: &Bytes, tier: Tier, probe: Option<&Probe>) {
@@ -724,7 +736,7 @@ impl Cache {
         client: &Arc<Client>,
         message_id: &str,
         priority: &Priority,
-        expect: Option<Expect>,
+        mut lookup: Lookup,
         probe: Option<&Probe>,
         progress: Option<Progress>,
     ) -> (Flight, Option<Joined>) {
@@ -760,6 +772,7 @@ impl Cache {
                 Some(Joined {
                     expect: theirs,
                     follow,
+                    lookup,
                 }),
             );
         }
@@ -780,9 +793,11 @@ impl Cache {
             probe.cloned(),
             priority.clone(),
         );
+        // The leader's eligible copy belongs to the flight even if RAM
+        // evicts it before another reader joins.
+        let expect = lookup.expect;
         let flight = async move {
             let mut passed_over = false;
-            let mut fallback = None;
             if let Some(disk) = cache.disk()
                 && let Some((data, posted)) = disk.get(&landing.key, probe.as_ref()).await
             {
@@ -803,12 +818,10 @@ impl Cache {
                 }
                 cache.bypass(&landing.key, &entry, expect, Tier::Disk);
                 passed_over = true;
-                if entry.placed(expect) {
-                    fallback = Some(entry);
-                }
+                lookup.retain(entry, Tier::Disk);
             }
             let body = cache
-                .provided(&landing.key, expect, passed_over, async {
+                .provided(&landing.key, lookup, passed_over, async {
                     owned_priority
                         .provider_body(
                             &client,
@@ -821,7 +834,7 @@ impl Cache {
                 })
                 .await;
             drop(landing);
-            prefer_first(body, fallback, Tier::Disk, expect)
+            body
         }
         .boxed()
         .shared();
@@ -846,6 +859,7 @@ impl Cache {
 /// A fetch another reader had already started, the expectation it fetches with, and
 /// the follow guard that releases our blocking claim on it when this wait ends.
 struct Joined {
+    lookup: Lookup,
     expect: Option<Expect>,
     follow: Option<FollowGuard>,
 }
@@ -947,7 +961,14 @@ mod tests {
             let client = Arc::new(Client::new([]));
             let cache = Arc::new(Cache::new(true, 1 << 20));
             let flight = |priority: &Priority| {
-                cache.flight(&client, "priority@test", priority, None, None, None)
+                cache.flight(
+                    &client,
+                    "priority@test",
+                    priority,
+                    Lookup::default(),
+                    None,
+                    None,
+                )
             };
             let bg = Priority::Background(background);
             let stream = Priority::Stream {

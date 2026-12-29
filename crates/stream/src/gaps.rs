@@ -126,7 +126,7 @@ impl Gaps {
         let mut state = self.lock();
         state.expire();
         // Bound the exception list even on systematically misnumbered postings.
-        if self.epoch() == epoch && state.parts.len() < 64 {
+        if self.epoch() == epoch && (state.parts.len() < 64 || state.parts.contains_key(&index)) {
             state.parts.insert(index, part);
             state.last_event = Some(Instant::now());
         }

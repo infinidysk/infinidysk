@@ -457,6 +457,11 @@ impl Lease {
 /// A segment's bytes, their budget lease, and whether they are filler.
 type Fetched = (Bytes, Option<Held>, bool);
 
+struct HeadHedge {
+    task: JoinHandle<io::Result<(Bytes, bool, bool)>>,
+    primary_failed: Arc<Notify>,
+}
+
 struct Buffered {
     index: usize,
     data: Bytes,
@@ -668,7 +673,7 @@ pub struct SegmentReader {
     /// Cached median-based hedge threshold, recomputed on provider completions only.
     cached_hedge_delay: Duration,
     /// Duplicate request racing a slow head fetch; unbudgeted.
-    hedge: Option<JoinHandle<io::Result<(Bytes, bool, bool)>>>,
+    hedge: Option<HeadHedge>,
     early: Early,
     recheck: Option<Pin<Box<Sleep>>>,
     recheck_at: Option<Instant>,
@@ -1379,7 +1384,7 @@ impl SegmentReader {
 
     fn drop_hedge(&mut self) {
         if let Some(hedge) = self.hedge.take() {
-            hedge.abort();
+            hedge.task.abort();
         }
         self.recheck_at = None;
         self.hedge_after = None;
@@ -1553,7 +1558,7 @@ impl SegmentReader {
         // Poll an active hedge first so a winning hedge is never aborted by a concurrent
         // failure on the stalled head fetch.
         if let Some(hedge) = &mut self.hedge {
-            match Pin::new(hedge).poll(cx) {
+            match Pin::new(&mut hedge.task).poll(cx) {
                 Poll::Ready(Ok(Ok((data, filled, _)))) => {
                     self.hedge = None;
                     self.recheck_at = None;
@@ -1633,6 +1638,9 @@ impl SegmentReader {
                             && is_transient(&error)
                             && head.partial.as_ref().is_none_or(|p| p.served.is_empty());
                         head.failed = Some((error, retry));
+                        if let Some(hedge) = &self.hedge {
+                            hedge.primary_failed.notify_one();
+                        }
                         return Poll::Pending;
                     }
                     self.drop_hedge();
@@ -1732,9 +1740,12 @@ impl SegmentReader {
                 segment: segment_id(index),
             });
             let probe = self.probe(index, None, true);
-            self.hedge = Some(infinidysk_nntp::spawn_named("hedge-fetch", async move {
+            let primary_failed = Arc::new(Notify::new());
+            let rescue = Arc::clone(&primary_failed);
+            let task = infinidysk_nntp::spawn_named("hedge-fetch", async move {
                 let source = Source::Hedge {
                     cache: cache.as_ref(),
+                    primary_failed: &rescue,
                     hint,
                 };
                 fetch(
@@ -1750,7 +1761,11 @@ impl SegmentReader {
                     },
                 )
                 .await
-            }));
+            });
+            self.hedge = Some(HeadHedge {
+                task,
+                primary_failed,
+            });
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
@@ -2225,6 +2240,7 @@ enum Source<'a> {
     /// From providers even when a fetch is in flight, keeping the result when cached.
     Hedge {
         cache: Option<&'a Arc<Cache>>,
+        primary_failed: &'a Notify,
         hint: HedgeHint,
     },
 }
@@ -2588,14 +2604,24 @@ async fn request(
                 .await
         }
         Source::Hedge {
-            cache: Some(cache),
+            cache,
             hint,
-        } => cache.hedge(client, id, expect, probe, hint).await,
-        Source::Hedge { cache: None, hint } => client
-            .provider_hedge_with(id, probe, None, expect, hint)
-            .await
-            .map(|body| (body.data, true, None))
-            .map_err(Arc::new),
+            primary_failed,
+        } => {
+            let body = client
+                .provider_hedge_with(id, probe, None, expect, hint)
+                .await
+                .map_err(Arc::new)?;
+            // The primary may still deliver a matching copy. Keep the hedge's
+            // fully decoded fallback until failure, without holding a permit.
+            if expect.is_some_and(|e| e.conflicts(body.part)) {
+                primary_failed.notified().await;
+            }
+            if let Some(cache) = cache {
+                cache.hedge_winner(id, &body, expect);
+            }
+            Ok((body.data, true, None))
+        }
     }
 }
 

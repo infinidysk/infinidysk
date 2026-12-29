@@ -544,10 +544,15 @@ async fn a_reader_with_another_expectation_is_not_failed_by_a_shared_fetch() {
 }
 
 fn numbered(number: u32, trusted: bool) -> Arc<Layout> {
+    let expect = if trusted {
+        Expect::exact(2000, 1000)
+    } else {
+        Expect::at_least(2000, 1000)
+    };
     Arc::new(Layout::new(vec![Segment {
         message_id: id(0),
         size: 1000,
-        expect: Some(Expect::exact(2000, 1000).with_number(std::num::NonZeroU32::new(number))),
+        expect: Some(expect.with_number(std::num::NonZeroU32::new(number))),
         trusted,
     }]))
 }
@@ -613,33 +618,77 @@ async fn a_part_conflict_is_playable_and_only_suppresses_a_repeat_search_of_that
 
 #[tokio::test]
 async fn readers_sharing_a_fetch_keep_their_own_part_numbers() {
-    for (leader, follower, requests) in [(4, 3, (2, 1)), (3, 4, (2, 1)), (3, 3, (1, 1))] {
+    use infinidysk_core::trace::{Event, Step, Trace};
+    for (leader, follower, evict, requests) in [
+        (4, 3, false, (2, 1)),
+        (3, 4, false, (2, 1)),
+        (3, 3, false, (1, 1)),
+        // Neither provider matches. Only the leader saw the original fallback.
+        (2, 2, true, (1, 1)),
+    ] {
         let first = copy(4, 4).await;
         let backup = copy(3, 3).await;
         let client = client(&[&first, &backup]);
         let cache = Arc::new(Cache::new(true, 1 << 20));
+        if evict {
+            let mut body = kept(2000, Bytes::from_static(&[5; SIZE]));
+            body.part = Some(5);
+            cache.insert(&id(0), &body);
+        }
         let (arrived, release) = first.hold_article(&id(0));
         let a = numbered(leader, true);
-        let b = numbered(follower, true);
+        let trace = Arc::new(Trace::new(64));
         let (a, b) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(read_cached(&client, &a, &cache), async {
                 arrived.await.unwrap();
-                let read = read_cached(&client, &b, &cache);
-                tokio::pin!(read);
-                tokio::select! {
-                    biased;
-                    _ = &mut read => panic!("leader is still held"),
-                    () = std::future::ready(()) => release.send(()).unwrap(),
+                if evict {
+                    cache
+                        .configure(&CacheConfig {
+                            memory_enabled: false,
+                            memory_bytes: 1 << 20,
+                            disk: None,
+                        })
+                        .await;
                 }
-                read.await
+                // On this single-threaded runtime the follower reaches the
+                // flight before the server can handle the release.
+                let release = Mutex::new(Some(release));
+                let mut reader =
+                    SegmentReader::new(Arc::clone(&client), numbered(follower, true), 1)
+                        .with_access(Arc::new(move |_| {
+                            if let Some(sender) = release.lock().unwrap().take() {
+                                sender.send(()).unwrap();
+                            }
+                            Box::pin(std::future::ready(Ok(())))
+                        }))
+                        .with_trace(Arc::clone(&trace))
+                        .with_cache(Arc::clone(&cache));
+                let mut bytes = Vec::new();
+                reader.read_to_end(&mut bytes).await.unwrap();
+                assert!(trace.records().0.iter().any(|r| matches!(
+                    r.event,
+                    Event::Segment {
+                        step: Step::Joined { .. },
+                        ..
+                    }
+                )));
+                bytes
             })
         })
         .await
         .unwrap();
-        assert_eq!(a, [u8::try_from(leader).unwrap(); SIZE]);
-        assert_eq!(b, [u8::try_from(follower).unwrap(); SIZE]);
+        let expected = |part| {
+            if evict {
+                5
+            } else {
+                u8::try_from(part).unwrap()
+            }
+        };
+        assert_eq!(a, [expected(leader); SIZE]);
+        assert_eq!(b, [expected(follower); SIZE]);
         assert_eq!((first.body_commands(), backup.body_commands()), requests);
-        assert_eq!(cache.stats().joined + cache.stats().bypassed, 1);
+        assert_eq!(cache.stats().joined, u64::from(leader == follower));
+        assert_eq!(cache.stats().memory_hits, u64::from(evict));
     }
 }
 
@@ -714,8 +763,18 @@ async fn a_part_preference_never_outweighs_placement_and_survives_an_untrusted_r
             .unwrap();
         let client = client(&[&first, &second]);
         let cache = Arc::new(Cache::new(true, 1 << 20));
+        let mut warm = kept(start as u64, Bytes::from_static(&[4; SIZE]));
+        warm.part = Some(4);
+        cache.insert(&id(0), &warm);
         let bytes = read_cached(&client, &numbered(3, false), &cache).await;
         assert_eq!(bytes, [if fits { 4 } else { 3 }; SIZE]);
+        let raw = Arc::new(Layout::new(vec![Segment {
+            message_id: id(0),
+            size: SIZE as u64,
+            expect: None,
+            trusted: false,
+        }]));
+        assert_eq!(read_cached(&client, &raw, &cache).await, bytes);
         let searches = if fits { 1 } else { 2 };
         assert_eq!(
             (first.body_commands(), second.body_commands()),
