@@ -441,7 +441,7 @@ async fn articles_the_segment_cache_holds_are_not_copied_until_it_lets_go() {
     assert_eq!(server.body_commands(), 6);
     // A read of one article cuts that one only.
     assert_eq!(
-        job.held(later, 0, 0..8).unwrap().0,
+        job.held(later, Expect::at(0), 0..8).unwrap().0,
         vols[1].1[..8],
         "served from the kept start"
     );
@@ -783,14 +783,18 @@ async fn a_held_copy_of_another_part_cannot_hide_a_matching_provider_copy() {
         id.into(),
         Held::whole(8, Bytes::from_static(b"held")).with_part(Some(4)),
     );
-    assert_eq!(job.body(id, Some(expect)).await.unwrap(), "good");
+    for _ in 0..2 {
+        assert_eq!(job.body(id, Some(expect)).await.unwrap(), "good");
+    }
     assert_eq!(server.body_commands(), 1);
     let missing = "gone@loopback";
     job.hold(
         missing.into(),
         Held::whole(8, Bytes::from_static(b"held")).with_part(Some(4)),
     );
-    assert_eq!(job.body(missing, Some(expect)).await.unwrap(), "held");
+    for _ in 0..2 {
+        assert_eq!(job.body(missing, Some(expect)).await.unwrap(), "held");
+    }
     assert_eq!(server.body_commands(), 2);
 }
 

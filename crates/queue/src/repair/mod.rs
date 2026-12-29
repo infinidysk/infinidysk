@@ -770,7 +770,8 @@ impl Article {
     fn placement(&self) -> Expect {
         let len = u32::try_from(self.range.end - self.range.start)
             .expect("finalized article ranges fit MAX_DECODED_LEN");
-        Expect::exact(self.range.start, len).with_number(self.number)
+        // PAR2 verifies the bytes itself. Its budget reserves one body per read.
+        Expect::exact(self.range.start, len)
     }
 }
 

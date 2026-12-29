@@ -467,31 +467,12 @@ fn volume(
     proof: Option<Par2Proof>,
 ) -> Volume {
     let end = sizes.iter().map(|&(_, size)| size).sum();
-    // When two occurrences of one ID trade places, a range proves which bytes
-    // won, but cannot identify which occurrence supplied them.
-    let mut moved = HashMap::new();
-    for (slot, &(index, _)) in sizes.iter().enumerate() {
-        if let Some(i) = index
-            && slot != i
-        {
-            moved.insert(&listing.ids[i], 0_usize);
-        }
-    }
-    if !moved.is_empty() {
-        for id in &listing.ids {
-            if let Some(count) = moved.get_mut(id) {
-                *count += 1;
-            }
-        }
-    }
     let segments: Vec<Segment> = sizes
         .into_iter()
         .map(|(index, size)| Segment {
             id: index.map_or_else(String::new, |i| listing.ids[i].clone()),
             size: u32::try_from(size).unwrap_or(u32::MAX),
-            number: index
-                .filter(|&i| moved.get(&listing.ids[i]).is_none_or(|&n| n <= 1))
-                .and_then(|i| listing.numbers[i]),
+            number: index.and_then(|i| listing.numbers[i]),
             fallbacks: Vec::new(),
         })
         .collect();

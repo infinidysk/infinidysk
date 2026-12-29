@@ -104,6 +104,23 @@ impl Segment {
 }
 
 impl File {
+    /// A repeated message ID can yield different copies at different offsets.
+    /// No occurrence proves which of its NZB numbers belongs to the selected bytes.
+    pub(crate) fn numbers(&self) -> Vec<Option<NonZeroU32>> {
+        let mut numbers = vec![None; self.segments.len()];
+        if self.numbered() {
+            let mut seen = std::collections::HashMap::with_capacity(self.segments.len());
+            for (i, entry) in self.segments.iter().enumerate() {
+                if let Some(previous) = seen.insert(entry.id.as_str(), i) {
+                    numbers[previous] = None;
+                } else {
+                    numbers[i] = entry.part(true);
+                }
+            }
+        }
+        numbers
+    }
+
     pub(crate) fn numbered(&self) -> bool {
         self.segments
             .iter()

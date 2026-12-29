@@ -231,6 +231,8 @@ struct Listing {
 /// where archive headers and the edges of members lie.
 struct Held {
     part: Option<u32>,
+    /// Number already checked for this copy during this import.
+    searched: Option<NonZeroU32>,
     /// Where yEnc places the body in its posted file. An id listed twice can name another
     /// part on another provider, so a body serves only this place.
     offset: u64,
@@ -246,6 +248,10 @@ struct Held {
 }
 
 impl Held {
+    fn conflicts(&self, expect: Expect) -> bool {
+        self.searched != expect.number && expect.conflicts(self.part)
+    }
+
     fn with_part(mut self, part: Option<u32>) -> Self {
         self.part = part;
         self
@@ -261,6 +267,7 @@ impl Held {
     fn cut(offset: u64, data: Bytes, head: usize, tail: usize) -> Self {
         let mut held = Self {
             part: None,
+            searched: None,
             offset,
             len: data.len() as u64,
             cut: head..tail.min(data.len()),
@@ -330,7 +337,13 @@ impl First {
     /// Hands article `id`, the first of `segments`, to the job: whole, or for a later RAR
     /// volume posted in several articles only the bytes later steps read, its headers. A
     /// volume posted in one keeps it whole: its end is read too.
-    fn keep(job: &Job, id: String, body: Body, segments: usize) -> Self {
+    fn keep(
+        job: &Job,
+        id: String,
+        body: Body,
+        segments: usize,
+        number: Option<NonZeroU32>,
+    ) -> Self {
         let len = body.data.len();
         let digest =
             (job.verify_article_offsets && segments > 2).then(|| articles::digest(&body.data));
@@ -342,7 +355,9 @@ impl First {
             }
             _ => Held::whole(body.offset, body.data),
         };
-        job.hold(id, held.with_part(body.part));
+        let mut held = held.with_part(body.part);
+        held.searched = number;
+        job.hold(id, held);
         Self {
             offset: body.offset,
             file_size: body.file_size,
@@ -591,29 +606,39 @@ impl Job {
             })
     }
 
-    /// Bytes `range` of article `id` posted at `offset` and its decoded length, when the
-    /// job keeps them and no repair may replace the article.
-    fn held(
-        &self,
-        id: &str,
-        offset: u64,
-        range: Range<u64>,
-    ) -> Option<(Vec<u8>, u64, Option<u32>)> {
-        if self
-            .client
-            .may_repair(infinidysk_nntp::RepairKey::Article(id))
+    /// The requested slice and whether its number still needs checking.
+    fn held(&self, id: &str, expect: Expect, range: Range<u64>) -> Option<(Vec<u8>, bool)> {
+        if id.is_empty()
+            || self
+                .client
+                .may_repair(infinidysk_nntp::RepairKey::Article(id))
         {
             return None;
         }
         self.bodies().entries.get_mut(id).and_then(|held| {
-            if held.offset != offset {
+            if !expect.admits(held.offset, held.len) {
                 return None;
             }
-            // Read first: a body still whole serves any range.
             let read = held.get(range).map(<[u8]>::to_vec);
             held.settle();
-            Some((read?, held.len, held.part))
+            Some((read?, held.conflicts(expect)))
         })
+    }
+
+    /// One search per held copy and requested number, even if a scanner reads
+    /// several small headers from the same article. Keep the actual posted part.
+    fn checked(&self, id: &str, expect: Expect, winner: Option<&Body>) {
+        if let Some(held) = self.bodies().entries.get_mut(id)
+            && expect.admits(held.offset, held.len)
+            && held.conflicts(expect)
+        {
+            if let Some(body) = winner {
+                let cut = held.dropped();
+                *held = Held::cut(body.offset, body.data.clone(), cut.start, cut.end)
+                    .with_part(body.part);
+            }
+            held.searched = expect.number;
+        }
     }
 
     /// Keep the observed number with any bytes reused by an archive walk.
@@ -627,11 +652,14 @@ impl Job {
             .entries
             .get(id)
             .filter(|held| expect.is_none_or(|e| e.admits(held.offset, held.len)))
-            .and_then(|held| Some((held.data()?.clone(), held.part)));
-        let preferred = cached
-            .as_ref()
-            .is_some_and(|(_, part)| expect.is_none_or(|e| !e.conflicts(*part)));
-        if preferred
+            .and_then(|held| {
+                Some((
+                    (held.data()?.clone(), held.part),
+                    expect.is_some_and(|e| held.conflicts(e)),
+                ))
+            });
+        let (cached, search) = cached.map_or((None, false), |(hit, search)| (Some(hit), search));
+        if !search
             && !self
                 .client
                 .may_repair(infinidysk_nntp::RepairKey::Article(id))
@@ -654,7 +682,7 @@ impl Job {
                 if let Some(b) = repair.filter(|b| expect.is_none_or(|e| e.admits_body(b))) {
                     return Ok((b.data, None));
                 }
-                if preferred {
+                if !search {
                     return Ok(hit.clone());
                 }
             }
@@ -667,6 +695,13 @@ impl Job {
                     .body_with(id, Workload::Queue, Some(&probe), None, expect)
                     .await
             };
+            if search && let Some(e) = expect {
+                match &result {
+                    Ok(b) => self.checked(id, e, (!e.conflicts(b.part)).then_some(b)),
+                    Err(infinidysk_nntp::Error::NotFound) => self.checked(id, e, None),
+                    Err(_) => {}
+                }
+            }
             match result {
                 Ok(b) if expect.is_none_or(|e| !e.conflicts(b.part)) => Ok((b.data, b.part)),
                 other => cached.map_or_else(|| other.map(|b| (b.data, b.part)), Ok),
@@ -864,11 +899,13 @@ async fn plan(
             percent,
         );
     job.step(Step::Headers, nzb.files.len() + rest);
-    let firsts = join_all(nzb.files.iter().map(|f| {
+    let numbers: Vec<_> = nzb.files.iter().map(nzb::File::numbers).collect();
+    let firsts = join_all(nzb.files.iter().zip(&numbers).map(|(f, numbers)| {
+        let number = numbers[0];
         let (job, id, n) = (Arc::clone(job), f.segments[0].id.clone(), f.segments.len());
         async move {
-            let body = fetch(&job, &id, Some(Expect::at(0))).await?;
-            Ok::<_, Error>(body.map(|body| First::keep(&job, id, body, n)))
+            let body = fetch(&job, &id, Some(Expect::at(0).with_number(number))).await?;
+            Ok::<_, Error>(body.map(|body| First::keep(&job, id, body, n, number)))
         }
     }))
     .await
@@ -913,9 +950,9 @@ async fn plan(
     let mut inputs: Vec<Input> = nzb
         .files
         .iter()
-        .zip(firsts)
+        .zip(firsts.into_iter().zip(numbers))
         .enumerate()
-        .map(|(i, (file, first))| {
+        .map(|(i, (file, (first, numbers)))| {
             let head = first.as_ref().map(|_| job.head(&file.segments[0].id));
             let hash_16k = first.as_ref().zip(head.as_ref()).and_then(|(b, head)| {
                 if b.offset == 0
@@ -1027,7 +1064,6 @@ async fn plan(
                     classify(kind, head, is_par2)
                 }
             };
-            let numbered = file.numbered();
             Input {
                 name,
                 source: if matched.is_some() {
@@ -1038,7 +1074,7 @@ async fn plan(
                 kind,
                 listing: Arc::new(Listing {
                     ids: file.segments.iter().map(|s| s.id.clone()).collect(),
-                    numbers: file.segments.iter().map(|s| s.part(numbered)).collect(),
+                    numbers,
                 }),
                 first,
                 proof: matched.and_then(|(set_id, slice_size, f, agreed)| {

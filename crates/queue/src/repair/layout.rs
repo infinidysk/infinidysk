@@ -85,10 +85,11 @@ fn contiguous(range: &Range<u64>, offset: u64, length: u64) -> bool {
 impl Slots {
     pub fn expect(&self, index: usize) -> Option<Expect> {
         let range = self.parts[index].range.as_ref()?;
-        Some(
-            Expect::exact(range.start, u32::try_from(range.end - range.start).ok()?)
-                .with_number(self.parts[index].number),
-        )
+        // observe checks the posted slot independently of the NZB listing order.
+        Some(Expect::exact(
+            range.start,
+            u32::try_from(range.end - range.start).ok()?,
+        ))
     }
 
     /// A surplus listing can hide a gap. Validate every posted part and range
@@ -102,13 +103,13 @@ impl Slots {
 
         let mut slots = Self::default();
         let count = file.segments.len();
-        let numbered = file.numbered();
         // Digest table, surplus entries and one set of probed IDs. Drop the
         // digest table before probing. Slot and message-ID storage is separate.
         let scratch = count
             .checked_mul(160)
             .ok_or(Error::Limit("placement metadata"))?;
         budget.metadata(scratch)?;
+        let mut numbers = file.numbers().into_iter();
         let mut hashes = std::collections::HashMap::with_capacity(count);
         let mut extra = Vec::with_capacity(count);
         let (width, reserved) = budget.admit_reads(client, MAX_DECODED_LEN)?;
@@ -117,7 +118,11 @@ impl Slots {
                 .iter()
                 .map(|s| (s.id.as_str(), None))
                 .collect::<Vec<_>>();
-            for (entry, result) in chunk.iter().zip(budget.bodies(client, &ids).await?) {
+            for ((entry, source), result) in chunk
+                .iter()
+                .zip(&mut numbers)
+                .zip(budget.bodies(client, &ids).await?)
+            {
                 let body = match result {
                     Ok(body) => body,
                     Err(Error::Source(
@@ -161,7 +166,7 @@ impl Slots {
                     // until any missing offset has been tried on other providers.
                     budget.metadata(entry.id.len())?;
                     let mut spare = entry.id.clone();
-                    let mut source = entry.part(numbered);
+                    let mut source = source;
                     if entry.number == i64::from(number)
                         && let Some(id) = &mut slots.parts[index].id
                     {
@@ -172,11 +177,11 @@ impl Slots {
                 } else {
                     budget.metadata(entry.id.len())?;
                     slots.parts[index].id = Some(entry.id.clone());
-                    slots.parts[index].number = entry.part(numbered);
+                    slots.parts[index].number = source;
                 }
             }
         }
-        drop(hashes);
+        drop((hashes, numbers));
         if extra.is_empty() && slots.parts.iter().any(|slot| slot.id.is_none()) {
             return Err(Error::Unavailable("NZB and yEnc part numbers disagree"));
         }

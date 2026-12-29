@@ -209,14 +209,11 @@ impl Volume {
         };
         // A body posted elsewhere is never the bytes this place needs, trusted sizes or
         // not: an id listed twice can name another part on another provider in each place.
-        let expect = (trusted || !segment.id.is_empty())
-            .then_some(Expect::exact(at, segment.size).with_number(segment.number));
-        let held = job
-            .held(&segment.id, at, range.clone())
-            .filter(|(_, len, _)| !segment.id.is_empty() && *len == u64::from(segment.size));
-        let fallback = match held {
-            Some((bytes, _, part)) if expect.is_some_and(|e| e.conflicts(part)) => Some(bytes),
-            Some((bytes, _, _)) => return Ok(bytes),
+        let bounds = Expect::exact(at, segment.size).with_number(segment.number);
+        let expect = (trusted || !segment.id.is_empty()).then_some(bounds);
+        let fallback = match job.held(&segment.id, bounds, range.clone()) {
+            Some((bytes, true)) => Some(bytes),
+            Some((bytes, false)) => return Ok(bytes),
             None => None,
         };
         let cached = !segment.id.is_empty()
@@ -230,7 +227,11 @@ impl Volume {
                 Ok(Some(body)) if expect.is_none_or(|e| !e.conflicts(body.part)) => {
                     (body.data, body.part)
                 }
-                Ok(_) | Err(Error::Retry(_)) => return Ok(bytes),
+                Ok(_) => {
+                    job.checked(&segment.id, bounds, None);
+                    return Ok(bytes);
+                }
+                Err(Error::Retry(_)) => return Ok(bytes),
                 Err(error) => return Err(error),
             }
         } else if job.inspected() && !cached && !segment.id.is_empty() {
@@ -290,10 +291,9 @@ impl Volume {
                 Some((offset, _)) if offset != at => {}
                 held => {
                     let cut = held.map_or(0..0, |(_, cut)| cut);
-                    job.hold(
-                        segment.id.clone(),
-                        Held::cut(at, data, cut.start, cut.end).with_part(part),
-                    );
+                    let mut held = Held::cut(at, data, cut.start, cut.end).with_part(part);
+                    held.searched = segment.number;
+                    job.hold(segment.id.clone(), held);
                 }
             }
         }
