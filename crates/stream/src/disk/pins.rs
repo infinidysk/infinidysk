@@ -49,7 +49,7 @@ pub enum PinError {
 
 pub(super) struct Protected {
     pub entry: Option<Entry>,
-    pub verified: bool,
+    pub verified: Option<super::Posted>,
     first: Expect,
     shared: Vec<Expect>,
     pub(super) bytes: u64,
@@ -57,6 +57,10 @@ pub(super) struct Protected {
 
 // Exact lengths and minimum lengths can describe the same posted article.
 fn overlap(mut a: Expect, b: Expect) -> Result<Expect, PinError> {
+    if a.number.is_some() && b.number.is_some() && a.number != b.number {
+        return Err(PinError::Conflict);
+    }
+    a.number = a.number.or(b.number);
     a.min_len = a.min_len.max(b.min_len);
     a.max_len = a.max_len.min(b.max_len);
     if a.offset != b.offset || a.min_len > a.max_len {
@@ -68,6 +72,7 @@ fn overlap(mut a: Expect, b: Expect) -> Result<Expect, PinError> {
 impl Protected {
     pub(super) fn required(&self) -> Expect {
         self.shared.iter().fold(self.first, |mut e, other| {
+            e.number = e.number.or(other.number);
             e.min_len = e.min_len.max(other.min_len);
             e.max_len = e.max_len.min(other.max_len);
             e
@@ -102,7 +107,7 @@ impl PinLease {
         let index = self.disk.lock();
         self.keys
             .iter()
-            .all(|(k, _)| index.pins.get(k).is_some_and(|p| p.verified))
+            .all(|(k, _)| index.pins.get(k).is_some_and(|p| p.verified.is_some()))
     }
 
     /// A permanent failure must not hold space for data that never arrived.
@@ -199,22 +204,28 @@ impl Disk {
         let Some(entry) = index.entry(k) else {
             return false;
         };
-        let Some(payload) = entry.bytes.checked_sub((HEADER + article.id.len()) as u64) else {
-            return false;
-        };
+        let bytes = entry.bytes;
         let required = index.pins.get(&k).map(Protected::required);
         drop(index);
         let mut header = [0; HEADER];
-        if std::fs::File::open(self.path(k))
-            .and_then(|mut file| file.read_exact(&mut header))
-            .is_err()
-            || header[..4] != *super::MAGIC
-            || header[4..6] != super::VERSION.to_le_bytes()
+        let Ok(mut file) = std::fs::File::open(self.path(k)) else {
+            return false;
+        };
+        if file.read_exact(&mut header[..super::V2_HEADER]).is_err() || header[..4] != *super::MAGIC
         {
             return false;
         }
-        let offset = super::posted_from_header(&header).offset;
-        article.expect.admits(offset, payload) && required.is_none_or(|e| e.admits(offset, payload))
+        let len = match u16::from_le_bytes([header[4], header[5]]) {
+            2 => super::V2_HEADER,
+            super::VERSION if file.read_exact(&mut header[super::V2_HEADER..]).is_ok() => HEADER,
+            _ => return false,
+        };
+        let Some(payload) = bytes.checked_sub((len + article.id.len()) as u64) else {
+            return false;
+        };
+        let posted = super::posted_from_header(&header[..len]);
+        let fits = |e: Expect| e.admits(posted.offset, payload) && posted.preferred(Some(e));
+        fits(article.expect) && required.is_none_or(fits)
     }
 
     pub(crate) async fn reserve(
@@ -262,8 +273,13 @@ impl Disk {
         for (&k, a) in &distinct {
             if let Some(p) = index.pins.get(&k) {
                 let required = overlap(p.required(), a.expect)?;
-                let payload = p.bytes - (HEADER + a.id.len()) as u64;
-                if p.verified && !required.admits(required.offset, payload) {
+                if let Some(posted) = p.verified
+                    && let Some(entry) = p.entry
+                    && entry
+                        .bytes
+                        .checked_sub((posted.header_len() + a.id.len()) as u64)
+                        .is_none_or(|len| !required.admits(posted.offset, len))
+                {
                     return Err(PinError::Conflict);
                 }
                 let extra = a.bytes(None).saturating_sub(p.bytes);
@@ -305,7 +321,7 @@ impl Disk {
                         first: a.expect,
                         shared: Vec::new(),
                         bytes: a.bytes(entry.as_ref()),
-                        verified: false,
+                        verified: None,
                     },
                 );
             }
@@ -326,7 +342,7 @@ impl Disk {
         {
             let index = self.lock();
             let pin = index.pins.get(&k).ok_or(PinError::Conflict)?;
-            if pin.verified {
+            if pin.verified.is_some() {
                 return Ok(true);
             }
             if pin.entry.is_none() {
@@ -358,9 +374,12 @@ impl Disk {
             let mut index = self.lock();
             let pin = index.pins.get_mut(&k).ok_or(PinError::Conflict)?;
             let required = pin.required();
-            let valid = copy
-                .is_some_and(|(data, posted)| required.admits(posted.offset, data.len() as u64));
-            pin.verified = valid;
+            pin.verified = copy.and_then(|(data, posted)| {
+                required
+                    .admits(posted.offset, data.len() as u64)
+                    .then_some(posted)
+            });
+            let valid = pin.verified.is_some();
             drop(index);
             valid
         };
@@ -370,6 +389,21 @@ impl Disk {
         }
         drop(changes);
         Ok(true)
+    }
+
+    /// A checked copy can still be the only offline fallback for a numbered pin.
+    pub(crate) fn verified_pin(&self, article: &PinArticle) -> bool {
+        self.lock()
+            .pins
+            .get(&key(&article.id))
+            .is_some_and(|pin| pin.verified.is_some())
+    }
+
+    pub(crate) fn preferred_pin(&self, article: &PinArticle) -> bool {
+        self.lock().pins.get(&key(&article.id)).is_some_and(|pin| {
+            pin.verified
+                .is_some_and(|posted| posted.preferred(Some(pin.required())))
+        })
     }
 
     pub(crate) async fn write_pin(
@@ -386,6 +420,7 @@ impl Disk {
                 posted,
                 data,
                 replace: true,
+                pin_expect: Some(article.expect),
                 done: Some(done),
                 _queued: queued,
             })
@@ -444,6 +479,7 @@ mod tests {
         let a = article("a");
         let b = article("b");
         let posted = Posted {
+            part: Some(0),
             offset: 0,
             announced: 4,
         };
@@ -471,7 +507,7 @@ mod tests {
         // A failed pin must not claim an ordinary copy of the right size
         // at another offset and block its real owner.
         let mut misplaced = a.clone();
-        misplaced.expect.offset = 1;
+        misplaced.expect.offset = Some(1);
         let _failed = disk
             .reserve(&[misplaced], PinMode::CachedOnly)
             .await
@@ -520,6 +556,7 @@ mod tests {
         let limit = ordinary.bytes(None) + pinned.bytes(None);
         let disk = Disk::open(dir.clone(), limit, 3600).await.unwrap();
         let posted = Posted {
+            part: Some(0),
             offset: 0,
             announced: 4,
         };
@@ -550,7 +587,7 @@ mod tests {
     async fn shared_pins_charge_once_and_outlive_eviction() {
         let dir = std::env::temp_dir().join(format!("pin-{}", infinidysk_core::ItemId::new()));
         let mut a = article("a");
-        a.expect = Expect::at_least(0, 3);
+        a.expect = Expect::at_least(0, 3).with_number(std::num::NonZeroU32::new(3));
         let b = article("b");
         let minimum = a.bytes(None);
         let disk = Disk::open(dir.clone(), minimum, 3600).await.unwrap();
@@ -591,6 +628,12 @@ mod tests {
         ));
         assert!(!first.intact());
         let mut conflict = a.clone();
+        conflict.expect = a.expect.with_number(std::num::NonZeroU32::new(4));
+        assert!(matches!(
+            disk.reserve(std::slice::from_ref(&conflict), PinMode::New)
+                .await,
+            Err(PinError::Conflict)
+        ));
         conflict.expect = Expect::exact(1, 4);
         assert!(matches!(
             disk.reserve(&[conflict], PinMode::New).await,
@@ -601,6 +644,7 @@ mod tests {
             .await
             .unwrap();
         let posted = Posted {
+            part: Some(0),
             offset: 0,
             announced: 4,
         };
@@ -622,7 +666,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(disk.stats().committed_bytes, minimum + 1);
-        assert_eq!(first.required(&a.id), Some(exact.expect));
+        assert_eq!(
+            first.required(&a.id),
+            Some(exact.expect.with_number(a.expect.number))
+        );
         // The exact owner joined after the fetch started and left after
         // the writer rejected the shorter body, before completion ran.
         let rejected = disk

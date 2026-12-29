@@ -751,6 +751,46 @@ async fn client_fails_over_from_a_wrong_part() {
     assert_eq!(body.offset, ARTICLE_SIZE as u64);
 }
 
+#[tokio::test]
+async fn conflicting_number_is_withheld_until_the_cascade_finishes() {
+    let downloads = Downloads::new(4);
+    for size in [100, 100_000] {
+        let data = vec![0x41; size];
+        let article = placed("n@test", 4, 5, size * 5, 2 * size, &data);
+        let server = LoopbackServer::start([article]).await.unwrap();
+        let client = Client::new([provider(server.addr().port(), 0, None, &downloads)]);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let progress = Progress {
+            tx,
+            wanted: Arc::new(AtomicBool::new(true)),
+        };
+        let bounds = Expect::exact((size * 2) as u64, u32::try_from(size).unwrap());
+        let expected = bounds.with_number(std::num::NonZeroU32::new(3));
+        let body = client
+            .body_with(
+                "n@test",
+                Workload::Stream,
+                None,
+                Some(&progress),
+                Some(expected),
+            )
+            .await
+            .unwrap();
+        assert_eq!(body.part, Some(4));
+        assert_eq!(body.data, data);
+        assert!(
+            rx.is_empty(),
+            "even terminal progress must wait for selection"
+        );
+        assert_eq!(server.body_commands(), 1);
+        let again = client
+            .body_with("n@test", Workload::Health, None, None, Some(bounds))
+            .await
+            .unwrap();
+        assert_eq!(again.part, Some(4), "a conflict must not cache a miss");
+    }
+}
+
 /// Answers every BODY with `chunks`, written 100 ms apart so each arrives as its own read.
 async fn raw_body_server(chunks: Vec<Vec<u8>>) -> u16 {
     raw_body_server_paced(chunks, Duration::from_millis(100)).await
@@ -907,7 +947,7 @@ async fn check_identity(chunks: Vec<Vec<u8>>, data: &[u8], right: Expect, wrong:
     assert_eq!(before.len(), 1);
 
     let body = fetch(right).await.unwrap();
-    assert_eq!((&*body.data, body.offset), (data, right.offset));
+    assert_eq!((&*body.data, Some(body.offset)), (data, right.offset));
     assert_eq!(
         ids(&client),
         before,

@@ -690,14 +690,15 @@ impl Articles for Job {
             // container walk can instead count the read as inconclusive.
             if let (Err(infinidysk_nntp::Error::Placement(p)), Some(expected)) = (&body, expect)
                 && p.agree
-                && (expected.offset != p.offset
+                && let Some(offset) = expected.offset
+                && (offset != p.offset
                     || p.decoded.is_some_and(|len| !expected.admits(p.offset, len)))
             {
                 self.bodies()
                     .misplaced
                     .entry(id.to_owned())
                     .or_default()
-                    .insert(expected.offset);
+                    .insert(offset);
             } else if body.is_err() {
                 self.bodies().other_failure = true;
             }

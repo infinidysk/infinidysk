@@ -291,7 +291,8 @@ impl Health {
                                             &segment.id,
                                             expect
                                                 .filter(|_| trusted)
-                                                .map(|expect| Expect::at(expect.offset)),
+                                                .and_then(|e| e.offset)
+                                                .map(Expect::at),
                                         )
                                         .await
                                     {

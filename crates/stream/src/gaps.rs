@@ -1,7 +1,8 @@
 //! Holes filled in one file, shared by every reader of it, and when to stop filling.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -40,6 +41,8 @@ struct State {
     served: BTreeSet<usize>,
     /// Segments no provider has a copy of that fits the untrusted layout.
     unresolved: BTreeSet<usize>,
+    /// Previously exhausted part numbers. A different posted number is checked afresh.
+    parts: BTreeMap<usize, NonZeroU32>,
     /// Damage is capped as health caps a `degraded` file.
     budget: bool,
     in_a_row: Vec<Instant>,
@@ -111,6 +114,22 @@ impl Gaps {
         state.known.remove(&index);
         state.found.remove(&index);
         state.filled.remove(&index);
+    }
+
+    pub(crate) fn searched_part(&self, index: usize) -> Option<NonZeroU32> {
+        let mut state = self.lock();
+        state.expire();
+        state.parts.get(&index).copied()
+    }
+
+    pub(crate) fn remember_part(&self, index: usize, part: NonZeroU32, epoch: u64) {
+        let mut state = self.lock();
+        state.expire();
+        // Bound the exception list even on systematically misnumbered postings.
+        if self.epoch() == epoch && state.parts.len() < 64 {
+            state.parts.insert(index, part);
+            state.last_event = Some(Instant::now());
+        }
     }
 
     /// Whether a read of segment `index` still checks where its copy is posted against
@@ -229,6 +248,7 @@ impl State {
         self.found.clear();
         self.filled.clear();
         self.unresolved.clear();
+        self.parts.clear();
         self.in_a_row.clear();
         self.last_event = None;
     }

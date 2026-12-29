@@ -286,7 +286,9 @@ pub(super) async fn fetch(
     // repair, that fits nowhere, so the check reads it again without the guess.
     let read = match articles.read(segment, expect, proof).await {
         Err(NntpError::Placement(_) | NntpError::Repair(_)) if !trusted => {
-            articles.read(segment, None, proof).await
+            articles
+                .read(segment, expect.and_then(Expect::as_posted), proof)
+                .await
         }
         read => read,
     };
@@ -295,7 +297,7 @@ pub(super) async fn fetch(
         Ok(data) => return (Probe::Present, Some(data)),
         Err(NntpError::NotFound) => Probe::Missing,
         Err(NntpError::Placement(p))
-            if trusted && p.agree && expect.is_some_and(|e| e.offset != p.offset) =>
+            if trusted && p.agree && expect.is_some_and(|e| e.offset != Some(p.offset)) =>
         {
             Probe::Misplaced
         }

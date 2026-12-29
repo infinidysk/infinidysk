@@ -542,3 +542,180 @@ async fn a_reader_with_another_expectation_is_not_failed_by_a_shared_fetch() {
         "the copy the first passed over fits the second"
     );
 }
+
+fn numbered(number: u32, trusted: bool) -> Arc<Layout> {
+    Arc::new(Layout::new(vec![Segment {
+        message_id: id(0),
+        size: 1000,
+        expect: Some(Expect::exact(2000, 1000).with_number(std::num::NonZeroU32::new(number))),
+        trusted,
+    }]))
+}
+
+async fn copy(part: usize, byte: u8) -> LoopbackServer {
+    LoopbackServer::start([placed(&id(0), part, 5, 5000, 2000, &[byte; SIZE])])
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_matching_part_wins_before_the_first_byte_and_replaces_a_warm_copy() {
+    for trusted in [true, false] {
+        for warm in [false, true] {
+            let first = copy(4, 4).await;
+            let backup = copy(3, 3).await;
+            let client = client(&[&first, &backup]);
+            let cache = Arc::new(Cache::new(true, 1 << 20));
+            if warm {
+                assert_eq!(
+                    read_cached(&client, &numbered(4, trusted), &cache).await,
+                    [4; SIZE]
+                );
+            }
+            for _ in 0..2 {
+                assert_eq!(
+                    read_cached(&client, &numbered(3, trusted), &cache).await,
+                    [3; SIZE]
+                );
+            }
+            assert_eq!(first.body_commands(), 1 + usize::from(warm));
+            assert_eq!(backup.body_commands(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_part_conflict_is_playable_and_only_suppresses_a_repeat_search_of_that_segment() {
+    let first = copy(4, 4).await;
+    let backup = copy(5, 5).await;
+    let client = client(&[&first, &backup]);
+    let cache = Arc::new(Cache::new(true, 1 << 20));
+    let gaps = Arc::new(Gaps::default());
+    let (report, seen) = reports();
+    for searches in [1, 1, 2] {
+        if searches == 2 {
+            gaps.clear_playback_gaps();
+        }
+        let mut reader = SegmentReader::new(Arc::clone(&client), numbered(3, false), 1)
+            .with_cache(Arc::clone(&cache))
+            .with_gaps(Arc::clone(&gaps))
+            .with_report(Arc::clone(&report));
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, [4; SIZE]);
+        assert_eq!(
+            (first.body_commands(), backup.body_commands()),
+            (searches, searches)
+        );
+    }
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn readers_sharing_a_fetch_keep_their_own_part_numbers() {
+    for (leader, follower, requests) in [(4, 3, (2, 1)), (3, 4, (2, 1)), (3, 3, (1, 1))] {
+        let first = copy(4, 4).await;
+        let backup = copy(3, 3).await;
+        let client = client(&[&first, &backup]);
+        let cache = Arc::new(Cache::new(true, 1 << 20));
+        let (arrived, release) = first.hold_article(&id(0));
+        let a = numbered(leader, true);
+        let b = numbered(follower, true);
+        let (a, b) = tokio::join!(read_cached(&client, &a, &cache), async {
+            arrived.await.unwrap();
+            let read = read_cached(&client, &b, &cache);
+            tokio::pin!(read);
+            tokio::select! {
+                biased;
+                _ = &mut read => panic!("leader is still held"),
+                () = std::future::ready(()) => release.send(()).unwrap(),
+            }
+            read.await
+        });
+        assert_eq!(a, [u8::try_from(leader).unwrap(); SIZE]);
+        assert_eq!(b, [u8::try_from(follower).unwrap(); SIZE]);
+        assert_eq!((first.body_commands(), backup.body_commands()), requests);
+        assert_eq!(cache.stats().joined + cache.stats().bypassed, 1);
+    }
+}
+
+#[tokio::test]
+async fn a_numbered_pin_rechecks_a_shared_copy_and_preserves_the_winner_offline() {
+    use infinidysk_stream::{PinArticle, PinMode};
+    let dir = std::env::temp_dir().join(format!("numbered-{}", infinidysk_core::ItemId::new()));
+    let config = CacheConfig {
+        memory_enabled: false,
+        memory_bytes: 1 << 20,
+        disk: Some(DiskConfig {
+            dir: dir.clone(),
+            max_bytes: 1 << 30,
+            max_age: Duration::from_secs(3600),
+        }),
+    };
+    let open = async || {
+        let cache = Arc::new(Cache::new(false, 1 << 20));
+        cache.configure(&config).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while cache.stats().disk.unwrap().indexing {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        cache
+    };
+
+    let cache = open().await;
+    let first = copy(4, 4).await;
+    let backup = copy(3, 3).await;
+    let online = client(&[&first, &backup]);
+    let offline = client(&[]);
+    let mut article = PinArticle {
+        id: id(0).into(),
+        expect: Expect::exact(2000, 1000),
+    };
+    let original = cache
+        .reserve_pin(std::slice::from_ref(&article), PinMode::New)
+        .await
+        .unwrap();
+    cache.fill_pin(&online, &article).await.unwrap();
+    article.expect = article.expect.with_number(std::num::NonZeroU32::new(3));
+    let second = cache
+        .reserve_pin(std::slice::from_ref(&article), PinMode::New)
+        .await
+        .unwrap();
+    cache.fill_pin(&offline, &article).await.unwrap();
+    let layout = numbered(3, true);
+    assert_eq!(read_cached(&offline, &layout, &cache).await, [4; SIZE]);
+    cache.fill_pin(&online, &article).await.unwrap();
+    assert!(original.intact() && second.intact());
+    assert_eq!((first.body_commands(), backup.body_commands()), (2, 1));
+    drop((original, second, cache));
+    let reopened = open().await;
+    assert_eq!(read_cached(&offline, &layout, &reopened).await, [3; SIZE]);
+    assert_eq!(reopened.stats().disk_hits, 1);
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_part_preference_never_outweighs_placement_and_survives_an_untrusted_retry() {
+    for fits in [true, false] {
+        let start = if fits { 2000 } else { 1000 };
+        let first = LoopbackServer::start([placed(&id(0), 4, 5, 5000, start, &[4; SIZE])])
+            .await
+            .unwrap();
+        let second = LoopbackServer::start([placed(&id(0), 3, 5, 5000, 1000, &[3; SIZE])])
+            .await
+            .unwrap();
+        let client = client(&[&first, &second]);
+        let cache = Arc::new(Cache::new(true, 1 << 20));
+        let bytes = read_cached(&client, &numbered(3, false), &cache).await;
+        assert_eq!(bytes, [if fits { 4 } else { 3 }; SIZE]);
+        let searches = if fits { 1 } else { 2 };
+        assert_eq!(
+            (first.body_commands(), second.body_commands()),
+            (searches, searches)
+        );
+    }
+}

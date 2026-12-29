@@ -200,7 +200,7 @@ impl Layout {
             };
             if !segment.message_id.is_empty()
                 || !segment.trusted
-                || segment.expect.map(|expect| expect.offset) != Some(key.range.start)
+                || segment.expect.and_then(|expect| expect.offset) != Some(key.range.start)
                 || key.range.is_empty()
                 || segment.size != key.range.len()
                 || key.range.end > key.file_length
@@ -966,9 +966,7 @@ impl SegmentReader {
         if segment.message_id.is_empty() {
             return false;
         }
-        let expect = segment
-            .expect
-            .filter(|_| segment.trusted || self.gaps.as_deref().is_none_or(|g| g.validates(index)));
+        let expect = playback_expect(segment, self.gaps.as_deref(), index);
         cache.has_memory_hit(&segment.message_id, expect)
     }
 
@@ -2235,20 +2233,32 @@ enum Source<'a> {
 enum ExpectPolicy {
     /// Head fetch: resolves from the layout and current [`Gaps`] after admission/budget
     /// waits, and publishes the active expectation so a later hedge matches it (including
-    /// after an untrusted as-posted retry drops the expectation to `None`).
+    /// after an untrusted as-posted retry drops the placement bounds).
     Head(Arc<Mutex<Option<Expect>>>),
     /// Fixed expectation, used by speculative hedges to mirror the active head request.
     Fixed(Option<Expect>),
+}
+
+fn playback_expect(segment: &Segment, gaps: Option<&Gaps>, index: usize) -> Option<Expect> {
+    let mut expect = segment.expect?;
+    if let Some(gaps) = gaps {
+        if !segment.trusted && !gaps.validates(index) {
+            expect = expect.as_posted()?;
+        }
+        if expect.number.is_some()
+            && let Some(part) = gaps.searched_part(index)
+        {
+            expect = expect.after_search(part);
+        }
+    }
+    Some(expect)
 }
 
 impl ExpectPolicy {
     fn resolve(&self, segment: &Segment, gaps: Option<&Gaps>, index: usize) -> Option<Expect> {
         match self {
             Self::Head(slot) => {
-                // An untrusted layout's guess is checked until the file has shown it is wrong.
-                let expect = segment
-                    .expect
-                    .filter(|_| segment.trusted || gaps.is_none_or(|gaps| gaps.validates(index)));
+                let expect = playback_expect(segment, gaps, index);
                 *slot.lock().unwrap_or_else(PoisonError::into_inner) = expect;
                 expect
             }
@@ -2332,7 +2342,7 @@ async fn fetch(
         None => {
             let placed = segment.expect.filter(|_| segment.trusted);
             client
-                .repaired(id, placed.map(|expect| Expect::at(expect.offset)))
+                .repaired(id, placed.and_then(|e| e.offset).map(Expect::at))
                 .await
         }
     };
@@ -2370,11 +2380,36 @@ async fn fetch(
     {
         return Ok((hole.filler.fill(hole.at, size).into(), true, false));
     }
+    let remember = |part: Option<u32>| {
+        if !strict
+            && !hole.speculative
+            && let Some(part) = part.and_then(std::num::NonZeroU32::new)
+            && let Some(gaps) = &hole.gaps
+        {
+            gaps.remember_part(hole.index, part, hole.gap_epoch);
+            if let Some(suppressed) = gaps.log() {
+                tracing::warn!(
+                    segment = hole.index,
+                    expected_part = expect.and_then(|e| e.number).map(std::num::NonZeroU32::get),
+                    posted_part = part.get(),
+                    suppressed,
+                    reason = "no eligible provider matched the NZB part number",
+                    "playing the first usable copy"
+                );
+            }
+        }
+    };
+    let relaxed = expect.and_then(Expect::as_posted);
     let body = if id.is_empty() {
         Err(Arc::new(Error::NotFound))
     } else {
         let resend = progress.clone();
-        let body = request(client, source, id, &priority, expect, probe, progress).await;
+        let body = request(client, source, id, &priority, expect, probe, progress)
+            .await
+            .map(|(data, provider, part)| {
+                remember(part);
+                (data, provider)
+            });
         match body {
             Ok((mut data, from_provider)) if strict_prefix => {
                 data.truncate(size);
@@ -2384,10 +2419,13 @@ async fn fetch(
             Err(error) if allow_unplaced => match &*error {
                 Error::Placement(placement) => {
                     unresolved(segment, hole, expect, placement);
-                    hole.expect.set(None);
-                    request(client, source, id, &priority, None, probe, resend)
+                    hole.expect.set(relaxed);
+                    request(client, source, id, &priority, relaxed, probe, resend)
                         .await
-                        .map(|(data, from_provider)| (data, true, from_provider))
+                        .map(|(data, from_provider, part)| {
+                            remember(part);
+                            (data, true, from_provider)
+                        })
                 }
                 _ => Err(error),
             },
@@ -2405,7 +2443,7 @@ async fn fetch(
                 if let Some(wait) = probe.and_then(|p| p.wait.as_ref()) {
                     wait.leave();
                 }
-                let expect = expect.filter(|_| !explained);
+                let expect = if explained { relaxed } else { expect };
                 hole.expect.set(expect);
                 match priority
                     .provider_body(client, id, probe, None, expect)
@@ -2414,15 +2452,21 @@ async fn fetch(
                     // As above: no copy fits an untrusted guess, so play one as posted.
                     Err(Error::Placement(placement)) if allow_unplaced => {
                         unresolved(segment, hole, expect, &placement);
-                        hole.expect.set(None);
+                        hole.expect.set(relaxed);
                         priority
-                            .provider_body(client, id, probe, None, None)
+                            .provider_body(client, id, probe, None, relaxed)
                             .await
-                            .map(|body| (body.data, true, true))
+                            .map(|(body, part)| {
+                                remember(part);
+                                (body.data, true, true)
+                            })
                             .map_err(Arc::new)
                     }
                     body => body
-                        .map(|body| (body.data, explained, true))
+                        .map(|(body, part)| {
+                            remember(part);
+                            (body.data, explained, true)
+                        })
                         .map_err(Arc::new),
                 }
             }
@@ -2452,7 +2496,7 @@ async fn fetch(
             }
             return Ok((data, false, from_provider));
         }
-        if !strict && (explained || expect.is_some()) {
+        if !strict && (explained || expect.is_some_and(|e| e.offset.is_some())) {
             if let Some(gaps) = &hole.gaps {
                 gaps.served(hole.index);
             }
@@ -2465,7 +2509,9 @@ async fn fetch(
         Ok((data, _, from_provider)) if data.len() == size => Ok((data, false, from_provider)),
         // The copy fits the layout's guess (the end of untrusted data needs only the bytes
         // a reader uses), or it was named above as fitting nowhere.
-        Ok((data, explained, from_provider)) if !strict && (explained || expect.is_some()) => {
+        Ok((data, explained, from_provider))
+            if !strict && (explained || expect.is_some_and(|e| e.offset.is_some())) =>
+        {
             Ok((resized(&data, size), false, from_provider))
         }
         Ok((data, _, from_provider)) => sized(&data, segment, size, hole, strict)
@@ -2529,12 +2575,12 @@ async fn request(
     expect: Option<Expect>,
     probe: Option<&Probe>,
     progress: Option<Progress>,
-) -> Result<(Bytes, bool), Arc<Error>> {
+) -> Result<(Bytes, bool, Option<u32>), Arc<Error>> {
     match source {
         Source::Direct => priority
             .provider_body(client, id, probe, progress.as_ref(), expect)
             .await
-            .map(|body| (body.data, true))
+            .map(|(body, part)| (body.data, true, part))
             .map_err(Arc::new),
         Source::Shared(cache) => {
             cache
@@ -2548,7 +2594,7 @@ async fn request(
         Source::Hedge { cache: None, hint } => client
             .provider_hedge_with(id, probe, None, expect, hint)
             .await
-            .map(|body| (body.data, true))
+            .map(|body| (body.data, true, None))
             .map_err(Arc::new),
     }
 }

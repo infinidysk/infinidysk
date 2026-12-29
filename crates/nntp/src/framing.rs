@@ -263,8 +263,10 @@ impl BodyFramer {
         let (State::Body(body) | State::ControlLine(body)) = &self.state else {
             return 0;
         };
-        let unplaced = body.check == PlacementCheck::Unplaced && self.expect.is_some();
+        let unplaced = body.check == PlacementCheck::Unplaced
+            && self.expect.is_some_and(|e| e.offset.is_some());
         if unplaced
+            || self.expect.is_some_and(|e| e.conflicts(body.header.part))
             || matches!(
                 body.check,
                 PlacementCheck::WrongOffset
@@ -536,7 +538,9 @@ impl BodyFramer {
             self.state = State::Finished;
             return Advance::done(0, false, Err(Error::TooLarge));
         }
-        let wrong_offset = expect.is_some_and(|e| e.offset != body.offset);
+        let wrong_offset = expect
+            .and_then(|e| e.offset)
+            .is_some_and(|offset| offset != body.offset);
         let (used, end) = body.sink.with(|data| {
             if data.capacity() == data.len() {
                 let extra = if body.check == PlacementCheck::Pending && body.header.part.is_some() {
@@ -908,7 +912,9 @@ impl BodyFramer {
     }
 
     fn wrong_offset(&self, offset: u64) -> bool {
-        self.expect.is_some_and(|expect| expect.offset != offset)
+        self.expect
+            .and_then(|e| e.offset)
+            .is_some_and(|start| start != offset)
     }
 
     fn misplaced(&self, offset: u64, len: usize) -> bool {

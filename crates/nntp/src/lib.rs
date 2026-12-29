@@ -182,7 +182,7 @@ pub trait Articles: Send + Sync {
             let key = infinidysk_core::repair::Omitted::for_segment(
                 self.repair_source(),
                 segment,
-                expect.map(|expect| expect.offset),
+                expect.and_then(|expect| expect.offset),
                 proof,
             )
             .map_err(|_| Error::Repair("invalid omitted article layout"))?

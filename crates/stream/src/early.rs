@@ -393,7 +393,7 @@ impl SegmentReader {
                     .map_err(|_| Rescue::Failed)?;
                 // This path never streams, retries placement, fills, pads or truncates.
                 if body.data.len() != bytes as usize
-                    || expect.is_some_and(|e| !e.admits_body(&body))
+                    || expect.is_some_and(|e| !e.admits_body(&body) || e.conflicts(body.part))
                 {
                     return Err(Rescue::Failed);
                 }
@@ -455,7 +455,7 @@ impl SegmentReader {
             };
             result
         };
-        let checked = race.expect.is_some();
+        let checked = race.expect.is_some_and(|e| e.offset.is_some());
         self.early.active = None;
         match result.unwrap_or(Err(Rescue::Failed)) {
             Ok((body, held)) => {

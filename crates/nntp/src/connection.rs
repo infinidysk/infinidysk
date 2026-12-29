@@ -1283,7 +1283,9 @@ impl Connection {
                                 && let Ok(body) = &result
                                 && let Some(progress) = progress
                                 && body.data.len() > sent
-                                && expect.is_none_or(|e| e.admits(body.offset, body.announced))
+                                && expect.is_none_or(|e| {
+                                    !e.conflicts(body.part) && e.admits(body.offset, body.announced)
+                                })
                                 && progress.wanted.load(Ordering::Relaxed)
                                 && !progress.tx.is_closed()
                             {

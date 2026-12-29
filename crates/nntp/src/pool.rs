@@ -1177,6 +1177,7 @@ impl Request {
         } else {
             if let (Ok(Some(body)), Some(sink)) =
                 (&result, self.tag.sink.as_ref().and_then(|s| s.get()))
+                && !self.tag.expect.is_some_and(|e| e.conflicts(body.part))
             {
                 sink(&self.message_id, self.tag.workload, body, true);
             }

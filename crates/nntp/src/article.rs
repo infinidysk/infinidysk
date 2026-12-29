@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -154,8 +155,12 @@ pub struct Body {
 /// What the caller's layout says about an article, checked against its yEnc headers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Expect {
-    /// Zero-based offset the article must be posted at.
-    pub offset: u64,
+    /// Required source offset, absent when retrying an untrusted layout as posted.
+    pub offset: Option<u64>,
+    /// Original NZB segment number, used only to prefer a provider copy.
+    pub number: Option<NonZeroU32>,
+    /// A conflict already searched to exhaustion by this playback session.
+    previous: Option<NonZeroU32>,
     /// Fewest bytes the article may hold.
     pub min_len: u32,
     /// Most bytes the article may hold.
@@ -167,7 +172,9 @@ impl Expect {
     #[must_use]
     pub const fn at(offset: u64) -> Self {
         Self {
-            offset,
+            offset: Some(offset),
+            number: None,
+            previous: None,
             min_len: 0,
             max_len: u32::MAX,
         }
@@ -177,7 +184,9 @@ impl Expect {
     #[must_use]
     pub const fn exact(offset: u64, len: u32) -> Self {
         Self {
-            offset,
+            offset: Some(offset),
+            number: None,
+            previous: None,
             min_len: len,
             max_len: len,
         }
@@ -188,19 +197,57 @@ impl Expect {
     #[must_use]
     pub const fn at_least(offset: u64, len: u32) -> Self {
         Self {
-            offset,
+            offset: Some(offset),
+            number: None,
+            previous: None,
             min_len: len,
             max_len: u32::MAX,
         }
     }
 
+    #[must_use]
+    pub const fn with_number(mut self, number: Option<NonZeroU32>) -> Self {
+        self.number = number;
+        self
+    }
+
+    /// Retain the number preference when the byte range was only a guess.
+    #[must_use]
+    pub fn as_posted(self) -> Option<Self> {
+        Some(Self {
+            offset: None,
+            number: Some(self.number?),
+            previous: self.previous,
+            min_len: 0,
+            max_len: u32::MAX,
+        })
+    }
+
+    #[must_use]
+    pub fn after_search(mut self, part: NonZeroU32) -> Self {
+        self.previous = Some(part);
+        self
+    }
+
+    #[must_use]
+    pub fn searched(self, part: Option<u32>) -> bool {
+        self.previous.is_some_and(|p| Some(p.get()) == part)
+    }
+
+    /// An absent or unusable part leaves the decision to byte placement.
+    #[must_use]
+    pub fn conflicts(self, part: Option<u32>) -> bool {
+        matches!((self.number, part.and_then(NonZeroU32::new)), (Some(a), Some(b)) if a != b)
+    }
+
     /// Whether an article posted at `offset` holding `len` bytes is the one expected.
     #[must_use]
     pub fn admits(&self, offset: u64, len: u64) -> bool {
-        offset == self.offset && (u64::from(self.min_len)..=u64::from(self.max_len)).contains(&len)
+        self.offset.is_none_or(|expected| expected == offset)
+            && (u64::from(self.min_len)..=u64::from(self.max_len)).contains(&len)
     }
 
-    /// Whether a body is the one expected.
+    /// Check byte placement alone. Verified local repairs take priority over posted numbers.
     #[must_use]
     pub fn admits_body(&self, body: &Body) -> bool {
         self.admits(body.offset, body.data.len() as u64)
@@ -228,17 +275,18 @@ impl Expect {
                 let (start, size) = (at, segment.size);
                 at = at.saturating_add(u64::from(size));
                 if segments.sizes_trusted {
-                    return Some(Self::exact(start, size));
+                    return Some(Self::exact(start, size).with_number(segment.number));
                 }
                 if segment.id.is_empty() || at <= data.start || start >= data.end {
                     return None;
                 }
-                Some(if at >= data.end {
+                let bounds = if at >= data.end {
                     let need = u32::try_from(data.end - start).unwrap_or(size);
                     Self::at_least(start, need)
                 } else {
                     Self::exact(start, size)
-                })
+                };
+                Some(bounds.with_number(segment.number))
             })
             .collect()
     }

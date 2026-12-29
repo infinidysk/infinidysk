@@ -335,7 +335,14 @@ async fn fetch(
     begin: u64,
     proof: Option<&Par2Proof>,
 ) -> Result<Vec<u8>, String> {
-    let error = match articles.read(segment, Some(Expect::at(begin)), proof).await {
+    let error = match articles
+        .read(
+            segment,
+            Some(Expect::exact(begin, segment.size).with_number(segment.number)),
+            proof,
+        )
+        .await
+    {
         Ok(data) if data.len() == segment.size as usize => return Ok(data.into()),
         Ok(_) => "decoded size differs from the layout".to_owned(),
         Err(e) => e.to_string(),
@@ -397,7 +404,14 @@ impl Fnv {
             self.write(&s.size.to_le_bytes());
             self.write(s.id.as_bytes());
             self.write(&[0]);
-            self.write(&[1]);
+            // Preserve the previous identity for unnumbered layouts. A number
+            // can change the provider copy whose container headers we walk.
+            if let Some(number) = s.number {
+                self.write(&[2]);
+                self.write(&number.get().to_le_bytes());
+            } else {
+                self.write(&[1]);
+            }
         }
     }
 
@@ -536,6 +550,71 @@ mod tests {
 
     type SliceEdit = (&'static str, fn(&mut SlicedFile));
 
+    #[tokio::test]
+    async fn container_and_spot_checks_read_the_matching_part() {
+        use crate::check::{self, Direct, Probe};
+        use infinidysk_nntp::{Client, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+        use infinidysk_testkit::{LoopbackServer, placed};
+        use std::time::Duration;
+
+        let segment = Segment {
+            id: "check@loopback".into(),
+            size: 4,
+            number: std::num::NonZeroU32::new(3),
+            fallbacks: Vec::new(),
+        };
+        let first = LoopbackServer::start([placed(&segment.id, 4, 5, 20, 8, b"nope")])
+            .await
+            .unwrap();
+        let second = LoopbackServer::start([placed(&segment.id, 3, 5, 20, 8, b"good")])
+            .await
+            .unwrap();
+        let provider = |server: &LoopbackServer, priority| {
+            let endpoint = Endpoint::new(
+                "127.0.0.1",
+                server.addr().port(),
+                TlsMode::Plain,
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let config = PoolConfig {
+                max_connections: 1,
+                min_connections: 0,
+                pipeline_depth: 1,
+                idle_timeout: Duration::from_secs(5),
+            };
+            Provider {
+                pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+                key: format!("p{priority}"),
+                name: String::new(),
+                priority,
+                backbone: None,
+            }
+        };
+        let client = Client::new([provider(&first, 0), provider(&second, 1)]);
+        let direct = Direct {
+            client: &client,
+            source: None,
+            meter: None,
+        };
+        assert_eq!(fetch(&direct, &segment, 8, None).await.unwrap(), b"good");
+        let expect = Expect::exact(8, 4).with_number(segment.number);
+        let (probe, data) = check::fetch(&direct, &segment, Some(expect), true, None).await;
+        assert!(matches!(probe, Probe::Present));
+        assert_eq!(data.unwrap(), "good");
+        assert_eq!((first.body_commands(), second.body_commands()), (2, 2));
+        let client = Client::new([provider(&first, 0)]);
+        let direct = Direct {
+            client: &client,
+            ..direct
+        };
+        let (probe, data) = check::fetch(&direct, &segment, Some(expect), false, None).await;
+        assert!(matches!(probe, Probe::Present));
+        assert_eq!(data.unwrap(), "nope");
+        assert_eq!(first.body_commands(), 3);
+    }
+
     fn encrypt_cbc(key: &Key, iv: [u8; BLOCK], plain: &[u8]) -> Vec<u8> {
         let mut data = plain.to_vec();
         let padded = data.len().next_multiple_of(BLOCK);
@@ -597,7 +676,8 @@ mod tests {
                 };
                 if let Some(expect) = expect {
                     assert_eq!(
-                        expect.offset, begin,
+                        expect.offset,
+                        Some(begin),
                         "article {id} requested at wrong posted offset"
                     );
                 }
@@ -1063,7 +1143,10 @@ mod tests {
         assert_eq!(source(&nzb), v2_source(&nzb));
         assert_ne!(source(&base), v2_source(&base));
 
-        let changes: [SliceEdit; 7] = [
+        let changes: [SliceEdit; 8] = [
+            ("source number changed", |f| {
+                f.slices[0].parts[0].segments.items[0].number = std::num::NonZeroU32::new(3);
+            }),
             ("skip changed", |f| f.slices[0].skip += 1),
             ("iv changed", |f| f.slices[1].crypt.iv[0] ^= 1),
             ("key bytes changed", |f| {

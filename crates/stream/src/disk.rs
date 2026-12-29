@@ -20,13 +20,11 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
 const MAGIC: &[u8; 4] = b"IDSC";
-/// Version 2 added where the article is posted, under the CRC. Files of version 1 are
-/// dropped when read, which
-/// also drops wrong articles cached before bodies were checked against their layout.
-const VERSION: u16 = 2;
-/// Magic, version, id length, data length, CRC32, posted offset, announced length. The
-/// CRC covers every byte of the file but itself.
-const HEADER: usize = 4 + 2 + 2 + 4 + 4 + 8 + 8;
+/// v3 adds the observed part under the checksum. A v2 entry has no record
+/// of whether the article carried a usable number.
+const VERSION: u16 = 3;
+const V2_HEADER: usize = 4 + 2 + 2 + 4 + 4 + 8 + 8;
+const HEADER: usize = V2_HEADER + 4;
 
 /// Where a cached article is posted, as its yEnc headers say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +32,23 @@ pub(crate) struct Posted {
     pub(crate) offset: u64,
     /// Bytes the headers announce, which can differ from the body's length.
     pub(crate) announced: u64,
+    /// None for a v2 disk entry. Zero for an observed header without a usable part.
+    pub(crate) part: Option<u32>,
+}
+
+impl Posted {
+    pub(crate) fn preferred(self, expect: Option<infinidysk_nntp::Expect>) -> bool {
+        expect
+            .is_none_or(|e| e.number.is_none() || (self.part.is_some() && !e.conflicts(self.part)))
+    }
+
+    fn header_len(self) -> usize {
+        if self.part.is_some() {
+            HEADER
+        } else {
+            V2_HEADER
+        }
+    }
 }
 /// Writes waiting for the writer; more are dropped, the cache is best effort.
 const QUEUED_WRITES: usize = 64;
@@ -194,7 +209,7 @@ impl Index {
 
     fn remove(&mut self, key: u128) {
         let old = if let Some(p) = self.pins.get_mut(&key) {
-            p.verified = false;
+            p.verified = None;
             let old = p.entry.take();
             self.protected -= old.map_or(0, |e| e.bytes);
             old
@@ -362,9 +377,7 @@ impl Disk {
             self.skipped.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        if self.queue(message_id, posted, data, false, queued).is_err() {
-            self.skipped.fetch_add(1, Ordering::Relaxed);
-        }
+        self.queue(message_id, posted, data, false, queued);
     }
 
     /// [`offer`](Self::offer) in place of the article's file, which held another copy.
@@ -377,12 +390,7 @@ impl Disk {
     /// race the writer.
     pub(crate) fn replace(&self, message_id: &str, posted: Posted, data: Bytes) {
         let queued = force_reserve_bytes(&self.queued_bytes, data.len());
-        if let Err(TrySendError::Full(write)) = self.queue(message_id, posted, data, true, queued) {
-            let writes = self.writes.clone();
-            // ponytail: one task per replacement while the writer is behind; replacements
-            // follow a passed-over copy, so they are rare.
-            tokio::spawn(async move { writes.send(write).await.ok() });
-        }
+        self.queue(message_id, posted, data, true, queued);
     }
 
     fn queue(
@@ -392,16 +400,28 @@ impl Disk {
         data: Bytes,
         replace: bool,
         queued: QueuedBytes,
-    ) -> Result<(), TrySendError<Write>> {
+    ) {
         let write = Write {
             message_id: message_id.into(),
             posted,
             data,
             replace,
+            pin_expect: None,
             done: None,
             _queued: queued,
         };
-        self.writes.try_send(write)
+        match self.writes.try_send(write) {
+            Ok(()) => {}
+            Err(TrySendError::Full(write)) if replace => {
+                let writes = self.writes.clone();
+                // ponytail: one task per replacement while the writer is behind. Replacements
+                // follow a passed-over copy, so they are rare.
+                tokio::spawn(async move { writes.send(write).await.ok() });
+            }
+            Err(_) => {
+                self.skipped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// The article's body and where it is posted.
@@ -496,7 +516,7 @@ impl Disk {
             Err(Unreadable::Read(_)) => {
                 let mut index = self.lock();
                 if let Some(pin) = index.pins.get_mut(&key) {
-                    pin.verified = false;
+                    pin.verified = None;
                     self.damage.fetch_add(1, Ordering::Release);
                 } else {
                     // An ordinary copy failed twice. Forget it but keep the
@@ -636,6 +656,7 @@ fn encode(message_id: &str, posted: Posted, data: &[u8]) -> Option<Vec<u8>> {
     file.extend_from_slice(&[0; 4]);
     file.extend_from_slice(&posted.offset.to_le_bytes());
     file.extend_from_slice(&posted.announced.to_le_bytes());
+    file.extend_from_slice(&posted.part?.to_le_bytes());
     file.extend_from_slice(message_id.as_bytes());
     file.extend_from_slice(data);
     let crc = checksum(&file);
@@ -660,6 +681,11 @@ fn posted_from_header(header: &[u8]) -> Posted {
     Posted {
         offset: u64_at(16),
         announced: u64_at(24),
+        part: header.get(V2_HEADER..HEADER).map(|bytes| {
+            let mut raw = [0; 4];
+            raw.copy_from_slice(bytes);
+            u32::from_le_bytes(raw)
+        }),
     }
 }
 
@@ -676,10 +702,14 @@ fn decode(file: Vec<u8>, message_id: &str) -> Result<(Bytes, Posted), Unreadable
         return Err(Damaged("not a cache file"));
     }
     let version = u16::from_le_bytes([low, high]);
-    if version != VERSION {
-        return Err(Unreadable::Version(version));
-    }
-    let (header, rest) = file.split_at_checked(HEADER).ok_or(Damaged("truncated"))?;
+    let header_len = match version {
+        VERSION => HEADER,
+        2 => V2_HEADER,
+        _ => return Err(Unreadable::Version(version)),
+    };
+    let (header, rest) = file
+        .split_at_checked(header_len)
+        .ok_or(Damaged("truncated"))?;
     let u16_at = |at: usize| u16::from_le_bytes([header[at], header[at + 1]]);
     let u32_at = |at: usize| {
         u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
@@ -697,7 +727,7 @@ fn decode(file: Vec<u8>, message_id: &str) -> Result<(Bytes, Posted), Unreadable
         return Err(Damaged("holds another article"));
     }
     let posted = posted_from_header(header);
-    Ok((Bytes::from(file).slice(HEADER + id_len..), posted))
+    Ok((Bytes::from(file).slice(header_len + id_len..), posted))
 }
 
 /// Indexes files left by earlier runs and removes their unfinished writes; `ours` is
@@ -802,6 +832,7 @@ struct Write {
     data: Bytes,
     /// Overwrites a file the article has; an offer never does.
     replace: bool,
+    pin_expect: Option<infinidysk_nntp::Expect>,
     done: Option<tokio::sync::oneshot::Sender<Result<(), PinError>>>,
     _queued: QueuedBytes,
 }
@@ -825,7 +856,7 @@ async fn write_behind(disk: Weak<Disk>, mut queue: mpsc::Receiver<Write>) {
 
 impl Disk {
     /// The writer owns the operation through rename, even if the pin is cancelled.
-    async fn store(&self, write: &Write, pin: bool) -> Result<(), PinError> {
+    async fn store(&self, write: &Write, mut pin: bool) -> Result<(), PinError> {
         let key = key(&write.message_id);
         let _change = self.changes.lock().await;
         if self.restoring.load(Ordering::Acquire) {
@@ -835,15 +866,28 @@ impl Disk {
         let (held, committed, ordinary) = {
             let mut index = self.lock();
             if let Some(p) = index.pins.get(&key) {
-                if !pin {
-                    return Err(PinError::Conflict);
-                }
                 let required = p.required();
+                if !pin {
+                    // A playback search can upgrade a verified fallback. No
+                    // ordinary insert can fill a reservation or undo a winner.
+                    if !write.replace
+                        || !write.posted.preferred(Some(required))
+                        || p.verified.is_none_or(|old| old.preferred(Some(required)))
+                    {
+                        return Err(PinError::Conflict);
+                    }
+                    pin = true;
+                }
                 if !required.admits(write.posted.offset, write.data.len() as u64) {
                     return Err(PinError::Placement(required));
                 }
-                if p.verified {
+                if let Some(old) = p.verified
+                    && (old.preferred(Some(required)) || !write.posted.preferred(Some(required)))
+                {
                     return Ok(());
+                }
+                if !write.posted.preferred(Some(required)) && write.pin_expect != Some(required) {
+                    return Err(PinError::Placement(required));
                 }
                 // Charge an inexact tail before the writer allocates its file.
                 if bytes > p.bytes {
@@ -909,9 +953,7 @@ impl Disk {
             let mut index = self.lock();
             index.insert(key, Entry { bytes, used: now() });
             if let Some(p) = index.pins.get_mut(&key) {
-                p.verified = pin
-                    && p.required()
-                        .admits(write.posted.offset, write.data.len() as u64);
+                p.verified = pin.then_some(write.posted);
                 // A shorter replacement frees space only after the rename.
                 let excess = p.bytes - bytes;
                 p.bytes = bytes;
@@ -947,7 +989,33 @@ mod tests {
     use super::*;
 
     const fn posted(offset: u64, announced: u64) -> Posted {
-        Posted { offset, announced }
+        Posted {
+            offset,
+            announced,
+            part: Some(3),
+        }
+    }
+
+    #[test]
+    fn legacy_copies_are_fallbacks_only_for_numbered_reads() {
+        let mut file = encode("a@b", posted(7, 4), b"body").unwrap();
+        file[4..6].copy_from_slice(&2_u16.to_le_bytes());
+        file.drain(V2_HEADER..HEADER);
+        let crc = checksum(&file);
+        file[12..16].copy_from_slice(&crc.to_le_bytes());
+        let (data, legacy) = decode(file, "a@b").unwrap();
+        let plain = infinidysk_nntp::Expect::exact(7, 4);
+        let numbered = plain.with_number(std::num::NonZeroU32::new(3));
+        assert_eq!(data, "body");
+        assert!(legacy.preferred(Some(plain)));
+        assert!(!legacy.preferred(Some(numbered)));
+        assert!(
+            Posted {
+                part: Some(0),
+                ..legacy
+            }
+            .preferred(Some(numbered))
+        );
     }
 
     #[test]
@@ -958,7 +1026,11 @@ mod tests {
             Some((Bytes::from_static(b"body"), posted(7, 4)))
         );
         let reason = |file: Vec<u8>, id| decode(file, id).unwrap_err().to_string();
-        for (at, what) in [(16, "posted offset"), (24, "announced length")] {
+        for (at, what) in [
+            (16, "posted offset"),
+            (24, "announced length"),
+            (32, "part"),
+        ] {
             let mut damaged = file.clone();
             damaged[at] ^= 1;
             assert_eq!(
@@ -987,7 +1059,7 @@ mod tests {
         let mut old = encode("a@b", posted(7, 4), b"body").unwrap();
         old[4..6].copy_from_slice(&1_u16.to_le_bytes());
         let old = decode(old, "a@b").unwrap_err();
-        assert_eq!(old.to_string(), "format version 1, not 2");
+        assert_eq!(old.to_string(), "format version 1, not 3");
         assert!(old.expected(), "an upgrade leaves files of the old version");
         // Version 1 had a 16-byte header, so its smallest files are shorter than ours.
         let mut small = b"IDSC".to_vec();
@@ -996,7 +1068,7 @@ mod tests {
         small.extend_from_slice(b"a@b");
         assert!(small.len() < HEADER);
         let small = decode(small, "a@b").unwrap_err();
-        assert_eq!(small.to_string(), "format version 1, not 2");
+        assert_eq!(small.to_string(), "format version 1, not 3");
 
         let missing = Unreadable::from(io::Error::from(io::ErrorKind::NotFound));
         assert_eq!(missing.to_string(), "file is missing");

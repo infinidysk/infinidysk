@@ -1194,10 +1194,12 @@ impl Client {
     ) -> Result<Body, Error> {
         self.provider_stream_body_ramping(message_id, probe, progress, expect, demand, false)
             .await
+            .map(|(body, _)| body)
     }
 
     /// Like [`Self::provider_stream_body`], marking open-ended read-ahead still in its
     /// initial ramp so provider pools cap per-connection wire depth until promoted.
+    /// The second result is the posted part of a fallback after a complete search.
     pub async fn provider_stream_body_ramping(
         &self,
         message_id: &str,
@@ -1206,7 +1208,7 @@ impl Client {
         expect: Option<Expect>,
         demand: &Demand,
         ramping: bool,
-    ) -> Result<Body, Error> {
+    ) -> Result<(Body, Option<u32>), Error> {
         let tag = Tag {
             workload: Workload::Stream,
             probe: probe.cloned(),
@@ -1216,7 +1218,7 @@ impl Client {
             ramping,
             ..Tag::UNTRACKED
         };
-        self.provider_body_tagged(message_id, tag).await
+        self.select_body(message_id, tag).await
     }
 
     /// [`body_with`](Self::body_with) for a dry run: a provider's miss is not remembered,
@@ -1354,6 +1356,9 @@ impl Client {
                 stats.tripped();
             }
             let body = result?.ok_or(Error::Protocol)?;
+            if expect.is_some_and(|e| e.conflicts(body.part)) {
+                return Err(Error::Unavailable);
+            }
             if let Some(sink) = sink.get() {
                 sink(&id, Workload::Stream, &body, false);
             }
@@ -1411,18 +1416,22 @@ impl Client {
     }
 
     async fn provider_body_tagged(&self, message_id: &str, tag: Tag) -> Result<Body, Error> {
-        let workload = tag.workload;
-        let cache = tag.cache;
-        let body = self
-            .request(Command::Body, message_id, tag)
-            .await?
-            .ok_or(Error::Protocol)?;
+        self.select_body(message_id, tag)
+            .await
+            .map(|(body, _)| body)
+    }
+
+    async fn select_body(&self, message_id: &str, tag: Tag) -> Result<(Body, Option<u32>), Error> {
+        let (workload, cache, expect) = (tag.workload, tag.cache, tag.expect);
+        let (body, exhausted) = self.request(Command::Body, message_id, tag).await?;
+        let body = body.ok_or(Error::Protocol)?;
         if cache != CachePolicy::SkipBody
+            && !expect.is_some_and(|e| e.conflicts(body.part))
             && let Some(sink) = self.sink.get()
         {
             sink(message_id, workload, &body, false);
         }
-        Ok(body)
+        Ok((body, exhausted))
     }
 
     /// Whether a verified repair or a provider can serve the article.
@@ -1497,7 +1506,7 @@ impl Client {
         command: Command,
         message_id: &str,
         base: Tag,
-    ) -> Result<Option<Body>, Error> {
+    ) -> Result<(Option<Body>, Option<u32>), Error> {
         if message_id.is_empty() {
             return Err(Error::NotFound);
         }
@@ -1510,7 +1519,7 @@ impl Client {
         loop {
             let outcome = self.cascade(&providers, command, message_id, &base).await;
             if matches!(outcome.result, Ok(_) | Err(Error::BudgetSpent)) {
-                return outcome.result;
+                return outcome.result.map(|body| (body, outcome.exhausted_part));
             }
             let retired = outcome.retired
                 || providers
@@ -1544,7 +1553,7 @@ impl Client {
             {
                 stats.failed(base.workload);
             }
-            return result;
+            return result.map(|body| (body, None));
         }
     }
 
@@ -1563,6 +1572,7 @@ impl Client {
         if providers.is_empty() {
             return CascadeOutcome {
                 result: Err(Error::Unavailable),
+                exhausted_part: None,
                 failed_stats: None,
                 retired: false,
             };
@@ -1623,6 +1633,7 @@ impl Client {
                         EntryStep::Done(result) => {
                             return CascadeOutcome {
                                 result,
+                                exhausted_part: None,
                                 failed_stats: None,
                                 retired,
                             };
@@ -1647,6 +1658,7 @@ impl Client {
                         EntryStep::Done(result) => {
                             return CascadeOutcome {
                                 result,
+                                exhausted_part: None,
                                 failed_stats: None,
                                 retired,
                             };
@@ -1671,6 +1683,21 @@ impl Client {
                 state.unchecked_quotas.clear();
                 state.quota_skipped = false;
             }
+        }
+        // A part number is a preference. Only fully decoded copies that passed the
+        // caller's byte bounds get here. A hedge must never settle for a conflict.
+        if let Some(body) = state.fallback {
+            let complete = !(retired || state.skipped || state.failed || state.quota_skipped);
+            return CascadeOutcome {
+                exhausted_part: body.part.filter(|_| complete),
+                result: if is_hedge {
+                    Err(Error::Unavailable)
+                } else {
+                    Ok(Some(body))
+                },
+                failed_stats: None,
+                retired,
+            };
         }
         // A misplaced copy outranks another provider's corrupt one: it is the evidence
         // that the layout and the provider disagree.
@@ -1706,6 +1733,7 @@ impl Client {
         };
         CascadeOutcome {
             result: Err(error),
+            exhausted_part: None,
             failed_stats,
             retired,
         }
@@ -1896,6 +1924,20 @@ impl Client {
                 } else {
                     Outcome::Miss
                 });
+                if let Some(copy) = &body
+                    && req.base.expect.is_some_and(|e| e.conflicts(copy.part))
+                {
+                    // This backbone answered successfully. Do not poison its miss
+                    // cache, or let a later bad copy displace the first usable one.
+                    if !req.is_hedge && req.base.expect.is_some_and(|e| e.searched(copy.part)) {
+                        return EntryStep::Done(Ok(body));
+                    }
+                    state.missed.extend(backbone);
+                    if state.fallback.is_none() {
+                        state.fallback = body;
+                    }
+                    return EntryStep::Attempted;
+                }
                 if let Some((placement, _)) = &state.placed {
                     tracing::debug!(
                         provider = entry.provider.name.as_str(),
@@ -1971,6 +2013,7 @@ struct CascadeReq<'a> {
 
 #[derive(Default)]
 struct CascadeState<'a> {
+    fallback: Option<Body>,
     last_error: Option<(Error, &'a Arc<Stats>)>,
     skipped: bool,
     quota_skipped: bool,
@@ -1997,6 +2040,7 @@ impl<'a> CascadeState<'a> {
 }
 
 struct CascadeOutcome {
+    exhausted_part: Option<u32>,
     result: Result<Option<Body>, Error>,
     failed_stats: Option<Arc<Stats>>,
     retired: bool,

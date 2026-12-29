@@ -28,11 +28,39 @@ const TYPICAL_SEGMENT: u64 = 700 * 1024;
 
 /// Body bytes and whether this call fetched them directly from a provider (not memory,
 /// disk or a joined flight).
-type Served = Result<(Bytes, bool), Arc<Error>>;
-type Fetched = Result<Entry, Arc<Error>>;
-/// A body, and whether it came from the disk tier.
-type Landed = Result<(Entry, bool), Arc<Error>>;
+type Served = Result<(Bytes, bool, Option<u32>), Arc<Error>>;
+/// A search result belongs to this flight, never to the cached article itself.
+#[derive(Clone)]
+struct Hit {
+    entry: Entry,
+    tier: Option<Tier>,
+    exhausted_part: Option<u32>,
+}
+
+type Landed = Result<Hit, Arc<Error>>;
 type Flight = Shared<BoxFuture<'static, Landed>>;
+
+/// Only a preferred result displaces an earlier, correctly placed cache copy.
+/// A failed provider search stays eligible for a retry after recovery.
+fn prefer_first(
+    result: Landed,
+    fallback: Option<Entry>,
+    tier: Tier,
+    expect: Option<Expect>,
+) -> Landed {
+    let Some(entry) = fallback else { return result };
+    match result {
+        Ok(hit) if hit.entry.fits(expect) => Ok(hit),
+        other => Ok(Hit {
+            exhausted_part: other
+                .ok()
+                .and_then(|hit| hit.exhausted_part)
+                .and(entry.posted.part),
+            entry,
+            tier: Some(tier),
+        }),
+    }
+}
 
 /// A decoded body and where it is posted.
 #[derive(Clone, Debug)]
@@ -48,12 +76,19 @@ impl Entry {
             posted: Posted {
                 offset: body.offset,
                 announced: body.announced,
+                part: Some(body.part.unwrap_or(0)),
             },
         }
     }
 
     /// Check placement against the decoded bytes kept in the cache.
     fn fits(&self, expect: Option<Expect>) -> bool {
+        self.placed(expect)
+            && (self.posted.preferred(expect)
+                || expect.is_some_and(|e| e.searched(self.posted.part)))
+    }
+
+    fn placed(&self, expect: Option<Expect>) -> bool {
         expect.is_none_or(|expect| expect.admits(self.posted.offset, self.data.len() as u64))
     }
 }
@@ -128,7 +163,7 @@ impl Priority {
         probe: Option<&Probe>,
         progress: Option<&Progress>,
         expect: Option<Expect>,
-    ) -> Result<Body, Error> {
+    ) -> Result<(Body, Option<u32>), Error> {
         match self {
             Self::Stream { demand, ramping } => {
                 client
@@ -137,11 +172,10 @@ impl Priority {
                     )
                     .await
             }
-            Self::Background(workload) => {
-                client
-                    .provider_body_with(message_id, *workload, probe, progress, expect)
-                    .await
-            }
+            Self::Background(workload) => client
+                .provider_body_with(message_id, *workload, probe, progress, expect)
+                .await
+                .map(|body| (body, None)),
         }
     }
 }
@@ -241,11 +275,17 @@ impl Cache {
     /// flight or memory hit but must still wait for the disk acknowledgment.
     pub async fn fill_pin(&self, client: &Client, article: &PinArticle) -> Result<(), PinError> {
         let disk = self.disk().ok_or(PinError::Disabled)?;
-        if disk.verify(article).await? {
+        let offline = disk.verify(article).await?;
+        if offline && disk.preferred_pin(article) {
             return Ok(());
         }
         let fits = |entry: &Entry| entry.fits(Some(article.expect));
-        let mut local = self.memory.get(&article.id).filter(fits);
+        let memory = self.memory.get(&article.id);
+        let mut fallback = memory
+            .as_ref()
+            .filter(|e| e.placed(Some(article.expect)))
+            .cloned();
+        let mut local = memory.filter(fits);
         if local.is_none() {
             let flight = self
                 .inflight
@@ -255,10 +295,13 @@ impl Cache {
                 .get(&article.id)
                 .and_then(|f| f.future.upgrade());
             if let Some(flight) = flight
-                && let Ok((entry, _)) = flight.await
-                && fits(&entry)
+                && let Ok(Hit { entry, .. }) = flight.await
             {
-                local = Some(entry);
+                if fits(&entry) {
+                    local = Some(entry);
+                } else if entry.placed(Some(article.expect)) {
+                    fallback = Some(entry);
+                }
             }
         }
         let entry = if let Some(entry) = local {
@@ -279,8 +322,12 @@ impl Cache {
                     } else {
                         PinError::Provider
                     }
-                })?;
-            Entry::new(&body)
+                });
+            match body {
+                Ok(body) => Entry::new(&body),
+                Err(_) if offline && disk.verified_pin(article) => return Ok(()),
+                Err(error) => fallback.ok_or(error)?,
+            }
         };
         disk.write_pin(article, entry.posted, entry.data).await
     }
@@ -447,7 +494,15 @@ impl Cache {
     /// is held, on disk too when the caller found that copy there and passed it over.
     fn keep(&self, message_id: &str, entry: &Entry, checked: bool, replace_disk: bool) {
         if let Some(disk) = self.disk() {
-            if checked && replace_disk {
+            // A bypassed RAM entry may still be waiting in the disk writer's
+            // queue. Order its replacement behind it even before it is indexed.
+            if checked
+                && (replace_disk
+                    || self
+                        .memory
+                        .peek(message_id)
+                        .is_some_and(|old| old.posted.part != entry.posted.part))
+            {
                 disk.replace(message_id, entry.posted, entry.data.clone());
             } else {
                 disk.offer(message_id, entry.posted, entry.data.clone());
@@ -466,7 +521,7 @@ impl Cache {
             announced = entry.posted.announced,
             len = entry.data.len(),
             ?expect,
-            "passing over a cached copy posted elsewhere"
+            "passing over a cached copy that differs from the requested segment"
         );
     }
 
@@ -529,12 +584,16 @@ impl Cache {
             .load(Ordering::Relaxed)
             .then(|| self.memory.get(message_id))
             .flatten();
+        let mut fallback = None;
         if let Some(entry) = cached {
             if entry.fits(expect) {
                 self.served(&self.memory_hits, &entry.data, Tier::Memory, probe);
-                return Ok((entry.data, false));
+                return Ok((entry.data, false, None));
             }
             self.bypass(message_id, &entry, expect, Tier::Memory);
+            if entry.placed(expect) {
+                fallback = Some(entry);
+            }
         }
         let (flight, joined) = self.flight(
             client,
@@ -545,76 +604,59 @@ impl Cache {
             progress.clone(),
         );
         let landed = flight.await;
-        let Some(Joined {
+        let result = if let Some(Joined {
             expect: theirs,
             follow,
         }) = joined
-        else {
-            let (entry, from_disk) = landed?;
-            if from_disk {
-                self.served(&self.disk_hits, &entry.data, Tier::Disk, probe);
+        {
+            drop(follow);
+            // Only an identical request can reuse the leader's exhaustive search.
+            match landed {
+                Ok(mut hit) if theirs == expect || hit.entry.fits(expect) => {
+                    if theirs != expect {
+                        hit.exhausted_part = None;
+                    }
+                    hit.tier = Some(Tier::Shared);
+                    return self
+                        .serve(prefer_first(Ok(hit), fallback, Tier::Memory, expect), probe);
+                }
+                Ok(hit) => {
+                    self.bypass(message_id, &hit.entry, expect, Tier::Shared);
+                    if hit.entry.placed(expect) {
+                        fallback.get_or_insert(hit.entry);
+                    }
+                }
+                // Only a definitive miss is independent of the caller's layout.
+                Err(error) if theirs == expect || matches!(*error, Error::NotFound) => {
+                    return fallback.map(|entry| (entry.data, false, None)).ok_or(error);
+                }
+                Err(_) => {}
             }
-            return Ok((entry.data, !from_disk));
+            leave(probe);
+            self.provided(
+                message_id,
+                expect,
+                true,
+                priority.provider_body(client, message_id, probe, progress.as_ref(), expect),
+            )
+            .await
+        } else {
+            landed
         };
-        drop(follow);
-        // Another reader's fetch checked its own layout, not this one.
-        match landed {
-            Ok((entry, _)) if entry.fits(expect) => {
-                self.served(&self.joined, &entry.data, Tier::Shared, probe);
-                Ok((entry.data, false))
-            }
-            Ok((entry, _)) => {
-                self.bypass(message_id, &entry, expect, Tier::Shared);
-                leave(probe);
-                let fetched = self
-                    .direct(
-                        client,
-                        message_id,
-                        priority,
-                        expect,
-                        probe,
-                        progress.as_ref(),
-                    )
-                    .await;
-                fetched.map(|entry| (entry.data, true))
-            }
-            // A fetch with another expectation may have rejected a copy that fits this
-            // one, as misplaced or behind a provider that failed after it. Only a miss
-            // everywhere holds for every expectation.
-            Err(error) if theirs != expect && !matches!(*error, Error::NotFound) => {
-                leave(probe);
-                let fetched = self
-                    .direct(
-                        client,
-                        message_id,
-                        priority,
-                        expect,
-                        probe,
-                        progress.as_ref(),
-                    )
-                    .await;
-                fetched.map(|entry| (entry.data, true))
-            }
-            Err(error) => Err(error),
-        }
+        self.serve(prefer_first(result, fallback, Tier::Memory, expect), probe)
     }
 
-    /// Fetches from providers outside any shared flight, keeping the result.
-    async fn direct(
-        &self,
-        client: &Client,
-        message_id: &str,
-        priority: &Priority,
-        expect: Option<Expect>,
-        probe: Option<&Probe>,
-        progress: Option<&Progress>,
-    ) -> Fetched {
-        self.provided(message_id, expect, false, async {
-            priority
-                .provider_body(client, message_id, probe, progress, expect)
-                .await
-        })
-        .await
+    fn serve(&self, result: Landed, probe: Option<&Probe>) -> Served {
+        let hit = result?;
+        if let Some(tier) = hit.tier {
+            let counter = match tier {
+                Tier::Disk => &self.disk_hits,
+                Tier::Memory => &self.memory_hits,
+                Tier::Shared => &self.joined,
+            };
+            self.served(counter, &hit.entry.data, tier, probe);
+        }
+        Ok((hit.entry.data, hit.tier.is_none(), hit.exhausted_part))
     }
 
     /// Keep only an accepted early winner, without replacing the shared flight.
@@ -637,9 +679,10 @@ impl Cache {
                 client
                     .provider_hedge_with(message_id, probe, None, expect, hint)
                     .await
+                    .map(|body| (body, None))
             })
             .await;
-        fetched.map(|entry| (entry.data, true))
+        fetched.map(|hit| (hit.entry.data, true, None))
     }
 
     /// The body `request` gets from providers, kept for later readers.
@@ -648,13 +691,18 @@ impl Cache {
         message_id: &str,
         expect: Option<Expect>,
         replace_disk: bool,
-        request: impl Future<Output = Result<Body, Error>>,
-    ) -> Fetched {
+        request: impl Future<Output = Result<(Body, Option<u32>), Error>>,
+    ) -> Landed {
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let body = request.await.map_err(Arc::new)?;
+        let (body, exhausted_part) = request.await.map_err(Arc::new)?;
         let entry = Entry::new(&body);
-        self.keep(message_id, &entry, expect.is_some(), replace_disk);
-        Ok(entry)
+        let checked = expect.is_some_and(|e| e.offset.is_some() && !e.conflicts(body.part));
+        self.keep(message_id, &entry, checked, replace_disk);
+        Ok(Hit {
+            entry,
+            tier: None,
+            exhausted_part,
+        })
     }
 
     fn served(&self, counter: &AtomicU64, data: &Bytes, tier: Tier, probe: Option<&Probe>) {
@@ -734,17 +782,30 @@ impl Cache {
         );
         let flight = async move {
             let mut passed_over = false;
+            let mut fallback = None;
             if let Some(disk) = cache.disk()
                 && let Some((data, posted)) = disk.get(&landing.key, probe.as_ref()).await
             {
                 let entry = Entry { data, posted };
                 if entry.fits(expect) {
                     // Only a checked hit replaces what a concurrent fetch kept meanwhile.
-                    cache.remember(&landing.key, entry.clone(), expect.is_some());
-                    return Ok((entry, true));
+                    cache.remember(
+                        &landing.key,
+                        entry.clone(),
+                        expect.is_some_and(|e| e.offset.is_some())
+                            && entry.posted.preferred(expect),
+                    );
+                    return Ok(Hit {
+                        entry,
+                        tier: Some(Tier::Disk),
+                        exhausted_part: None,
+                    });
                 }
                 cache.bypass(&landing.key, &entry, expect, Tier::Disk);
                 passed_over = true;
+                if entry.placed(expect) {
+                    fallback = Some(entry);
+                }
             }
             let body = cache
                 .provided(&landing.key, expect, passed_over, async {
@@ -760,7 +821,7 @@ impl Cache {
                 })
                 .await;
             drop(landing);
-            Ok((body?, false))
+            prefer_first(body, fallback, Tier::Disk, expect)
         }
         .boxed()
         .shared();
@@ -841,6 +902,7 @@ mod tests {
             posted: Posted {
                 offset: 0,
                 announced: data.len() as u64,
+                part: Some(0),
             },
             data,
         }
