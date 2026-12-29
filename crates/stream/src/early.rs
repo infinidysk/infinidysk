@@ -38,7 +38,7 @@ pub(super) struct Early {
 #[derive(Default)]
 pub(super) struct Search {
     pub(super) expect: Option<Expect>,
-    pub(super) fallback: Option<Box<(Body, Held)>>,
+    pub(super) fallback: Option<Box<(Body, Option<Held>)>>,
 }
 
 struct Race {
@@ -408,7 +408,7 @@ impl SegmentReader {
                     if active.expect != expect {
                         return Err(Rescue::Cancelled);
                     }
-                    active.fallback = Some(Box::new((body, held)));
+                    active.fallback = Some(Box::new((body, Some(held))));
                     drop(active);
                     return Ok(None);
                 }
@@ -423,8 +423,12 @@ impl SegmentReader {
     }
 
     /// A seek may abandon a failed primary without ever polling the head.
-    pub(super) fn early_fallback(&self, fetch: &super::Fetch, index: usize) -> Option<Fetched> {
-        if !fetch.checked {
+    pub(super) fn take_fallback(
+        &self,
+        fetch: &super::Fetch,
+        index: usize,
+    ) -> Option<(bytes::Bytes, Option<Held>)> {
+        if !fetch.checked && !fetch.waited {
             return None;
         }
         let (expect, copy) = {
@@ -435,7 +439,7 @@ impl SegmentReader {
         if let Some(cache) = &self.cache {
             cache.hedge_winner(&self.layout.segments[index].message_id, &body, expect);
         }
-        Some((body.data, Some(held), false))
+        Some((body.data, held))
     }
 
     pub(super) fn cancel_early(&mut self) {

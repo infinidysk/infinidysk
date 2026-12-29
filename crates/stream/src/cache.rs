@@ -51,7 +51,7 @@ impl Lookup {
     fn retain(&mut self, entry: Entry, tier: Tier) {
         if entry.placed(self.expect) {
             self.fallback.get_or_insert((entry, tier));
-            self.replace.get_or_insert(Replacement::Upgrade);
+            self.replace = Some(Replacement::Upgrade);
         } else {
             // The same bypass can happen in RAM, on disk or in a joined flight.
             self.replace = Some(Replacement::Misplaced);

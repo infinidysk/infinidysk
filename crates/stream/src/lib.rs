@@ -1007,7 +1007,7 @@ impl SegmentReader {
     /// (which is still reported) or the reader already streamed all of it (that one
     /// finishes in the background so a CRC failure is still reported).
     fn cancel(&self, mut fetch: Fetch, index: usize) {
-        if self.early_fallback(&fetch, index).is_some() {
+        if self.take_fallback(&fetch, index).is_some() {
             fetch.task.abort();
             return;
         }
@@ -1372,19 +1372,24 @@ impl SegmentReader {
 
     /// Try a held copy before applying the gap policy to the head's error.
     fn settle(&self, error: io::Error, gap_epoch: u64) -> io::Result<Fetched> {
-        if let Some(fetched) = self.early_fallback(&self.pending[0], self.head) {
+        let segment = &self.layout.segments[self.head];
+        let size = usize::try_from(segment.size).unwrap_or(usize::MAX);
+        if let Some((mut data, held)) = self.take_fallback(&self.pending[0], self.head) {
             self.note(Event::HedgeWon {
                 segment: segment_id(self.head),
             });
-            self.record_rescue(self.head, infinidysk_core::trace::Rescue::Won);
-            return Ok(fetched);
+            if held.is_some() {
+                self.record_rescue(self.head, infinidysk_core::trace::Rescue::Won);
+            }
+            if data.len() != size {
+                data = resized(&data, size);
+            }
+            return Ok((data, held, false));
         }
         let gap_error = provider_error(&error).filter(|e| !self.strict && is_gap(e));
         let Some(gap_error) = gap_error else {
             return Err(error);
         };
-        let segment = &self.layout.segments[self.head];
-        let size = usize::try_from(segment.size).unwrap_or(usize::MAX);
         Ok((
             gap(segment, &self.hole(self.head, gap_epoch), size, gap_error),
             None,
@@ -1732,11 +1737,8 @@ impl SegmentReader {
                 self.hole(self.head, gap_epoch),
                 self.head,
             );
-            let head_expect = self.pending[0]
-                .search
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .expect;
+            let search = Arc::clone(&self.pending[0].search);
+            let head_expect = search.lock().unwrap_or_else(PoisonError::into_inner).expect;
             let hole = Hole {
                 speculative: true,
                 expect: ExpectPolicy::Fixed(head_expect),
@@ -1754,6 +1756,7 @@ impl SegmentReader {
                 let source = Source::Hedge {
                     cache: cache.as_ref(),
                     primary_failed: &rescue,
+                    search: &search,
                     hint,
                 };
                 fetch(
@@ -2249,6 +2252,7 @@ enum Source<'a> {
     Hedge {
         cache: Option<&'a Arc<Cache>>,
         primary_failed: &'a Notify,
+        search: &'a Mutex<early::Search>,
         hint: HedgeHint,
     },
 }
@@ -2617,14 +2621,27 @@ async fn request(
             cache,
             hint,
             primary_failed,
+            search,
         } => {
-            let body = client
+            let mut body = client
                 .provider_hedge_with(id, probe, None, expect, hint)
                 .await
                 .map_err(Arc::new)?;
             // The primary may still deliver a matching copy. Keep the hedge's
             // fully decoded fallback until failure, without holding a permit.
             if expect.is_some_and(|e| e.conflicts(body.part)) {
+                // Preserve the first placed copy across cancellation and
+                // keep the primary from retrying it without placement bounds.
+                if expect.is_some_and(|e| e.offset.is_some()) {
+                    let mut active = search.lock().unwrap_or_else(PoisonError::into_inner);
+                    if active.expect == expect {
+                        body = active
+                            .fallback
+                            .get_or_insert_with(|| Box::new((body, None)))
+                            .0
+                            .clone();
+                    }
+                }
                 primary_failed.notified().await;
             }
             if let Some(cache) = cache {
