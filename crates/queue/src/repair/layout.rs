@@ -9,6 +9,7 @@ use crate::nzb;
 #[derive(Clone)]
 struct Slot {
     id: Option<String>,
+    number: Option<std::num::NonZeroU32>,
     range: Option<Range<u64>>,
     damage: Option<Damage>,
 }
@@ -84,10 +85,10 @@ fn contiguous(range: &Range<u64>, offset: u64, length: u64) -> bool {
 impl Slots {
     pub fn expect(&self, index: usize) -> Option<Expect> {
         let range = self.parts[index].range.as_ref()?;
-        Some(Expect::exact(
-            range.start,
-            u32::try_from(range.end - range.start).ok()?,
-        ))
+        Some(
+            Expect::exact(range.start, u32::try_from(range.end - range.start).ok()?)
+                .with_number(self.parts[index].number),
+        )
     }
 
     /// A surplus listing can hide a gap. Validate every posted part and range
@@ -101,6 +102,7 @@ impl Slots {
 
         let mut slots = Self::default();
         let count = file.segments.len();
+        let numbered = file.numbered();
         // Digest table, surplus entries and one set of probed IDs. Drop the
         // digest table before probing. Slot and message-ID storage is separate.
         let scratch = count
@@ -159,15 +161,18 @@ impl Slots {
                     // until any missing offset has been tried on other providers.
                     budget.metadata(entry.id.len())?;
                     let mut spare = entry.id.clone();
+                    let mut source = entry.part(numbered);
                     if entry.number == i64::from(number)
                         && let Some(id) = &mut slots.parts[index].id
                     {
                         std::mem::swap(id, &mut spare);
+                        std::mem::swap(&mut slots.parts[index].number, &mut source);
                     }
-                    extra.push((index, spare));
+                    extra.push((index, spare, source));
                 } else {
                     budget.metadata(entry.id.len())?;
                     slots.parts[index].id = Some(entry.id.clone());
+                    slots.parts[index].number = entry.part(numbered);
                 }
             }
         }
@@ -193,7 +198,7 @@ impl Slots {
             );
             let mut asked = HashSet::new();
             let mut found = None;
-            'copies: for (i, (occupied, spare)) in extra.iter().enumerate() {
+            'copies: for (i, (occupied, spare, _)) in extra.iter().enumerate() {
                 for id in [Some(spare.as_str()), slots.id(*occupied)]
                     .into_iter()
                     .flatten()
@@ -218,15 +223,17 @@ impl Slots {
                 }
             }
             if let Some((i, swap, body)) = found {
-                let (occupied, mut spare) = extra.swap_remove(i);
+                let (occupied, mut spare, mut source) = extra.swap_remove(i);
                 if swap && let Some(id) = &mut slots.parts[occupied].id {
                     std::mem::swap(id, &mut spare);
+                    std::mem::swap(&mut slots.parts[occupied].number, &mut source);
                 }
                 slots.observe(index, &body, budget)?;
                 slots.parts[index].id = Some(spare);
+                slots.parts[index].number = source;
             }
         }
-        for (_, id) in extra {
+        for (_, id, _) in extra {
             budget.refund(id.len());
         }
         budget.refund(reserved + scratch);
@@ -273,6 +280,7 @@ impl Slots {
             Ok::<_, Error>(count.max(number))
         })?;
         slots.grow(count, budget)?;
+        let numbered = file.numbered();
         for segment in &file.segments {
             let number = usize::try_from(segment.number)
                 .ok()
@@ -281,6 +289,7 @@ impl Slots {
                     "NZB part numbers cannot place unavailable articles",
                 ))?;
             budget.metadata(segment.id.len())?;
+            slots.parts[number - 1].number = segment.part(numbered);
             if slots.parts[number - 1]
                 .id
                 .replace(segment.id.clone())
@@ -310,6 +319,7 @@ impl Slots {
             length,
             Slot {
                 id: None,
+                number: None,
                 range: None,
                 damage: Some(Damage::Omitted),
             },
@@ -457,6 +467,7 @@ impl Slots {
             offset = range.end;
             articles.push(Article {
                 id: None,
+                number: slot.number,
                 range,
                 damage: slot.damage,
             });
@@ -515,6 +526,7 @@ mod tests {
                     id: format!("{number}@test"),
                     bytes: 10,
                     number,
+                    disputed: false,
                 })
                 .collect(),
             gap: false,

@@ -759,6 +759,8 @@ pub enum Damage {
 pub struct Article {
     /// None for an omitted part; its identity is the set/file ID plus this source range.
     pub id: Option<String>,
+    /// Original NZB entry. A reconstructed slot has no number of its own.
+    number: Option<std::num::NonZeroU32>,
     pub range: Range<u64>,
     /// NNTP/yEnc observation only; PAR2 verification may find additional damage.
     pub damage: Option<Damage>,
@@ -768,7 +770,7 @@ impl Article {
     fn placement(&self) -> Expect {
         let len = u32::try_from(self.range.end - self.range.start)
             .expect("finalized article ranges fit MAX_DECODED_LEN");
-        Expect::exact(self.range.start, len)
+        Expect::exact(self.range.start, len).with_number(self.number)
     }
 }
 

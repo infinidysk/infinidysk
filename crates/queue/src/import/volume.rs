@@ -209,49 +209,67 @@ impl Volume {
         };
         // A body posted elsewhere is never the bytes this place needs, trusted sizes or
         // not: an id listed twice can name another part on another provider in each place.
-        let expect = (trusted || !segment.id.is_empty()).then_some(Expect::exact(at, segment.size));
-        if !segment.id.is_empty()
-            && let Some((part, len)) = job.held(&segment.id, at, range.clone())
-            && len == u64::from(segment.size)
-        {
-            return Ok(part);
-        }
+        let expect = (trusted || !segment.id.is_empty())
+            .then_some(Expect::exact(at, segment.size).with_number(segment.number));
+        let held = job
+            .held(&segment.id, at, range.clone())
+            .filter(|(_, len, _)| !segment.id.is_empty() && *len == u64::from(segment.size));
+        let fallback = match held {
+            Some((bytes, _, part)) if expect.is_some_and(|e| e.conflicts(part)) => Some(bytes),
+            Some((bytes, _, _)) => return Ok(bytes),
+            None => None,
+        };
         let cached = !segment.id.is_empty()
             && job.bodies().entries.get(&segment.id).is_some_and(|held| {
                 held.offset == at && held.len == u64::from(segment.size) && held.data().is_some()
             });
-        let data = if job.inspected() && !cached && !segment.id.is_empty() {
-            fetch(job, &segment.id, expect)
+        let (data, part) = if let Some(bytes) = fallback {
+            // The job may only have kept the requested edge. Search for a better
+            // copy without losing that edge or bypassing inspection limits.
+            match fetch(job, &segment.id, expect).await {
+                Ok(Some(body)) if expect.is_none_or(|e| !e.conflicts(body.part)) => {
+                    (body.data, body.part)
+                }
+                Ok(_) | Err(Error::Retry(_)) => return Ok(bytes),
+                Err(error) => return Err(error),
+            }
+        } else if job.inspected() && !cached && !segment.id.is_empty() {
+            let body = fetch(job, &segment.id, expect)
                 .await?
-                .ok_or_else(|| missing(&self.name))?
-                .data
+                .ok_or_else(|| missing(&self.name))?;
+            (body.data, body.part)
         } else {
-            job.read(segment, expect, proof)
-                .await
-                .map_err(|error| match error {
-                    infinidysk_nntp::Error::NotFound => {
-                        job.missed(&segment.id);
-                        missing(&self.name)
-                    }
-                    infinidysk_nntp::Error::CrcMismatch { .. }
-                    | infinidysk_nntp::Error::Yenc(_)
-                    | infinidysk_nntp::Error::TooLarge
-                    | infinidysk_nntp::Error::InvalidArgument(_) => missing(&self.name),
-                    // Every copy is posted at another place: the layout or the NZB is
-                    // wrong, not the providers.
-                    infinidysk_nntp::Error::Placement(placement) => {
-                        tracing::debug!(
-                            target: "infinidysk_queue::import",
-                            file = %self.name,
-                            expected_offset = at,
-                            offset = placement.offset,
-                            len = placement.len,
-                            "no copy of a segment is posted where the layout puts it"
-                        );
-                        misplaced(&self.name)
-                    }
-                    error => Error::Retry(error),
-                })?
+            let result = if segment.id.is_empty() {
+                job.read(segment, expect, proof)
+                    .await
+                    .map(|data| (data, None))
+            } else {
+                job.article(&segment.id, expect).await
+            };
+            result.map_err(|error| match error {
+                infinidysk_nntp::Error::NotFound => {
+                    job.missed(&segment.id);
+                    missing(&self.name)
+                }
+                infinidysk_nntp::Error::CrcMismatch { .. }
+                | infinidysk_nntp::Error::Yenc(_)
+                | infinidysk_nntp::Error::TooLarge
+                | infinidysk_nntp::Error::InvalidArgument(_) => missing(&self.name),
+                // Every copy is posted at another place: the layout or the NZB is
+                // wrong, not the providers.
+                infinidysk_nntp::Error::Placement(placement) => {
+                    tracing::debug!(
+                        target: "infinidysk_queue::import",
+                        file = %self.name,
+                        expected_offset = at,
+                        offset = placement.offset,
+                        len = placement.len,
+                        "no copy of a segment is posted where the layout puts it"
+                    );
+                    misplaced(&self.name)
+                }
+                error => Error::Retry(error),
+            })?
         };
         if data.len() as u64 != u64::from(segment.size) {
             return Err(failed(format!(
@@ -272,7 +290,10 @@ impl Volume {
                 Some((offset, _)) if offset != at => {}
                 held => {
                     let cut = held.map_or(0..0, |(_, cut)| cut);
-                    job.hold(segment.id.clone(), Held::cut(at, data, cut.start, cut.end));
+                    job.hold(
+                        segment.id.clone(),
+                        Held::cut(at, data, cut.start, cut.end).with_part(part),
+                    );
                 }
             }
         }

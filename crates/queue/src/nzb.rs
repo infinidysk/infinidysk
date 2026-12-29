@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::num::NonZeroU32;
 use std::sync::LazyLock;
 
 use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
@@ -54,6 +55,8 @@ pub struct Segment {
     pub bytes: u32,
     /// Original NZB part number; repair checks it against decoded yEnc evidence.
     pub number: i64,
+    /// Another valid entry names a different message ID for this number.
+    pub disputed: bool,
 }
 
 impl Nzb {
@@ -90,7 +93,23 @@ impl Nzb {
     }
 }
 
+impl Segment {
+    /// Only numbers from a consistently positive, representable listing are usable.
+    pub(crate) fn part(&self, numbered: bool) -> Option<NonZeroU32> {
+        if !numbered || self.disputed || self.id.is_empty() {
+            return None;
+        }
+        NonZeroU32::new(u32::try_from(self.number).ok()?)
+    }
+}
+
 impl File {
+    pub(crate) fn numbered(&self) -> bool {
+        self.segments
+            .iter()
+            .all(|s| (1..=i64::from(u32::MAX)).contains(&s.number))
+    }
+
     pub fn bytes(&self) -> u64 {
         self.segments.iter().map(|s| u64::from(s.bytes)).sum()
     }
@@ -344,11 +363,15 @@ pub fn parse(xml: &[u8]) -> Result<Nzb, Error> {
                         (segment.take(), &mut file)
                         && !id.is_empty()
                     {
-                        segments.entry(number).or_insert_with(|| Segment {
-                            id: id.to_owned(),
-                            bytes,
-                            number,
-                        });
+                        segments
+                            .entry(number)
+                            .and_modify(|first| first.disputed |= first.id != id)
+                            .or_insert_with(|| Segment {
+                                id: id.to_owned(),
+                                bytes,
+                                number,
+                                disputed: false,
+                            });
                     }
                 }
                 "meta" => {
@@ -479,6 +502,7 @@ mod tests {
                             id: (*id).into(),
                             bytes: 1,
                             number: i64::try_from(i + 1).expect("small test NZB"),
+                            disputed: false,
                         })
                         .collect(),
                 })

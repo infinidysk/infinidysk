@@ -240,6 +240,7 @@ async fn plan_articles(
                     id: a.message_id.clone(),
                     bytes: u32::try_from(article).unwrap(),
                     number,
+                    disputed: false,
                 })
                 .collect(),
             gap: false,
@@ -766,6 +767,31 @@ fn check_job(client: &Arc<Client>) -> Arc<Job> {
         None,
         false,
     )
+}
+
+#[tokio::test]
+async fn a_held_copy_of_another_part_cannot_hide_a_matching_provider_copy() {
+    let id = "held@loopback";
+    let server = infinidysk_testkit::LoopbackServer::start([infinidysk_testkit::placed(
+        id, 3, 5, 20, 8, b"good",
+    )])
+    .await
+    .unwrap();
+    let job = check_job(&check_client(&server, 1));
+    let expect = Expect::exact(8, 4).with_number(std::num::NonZeroU32::new(3));
+    job.hold(
+        id.into(),
+        Held::whole(8, Bytes::from_static(b"held")).with_part(Some(4)),
+    );
+    assert_eq!(job.body(id, Some(expect)).await.unwrap(), "good");
+    assert_eq!(server.body_commands(), 1);
+    let missing = "gone@loopback";
+    job.hold(
+        missing.into(),
+        Held::whole(8, Bytes::from_static(b"held")).with_part(Some(4)),
+    );
+    assert_eq!(job.body(missing, Some(expect)).await.unwrap(), "held");
+    assert_eq!(server.body_commands(), 2);
 }
 
 fn sample_output(prefix: &str, count: usize) -> Output {

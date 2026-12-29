@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
@@ -215,14 +216,21 @@ struct Input {
     name: String,
     source: NameSource,
     kind: Kind,
-    ids: Vec<String>,
+    listing: Arc<Listing>,
     first: Option<First>,
     proof: Option<Par2Proof>,
+}
+
+/// In NZB order, including repeated message IDs.
+struct Listing {
+    ids: Vec<String>,
+    numbers: Vec<Option<NonZeroU32>>,
 }
 
 /// What a job keeps of an article body: all of it, or its first bytes and its last ones,
 /// where archive headers and the edges of members lie.
 struct Held {
+    part: Option<u32>,
     /// Where yEnc places the body in its posted file. An id listed twice can name another
     /// part on another provider, so a body serves only this place.
     offset: u64,
@@ -238,6 +246,11 @@ struct Held {
 }
 
 impl Held {
+    fn with_part(mut self, part: Option<u32>) -> Self {
+        self.part = part;
+        self
+    }
+
     /// `data`, posted at `offset`.
     fn whole(offset: u64, data: Bytes) -> Self {
         Self::cut(offset, data, 0, 0)
@@ -247,6 +260,7 @@ impl Held {
     /// and those from `tail` on.
     fn cut(offset: u64, data: Bytes, head: usize, tail: usize) -> Self {
         let mut held = Self {
+            part: None,
             offset,
             len: data.len() as u64,
             cut: head..tail.min(data.len()),
@@ -328,7 +342,7 @@ impl First {
             }
             _ => Held::whole(body.offset, body.data),
         };
-        job.hold(id, held);
+        job.hold(id, held.with_part(body.part));
         Self {
             offset: body.offset,
             file_size: body.file_size,
@@ -579,7 +593,12 @@ impl Job {
 
     /// Bytes `range` of article `id` posted at `offset` and its decoded length, when the
     /// job keeps them and no repair may replace the article.
-    fn held(&self, id: &str, offset: u64, range: Range<u64>) -> Option<(Vec<u8>, u64)> {
+    fn held(
+        &self,
+        id: &str,
+        offset: u64,
+        range: Range<u64>,
+    ) -> Option<(Vec<u8>, u64, Option<u32>)> {
         if self
             .client
             .may_repair(infinidysk_nntp::RepairKey::Article(id))
@@ -593,8 +612,85 @@ impl Job {
             // Read first: a body still whole serves any range.
             let read = held.get(range).map(<[u8]>::to_vec);
             held.settle();
-            Some((read?, held.len))
+            Some((read?, held.len, held.part))
         })
+    }
+
+    /// Keep the observed number with any bytes reused by an archive walk.
+    async fn article(
+        &self,
+        id: &str,
+        expect: Option<Expect>,
+    ) -> Result<(Bytes, Option<u32>), infinidysk_nntp::Error> {
+        let cached = self
+            .bodies()
+            .entries
+            .get(id)
+            .filter(|held| expect.is_none_or(|e| e.admits(held.offset, held.len)))
+            .and_then(|held| Some((held.data()?.clone(), held.part)));
+        let preferred = cached
+            .as_ref()
+            .is_some_and(|(_, part)| expect.is_none_or(|e| !e.conflicts(*part)));
+        if preferred
+            && !self
+                .client
+                .may_repair(infinidysk_nntp::RepairKey::Article(id))
+            && let Some(hit) = &cached
+        {
+            return Ok(hit.clone());
+        }
+        let (_slot, probe) = self.slot().await;
+        self.progress.request();
+        let body = async {
+            if let Some(hit) = &cached
+                && self
+                    .client
+                    .may_repair(infinidysk_nntp::RepairKey::Article(id))
+            {
+                let repair = match self.client.repaired(id, None).await {
+                    Err(infinidysk_nntp::Error::DamagedRepair(_)) => None,
+                    repair => repair?,
+                };
+                if let Some(b) = repair.filter(|b| expect.is_none_or(|e| e.admits_body(b))) {
+                    return Ok((b.data, None));
+                }
+                if preferred {
+                    return Ok(hit.clone());
+                }
+            }
+            let result = if self.inspected() {
+                self.client
+                    .body_unremembered(id, Workload::Queue, Some(&probe), expect)
+                    .await
+            } else {
+                self.client
+                    .body_with(id, Workload::Queue, Some(&probe), None, expect)
+                    .await
+            };
+            match result {
+                Ok(b) if expect.is_none_or(|e| !e.conflicts(b.part)) => Ok((b.data, b.part)),
+                other => cached.map_or_else(|| other.map(|b| (b.data, b.part)), Ok),
+            }
+        }
+        .await;
+        self.progress.answer();
+        self.done(&probe);
+        // Archive and readiness reads propagate this error. A verifier's
+        // container walk can instead count the read as inconclusive.
+        if let (Err(infinidysk_nntp::Error::Placement(p)), Some(expected)) = (&body, expect)
+            && p.agree
+            && let Some(offset) = expected.offset
+            && (offset != p.offset || p.decoded.is_some_and(|len| !expected.admits(p.offset, len)))
+        {
+            self.bodies()
+                .misplaced
+                .entry(id.to_owned())
+                .or_default()
+                .insert(offset);
+        } else if body.is_err() {
+            self.bodies().other_failure = true;
+        }
+        body
     }
 
     fn probe(&self) -> Probe {
@@ -645,65 +741,7 @@ impl Articles for Job {
     }
 
     fn body<'a>(&'a self, id: &'a str, expect: Option<Expect>) -> ArticleFuture<'a, Bytes> {
-        Box::pin(async move {
-            let cached = self
-                .bodies()
-                .entries
-                .get(id)
-                .filter(|held| expect.is_none_or(|e| e.admits(held.offset, held.len)))
-                .and_then(Held::data)
-                .cloned();
-            if let Some(data) = &cached
-                && !self
-                    .client
-                    .may_repair(infinidysk_nntp::RepairKey::Article(id))
-            {
-                return Ok(data.clone());
-            }
-            let (_slot, probe) = self.slot().await;
-            self.progress.request();
-            let body = async {
-                if let Some(data) = cached {
-                    let repair = match self.client.repaired(id, None).await {
-                        Err(infinidysk_nntp::Error::DamagedRepair(_)) => None,
-                        repair => repair?,
-                    };
-                    return Ok(repair
-                        .filter(|b| expect.is_none_or(|e| e.admits_body(b)))
-                        .map_or(data, |b| b.data));
-                }
-                let body = if self.inspected() {
-                    self.client
-                        .body_unremembered(id, Workload::Queue, Some(&probe), expect)
-                        .await?
-                } else {
-                    self.client
-                        .body_with(id, Workload::Queue, Some(&probe), None, expect)
-                        .await?
-                };
-                Ok(body.data)
-            }
-            .await;
-            self.progress.answer();
-            self.done(&probe);
-            // Archive and readiness reads propagate this error. A verifier's
-            // container walk can instead count the read as inconclusive.
-            if let (Err(infinidysk_nntp::Error::Placement(p)), Some(expected)) = (&body, expect)
-                && p.agree
-                && let Some(offset) = expected.offset
-                && (offset != p.offset
-                    || p.decoded.is_some_and(|len| !expected.admits(p.offset, len)))
-            {
-                self.bodies()
-                    .misplaced
-                    .entry(id.to_owned())
-                    .or_default()
-                    .insert(offset);
-            } else if body.is_err() {
-                self.bodies().other_failure = true;
-            }
-            body
-        })
+        Box::pin(async move { self.article(id, expect).await.map(|(data, _)| data) })
     }
 
     fn repair_source(&self) -> Option<(BlobId, i64)> {
@@ -989,6 +1027,7 @@ async fn plan(
                     classify(kind, head, is_par2)
                 }
             };
+            let numbered = file.numbered();
             Input {
                 name,
                 source: if matched.is_some() {
@@ -997,7 +1036,10 @@ async fn plan(
                     NameSource::Subject
                 },
                 kind,
-                ids: file.segments.iter().map(|s| s.id.clone()).collect(),
+                listing: Arc::new(Listing {
+                    ids: file.segments.iter().map(|s| s.id.clone()).collect(),
+                    numbers: file.segments.iter().map(|s| s.part(numbered)).collect(),
+                }),
                 first,
                 proof: matched.and_then(|(set_id, slice_size, f, agreed)| {
                     agreed.then(|| proof(set_id, slice_size, f)).flatten()
@@ -1106,7 +1148,10 @@ async fn plan(
     }
     // Later steps read only wanted files again.
     if wanted.len() < inputs.len() {
-        let keep: HashSet<&str> = wanted.iter().map(|&i| inputs[i].ids[0].as_str()).collect();
+        let keep: HashSet<&str> = wanted
+            .iter()
+            .map(|&i| inputs[i].listing.ids[0].as_str())
+            .collect();
         job.bodies()
             .entries
             .retain(|id, _| keep.contains(id.as_str()));
@@ -1116,13 +1161,13 @@ async fn plan(
         .filter(|&&i| media::kind(&inputs[i].name).is_some())
         .count()
         .max(1);
-    let wanted_segments: usize = wanted.iter().map(|&i| inputs[i].ids.len()).sum();
+    let wanted_segments: usize = wanted.iter().map(|&i| inputs[i].listing.ids.len()).sum();
     let downstream = checks(wanted_segments, wanted_media, percent);
     job.step(
         Step::Layouts,
         wanted
             .iter()
-            .map(|&i| layout_requests(inputs[i].ids.len()))
+            .map(|&i| layout_requests(inputs[i].listing.ids.len()))
             .sum::<usize>()
             + downstream,
     );
@@ -1130,12 +1175,8 @@ async fn plan(
     let layouts = join_all(wanted.iter().map(|&i| {
         let job = Arc::clone(job);
         let input = &inputs[i];
-        let (name, ids, first, proof) = (
-            input.name.clone(),
-            input.ids.clone(),
-            input.first.clone(),
-            input.proof.clone(),
-        );
+        let listing = Arc::clone(&input.listing);
+        let (name, first, proof) = (input.name.clone(), input.first.clone(), input.proof.clone());
         let gap = nzb.files[i].gap;
         let pairs = if job.verify_article_offsets {
             Vec::new()
@@ -1166,7 +1207,7 @@ async fn plan(
             let Some(first) = first else {
                 // The first listed segment may be a later part: the NZB, not the
                 // providers, lacks the start of the file.
-                return Err(match fetch(&job, &ids[0], None).await? {
+                return Err(match fetch(&job, &listing.ids[0], None).await? {
                     Some(b) if b.offset != 0 => lacks(&name),
                     _ => missing(&name),
                 });
@@ -1176,11 +1217,12 @@ async fn plan(
             }
             // The original listing can still have a plausible count and both ends.
             if prove {
-                let (volume, head) = layout::repaired(&job, name, &ids, proof, &repairs).await?;
+                let (volume, head) =
+                    layout::repaired(&job, name, &listing, proof, &repairs).await?;
                 return Ok((volume, Some(head)));
             }
             let volume = layout(
-                &job, name, ids, &pairs, first, proof, gap, conflict, archive,
+                &job, name, &listing, &pairs, first, proof, gap, conflict, archive,
             );
             volume.await.map(|volume| (volume, None))
         }

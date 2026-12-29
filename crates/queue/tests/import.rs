@@ -2616,6 +2616,38 @@ async fn a_metadata_read_can_disprove_a_uniform_layout() {
 }
 
 #[tokio::test]
+async fn stored_numbers_come_from_the_nzb_even_when_the_post_disagrees() {
+    let (data, parts) = distinct_parts(1025, 2);
+    let xml = String::from_utf8(nzb(&[("Clip.mkv", &parts, data.len(), 1000)])).unwrap();
+    for (from, to, expected) in [
+        (2, 3, [1, 3]),
+        (1, 0, [0, 0]),
+        (1, -1, [0, 0]),
+        (2, i64::from(u32::MAX) + 1, [0, 0]),
+    ] {
+        let xml = xml.replace(&format!(r#"number="{from}""#), &format!(r#"number="{to}""#));
+        let (_server, queue) = setup(parts.clone()).await;
+        let history = run(&queue, queue.db(), xml.as_bytes()).await;
+        assert_eq!(
+            history.status,
+            JobStatus::Completed,
+            "{:?}",
+            history.fail_message
+        );
+        let Some(FileMeta::Nzb(file)) = meta(queue.db(), "/content/tv/job/job.mkv").await else {
+            panic!("expected a stored NZB file");
+        };
+        let numbers: Vec<_> = file
+            .segments
+            .items
+            .iter()
+            .map(|s| s.number.map_or(0, std::num::NonZeroU32::get))
+            .collect();
+        assert_eq!(numbers, expected);
+    }
+}
+
+#[tokio::test]
 async fn a_numbering_gap_prompts_measurement_without_rejecting_complete_data() {
     let (data, parts) = distinct_parts(1025, 5);
     let xml = String::from_utf8(nzb(&[("Clip.mkv", &parts, data.len(), 1000)]))
@@ -2749,6 +2781,13 @@ async fn a_part_found_under_an_article_listed_twice_on_another_provider_imports(
     };
     let got: Vec<_> = f.segments.items.iter().map(|s| s.size).collect();
     assert_eq!(got, [1000; 5]);
+    let numbers: Vec<_> = f
+        .segments
+        .items
+        .iter()
+        .map(|s| s.number.map(std::num::NonZeroU32::get))
+        .collect();
+    assert_eq!(numbers, [Some(1), Some(3), None, Some(4), None]);
     // Each offset from the provider that holds it.
     let vfs = vfs_over(&[&first, &second], &db);
     let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;

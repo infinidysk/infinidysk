@@ -183,7 +183,7 @@ impl VerifiedSource {
                     id: article.id.clone().unwrap_or_default(),
                     size: u32::try_from(article.range.end - article.range.start)
                         .map_err(|_| Error::Limit("stored article size"))?,
-                    number: None,
+                    number: article.number,
                     fallbacks: Vec::new(),
                 })
             })
@@ -352,6 +352,7 @@ impl Refresh<'_> {
                     required,
                     available: self.available,
                 })?;
+                current.number = verified.number;
                 let old = std::mem::replace(&mut current.id, verified.id.clone());
                 self.available = self.available.saturating_add(old.capacity());
                 self.changed = true;
