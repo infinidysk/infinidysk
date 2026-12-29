@@ -279,8 +279,8 @@ pub(super) async fn layout(
     // tail could hide a hole. Place the very copy used to identify the
     // file and check every other entry, including the displaced one.
     if first.index != 0 {
-        let bodies = positions(job, &ids, &[(first.index, Some(head))]).await?;
-        let sizes = place(job, &name, &ids, &bodies, complete, Copies::Scan).await?;
+        let known = [(first.index, Some(head))];
+        let sizes = fit_positions(job, &name, &ids, &first, &known, complete).await?;
         return Ok(volume(name, sizes, true, proof));
     }
     let verify = job.verify_article_offsets && n > 2;
@@ -328,56 +328,7 @@ pub(super) async fn layout(
             return Ok(sizes);
         }
         if verify {
-            // STAT cannot distinguish a repost with a new ID. Reuse both ends
-            // and place the interior by decoded offset before building outputs.
-            // ponytail: each retry reads the file again. Persist verified ranges
-            // per NZB generation if retries prove too costly.
-            let bodies = positions(job, &ids, &known).await?;
-            // A complete permutation needs no more requests. Before trying
-            // individual gaps, check the listed order in bounded batches.
-            match place(job, &name, &ids, &bodies, complete, Copies::Skip).await {
-                Err(Error::Missing(_)) => {}
-                result => return result,
-            }
-            let len = u32::try_from(part).expect("MAX_DECODED_LEN fits in u32");
-            let disputed = (1..tail)
-                .filter(|&i| bodies[i].is_none_or(|b| (b.offset, b.len) != (part * i as u64, part)))
-                .map(|i| {
-                    let (job, id) = (Arc::clone(job), ids[i].clone());
-                    async move {
-                        let expected = Expect::exact(part * i as u64, len);
-                        (i, position(&job, &id, Some(expected), true).await)
-                    }
-                });
-            let mut copies = HashMap::new();
-            let mut fixed = Vec::new();
-            for (i, copy) in join_all(disputed).await {
-                if let Some(copy) = copy? {
-                    copies.insert(copy.offset, (i, copy));
-                } else {
-                    fixed.push(i);
-                }
-            }
-            // An ID with no listed copy must keep its decoded position. That
-            // can force another ID to keep its position too, as in a swap.
-            while let Some(i) = fixed.pop() {
-                if let Some(body) = bodies[i]
-                    && let Some((j, _)) = copies.remove(&body.offset)
-                {
-                    fixed.push(j);
-                }
-            }
-            if !copies.is_empty() {
-                let mut fitted = bodies.clone();
-                for (i, copy) in copies.into_values() {
-                    fitted[i] = Some(copy);
-                }
-                match place(job, &name, &ids, &fitted, complete, Copies::Skip).await {
-                    Err(Error::Missing(_)) => {}
-                    result => return result,
-                }
-            }
-            return place(job, &name, &ids, &bodies, complete, Copies::Scan).await;
+            return fit_positions(job, &name, &ids, &first, &known, complete).await;
         }
         for &(i, copy) in &known {
             if copy.is_none() {
@@ -853,6 +804,77 @@ async fn measure(
         Copies::Scan
     };
     place(job, name, ids, &bodies, complete, copies).await
+}
+
+/// Place the decoded copies first. A complete permutation needs no other reads.
+/// If it fails, try exact ranges before looking for copies at individual gaps.
+// ponytail: each retry reads the file again. Persist verified ranges per NZB
+// generation if retries prove too costly.
+async fn fit_positions(
+    job: &Arc<Job>,
+    name: &str,
+    ids: &[String],
+    first: &First,
+    known: &[(usize, Option<Placed>)],
+    complete: impl Fn(Coverage) -> bool,
+) -> Result<Vec<(String, u64)>, Error> {
+    let bodies = positions(job, ids, known).await?;
+    match place(job, name, ids, &bodies, &complete, Copies::Skip).await {
+        Err(Error::Missing(_)) => {}
+        result => return result,
+    }
+
+    // The leading entry can be surplus or a part the file needs. Use the
+    // decoded tail to tell which numbering fits. This only chooses ranges
+    // to ask for. Keep every entry, including the actual header, in place.
+    let tail = ids.len() - 1;
+    let part = first.len;
+    let Some(base) = [first.index, 0].into_iter().find(|&base| {
+        bodies[tail]
+            .is_some_and(|b| b.offset == (tail - base) as u64 * part && (1..=part).contains(&b.len))
+    }) else {
+        return place(job, name, ids, &bodies, complete, Copies::Scan).await;
+    };
+    let len = u32::try_from(part).expect("MAX_DECODED_LEN fits in u32");
+    let disputed = (first.index + 1..tail).filter_map(|i| {
+        let expected = Expect::exact((i - base) as u64 * part, len);
+        if bodies[i].is_some_and(|b| expected.admits(b.offset, b.len)) {
+            return None;
+        }
+        let (job, id) = (Arc::clone(job), ids[i].clone());
+        Some(async move { (i, position(&job, &id, Some(expected), true).await) })
+    });
+    let mut copies = HashMap::new();
+    // When the count leaves no spare, the entry before the header already
+    // occupies its decoded range. A backup must not displace it.
+    let mut fixed: Vec<_> = (base..first.index).collect();
+    for (i, copy) in join_all(disputed).await {
+        if let Some(copy) = copy? {
+            copies.insert(copy.offset, (i, copy));
+        } else {
+            fixed.push(i);
+        }
+    }
+    // An ID with no listed copy must keep its decoded position. That
+    // can force another ID to keep its position too, as in a swap.
+    while let Some(i) = fixed.pop() {
+        if let Some(body) = bodies[i]
+            && let Some((j, _)) = copies.remove(&body.offset)
+        {
+            fixed.push(j);
+        }
+    }
+    if !copies.is_empty() {
+        let mut fitted = bodies.clone();
+        for (i, copy) in copies.into_values() {
+            fitted[i] = Some(copy);
+        }
+        match place(job, name, ids, &fitted, &complete, Copies::Skip).await {
+            Err(Error::Missing(_)) => {}
+            result => return result,
+        }
+    }
+    place(job, name, ids, &bodies, complete, Copies::Scan).await
 }
 
 /// The decoded copy per entry, or `None` when no provider has a usable one.

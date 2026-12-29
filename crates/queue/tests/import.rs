@@ -2667,7 +2667,6 @@ async fn offset_verification_keeps_a_swap_while_replacing_a_short_copy() {
     use tokio::io::AsyncReadExt as _;
 
     let (data, parts) = distinct_parts(1025, 5);
-    let xml = nzb(&[("Clip.mkv", &parts, data.len(), 1000)]);
     let mut shifted = parts.clone();
     shifted[1].wire.clone_from(&parts[2].wire);
     shifted[2].wire.clone_from(&parts[1].wire);
@@ -2676,19 +2675,46 @@ async fn offset_verification_keeps_a_swap_while_replacing_a_short_copy() {
     shifted[3] = placed(&parts[3].message_id, 4, 5, 5000, 3000, &data[3000..3500]);
     let mut backup = parts.clone();
     backup[2].wire.clone_from(&parts[1].wire);
-    for (verify, xml) in [(false, dispute(&xml, &[2])), (true, xml)] {
-        let first = LoopbackServer::start(shifted.clone()).await.unwrap();
-        let second = LoopbackServer::start(backup.clone()).await.unwrap();
-        let servers = [&first, &second];
-        let queue = queue_on(&servers).await;
-        queue.update_rules(|rules| rules.verify_article_offsets = verify);
-        let history = run(&queue, queue.db(), &xml).await;
-        assert_eq!(history.status, JobStatus::Completed);
-        let vfs = vfs_over(&servers, queue.db());
-        let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
-        let mut read = Vec::new();
-        reader.read_to_end(&mut read).await.unwrap();
-        assert!(read == data);
+    let mut repost = shifted.clone();
+    let mut extra = parts[4].clone();
+    "extra@test".clone_into(&mut extra.message_id);
+    repost.insert(0, extra);
+
+    // A displaced header can also mean part 3 comes first, with no spare.
+    // Keep part 2 even though its backup fits the third listed slot.
+    let mut moved = shifted.clone();
+    moved.swap(0, 1);
+    let mut moved_backup = parts.clone();
+    moved_backup[1].wire.clone_from(&parts[2].wire);
+
+    for (listed, other, number) in [
+        (&shifted, &backup, 2),
+        (&repost, &backup, 3),
+        (&moved, &moved_backup, 3),
+    ] {
+        let xml = nzb(&[("Clip.mkv", listed, listed.len() * 1000, 1000)]);
+        for (verify, xml) in [(false, dispute(&xml, &[number])), (true, xml)] {
+            let first = LoopbackServer::start(listed.clone()).await.unwrap();
+            let second = LoopbackServer::start(other.clone()).await.unwrap();
+            let servers = [&first, &second];
+            let queue = queue_on(&servers).await;
+            queue.update_rules(|rules| rules.verify_article_offsets = verify);
+            let history = run(&queue, queue.db(), &xml).await;
+            assert_eq!(
+                history.status,
+                JobStatus::Completed,
+                "first={}, verify={verify}: {:?}",
+                listed[0].message_id,
+                history.fail_message
+            );
+            assert_eq!(second.body_counts()[&parts[3].message_id], 1);
+            assert_eq!(first.body_counts()[&parts[0].message_id], 1);
+            let vfs = vfs_over(&servers, queue.db());
+            let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
+            let mut read = Vec::new();
+            reader.read_to_end(&mut read).await.unwrap();
+            assert!(read == data);
+        }
     }
 }
 
