@@ -2719,6 +2719,110 @@ async fn offset_verification_keeps_a_swap_while_replacing_a_short_copy() {
 }
 
 #[tokio::test]
+async fn a_short_final_copy_uses_the_exact_remaining_range_from_a_backup() {
+    use tokio::io::AsyncReadExt as _;
+
+    let data = noisy_mkv(1025, 5000);
+    for (leading, end, served) in [
+        (false, 5000, 4500),
+        (true, 5000, 4500),
+        (true, 4750, 4500),
+        (true, 4750, 4750),
+    ] {
+        let mut parts = post("d", "Clip.mkv", &data[..end], 1000);
+        let backup = parts[3..].to_vec();
+        let tail_id = parts[4].message_id.clone();
+        // A valid short tail must stay put even when another part needs a backup.
+        if served == end {
+            repost_range(&mut parts, &data[..end], 3, 3000..3500);
+        }
+        repost_range(&mut parts, &data[..end], 4, 4000..served);
+        if leading {
+            let mut extra = backup[1].clone();
+            "extra@test".clone_into(&mut extra.message_id);
+            parts.insert(0, extra);
+        }
+        let xml = nzb(&[("Clip.mkv", &parts, parts.len() * 1000, 1000)]);
+        let first = LoopbackServer::start(parts).await.unwrap();
+        let second = LoopbackServer::start(backup).await.unwrap();
+        let servers = [&first, &second];
+        let queue = queue_on(&servers).await;
+        let history = run(&queue, queue.db(), &xml).await;
+        assert_eq!(
+            history.status,
+            JobStatus::Completed,
+            "leading={leading}, end={end}, served={served}: {:?}",
+            history.fail_message
+        );
+        let counts = second.body_counts();
+        // The backup is used for placement and the media readiness check.
+        assert_eq!(
+            counts.get(&tail_id).copied().unwrap_or(0),
+            if served == end { 0 } else { 2 }
+        );
+        let vfs = vfs_over(&servers, queue.db());
+        let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
+        let mut read = Vec::new();
+        reader.read_to_end(&mut read).await.unwrap();
+        assert!(read == data[..end]);
+    }
+}
+
+#[tokio::test]
+async fn a_tail_backup_must_agree_with_the_leading_repost() {
+    let (mut data, mut parts) = distinct_parts(1025, 5);
+    let mut extra = parts[4].clone();
+    "extra@test".clone_into(&mut extra.message_id);
+    repost_range(&mut parts, &data, 4, 4000..4500);
+    let tail_id = parts[4].message_id.clone();
+    data[4900] ^= 1;
+    let backup = placed(&tail_id, 5, 5, data.len(), 4000, &data[4000..]);
+    parts.insert(0, extra);
+    let xml = nzb(&[("Clip.mkv", &parts, 6000, 1000)]);
+    let first = LoopbackServer::start(parts).await.unwrap();
+    let second = LoopbackServer::start([backup]).await.unwrap();
+    let queue = queue_on(&[&first, &second]).await;
+    let history = run(&queue, queue.db(), &xml).await;
+    assert_eq!(second.body_counts()[&tail_id], 1);
+    assert_eq!(history.status, JobStatus::Failed);
+    assert_eq!(
+        history.fail_message.as_deref(),
+        Some("Clip.mkv: the NZB lacks segments of this file")
+    );
+    assert_eq!(queue.db().children(ItemId::CONTENT).await.unwrap(), []);
+}
+
+#[tokio::test]
+async fn a_short_final_copy_can_follow_a_repeated_head_and_uneven_parts() {
+    use tokio::io::AsyncReadExt as _;
+
+    let (data, mut parts) = distinct_parts(1025, 5);
+    let backup = parts[4].clone();
+    let head_id = parts[0].message_id.clone();
+    repost_range(&mut parts, &data, 1, 0..1000);
+    repost_range(&mut parts, &data, 2, 1000..3000);
+    repost_range(&mut parts, &data, 4, 4000..4500);
+    let xml = nzb(&[("Clip.mkv", &parts, 5000, 1000)]);
+    let first = LoopbackServer::start(parts).await.unwrap();
+    let second = LoopbackServer::start([backup]).await.unwrap();
+    let servers = [&first, &second];
+    let queue = queue_on(&servers).await;
+    let history = run(&queue, queue.db(), &xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert_eq!(first.body_counts()[&head_id], 1);
+    let vfs = vfs_over(&servers, queue.db());
+    let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
+    let mut read = Vec::new();
+    reader.read_to_end(&mut read).await.unwrap();
+    assert!(read == data);
+}
+
+#[tokio::test]
 async fn copies_of_a_segment_that_disagree_fail_the_import_in_either_order() {
     let (data, parts) = distinct_parts(1025, 5);
     let mut changed = data.clone();

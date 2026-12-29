@@ -10,7 +10,7 @@ use infinidysk_core::repair::Omitted;
 use infinidysk_core::{ByteRange, FilePart, Par2Proof, Segment, Segments};
 use infinidysk_nntp::{Articles, Body, Expect};
 
-use super::articles::{Placed, fetch, join_all, position, prove_body};
+use super::articles::{Placed, digest, fetch, join_all, position, prove_body};
 use super::par2::{Par2, proof};
 use super::{CONCURRENCY, Error, First, HEAD, Held, Input, Job, Volume, lacks, missing, tail_from};
 
@@ -275,12 +275,13 @@ pub(super) async fn layout(
         file_size: total,
         total: first.total,
     };
+    let file_size = proven.unwrap_or(total);
     // The head came from inside the listing. Even a fitting count and
     // tail could hide a hole. Place the very copy used to identify the
     // file and check every other entry, including the displaced one.
     if first.index != 0 {
         let known = [(first.index, Some(head))];
-        let sizes = fit_positions(job, &name, &ids, &first, &known, complete).await?;
+        let sizes = fit_positions(job, &name, &ids, &first, &known, file_size, complete).await?;
         return Ok(volume(name, sizes, true, proof));
     }
     let verify = job.verify_article_offsets && n > 2;
@@ -328,7 +329,7 @@ pub(super) async fn layout(
             return Ok(sizes);
         }
         if verify {
-            return fit_positions(job, &name, &ids, &first, &known, complete).await;
+            return fit_positions(job, &name, &ids, &first, &known, file_size, complete).await;
         }
         for &(i, copy) in &known {
             if copy.is_none() {
@@ -386,6 +387,18 @@ pub(super) async fn layout(
                     cached.push((ids[tail].clone(), last_held(b)));
                     trusted = true;
                     fit(ids, last, Some(copy)).await?
+                }
+                // A truncated copy can have a valid CRC and the right offset.
+                // Keep it for placement, but never cache it as the volume end.
+                (Some(last), Some(b))
+                    if !job.inspected()
+                        && !unordered
+                        && b.offset == part * (n - 1)
+                        && (b.data.len() as u64) < last =>
+                {
+                    let known = [(0, Some(head)), (tail, Some(Placed::from_body(&b, true)))];
+                    trusted = true;
+                    fit_positions(job, &name, &ids, &first, &known, file_size, complete).await?
                 }
                 // A tail can hold only closing headers. Keep the failed BODY probe
                 // until check_articles knows which segments the outputs use.
@@ -816,6 +829,7 @@ async fn fit_positions(
     ids: &[String],
     first: &First,
     known: &[(usize, Option<Placed>)],
+    file_size: u64,
     complete: impl Fn(Coverage) -> bool,
 ) -> Result<Vec<(String, u64)>, Error> {
     let bodies = positions(job, ids, known).await?;
@@ -835,9 +849,23 @@ async fn fit_positions(
     }) else {
         return place(job, name, ids, &bodies, complete, Copies::Scan).await;
     };
-    let len = u32::try_from(part).expect("MAX_DECODED_LEN fits in u32");
-    let disputed = (first.index + 1..tail).filter_map(|i| {
-        let expected = Expect::exact((i - base) as u64 * part, len);
+    let disputed = (first.index + 1..=tail).filter_map(|i| {
+        let offset = (i - base) as u64 * part;
+        // A genuine final article may be shorter than the other parts.
+        // Only ask for more bytes when a known end fits this last slot.
+        let len = if i == tail {
+            let remaining = file_size.checked_sub(offset)?;
+            if remaining > part || bodies[i]?.len >= remaining {
+                return None;
+            }
+            remaining
+        } else {
+            part
+        };
+        let expected = Expect::exact(
+            offset,
+            u32::try_from(len).expect("MAX_DECODED_LEN fits in u32"),
+        );
         if bodies[i].is_some_and(|b| expected.admits(b.offset, b.len)) {
             return None;
         }
@@ -888,10 +916,23 @@ async fn positions(
         let (job, id) = (Arc::clone(job), id.clone());
         let observed = known.iter().find(|(index, _)| *index == i).copied();
         async move {
-            if let Some((_, copy)) = observed {
-                return Ok(copy);
-            }
-            position(&job, &id, None, scan).await
+            let expected = match observed {
+                // An unexpected short tail can force placement after we
+                // kept the header without hashing it. A repeat must still
+                // match its bytes. An archive may keep only a prefix.
+                Some((_, Some(mut copy))) if copy.digest.is_none() => {
+                    let data = job.head(&id);
+                    if data.len() as u64 == copy.len {
+                        copy.digest = Some(digest(&data));
+                        return Ok(Some(copy));
+                    }
+                    let len = u32::try_from(copy.len).expect("MAX_DECODED_LEN fits in u32");
+                    Some(Expect::exact(copy.offset, len))
+                }
+                Some((_, copy)) => return Ok(copy),
+                None => None,
+            };
+            position(&job, &id, expected, scan).await
         }
     }))
     .await
