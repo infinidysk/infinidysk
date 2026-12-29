@@ -838,9 +838,49 @@ async fn fit_positions(
         result => return result,
     }
 
+    // A gap or overlap can follow any entry, including one before the
+    // header. Ask for a copy that reaches the next decoded start or the
+    // known file end before a gap scan consumes that ID.
+    let boundaries: BTreeSet<_> = bodies
+        .iter()
+        .flatten()
+        .map(|b| b.offset)
+        .chain([file_size])
+        .collect();
+    let span = |offset: u64| {
+        let end = *boundaries.range(offset.checked_add(1)?..).next()?;
+        let len = end - offset;
+        (len <= infinidysk_nntp::MAX_DECODED_LEN as u64).then_some(len)
+    };
+    let probe = |i: usize, offset, len| {
+        let len = u32::try_from(len).expect("MAX_DECODED_LEN fits in u32");
+        let expected = Expect::exact(offset, len);
+        let (job, id) = (Arc::clone(job), ids[i].clone());
+        async move { (i, position(&job, &id, Some(expected), true).await) }
+    };
+    let ranges = bodies.iter().enumerate().filter_map(|(i, body)| {
+        let body = body.as_ref()?;
+        let len = span(body.offset)?;
+        (i != first.index && body.len != len).then(|| probe(i, body.offset, len))
+    });
+    let mut fitted = bodies.clone();
+    let mut replaced = false;
+    for (i, copy) in join_all(ranges).await {
+        if let Some(copy) = copy? {
+            fitted[i] = Some(copy);
+            replaced = true;
+        }
+    }
+    if replaced {
+        // Keep the complete ranges while looking for other missing parts.
+        match place(job, name, ids, &fitted, &complete, Copies::Scan).await {
+            Err(Error::Missing(_)) => {}
+            result => return result,
+        }
+    }
+
     // The leading entry can be surplus or a part the file needs. Use the
-    // decoded tail to tell which numbering fits. This only chooses ranges
-    // to ask for. Keep every entry, including the actual header, in place.
+    // decoded tail only to suggest alternate positions for misplaced IDs.
     let tail = ids.len() - 1;
     let part = first.len;
     let Some(base) = [first.index, 0].into_iter().find(|&base| {
@@ -849,28 +889,15 @@ async fn fit_positions(
     }) else {
         return place(job, name, ids, &bodies, complete, Copies::Scan).await;
     };
-    let disputed = (first.index + 1..=tail).filter_map(|i| {
+    let disputed = (first.index + 1..tail).filter_map(|i| {
         let offset = (i - base) as u64 * part;
-        // A genuine final article may be shorter than the other parts.
-        // Only ask for more bytes when a known end fits this last slot.
-        let len = if i == tail {
-            let remaining = file_size.checked_sub(offset)?;
-            if remaining > part || bodies[i]?.len >= remaining {
-                return None;
-            }
-            remaining
-        } else {
-            part
-        };
-        let expected = Expect::exact(
-            offset,
-            u32::try_from(len).expect("MAX_DECODED_LEN fits in u32"),
-        );
-        if bodies[i].is_some_and(|b| expected.admits(b.offset, b.len)) {
+        // Skip an exact fit and any same-range probe already attempted above.
+        if fitted[i]
+            .is_some_and(|b| b.offset == offset && (b.len == part || span(offset) == Some(part)))
+        {
             return None;
         }
-        let (job, id) = (Arc::clone(job), ids[i].clone());
-        Some(async move { (i, position(&job, &id, Some(expected), true).await) })
+        Some(probe(i, offset, part))
     });
     let mut copies = HashMap::new();
     // When the count leaves no spare, the entry before the header already
@@ -893,7 +920,6 @@ async fn fit_positions(
         }
     }
     if !copies.is_empty() {
-        let mut fitted = bodies.clone();
         for (i, copy) in copies.into_values() {
             fitted[i] = Some(copy);
         }

@@ -1968,6 +1968,48 @@ async fn an_nzb_listing_a_repost_early_imports() {
 }
 
 #[tokio::test]
+async fn a_displaced_first_entry_can_have_different_offsets_on_two_providers() {
+    let (data, parts) = distinct_parts(1025, 3);
+    let listed = listing(&parts, &[1, 0, 2]);
+    let xml = nzb(&[("Clip.mkv", &listed, data.len(), 1000)]);
+    let mut other = parts[2].clone();
+    other.message_id.clone_from(&parts[1].message_id);
+    let first = LoopbackServer::start(listed).await.unwrap();
+    let second = LoopbackServer::start([other]).await.unwrap();
+    let queue = queue_on(&[&first, &second]).await;
+    let history = run(&queue, queue.db(), &xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert_eq!(second.body_counts()[&parts[1].message_id], 1);
+    assert_eq!(first.body_counts()[&parts[0].message_id], 1);
+    let (read, faults) = read_clip(&first, queue.db()).await;
+    assert!(faults.is_empty() && read == data);
+}
+
+#[tokio::test]
+async fn a_displaced_short_tail_with_an_overstated_count_can_cover_the_file() {
+    let data = noisy_mkv(1025, 2500);
+    let mut parts = post("d", "Clip.mkv", &data, 1000);
+    parts[2] = placed(&parts[2].message_id, 3, 4, data.len(), 2000, &data[2000..]);
+    let listed = listing(&parts, &[2, 0, 1]);
+    let xml = nzb(&[("Clip.mkv", &listed, data.len(), 1000)]);
+    let (server, queue) = setup(listed).await;
+    let history = run(&queue, queue.db(), &xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    let (read, faults) = read_clip(&server, queue.db()).await;
+    assert!(faults.is_empty() && read == data);
+}
+
+#[tokio::test]
 async fn a_leading_repost_keeps_the_real_first_article() {
     let (data, mut parts) = distinct_parts(1025, 5);
     let mut extra = parts[4].clone();
@@ -2716,6 +2758,72 @@ async fn offset_verification_keeps_a_swap_while_replacing_a_short_copy() {
             assert!(read == data);
         }
     }
+}
+
+#[tokio::test]
+async fn a_displaced_last_entry_keeps_backup_recovery_for_gaps_and_overlaps() {
+    let (data, parts) = distinct_parts(1025, 5);
+    for (start, end, wrong) in [
+        (1000, 1500, false),
+        (750, 1250, false),
+        (1000, 1500, true),
+        (1000, 2200, false),
+    ] {
+        let mut backup = parts.clone();
+        repost_range(&mut backup, &data, 0, 0..start);
+        repost_range(&mut backup, &data, 1, start..2000);
+        let mut primary = backup.clone();
+        repost_range(&mut primary, &data, 1, start..end);
+        if wrong {
+            // A separate gap needs a copy from the backup at another offset.
+            primary[3].wire.clone_from(&parts[4].wire);
+        }
+        let mut listed = listing(&primary, &[4, 0, 1, 4, 3, 2]);
+        "extra@test".clone_into(&mut listed[0].message_id);
+        check_displaced_backup(&data, listed, backup).await;
+    }
+}
+
+#[tokio::test]
+async fn a_displaced_header_keeps_the_backup_for_the_required_leading_entry() {
+    let (data, mut parts) = distinct_parts(1025, 2);
+    for start in [1000, 500] {
+        repost_range(&mut parts, &data, 0, 0..start);
+        repost_range(&mut parts, &data, 1, start..2000);
+        let mut listed = parts.clone();
+        repost_range(&mut listed, &data, 1, start..start + 500);
+        listed.swap(0, 1);
+        check_displaced_backup(&data, listed, parts.clone()).await;
+    }
+}
+
+/// Only the backup has the correct second part, even when the header is shorter.
+async fn check_displaced_backup(data: &[u8], listed: Vec<Article>, backup: Vec<Article>) {
+    use tokio::io::AsyncReadExt as _;
+
+    let head_id = backup[0].message_id.clone();
+    let second_id = backup[1].message_id.clone();
+    let xml = nzb(&[("Clip.mkv", &listed, listed.len() * 1000, 1000)]);
+    let first = LoopbackServer::start(listed).await.unwrap();
+    let second = LoopbackServer::start(backup).await.unwrap();
+    let servers = [&first, &second];
+    let queue = queue_on(&servers).await;
+    let history = run(&queue, queue.db(), &xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert_eq!(first.body_counts()[&head_id], 1);
+    let counts = second.body_counts();
+    assert!(!counts.contains_key(&head_id));
+    assert!(counts.contains_key(&second_id));
+    let vfs = vfs_over(&servers, queue.db());
+    let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
+    let mut read = Vec::new();
+    reader.read_to_end(&mut read).await.unwrap();
+    assert!(read == data);
 }
 
 #[tokio::test]
@@ -5776,6 +5884,98 @@ fn par2_header_blob(set: [u8; 16], kind: &[u8; 16], claimed_len: u64, total_len:
     blob[32..48].copy_from_slice(&set);
     blob[48..64].copy_from_slice(kind);
     blob
+}
+
+#[tokio::test]
+async fn a_displaced_par2_header_keeps_earlier_entries_in_decoded_order() {
+    let indexed = set_fixture_a_bin();
+    let index = fixture("par2/tests/fixtures/set.par2");
+    let expected = infinidysk_par2::read(&index).set_id.unwrap();
+    let source = post("a", "0123abcdef", &indexed, 20_000);
+    let two = [
+        placed("left@test", 1, 2, index.len(), 0, &index[..200]),
+        placed("right@test", 2, 2, index.len(), 200, &index[200..]),
+    ];
+    let several = post("p", "set.par2", &index, 200);
+    for (name, parts, order) in [
+        ("opaque", &two[..], &[1, 0][..]),
+        ("set.par2", &two, &[1, 0]),
+        ("opaque", &several, &[2, 0, 1, 3, 4, 5]),
+        ("set.par2", &several, &[1, 0, 2, 3, 4, 5]),
+    ] {
+        let listed = listing(parts, order);
+        let xml = nzb(&[
+            ("0123abcdef", &source, indexed.len(), 20_000),
+            (name, &listed, index.len(), 200),
+        ]);
+        let (server, queue) = setup([source.clone(), listed].concat()).await;
+        let history = run(&queue, queue.db(), &xml).await;
+        assert_eq!(
+            history.status,
+            JobStatus::Completed,
+            "{name} {order:?}: {:?}",
+            history.fail_message
+        );
+        assert_eq!(
+            published(queue.db()).await,
+            [("a.bin".to_owned(), 100_000)],
+            "{name} {order:?}"
+        );
+        let Some(FileMeta::Nzb(file)) = meta(queue.db(), "/content/tv/job/a.bin").await else {
+            panic!("missing protected file");
+        };
+        let proof = file.proof.unwrap();
+        assert_eq!(proof.set_id, Some(expected));
+        assert_eq!(proof.slice_size, 4096);
+        assert_eq!(proof.slice_md5.len(), indexed.len().div_ceil(4096));
+        assert_eq!(server.body_counts()[&parts[0].message_id], 1);
+    }
+}
+
+#[tokio::test]
+async fn a_displaced_par2_index_stops_at_a_gap_within_the_article_budget() {
+    let indexed = set_fixture_a_bin();
+    let source = post("a", "0123abcdef", &indexed, 20_000);
+    let index = fixture("par2/tests/fixtures/set.par2");
+    // The payloads would make a valid index if we simply concatenated them.
+    // Move every byte after the first packet prefix one byte to the right.
+    let mut metadata = post("p", "set.par2", &index, 16);
+    let count = metadata.len();
+    assert!(count > 64);
+    for (i, (part, bytes)) in metadata
+        .iter_mut()
+        .zip(index.chunks(16))
+        .enumerate()
+        .skip(1)
+    {
+        *part = placed(
+            &part.message_id,
+            i + 1,
+            count,
+            index.len() + 1,
+            i * 16 + 1,
+            bytes,
+        );
+    }
+    metadata.swap(0, 1);
+    let xml = nzb(&[
+        ("0123abcdef", &source, indexed.len(), 20_000),
+        ("set.par2", &metadata, index.len(), 16),
+    ]);
+    let (server, queue) = setup([source, metadata.clone()].concat()).await;
+    let history = run(&queue, queue.db(), &xml).await;
+    assert_eq!(history.status, JobStatus::Completed);
+    assert_eq!(
+        published(queue.db()).await,
+        [("0123abcdef".to_owned(), 100_000)]
+    );
+    let counts = server.body_counts();
+    assert_eq!(counts[&metadata[1].message_id], 1);
+    let requests: usize = metadata
+        .iter()
+        .filter_map(|a| counts.get(&a.message_id))
+        .sum();
+    assert!(requests <= 64, "{requests} index reads");
 }
 
 #[tokio::test(flavor = "multi_thread")]

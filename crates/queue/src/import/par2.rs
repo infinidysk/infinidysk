@@ -91,8 +91,15 @@ pub(super) async fn read_par2(
         // only from contiguous bytes the index reader already needs.
         let mut prefix = Cow::Borrowed(data.as_ref());
         let mut segments_read = 1usize;
-        let posting = &nzb.files[i].segments[start..];
-        for segment in posting.iter().skip(1).take(PAR2_MAX_ARTICLES - 1) {
+        let posting = &nzb.files[i].segments;
+        // Header discovery has already tried every entry through `start`.
+        let mut remaining = posting[..start]
+            .iter()
+            .chain(&posting[start + 1..])
+            .take(PAR2_MAX_ARTICLES.saturating_sub(start + 1));
+        let mut pending = HashMap::new();
+        let mut admitted = data.len();
+        loop {
             let described = || {
                 let index = reader.index();
                 let whole = |id| {
@@ -102,15 +109,42 @@ pub(super) async fn read_par2(
                 index.slice_size != 0 && wanted.iter().all(|&id| whole(id))
             };
             if (reader.reached_recovery() && (wanted.is_empty() || described()))
-                || reader.buffered() >= PAR2_MAX_BYTES
-                || articles >= PAR2_TOTAL_ARTICLES
+                || reader.buffered() >= limit
             {
                 break;
             }
-            let Some(body) = fetch(job, &segment.id, None).await? else {
-                break;
+            // The entry before a displaced header can be the next part,
+            // a later part or a repost. Feed only contiguous bytes to the
+            // packet reader. Waiting articles share its byte limit.
+            let at = reader.buffered() as u64;
+            let body = if let Some(body) = pending.remove(&at) {
+                body
+            } else {
+                if articles >= PAR2_TOTAL_ARTICLES || admitted >= limit {
+                    break;
+                }
+                let Some(segment) = remaining.next() else {
+                    break;
+                };
+                articles += 1;
+                let Some(body) = fetch(job, &segment.id, None).await? else {
+                    if start != 0 {
+                        continue;
+                    }
+                    break;
+                };
+                if body.data.len() > limit - admitted {
+                    break;
+                }
+                admitted += body.data.len();
+                if start != 0 && body.offset != at {
+                    if body.offset > at {
+                        pending.entry(body.offset).or_insert(body);
+                    }
+                    continue;
+                }
+                body
             };
-            articles += 1;
             if segments_read + 1 < posting.len()
                 && (body.offset != (segments_read * data.len()) as u64
                     || body.data.len() != data.len())
@@ -134,7 +168,7 @@ pub(super) async fn read_par2(
         let has_unread = segments_read < posting.len();
         parity[i] = reader.volume_set(0).is_some()
             || truncated_header_set(&data, reader.buffered(), has_unread, max_size).is_some();
-        bytes += reader.buffered();
+        bytes += admitted;
         let index = reader.index();
         for f in index.files {
             let key = (index.set_id, f.id);

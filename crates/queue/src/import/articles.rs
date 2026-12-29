@@ -4,7 +4,7 @@
 use std::future::Future;
 
 use infinidysk_core::trace::Probe;
-use infinidysk_nntp::{Body, Expect, Placement, Workload};
+use infinidysk_nntp::{Body, Expect, Workload};
 use sha2::{Digest as _, Sha256};
 use tokio::task::JoinSet;
 
@@ -99,37 +99,38 @@ where
 
 enum Reply {
     Found(Body),
-    Misplaced(Box<Placement>),
+    Misplaced,
     Missing,
 }
 
 /// A misplaced first entry can be an extra copy ahead of the real header.
 /// Only try the next entry after all providers have had a chance to fit the first.
+/// Return whether the first entry was misplaced so a failed search can
+/// distinguish a gap in the NZB from an unavailable article without a reread.
 pub(super) async fn header(
     job: &Job,
     id: String,
     next: Option<String>,
     count: usize,
     verify: bool,
-) -> Result<Option<First>, Error> {
+) -> Result<(Option<First>, bool), Error> {
     let at_start = Some(Expect::at(0));
     match request(job, &id, at_start, false).await? {
-        Reply::Found(body) => Ok(Some(First::keep(job, id, body, count, 0, verify))),
-        Reply::Misplaced(p) if p.agree && p.offset > 0 => {
-            let Some(next) = next else { return Ok(None) };
-            // Keep the quick failure for a genuinely short listing.
-            if p.total.is_some_and(|total| total as usize > count)
-                && p.len.saturating_mul(count as u64) < p.file_size
-            {
-                return Ok(None);
-            }
+        Reply::Found(body) => Ok((Some(First::keep(job, id, body, count, 0, verify)), false)),
+        Reply::Misplaced => {
+            let Some(next) = next else {
+                return Ok((None, true));
+            };
+            // No copy supplied byte zero. Providers can disagree about where
+            // this entry belongs, and a short tail says nothing about the rest.
             // ponytail: cover one leading repost. Do not scan the file looking
             // for a missing header. Extend only with a bounded search budget.
-            Ok(fetch(job, &next, at_start)
+            let first = fetch(job, &next, at_start)
                 .await?
-                .map(|body| First::keep(job, next, body, count, 1, verify)))
+                .map(|body| First::keep(job, next, body, count, 1, verify));
+            Ok((first, true))
         }
-        Reply::Misplaced(_) | Reply::Missing => Ok(None),
+        Reply::Missing => Ok((None, false)),
     }
 }
 
@@ -163,7 +164,7 @@ async fn read(
 ) -> Result<Option<Body>, Error> {
     Ok(match request(job, id, expect, scan).await? {
         Reply::Found(body) => Some(body),
-        Reply::Missing | Reply::Misplaced(_) => None,
+        Reply::Missing | Reply::Misplaced => None,
     })
 }
 
@@ -195,7 +196,7 @@ async fn request(job: &Job, id: &str, expect: Option<Expect>, scan: bool) -> Res
             job.missed(id);
             Ok(Reply::Missing)
         }
-        Err(E::Placement(p)) => Ok(Reply::Misplaced(p)),
+        Err(E::Placement(_)) => Ok(Reply::Misplaced),
         Err(E::CrcMismatch { .. } | E::Yenc(_) | E::TooLarge | E::InvalidArgument(_)) => {
             Ok(Reply::Missing)
         }

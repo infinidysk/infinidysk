@@ -37,7 +37,7 @@ mod progress;
 mod volume;
 
 use archive::{expand, rar_set, sevenzip_set};
-use articles::{fetch, join_all};
+use articles::join_all;
 use check::{check_articles, media_outputs, ready, verify};
 use layout::layout;
 use outputs::{filter, name, require};
@@ -838,21 +838,20 @@ async fn plan(
             percent,
         );
     job.step(Step::Headers, nzb.files.len() + rest);
-    let firsts = join_all(nzb.files.iter().enumerate().map(|(i, f)| {
+    let headers = join_all(nzb.files.iter().enumerate().map(|(i, f)| {
         let (job, id, n) = (Arc::clone(job), f.segments[0].id.clone(), f.segments.len());
-        // Recovering a later header commits us to reading every entry. Inspection
-        // deliberately stops at the first listed ID in this case.
+        // Recovering a later header can require placing every article of a
+        // source file. Inspection stops at the first listed ID.
         let next = f
             .segments
             .get(1)
-            .filter(|s| !job.inspected() && s.id != id && names::classify(f.name()) != Kind::Par2)
+            .filter(|s| !job.inspected() && s.id != id)
             .map(|s| s.id.clone());
         let verify = job.verify_article_offsets || !disputed[i].is_empty();
         async move { articles::header(&job, id, next, n, verify).await }
     }))
-    .await
-    .into_iter()
-    .collect::<Result<Vec<_>, _>>()?;
+    .await;
+    let (firsts, misplaced): (Vec<_>, Vec<_>) = headers.into_iter().collect::<Result<_, _>>()?;
     at.headers = Some(started.elapsed());
 
     job.step(Step::Par2, rest);
@@ -1200,17 +1199,17 @@ async fn plan(
             (None, first) => first.as_ref().is_some_and(|b| b.file_size == length),
         });
         let recovered = recovered.remove(&i);
+        let misplaced = misplaced[i];
         let prove = repaired[i].is_some() || !repairs.is_empty();
         async move {
             if let Some(result) = recovered {
                 return result.map(|volume| (volume, None));
             }
             let Some(first) = first else {
-                // The first listed segment may be a later part: the NZB, not the
-                // providers, lacks the start of the file.
-                return Err(match fetch(&job, &ids[0], None).await? {
-                    Some(b) if b.offset != 0 => lacks(&name),
-                    _ => missing(&name),
+                return Err(if misplaced {
+                    lacks(&name)
+                } else {
+                    missing(&name)
                 });
             };
             if lost {
