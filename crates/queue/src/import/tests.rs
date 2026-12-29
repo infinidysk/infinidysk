@@ -731,9 +731,18 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
 }
 
 fn check_client(server: &infinidysk_testkit::LoopbackServer, connections: usize) -> Arc<Client> {
+    Arc::new(Client::new([check_provider(server, connections, 0, None)]))
+}
+
+fn check_provider(
+    server: &infinidysk_testkit::LoopbackServer,
+    connections: usize,
+    priority: u32,
+    usage: Option<Arc<infinidysk_nntp::Usage>>,
+) -> infinidysk_nntp::Provider {
     use infinidysk_nntp::{Endpoint, Pool, PoolConfig, Provider, TlsMode};
 
-    let endpoint = Endpoint::new(
+    let mut endpoint = Endpoint::new(
         "127.0.0.1",
         server.addr().port(),
         TlsMode::Plain,
@@ -741,20 +750,22 @@ fn check_client(server: &infinidysk_testkit::LoopbackServer, connections: usize)
         Duration::from_secs(5),
     )
     .unwrap();
+    if let Some(usage) = usage {
+        endpoint = endpoint.with_usage(usage);
+    }
     let config = PoolConfig {
         max_connections: connections,
         pipeline_depth: 4,
         idle_timeout: Duration::from_secs(5),
         min_connections: 0,
     };
-    let client = Client::new([Provider {
+    Provider {
         pool: Pool::with_own_downloads(endpoint, config).unwrap(),
-        key: "test".to_owned(),
+        key: format!("test-{priority}"),
         name: String::new(),
-        priority: 0,
+        priority,
         backbone: None,
-    }]);
-    Arc::new(client)
+    }
 }
 
 fn check_job(client: &Arc<Client>) -> Arc<Job> {
@@ -770,32 +781,50 @@ fn check_job(client: &Arc<Client>) -> Arc<Job> {
 }
 
 #[tokio::test]
-async fn a_held_copy_of_another_part_cannot_hide_a_matching_provider_copy() {
+async fn a_held_conflict_is_rechecked_after_the_matching_provider_resets_its_quota() {
+    use infinidysk_testkit::{LoopbackServer, placed};
+
     let id = "held@loopback";
-    let server = infinidysk_testkit::LoopbackServer::start([infinidysk_testkit::placed(
-        id, 3, 5, 20, 8, b"good",
-    )])
-    .await
-    .unwrap();
-    let job = check_job(&check_client(&server, 1));
-    let expect = Expect::exact(8, 4).with_number(std::num::NonZeroU32::new(3));
-    job.hold(
-        id.into(),
-        Held::whole(8, Bytes::from_static(b"held")).with_part(Some(4)),
-    );
+    let first = LoopbackServer::start([placed(id, 2, 2, 8, 0, b"held")])
+        .await
+        .unwrap();
+    let backup = LoopbackServer::start([placed(id, 1, 2, 8, 0, b"good")])
+        .await
+        .unwrap();
+    let usage = Arc::new(infinidysk_nntp::Usage::default());
+    usage.set_cap(Some(1_000_000));
+    usage.set_used(1_000_000);
+    let job = check_job(&Arc::new(Client::new([
+        check_provider(&first, 1, 0, None),
+        check_provider(&backup, 1, 1, Some(Arc::clone(&usage))),
+    ])));
+    let listing = Listing {
+        ids: vec![id.into(), "tail@loopback".into()],
+        numbers: vec![NonZeroU32::new(1), NonZeroU32::new(2)],
+    };
+    let expect = Expect::exact(0, 4).with_number(listing.numbers[0]);
+    let (header, _) = articles::header(&job, &listing, &Headers::default())
+        .await
+        .unwrap();
+    assert!(header.is_some());
+    assert_eq!(job.body(id, Some(expect)).await.unwrap(), "held");
+    assert_eq!((first.body_commands(), backup.body_commands()), (2, 0));
+
+    usage.set_used(0);
     for _ in 0..2 {
         assert_eq!(job.body(id, Some(expect)).await.unwrap(), "good");
     }
-    assert_eq!(server.body_commands(), 1);
+    assert_eq!((first.body_commands(), backup.body_commands()), (3, 1));
+
     let missing = "gone@loopback";
     job.hold(
         missing.into(),
-        Held::whole(8, Bytes::from_static(b"held")).with_part(Some(4)),
+        Held::whole(0, Bytes::from_static(b"held")).with_part(Some(2)),
     );
     for _ in 0..2 {
         assert_eq!(job.body(missing, Some(expect)).await.unwrap(), "held");
     }
-    assert_eq!(server.body_commands(), 2);
+    assert_eq!((first.body_commands(), backup.body_commands()), (4, 2));
 }
 
 fn sample_output(prefix: &str, count: usize) -> Output {
