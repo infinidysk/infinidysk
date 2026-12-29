@@ -167,11 +167,11 @@ fuzz_target!(|data: &[u8]| {
         3 => Some(Expect::exact(0, 64)),
         4 => Some(Expect::at_least(0, 32)),
         5 => Some(Expect::exact(1024, 1024)),
-        _ => Some(Expect {
-            offset: u64::from(data[2]) * 4,
-            min_len: u32::from(data[3]),
-            max_len: u32::from(data[3]).saturating_add(64),
-        }),
+        _ => {
+            let mut bounds = Expect::at_least(u64::from(data[2]) * 4, u32::from(data[3]));
+            bounds.max_len = bounds.min_len + 64;
+            Some(bounds)
+        }
     };
     let payload = &data[4..];
 
