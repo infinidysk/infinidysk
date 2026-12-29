@@ -125,6 +125,14 @@ impl FetchTask {
         }
     }
 
+    /// Retained data counts towards ready lead, but its timing belongs to the old window.
+    fn has_ready_data(&mut self) -> bool {
+        self.is_retained()
+            || self
+                .completed()
+                .is_some_and(|r| r.as_ref().is_ok_and(|c| !c.fetched.2))
+    }
+
     /// Only a completion in this window can be evidence for early rescue.
     fn completed(&mut self) -> Option<&ResultOfFetch> {
         if let Self::Running(task) = self
@@ -170,6 +178,41 @@ impl SegmentReader {
         self
     }
 
+    pub(super) fn has_ready_lead(&mut self, index: usize, held: usize) -> bool {
+        // Keep two successors scheduled and 2 MB of complete successors.
+        // One large article can cover that while the next is still fetching.
+        // Require half the charged bytes ready from the current position too.
+        // A fast reader with most of its window in flight needs the full tail.
+        let first = self.head.max(index + 1);
+        let last = self
+            .layout
+            .start(first)
+            .saturating_add(2_000_000 - 1)
+            .max(self.pos.saturating_add((held as u64).saturating_sub(1) / 2));
+        if self.next < first + 2
+            || last >= self.layout.start(self.next)
+            || self
+                .current
+                .as_ref()
+                .is_some_and(|(current, _)| current.filler_epoch.is_some())
+        {
+            return false;
+        }
+        // Avoid collecting a long prefix when its last fetch is still running.
+        let through = self.layout.locate(last) - self.head;
+        if self
+            .pending
+            .get(through)
+            .is_none_or(|f| !f.task.is_finished())
+        {
+            return false;
+        }
+        self.pending
+            .iter_mut()
+            .take(through + 1)
+            .all(|f| f.failed.is_none() && !f.waited && f.task.has_ready_data())
+    }
+
     fn candidate(&mut self, index: usize, now: Instant) -> Option<Candidate> {
         // The head advances on whole-body handoff, but stays put during partial reads.
         let first = (index + 1).checked_sub(self.head)?;
@@ -192,14 +235,7 @@ impl SegmentReader {
         }
         let (provider, connection) = (view.provider?, view.connection?);
         // Avoid collecting and boxing a ready predecessor on the healthy path.
-        if slot != first
-            && !self.pending[first].task.is_retained()
-            && !self.pending[first]
-                .task
-                .completed()?
-                .as_ref()
-                .is_ok_and(|c| !c.fetched.2)
-        {
+        if slot != first && !self.pending[first].task.has_ready_data() {
             return None;
         }
         for later in slot + 1..=slot + 2 {
