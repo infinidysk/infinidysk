@@ -562,7 +562,11 @@ impl Cache {
                 disk.offer(message_id, entry.posted, entry.data.clone());
             }
         }
-        self.remember(message_id, entry.clone(), checked.is_some());
+        self.remember(
+            message_id,
+            entry.clone(),
+            checked.is_some() && entry.posted.preferred(checked),
+        );
     }
 
     /// Counts and traces a held body a reader passed over.
@@ -752,8 +756,11 @@ impl Cache {
             exhausted_part: body.part.filter(|_| exhausted),
         }))?;
         if hit.tier.is_none() {
-            let checked =
-                expect.filter(|e| (e.offset.is_some() || same_range) && !e.conflicts(body.part));
+            let checked = expect.filter(|e| {
+                (e.offset.is_some() || same_range)
+                    && (!e.conflicts(body.part)
+                        || matches!(replace_disk, Some(Replacement::Misplaced)))
+            });
             self.keep(message_id, &hit.entry, checked, replace_disk);
         }
         Ok(hit)

@@ -860,6 +860,21 @@ impl Disk {
         if self.restoring.load(Ordering::Acquire) {
             return Err(PinError::Indexing);
         }
+        // A fallback may fix a misplaced copy, but a concurrent writer
+        // could have fixed it already. Recheck only this rare replacement.
+        if !pin && let Some(expect) = write.expect.filter(|e| e.conflicts(write.posted.part)) {
+            match tokio::fs::read(self.path(key)).await {
+                Ok(file) => {
+                    if let Ok((data, posted)) = decode(file, &write.message_id)
+                        && expect.admits(posted.offset, data.len() as u64)
+                    {
+                        return Ok(());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(PinError::Unavailable),
+            }
+        }
         let bytes = (write.posted.header_len() + write.message_id.len() + write.data.len()) as u64;
         let mut extra = 0;
         let (held, committed, ordinary) = {
@@ -1400,6 +1415,8 @@ mod tests {
             std::env::temp_dir().join(format!("infinidysk-disk-bytecap-{}", std::process::id()));
         let disk = Disk::open(dir.clone(), 1 << 30, 3600).await.unwrap();
         until(|| !disk.stats().indexing).await;
+        disk.offer("correct@cap", posted(4, 4), Bytes::from_static(b"miss"));
+        until(|| disk.stats().items == 1 && disk.queued_bytes.load(Ordering::Relaxed) == 0).await;
         // Hold the full byte budget so offers must be skipped even while channel slots are free.
         let hold = force_reserve_bytes(&disk.queued_bytes, QUEUED_WRITE_BYTES);
         disk.offer(
@@ -1419,17 +1436,16 @@ mod tests {
             QUEUED_WRITE_BYTES
         );
 
-        disk.queue(
-            "correct@cap",
-            posted(0, 4),
-            Bytes::from_static(b"body"),
-            Some((Expect::exact(0, 4), Replacement::Misplaced)),
-        );
-        until(|| {
-            disk.stats().items == 1
-                && disk.queued_bytes.load(Ordering::Relaxed) == QUEUED_WRITE_BYTES
-        })
-        .await;
+        let fix = Some((
+            Expect::exact(0, 4).with_number(std::num::NonZeroU32::new(4)),
+            Replacement::Misplaced,
+        ));
+        // A second late fallback must not replace the corrected article.
+        for bytes in [b"body", b"late"] {
+            disk.queue("correct@cap", posted(0, 4), Bytes::from_static(bytes), fix);
+            until(|| disk.queued_bytes.load(Ordering::Relaxed) == QUEUED_WRITE_BYTES).await;
+            assert_eq!(disk.get("correct@cap", None).await.unwrap().0, "body");
+        }
         assert_eq!(disk.stats().skipped, 2);
         drop(hold);
         assert_eq!(disk.queued_bytes.load(Ordering::Relaxed), 0);
