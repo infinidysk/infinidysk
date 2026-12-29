@@ -13,6 +13,7 @@ use super::{Error, legacy_hash, open};
 use crate::model::{ArrInstance, ArrKind, Provider, ProviderKind};
 
 const ENV_PREFIX: &str = "NZBDAV_CONFIG__";
+const WEBDAV_OVERLAY: &str = "NZBDAV_CONFIG__WEBDAV__PASS";
 /// Variables C# read directly when the matching setting was empty, and the 1.x frontend's
 /// OIDC variables.
 const FALLBACK_VARS: [&str; 14] = [
@@ -32,7 +33,8 @@ const FALLBACK_VARS: [&str; 14] = [
     "OIDC_ADMIN_CLAIM_VALUE",
 ];
 
-/// Effective C# settings by key (`api.categories`), and the fallback variables.
+/// Effective C# settings by key and environment variables. For `webdav.pass`,
+/// `values` holds the saved hash and `vars` holds both plaintext password sources.
 pub struct Config {
     values: BTreeMap<String, String>,
     vars: BTreeMap<&'static str, String>,
@@ -62,17 +64,22 @@ impl Config {
         )
         .fetch_optional(&mut db)
         .await?;
-        let mut fallback = BTreeMap::new();
+        let mut env = BTreeMap::new();
         for (name, value) in vars {
             if let Some(var) = FALLBACK_VARS.iter().find(|v| **v == name) {
-                fallback.insert(*var, value);
+                env.insert(*var, value);
             } else if let Some(key) = overlay_key(&name) {
-                values.insert(key, value);
+                if key == "webdav.pass" {
+                    // C# hashed this overlay in memory. Leave the saved hash intact.
+                    env.insert(WEBDAV_OVERLAY, value);
+                } else {
+                    values.insert(key, value);
+                }
             }
         }
         let cfg = Self {
             values,
-            vars: fallback,
+            vars: env,
             admin: admin.map(|(user, hash, salt)| (user, legacy_hash(&hash, &salt))),
             quota_used: quota_used(config).await,
         };
@@ -99,12 +106,17 @@ impl Config {
             .filter(|v| !v.is_empty())
     }
 
-    /// A non-empty fallback variable.
+    /// A nonblank variable. Spaces in a `WebDAV` password are significant.
     pub fn var(&self, name: &str) -> Option<&str> {
-        self.vars
-            .get(name)
-            .map(|v| v.trim())
-            .filter(|v| !v.is_empty())
+        let raw = self.vars.get(name)?.as_str();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(match name {
+            WEBDAV_OVERLAY | "WEBDAV_PASSWORD" => raw,
+            _ => trimmed,
+        })
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &str> {
