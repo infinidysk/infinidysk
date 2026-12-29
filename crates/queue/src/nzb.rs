@@ -54,6 +54,8 @@ pub struct Segment {
     pub bytes: u32,
     /// Original NZB part number; repair checks it against decoded yEnc evidence.
     pub number: i64,
+    /// Another valid entry names a different message ID for this number.
+    pub disputed: bool,
 }
 
 impl Nzb {
@@ -344,11 +346,15 @@ pub fn parse(xml: &[u8]) -> Result<Nzb, Error> {
                         (segment.take(), &mut file)
                         && !id.is_empty()
                     {
-                        segments.entry(number).or_insert_with(|| Segment {
-                            id: id.to_owned(),
-                            bytes,
-                            number,
-                        });
+                        segments
+                            .entry(number)
+                            .and_modify(|first| first.disputed |= first.id != id)
+                            .or_insert_with(|| Segment {
+                                id: id.to_owned(),
+                                bytes,
+                                number,
+                                disputed: false,
+                            });
                     }
                 }
                 "meta" => {
@@ -479,6 +485,7 @@ mod tests {
                             id: (*id).into(),
                             bytes: 1,
                             number: i64::try_from(i + 1).expect("small test NZB"),
+                            disputed: false,
                         })
                         .collect(),
                 })

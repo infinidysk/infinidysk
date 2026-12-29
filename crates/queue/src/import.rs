@@ -318,10 +318,16 @@ impl First {
     /// Hands the header article to the job: whole, or for a later RAR
     /// volume posted in several articles only the bytes later steps read, its headers. A
     /// volume posted in one keeps it whole: its end is read too.
-    fn keep(job: &Job, id: String, body: Body, segments: usize, index: usize) -> Self {
+    fn keep(
+        job: &Job,
+        id: String,
+        body: Body,
+        segments: usize,
+        index: usize,
+        verify: bool,
+    ) -> Self {
         let len = body.data.len();
-        let digest = (index != 0 || (job.verify_article_offsets && segments > 2))
-            .then(|| articles::digest(&body.data));
+        let digest = (index != 0 || (verify && segments > 2)).then(|| articles::digest(&body.data));
         let scan = scan(&body.data);
         let held = match &scan {
             Some(s) if s.later && segments > 1 => {
@@ -803,39 +809,44 @@ async fn plan(
     at: &mut Timings,
     Committed { omitted, listed }: &Committed,
 ) -> Result<(Vec<Output>, Option<Error>), Error> {
-    let data: Vec<_> = nzb
+    let mut disputed: Vec<_> = nzb
         .files
         .iter()
-        .filter(|f| names::classify(f.name()) != Kind::Par2)
+        .map(|f| layout::disputed(job, &f.segments))
         .collect();
-    let layout_requests = |segments: usize, displaced: bool| {
+    let data: Vec<_> = (0..nzb.files.len())
+        .filter(|&i| names::classify(nzb.files[i].name()) != Kind::Par2)
+        .collect();
+    let layout_requests = |i: usize, displaced: bool| {
+        let segments = nzb.files[i].segments.len();
         if job.verify_article_offsets || displaced {
             segments.saturating_sub(1)
         } else {
-            usize::from(segments > 1)
+            usize::from(segments > 1) + disputed[i].len()
         }
     };
     let rest = data
         .iter()
-        .map(|f| layout_requests(f.segments.len(), false))
+        .map(|&i| layout_requests(i, false))
         .sum::<usize>()
         + checks(
-            data.iter().map(|f| f.segments.len()).sum(),
+            data.iter().map(|&i| nzb.files[i].segments.len()).sum(),
             data.iter()
-                .filter(|f| media::kind(f.name()).is_some())
+                .filter(|&&i| media::kind(nzb.files[i].name()).is_some())
                 .count()
                 .max(1),
             percent,
         );
     job.step(Step::Headers, nzb.files.len() + rest);
-    let firsts = join_all(nzb.files.iter().map(|f| {
+    let firsts = join_all(nzb.files.iter().enumerate().map(|(i, f)| {
         let (job, id, n) = (Arc::clone(job), f.segments[0].id.clone(), f.segments.len());
         let next = f
             .segments
             .get(1)
             .filter(|s| !job.inspected() && s.id != id && names::classify(f.name()) != Kind::Par2)
             .map(|s| s.id.clone());
-        async move { articles::header(&job, id, next, n).await }
+        let verify = job.verify_article_offsets || !disputed[i].is_empty();
+        async move { articles::header(&job, id, next, n, verify).await }
     }))
     .await
     .into_iter()
@@ -1140,7 +1151,7 @@ async fn plan(
         Step::Layouts,
         wanted
             .iter()
-            .map(|&i| layout_requests(inputs[i].ids.len(), displaced(i)))
+            .map(|&i| layout_requests(i, displaced(i)))
             .sum::<usize>()
             + downstream,
     );
@@ -1163,10 +1174,13 @@ async fn plan(
             input.proof.clone(),
         );
         let gap = nzb.files[i].gap;
-        let pairs = if job.verify_article_offsets {
-            Vec::new()
-        } else {
-            layout::suspects(&nzb.files[i].segments)
+        let probes = layout::Probes {
+            pairs: if job.verify_article_offsets {
+                Vec::new()
+            } else {
+                layout::suspects(&nzb.files[i].segments)
+            },
+            disputed: std::mem::take(&mut disputed[i]),
         };
         let conflict = par2.nonuniform.contains(&i) || remeasure.contains(&i);
         // RAR headers say how much of each volume the members use, so a volume cut short
@@ -1206,7 +1220,7 @@ async fn plan(
                 return Ok((volume, Some(head)));
             }
             let volume = layout(
-                &job, name, ids, &pairs, first, proof, gap, conflict, archive,
+                &job, name, ids, &probes, first, proof, gap, conflict, archive,
             );
             volume.await.map(|volume| (volume, None))
         }

@@ -240,6 +240,7 @@ async fn plan_articles(
                     id: a.message_id.clone(),
                     bytes: u32::try_from(article).unwrap(),
                     number,
+                    disputed: false,
                 })
                 .collect(),
             gap: false,

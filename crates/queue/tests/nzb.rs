@@ -45,14 +45,19 @@ fn accepts_what_sabnzbd_accepts() {
         (video.name(), video.date),
         ("video.mkv", Some(1_700_000_000))
     );
-    let seg = |id: &str, bytes, number| Segment {
+    let seg = |id: &str, bytes, number, disputed| Segment {
         id: id.to_owned(),
         bytes,
         number,
+        disputed,
     };
     assert_eq!(
         video.segments,
-        [seg("a@x", 100, 1), seg("c@x", 300, 3), seg("g@x", 10, 7)]
+        [
+            seg("a@x", 100, 1, true),
+            seg("c@x", 300, 3, false),
+            seg("g@x", 10, 7, false)
+        ]
     );
     assert_eq!(video.bytes(), 410);
     assert!(video.gap && !unknown.gap);
@@ -60,6 +65,19 @@ fn accepts_what_sabnzbd_accepts() {
         (unknown.subject.as_str(), unknown.date, unknown.bytes()),
         ("unknown", None, 5)
     );
+}
+
+#[test]
+fn only_a_different_valid_id_disputes_a_number_and_the_first_id_still_wins() {
+    let clean = NZB.replace("dup@x", " &lt;a@x&gt; ");
+    let invalid = NZB.replace(r#"bytes="999""#, r#"bytes="0""#);
+    let first = parse(NZB.as_bytes()).unwrap();
+    for xml in [clean, invalid] {
+        let other = parse(xml.as_bytes()).unwrap();
+        assert!(!other.files[0].segments[0].disputed);
+        assert_eq!(first.content_hash(), other.content_hash());
+        assert_eq!(first.files[0].bytes(), other.files[0].bytes());
+    }
 }
 
 #[test]

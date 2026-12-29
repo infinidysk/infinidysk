@@ -574,6 +574,7 @@ async fn repair_refuses_a_release_over_16_gb_across_recovery_sets() {
                 id: format!("{name}-{number}@test"),
                 bytes: 3_000_000_000,
                 number,
+                disputed: false,
             })
             .collect();
         other
@@ -608,6 +609,7 @@ fn the_release_size_limit_is_exactly_16_gb() {
                 id: format!("size-{number}@test"),
                 bytes,
                 number,
+                disputed: false,
             })
             .collect();
         infinidysk_queue::repair::check_release_size(&nzb)

@@ -23,6 +23,18 @@ pub(super) struct Placed {
     pub(super) total: Option<u32>,
 }
 
+impl Placed {
+    pub(super) fn from_body(body: &Body, hash: bool) -> Self {
+        Self {
+            offset: body.offset,
+            len: body.data.len() as u64,
+            digest: hash.then(|| digest(&body.data)),
+            file_size: body.file_size,
+            total: body.total,
+        }
+    }
+}
+
 /// Copies compare by range and bytes only: two postings of the same bytes may carry
 /// different `=ybegin` headers and still agree.
 impl PartialEq for Placed {
@@ -98,10 +110,11 @@ pub(super) async fn header(
     id: String,
     next: Option<String>,
     count: usize,
+    verify: bool,
 ) -> Result<Option<First>, Error> {
     let at_start = Some(Expect::at(0));
     match request(job, &id, at_start, false).await? {
-        Reply::Found(body) => Ok(Some(First::keep(job, id, body, count, 0))),
+        Reply::Found(body) => Ok(Some(First::keep(job, id, body, count, 0, verify))),
         Reply::Misplaced(p) if p.agree && p.offset > 0 => {
             let Some(next) = next else { return Ok(None) };
             // Keep the quick failure for a genuinely short listing.
@@ -114,7 +127,7 @@ pub(super) async fn header(
             // for a missing header. Extend only with a bounded search budget.
             Ok(fetch(job, &next, at_start)
                 .await?
-                .map(|body| First::keep(job, next, body, count, 1)))
+                .map(|body| First::keep(job, next, body, count, 1, verify)))
         }
         Reply::Misplaced(_) | Reply::Missing => Ok(None),
     }
@@ -137,13 +150,9 @@ pub(super) async fn position(
     expect: Option<Expect>,
     scan: bool,
 ) -> Result<Option<Placed>, Error> {
-    Ok(read(job, id, expect, scan).await?.map(|b| Placed {
-        offset: b.offset,
-        len: b.data.len() as u64,
-        digest: Some(digest(&b.data)),
-        file_size: b.file_size,
-        total: b.total,
-    }))
+    Ok(read(job, id, expect, scan || job.verify_article_offsets)
+        .await?
+        .map(|b| Placed::from_body(&b, true)))
 }
 
 async fn read(

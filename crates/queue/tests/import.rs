@@ -626,11 +626,28 @@ async fn missing_or_corrupt_volume_tails_used_by_media_fail_before_sampling() {
 async fn a_missing_volume_tail_can_hold_closing_bytes_but_no_media() {
     // The middle volume has a 44-byte prefix and an 8-byte end header. Move
     // the end of the member from the article boundary to one byte past it.
-    for (overlap, gap) in [(0, false), (1, false), (0, true), (1, true)] {
+    for (overlap, gap, swap) in [
+        (0, false, false),
+        (1, false, false),
+        (0, true, false),
+        (1, true, false),
+        (0, false, true),
+        (1, false, true),
+    ] {
         let video = noisy_mkv(1025, 3 * (700_000 - 44 + overlap));
         let files = obfuscated_rar5(&video);
         assert_eq!(files[1].1.len(), 700_008 + overlap);
-        let (mut xml, articles, _) = without_middle_tail(&files);
+        let (mut xml, mut articles, _) = without_middle_tail(&files);
+        if swap {
+            // A disputed number reveals a swap. Prove the prefix before
+            // allowing the unreadable tail to supply only closing bytes.
+            let (left, right) = articles.split_at_mut(10);
+            std::mem::swap(&mut left[9].wire, &mut right[0].wire);
+            xml = String::from_utf8(xml).unwrap()
+                .replace("v1-1@loopback</segment>",
+                    r#"v1-1@loopback</segment><segment number="2" bytes="500">discarded@test</segment>"#)
+                .into_bytes();
+        }
         if gap {
             xml = String::from_utf8(xml)
                 .unwrap()
@@ -2435,8 +2452,10 @@ async fn a_missing_probe_that_only_a_blocked_member_uses_keeps_the_archive() {
     claims[12] = 1300;
     claims[13] = 700;
     let xml = nzb_segments([("x.rar", parts.iter().zip(claims))]);
-    parts.remove(13);
-    let (_server, queue) = setup(parts).await;
+    // Both are disputed too. The size check must reuse the two probes.
+    let xml = dispute(&xml, &[13, 14]);
+    let lost = parts.remove(13);
+    let (server, queue) = setup(parts).await;
     let db = queue.db().clone();
     queue.update_rules(|r| r.blocklist = vec!["NOTES*".to_owned()]);
     // An inspection keeps the archive too.
@@ -2450,6 +2469,7 @@ async fn a_missing_probe_that_only_a_blocked_member_uses_keeps_the_archive() {
         "{:?}",
         history.fail_message
     );
+    assert_eq!(server.body_counts()[&lost.message_id], 2);
     let job = db.item_by_path("/content/tv/job").await.unwrap().unwrap();
     assert_eq!(db.children(job.id).await.unwrap().len(), 1);
 }
@@ -2509,18 +2529,78 @@ async fn an_inner_nzb_read_exposes_a_shift_when_all_declared_sizes_match() {
     assert!(faults.is_empty() && read == data);
 }
 
+/// The first ID still wins. None of the later IDs exist on the server.
+fn dispute(xml: &[u8], numbers: &[usize]) -> Vec<u8> {
+    let mut xml = String::from_utf8(xml.to_vec()).unwrap();
+    let at = xml.find("</segments>").unwrap();
+    for n in numbers {
+        xml.insert_str(
+            at,
+            &format!(r#"<segment bytes="500" number="{n}">discarded-{n}@test</segment>"#),
+        );
+    }
+    xml.into_bytes()
+}
+
+#[tokio::test]
+async fn a_disputed_number_checks_the_retained_copy_before_publication() {
+    check_offsets(
+        false,
+        &[
+            ([1, 2, 3, 4, 5], Some(3)),
+            ([1, 4, 2, 3, 5], Some(5)),
+            ([1, 5, 2, 4, 5], None),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn disputed_numbers_cost_at_most_four_probes_and_none_in_inspection() {
+    let (_, parts) = distinct_parts(1025, 10);
+    let xml = nzb(&[("Clip.mkv", &parts, 10_000, 1000)]);
+    let xml = dispute(&xml, &[1, 2, 3, 4, 5, 6, 10]);
+    let (server, queue) = setup(parts.clone()).await;
+    let report = inspect(&queue, &xml, None).await;
+    assert!(report.failure.is_none(), "{:?}", report.failure);
+    assert_eq!(server.body_commands(), 2);
+    let history = run(&queue, queue.db(), &xml).await;
+    assert_eq!(history.status, JobStatus::Completed);
+    assert_eq!(server.body_commands(), 2 + 2 + 4);
+    let counts = server.body_counts();
+    for (i, a) in parts.iter().enumerate() {
+        let expected = match i {
+            0 | 9 => 2,
+            1..=4 => 1,
+            _ => 0,
+        };
+        assert_eq!(counts.get(&a.message_id).copied().unwrap_or(0), expected);
+    }
+}
+
 #[tokio::test]
 async fn offset_verification_finds_reposts_hidden_by_an_identical_nzb() {
+    check_offsets(
+        true,
+        &[
+            ([1, 2, 3, 4, 5], Some(5)),
+            ([1, 4, 2, 3, 5], Some(5)),
+            ([1, 5, 2, 4, 5], None),
+            ([1, 2, 4, 2, 5], None),
+            ([1, 5, 2, 5, 5], None),
+        ],
+    )
+    .await;
+}
+
+/// Only the bodies differ within a run. Every retained ID is distinct and answers STAT.
+async fn check_offsets(verify: bool, cases: &[([usize; 5], Option<usize>)]) {
     let (data, parts) = distinct_parts(1025, 5);
-    let xml = nzb(&[("Clip.mkv", &parts, data.len(), 1000)]);
-    // Only the bodies differ. Every message ID is distinct and answers STAT.
-    for (order, complete) in [
-        ([1, 2, 3, 4, 5], true),
-        ([1, 4, 2, 3, 5], true),
-        ([1, 5, 2, 4, 5], false),
-        ([1, 2, 4, 2, 5], false),
-        ([1, 5, 2, 5, 5], false),
-    ] {
+    let mut xml = nzb(&[("Clip.mkv", &parts, data.len(), 1000)]);
+    if !verify {
+        xml = dispute(&xml, &[2]);
+    }
+    for &(order, reads) in cases {
         let mut posted = parts.clone();
         for (article, part) in posted.iter_mut().zip(order) {
             article.wire.clone_from(&parts[part - 1].wire);
@@ -2533,19 +2613,24 @@ async fn offset_verification_finds_reposts_hidden_by_an_identical_nzb() {
         client.set_sink(Box::new(move |id, _, _, _| {
             sink.lock().unwrap().push(id.to_owned());
         }));
-        queue.update_rules(|rules| rules.verify_article_offsets = true);
+        queue.update_rules(|rules| rules.verify_article_offsets = verify);
         let history = run(&queue, queue.db(), &xml).await;
+        assert!(!server.body_counts().contains_key("discarded-2@test"));
         // Only the ordinary head and tail reads warm the playback cache.
         assert_eq!(
             *cached.lock().unwrap(),
             [parts[0].message_id.clone(), parts[4].message_id.clone()]
         );
-        if complete {
+        if let Some(reads) = reads {
             assert_eq!(history.status, JobStatus::Completed, "{order:?}");
-            assert_eq!(server.body_commands(), parts.len());
+            assert_eq!(server.body_commands(), reads);
             assert_eq!(
                 server.total_wire_bytes(),
-                parts.iter().map(|a| a.wire.len()).sum::<usize>()
+                if reads == parts.len() {
+                    parts.iter().map(|a| a.wire.len()).sum::<usize>()
+                } else {
+                    parts[0].wire.len() + parts[1].wire.len() + parts[4].wire.len()
+                }
             );
             assert_eq!(server.stat_commands(), parts.len());
             let (read, faults) = read_clip(&server, queue.db()).await;
@@ -2578,18 +2663,20 @@ async fn offset_verification_keeps_a_swap_while_replacing_a_short_copy() {
     shifted[3] = placed(&parts[3].message_id, 4, 5, 5000, 3000, &data[3000..3500]);
     let mut backup = parts.clone();
     backup[2].wire.clone_from(&parts[1].wire);
-    let first = LoopbackServer::start(shifted).await.unwrap();
-    let second = LoopbackServer::start(backup).await.unwrap();
-    let servers = [&first, &second];
-    let queue = queue_on(&servers).await;
-    queue.update_rules(|rules| rules.verify_article_offsets = true);
-    let history = run(&queue, queue.db(), &xml).await;
-    assert_eq!(history.status, JobStatus::Completed);
-    let vfs = vfs_over(&servers, queue.db());
-    let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
-    let mut read = Vec::new();
-    reader.read_to_end(&mut read).await.unwrap();
-    assert!(read == data);
+    for (verify, xml) in [(false, dispute(&xml, &[2])), (true, xml)] {
+        let first = LoopbackServer::start(shifted.clone()).await.unwrap();
+        let second = LoopbackServer::start(backup.clone()).await.unwrap();
+        let servers = [&first, &second];
+        let queue = queue_on(&servers).await;
+        queue.update_rules(|rules| rules.verify_article_offsets = verify);
+        let history = run(&queue, queue.db(), &xml).await;
+        assert_eq!(history.status, JobStatus::Completed);
+        let vfs = vfs_over(&servers, queue.db());
+        let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
+        let mut read = Vec::new();
+        reader.read_to_end(&mut read).await.unwrap();
+        assert!(read == data);
+    }
 }
 
 #[tokio::test]

@@ -725,6 +725,7 @@ mod tests {
                         id: a.message_id.clone(),
                         bytes: 1000,
                         number: i64::try_from(index + 1).unwrap(),
+                        disputed: false,
                     })
                     .collect(),
                 gap: false,
@@ -846,6 +847,7 @@ mod tests {
                         id: article.message_id.clone(),
                         bytes: u32::try_from(xml.len()).unwrap(),
                         number: i64::try_from(index + 1).unwrap(),
+                        disputed: false,
                     })
                     .collect(),
                 gap: false,

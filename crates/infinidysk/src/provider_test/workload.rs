@@ -301,6 +301,7 @@ mod tests {
             id: id.to_owned(),
             bytes,
             number,
+            disputed: false,
         };
         let file = |segments| File {
             subject: String::new(),
