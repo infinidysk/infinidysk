@@ -2775,7 +2775,8 @@ mod tests {
         }
 
         let budget = Budget::new((AHEAD + 1) * SIZE);
-        let cache = Arc::new(Cache::new(true, 64_000_000));
+        // Either 64 MB shard must fit all 56 entries regardless of the hash split.
+        let cache = Arc::new(Cache::new(true, 128_000_000));
         let open = |tag: u8| {
             let body = infinidysk_nntp::Body {
                 data: Bytes::from(vec![tag; SIZE]),
