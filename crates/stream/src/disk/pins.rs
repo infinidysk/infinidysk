@@ -54,6 +54,8 @@ pub enum PinError {
 pub(super) struct Protected {
     pub entry: Option<Entry>,
     pub verified: Option<super::Posted>,
+    /// Restoring offline data need not repeat a search for every v3 fallback.
+    restored: bool,
     first: Expect,
     shared: Vec<Expect>,
     pub(super) bytes: u64,
@@ -315,6 +317,7 @@ impl Disk {
             keys.push((k, a.expect));
             if let Some(p) = index.pins.get_mut(&k) {
                 p.shared.push(a.expect);
+                p.restored &= mode == PinMode::Restore;
                 p.bytes = p.bytes.max(a.bytes(p.entry.as_ref()));
             } else {
                 let entry = index.entries.remove(&k);
@@ -324,6 +327,7 @@ impl Disk {
                     Protected {
                         entry,
                         first: a.expect,
+                        restored: mode == PinMode::Restore,
                         shared: Vec::new(),
                         bytes: a.bytes(entry.as_ref()),
                         verified: None,
@@ -404,10 +408,11 @@ impl Disk {
             .is_some_and(|pin| pin.verified.is_some())
     }
 
-    pub(crate) fn preferred_pin(&self, article: &PinArticle) -> bool {
+    pub(crate) fn pin_ready(&self, article: &PinArticle) -> bool {
         self.lock().pins.get(&key(&article.id)).is_some_and(|pin| {
-            pin.verified
-                .is_some_and(|posted| posted.preferred(Some(pin.required())))
+            pin.verified.is_some_and(|posted| {
+                posted.preferred(Some(pin.required())) || (pin.restored && posted.part.is_some())
+            })
         })
     }
 
@@ -424,8 +429,7 @@ impl Disk {
                 message_id: Arc::clone(&article.id),
                 posted,
                 data,
-                replace: true,
-                pin_expect: Some(article.expect),
+                expect: Some(article.expect),
                 done: Some(done),
                 _queued: queued,
             })

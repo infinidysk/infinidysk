@@ -2262,7 +2262,7 @@ fn playback_expect(segment: &Segment, gaps: Option<&Gaps>, index: usize) -> Opti
             expect = expect.as_posted()?;
         }
         if expect.number.is_some()
-            && let Some(part) = gaps.searched_part(index)
+            && let Some(part) = gaps.searched_part(index, expect.offset.is_some())
         {
             expect = expect.after_search(part);
         }
@@ -2396,23 +2396,20 @@ async fn fetch(
     {
         return Ok((hole.filler.fill(hole.at, size).into(), true, false));
     }
-    let remember = |part: Option<u32>| {
+    let remember = |bounds: Option<Expect>, part: Option<u32>| {
         if !strict
             && !hole.speculative
             && let Some(part) = part.and_then(std::num::NonZeroU32::new)
-            && let Some(gaps) = &hole.gaps
+            && let (Some(gaps), Some(bounds)) = (&hole.gaps, bounds)
+            && gaps.remember_part(hole.index, bounds.offset.is_some(), part, hole.gap_epoch)
         {
-            gaps.remember_part(hole.index, part, hole.gap_epoch);
-            if let Some(suppressed) = gaps.log() {
-                tracing::warn!(
-                    segment = hole.index,
-                    expected_part = expect.and_then(|e| e.number).map(std::num::NonZeroU32::get),
-                    posted_part = part.get(),
-                    suppressed,
-                    reason = "no eligible provider matched the NZB part number",
-                    "playing the first usable copy"
-                );
-            }
+            tracing::warn!(
+                segment = hole.index,
+                expected_part = bounds.number.map(std::num::NonZeroU32::get),
+                posted_part = part.get(),
+                reason = "no eligible provider matched the NZB part number",
+                "playing the first usable copy"
+            );
         }
     };
     let relaxed = expect.and_then(Expect::as_posted);
@@ -2423,7 +2420,7 @@ async fn fetch(
         let body = request(client, source, id, &priority, expect, probe, progress)
             .await
             .map(|(data, provider, part)| {
-                remember(part);
+                remember(expect, part);
                 (data, provider)
             });
         match body {
@@ -2439,7 +2436,7 @@ async fn fetch(
                     request(client, source, id, &priority, relaxed, probe, resend)
                         .await
                         .map(|(data, from_provider, part)| {
-                            remember(part);
+                            remember(relaxed, part);
                             (data, true, from_provider)
                         })
                 }
@@ -2473,14 +2470,14 @@ async fn fetch(
                             .provider_body(client, id, probe, None, relaxed)
                             .await
                             .map(|(body, part)| {
-                                remember(part);
+                                remember(relaxed, part);
                                 (body.data, true, true)
                             })
                             .map_err(Arc::new)
                     }
                     body => body
                         .map(|(body, part)| {
-                            remember(part);
+                            remember(expect, part);
                             (body.data, explained, true)
                         })
                         .map_err(Arc::new),
@@ -2614,7 +2611,7 @@ async fn request(
                 .map_err(Arc::new)?;
             // The primary may still deliver a matching copy. Keep the hedge's
             // fully decoded fallback until failure, without holding a permit.
-            if expect.is_some_and(|e| e.conflicts(body.part)) {
+            if expect.is_some_and(|e| e.conflicts(body.part) && !e.searched(body.part)) {
                 primary_failed.notified().await;
             }
             if let Some(cache) = cache {

@@ -13,11 +13,11 @@ mod pins;
 
 use bytes::Bytes;
 use infinidysk_core::trace::{Probe, Step};
+use infinidysk_nntp::Expect;
 use pins::Protected;
 pub use pins::{PinArticle, PinError, PinLease, PinMode};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TrySendError;
 
 const MAGIC: &[u8; 4] = b"IDSC";
 /// v3 adds the observed part under the checksum. A v2 entry has no record
@@ -37,7 +37,7 @@ pub(crate) struct Posted {
 }
 
 impl Posted {
-    pub(crate) fn preferred(self, expect: Option<infinidysk_nntp::Expect>) -> bool {
+    pub(crate) fn preferred(self, expect: Option<Expect>) -> bool {
         expect
             .is_none_or(|e| e.number.is_none() || (self.part.is_some() && !e.conflicts(self.part)))
     }
@@ -52,11 +52,8 @@ impl Posted {
 }
 /// Writes waiting for the writer; more are dropped, the cache is best effort.
 const QUEUED_WRITES: usize = 64;
-/// Maximum article bytes queued for ordinary [`Disk::offer`] writes; additional offers are
-/// skipped even when fewer than [`QUEUED_WRITES`] large articles are queued.
-///
-/// Rare [`Disk::replace`] writes still wait rather than dropping (so a wrong on-disk copy is
-/// not left behind) and charge the same counter so ordinary offers back off while they drain.
+/// Both offers and replacements are best effort. A legacy cache can
+/// need a replacement for every segment, so they share one byte limit.
 const QUEUED_WRITE_BYTES: usize = 64_000_000;
 /// Eviction frees down to this share of the size limit, so it runs in batches.
 const EVICT_TO_PERCENT: u64 = 90;
@@ -372,55 +369,31 @@ impl Disk {
         if self.lock().entry(key(message_id)).is_some() {
             return;
         }
+        self.queue(message_id, posted, data, None);
+    }
+
+    /// The single writer orders replacements with offers for the same ID.
+    /// If the writer is full, keep the old copy for the next checked read.
+    pub(crate) fn replace(&self, message_id: &str, posted: Posted, data: Bytes, expect: Expect) {
+        self.queue(message_id, posted, data, Some(expect));
+    }
+
+    fn queue(&self, message_id: &str, posted: Posted, data: Bytes, expect: Option<Expect>) {
         let Some(queued) = try_reserve_bytes(&self.queued_bytes, data.len(), self.max_queued_bytes)
         else {
             self.skipped.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        self.queue(message_id, posted, data, false, queued);
-    }
-
-    /// [`offer`](Self::offer) in place of the article's file, which held another copy.
-    ///
-    /// The single writer orders it with offers for the same article: an offer queued
-    /// before it is overwritten, and one queued after it finds the file and is dropped.
-    /// When the writer is behind, the replacement waits for room instead of being
-    /// dropped (bypassing [`QUEUED_WRITE_BYTES`], which gates ordinary offers only, while
-    /// charging the same counter so offers back off). Removing the file here instead would
-    /// race the writer.
-    pub(crate) fn replace(&self, message_id: &str, posted: Posted, data: Bytes) {
-        let queued = force_reserve_bytes(&self.queued_bytes, data.len());
-        self.queue(message_id, posted, data, true, queued);
-    }
-
-    fn queue(
-        &self,
-        message_id: &str,
-        posted: Posted,
-        data: Bytes,
-        replace: bool,
-        queued: QueuedBytes,
-    ) {
         let write = Write {
             message_id: message_id.into(),
             posted,
             data,
-            replace,
-            pin_expect: None,
+            expect,
             done: None,
             _queued: queued,
         };
-        match self.writes.try_send(write) {
-            Ok(()) => {}
-            Err(TrySendError::Full(write)) if replace => {
-                let writes = self.writes.clone();
-                // ponytail: one task per replacement while the writer is behind. Replacements
-                // follow a passed-over copy, so they are rare.
-                tokio::spawn(async move { writes.send(write).await.ok() });
-            }
-            Err(_) => {
-                self.skipped.fetch_add(1, Ordering::Relaxed);
-            }
+        if self.writes.try_send(write).is_err() {
+            self.skipped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -834,9 +807,8 @@ struct Write {
     message_id: Arc<str>,
     posted: Posted,
     data: Bytes,
-    /// Overwrites a file the article has; an offer never does.
-    replace: bool,
-    pin_expect: Option<infinidysk_nntp::Expect>,
+    /// Only a checked replacement or a pin can overwrite a cached copy.
+    expect: Option<Expect>,
     done: Option<tokio::sync::oneshot::Sender<Result<(), PinError>>>,
     _queued: QueuedBytes,
 }
@@ -871,12 +843,13 @@ impl Disk {
         let (held, committed, ordinary) = {
             let index = self.lock();
             if let Some(p) = index.pins.get(&key) {
-                let required = p.required();
+                let mut required = p.required();
                 if !pin {
-                    // A playback search can upgrade a verified fallback. No
-                    // ordinary insert can fill a reservation or undo a winner.
-                    if !write.replace
-                        || !write.posted.preferred(Some(required))
+                    // A verified unnumbered pin can benefit from a numbered
+                    // playback search. The owners' requirements always win.
+                    let playback = write.expect.ok_or(PinError::Conflict)?;
+                    required.number = required.number.or(playback.number);
+                    if !write.posted.preferred(Some(required))
                         || p.verified.is_none_or(|old| old.preferred(Some(required)))
                     {
                         return Err(PinError::Conflict);
@@ -891,7 +864,7 @@ impl Disk {
                 {
                     return Ok(());
                 }
-                if !write.posted.preferred(Some(required)) && write.pin_expect != Some(required) {
+                if !write.posted.preferred(Some(required)) && write.expect != Some(required) {
                     return Err(PinError::Placement(required));
                 }
                 // The changes lock excludes other reservations until insert
@@ -907,7 +880,7 @@ impl Disk {
                 }
             } else if pin {
                 return Err(PinError::Conflict);
-            } else if !write.replace && index.entries.contains_key(&key) {
+            } else if write.expect.is_none() && index.entries.contains_key(&key) {
                 return Ok(());
             }
             (
@@ -1126,12 +1099,22 @@ mod tests {
                 false
             }
         };
-        disk.replace("a@b", posted(0, 5), Bytes::from_static(b"right"));
+        disk.replace(
+            "a@b",
+            posted(0, 5),
+            Bytes::from_static(b"right"),
+            Expect::exact(0, 5),
+        );
         assert!(written("a@b").await);
 
         // An offer queued before a replacement is overwritten; one after it is dropped.
         disk.offer("c@d", posted(5, 5), Bytes::from_static(b"wrong"));
-        disk.replace("c@d", posted(0, 5), Bytes::from_static(b"right"));
+        disk.replace(
+            "c@d",
+            posted(0, 5),
+            Bytes::from_static(b"right"),
+            Expect::exact(0, 5),
+        );
         disk.offer("c@d", posted(5, 5), Bytes::from_static(b"wrong"));
         assert!(written("c@d").await);
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1375,7 +1358,7 @@ mod tests {
         assert_eq!(counter.load(Ordering::Relaxed), 100);
         assert!(try_reserve_bytes(&counter, 1, 100).is_none());
 
-        // Replacements account for their bytes even above the offer cap so offers back off.
+        // Explicit pin writes await the writer and charge the counter so offers back off.
         let forced = force_reserve_bytes(&counter, 25);
         assert_eq!(counter.load(Ordering::Relaxed), 125);
         drop(first);
@@ -1401,7 +1384,13 @@ mod tests {
             posted(0, 16),
             Bytes::from_static(b"0123456789abcdef"),
         );
-        assert_eq!(disk.stats().skipped, 1);
+        disk.replace(
+            "over@cap",
+            posted(0, 4),
+            Bytes::from_static(b"body"),
+            Expect::exact(0, 4),
+        );
+        assert_eq!(disk.stats().skipped, 2);
         assert_eq!(
             disk.queued_bytes.load(Ordering::Relaxed),
             QUEUED_WRITE_BYTES

@@ -22,6 +22,8 @@ const LOG_EVERY: Duration = Duration::from_secs(60);
 /// Segments that fit nowhere before a file's untrusted layout stops being checked: past
 /// this the layout is the likelier culprit, and each check costs a provider sweep.
 const PAUSE_AFTER: usize = 3;
+/// Cover long postings without letting a malformed listing grow this set unbounded.
+const MAX_PART_SEARCHES: usize = 65_536;
 
 #[derive(Debug, Default)]
 pub struct Gaps {
@@ -41,8 +43,9 @@ struct State {
     served: BTreeSet<usize>,
     /// Segments no provider has a copy of that fits the untrusted layout.
     unresolved: BTreeSet<usize>,
-    /// Previously exhausted part numbers. A different posted number is checked afresh.
-    parts: BTreeMap<usize, NonZeroU32>,
+    /// A bounded search can miss a matching part posted at another offset.
+    parts: BTreeMap<usize, (bool, NonZeroU32)>,
+    part_warning: Option<Instant>,
     /// Damage is capped as health caps a `degraded` file.
     budget: bool,
     in_a_row: Vec<Instant>,
@@ -116,20 +119,41 @@ impl Gaps {
         state.filled.remove(&index);
     }
 
-    pub(crate) fn searched_part(&self, index: usize) -> Option<NonZeroU32> {
+    pub(crate) fn searched_part(&self, index: usize, bounded: bool) -> Option<NonZeroU32> {
         let mut state = self.lock();
         state.expire();
-        state.parts.get(&index).copied()
+        state
+            .parts
+            .get(&index)
+            .and_then(|&(checked, part)| (checked == bounded).then_some(part))
     }
 
-    pub(crate) fn remember_part(&self, index: usize, part: NonZeroU32, epoch: u64) {
+    /// Record a completed search and throttle its warning separately from damage.
+    pub(crate) fn remember_part(
+        &self,
+        index: usize,
+        bounded: bool,
+        part: NonZeroU32,
+        epoch: u64,
+    ) -> bool {
         let mut state = self.lock();
         state.expire();
-        // Bound the exception list even on systematically misnumbered postings.
-        if self.epoch() == epoch && (state.parts.len() < 64 || state.parts.contains_key(&index)) {
-            state.parts.insert(index, part);
-            state.last_event = Some(Instant::now());
+        if self.epoch() != epoch {
+            return false;
         }
+        let now = Instant::now();
+        if state.parts.len() < MAX_PART_SEARCHES || state.parts.contains_key(&index) {
+            state.parts.insert(index, (bounded, part));
+            state.last_event = Some(now);
+        }
+        if state
+            .part_warning
+            .is_some_and(|at| now.duration_since(at) < LOG_EVERY)
+        {
+            return false;
+        }
+        state.part_warning = Some(now);
+        true
     }
 
     /// Whether a read of segment `index` still checks where its copy is posted against

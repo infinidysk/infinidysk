@@ -217,7 +217,8 @@ impl Expect {
         Some(Self {
             offset: None,
             number: Some(self.number?),
-            previous: self.previous,
+            // A bounded search may have passed over a match posted elsewhere.
+            previous: self.previous.filter(|_| self.offset.is_none()),
             min_len: 0,
             max_len: u32::MAX,
         })

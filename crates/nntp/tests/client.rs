@@ -758,7 +758,21 @@ async fn conflicting_number_is_withheld_until_the_cascade_finishes() {
         let data = vec![0x41; size];
         let article = placed("n@test", 4, 5, size * 5, 2 * size, &data);
         let server = LoopbackServer::start([article]).await.unwrap();
-        let client = Client::new([provider(server.addr().port(), 0, None, &downloads)]);
+        // A preferred copy with a different prefix must pass its CRC before
+        // any of its bytes can displace the playable fallback.
+        let bad = corrupted(&placed(
+            "n@test",
+            3,
+            5,
+            size * 5,
+            2 * size,
+            &vec![0x42; size],
+        ));
+        let backup = LoopbackServer::start([bad]).await.unwrap();
+        let client = Client::new([
+            provider(server.addr().port(), 0, None, &downloads),
+            provider(backup.addr().port(), 1, None, &downloads),
+        ]);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let progress = Progress {
             tx,
@@ -783,6 +797,7 @@ async fn conflicting_number_is_withheld_until_the_cascade_finishes() {
             "even terminal progress must wait for selection"
         );
         assert_eq!(server.body_commands(), 1);
+        assert_eq!(backup.body_commands(), 1);
         let again = client
             .body_with("n@test", Workload::Health, None, None, Some(bounds))
             .await

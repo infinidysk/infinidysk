@@ -57,17 +57,18 @@ impl Lookup {
         let Some((entry, tier)) = self.fallback else {
             return result;
         };
-        match result {
-            Ok(hit) if hit.entry.fits(self.expect) => Ok(hit),
-            other => Ok(Hit {
-                exhausted_part: other
-                    .ok()
-                    .and_then(|hit| hit.exhausted_part)
-                    .and(entry.posted.part),
-                entry,
-                tier: Some(tier),
-            }),
-        }
+        let exhausted = match result {
+            Ok(hit) if hit.entry.placed(self.expect) && hit.entry.posted.preferred(self.expect) => {
+                return Ok(hit);
+            }
+            Ok(hit) => hit.exhausted_part.is_some(),
+            Err(error) => matches!(*error, Error::NotFound) || error.is_bad_copy(),
+        };
+        Ok(Hit {
+            exhausted_part: entry.posted.part.filter(|_| exhausted),
+            entry,
+            tier: Some(tier),
+        })
     }
 }
 
@@ -285,7 +286,7 @@ impl Cache {
     pub async fn fill_pin(&self, client: &Client, article: &PinArticle) -> Result<(), PinError> {
         let disk = self.disk().ok_or(PinError::Disabled)?;
         let offline = disk.verify(article).await?;
-        if offline && disk.preferred_pin(article) {
+        if offline && disk.pin_ready(article) {
             return Ok(());
         }
         let fits = |entry: &Entry| entry.fits(Some(article.expect));
@@ -512,22 +513,22 @@ impl Cache {
 
     /// Keeps a body a provider served. One that fit the caller's layout replaces what
     /// is held, on disk too when the caller found that copy there and passed it over.
-    fn keep(&self, message_id: &str, entry: &Entry, checked: bool, replace_disk: bool) {
+    fn keep(&self, message_id: &str, entry: &Entry, checked: Option<Expect>, replace_disk: bool) {
         if let Some(disk) = self.disk() {
             // A bypassed RAM entry may still be waiting in the disk writer's
             // queue. Order its replacement behind it even before it is indexed.
-            if checked
+            if let Some(expect) = checked
                 && (replace_disk
                     || self.memory.peek(message_id).is_some_and(|old| {
                         old.posted != entry.posted || old.data.len() != entry.data.len()
                     }))
             {
-                disk.replace(message_id, entry.posted, entry.data.clone());
+                disk.replace(message_id, entry.posted, entry.data.clone(), expect);
             } else {
                 disk.offer(message_id, entry.posted, entry.data.clone());
             }
         }
-        self.remember(message_id, entry.clone(), checked);
+        self.remember(message_id, entry.clone(), checked.is_some());
     }
 
     /// Counts and traces a held body a reader passed over.
@@ -651,6 +652,7 @@ impl Cache {
                 Err(_) => {}
             }
             leave(probe);
+            let progress = progress.filter(|_| lookup.fallback.is_none());
             self.provided(
                 message_id,
                 lookup,
@@ -680,7 +682,7 @@ impl Cache {
     /// Publish a hedge only after the reader accepts its result.
     pub(super) fn hedge_winner(&self, message_id: &str, body: &Body, expect: Option<Expect>) {
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let checked = expect.is_some_and(|e| e.offset.is_some() && !e.conflicts(body.part));
+        let checked = expect.filter(|e| e.offset.is_some() && !e.conflicts(body.part));
         self.keep(message_id, &Entry::new(body), checked, true);
     }
 
@@ -710,8 +712,8 @@ impl Cache {
             exhausted_part,
         }))?;
         if hit.tier.is_none() {
-            let checked = expect
-                .is_some_and(|e| (e.offset.is_some() || same_range) && !e.conflicts(body.part));
+            let checked =
+                expect.filter(|e| (e.offset.is_some() || same_range) && !e.conflicts(body.part));
             self.keep(message_id, &hit.entry, checked, replace_disk);
         }
         Ok(hit)
@@ -820,6 +822,8 @@ impl Cache {
                 passed_over = true;
                 lookup.retain(entry, Tier::Disk);
             }
+            // A cached fallback also requires validation before any new bytes escape.
+            let progress = progress.filter(|_| lookup.fallback.is_none());
             let body = cache
                 .provided(&landing.key, lookup, passed_over, async {
                     owned_priority

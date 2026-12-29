@@ -1356,8 +1356,13 @@ impl Client {
                 stats.tripped();
             }
             let body = result?.ok_or(Error::Protocol)?;
-            if expect.is_some_and(|e| e.conflicts(body.part)) {
-                return Err(Error::Unavailable);
+            if let Some(e) = expect.filter(|e| e.conflicts(body.part)) {
+                // An already searched copy can rescue a re-read, but must
+                // never be published to the sink as a preferred result.
+                return e
+                    .searched(body.part)
+                    .then_some(body)
+                    .ok_or(Error::Unavailable);
             }
             if let Some(sink) = sink.get() {
                 sink(&id, Workload::Stream, &body, false);
@@ -1816,12 +1821,17 @@ impl Client {
             state.skipped = true;
             return EntryStep::Continue;
         }
-        let tag = Tag {
+        let mut tag = Tag {
             provider: entry.id,
             stats: Some(Arc::clone(&entry.stats)),
             sink: (req.base.cache != CachePolicy::SkipBody).then(|| Arc::clone(&self.sink)),
             ..req.base.clone()
         };
+        // A later CRC failure must not expose bytes that differ from the
+        // complete copy we will use if this attempt fails.
+        if state.fallback.is_some() {
+            tag.progress = None;
+        }
         let has_peer = req.track_stall
             && !req.force
             && !entry.breaker.probe_due()

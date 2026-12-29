@@ -393,7 +393,9 @@ impl SegmentReader {
                     .map_err(|_| Rescue::Failed)?;
                 // This path never streams, retries placement, fills, pads or truncates.
                 if body.data.len() != bytes as usize
-                    || expect.is_some_and(|e| !e.admits_body(&body) || e.conflicts(body.part))
+                    || expect.is_some_and(|e| {
+                        !e.admits_body(&body) || (e.conflicts(body.part) && !e.searched(body.part))
+                    })
                 {
                     return Err(Rescue::Failed);
                 }
