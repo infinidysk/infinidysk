@@ -38,7 +38,7 @@ mod progress;
 mod volume;
 
 use archive::{expand, rar_set, sevenzip_set};
-use articles::{fetch, join_all};
+use articles::join_all;
 use check::{check_articles, media_outputs, ready, verify};
 use layout::layout;
 use outputs::{filter, name, require};
@@ -319,6 +319,8 @@ impl Held {
     }
 }
 
+type Headers = Mutex<HashMap<[u8; 32], Bytes>>;
+
 /// A file's first article: where yEnc places it. The job keeps its bytes.
 #[derive(Clone)]
 struct First {
@@ -327,6 +329,8 @@ struct First {
     format: Option<Format>,
     hash_16k: Option<infinidysk_par2::Id>,
     par2: Option<Bytes>,
+    /// The entry that supplied byte zero, in the original NZB listing.
+    index: usize,
     offset: u64,
     file_size: u64,
     total: Option<u32>,
@@ -339,20 +343,22 @@ struct First {
 }
 
 impl First {
-    /// Hands article `id`, the first of `segments`, to the job: whole, or for a later RAR
+    /// Hands the header article to the job: whole, or for a later RAR
     /// volume posted in several articles only the bytes later steps read, its headers. A
     /// volume posted in one keeps it whole: its end is read too.
     fn keep(
         job: &Job,
-        id: String,
+        listing: &Listing,
+        index: usize,
         mut body: Body,
-        segments: usize,
         searched: Option<NonZeroU32>,
-        headers: &Mutex<HashMap<[u8; 32], Bytes>>,
+        headers: &Headers,
     ) -> Self {
+        let segments = listing.ids.len();
         let len = body.data.len();
-        let digest =
-            (job.verify_article_offsets && segments > 2).then(|| articles::digest(&body.data));
+        // Even an unexpected short tail can require placement. Another file
+        // may have replaced this ID's held bytes by the time we find out.
+        let digest = (segments > 1).then(|| articles::digest(&body.data));
         let format = infinidysk_archive::detect(&body.data);
         // A short article identifies the posting only if it covers the whole file.
         let hash_16k = (body.offset == 0
@@ -382,11 +388,12 @@ impl First {
         };
         let mut held = held.with_part(body.part);
         held.searched = searched;
-        job.hold(id, held);
+        job.hold(listing.ids[index].clone(), held);
         Self {
             format,
             hash_16k,
             par2,
+            index,
             offset: body.offset,
             file_size: body.file_size,
             total: body.total,
@@ -890,47 +897,54 @@ async fn plan(
     at: &mut Timings,
     Committed { omitted, listed }: &Committed,
 ) -> Result<(Vec<Output>, Option<Error>), Error> {
-    let data: Vec<_> = nzb
+    let mut disputed: Vec<_> = nzb
         .files
         .iter()
-        .filter(|f| names::classify(f.name()) != Kind::Par2)
+        .map(|f| layout::disputed(job, &f.segments))
         .collect();
-    let layout_requests = |segments: usize| {
-        if job.verify_article_offsets {
+    let data: Vec<_> = (0..nzb.files.len())
+        .filter(|&i| names::classify(nzb.files[i].name()) != Kind::Par2)
+        .collect();
+    let layout_requests = |i: usize, displaced: bool| {
+        let segments = nzb.files[i].segments.len();
+        if job.verify_article_offsets || displaced {
             segments.saturating_sub(1)
         } else {
-            usize::from(segments > 1)
+            usize::from(segments > 1) + disputed[i].len()
         }
     };
     let rest = data
         .iter()
-        .map(|f| layout_requests(f.segments.len()))
+        .map(|&i| layout_requests(i, false))
         .sum::<usize>()
         + checks(
-            data.iter().map(|f| f.segments.len()).sum(),
+            data.iter().map(|&i| nzb.files[i].segments.len()).sum(),
             data.iter()
-                .filter(|f| media::kind(f.name()).is_some())
+                .filter(|&&i| media::kind(nzb.files[i].name()).is_some())
                 .count()
                 .max(1),
             percent,
         );
     job.step(Step::Headers, nzb.files.len() + rest);
-    let numbers: Vec<_> = nzb.files.iter().map(nzb::File::numbers).collect();
-    let headers = Arc::new(Mutex::new(HashMap::new()));
-    let mut firsts = join_all(nzb.files.iter().zip(&numbers).map(|(f, numbers)| {
-        let headers = Arc::clone(&headers);
-        let number = numbers[0];
-        let (job, id, n) = (Arc::clone(job), f.segments[0].id.clone(), f.segments.len());
-        async move {
-            let (body, searched) =
-                articles::read(&job, &id, Some(Expect::at(0).with_number(number)), false).await?;
-            Ok::<_, Error>(body.map(|body| First::keep(&job, id, body, n, searched, &headers)))
-        }
+    let listings: Vec<_> = nzb
+        .files
+        .iter()
+        .map(|file| {
+            Arc::new(Listing {
+                ids: file.segments.iter().map(|s| s.id.clone()).collect(),
+                numbers: file.numbers(),
+            })
+        })
+        .collect();
+    let headers = Arc::new(Headers::default());
+    let results = join_all(listings.iter().map(|listing| {
+        let (job, listing, headers) = (Arc::clone(job), Arc::clone(listing), Arc::clone(&headers));
+        async move { articles::header(&job, &listing, &headers).await }
     }))
-    .await
-    .into_iter()
-    .collect::<Result<Vec<_>, _>>()?;
+    .await;
     drop(headers);
+    let (mut firsts, misplaced): (Vec<_>, Vec<_>) =
+        results.into_iter().collect::<Result<_, _>>()?;
     at.headers = Some(started.elapsed());
 
     job.step(Step::Par2, rest);
@@ -973,9 +987,9 @@ async fn plan(
     let mut inputs: Vec<Input> = nzb
         .files
         .iter()
-        .zip(firsts.into_iter().zip(numbers))
+        .zip(firsts.into_iter().zip(listings))
         .enumerate()
-        .map(|(i, (file, (first, numbers)))| {
+        .map(|(i, (file, (first, listing)))| {
             let hash_16k = first
                 .as_ref()
                 .and_then(|b| b.hash_16k)
@@ -1085,10 +1099,7 @@ async fn plan(
                     NameSource::Subject
                 },
                 kind,
-                listing: Arc::new(Listing {
-                    ids: file.segments.iter().map(|s| s.id.clone()).collect(),
-                    numbers,
-                }),
+                listing,
                 first,
                 proof: matched.and_then(|(set_id, slice_size, f, agreed)| {
                     agreed.then(|| proof(set_id, slice_size, f)).flatten()
@@ -1113,7 +1124,11 @@ async fn plan(
                 p.set_id
                     .is_some_and(|set| headers.contains_key(&(set, p.file_id, p.file_length)))
             });
-            if input.kind == Kind::Par2 || (input.first.is_some() && !claims_header) {
+            // A displaced header with no proof may belong to a repaired
+            // posting. Keep the original header recovery path for that case.
+            let unbound =
+                input.proof.is_none() && input.first.as_ref().is_some_and(|b| b.index != 0);
+            if input.kind == Kind::Par2 || (input.first.is_some() && !claims_header && !unbound) {
                 continue;
             }
             // A blocked subject may hide wanted media. Preserve transient
@@ -1125,6 +1140,9 @@ async fn plan(
                     input.source = NameSource::Par2;
                     Ok(volume)
                 }
+                // The header repair can belong to another file. Still place
+                // this listing, and require every committed repair below.
+                Err(Error::Missing(_)) if unbound => continue,
                 Err(error @ Error::Missing(_)) => Err(error),
                 Err(error) => return Err(error),
             };
@@ -1199,7 +1217,13 @@ async fn plan(
     if wanted.len() < inputs.len() {
         let keep: HashSet<&str> = wanted
             .iter()
-            .map(|&i| inputs[i].listing.ids[0].as_str())
+            .filter_map(|&i| {
+                let input = &inputs[i];
+                input
+                    .first
+                    .as_ref()
+                    .map(|b| input.listing.ids[b.index].as_str())
+            })
             .collect();
         job.bodies()
             .entries
@@ -1212,25 +1236,37 @@ async fn plan(
         .max(1);
     let wanted_segments: usize = wanted.iter().map(|&i| inputs[i].listing.ids.len()).sum();
     let downstream = checks(wanted_segments, wanted_media, percent);
+    let displaced = |i: usize| inputs[i].first.as_ref().is_some_and(|b| b.index != 0);
     job.step(
         Step::Layouts,
         wanted
             .iter()
-            .map(|&i| layout_requests(inputs[i].listing.ids.len()))
+            .map(|&i| layout_requests(i, displaced(i)))
             .sum::<usize>()
             + downstream,
     );
-    let remeasure = job.bodies().remeasure.clone();
+    // A later pass must not trust the listed order even if another provider
+    // now serves a fitting copy at the first ID.
+    let remeasure = {
+        let mut bodies = job.bodies();
+        bodies
+            .remeasure
+            .extend(wanted.iter().copied().filter(|&i| displaced(i)));
+        bodies.remeasure.clone()
+    };
     let layouts = join_all(wanted.iter().map(|&i| {
         let job = Arc::clone(job);
         let input = &inputs[i];
         let listing = Arc::clone(&input.listing);
         let (name, first, proof) = (input.name.clone(), input.first.clone(), input.proof.clone());
         let gap = nzb.files[i].gap;
-        let pairs = if job.verify_article_offsets {
-            Vec::new()
-        } else {
-            layout::suspects(&nzb.files[i].segments)
+        let probes = layout::Probes {
+            pairs: if job.verify_article_offsets {
+                Vec::new()
+            } else {
+                layout::suspects(&nzb.files[i].segments)
+            },
+            disputed: std::mem::take(&mut disputed[i]),
         };
         let conflict = par2.nonuniform.contains(&i) || remeasure.contains(&i);
         // RAR headers say how much of each volume the members use, so a volume cut short
@@ -1248,17 +1284,17 @@ async fn plan(
             (None, first) => first.as_ref().is_some_and(|b| b.file_size == length),
         });
         let recovered = recovered.remove(&i);
+        let misplaced = misplaced[i];
         let prove = repaired[i].is_some() || !repairs.is_empty();
         async move {
             if let Some(result) = recovered {
                 return result.map(|volume| (volume, None));
             }
             let Some(first) = first else {
-                // The first listed segment may be a later part: the NZB, not the
-                // providers, lacks the start of the file.
-                return Err(match fetch(&job, &listing.ids[0], None).await? {
-                    Some(b) if b.offset != 0 => lacks(&name),
-                    _ => missing(&name),
+                return Err(if misplaced {
+                    lacks(&name)
+                } else {
+                    missing(&name)
                 });
             };
             if lost {
@@ -1271,7 +1307,7 @@ async fn plan(
                 return Ok((volume, Some(head)));
             }
             let volume = layout(
-                &job, name, &listing, &pairs, first, proof, gap, conflict, archive,
+                &job, name, &listing, &probes, first, proof, gap, conflict, archive,
             );
             volume.await.map(|volume| (volume, None))
         }

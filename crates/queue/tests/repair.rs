@@ -4868,6 +4868,13 @@ async fn offset_verification_waits_for_repair_before_publishing_a_repost() {
     repair_duplicate(Duplicate::VerifiedRepost, None, 20_000, 100_000, 40_000).await;
 }
 
+#[tokio::test]
+async fn a_leading_duplicate_keeps_the_middle_repair_on_retry() {
+    for kind in [Duplicate::LeadingRepost, Duplicate::LeadingRepeat] {
+        repair_duplicate(kind, None, 20_000, 100_000, 40_000).await;
+    }
+}
+
 // Without its first article nothing links the repaired file to its patch.
 #[tokio::test]
 async fn an_unrecognized_repaired_file_fails_the_import_unless_it_is_a_sidecar() {
@@ -5256,6 +5263,8 @@ enum Duplicate {
     Repeated,
     Repost,
     VerifiedRepost,
+    LeadingRepost,
+    LeadingRepeat,
 }
 
 #[allow(clippy::unwrap_used)] // Test setup and assertions shared by the delivery cases.
@@ -5300,7 +5309,10 @@ async fn repair_duplicate(
     let mut listing = parts.clone();
     let gap = offset / size;
     listing.remove(gap);
-    let duplicate = gap.min(1);
+    let duplicate = match listing_kind {
+        Duplicate::LeadingRepost | Duplicate::LeadingRepeat => 0,
+        _ => gap.min(1),
+    };
     listing.insert(duplicate, parts.last().unwrap().clone());
     // Copies of the header and the second part under other IDs.
     let copies: Vec<_> = if offset == 0 {
@@ -5319,7 +5331,7 @@ async fn repair_duplicate(
         .enumerate()
         .filter_map(|(i, a)| (i != gap).then_some(a))
         .collect::<Vec<_>>();
-    if listing_kind != Duplicate::Repeated {
+    if !matches!(listing_kind, Duplicate::Repeated | Duplicate::LeadingRepeat) {
         "extra@test".clone_into(&mut listing[duplicate].message_id);
         served.push(listing[duplicate].clone());
     }
@@ -5478,7 +5490,10 @@ async fn repair_duplicate(
     assert_eq!(ranges.len(), 1);
     assert_eq!(ranges[0].range, patch.source.range);
     assert_eq!(ranges[0].generation, source.generation());
-    if listing_kind != Duplicate::VerifiedRepost && padding.is_none() && offset != 0 {
+    if matches!(listing_kind, Duplicate::Repeated | Duplicate::Repost)
+        && padding.is_none()
+        && offset != 0
+    {
         use infinidysk_queue::import::{self, Imported, Rules};
         use std::sync::atomic::{AtomicBool, Ordering};
 

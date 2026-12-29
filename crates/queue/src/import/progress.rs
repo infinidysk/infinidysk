@@ -144,6 +144,11 @@ impl Progress {
         self.answered.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// A probe expanded one file's layout check to its remaining articles.
+    pub(super) fn expect_more(&self, requests: usize) {
+        self.expected.fetch_add(requests as u64, Ordering::Relaxed);
+    }
+
     /// Enters `step`, expecting `remaining` more requests after those already sent.
     pub fn plan(&self, step: Step, remaining: usize) {
         self.step.store(step as u8, Ordering::Relaxed);

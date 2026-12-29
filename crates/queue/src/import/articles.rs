@@ -2,13 +2,14 @@
 //! fetches count against an inspection's article budget.
 
 use std::future::Future;
+use std::num::NonZeroU32;
 
 use infinidysk_core::trace::Probe;
 use infinidysk_nntp::{Body, Expect, Workload};
 use sha2::{Digest as _, Sha256};
 use tokio::task::JoinSet;
 
-use super::{Error, Job, STAT_ATTEMPTS, WINDOW};
+use super::{Error, First, Headers, Job, Listing, STAT_ATTEMPTS, WINDOW};
 
 /// What placement keeps of a decoded article copy instead of its bytes.
 #[derive(Clone, Copy)]
@@ -21,6 +22,18 @@ pub(super) struct Placed {
     pub(super) file_size: u64,
     /// `=ybegin total=`.
     pub(super) total: Option<u32>,
+}
+
+impl Placed {
+    pub(super) fn from_body(body: &Body, hash: bool) -> Self {
+        Self {
+            offset: body.offset,
+            len: body.data.len() as u64,
+            digest: hash.then(|| digest(&body.data)),
+            file_size: body.file_size,
+            total: body.total,
+        }
+    }
 }
 
 /// Copies compare by range and bytes only: two postings of the same bytes may carry
@@ -85,6 +98,46 @@ where
         .collect()
 }
 
+enum Reply {
+    Found(Body, Option<NonZeroU32>),
+    Misplaced,
+    Missing,
+}
+
+/// A misplaced first entry can be an extra copy ahead of the real header.
+/// Only try the next entry after all providers have had a chance to fit the first.
+/// Return whether the first entry was misplaced so a failed search can
+/// distinguish a gap in the NZB from an unavailable article without a reread.
+pub(super) async fn header(
+    job: &Job,
+    listing: &Listing,
+    headers: &Headers,
+) -> Result<(Option<First>, bool), Error> {
+    let id = &listing.ids[0];
+    let at_start = Some(Expect::at(0).with_number(listing.numbers[0]));
+    match request(job, id, at_start, false).await? {
+        Reply::Found(body, searched) => Ok((
+            Some(First::keep(job, listing, 0, body, searched, headers)),
+            false,
+        )),
+        Reply::Misplaced => {
+            // Inspection stops at the first ID. Recovering a later header
+            // can require placing every article of a source file.
+            let Some(next) = listing.ids.get(1).filter(|s| !job.inspected() && *s != id) else {
+                return Ok((None, true));
+            };
+            // A surplus leading entry can shift every number. Identify the
+            // header by placement until we know which entries the file uses.
+            // ponytail: cover one leading repost. Extend only with a bounded search budget.
+            let first = fetch(job, next, Some(Expect::at(0)))
+                .await?
+                .map(|body| First::keep(job, listing, 1, body, None, headers));
+            Ok((first, true))
+        }
+        Reply::Missing => Ok((None, false)),
+    }
+}
+
 /// A body, or `None` when no provider has a usable copy at the requested placement.
 pub(super) async fn fetch(
     job: &Job,
@@ -94,23 +147,18 @@ pub(super) async fn fetch(
     read(job, id, expect, false).await.map(|(body, _)| body)
 }
 
-/// Only offset verification skips caching these bodies, including alternate
-/// copies. The head, tail and metadata reads still warm the playback cache.
+/// Full verification skips caching these bodies. Ordinary head, tail and
+/// metadata reads still warm the playback cache.
 pub(super) async fn position(
     job: &Job,
     id: &str,
     expect: Option<Expect>,
+    scan: bool,
 ) -> Result<Option<Placed>, Error> {
-    Ok(read(job, id, expect, job.verify_article_offsets)
+    Ok(read(job, id, expect, scan || job.verify_article_offsets)
         .await?
         .0
-        .map(|b| Placed {
-            offset: b.offset,
-            len: b.data.len() as u64,
-            digest: Some(digest(&b.data)),
-            file_size: b.file_size,
-            total: b.total,
-        }))
+        .map(|b| Placed::from_body(&b, true)))
 }
 
 pub(super) async fn read(
@@ -118,7 +166,14 @@ pub(super) async fn read(
     id: &str,
     expect: Option<Expect>,
     scan: bool,
-) -> Result<(Option<Body>, Option<std::num::NonZeroU32>), Error> {
+) -> Result<(Option<Body>, Option<NonZeroU32>), Error> {
+    Ok(match request(job, id, expect, scan).await? {
+        Reply::Found(body, searched) => (Some(body), searched),
+        Reply::Missing | Reply::Misplaced => (None, None),
+    })
+}
+
+async fn request(job: &Job, id: &str, expect: Option<Expect>, scan: bool) -> Result<Reply, Error> {
     use infinidysk_nntp::Error as E;
     let (_slot, probe) = job.slot().await;
     // After the slot: only the requests in flight can pass the budget.
@@ -136,19 +191,16 @@ pub(super) async fn read(
     match body {
         Ok(body) => {
             job.received(body.data.len())?;
-            Ok((Some(body), searched))
+            Ok(Reply::Found(body, searched))
         }
         Err(E::NotFound) => {
             job.missed(id);
-            Ok((None, searched))
+            Ok(Reply::Missing)
         }
-        Err(
-            E::CrcMismatch { .. }
-            | E::Yenc(_)
-            | E::TooLarge
-            | E::InvalidArgument(_)
-            | E::Placement(_),
-        ) => Ok((None, searched)),
+        Err(E::Placement(_)) => Ok(Reply::Misplaced),
+        Err(E::CrcMismatch { .. } | E::Yenc(_) | E::TooLarge | E::InvalidArgument(_)) => {
+            Ok(Reply::Missing)
+        }
         Err(error) => Err(Error::Retry(error)),
     }
 }
