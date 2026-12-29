@@ -1719,16 +1719,19 @@ impl SegmentReader {
         // while keeping paused-clock test determinism via `total_elapsed`.
         // Only active body time can expose a trickle at the end of the gap.
         let wire_elapsed = match (gap_tail, view) {
-            (true, Some(v)) if !v.pacing && !v.joined => v.body_elapsed,
+            (true, Some(v)) if !v.pacing => v.body_elapsed,
             (false, Some(v)) => v.wire_elapsed,
             _ => Duration::ZERO,
         }
         .min(total_elapsed);
         // A later completion exposes a slow head. If none can follow the gap,
         // require a fast peer on another connection during this body transfer.
+        // A joined reader can use the leader's clock for spare capacity, but
+        // its own earlier completion cannot establish that the leader is slow.
         let peer_finished = match (gap_tail, self.last_primary, view) {
             (true, Some((at, provider, connection)), Some(v)) => {
-                v.provider == Some(provider)
+                !v.joined
+                    && v.provider == Some(provider)
                     && v.connection.is_some_and(|c| c != connection)
                     && now.saturating_duration_since(at) < wire_elapsed
             }
