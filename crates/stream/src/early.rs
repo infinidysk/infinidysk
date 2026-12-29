@@ -469,13 +469,7 @@ impl SegmentReader {
             .wait
             .as_ref()
             .is_none_or(|w| !Arc::ptr_eq(w, &race.generation))
-            || (!numbered
-                && primary
-                    .search
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .expect
-                    != race.expect)
+            || !primary.accepts_hedge(race.expect)
             || ((!numbered || !race.task.is_finished())
                 && primary.task.completed().is_some_and(Result::is_ok))
         {

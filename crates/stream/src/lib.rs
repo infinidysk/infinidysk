@@ -458,6 +458,7 @@ impl Lease {
 type Fetched = (Bytes, Option<Held>, bool);
 
 struct HeadHedge {
+    expect: Option<Expect>,
     task: JoinHandle<io::Result<(Bytes, bool, bool)>>,
     primary_failed: Arc<Notify>,
 }
@@ -510,6 +511,21 @@ struct Fetch {
     blocker: Option<Blocker>,
     /// What it waits on, for hedging a stuck fetch and the reader's [`Watch`].
     wait: Option<Arc<Wait>>,
+}
+
+impl Fetch {
+    // Once a retry has served bytes, a reply to the original request
+    // cannot replace it on the strength of its placement or part number.
+    fn accepts_hedge(&self, expect: Option<Expect>) -> bool {
+        (expect.is_some_and(|e| e.number.is_some())
+            && self.partial.as_ref().is_none_or(|p| p.served.is_empty()))
+            || self
+                .search
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .expect
+                == expect
+    }
 }
 
 struct Partial {
@@ -1574,7 +1590,10 @@ impl SegmentReader {
         // failure on the stalled head fetch.
         if let Some(hedge) = &mut self.hedge {
             match Pin::new(&mut hedge.task).poll(cx) {
-                Poll::Ready(Ok(Ok((data, filled, _)))) => {
+                Poll::Ready(Ok(Ok((data, filled, _))))
+                    if hedge.expect.is_none_or(|e| e.number.is_none())
+                        || head.accepts_hedge(hedge.expect) =>
+                {
                     self.hedge = None;
                     self.recheck_at = None;
                     self.hedge_after = None;
@@ -1774,6 +1793,7 @@ impl SegmentReader {
                 .await
             });
             self.hedge = Some(HeadHedge {
+                expect: head_expect,
                 task,
                 primary_failed,
             });
