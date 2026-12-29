@@ -4,7 +4,6 @@
 //! puts the article elsewhere asks providers instead of taking it.
 
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::hash::RandomState;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,7 +15,7 @@ use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
 use infinidysk_core::trace::{Event, Probe, Step, Tier};
 use infinidysk_core::wait::Wait;
 use infinidysk_nntp::{Body, Client, Demand, Error, Expect, FollowGuard, Progress, Workload};
-use quick_cache::sync::DefaultLifecycle;
+use quick_cache::sync::{DefaultLifecycle, EntryAction, EntryResult};
 use quick_cache::{OptionsBuilder, Weighter};
 
 use crate::disk::{Disk, DiskStats, PinArticle, PinError, PinLease, PinMode, Posted, Replacement};
@@ -45,12 +44,17 @@ type Flight = Shared<BoxFuture<'static, Landed>>;
 struct Lookup {
     expect: Option<Expect>,
     fallback: Option<(Entry, Tier)>,
+    replace: Option<Replacement>,
 }
 
 impl Lookup {
     fn retain(&mut self, entry: Entry, tier: Tier) {
         if entry.placed(self.expect) {
             self.fallback.get_or_insert((entry, tier));
+            self.replace.get_or_insert(Replacement::Upgrade);
+        } else {
+            // The same bypass can happen in RAM, on disk or in a joined flight.
+            self.replace = Some(Replacement::Misplaced);
         }
     }
 
@@ -511,23 +515,29 @@ impl Cache {
         if let Some(disk) = self.disk() {
             disk.offer(message_id, entry.posted, entry.data.clone());
         }
-        self.remember(message_id, entry, false);
+        self.remember(message_id, entry, None);
     }
 
-    /// Keeps `entry` in memory; `replace` drops a body held for the article.
-    fn remember(&self, message_id: &str, entry: Entry, replace: bool) {
+    /// A preferred copy replaces any entry. A fallback may only fix placement.
+    fn remember(&self, message_id: &str, entry: Entry, checked: Option<Expect>) {
         let _toggle = self.toggle.read().unwrap_or_else(PoisonError::into_inner);
         if self.enabled.load(Ordering::Relaxed) {
             #[cfg(test)]
             self.paused();
-            if replace {
+            if checked.is_some() && entry.posted.preferred(checked) {
                 self.memory.insert(message_id.into(), entry);
             } else {
-                // Insert-if-absent in one step: a checked insert that lands first wins.
                 let key: Arc<str> = message_id.into();
-                let _ = self
-                    .memory
-                    .get_or_insert_with(&key, || Ok::<_, Infallible>(entry));
+                // Check and replace under the same shard lock. An unchecked
+                // insert has no bounds, so it never displaces an existing copy.
+                if let EntryResult::Vacant(slot) = self.memory.entry(&key, None, |_, old| {
+                    if !old.placed(checked) {
+                        *old = entry.clone();
+                    }
+                    EntryAction::Retain(())
+                }) {
+                    let _ = slot.insert(entry);
+                }
             }
         }
     }
@@ -547,10 +557,15 @@ impl Cache {
             if let Some(expect) = checked
                 && let Some(reason) = replace_disk.or_else(|| {
                     self.memory.peek(message_id).and_then(|old| {
-                        (old.posted != entry.posted || old.data.len() != entry.data.len())
-                            .then_some(Replacement::Upgrade)
+                        if old.placed(checked) {
+                            (old.posted != entry.posted || old.data.len() != entry.data.len())
+                                .then_some(Replacement::Upgrade)
+                        } else {
+                            Some(Replacement::Misplaced)
+                        }
                     })
                 })
+                && (matches!(reason, Replacement::Misplaced) || entry.posted.preferred(checked))
             {
                 disk.queue(
                     message_id,
@@ -562,11 +577,7 @@ impl Cache {
                 disk.offer(message_id, entry.posted, entry.data.clone());
             }
         }
-        self.remember(
-            message_id,
-            entry.clone(),
-            checked.is_some() && entry.posted.preferred(checked),
-        );
+        self.remember(message_id, entry.clone(), checked);
     }
 
     /// Counts and traces a held body a reader passed over.
@@ -644,7 +655,7 @@ impl Cache {
             .flatten();
         let mut lookup = Lookup {
             expect,
-            fallback: None,
+            ..Lookup::default()
         };
         if let Some(entry) = cached {
             if entry.fits(expect) {
@@ -691,10 +702,10 @@ impl Cache {
             }
             leave(probe);
             let progress = progress.filter(|_| lookup.fallback.is_none());
+            lookup.replace.get_or_insert(Replacement::Upgrade);
             self.provided(
                 message_id,
                 lookup,
-                Some(Replacement::Upgrade),
                 priority.search(client, message_id, probe, progress.as_ref(), expect),
             )
             .await
@@ -720,7 +731,7 @@ impl Cache {
     /// Publish a hedge only after the reader accepts its result.
     pub(super) fn hedge_winner(&self, message_id: &str, body: &Body, expect: Option<Expect>) {
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let checked = expect.filter(|e| e.offset.is_some() && !e.conflicts(body.part));
+        let checked = expect.filter(|e| e.offset.is_some());
         self.keep(
             message_id,
             &Entry::new(body),
@@ -734,7 +745,6 @@ impl Cache {
         &self,
         message_id: &str,
         lookup: Lookup,
-        replace_disk: Option<Replacement>,
         request: impl Future<Output = (Result<Body, Error>, bool)>,
     ) -> Landed {
         self.misses.fetch_add(1, Ordering::Relaxed);
@@ -750,17 +760,14 @@ impl Cache {
         let same_range = lookup.fallback.as_ref().is_some_and(|(old, _)| {
             old.posted.offset == body.offset && old.data.len() == body.data.len()
         });
+        let replace_disk = lookup.replace;
         let hit = lookup.select(Ok(Hit {
             entry,
             tier: None,
             exhausted_part: body.part.filter(|_| exhausted),
         }))?;
         if hit.tier.is_none() {
-            let checked = expect.filter(|e| {
-                (e.offset.is_some() || same_range)
-                    && (!e.conflicts(body.part)
-                        || matches!(replace_disk, Some(Replacement::Misplaced)))
-            });
+            let checked = expect.filter(|e| e.offset.is_some() || same_range);
             self.keep(message_id, &hit.entry, checked, replace_disk);
         }
         Ok(hit)
@@ -846,7 +853,6 @@ impl Cache {
         // evicts it before another reader joins.
         let expect = lookup.expect;
         let flight = async move {
-            let mut passed_over = None;
             if let Some(disk) = cache.disk()
                 && let Some((data, posted)) = disk.get(&landing.key, probe.as_ref()).await
             {
@@ -856,8 +862,7 @@ impl Cache {
                     cache.remember(
                         &landing.key,
                         entry.clone(),
-                        expect.is_some_and(|e| e.offset.is_some())
-                            && entry.posted.preferred(expect),
+                        expect.filter(|e| e.offset.is_some()),
                     );
                     return Ok(Hit {
                         entry,
@@ -866,17 +871,12 @@ impl Cache {
                     });
                 }
                 cache.bypass(&landing.key, &entry, expect, Tier::Disk);
-                passed_over = Some(if entry.placed(expect) {
-                    Replacement::Upgrade
-                } else {
-                    Replacement::Misplaced
-                });
                 lookup.retain(entry, Tier::Disk);
             }
             // A cached fallback also requires validation before any new bytes escape.
             let progress = progress.filter(|_| lookup.fallback.is_none());
             let body = cache
-                .provided(&landing.key, lookup, passed_over, async {
+                .provided(&landing.key, lookup, async {
                     owned_priority
                         .search(
                             &client,
@@ -986,7 +986,7 @@ mod tests {
                 cache.set_memory(true, 16_000_000);
             }
             let body = entry(vec![0; article_mb * 1_000_000].into());
-            cache.remember("large", body, false);
+            cache.remember("large", body, None);
             assert!(
                 cache.has_memory_hit("large", None),
                 "initial {initial_mb} MB"
@@ -999,11 +999,11 @@ mod tests {
         let cache = Cache::new(true, 128_000_000);
         let body = entry(vec![0; 1_000_000].into());
         for i in 0..512 {
-            cache.remember(&format!("scan-{i}"), body.clone(), true);
+            cache.remember(&format!("scan-{i}"), body.clone(), Some(Expect::at(0)));
         }
         // Even if they all land in the same shard, the recent articles must fit.
         for i in 0..32 {
-            cache.remember(&format!("import-{i}"), body.clone(), false);
+            cache.remember(&format!("import-{i}"), body.clone(), None);
         }
         for i in 0..32 {
             assert!(cache.has_memory_hit(&format!("import-{i}"), None));
@@ -1058,7 +1058,7 @@ mod tests {
         });
         let inserting = std::thread::spawn({
             let cache = Arc::clone(&cache);
-            move || cache.remember("<old@test>", entry("old".into()), false)
+            move || cache.remember("<old@test>", entry("old".into()), None)
         });
         entered.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(
@@ -1074,7 +1074,7 @@ mod tests {
 
         cache.set_memory(true, 1 << 20);
         assert!(cache.memory.get("<old@test>").is_none());
-        cache.remember("<new@test>", entry("new".into()), false);
+        cache.remember("<new@test>", entry("new".into()), None);
         assert!(cache.memory.get("<new@test>").is_some());
     }
 
