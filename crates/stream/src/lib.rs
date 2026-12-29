@@ -492,6 +492,7 @@ struct Fetch {
     checked: bool,
     /// Primary error deferred during a race and whether it still gets a demand retry.
     failed: Option<(io::Error, bool)>,
+    fallback: Option<Box<early::Fallback>>,
     started: Instant,
     /// Active placement expectation of this head attempt, reused by its hedge.
     expect: Arc<Mutex<Option<Expect>>>,
@@ -1233,6 +1234,7 @@ impl SegmentReader {
                         ))
                     })),
                     failed: None,
+                    fallback: None,
                     started: Instant::now(),
                     expect,
                     waited: false,
@@ -1324,6 +1326,7 @@ impl SegmentReader {
                     ))
                 })),
                 failed: None,
+                fallback: None,
                 started: Instant::now(),
                 expect,
                 waited: false,
@@ -1366,9 +1369,11 @@ impl SegmentReader {
         self.clear_head();
     }
 
-    /// The head's error, or filler for a copy no provider has whole when a hedge left
-    /// the gap policy to the reader.
-    fn settle(&self, error: io::Error, gap_epoch: u64) -> io::Result<Fetched> {
+    /// Try a held copy before applying the gap policy to the head's error.
+    fn settle(&mut self, error: io::Error, gap_epoch: u64) -> io::Result<Fetched> {
+        if let Some(fetched) = self.early_fallback() {
+            return Ok(fetched);
+        }
         let gap_error = provider_error(&error).filter(|e| !self.strict && is_gap(e));
         let Some(gap_error) = gap_error else {
             return Err(error);
@@ -1504,6 +1509,7 @@ impl SegmentReader {
             task: FetchTask::Running(task),
             checked: true,
             failed: None,
+            fallback: None,
             started: Instant::now(),
             expect,
             waited: true,
@@ -1640,9 +1646,6 @@ impl SegmentReader {
                         head.failed = Some((error, retry));
                         if let Some(hedge) = &self.hedge {
                             hedge.primary_failed.notify_one();
-                        }
-                        if racing {
-                            self.early_primary_failed();
                         }
                         return Poll::Pending;
                     }
@@ -2614,7 +2617,7 @@ async fn request(
                 .map_err(Arc::new)?;
             // The primary may still deliver a matching copy. Keep the hedge's
             // fully decoded fallback until failure, without holding a permit.
-            if expect.is_some_and(|e| e.conflicts(body.part) && !e.searched(body.part)) {
+            if expect.is_some_and(|e| e.conflicts(body.part)) {
                 primary_failed.notified().await;
             }
             if let Some(cache) = cache {

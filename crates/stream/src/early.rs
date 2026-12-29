@@ -35,12 +35,16 @@ pub(super) struct Early {
     active: Option<Race>,
 }
 
+pub(super) struct Fallback {
+    expect: Expect,
+    copy: (Body, Held),
+}
+
 struct Race {
     target: usize,
     // Each fetch owns a distinct Wait, even after seeking back to the same index.
     generation: Arc<Wait>,
     expect: Option<Expect>,
-    primary_failed: Arc<tokio::sync::Notify>,
     task: JoinHandle<Result<(Body, Held), Rescue>>,
 }
 
@@ -383,9 +387,7 @@ impl SegmentReader {
             return Rescue::NoCapacity;
         };
         let deadline = Instant::now() + candidate.threshold;
-        let primary_failed = Arc::new(tokio::sync::Notify::new());
         self.early.active = Some(Race {
-            primary_failed: Arc::clone(&primary_failed),
             target,
             generation: Arc::clone(wait),
             expect,
@@ -400,10 +402,6 @@ impl SegmentReader {
                 {
                     return Err(Rescue::Failed);
                 }
-                // The primary still has the opportunity to return a preferred copy.
-                if expect.is_some_and(|e| e.conflicts(body.part) && !e.searched(body.part)) {
-                    primary_failed.notified().await;
-                }
                 Ok((body, held))
             }),
         });
@@ -414,10 +412,28 @@ impl SegmentReader {
         self.early.active.as_ref().map(|r| r.target)
     }
 
-    pub(super) fn early_primary_failed(&self) {
-        if let Some(race) = &self.early.active {
-            race.primary_failed.notify_one();
+    /// Both the primary and any demand hedge have now failed.
+    pub(super) fn early_fallback(&mut self) -> Option<Fetched> {
+        let head = self.pending.front_mut()?;
+        let Fallback {
+            expect,
+            copy: (body, held),
+        } = *head.fallback.take()?;
+        if *head.expect.lock().unwrap_or_else(PoisonError::into_inner) != Some(expect) {
+            return None;
         }
+        if let Some(cache) = &self.cache {
+            cache.hedge_winner(
+                &self.layout.segments[self.head].message_id,
+                &body,
+                Some(expect),
+            );
+        }
+        self.note(Event::HedgeWon {
+            segment: segment_id(self.head),
+        });
+        self.record_rescue(self.head, Rescue::Won);
+        Some((body.data, Some(held), false))
     }
 
     pub(super) fn cancel_early(&mut self) {
@@ -472,6 +488,17 @@ impl SegmentReader {
         self.early.active = None;
         match result.unwrap_or(Err(Rescue::Failed)) {
             Ok((body, held)) => {
+                // The early request only tried the current provider. Keep its
+                // copy without blocking a demand hedge to another provider.
+                if primary.failed.is_none()
+                    && let Some(expect) = expect.filter(|e| e.conflicts(body.part))
+                {
+                    primary.fallback = Some(Box::new(Fallback {
+                        expect,
+                        copy: (body, held),
+                    }));
+                    return;
+                }
                 if let Some(cache) = &self.cache {
                     cache.hedge_winner(&self.layout.segments[target].message_id, &body, expect);
                 }
@@ -574,7 +601,6 @@ mod tests {
             primary.waited = already_waited;
             let (release, held) = tokio::sync::oneshot::channel();
             reader.early.active = Some(Race {
-                primary_failed: Arc::default(),
                 target: 0,
                 generation: primary.wait.clone().unwrap(),
                 expect: None,
