@@ -4,11 +4,11 @@
 use std::future::Future;
 
 use infinidysk_core::trace::Probe;
-use infinidysk_nntp::{Body, Expect, Workload};
+use infinidysk_nntp::{Body, Expect, Placement, Workload};
 use sha2::{Digest as _, Sha256};
 use tokio::task::JoinSet;
 
-use super::{Error, Job, STAT_ATTEMPTS, WINDOW};
+use super::{Error, First, Job, STAT_ATTEMPTS, WINDOW};
 
 /// What placement keeps of a decoded article copy instead of its bytes.
 #[derive(Clone, Copy)]
@@ -85,6 +85,41 @@ where
         .collect()
 }
 
+enum Reply {
+    Found(Body),
+    Misplaced(Box<Placement>),
+    Missing,
+}
+
+/// A misplaced first entry can be an extra copy ahead of the real header.
+/// Only try the next entry after all providers have had a chance to fit the first.
+pub(super) async fn header(
+    job: &Job,
+    id: String,
+    next: Option<String>,
+    count: usize,
+) -> Result<Option<First>, Error> {
+    let at_start = Some(Expect::at(0));
+    match request(job, &id, at_start, false).await? {
+        Reply::Found(body) => Ok(Some(First::keep(job, id, body, count, 0))),
+        Reply::Misplaced(p) if p.agree && p.offset > 0 => {
+            let Some(next) = next else { return Ok(None) };
+            // Keep the quick failure for a genuinely short listing.
+            if p.total.is_some_and(|total| total as usize > count)
+                && p.len.saturating_mul(count as u64) < p.file_size
+            {
+                return Ok(None);
+            }
+            // ponytail: cover one leading repost. Do not scan the file looking
+            // for a missing header. Extend only with a bounded search budget.
+            Ok(fetch(job, &next, at_start)
+                .await?
+                .map(|body| First::keep(job, next, body, count, 1)))
+        }
+        Reply::Misplaced(_) | Reply::Missing => Ok(None),
+    }
+}
+
 /// A body, or `None` when no provider has a usable copy at the requested placement.
 pub(super) async fn fetch(
     job: &Job,
@@ -94,22 +129,21 @@ pub(super) async fn fetch(
     read(job, id, expect, false).await
 }
 
-/// Only offset verification skips caching these bodies, including alternate
-/// copies. The head, tail and metadata reads still warm the playback cache.
+/// Full verification skips caching these bodies. Ordinary head, tail and
+/// metadata reads still warm the playback cache.
 pub(super) async fn position(
     job: &Job,
     id: &str,
     expect: Option<Expect>,
+    scan: bool,
 ) -> Result<Option<Placed>, Error> {
-    Ok(read(job, id, expect, job.verify_article_offsets)
-        .await?
-        .map(|b| Placed {
-            offset: b.offset,
-            len: b.data.len() as u64,
-            digest: Some(digest(&b.data)),
-            file_size: b.file_size,
-            total: b.total,
-        }))
+    Ok(read(job, id, expect, scan).await?.map(|b| Placed {
+        offset: b.offset,
+        len: b.data.len() as u64,
+        digest: Some(digest(&b.data)),
+        file_size: b.file_size,
+        total: b.total,
+    }))
 }
 
 async fn read(
@@ -118,6 +152,13 @@ async fn read(
     expect: Option<Expect>,
     scan: bool,
 ) -> Result<Option<Body>, Error> {
+    Ok(match request(job, id, expect, scan).await? {
+        Reply::Found(body) => Some(body),
+        Reply::Missing | Reply::Misplaced(_) => None,
+    })
+}
+
+async fn request(job: &Job, id: &str, expect: Option<Expect>, scan: bool) -> Result<Reply, Error> {
     use infinidysk_nntp::Error as E;
     let (_slot, probe) = job.slot().await;
     // After the slot: only the requests in flight can pass the budget.
@@ -139,19 +180,16 @@ async fn read(
     match body {
         Ok(body) => {
             job.received(body.data.len())?;
-            Ok(Some(body))
+            Ok(Reply::Found(body))
         }
         Err(E::NotFound) => {
             job.missed(id);
-            Ok(None)
+            Ok(Reply::Missing)
         }
-        Err(
-            E::CrcMismatch { .. }
-            | E::Yenc(_)
-            | E::TooLarge
-            | E::InvalidArgument(_)
-            | E::Placement(_),
-        ) => Ok(None),
+        Err(E::Placement(p)) => Ok(Reply::Misplaced(p)),
+        Err(E::CrcMismatch { .. } | E::Yenc(_) | E::TooLarge | E::InvalidArgument(_)) => {
+            Ok(Reply::Missing)
+        }
         Err(error) => Err(Error::Retry(error)),
     }
 }

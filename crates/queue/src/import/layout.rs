@@ -236,6 +236,21 @@ pub(super) async fn layout(
             false
         }
     };
+    let head = Placed {
+        offset: first.offset,
+        len: part,
+        digest: first.digest,
+        file_size: total,
+        total: first.total,
+    };
+    // The head came from inside the listing. Even a fitting count and
+    // tail could hide a hole. Place the very copy used to identify the
+    // file and check every other entry, including the displaced one.
+    if first.index != 0 {
+        let bodies = positions(job, &ids, Some((first.index, head))).await?;
+        let sizes = place(job, &name, &ids, &bodies, complete, true).await?;
+        return Ok(volume(name, sizes, true, proof));
+    }
     let verify = job.verify_article_offsets && n > 2;
     // Taken before the body is cut. Only offset verification compares it.
     let placed = |b: &Body| Placed {
@@ -267,17 +282,8 @@ pub(super) async fn layout(
             // and place the interior by decoded offset before building outputs.
             // ponytail: each retry reads the file again. Persist verified ranges
             // per NZB generation if retries prove too costly.
-            let mut bodies = positions(job, &ids[1..tail]).await?;
-            bodies.insert(
-                0,
-                Some(Placed {
-                    offset: 0,
-                    len: part,
-                    digest: first.digest,
-                    file_size: first.file_size,
-                    total: first.total,
-                }),
-            );
+            let mut bodies = positions(job, &ids[1..tail], None).await?;
+            bodies.insert(0, Some(head));
             bodies.push(last_copy);
             // A complete permutation needs no more requests. Before trying
             // individual gaps, check the listed order in bounded batches.
@@ -292,7 +298,7 @@ pub(super) async fn layout(
                     let (job, id) = (Arc::clone(job), ids[i].clone());
                     async move {
                         let expected = Expect::exact(part * i as u64, len);
-                        (i, position(&job, &id, Some(expected)).await)
+                        (i, position(&job, &id, Some(expected), true).await)
                     }
                 });
             let mut copies = HashMap::new();
@@ -500,7 +506,11 @@ pub(super) async fn recovered(
             let mut outages = read.into_iter().filter_map(|(_, hidden)| hidden);
             return Err(outages.next().unwrap_or_else(|| missing(name)));
         };
-        let expect = (input.first.is_some() && read.is_empty()).then_some(Expect::at(0));
+        let expect = input
+            .first
+            .as_ref()
+            .is_some_and(|b| b.index == read.len())
+            .then_some(Expect::at(0));
         let (body, hidden) = prove_body(job, id, expect, false).await?;
         if let Some(body) = body {
             break (body, hidden);
@@ -780,15 +790,25 @@ async fn measure(
     if short {
         return Err(lacks(name));
     }
-    let bodies = positions(job, ids).await?;
+    let bodies = positions(job, ids, None).await?;
     place(job, name, ids, &bodies, complete, true).await
 }
 
 /// The decoded copy per entry, or `None` when no provider has a usable one.
-async fn positions(job: &Arc<Job>, ids: &[String]) -> Result<Vec<Option<Placed>>, Error> {
-    join_all(ids.iter().map(|id| {
+async fn positions(
+    job: &Arc<Job>,
+    ids: &[String],
+    head: Option<(usize, Placed)>,
+) -> Result<Vec<Option<Placed>>, Error> {
+    let scan = job.verify_article_offsets || head.is_some();
+    join_all(ids.iter().enumerate().map(|(i, id)| {
         let (job, id) = (Arc::clone(job), id.clone());
-        async move { position(&job, &id, None).await }
+        async move {
+            if let Some((_, known)) = head.filter(|(index, _)| *index == i) {
+                return Ok(Some(known));
+            }
+            position(&job, &id, None, scan).await
+        }
     }))
     .await
     .into_iter()
@@ -919,7 +939,14 @@ async fn arrange(
                 if !asked.insert(ids[i].as_str()) {
                     continue;
                 }
-                if let Some(copy) = position(job, &ids[i], Some(Expect::at(end))).await? {
+                if let Some(copy) = position(
+                    job,
+                    &ids[i],
+                    Some(Expect::at(end)),
+                    job.verify_article_offsets,
+                )
+                .await?
+                {
                     found = Some((i, copy));
                     break;
                 }
@@ -941,7 +968,13 @@ async fn arrange(
             && let Some(span) = after.offset.checked_sub(end)
             && (1..=infinidysk_nntp::MAX_DECODED_LEN as u64).contains(&span)
             && let Ok(size) = u32::try_from(span)
-            && let Some(fitting) = position(job, &ids[i], Some(Expect::exact(end, size))).await?
+            && let Some(fitting) = position(
+                job,
+                &ids[i],
+                Some(Expect::exact(end, size)),
+                job.verify_article_offsets,
+            )
+            .await?
         {
             copy = fitting;
         }

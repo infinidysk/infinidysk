@@ -43,11 +43,11 @@ pub(super) async fn read_par2(
         let data = job
             .bodies()
             .entries
-            .get(&nzb.files[i].segments[0].id)
+            .get(&nzb.files[i].segments[first.index].id)
             .and_then(Held::data)
             .filter(|data| data.starts_with(PAR2_MAGIC))
             .cloned()?;
-        Some((data, first.file_size))
+        Some((data, first.file_size, first.index))
     };
     let mut candidates: Vec<usize> = (0..firsts.len()).filter(|&i| par2(i).is_some()).collect();
     candidates.sort_by_key(|&i| {
@@ -66,7 +66,7 @@ pub(super) async fn read_par2(
     let mut skipped = Vec::new();
     for i in candidates {
         let vol = nzb.files[i].name().to_ascii_lowercase().contains(".vol");
-        let Some((data, file_size)) = par2(i) else {
+        let Some((data, file_size, start)) = par2(i) else {
             continue;
         };
         let wanted = repaired.iter().filter(|(set, file)| {
@@ -91,12 +91,8 @@ pub(super) async fn read_par2(
         // only from contiguous bytes the index reader already needs.
         let mut prefix = Cow::Borrowed(data.as_ref());
         let mut segments_read = 1usize;
-        for segment in nzb.files[i]
-            .segments
-            .iter()
-            .skip(1)
-            .take(PAR2_MAX_ARTICLES - 1)
-        {
+        let posting = &nzb.files[i].segments[start..];
+        for segment in posting.iter().skip(1).take(PAR2_MAX_ARTICLES - 1) {
             let described = || {
                 let index = reader.index();
                 let whole = |id| {
@@ -115,7 +111,7 @@ pub(super) async fn read_par2(
                 break;
             };
             articles += 1;
-            if segments_read + 1 < nzb.files[i].segments.len()
+            if segments_read + 1 < posting.len()
                 && (body.offset != (segments_read * data.len()) as u64
                     || body.data.len() != data.len())
             {
@@ -135,7 +131,7 @@ pub(super) async fn read_par2(
         {
             split_hashes.insert(i, infinidysk_par2::hash_16k(&prefix));
         }
-        let has_unread = segments_read < nzb.files[i].segments.len();
+        let has_unread = segments_read < posting.len();
         parity[i] = reader.volume_set(0).is_some()
             || truncated_header_set(&data, reader.buffered(), has_unread, max_size).is_some();
         bytes += reader.buffered();
@@ -172,7 +168,7 @@ pub(super) async fn read_par2(
     let known: Vec<_> = files.iter().filter_map(|f| f.0).collect();
     let mut unread = false;
     for i in skipped {
-        let Some((data, file_size)) = par2(i) else {
+        let Some((data, file_size, _)) = par2(i) else {
             continue;
         };
         let set = if names::classify(nzb.files[i].name()) == Kind::Par2 {

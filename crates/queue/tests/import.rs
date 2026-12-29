@@ -1517,12 +1517,13 @@ async fn a_corrupt_sidecar_tail_is_dropped_even_outside_the_sample() {
 async fn an_nzb_without_the_first_segment_blames_the_nzb() {
     let c = post("c", "Clip.mkv", &mkv(4000, 1), 1000);
     let xml = nzb(&[("Clip.mkv", &c[1..], 3000, 1000)]);
-    let (_server, queue) = setup(c).await;
+    let (server, queue) = setup(c).await;
     let db = queue.db().clone();
     let history = run(&queue, &db, &xml).await;
     assert_eq!(history.status, JobStatus::Failed);
     let reason = history.fail_message.unwrap();
     assert!(reason.contains("the NZB lacks segments"), "{reason}");
+    assert!(server.body_commands() <= 2, "{}", server.body_commands());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1947,6 +1948,25 @@ async fn import_with_an_early_repost(sizes: &[usize]) {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_nzb_listing_a_repost_early_imports() {
     import_with_an_early_repost(&[1000; 10]).await;
+}
+
+#[tokio::test]
+async fn a_leading_repost_keeps_the_real_first_article() {
+    let (data, mut parts) = distinct_parts(1025, 5);
+    let mut extra = parts[4].clone();
+    "extra@test".clone_into(&mut extra.message_id);
+    parts.insert(0, extra);
+    let xml = nzb(&[("clip.mkv", &parts, parts.len() * 1000, 1000)]);
+    let (server, queue) = setup(parts).await;
+    let history = run(&queue, queue.db(), &xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    let (read, faults) = read_clip(&server, queue.db()).await;
+    assert!(faults.is_empty() && read == data);
 }
 
 #[tokio::test(flavor = "multi_thread")]
