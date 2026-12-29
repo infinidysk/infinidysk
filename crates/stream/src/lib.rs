@@ -492,10 +492,9 @@ struct Fetch {
     checked: bool,
     /// Primary error deferred during a race and whether it still gets a demand retry.
     failed: Option<(io::Error, bool)>,
-    fallback: Option<Box<early::Fallback>>,
     started: Instant,
     /// Active placement expectation of this head attempt, reused by its hedge.
-    expect: Arc<Mutex<Option<Expect>>>,
+    search: Arc<Mutex<early::Search>>,
     /// The reader has needed this fetch as its head.
     waited: bool,
     /// This segment already used its one retry after a final-article transfer timeout.
@@ -1008,6 +1007,10 @@ impl SegmentReader {
     /// (which is still reported) or the reader already streamed all of it (that one
     /// finishes in the background so a CRC failure is still reported).
     fn cancel(&self, mut fetch: Fetch, index: usize) {
+        if self.early_fallback(&fetch, index).is_some() {
+            fetch.task.abort();
+            return;
+        }
         let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
         let streamed = fetch.partial.is_some_and(|p| p.received() >= size);
         let error = if let Some((error, _)) = fetch.failed {
@@ -1207,9 +1210,9 @@ impl SegmentReader {
                 if is_head && let Some(demand) = &demand {
                     demand.mark_connected();
                 }
-                let expect = Arc::new(Mutex::new(None));
+                let search = Arc::default();
                 let hole = Hole {
-                    expect: ExpectPolicy::Head(Arc::clone(&expect)),
+                    expect: ExpectPolicy::Head(Arc::clone(&search)),
                     ..hole
                 };
                 self.pending.push_back(Fetch {
@@ -1234,9 +1237,8 @@ impl SegmentReader {
                         ))
                     })),
                     failed: None,
-                    fallback: None,
                     started: Instant::now(),
-                    expect,
+                    search,
                     waited: false,
                     timeout_retried: false,
                     partial: None,
@@ -1272,9 +1274,9 @@ impl SegmentReader {
             // Bodies stream in once armed below, so a segment is readable before it
             // fully arrives; strict and whole-article reads never stream.
             let (progress, partial) = self.partial_fetch(false, None);
-            let expect = Arc::new(Mutex::new(None));
+            let search = Arc::default();
             let hole = Hole {
-                expect: ExpectPolicy::Head(Arc::clone(&expect)),
+                expect: ExpectPolicy::Head(Arc::clone(&search)),
                 ..hole
             };
             let gate = (self.head == read_index && !is_head)
@@ -1326,9 +1328,8 @@ impl SegmentReader {
                     ))
                 })),
                 failed: None,
-                fallback: None,
                 started: Instant::now(),
-                expect,
+                search,
                 waited: false,
                 timeout_retried: false,
                 partial,
@@ -1370,8 +1371,12 @@ impl SegmentReader {
     }
 
     /// Try a held copy before applying the gap policy to the head's error.
-    fn settle(&mut self, error: io::Error, gap_epoch: u64) -> io::Result<Fetched> {
-        if let Some(fetched) = self.early_fallback() {
+    fn settle(&self, error: io::Error, gap_epoch: u64) -> io::Result<Fetched> {
+        if let Some(fetched) = self.early_fallback(&self.pending[0], self.head) {
+            self.note(Event::HedgeWon {
+                segment: segment_id(self.head),
+            });
+            self.record_rescue(self.head, infinidysk_core::trace::Rescue::Won);
             return Ok(fetched);
         }
         let gap_error = provider_error(&error).filter(|e| !self.strict && is_gap(e));
@@ -1463,9 +1468,9 @@ impl SegmentReader {
         let probe = self.probe(index, wait.clone(), false);
         probe.step(Step::Queued);
         let (progress, partial) = self.partial_fetch(true, previous);
-        let expect = Arc::new(Mutex::new(None));
+        let search = Arc::default();
         let hole = Hole {
-            expect: ExpectPolicy::Head(Arc::clone(&expect)),
+            expect: ExpectPolicy::Head(Arc::clone(&search)),
             ..hole
         };
         let demand = Demand::read_ahead();
@@ -1509,9 +1514,8 @@ impl SegmentReader {
             task: FetchTask::Running(task),
             checked: true,
             failed: None,
-            fallback: None,
             started: Instant::now(),
-            expect,
+            search,
             waited: true,
             timeout_retried,
             partial,
@@ -1728,13 +1732,11 @@ impl SegmentReader {
                 self.hole(self.head, gap_epoch),
                 self.head,
             );
-            let head_expect = *self
-                .pending
-                .front()
-                .expect("head checked above")
-                .expect
+            let head_expect = self.pending[0]
+                .search
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+                .unwrap_or_else(PoisonError::into_inner)
+                .expect;
             let hole = Hole {
                 speculative: true,
                 expect: ExpectPolicy::Fixed(head_expect),
@@ -2256,7 +2258,7 @@ enum ExpectPolicy {
     /// Head fetch: resolves from the layout and current [`Gaps`] after admission/budget
     /// waits, and publishes the active expectation so a later hedge matches it (including
     /// after an untrusted as-posted retry drops the placement bounds).
-    Head(Arc<Mutex<Option<Expect>>>),
+    Head(Arc<Mutex<early::Search>>),
     /// Fixed expectation, used by speculative hedges to mirror the active head request.
     Fixed(Option<Expect>),
 }
@@ -2281,17 +2283,23 @@ impl ExpectPolicy {
         match self {
             Self::Head(slot) => {
                 let expect = playback_expect(segment, gaps, index);
-                *slot.lock().unwrap_or_else(PoisonError::into_inner) = expect;
+                slot.lock().unwrap_or_else(PoisonError::into_inner).expect = expect;
                 expect
             }
             Self::Fixed(expect) => *expect,
         }
     }
 
-    fn set(&self, expect: Option<Expect>) {
+    /// Never relax placement if the early socket already supplied a fitting copy.
+    fn relax(&self, expect: Option<Expect>) -> bool {
         if let Self::Head(slot) = self {
-            *slot.lock().unwrap_or_else(PoisonError::into_inner) = expect;
+            let mut search = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            if search.fallback.is_some() {
+                return false;
+            }
+            search.expect = expect;
         }
+        true
     }
 }
 
@@ -2436,9 +2444,8 @@ async fn fetch(
             }
             // No provider has a copy that fits an untrusted guess: play one as posted.
             Err(error) if allow_unplaced => match &*error {
-                Error::Placement(placement) => {
+                Error::Placement(placement) if hole.expect.relax(relaxed) => {
                     unresolved(segment, hole, expect, placement);
-                    hole.expect.set(relaxed);
                     request(client, source, id, &priority, relaxed, probe, resend)
                         .await
                         .map(|(data, from_provider, part)| {
@@ -2463,15 +2470,15 @@ async fn fetch(
                     wait.leave();
                 }
                 let expect = if explained { relaxed } else { expect };
-                hole.expect.set(expect);
                 match priority
                     .provider_body(client, id, probe, None, expect)
                     .await
                 {
                     // As above: no copy fits an untrusted guess, so play one as posted.
-                    Err(Error::Placement(placement)) if allow_unplaced => {
+                    Err(Error::Placement(placement))
+                        if allow_unplaced && hole.expect.relax(relaxed) =>
+                    {
                         unresolved(segment, hole, expect, &placement);
-                        hole.expect.set(relaxed);
                         priority
                             .provider_body(client, id, probe, None, relaxed)
                             .await

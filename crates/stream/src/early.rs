@@ -35,9 +35,10 @@ pub(super) struct Early {
     active: Option<Race>,
 }
 
-pub(super) struct Fallback {
-    expect: Expect,
-    copy: (Body, Held),
+#[derive(Default)]
+pub(super) struct Search {
+    pub(super) expect: Option<Expect>,
+    pub(super) fallback: Option<Box<(Body, Held)>>,
 }
 
 struct Race {
@@ -45,7 +46,7 @@ struct Race {
     // Each fetch owns a distinct Wait, even after seeking back to the same index.
     generation: Arc<Wait>,
     expect: Option<Expect>,
-    task: JoinHandle<Result<(Body, Held), Rescue>>,
+    task: JoinHandle<Result<Option<(Body, Held)>, Rescue>>,
 }
 
 impl Drop for Race {
@@ -320,7 +321,7 @@ impl SegmentReader {
         self.record_rescue(target, outcome);
     }
 
-    fn record_rescue(&self, target: usize, outcome: Rescue) {
+    pub(super) fn record_rescue(&self, target: usize, outcome: Rescue) {
         let budget_bytes = if outcome == Rescue::Sent {
             u32::try_from(self.layout.segments[target].size).unwrap_or(u32::MAX)
         } else {
@@ -362,10 +363,8 @@ impl SegmentReader {
         let Some(wait) = &primary.wait else {
             return Rescue::Ineligible;
         };
-        let expect = *primary
-            .expect
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let search = Arc::clone(&primary.search);
+        let expect = search.lock().unwrap_or_else(PoisonError::into_inner).expect;
         let current = wait.view();
         if primary.task.is_finished()
             || primary.demand.as_ref().is_none_or(Demand::is_blocking)
@@ -402,7 +401,18 @@ impl SegmentReader {
                 {
                     return Err(Rescue::Failed);
                 }
-                Ok((body, held))
+                // Make a placed fallback visible before the primary can
+                // drop its bounds, even if the reader is idle.
+                if expect.is_some_and(|e| e.conflicts(body.part)) {
+                    let mut active = search.lock().unwrap_or_else(PoisonError::into_inner);
+                    if active.expect != expect {
+                        return Err(Rescue::Cancelled);
+                    }
+                    active.fallback = Some(Box::new((body, held)));
+                    drop(active);
+                    return Ok(None);
+                }
+                Ok(Some((body, held)))
             }),
         });
         Rescue::Sent
@@ -412,27 +422,19 @@ impl SegmentReader {
         self.early.active.as_ref().map(|r| r.target)
     }
 
-    /// Both the primary and any demand hedge have now failed.
-    pub(super) fn early_fallback(&mut self) -> Option<Fetched> {
-        let head = self.pending.front_mut()?;
-        let Fallback {
-            expect,
-            copy: (body, held),
-        } = *head.fallback.take()?;
-        if *head.expect.lock().unwrap_or_else(PoisonError::into_inner) != Some(expect) {
+    /// A seek may abandon a failed primary without ever polling the head.
+    pub(super) fn early_fallback(&self, fetch: &super::Fetch, index: usize) -> Option<Fetched> {
+        if !fetch.checked {
             return None;
         }
+        let (expect, copy) = {
+            let mut search = fetch.search.lock().unwrap_or_else(PoisonError::into_inner);
+            (search.expect, search.fallback.take()?)
+        };
+        let (body, held) = *copy;
         if let Some(cache) = &self.cache {
-            cache.hedge_winner(
-                &self.layout.segments[self.head].message_id,
-                &body,
-                Some(expect),
-            );
+            cache.hedge_winner(&self.layout.segments[index].message_id, &body, expect);
         }
-        self.note(Event::HedgeWon {
-            segment: segment_id(self.head),
-        });
-        self.record_rescue(self.head, Rescue::Won);
         Some((body.data, Some(held), false))
     }
 
@@ -460,10 +462,11 @@ impl SegmentReader {
             .wait
             .as_ref()
             .is_none_or(|w| !Arc::ptr_eq(w, &race.generation))
-            || *primary
-                .expect
+            || primary
+                .search
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
+                .expect
                 != race.expect
             || primary.task.completed().is_some_and(Result::is_ok)
         {
@@ -487,18 +490,9 @@ impl SegmentReader {
         let expect = race.expect;
         self.early.active = None;
         match result.unwrap_or(Err(Rescue::Failed)) {
-            Ok((body, held)) => {
-                // The early request only tried the current provider. Keep its
-                // copy without blocking a demand hedge to another provider.
-                if primary.failed.is_none()
-                    && let Some(expect) = expect.filter(|e| e.conflicts(body.part))
-                {
-                    primary.fallback = Some(Box::new(Fallback {
-                        expect,
-                        copy: (body, held),
-                    }));
-                    return;
-                }
+            // A saved copy leaves the demand hedge free to try another provider.
+            Ok(None) => {}
+            Ok(Some((body, held))) => {
                 if let Some(cache) = &self.cache {
                     cache.hedge_winner(&self.layout.segments[target].message_id, &body, expect);
                 }
