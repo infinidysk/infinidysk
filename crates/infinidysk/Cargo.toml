@@ -40,7 +40,7 @@ infinidysk-vfs.workspace = true
 infinidysk-webdav.workspace = true
 jiff.workspace = true
 minisign-verify.workspace = true
-nix = { workspace = true, features = ["fs", "term"] }
+nix = { workspace = true, features = ["fs", "process", "term"] }
 object_store.workspace = true
 openidconnect.workspace = true
 percent-encoding.workspace = true

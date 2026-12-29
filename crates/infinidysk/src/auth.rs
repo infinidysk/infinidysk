@@ -349,6 +349,7 @@ pub(crate) async fn prompt_password_hash() -> Result<String, &'static str> {
     use std::time::Duration;
 
     use nix::sys::termios::{LocalFlags, SetArg, Termios, tcgetattr, tcsetattr};
+    use nix::unistd::{getpgrp, tcgetpgrp};
     use tokio::signal::unix::{SignalKind, signal};
 
     const TERMINAL: &str = "use an accessible interactive terminal with normal line editing";
@@ -406,6 +407,10 @@ pub(crate) async fn prompt_password_hash() -> Result<String, &'static str> {
         .custom_flags(nix::libc::O_NONBLOCK)
         .open("/dev/tty")
         .map_err(|_| TERMINAL)?;
+    // tcsetattr can suspend a background job with SIGTTOU while it holds the config lock.
+    if tcgetpgrp(&tty).map_err(|_| TERMINAL)? != getpgrp() {
+        return Err("run reset-password in the foreground");
+    }
     let listen = |kind| signal(kind).map_err(|_| "cannot listen for terminal interrupts");
     let mut interrupt = listen(SignalKind::interrupt())?;
     let mut terminate = listen(SignalKind::terminate())?;
