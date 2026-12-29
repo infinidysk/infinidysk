@@ -431,6 +431,7 @@ mod tests {
         let segment = Segment {
             id: "a".into(),
             size: 1000,
+            number: None,
             fallbacks: Vec::new(),
         };
         let expect = Some(Expect::exact(0, 1000));
@@ -476,6 +477,7 @@ mod tests {
         let segment = Segment {
             id: "a".into(),
             size: 1000,
+            number: None,
             fallbacks: Vec::new(),
         };
         let expect = Some(Expect::exact(0, 1000));
@@ -495,6 +497,7 @@ mod tests {
                     .map(|i| Segment {
                         id: format!("{missing:?}{i}"),
                         size: 1000,
+                        number: None,
                         fallbacks: Vec::new(),
                     })
                     .collect(),
@@ -524,6 +527,7 @@ mod tests {
             .map(|i| Segment {
                 id: i.to_string(),
                 size: 1000,
+                number: None,
                 fallbacks: Vec::new(),
             })
             .collect();

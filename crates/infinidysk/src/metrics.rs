@@ -4394,6 +4394,7 @@ mod tests {
                 items: vec![Segment {
                     id,
                     size: u32::try_from(SIZE).unwrap(),
+                    number: None,
                     fallbacks: Vec::new(),
                 }],
                 sizes_trusted: true,

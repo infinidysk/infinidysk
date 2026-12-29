@@ -121,6 +121,7 @@ async fn committed_repairs_replace_cached_pages_for_both_open_aliases() {
                 .map(|(i, article)| Segment {
                     id: article.message_id.clone(),
                     size: u32::try_from(ARTICLE.min(data.len() - i * ARTICLE)).unwrap(),
+                    number: None,
                     fallbacks: vec![],
                 })
                 .collect(),

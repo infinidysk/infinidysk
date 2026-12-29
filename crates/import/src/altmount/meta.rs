@@ -1303,6 +1303,7 @@ fn segment(s: &Seg) -> Segment {
             s.id.clone()
         },
         size: s.size,
+        number: None,
         fallbacks: Vec::new(),
     }
 }

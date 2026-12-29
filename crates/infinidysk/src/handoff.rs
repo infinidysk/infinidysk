@@ -638,6 +638,7 @@ mod tests {
                     .map(|(i, a)| Segment {
                         id: a.message_id.clone(),
                         size: u32::try_from(4096.min(subtitle.len() - i * 4096)).unwrap(),
+                        number: None,
                         fallbacks: Vec::new(),
                     })
                     .collect(),

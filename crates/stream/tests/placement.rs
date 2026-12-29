@@ -42,6 +42,7 @@ fn layout(sizes: &[u32], trusted: bool, data: std::ops::Range<u64>) -> Arc<Layou
             .map(|(i, &size)| infinidysk_core::Segment {
                 id: id(i),
                 size,
+                number: None,
                 fallbacks: Vec::new(),
             })
             .collect(),

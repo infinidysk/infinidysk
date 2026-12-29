@@ -320,6 +320,7 @@ mod tests {
         let segment = |id: &str, size| infinidysk_core::Segment {
             id: id.into(),
             size,
+            number: None,
             fallbacks: Vec::new(),
         };
         let mut run = infinidysk_core::Segments {

@@ -1021,6 +1021,7 @@ mod tests {
                     items: vec![Segment {
                         id: "cut@loopback".into(),
                         size: LEN,
+                        number: None,
                         fallbacks: vec![],
                     }],
                     sizes_trusted: true,

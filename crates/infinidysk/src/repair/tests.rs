@@ -341,6 +341,7 @@ async fn durable_worker_recovers_a_missing_article_and_upgrades_existing_proofs(
                 .map(|(i, article)| Segment {
                     id: article.message_id.clone(),
                     size: u32::try_from((100_000 - i * 7000).min(7000)).unwrap(),
+                    number: None,
                     fallbacks: vec![],
                 })
                 .collect(),
@@ -638,6 +639,7 @@ async fn durable_worker_recovers_a_missing_article_and_upgrades_existing_proofs(
             items: vec![Segment {
                 id: "uncovered@loopback".into(),
                 size: 7000,
+                number: None,
                 fallbacks: vec![],
             }],
             sizes_trusted: true,
@@ -1231,6 +1233,7 @@ impl Fixture {
                             "repair@loopback".into()
                         },
                         size: u32::try_from(DATA.len()).expect("small article"),
+                        number: None,
                         fallbacks: vec![],
                     }],
                     sizes_trusted: true,
@@ -3595,6 +3598,7 @@ async fn sliced_repair(repost: bool) {
             .map(|(i, article)| Segment {
                 id: article.message_id.clone(),
                 size: u32::try_from((len - i * size).min(size)).unwrap(),
+                number: None,
                 fallbacks: vec![],
             })
             .collect(),
@@ -3859,6 +3863,7 @@ async fn worker_size_case(parity_bytes: u32, verify_only: bool, queued: bool) {
                 .map(|i| Segment {
                     id: format!("big-{i}@test"),
                     size: size(i),
+                    number: None,
                     fallbacks: Vec::new(),
                 })
                 .collect(),
@@ -4896,6 +4901,7 @@ async fn multi_set_repair_accounts_for_retained_patches_and_rolls_back_atomicall
                     } else {
                         12_288
                     },
+                    number: None,
                     fallbacks: Vec::new(),
                 })
                 .collect(),
@@ -5064,6 +5070,7 @@ fn file_meta_heap_bytes_includes_multipart_and_sliced_container_capacities() {
             items: vec![Segment {
                 id: "seg@test".to_owned(),
                 size: 100,
+                number: None,
                 fallbacks: Vec::new(),
             }],
             sizes_trusted: true,

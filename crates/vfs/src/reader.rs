@@ -992,6 +992,7 @@ mod tests {
                     .map(|article| MetaSegment {
                         id: article.message_id.clone(),
                         size: u32::try_from(ARTICLE).unwrap(),
+                        number: None,
                         fallbacks: Vec::new(),
                     })
                     .collect(),
@@ -1125,6 +1126,7 @@ mod tests {
                 .map(|(i, a)| MetaSegment {
                     id: a.message_id.clone(),
                     size: u32::try_from(SLICED.min(v.len - i * SLICED)).unwrap(),
+                    number: None,
                     fallbacks: Vec::new(),
                 })
                 .collect(),
@@ -1467,6 +1469,7 @@ mod tests {
                         .map(|article| MetaSegment {
                             id: article.message_id.clone(),
                             size: u32::try_from(SEG).unwrap(),
+                            number: None,
                             fallbacks: Vec::new(),
                         })
                         .collect(),

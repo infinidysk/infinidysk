@@ -862,6 +862,7 @@ mod tests {
                 items: vec![Segment {
                     id: articles[0].message_id.clone(),
                     size: 4096,
+                    number: None,
                     fallbacks: Vec::new(),
                 }],
                 sizes_trusted: true,

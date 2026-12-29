@@ -30,6 +30,7 @@ fn segments(articles: &[Article], len: usize) -> Segments {
             .map(|(i, a)| Segment {
                 id: a.message_id.clone(),
                 size: u32::try_from(ARTICLE.min(len - i * ARTICLE)).unwrap(),
+                number: None,
                 fallbacks: Vec::new(),
             })
             .collect(),
@@ -1028,6 +1029,7 @@ async fn fuse_reads_wait_for_whole_articles_while_webdav_streams_partial_bytes()
             items: vec![Segment {
                 id: corpus.articles[0].message_id.clone(),
                 size: u32::try_from(SIZE).unwrap(),
+                number: None,
                 fallbacks: Vec::new(),
             }],
             sizes_trusted: true,

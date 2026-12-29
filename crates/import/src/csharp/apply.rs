@@ -1535,6 +1535,7 @@ fn segments(
             .map(|(&o, &size)| Segment {
                 id: o.map_or_else(String::new, |i| ids[i].clone()),
                 size,
+                number: None,
                 fallbacks: o
                     .and_then(|i| fallbacks?.get(i))
                     .cloned()

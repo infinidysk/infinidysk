@@ -440,6 +440,7 @@ async fn repaired(root: &Path, name: &str, data: &[u8]) -> PathBuf {
             items: vec![Segment {
                 id: message_id.clone(),
                 size: u32::try_from(data.len()).unwrap(),
+                number: None,
                 fallbacks: vec![],
             }],
             sizes_trusted: true,

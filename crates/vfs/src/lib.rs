@@ -1285,6 +1285,7 @@ mod tests {
                 items: vec![Segment {
                     id: "part1@example.test".to_owned(),
                     size: 750_000,
+                    number: None,
                     fallbacks: Vec::new(),
                 }],
                 sizes_trusted: true,
@@ -1298,6 +1299,7 @@ mod tests {
                 items: vec![Segment {
                     id: "part1@example.test".to_owned(),
                     size: 750_000,
+                    number: None,
                     fallbacks: vec![
                         "fallback1@example.test".to_owned(),
                         "fallback2@example.test".to_owned(),

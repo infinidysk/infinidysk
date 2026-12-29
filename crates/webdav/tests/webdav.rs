@@ -97,6 +97,7 @@ async fn setup_published(
                 .map(|(i, a)| Segment {
                     id: a.message_id.clone(),
                     size: u32::try_from(ARTICLE.min(data.len() - i * ARTICLE)).unwrap(),
+                    number: None,
                     fallbacks: Vec::new(),
                 })
                 .collect(),
@@ -1231,6 +1232,7 @@ async fn altmount_stream_resolves_literal_plus_ampersand_and_embedded_key_collis
                     .map(|a| Segment {
                         id: a.message_id.clone(),
                         size: u32::try_from(bytes.len()).unwrap(),
+                        number: None,
                         fallbacks: Vec::new(),
                     })
                     .collect(),
@@ -1370,6 +1372,7 @@ async fn setup_with_shutdown(data: &[u8]) -> (LoopbackServer, Router, Item, Arc<
                 .map(|(i, a)| Segment {
                     id: a.message_id.clone(),
                     size: u32::try_from(ARTICLE.min(data.len() - i * ARTICLE)).unwrap(),
+                    number: None,
                     fallbacks: Vec::new(),
                 })
                 .collect(),

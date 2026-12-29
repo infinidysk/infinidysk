@@ -384,6 +384,7 @@ async fn resume_after_shutdown(fuse: bool) {
                 .map(|(i, article)| Segment {
                     id: article.message_id.clone(),
                     size: u32::try_from((PLAIN.len() - i * ARTICLE).min(ARTICLE)).unwrap(),
+                    number: None,
                     fallbacks: vec![],
                 })
                 .collect(),

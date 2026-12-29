@@ -357,12 +357,14 @@ fn offline_part(
         items.push(Segment {
             id: seg.id.to_owned(),
             size: part_size,
+            number: None,
             fallbacks: Vec::new(),
         });
     }
     items.push(Segment {
         id: last.id.to_owned(),
         size: last.bytes,
+        number: None,
         fallbacks: Vec::new(),
     });
 

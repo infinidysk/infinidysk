@@ -250,6 +250,9 @@ pub struct Segment {
     pub id: String,
     /// Decoded size in bytes.
     pub size: u32,
+    /// Original positive NZB number in this source file, stored separately in blob v6.
+    #[serde(skip)]
+    pub number: Option<std::num::NonZeroU32>,
     /// Alternate message-ids carried over from imported metadata. Neither playback nor
     /// health reads them; a segment is judged by `id` alone.
     pub fallbacks: Vec<String>,

@@ -2829,6 +2829,7 @@ async fn a_file_without_its_nzb_still_plays_and_offers_no_export() {
                     items: vec![Segment {
                         id: post.message_id.clone(),
                         size: u32::try_from(data.len()).unwrap(),
+                        number: None,
                         fallbacks: Vec::new(),
                     }],
                     sizes_trusted: true,
@@ -3963,6 +3964,7 @@ async fn altmount_flagged_read_paths_and_strm_play_and_persist_usage_at_shutdown
                 .map(|(i, a)| Segment {
                     id: a.message_id.clone(),
                     size: u32::try_from(ARTICLE.min(data.len() - i * ARTICLE)).unwrap(),
+                    number: None,
                     fallbacks: Vec::new(),
                 })
                 .collect(),
@@ -4289,6 +4291,7 @@ async fn graceful_restart_during_webdav_playback_keeps_unread_observation_window
                 .map(|(i, a)| Segment {
                     id: a.message_id.clone(),
                     size: u32::try_from(ARTICLE.min(data.len() - i * ARTICLE)).unwrap(),
+                    number: None,
                     fallbacks: Vec::new(),
                 })
                 .collect(),
@@ -4631,6 +4634,7 @@ async fn cache_pin_serves_offline_after_restart_and_releases_only_the_last_sourc
                 .map(|(i, p)| Segment {
                     id: p.message_id.clone(),
                     size: if i == 2 { 1023 } else { 1024 },
+                    number: None,
                     fallbacks: Vec::new(),
                 })
                 .collect(),
@@ -4864,6 +4868,7 @@ async fn seed_read_file(url: &str, corpus: &infinidysk_testkit::Corpus, part_siz
                 .map(|a| Segment {
                     id: a.message_id.clone(),
                     size: u32::try_from(part_size).unwrap(),
+                    number: None,
                     fallbacks: Vec::new(),
                 })
                 .collect(),

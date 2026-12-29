@@ -232,6 +232,7 @@ pub(super) fn run(
                     let segments = post("source.bin", "source.bin", &fixture.bytes, ARTICLE).into_iter().enumerate().map(|(i, article)| Segment {
                         id: article.message_id,
                         size: u32::try_from((fixture.bytes.len() - i * ARTICLE).min(ARTICLE)).expect("benchmark articles fit u32"),
+                        number: None,
                         fallbacks: Vec::new(),
                     }).collect();
                     let raw = blob::encode_meta(&FileMeta::Nzb(NzbFile { segments: Segments {

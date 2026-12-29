@@ -252,6 +252,7 @@ fn segments(articles: &[Article], len: usize) -> Segments {
             .map(|(i, a)| Segment {
                 id: a.message_id.clone(),
                 size: u32::try_from(ARTICLE.min(len - i * ARTICLE)).unwrap_or(u32::MAX),
+                number: None,
                 fallbacks: Vec::new(),
             })
             .collect(),
@@ -276,6 +277,7 @@ fn big(head: &[Article]) -> FileMeta {
                 |a| a.message_id.clone(),
             ),
             size: u32::try_from(ARTICLE).unwrap_or(u32::MAX),
+            number: None,
             fallbacks: Vec::new(),
         })
         .collect();

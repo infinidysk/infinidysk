@@ -111,6 +111,7 @@ async fn reads_the_tree_through_the_kernel() {
                 .map(|(i, a)| Segment {
                     id: a.message_id.clone(),
                     size: u32::try_from(ARTICLE.min(data.len() - i * ARTICLE)).unwrap(),
+                    number: None,
                     fallbacks: Vec::new(),
                 })
                 .collect(),
@@ -816,6 +817,7 @@ async fn buffered_fuse_reads_never_cache_a_failed_copy_before_crc() {
                 .map(|a| Segment {
                     id: a.message_id.clone(),
                     size: u32::try_from(SEG).unwrap(),
+                    number: None,
                     fallbacks: Vec::new(),
                 })
                 .collect(),
@@ -952,6 +954,7 @@ async fn killing_a_blocked_reader_cancels_only_its_own_request() {
                 .map(|(i, a)| Segment {
                     id: a.message_id.clone(),
                     size: u32::try_from(ARTICLE.min(data.len() - i * ARTICLE)).unwrap(),
+                    number: None,
                     fallbacks: Vec::new(),
                 })
                 .collect(),

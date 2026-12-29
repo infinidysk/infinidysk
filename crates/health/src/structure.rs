@@ -623,6 +623,7 @@ mod tests {
             items.push(Segment {
                 id,
                 size: u32::try_from(size).unwrap(),
+                number: None,
                 fallbacks: vec![],
             });
             at += size;
@@ -820,6 +821,7 @@ mod tests {
                     items: vec![Segment {
                         id: "empty-0".to_owned(),
                         size: 64,
+                        number: None,
                         fallbacks: vec![],
                     }],
                     sizes_trusted: true,
@@ -1190,6 +1192,7 @@ mod tests {
                 items: vec![Segment {
                     id: String::new(),
                     size: 16,
+                    number: None,
                     fallbacks: vec![],
                 }],
                 sizes_trusted: true,

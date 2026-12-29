@@ -93,6 +93,7 @@ async fn repair(provider_parity: bool) {
                 .map(|(i, article)| Segment {
                     id: article.message_id.clone(),
                     size: u32::try_from((100_000 - i * 7000).min(7000)).unwrap(),
+                    number: None,
                     fallbacks: vec![],
                 })
                 .collect(),

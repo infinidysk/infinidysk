@@ -177,6 +177,7 @@ fn segment(seg: &ValidSeg<'_>, size: u32) -> Segment {
     Segment {
         id: seg.id.to_owned(),
         size,
+        number: None,
         fallbacks: Vec::new(),
     }
 }

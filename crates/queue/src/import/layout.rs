@@ -460,6 +460,7 @@ fn volume(
         .map(|(id, size)| Segment {
             id,
             size: u32::try_from(size).unwrap_or(u32::MAX),
+            number: None,
             fallbacks: Vec::new(),
         })
         .collect();

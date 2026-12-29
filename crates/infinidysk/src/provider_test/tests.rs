@@ -311,6 +311,7 @@ async fn seed_library(db: &std::path::Path) -> Vec<Posted> {
                 .map(|a| Segment {
                     id: a.message_id.clone(),
                     size: u32::try_from(ARTICLE).expect("small"),
+                    number: None,
                     fallbacks: Vec::new(),
                 })
                 .collect(),

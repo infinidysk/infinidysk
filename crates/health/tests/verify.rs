@@ -373,6 +373,7 @@ async fn stored_with_repairs(
                 .map(|(article, bytes)| Segment {
                     id: article.message_id.clone(),
                     size: u32::try_from(bytes.len()).expect("small test article"),
+                    number: None,
                     fallbacks: Vec::new(),
                 })
                 .collect(),

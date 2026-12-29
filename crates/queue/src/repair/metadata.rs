@@ -183,6 +183,7 @@ impl VerifiedSource {
                     id: article.id.clone().unwrap_or_default(),
                     size: u32::try_from(article.range.end - article.range.start)
                         .map_err(|_| Error::Limit("stored article size"))?,
+                    number: None,
                     fallbacks: Vec::new(),
                 })
             })

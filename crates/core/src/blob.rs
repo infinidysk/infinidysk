@@ -21,7 +21,8 @@
 //! whose segments may have an empty id (an article the NZB never listed), so older readers
 //! refuse it instead of asking providers for ""; 4 = (v2 metadata, recovery-set IDs), with
 //! one optional ID per source file/volume; 5 = (metadata with [`FileMeta::Sliced`],
-//! recovery-set IDs). Versions 2 to 4 decode through a frozen copy of the enum, so a
+//! recovery-set IDs); 6 = v5 plus original NZB numbers per run (zero means unknown).
+//! Versions 2 to 4 decode through a frozen copy of the enum, so a
 //! newer variant never passes under an older version. Writers emit the lowest version
 //! that holds the data, so files without newer features stay readable by older readers.
 
@@ -34,7 +35,7 @@ use crate::{FileMeta, FilePart, MultipartFile, NzbFile, SlicedFile};
 const MAGIC: &[u8; 3] = b"IDB";
 const HEADER_LEN: usize = 6;
 /// Current metadata layout.
-pub const META_VERSION: u16 = 5;
+pub const META_VERSION: u16 = 6;
 /// Current NZB layout.
 pub const NZB_VERSION: u16 = 1;
 const ZSTD_LEVEL: i32 = 3;
@@ -62,6 +63,8 @@ pub enum Error {
     Payload(#[from] postcard::Error),
     #[error("metadata recovery-set IDs do not match its proofs")]
     RecoverySets,
+    #[error("metadata part numbers do not match its segments")]
+    PartNumbers,
     #[error("sliced metadata is malformed: {0}")]
     Slices(&'static str),
     #[error("decompressed blob exceeds its {0}-byte allowance")]
@@ -144,11 +147,31 @@ pub fn encode_meta(meta: &FileMeta) -> Result<Vec<u8>, Error> {
         .iter()
         .map(|r| r.proof.and_then(|p| p.set_id))
         .collect();
+    if let FileMeta::Sliced(f) = meta {
+        check_slices(f)?;
+    }
+    let runs = meta.segment_lists();
+    if runs
+        .iter()
+        .any(|r| r.items.iter().any(|s| s.number.is_some()))
+    {
+        let mut numbers = Vec::with_capacity(runs.len());
+        for run in runs {
+            let mut row = Vec::with_capacity(run.items.len());
+            for segment in &run.items {
+                if segment.id.is_empty() && segment.number.is_some() {
+                    return Err(Error::PartNumbers);
+                }
+                row.push(segment.number.map_or(0, std::num::NonZeroU32::get));
+            }
+            numbers.push(row);
+        }
+        return encode(Kind::Meta, 6, &postcard::to_stdvec(&(meta, sets, numbers))?);
+    }
     let v2 = match meta {
         FileMeta::Nzb(f) => MetaV2::Nzb(f),
         FileMeta::Multipart(f) => MetaV2::Multipart(f),
-        FileMeta::Sliced(f) => {
-            check_slices(f)?;
+        FileMeta::Sliced(_) => {
             return encode(Kind::Meta, 5, &postcard::to_stdvec(&(meta, sets))?);
         }
     };
@@ -190,8 +213,12 @@ pub fn decode_meta_limited(bytes: &[u8], limit: usize) -> Result<FileMeta, Error
             let (meta, sets): (OwnedV2, Vec<Option<[u8; 16]>>) = postcard::from_bytes(&payload)?;
             with_sets(meta.into(), sets)
         }
-        5 => {
-            let (meta, sets): (FileMeta, Vec<Option<[u8; 16]>>) = postcard::from_bytes(&payload)?;
+        5 | 6 => {
+            let ((mut meta, sets), rest) =
+                postcard::take_from_bytes::<(FileMeta, Vec<Option<[u8; 16]>>)>(&payload)?;
+            if blob.version == 6 {
+                read_numbers(&mut meta, rest)?;
+            }
             if let FileMeta::Sliced(f) = &meta {
                 check_slices(f)?;
             }
@@ -202,6 +229,34 @@ pub fn decode_meta_limited(bytes: &[u8], limit: usize) -> Result<FileMeta, Error
             version,
         }),
     }
+}
+
+/// Decode the nested vectors in place. Never allocate from an unverified count.
+fn read_numbers(meta: &mut FileMeta, bytes: &[u8]) -> Result<(), Error> {
+    let (count, mut rest) = postcard::take_from_bytes::<usize>(bytes)?;
+    let runs = meta.segment_lists_mut();
+    if count != runs.len() {
+        return Err(Error::PartNumbers);
+    }
+    for run in runs {
+        let (len, tail) = postcard::take_from_bytes::<usize>(rest)?;
+        if len != run.items.len() {
+            return Err(Error::PartNumbers);
+        }
+        rest = tail;
+        for segment in &mut run.items {
+            let (number, tail) = postcard::take_from_bytes::<u32>(rest)?;
+            if number != 0 && segment.id.is_empty() {
+                return Err(Error::PartNumbers);
+            }
+            segment.number = std::num::NonZeroU32::new(number);
+            rest = tail;
+        }
+    }
+    if !rest.is_empty() {
+        return Err(Error::PartNumbers);
+    }
+    Ok(())
 }
 
 /// Puts one recovery-set ID per run back on its proof.
@@ -317,6 +372,7 @@ mod tests {
                 .map(|i| Segment {
                     id: format!("part{i}of{n}.abc@example"),
                     size: 768_000,
+                    number: None,
                     fallbacks: if i == 1 {
                         vec!["alt@example".into()]
                     } else {
@@ -541,6 +597,30 @@ mod tests {
             .map(|r| r.proof.unwrap().set_id)
             .collect();
         assert_eq!(sets, [Some([8; 16]), None, Some([9; 16])]);
+    }
+
+    #[test]
+    fn numbers_follow_each_sliced_run_and_reject_invalid_tables() {
+        let mut meta = sliced();
+        let old = encode_meta(&meta).unwrap();
+        for (run, number) in meta.segment_lists_mut().into_iter().zip([47, 1, 3]) {
+            run.items[1].number = std::num::NonZeroU32::new(number);
+        }
+        let bytes = encode_meta(&meta).unwrap();
+        assert_eq!(Blob::parse(&bytes).unwrap().version, 6);
+        assert_eq!(decode_meta(&bytes).unwrap(), meta);
+        assert_eq!(decode_meta(&old).unwrap(), sliced());
+        let sets = vec![None::<[u8; 16]>; 3];
+        for bad in [vec![], vec![vec![1_u32; 2]; 3]] {
+            let raw = postcard::to_stdvec(&(&meta, &sets, bad)).unwrap();
+            let blob = encode(Kind::Meta, 6, &raw).unwrap();
+            assert!(matches!(decode_meta(&blob), Err(Error::PartNumbers)));
+        }
+        meta.segment_lists_mut()[0].items[1].id.clear();
+        assert!(matches!(encode_meta(&meta), Err(Error::PartNumbers)));
+        let raw = postcard::to_stdvec(&(&meta, sets, vec![vec![1_u32; 3]; 3])).unwrap();
+        let blob = encode(Kind::Meta, 6, &raw).unwrap();
+        assert!(matches!(decode_meta(&blob), Err(Error::PartNumbers)));
     }
 
     #[test]

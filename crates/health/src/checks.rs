@@ -645,6 +645,7 @@ mod tests {
         let segment = infinidysk_core::Segment {
             id: "a@loopback".into(),
             size: 1,
+            number: None,
             fallbacks: Vec::new(),
         };
         let meta = FileMeta::Nzb(infinidysk_core::NzbFile {

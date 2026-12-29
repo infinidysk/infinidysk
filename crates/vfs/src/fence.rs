@@ -757,6 +757,7 @@ mod tests {
                 items: vec![Segment {
                     id: id.into(),
                     size: 1,
+                    number: None,
                     fallbacks: vec![],
                 }],
                 ..Segments::default()
@@ -847,6 +848,7 @@ mod tests {
                 items: vec![Segment {
                     id: "shared@test".into(),
                     size: 1,
+                    number: None,
                     fallbacks: vec![],
                 }],
                 ..Segments::default()
@@ -906,6 +908,7 @@ mod tests {
                 items: vec![Segment {
                     id: "shared@test".into(),
                     size: 1,
+                    number: None,
                     fallbacks: vec![],
                 }],
                 ..Segments::default()

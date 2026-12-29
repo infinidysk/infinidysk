@@ -44,6 +44,7 @@ async fn setup() -> (Vfs, Vec<Item>, BlobId, Patch) {
                 items: vec![Segment {
                     id: id.into(),
                     size: 1,
+                    number: None,
                     fallbacks: vec![],
                 }],
                 sizes_trusted: true,

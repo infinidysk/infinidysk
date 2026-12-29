@@ -55,6 +55,7 @@ async fn retirement_replaces_buffered_bytes_at_the_open_cursor() {
         items: vec![Segment {
             id: "article@test".into(),
             size: 8192,
+            number: None,
             fallbacks: vec![],
         }],
         sizes_trusted: true,
@@ -225,6 +226,7 @@ async fn linked_file(publisher: bool) -> (Vfs, Item, BlobId, Vec<u8>) {
             items: vec![Segment {
                 id: "article@test".into(),
                 size: 4096,
+                number: None,
                 fallbacks: vec![],
             }],
             sizes_trusted: true,

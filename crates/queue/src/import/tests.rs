@@ -635,6 +635,7 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
                     items: vec![Segment {
                         id: String::new(),
                         size: 3,
+                        number: None,
                         fallbacks: vec![],
                     }],
                     sizes_trusted: true,

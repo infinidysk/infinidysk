@@ -479,6 +479,7 @@ mod tests {
         Segment {
             id: id.into(),
             size: 10,
+            number: None,
             fallbacks: Vec::new(),
         }
     }

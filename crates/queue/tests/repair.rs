@@ -1465,6 +1465,7 @@ async fn trusted_metadata_restores_trailing_omitted_parts_after_identity_checks(
                         String::new()
                     },
                     size: u32::try_from((8192 - i * 2000).min(2000)).unwrap(),
+                    number: None,
                     fallbacks: vec![],
                 })
                 .collect(),
@@ -1551,6 +1552,7 @@ async fn trusted_stored_ranges_allow_adjacent_or_entirely_missing_source_parts()
                         id: article.message_id.clone(),
                         size: u32::try_from((length - i as u64 * part_size).min(part_size))
                             .unwrap(),
+                        number: None,
                         fallbacks: vec![],
                     })
                     .collect(),
@@ -3523,6 +3525,7 @@ async fn stored_ranges_count_a_missing_article_without_its_neighbour() {
                 .map(|article| Segment {
                     id: article.message_id.clone(),
                     size: u32::try_from(EARLY_ARTICLE).unwrap(),
+                    number: None,
                     fallbacks: Vec::new(),
                 })
                 .collect(),
