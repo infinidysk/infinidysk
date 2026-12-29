@@ -515,6 +515,7 @@ mod tests {
                     id: format!("{number}@test"),
                     bytes: 10,
                     number,
+                    disputed: false,
                 })
                 .collect(),
             gap: false,
