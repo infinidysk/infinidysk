@@ -1357,15 +1357,10 @@ impl Client {
                 stats.tripped();
             }
             let body = result?.ok_or(Error::Protocol)?;
-            if let Some(e) = expect.filter(|e| e.conflicts(body.part)) {
-                // An already searched copy can rescue a re-read, but must
-                // never be published to the sink as a preferred result.
-                return e
-                    .searched(body.part)
-                    .then_some(body)
-                    .ok_or(Error::Unavailable);
-            }
-            if let Some(sink) = sink.get() {
+            // Let the reader hold a conflict in reserve without warming the cache.
+            if !expect.is_some_and(|e| e.conflicts(body.part))
+                && let Some(sink) = sink.get()
+            {
                 sink(&id, Workload::Stream, &body, false);
             }
             Ok(body)

@@ -1641,6 +1641,9 @@ impl SegmentReader {
                         if let Some(hedge) = &self.hedge {
                             hedge.primary_failed.notify_one();
                         }
+                        if racing {
+                            self.early_primary_failed();
+                        }
                         return Poll::Pending;
                     }
                     self.drop_hedge();

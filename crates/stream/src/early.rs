@@ -40,6 +40,7 @@ struct Race {
     // Each fetch owns a distinct Wait, even after seeking back to the same index.
     generation: Arc<Wait>,
     expect: Option<Expect>,
+    primary_failed: Arc<tokio::sync::Notify>,
     task: JoinHandle<Result<(Body, Held), Rescue>>,
 }
 
@@ -382,7 +383,9 @@ impl SegmentReader {
             return Rescue::NoCapacity;
         };
         let deadline = Instant::now() + candidate.threshold;
+        let primary_failed = Arc::new(tokio::sync::Notify::new());
         self.early.active = Some(Race {
+            primary_failed: Arc::clone(&primary_failed),
             target,
             generation: Arc::clone(wait),
             expect,
@@ -393,11 +396,13 @@ impl SegmentReader {
                     .map_err(|_| Rescue::Failed)?;
                 // This path never streams, retries placement, fills, pads or truncates.
                 if body.data.len() != bytes as usize
-                    || expect.is_some_and(|e| {
-                        !e.admits_body(&body) || (e.conflicts(body.part) && !e.searched(body.part))
-                    })
+                    || expect.is_some_and(|e| !e.admits_body(&body))
                 {
                     return Err(Rescue::Failed);
+                }
+                // The primary still has the opportunity to return a preferred copy.
+                if expect.is_some_and(|e| e.conflicts(body.part) && !e.searched(body.part)) {
+                    primary_failed.notified().await;
                 }
                 Ok((body, held))
             }),
@@ -407,6 +412,12 @@ impl SegmentReader {
 
     pub(super) fn early_target(&self) -> Option<usize> {
         self.early.active.as_ref().map(|r| r.target)
+    }
+
+    pub(super) fn early_primary_failed(&self) {
+        if let Some(race) = &self.early.active {
+            race.primary_failed.notify_one();
+        }
     }
 
     pub(super) fn cancel_early(&mut self) {
@@ -563,6 +574,7 @@ mod tests {
             primary.waited = already_waited;
             let (release, held) = tokio::sync::oneshot::channel();
             reader.early.active = Some(Race {
+                primary_failed: Arc::default(),
                 target: 0,
                 generation: primary.wait.clone().unwrap(),
                 expect: None,
