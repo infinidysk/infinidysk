@@ -1194,12 +1194,13 @@ impl Client {
     ) -> Result<Body, Error> {
         self.provider_stream_body_ramping(message_id, probe, progress, expect, demand, false)
             .await
-            .map(|(body, _)| body)
+            .0
     }
 
     /// Like [`Self::provider_stream_body`], marking open-ended read-ahead still in its
     /// initial ramp so provider pools cap per-connection wire depth until promoted.
-    /// The second result is the posted part of a fallback after a complete search.
+    /// The flag is true only if the search conclusively found no preferred copy.
+    /// Playback can report a miss even when quota kept a provider unchecked.
     pub async fn provider_stream_body_ramping(
         &self,
         message_id: &str,
@@ -1208,7 +1209,7 @@ impl Client {
         expect: Option<Expect>,
         demand: &Demand,
         ramping: bool,
-    ) -> Result<(Body, Option<u32>), Error> {
+    ) -> (Result<Body, Error>, bool) {
         let tag = Tag {
             workload: Workload::Stream,
             probe: probe.cloned(),
@@ -1421,22 +1422,21 @@ impl Client {
     }
 
     async fn provider_body_tagged(&self, message_id: &str, tag: Tag) -> Result<Body, Error> {
-        self.select_body(message_id, tag)
-            .await
-            .map(|(body, _)| body)
+        self.select_body(message_id, tag).await.0
     }
 
-    async fn select_body(&self, message_id: &str, tag: Tag) -> Result<(Body, Option<u32>), Error> {
+    async fn select_body(&self, message_id: &str, tag: Tag) -> (Result<Body, Error>, bool) {
         let (workload, cache, expect) = (tag.workload, tag.cache, tag.expect);
-        let (body, exhausted) = self.request(Command::Body, message_id, tag).await?;
-        let body = body.ok_or(Error::Protocol)?;
-        if cache != CachePolicy::SkipBody
+        let (result, exhausted) = self.request(Command::Body, message_id, tag).await;
+        let result = result.and_then(|body| body.ok_or(Error::Protocol));
+        if let Ok(body) = &result
+            && cache != CachePolicy::SkipBody
             && !expect.is_some_and(|e| e.conflicts(body.part))
             && let Some(sink) = self.sink.get()
         {
-            sink(message_id, workload, &body, false);
+            sink(message_id, workload, body, false);
         }
-        Ok((body, exhausted))
+        (result, exhausted)
     }
 
     /// Whether a verified repair or a provider can serve the article.
@@ -1476,7 +1476,10 @@ impl Client {
             probe: probe.cloned(),
             ..Tag::UNTRACKED
         };
-        self.request(Command::Stat, message_id, tag).await.map(drop)
+        self.request(Command::Stat, message_id, tag)
+            .await
+            .0
+            .map(drop)
     }
 
     /// Ends a registered lease at once. Lock-free unless one is registered.
@@ -1511,11 +1514,13 @@ impl Client {
         command: Command,
         message_id: &str,
         base: Tag,
-    ) -> Result<(Option<Body>, Option<u32>), Error> {
+    ) -> (Result<Option<Body>, Error>, bool) {
         if message_id.is_empty() {
-            return Err(Error::NotFound);
+            return (Err(Error::NotFound), false);
         }
-        validate_message_id(message_id)?;
+        if let Err(error) = validate_message_id(message_id) {
+            return (Err(error), false);
+        }
         let _admitted = self.admit(base.workload).await;
         // A settings or route change retires the pools under a request; move to newer
         // snapshots up to MAX_RETIRE_MOVES times while providers keep changing.
@@ -1528,7 +1533,7 @@ impl Client {
                 .await;
             let conflict = matches!(&outcome.result, Ok(Some(b)) if base.expect.is_some_and(|e| e.conflicts(b.part)));
             if !conflict && matches!(outcome.result, Ok(_) | Err(Error::BudgetSpent)) {
-                return outcome.result.map(|body| (body, outcome.exhausted_part));
+                return (outcome.result, false);
             }
             let retired = outcome.retired
                 || providers
@@ -1564,7 +1569,7 @@ impl Client {
             {
                 stats.failed(base.workload);
             }
-            return result.map(|body| (body, outcome.exhausted_part.filter(|_| !retired)));
+            return (result, outcome.exhausted && !retired);
         }
     }
 
@@ -1584,7 +1589,7 @@ impl Client {
         if providers.is_empty() {
             return CascadeOutcome {
                 result: fallback.map(Some).ok_or(Error::Unavailable),
-                exhausted_part: None,
+                exhausted: false,
                 failed_stats: None,
                 retired: false,
             };
@@ -1648,7 +1653,7 @@ impl Client {
                         EntryStep::Done(result) => {
                             return CascadeOutcome {
                                 result,
-                                exhausted_part: None,
+                                exhausted: false,
                                 failed_stats: None,
                                 retired,
                             };
@@ -1673,7 +1678,7 @@ impl Client {
                         EntryStep::Done(result) => {
                             return CascadeOutcome {
                                 result,
-                                exhausted_part: None,
+                                exhausted: false,
                                 failed_stats: None,
                                 retired,
                             };
@@ -1702,10 +1707,10 @@ impl Client {
         // A part number is a preference. Only fully decoded copies that passed the
         // caller's byte bounds get here. The reader defers a hedge's conflict
         // until the primary fails.
+        let exhausted = !(retired || state.skipped || state.failed || state.quota_skipped);
         if let Some(body) = state.fallback {
-            let complete = !(retired || state.skipped || state.failed || state.quota_skipped);
             return CascadeOutcome {
-                exhausted_part: body.part.filter(|_| complete),
+                exhausted,
                 result: Ok(Some(body)),
                 failed_stats: None,
                 retired,
@@ -1744,8 +1749,8 @@ impl Client {
             None => (Error::NotFound, None),
         };
         CascadeOutcome {
+            exhausted: exhausted && (matches!(error, Error::NotFound) || error.is_bad_copy()),
             result: Err(error),
-            exhausted_part: None,
             failed_stats,
             retired,
         }
@@ -2059,7 +2064,7 @@ impl<'a> CascadeState<'a> {
 }
 
 struct CascadeOutcome {
-    exhausted_part: Option<u32>,
+    exhausted: bool,
     result: Result<Option<Body>, Error>,
     failed_stats: Option<Arc<Stats>>,
     retired: bool,

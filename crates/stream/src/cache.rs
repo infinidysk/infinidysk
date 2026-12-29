@@ -35,7 +35,9 @@ struct Hit {
     exhausted_part: Option<u32>,
 }
 
-type Landed = Result<Hit, Arc<Error>>;
+// A playback miss can hide a skipped provider. Keep the search result with
+// the error so a reader with its own cached fallback can tell the difference.
+type Landed = Result<Hit, (Arc<Error>, bool)>;
 type Flight = Shared<BoxFuture<'static, Landed>>;
 
 /// Each reader keeps the first playable copy for its own expectation.
@@ -62,7 +64,7 @@ impl Lookup {
                 return Ok(hit);
             }
             Ok(hit) => hit.exhausted_part.is_some(),
-            Err(error) => matches!(*error, Error::NotFound) || error.is_bad_copy(),
+            Err((_, exhausted)) => exhausted,
         };
         Ok(Hit {
             exhausted_part: entry.posted.part.filter(|_| exhausted),
@@ -174,6 +176,23 @@ impl Priority {
         progress: Option<&Progress>,
         expect: Option<Expect>,
     ) -> Result<(Body, Option<u32>), Error> {
+        let (result, exhausted) = self
+            .search(client, message_id, probe, progress, expect)
+            .await;
+        result.map(|body| {
+            let part = body.part.filter(|_| exhausted);
+            (body, part)
+        })
+    }
+
+    async fn search(
+        &self,
+        client: &Client,
+        message_id: &str,
+        probe: Option<&Probe>,
+        progress: Option<&Progress>,
+        expect: Option<Expect>,
+    ) -> (Result<Body, Error>, bool) {
         match self {
             Self::Stream { demand, ramping } => {
                 client
@@ -182,10 +201,12 @@ impl Priority {
                     )
                     .await
             }
-            Self::Background(workload) => client
-                .provider_body_with(message_id, *workload, probe, progress, expect)
-                .await
-                .map(|body| (body, None)),
+            Self::Background(workload) => (
+                client
+                    .provider_body_with(message_id, *workload, probe, progress, expect)
+                    .await,
+                false,
+            ),
         }
     }
 }
@@ -646,7 +667,7 @@ impl Cache {
                     lookup.retain(hit.entry, Tier::Shared);
                 }
                 // Only a definitive miss is independent of the caller's layout.
-                Err(error) if theirs == expect || matches!(*error, Error::NotFound) => {
+                Err(error) if theirs == expect || matches!(*error.0, Error::NotFound) => {
                     return self.serve(lookup.select(Err(error)), probe);
                 }
                 Err(_) => {}
@@ -657,7 +678,7 @@ impl Cache {
                 message_id,
                 lookup,
                 true,
-                priority.provider_body(client, message_id, probe, progress.as_ref(), expect),
+                priority.search(client, message_id, probe, progress.as_ref(), expect),
             )
             .await
         } else {
@@ -667,7 +688,7 @@ impl Cache {
     }
 
     fn serve(&self, result: Landed, probe: Option<&Probe>) -> Served {
-        let hit = result?;
+        let hit = result.map_err(|(error, _)| error)?;
         if let Some(tier) = hit.tier {
             let counter = match tier {
                 Tier::Disk => &self.disk_hits,
@@ -692,13 +713,14 @@ impl Cache {
         message_id: &str,
         lookup: Lookup,
         replace_disk: bool,
-        request: impl Future<Output = Result<(Body, Option<u32>), Error>>,
+        request: impl Future<Output = (Result<Body, Error>, bool)>,
     ) -> Landed {
         self.misses.fetch_add(1, Ordering::Relaxed);
         let expect = lookup.expect;
-        let (body, exhausted_part) = match request.await {
-            Ok(pair) => pair,
-            Err(error) => return lookup.select(Err(Arc::new(error))),
+        let (result, exhausted) = request.await;
+        let body = match result {
+            Ok(body) => body,
+            Err(error) => return lookup.select(Err((Arc::new(error), exhausted))),
         };
         let entry = Entry::new(&body);
         // An as-posted retry can improve the number for the same byte
@@ -709,7 +731,7 @@ impl Cache {
         let hit = lookup.select(Ok(Hit {
             entry,
             tier: None,
-            exhausted_part,
+            exhausted_part: body.part.filter(|_| exhausted),
         }))?;
         if hit.tier.is_none() {
             let checked =
@@ -827,7 +849,7 @@ impl Cache {
             let body = cache
                 .provided(&landing.key, lookup, passed_over, async {
                     owned_priority
-                        .provider_body(
+                        .search(
                             &client,
                             &landing.key,
                             probe.as_ref(),

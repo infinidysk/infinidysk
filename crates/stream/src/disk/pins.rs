@@ -317,7 +317,7 @@ impl Disk {
             keys.push((k, a.expect));
             if let Some(p) = index.pins.get_mut(&k) {
                 p.shared.push(a.expect);
-                p.restored &= mode == PinMode::Restore;
+                p.restored &= mode != PinMode::New;
                 p.bytes = p.bytes.max(a.bytes(p.entry.as_ref()));
             } else {
                 let entry = index.entries.remove(&k);
