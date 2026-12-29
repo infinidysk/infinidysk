@@ -345,9 +345,10 @@ impl First {
     fn keep(
         job: &Job,
         id: String,
-        body: Body,
+        mut body: Body,
         segments: usize,
         number: Option<NonZeroU32>,
+        headers: &Mutex<HashMap<[u8; 32], Bytes>>,
     ) -> Self {
         let len = body.data.len();
         let digest =
@@ -359,8 +360,18 @@ impl First {
                 || len as u64 == body.file_size
                 || (body.file_size == 0 && segments == 1)))
             .then(|| infinidysk_par2::hash_16k(&body.data));
-        let par2 =
-            (body.offset == 0 && body.data.starts_with(PAR2_MAGIC)).then(|| body.data.clone());
+        // Repeated IDs can select different PAR2 headers. Share each distinct
+        // payload across files before the PAR2 reader applies its byte budget.
+        let par2 = (body.offset == 0 && body.data.starts_with(PAR2_MAGIC)).then(|| {
+            let key = digest.unwrap_or_else(|| articles::digest(&body.data));
+            body.data = headers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(key)
+                .or_insert_with(|| body.data.clone())
+                .clone();
+            body.data.clone()
+        });
         let scan = scan(&body.data);
         let held = match &scan {
             Some(s) if s.later && segments > 1 => {
@@ -585,7 +596,7 @@ impl Job {
     }
 
     /// The bodies. One the segment cache has let go of is cut when it is read
-    /// ([`Job::head`], [`Job::held`]) and by the next sweep ([`Job::step`], [`Job::hold`]).
+    /// ([`Job::held`]) and by the next sweep ([`Job::step`], [`Job::hold`]).
     fn bodies(&self) -> MutexGuard<'_, Bodies> {
         self.bodies.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -902,17 +913,20 @@ async fn plan(
         );
     job.step(Step::Headers, nzb.files.len() + rest);
     let numbers: Vec<_> = nzb.files.iter().map(nzb::File::numbers).collect();
-    let firsts = join_all(nzb.files.iter().zip(&numbers).map(|(f, numbers)| {
+    let headers = Arc::new(Mutex::new(HashMap::new()));
+    let mut firsts = join_all(nzb.files.iter().zip(&numbers).map(|(f, numbers)| {
+        let headers = Arc::clone(&headers);
         let number = numbers[0];
         let (job, id, n) = (Arc::clone(job), f.segments[0].id.clone(), f.segments.len());
         async move {
             let body = fetch(&job, &id, Some(Expect::at(0).with_number(number))).await?;
-            Ok::<_, Error>(body.map(|body| First::keep(&job, id, body, n, number)))
+            Ok::<_, Error>(body.map(|body| First::keep(&job, id, body, n, number, &headers)))
         }
     }))
     .await
     .into_iter()
     .collect::<Result<Vec<_>, _>>()?;
+    drop(headers);
     at.headers = Some(started.elapsed());
 
     job.step(Step::Par2, rest);
@@ -929,6 +943,9 @@ async fn plan(
         .map(|source| (source.set, source.file))
         .collect();
     let par2 = read_par2(job, nzb, &firsts, &needed).await?;
+    for first in firsts.iter_mut().flatten() {
+        first.par2 = None;
+    }
     at.par2 = Some(started.elapsed());
     // A short first article cannot identify a protected file on its own.
     // On retry only, allow a unique candidate and check the assembled prefix
