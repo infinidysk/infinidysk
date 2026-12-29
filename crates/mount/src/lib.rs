@@ -27,6 +27,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::future::BoxFuture;
 use futures_util::stream::{self, Stream};
 use futures_util::{FutureExt as _, StreamExt as _};
+use infinidysk_core::ItemId;
 use infinidysk_fuse::raw::MountHandle;
 use infinidysk_fuse::raw::flags::FOPEN_KEEP_CACHE;
 use infinidysk_fuse::raw::prelude::*;
@@ -55,7 +56,7 @@ const ATTR_TTL: Duration = Duration::from_secs(30);
 /// library symlink walk through `/.ids` revalidates only its final, database-backed name.
 const FIXED_TTL: Duration = Duration::from_hours(1);
 const ROOT: Inode = 1;
-/// File and symlink `st_blksize` and the block size reported by `statfs`.
+/// File, symlink and category `st_blksize` and the block size reported by `statfs`.
 const BLOCK_SIZE: u32 = 1 << 20;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// `/proc/<pid>/status` is a few KB; never read more.
@@ -1463,6 +1464,12 @@ impl Fs {
             Kind::File => (FileType::RegularFile, 0o644, 1),
             Kind::Symlink => (FileType::Symlink, 0o777, 1),
         };
+        // Categories can list thousands of downloads in either tree. Keep their large
+        // glibc directory buffer to avoid extra READDIRPLUS calls during heavy reads.
+        let category = matches!(
+            node,
+            Node::Item(item) | Node::Links(Some(item)) if item.parent == Some(ItemId::CONTENT)
+        );
         let size = node.size();
         let time = (UNIX_EPOCH
             + Duration::from_millis(u64::try_from(modified(node, self.epoch_times)).unwrap_or(0)))
@@ -1480,9 +1487,7 @@ impl Fs {
             uid: self.uid,
             gid: self.gid,
             rdev: 0,
-            // glibc sizes getdents64 from this hint. A smaller buffer saves work on
-            // small directories and still fits 512 short names in one READDIRPLUS reply.
-            blksize: if kind == FileType::Directory {
+            blksize: if kind == FileType::Directory && !category {
                 128 * 1024
             } else {
                 BLOCK_SIZE
@@ -2175,7 +2180,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_directories_advertise_smaller_reads() {
+    async fn categories_keep_large_reads_in_both_directory_trees() {
         use infinidysk_core::ItemKind;
         use infinidysk_db::Item;
 
@@ -2183,7 +2188,9 @@ mod tests {
         let Node::Item(parent) = fs.vfs.lookup("/content").await.unwrap().unwrap() else {
             panic!("expected the content directory");
         };
-        let item = Item::child(&parent, "file", ItemKind::NzbFile).unwrap();
+        let category = Item::child(&parent, "category", ItemKind::Directory).unwrap();
+        let job = Item::child(&category, "job", ItemKind::Directory).unwrap();
+        let item = Item::child(&job, "file", ItemKind::NzbFile).unwrap();
         let link = Node::Link {
             item: item.clone(),
             target: item.path.clone(),
@@ -2191,8 +2198,12 @@ mod tests {
 
         assert_eq!(fs.attr(ROOT, &Node::Root).blksize, 128 * 1024);
         assert_eq!(fs.attr(2, &Node::Item(parent)).blksize, 128 * 1024);
-        assert_eq!(fs.attr(3, &Node::Item(item)).blksize, 1 << 20);
-        assert_eq!(fs.attr(4, &link).blksize, 1 << 20);
+        assert_eq!(fs.attr(3, &Node::Item(category.clone())).blksize, 1 << 20);
+        assert_eq!(fs.attr(4, &Node::Links(Some(category))).blksize, 1 << 20);
+        assert_eq!(fs.attr(5, &Node::Item(job.clone())).blksize, 128 * 1024);
+        assert_eq!(fs.attr(6, &Node::Links(Some(job))).blksize, 128 * 1024);
+        assert_eq!(fs.attr(7, &Node::Item(item)).blksize, 1 << 20);
+        assert_eq!(fs.attr(8, &link).blksize, 1 << 20);
     }
 
     #[tokio::test]
