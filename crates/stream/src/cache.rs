@@ -565,7 +565,6 @@ impl Cache {
                         }
                     })
                 })
-                && (matches!(reason, Replacement::Misplaced) || entry.posted.preferred(checked))
             {
                 disk.queue(
                     message_id,
@@ -692,7 +691,11 @@ impl Cache {
                 }
                 Ok(hit) => {
                     self.bypass(message_id, &hit.entry, expect, Tier::Shared);
-                    lookup.retain(hit.entry, Tier::Shared);
+                    // A fresh provider response may never have made it into
+                    // either cache. Only a cached miss proves misplacement.
+                    if hit.tier.is_some() || hit.entry.placed(expect) {
+                        lookup.retain(hit.entry, Tier::Shared);
+                    }
                 }
                 // Only a definitive miss is independent of the caller's layout.
                 Err(error) if theirs == expect || matches!(*error.0, Error::NotFound) => {

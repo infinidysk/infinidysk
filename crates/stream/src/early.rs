@@ -401,16 +401,16 @@ impl SegmentReader {
                 {
                     return Err(Rescue::Failed);
                 }
-                // Make a placed fallback visible before the primary can
-                // drop its bounds, even if the reader is idle.
-                if expect.is_some_and(|e| e.conflicts(body.part)) {
+                // Publish a numbered copy before the primary can drop its
+                // bounds, even if the reader is idle. If it already did,
+                // an answer within the original bounds wins outright.
+                if expect.is_some_and(|e| e.number.is_some()) {
                     let mut active = search.lock().unwrap_or_else(PoisonError::into_inner);
-                    if active.expect != expect {
-                        return Err(Rescue::Cancelled);
+                    if active.expect == expect {
+                        active.fallback = Some(Box::new((body, Some(held))));
+                        drop(active);
+                        return Ok(None);
                     }
-                    active.fallback = Some(Box::new((body, Some(held))));
-                    drop(active);
-                    return Ok(None);
                 }
                 Ok(Some((body, held)))
             }),
@@ -462,17 +462,22 @@ impl SegmentReader {
             self.cancel_early();
             return;
         };
+        // A completed numbered reply may beat a ready primary on part
+        // number or original placement. Never wait for it after success.
+        let numbered = race.expect.is_some_and(|e| e.number.is_some());
         if primary
             .wait
             .as_ref()
             .is_none_or(|w| !Arc::ptr_eq(w, &race.generation))
-            || primary
-                .search
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .expect
-                != race.expect
-            || primary.task.completed().is_some_and(Result::is_ok)
+            || (!numbered
+                && primary
+                    .search
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .expect
+                    != race.expect)
+            || ((!numbered || !race.task.is_finished())
+                && primary.task.completed().is_some_and(Result::is_ok))
         {
             self.cancel_early();
             return;
@@ -494,9 +499,22 @@ impl SegmentReader {
         let expect = race.expect;
         self.early.active = None;
         match result.unwrap_or(Err(Rescue::Failed)) {
-            // A saved copy leaves the demand hedge free to try another provider.
-            Ok(None) => {}
-            Ok(Some((body, held))) => {
+            Ok(winner) => {
+                let (body, held) = if let Some((body, held)) = winner {
+                    (body, Some(held))
+                } else {
+                    // A conflicting copy stays in reserve during failover.
+                    let Some(copy) = primary
+                        .search
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .fallback
+                        .take_if(|copy| !expect.is_some_and(|e| e.conflicts(copy.0.part)))
+                    else {
+                        return;
+                    };
+                    *copy
+                };
                 if let Some(cache) = &self.cache {
                     cache.hedge_winner(&self.layout.segments[target].message_id, &body, expect);
                 }
@@ -511,7 +529,7 @@ impl SegmentReader {
                     primary.partial = None;
                 }
                 primary.task = FetchTask::Ready(Box::new(Ok(Completed {
-                    fetched: (body.data, Some(held), false),
+                    fetched: (body.data, held, false),
                     from_provider: true,
                     provider: None,
                 })));

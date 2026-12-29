@@ -2627,12 +2627,10 @@ async fn request(
                 .provider_hedge_with(id, probe, None, expect, hint)
                 .await
                 .map_err(Arc::new)?;
-            // The primary may still deliver a matching copy. Keep the hedge's
-            // fully decoded fallback until failure, without holding a permit.
+            // A copy that fits the original bounds beats a primary already
+            // retrying without them. Otherwise let the primary seek a match.
             if expect.is_some_and(|e| e.conflicts(body.part)) {
-                // Preserve the first placed copy across cancellation and
-                // keep the primary from retrying it without placement bounds.
-                if expect.is_some_and(|e| e.offset.is_some()) {
+                let wait = {
                     let mut active = search.lock().unwrap_or_else(PoisonError::into_inner);
                     if active.expect == expect {
                         body = active
@@ -2640,9 +2638,14 @@ async fn request(
                             .get_or_insert_with(|| Box::new((body, None)))
                             .0
                             .clone();
+                        true
+                    } else {
+                        false
                     }
+                };
+                if wait {
+                    primary_failed.notified().await;
                 }
-                primary_failed.notified().await;
             }
             if let Some(cache) = cache {
                 cache.hedge_winner(id, &body, expect);
