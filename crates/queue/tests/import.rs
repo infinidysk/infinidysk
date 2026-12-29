@@ -1986,9 +1986,7 @@ async fn a_displaced_first_entry_can_have_different_offsets_on_two_providers() {
         history.fail_message
     );
     assert_eq!(second.body_counts()[&parts[1].message_id], 1);
-    // Only after placement proves a swap do we know to check the header
-    // listed as number 2. Its posted part is 1.
-    assert_eq!(first.body_counts()[&parts[0].message_id], 2);
+    assert_eq!(first.body_counts()[&parts[0].message_id], 1);
     let (read, faults) = read_clip(&first, queue.db()).await;
     assert!(faults.is_empty() && read == data);
 }
@@ -2732,11 +2730,10 @@ async fn offset_verification_keeps_a_swap_while_replacing_a_short_copy() {
     let mut moved_backup = parts.clone();
     moved_backup[1].wire.clone_from(&parts[2].wire);
 
-    // Only the moved header has a reliable number that conflicts.
-    for (listed, other, number, header_reads) in [
-        (&shifted, &backup, 2, 1),
-        (&repost, &backup, 3, 1),
-        (&moved, &moved_backup, 3, 2),
+    for (listed, other, number) in [
+        (&shifted, &backup, 2),
+        (&repost, &backup, 3),
+        (&moved, &moved_backup, 3),
     ] {
         let xml = nzb(&[("Clip.mkv", listed, listed.len() * 1000, 1000)]);
         for (verify, xml) in [(false, dispute(&xml, &[number])), (true, xml)] {
@@ -2754,7 +2751,7 @@ async fn offset_verification_keeps_a_swap_while_replacing_a_short_copy() {
                 history.fail_message
             );
             assert_eq!(second.body_counts()[&parts[3].message_id], 1);
-            assert_eq!(first.body_counts()[&parts[0].message_id], header_reads);
+            assert_eq!(first.body_counts()[&parts[0].message_id], 1);
             let vfs = vfs_over(&servers, queue.db());
             let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
             let mut read = Vec::new();
@@ -2784,7 +2781,7 @@ async fn a_displaced_last_entry_keeps_backup_recovery_for_gaps_and_overlaps() {
         }
         let mut listed = listing(&primary, &[4, 0, 1, 4, 3, 2]);
         "extra@test".clone_into(&mut listed[0].message_id);
-        check_displaced_backup(&data, listed, backup, 0).await;
+        check_displaced_backup(&data, listed, backup).await;
     }
 }
 
@@ -2797,21 +2794,14 @@ async fn a_displaced_header_keeps_the_backup_for_the_required_leading_entry() {
         let mut listed = parts.clone();
         repost_range(&mut listed, &data, 1, start..start + 500);
         listed.swap(0, 1);
-        check_displaced_backup(&data, listed, parts.clone(), 1).await;
+        check_displaced_backup(&data, listed, parts.clone()).await;
     }
 }
 
 /// Only the backup has the correct second part, even when the header is shorter.
-async fn check_displaced_backup(
-    data: &[u8],
-    listed: Vec<Article>,
-    backup: Vec<Article>,
-    searches: usize,
-) {
+async fn check_displaced_backup(data: &[u8], listed: Vec<Article>, backup: Vec<Article>) {
     use tokio::io::AsyncReadExt as _;
 
-    // Dropping a surplus repost clears the preference. A pure swap
-    // preserves the header's original number and requires one search.
     let head_id = backup[0].message_id.clone();
     let second_id = backup[1].message_id.clone();
     let xml = nzb(&[("Clip.mkv", &listed, listed.len() * 1000, 1000)]);
@@ -2826,9 +2816,11 @@ async fn check_displaced_backup(
         "{:?}",
         history.fail_message
     );
-    assert_eq!(first.body_counts()[&head_id], 1 + searches);
+    assert_eq!(first.body_counts()[&head_id], 1);
     let counts = second.body_counts();
-    assert_eq!(counts.get(&head_id).copied().unwrap_or(0), searches);
+    // The recovered header is listed second and posted as part 1.
+    // Check the backup once before classifying the file.
+    assert_eq!(counts[&head_id], 1);
     assert!(counts.contains_key(&second_id));
     let vfs = vfs_over(&servers, queue.db());
     let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
@@ -2860,7 +2852,7 @@ async fn a_misplaced_interior_start_cannot_shorten_the_tail_backup() {
         if short_first {
             listed.swap(0, 5);
         }
-        check_displaced_backup(data, listed, backup, 0).await;
+        check_displaced_backup(data, listed, backup).await;
     }
 }
 

@@ -126,12 +126,12 @@ pub(super) async fn header(
             let Some(next) = listing.ids.get(1).filter(|s| !job.inspected() && *s != id) else {
                 return Ok((None, true));
             };
-            // A surplus leading entry can shift every number. Identify the
-            // header by placement until we know which entries the file uses.
+            // Classify the copy chosen for the actual header entry. Placement
+            // still comes first. A later surplus removal clears stored numbers.
             // ponytail: cover one leading repost. Extend only with a bounded search budget.
-            let first = fetch(job, next, Some(Expect::at(0)))
-                .await?
-                .map(|body| First::keep(job, listing, 1, body, None, headers));
+            let expect = Some(Expect::at(0).with_number(listing.numbers[1]));
+            let (body, searched) = read(job, next, expect, false).await?;
+            let first = body.map(|body| First::keep(job, listing, 1, body, searched, headers));
             Ok((first, true))
         }
         Reply::Missing => Ok((None, false)),
