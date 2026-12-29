@@ -371,7 +371,7 @@ pub fn answers(dir: &Path) -> std::io::Result<()> {
 /// Warns when we run in a container and the mount holding `dir` is private, so the FUSE
 /// mount would stay invisible outside it. Diagnostic only: unreadable proc files keep quiet.
 async fn warn_if_private(dir: &Path) {
-    let Some(container) = detect().await else {
+    let Some(container) = detect_container().await else {
         return;
     };
     let Ok(mountinfo) = tokio::fs::read_to_string("/proc/self/mountinfo").await else {
@@ -408,37 +408,38 @@ async fn read_init_environ() -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// Whether this process runs in a container. The mount warning, the support pack and the
-/// update check share this one answer.
+/// Whether this process runs in any kind of container.
 pub async fn in_container() -> bool {
-    detect().await.is_some()
+    detect_container().await.is_some()
 }
 
 /// The image sets this, for runtimes that leave no other sign (plain containerd).
 const IMAGE_ENV: &str = "INFINIDYSK_CONTAINER";
 
 /// The container this process runs in, read from its environment and `/proc`.
-async fn detect() -> Option<Container> {
+pub async fn detect_container() -> Option<Container> {
     let environ = read_init_environ().await;
     container(
         std::env::var_os("KUBERNETES_SERVICE_HOST").as_deref(),
         Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists(),
         environ.as_deref(),
+        std::env::var_os(IMAGE_ENV).as_deref(),
     )
-    .or_else(|| is_set(std::env::var_os(IMAGE_ENV).as_deref()).then_some(Container::Other))
 }
 
 fn is_set(value: Option<&OsStr>) -> bool {
     value.is_some_and(|v| !v.is_empty())
 }
 
-/// The kind of container we run in, which decides how a private mount is fixed.
+/// The kind of container this process runs in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Container {
+pub enum Container {
     Kubernetes,
     /// Docker or Podman.
     Docker,
-    /// Only init's `container=` says so (LXC, systemd-nspawn, …).
+    /// PID 1 identifies LXC or systemd-nspawn, with no image marker.
+    System,
+    /// The image flag alone or an unrecognized container name.
     Other,
 }
 
@@ -454,7 +455,7 @@ impl Container {
                 "bind its parent directory with `:rshared` (e.g. `/mnt:/mnt:rshared`) so the \
                  host and other containers see it"
             }
-            Self::Other => {
+            Self::System | Self::Other => {
                 "make its parent mount shared (`:rshared` on a Docker or Podman bind, \
                  `mountPropagation: Bidirectional` on a Kubernetes volume mount) so the host \
                  and other containers see it"
@@ -463,14 +464,13 @@ impl Container {
     }
 }
 
-/// Which container we run in, if any: `kubernetes_host` is `KUBERNETES_SERVICE_HOST`,
-/// `marker` whether `/.dockerenv` or `/run/.containerenv` exists and `init_environ` the
-/// raw `/proc/1/environ`. Only its `container=` key is looked at. Cgroup paths are no
-/// signal: with a private cgroup namespace they read `0::/`.
+/// Prefer runtime and image markers over PID 1's NUL-separated environment.
+/// Cgroup paths are no signal with a private cgroup namespace.
 fn container(
     kubernetes_host: Option<&OsStr>,
     marker: bool,
     init_environ: Option<&[u8]>,
+    image: Option<&OsStr>,
 ) -> Option<Container> {
     if is_set(kubernetes_host) {
         return Some(Container::Kubernetes);
@@ -478,14 +478,16 @@ fn container(
     if marker {
         return Some(Container::Docker);
     }
-    init_environ?
+    if is_set(image) {
+        return Some(Container::Other);
+    }
+    let name = init_environ?
         .split(|&b| b == 0)
-        .any(|entry| {
-            entry
-                .strip_prefix(b"container=")
-                .is_some_and(|v| !v.is_empty())
-        })
-        .then_some(Container::Other)
+        .find_map(|entry| entry.strip_prefix(b"container=").filter(|v| !v.is_empty()))?;
+    Some(match name {
+        b"lxc" | b"lxc-libvirt" | b"systemd-nspawn" => Container::System,
+        _ => Container::Other,
+    })
 }
 
 /// Whether the mount holding `dir` propagates new mounts to its peers; `None` when no
@@ -2258,22 +2260,42 @@ mod tests {
     #[test]
     fn containers_are_told_apart_by_their_signals() {
         let k8s = Some(OsStr::new("10.43.0.1"));
-        assert_eq!(container(k8s, false, None), Some(Container::Kubernetes));
-        // Kubernetes on a Docker runtime still needs the Kubernetes remedy.
-        assert_eq!(container(k8s, true, None), Some(Container::Kubernetes));
-        assert_eq!(container(Some(OsStr::new("")), false, None), None);
-        assert_eq!(container(None, true, None), Some(Container::Docker));
-        let lxc = b"PATH=/usr/bin\0container=lxc\0HOME=/\0";
-        assert_eq!(container(None, false, Some(lxc)), Some(Container::Other));
+        let image = Some(OsStr::new("1"));
+        let empty = Some(OsStr::new(""));
+        let lxc: Option<&[u8]> = Some(b"PATH=/usr/bin\0container=lxc\0HOME=/\0");
+
+        assert_eq!(container(None, false, None, None), None);
+        assert_eq!(container(empty, false, None, empty), None);
         assert_eq!(
-            container(None, false, Some(b"container=systemd-nspawn")),
-            Some(Container::Other)
-        );
-        assert_eq!(
-            container(None, false, Some(b"PATH=/usr/bin\0HOME=/\0")),
+            container(None, false, Some(b"PATH=/usr/bin\0HOME=/\0"), None),
             None
         );
-        assert_eq!(container(None, false, None), None);
+        assert_eq!(container(None, false, lxc, None), Some(Container::System));
+        assert_eq!(
+            container(None, false, Some(b"container=lxc-libvirt"), None),
+            Some(Container::System)
+        );
+        assert_eq!(
+            container(None, false, Some(b"container=systemd-nspawn"), empty),
+            Some(Container::System)
+        );
+        assert_eq!(
+            container(None, false, Some(b"container=unknown"), None),
+            Some(Container::Other)
+        );
+        assert_eq!(container(None, false, None, image), Some(Container::Other));
+        assert_eq!(container(None, false, lxc, image), Some(Container::Other));
+        assert_eq!(container(None, true, None, None), Some(Container::Docker));
+        assert_eq!(container(None, true, lxc, image), Some(Container::Docker));
+        // Kubernetes on a Docker runtime still needs the Kubernetes remedy.
+        assert_eq!(
+            container(k8s, false, None, None),
+            Some(Container::Kubernetes)
+        );
+        assert_eq!(
+            container(k8s, true, lxc, image),
+            Some(Container::Kubernetes)
+        );
     }
 
     #[test]
@@ -2286,7 +2308,11 @@ mod tests {
             b"xcontainer=lxc\0",
             b"PATH=/bin container=lxc",
         ] {
-            assert_eq!(container(None, false, Some(environ)), None, "{environ:?}");
+            assert_eq!(
+                container(None, false, Some(environ), None),
+                None,
+                "{environ:?}"
+            );
         }
     }
 
@@ -2330,7 +2356,7 @@ mod tests {
         let bidirectional = "22 1 0:21 / / rw - overlay overlay rw\n\
                              30 22 8:1 /mnt /mnt rw shared:3 - ext4 /dev/sda1 rw\n";
         let dir = Path::new("/mnt/infinidysk");
-        let k8s = container(Some(OsStr::new("10.43.0.1")), false, None).unwrap();
+        let k8s = container(Some(OsStr::new("10.43.0.1")), false, None, None).unwrap();
         let remedy = private_remedy(k8s, private, dir).unwrap();
         assert!(
             remedy.contains("`mountPropagation: Bidirectional`"),
@@ -2346,7 +2372,7 @@ mod tests {
         assert_eq!(private_remedy(k8s, "", dir), None);
         assert_eq!(private_remedy(k8s, "garbage\n", dir), None);
 
-        let docker = container(None, true, None).unwrap();
+        let docker = container(None, true, None, None).unwrap();
         assert_eq!(
             private_remedy(docker, private, dir),
             Some(
@@ -2356,8 +2382,8 @@ mod tests {
         );
         assert_eq!(private_remedy(docker, bidirectional, dir), None);
 
-        let other = container(None, false, Some(b"container=lxc\0")).unwrap();
-        let remedy = private_remedy(other, private, dir).unwrap();
+        let lxc = container(None, false, Some(b"container=lxc\0"), None).unwrap();
+        let remedy = private_remedy(lxc, private, dir).unwrap();
         assert!(remedy.contains(":rshared") && remedy.contains("mountPropagation: Bidirectional"));
     }
 
