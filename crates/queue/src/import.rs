@@ -840,6 +840,8 @@ async fn plan(
     job.step(Step::Headers, nzb.files.len() + rest);
     let firsts = join_all(nzb.files.iter().enumerate().map(|(i, f)| {
         let (job, id, n) = (Arc::clone(job), f.segments[0].id.clone(), f.segments.len());
+        // Recovering a later header commits us to reading every entry. Inspection
+        // deliberately stops at the first listed ID in this case.
         let next = f
             .segments
             .get(1)

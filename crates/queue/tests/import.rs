@@ -1975,6 +1975,19 @@ async fn a_leading_repost_keeps_the_real_first_article() {
     parts.insert(0, extra);
     let xml = nzb(&[("clip.mkv", &parts, parts.len() * 1000, 1000)]);
     let (server, queue) = setup(parts).await;
+    // Inspection stops at the first listed ID. Finding a displaced header
+    // would require placing every entry before trusting the manifest.
+    let report = inspect(&queue, &xml, None).await;
+    assert_eq!(
+        report.failure.unwrap().kind,
+        import::FailureKind::MissingArticles
+    );
+    assert!(!report.manifest_complete && report.files.is_empty());
+    assert_eq!(report.missing_first_segments, [] as [String; 0]);
+    let inspected = server.body_counts();
+    assert_eq!(inspected.len(), 1);
+    assert!(inspected.contains_key("extra@test"));
+
     let history = run(&queue, queue.db(), &xml).await;
     assert_eq!(
         history.status,
