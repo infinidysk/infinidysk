@@ -52,9 +52,16 @@ impl Posted {
 }
 /// Writes waiting for the writer; more are dropped, the cache is best effort.
 const QUEUED_WRITES: usize = 64;
-/// Both offers and replacements are best effort. A legacy cache can
-/// need a replacement for every segment, so they share one byte limit.
+/// Offers and optional upgrades share one limit. Corrections to misplaced
+/// bytes still wait for the writer and charge the same counter.
 const QUEUED_WRITE_BYTES: usize = 64_000_000;
+
+#[derive(Clone, Copy)]
+pub(super) enum Replacement {
+    Misplaced,
+    Upgrade,
+}
+
 /// Eviction frees down to this share of the size limit, so it runs in batches.
 const EVICT_TO_PERCENT: u64 = 90;
 /// Left free on the volume no matter the size limit.
@@ -372,15 +379,23 @@ impl Disk {
         self.queue(message_id, posted, data, None);
     }
 
-    /// The single writer orders replacements with offers for the same ID.
-    /// If the writer is full, keep the old copy for the next checked read.
-    pub(crate) fn replace(&self, message_id: &str, posted: Posted, data: Bytes, expect: Expect) {
-        self.queue(message_id, posted, data, Some(expect));
-    }
-
-    fn queue(&self, message_id: &str, posted: Posted, data: Bytes, expect: Option<Expect>) {
-        let Some(queued) = try_reserve_bytes(&self.queued_bytes, data.len(), self.max_queued_bytes)
-        else {
+    /// A correctly placed legacy copy may need upgrading on every read.
+    /// Only a known placement error justifies waiting beyond the write cap.
+    pub(super) fn queue(
+        &self,
+        message_id: &str,
+        posted: Posted,
+        data: Bytes,
+        replacement: Option<(Expect, Replacement)>,
+    ) {
+        let correct = matches!(replacement, Some((_, Replacement::Misplaced)));
+        let queued = if correct {
+            force_reserve_bytes(&self.queued_bytes, data.len())
+        } else if let Some(queued) =
+            try_reserve_bytes(&self.queued_bytes, data.len(), self.max_queued_bytes)
+        {
+            queued
+        } else {
             self.skipped.fetch_add(1, Ordering::Relaxed);
             return;
         };
@@ -388,12 +403,19 @@ impl Disk {
             message_id: message_id.into(),
             posted,
             data,
-            expect,
+            expect: replacement.map(|(expect, _)| expect),
             done: None,
             _queued: queued,
         };
-        if self.writes.try_send(write).is_err() {
-            self.skipped.fetch_add(1, Ordering::Relaxed);
+        match self.writes.try_send(write) {
+            Err(mpsc::error::TrySendError::Full(write)) if correct => {
+                let writes = self.writes.clone();
+                tokio::spawn(async move { writes.send(write).await.ok() });
+            }
+            Err(_) => {
+                self.skipped.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(()) => {}
         }
     }
 
@@ -1099,21 +1121,21 @@ mod tests {
                 false
             }
         };
-        disk.replace(
+        disk.queue(
             "a@b",
             posted(0, 5),
             Bytes::from_static(b"right"),
-            Expect::exact(0, 5),
+            Some((Expect::exact(0, 5), Replacement::Misplaced)),
         );
         assert!(written("a@b").await);
 
         // An offer queued before a replacement is overwritten; one after it is dropped.
         disk.offer("c@d", posted(5, 5), Bytes::from_static(b"wrong"));
-        disk.replace(
+        disk.queue(
             "c@d",
             posted(0, 5),
             Bytes::from_static(b"right"),
-            Expect::exact(0, 5),
+            Some((Expect::exact(0, 5), Replacement::Misplaced)),
         );
         disk.offer("c@d", posted(5, 5), Bytes::from_static(b"wrong"));
         assert!(written("c@d").await);
@@ -1377,6 +1399,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("infinidysk-disk-bytecap-{}", std::process::id()));
         let disk = Disk::open(dir.clone(), 1 << 30, 3600).await.unwrap();
+        until(|| !disk.stats().indexing).await;
         // Hold the full byte budget so offers must be skipped even while channel slots are free.
         let hold = force_reserve_bytes(&disk.queued_bytes, QUEUED_WRITE_BYTES);
         disk.offer(
@@ -1384,11 +1407,11 @@ mod tests {
             posted(0, 16),
             Bytes::from_static(b"0123456789abcdef"),
         );
-        disk.replace(
+        disk.queue(
             "over@cap",
             posted(0, 4),
             Bytes::from_static(b"body"),
-            Expect::exact(0, 4),
+            Some((Expect::exact(0, 4), Replacement::Upgrade)),
         );
         assert_eq!(disk.stats().skipped, 2);
         assert_eq!(
@@ -1396,11 +1419,22 @@ mod tests {
             QUEUED_WRITE_BYTES
         );
 
+        disk.queue(
+            "correct@cap",
+            posted(0, 4),
+            Bytes::from_static(b"body"),
+            Some((Expect::exact(0, 4), Replacement::Misplaced)),
+        );
+        until(|| {
+            disk.stats().items == 1
+                && disk.queued_bytes.load(Ordering::Relaxed) == QUEUED_WRITE_BYTES
+        })
+        .await;
+        assert_eq!(disk.stats().skipped, 2);
         drop(hold);
         assert_eq!(disk.queued_bytes.load(Ordering::Relaxed), 0);
         disk.offer("under@cap", posted(0, 4), Bytes::from_static(b"body"));
-        until(|| disk.stats().items == 1).await;
-        assert_eq!(disk.queued_bytes.load(Ordering::Relaxed), 0);
+        until(|| disk.stats().items == 2 && disk.queued_bytes.load(Ordering::Relaxed) == 0).await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

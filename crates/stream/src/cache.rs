@@ -19,7 +19,7 @@ use infinidysk_nntp::{Body, Client, Demand, Error, Expect, FollowGuard, Progress
 use quick_cache::sync::DefaultLifecycle;
 use quick_cache::{OptionsBuilder, Weighter};
 
-use crate::disk::{Disk, DiskStats, PinArticle, PinError, PinLease, PinMode, Posted};
+use crate::disk::{Disk, DiskStats, PinArticle, PinError, PinLease, PinMode, Posted, Replacement};
 
 /// Typical article size, to size the cache's index up front.
 const TYPICAL_SEGMENT: u64 = 700 * 1024;
@@ -534,17 +534,30 @@ impl Cache {
 
     /// Keeps a body a provider served. One that fit the caller's layout replaces what
     /// is held, on disk too when the caller found that copy there and passed it over.
-    fn keep(&self, message_id: &str, entry: &Entry, checked: Option<Expect>, replace_disk: bool) {
+    fn keep(
+        &self,
+        message_id: &str,
+        entry: &Entry,
+        checked: Option<Expect>,
+        replace_disk: Option<Replacement>,
+    ) {
         if let Some(disk) = self.disk() {
             // A bypassed RAM entry may still be waiting in the disk writer's
             // queue. Order its replacement behind it even before it is indexed.
             if let Some(expect) = checked
-                && (replace_disk
-                    || self.memory.peek(message_id).is_some_and(|old| {
-                        old.posted != entry.posted || old.data.len() != entry.data.len()
-                    }))
+                && let Some(reason) = replace_disk.or_else(|| {
+                    self.memory.peek(message_id).and_then(|old| {
+                        (old.posted != entry.posted || old.data.len() != entry.data.len())
+                            .then_some(Replacement::Upgrade)
+                    })
+                })
             {
-                disk.replace(message_id, entry.posted, entry.data.clone(), expect);
+                disk.queue(
+                    message_id,
+                    entry.posted,
+                    entry.data.clone(),
+                    Some((expect, reason)),
+                );
             } else {
                 disk.offer(message_id, entry.posted, entry.data.clone());
             }
@@ -677,7 +690,7 @@ impl Cache {
             self.provided(
                 message_id,
                 lookup,
-                true,
+                Some(Replacement::Upgrade),
                 priority.search(client, message_id, probe, progress.as_ref(), expect),
             )
             .await
@@ -704,7 +717,12 @@ impl Cache {
     pub(super) fn hedge_winner(&self, message_id: &str, body: &Body, expect: Option<Expect>) {
         self.misses.fetch_add(1, Ordering::Relaxed);
         let checked = expect.filter(|e| e.offset.is_some() && !e.conflicts(body.part));
-        self.keep(message_id, &Entry::new(body), checked, true);
+        self.keep(
+            message_id,
+            &Entry::new(body),
+            checked,
+            Some(Replacement::Upgrade),
+        );
     }
 
     /// Select the winner before publishing it to either cache tier.
@@ -712,7 +730,7 @@ impl Cache {
         &self,
         message_id: &str,
         lookup: Lookup,
-        replace_disk: bool,
+        replace_disk: Option<Replacement>,
         request: impl Future<Output = (Result<Body, Error>, bool)>,
     ) -> Landed {
         self.misses.fetch_add(1, Ordering::Relaxed);
@@ -821,7 +839,7 @@ impl Cache {
         // evicts it before another reader joins.
         let expect = lookup.expect;
         let flight = async move {
-            let mut passed_over = false;
+            let mut passed_over = None;
             if let Some(disk) = cache.disk()
                 && let Some((data, posted)) = disk.get(&landing.key, probe.as_ref()).await
             {
@@ -841,7 +859,11 @@ impl Cache {
                     });
                 }
                 cache.bypass(&landing.key, &entry, expect, Tier::Disk);
-                passed_over = true;
+                passed_over = Some(if entry.placed(expect) {
+                    Replacement::Upgrade
+                } else {
+                    Replacement::Misplaced
+                });
                 lookup.retain(entry, Tier::Disk);
             }
             // A cached fallback also requires validation before any new bytes escape.
