@@ -407,7 +407,11 @@ fn parse(stdout: &[u8]) -> Option<MediaInfo> {
 fn rate(r: &str) -> Option<f64> {
     let (num, den) = r.split_once('/')?;
     let (num, den) = (num.parse::<f64>().ok()?, den.parse::<f64>().ok()?);
-    (num > 0.0 && den > 0.0).then(|| num / den)
+    if num > 0.0 && den > 0.0 {
+        Some(num / den)
+    } else {
+        None
+    }
 }
 
 /// Printable, trimmed and at most [`MAX_TEXT`] characters; `None` when empty.

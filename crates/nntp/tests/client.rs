@@ -3292,11 +3292,11 @@ async fn import_checks_share_one_fifo_across_replacements_and_cancellation() {
     let client = Client::new(pools(1));
     let a = client.begin_import_checks();
     let b = client.begin_import_checks();
-    let mut first = Box::pin(a.acquire());
+    let mut first = std::pin::pin!(a.acquire());
     let std::task::Poll::Ready(held) = first.as_mut().poll(&mut cx) else {
         panic!("one slot should be available");
     };
-    let mut next = Box::pin(b.acquire());
+    let mut next = std::pin::pin!(b.acquire());
     let mut last = Box::pin(a.acquire());
     assert!(next.as_mut().poll(&mut cx).is_pending());
     assert!(last.as_mut().poll(&mut cx).is_pending());
@@ -3317,7 +3317,7 @@ async fn import_checks_share_one_fifo_across_replacements_and_cancellation() {
     // Cancel after the grant but before the waiter consumes it.
     drop(waiting);
     client.retire([]);
-    let mut recovery = Box::pin(a.acquire());
+    let mut recovery = std::pin::pin!(a.acquire());
     assert!(recovery.as_mut().poll(&mut cx).is_ready());
 }
 
