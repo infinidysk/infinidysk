@@ -247,7 +247,9 @@ pub struct Discovery {
     probes: Arc<Probes>,
     queue: Arc<Queue>,
     known: Mutex<HashMap<Uuid, Known>>,
-    identity: RwLock<()>,
+    /// Readers keep identity and category checks stable through deletion.
+    /// Acquire after `link_lock` and before reading settings.
+    pub(crate) identity: RwLock<()>,
     /// Wakes the webhook worker.
     wake: Notify,
     /// Starts a discovery now.
@@ -356,13 +358,21 @@ impl Discovery {
             .is_some_and(|k| k.arr == *arr && k.identified)
     }
 
+    /// A settings save may need a database write permit through cache pins.
+    /// A worker with a permit or the link lock must retry instead of waiting.
+    pub(crate) fn claim_settings(&self) -> Result<RwLockReadGuard<'_, ConfigStore>, String> {
+        self.config
+            .try_read()
+            .map_err(|_| "settings are being saved".to_owned())
+    }
+
     async fn claim_write(
         &self,
         arr: &Arr,
         revision: Option<Uuid>,
     ) -> Result<ClaimWrite<'_>, String> {
         let identity = self.identity.read().await;
-        let store = self.config.read().await;
+        let store = self.claim_settings()?;
         let arrs = crate::app::arr_instances(&store.settings().arr_instances);
         if revision.is_some_and(|r| r != store.revision())
             || !arrs.contains(arr)
@@ -459,8 +469,11 @@ impl Discovery {
         let mut checked = Vec::new();
         for arr in arrs {
             // Cleanup waits from here: the Arr may route new categories before `record`.
-            if let Some(k) = self.lock().get_mut(&arr.id) {
-                k.checking = true;
+            {
+                let _identity = self.identity.write().await;
+                if let Some(k) = self.lock().get_mut(&arr.id) {
+                    k.checking = true;
+                }
             }
             let found = self.check(arr, &sab_key).await;
             let check_ok = found.is_ok();

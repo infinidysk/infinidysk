@@ -331,7 +331,7 @@ impl Discovery {
         let db = self.queue.db();
         if arr.profile.link_only() {
             let (settings, revision) = {
-                let store = self.config.read().await;
+                let store = self.claim_settings()?;
                 (store.settings().clone(), store.revision())
             };
             if settings.imports.library_dirs.is_empty() {
@@ -358,7 +358,7 @@ impl Discovery {
                 .await?;
             return Ok(adoption.complete(arr));
         }
-        let revision = self.config.read().await.revision();
+        let revision = self.claim_settings()?.revision();
         // Read before the library, so files imported meanwhile are not taken for gone.
         let mut owners = db.owners(arr.id).await.map_err(|e| e.to_string())?;
         let categories = self.verified_categories(arr.id);
@@ -526,7 +526,7 @@ impl Discovery {
         replaced: &[File],
         revision: Option<Uuid>,
     ) -> Result<Adoption, String> {
-        let settings = self.config.read().await.settings().clone();
+        let settings = self.claim_settings()?.settings().clone();
         let candidates = files
             .iter()
             .enumerate()
@@ -754,7 +754,7 @@ impl Discovery {
         files: &[LibraryFile],
         revision: Uuid,
     ) -> Result<Adoption, String> {
-        let settings = self.config.read().await.settings().clone();
+        let settings = self.claim_settings()?.settings().clone();
         if settings.imports.library_dirs.is_empty() {
             return Ok(Adoption::default());
         }

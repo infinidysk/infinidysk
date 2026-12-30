@@ -222,7 +222,7 @@ impl Maintenance {
         // A positive verification can be newer than either walk. Serialize
         // the filter and commit with adoption, never the walks themselves.
         let guard = discovery.link_lock.lock().await;
-        let store = self.parts.config.read().await;
+        let store = discovery.claim_settings().map_err(Stop::Reason)?;
         if store.revision() != revision {
             return Err(Stop::Reason(
                 "library settings changed during cleanup".into(),
@@ -269,7 +269,8 @@ impl Maintenance {
             n += 1;
             let id = ItemId(file.id);
             let _guard = discovery.link_lock.lock().await;
-            let store = self.parts.config.read().await;
+            let _identity = discovery.identity.read().await;
+            let store = discovery.claim_settings().map_err(Stop::Reason)?;
             if store.revision() != revision {
                 return Err(Stop::Reason(
                     "library settings changed during cleanup".into(),
