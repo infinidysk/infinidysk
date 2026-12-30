@@ -616,9 +616,60 @@ async fn a_part_conflict_is_playable_and_only_suppresses_a_repeat_search_of_that
     assert!(seen.lock().unwrap().is_empty());
 }
 
+async fn shared_reads(
+    first: &LoopbackServer,
+    client: &Arc<Client>,
+    cache: &Arc<Cache>,
+    leader: u32,
+    follower: u32,
+    evict: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    use infinidysk_core::trace::{Event, Step, Trace};
+    let (arrived, release) = first.hold_article(&id(0));
+    let a = numbered(leader, true);
+    let trace = Arc::new(Trace::new(64));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(read_cached(client, &a, cache), async {
+            arrived.await.unwrap();
+            if evict {
+                cache
+                    .configure(&CacheConfig {
+                        memory_enabled: false,
+                        memory_bytes: 1 << 20,
+                        disk: None,
+                    })
+                    .await;
+            }
+            // On this single-threaded runtime the follower reaches the
+            // flight before the server can handle the release.
+            let release = Mutex::new(Some(release));
+            let mut reader = SegmentReader::new(Arc::clone(client), numbered(follower, true), 1)
+                .with_access(Arc::new(move |_| {
+                    if let Some(sender) = release.lock().unwrap().take() {
+                        sender.send(()).unwrap();
+                    }
+                    Box::pin(std::future::ready(Ok(())))
+                }))
+                .with_trace(Arc::clone(&trace))
+                .with_cache(Arc::clone(cache));
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).await.unwrap();
+            assert!(trace.records().0.iter().any(|r| matches!(
+                r.event,
+                Event::Segment {
+                    step: Step::Joined { .. },
+                    ..
+                }
+            )));
+            bytes
+        })
+    })
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn readers_sharing_a_fetch_keep_their_own_part_numbers() {
-    use infinidysk_core::trace::{Event, Step, Trace};
     for (leader, follower, evict, requests) in [
         (4, 3, false, (2, 1)),
         (3, 4, false, (2, 1)),
@@ -635,48 +686,7 @@ async fn readers_sharing_a_fetch_keep_their_own_part_numbers() {
             body.part = Some(5);
             cache.insert(&id(0), &body);
         }
-        let (arrived, release) = first.hold_article(&id(0));
-        let a = numbered(leader, true);
-        let trace = Arc::new(Trace::new(64));
-        let (a, b) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(read_cached(&client, &a, &cache), async {
-                arrived.await.unwrap();
-                if evict {
-                    cache
-                        .configure(&CacheConfig {
-                            memory_enabled: false,
-                            memory_bytes: 1 << 20,
-                            disk: None,
-                        })
-                        .await;
-                }
-                // On this single-threaded runtime the follower reaches the
-                // flight before the server can handle the release.
-                let release = Mutex::new(Some(release));
-                let mut reader =
-                    SegmentReader::new(Arc::clone(&client), numbered(follower, true), 1)
-                        .with_access(Arc::new(move |_| {
-                            if let Some(sender) = release.lock().unwrap().take() {
-                                sender.send(()).unwrap();
-                            }
-                            Box::pin(std::future::ready(Ok(())))
-                        }))
-                        .with_trace(Arc::clone(&trace))
-                        .with_cache(Arc::clone(&cache));
-                let mut bytes = Vec::new();
-                reader.read_to_end(&mut bytes).await.unwrap();
-                assert!(trace.records().0.iter().any(|r| matches!(
-                    r.event,
-                    Event::Segment {
-                        step: Step::Joined { .. },
-                        ..
-                    }
-                )));
-                bytes
-            })
-        })
-        .await
-        .unwrap();
+        let (a, b) = shared_reads(&first, &client, &cache, leader, follower, evict).await;
         let expected = |part| {
             if evict {
                 5
@@ -692,33 +702,33 @@ async fn readers_sharing_a_fetch_keep_their_own_part_numbers() {
     }
 }
 
-#[tokio::test]
-async fn a_numbered_pin_rechecks_a_shared_copy_and_preserves_the_winner_offline() {
-    use infinidysk_stream::{PinArticle, PinMode};
-    let dir = std::env::temp_dir().join(format!("numbered-{}", infinidysk_core::ItemId::new()));
+async fn disk_cache(dir: &std::path::Path) -> Arc<Cache> {
     let config = CacheConfig {
         memory_enabled: false,
         memory_bytes: 1 << 20,
         disk: Some(DiskConfig {
-            dir: dir.clone(),
+            dir: dir.to_owned(),
             max_bytes: 1 << 30,
             max_age: Duration::from_secs(3600),
         }),
     };
-    let open = async || {
-        let cache = Arc::new(Cache::new(false, 1 << 20));
-        cache.configure(&config).await;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while cache.stats().disk.unwrap().indexing {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        cache
-    };
+    let cache = Arc::new(Cache::new(false, 1 << 20));
+    cache.configure(&config).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while cache.stats().disk.unwrap().indexing {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    cache
+}
 
-    let cache = open().await;
+#[tokio::test]
+async fn a_numbered_pin_rechecks_a_shared_copy_and_preserves_the_winner_offline() {
+    use infinidysk_stream::{PinArticle, PinMode};
+    let dir = std::env::temp_dir().join(format!("numbered-{}", infinidysk_core::ItemId::new()));
+    let cache = disk_cache(&dir).await;
     let first = copy(4, 4).await;
     let backup = copy(3, 3).await;
     let online = client(&[&first, &backup]);
@@ -744,11 +754,52 @@ async fn a_numbered_pin_rechecks_a_shared_copy_and_preserves_the_winner_offline(
     assert!(original.intact() && second.intact());
     assert_eq!((first.body_commands(), backup.body_commands()), (2, 1));
     drop((original, second, cache));
-    let reopened = open().await;
+    let reopened = disk_cache(&dir).await;
     assert_eq!(read_cached(&offline, &layout, &reopened).await, [3; SIZE]);
     assert_eq!(reopened.stats().disk_hits, 1);
     drop(reopened);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_joining_reader_checks_the_disk_copy_before_the_leader_replaces_it() {
+    use infinidysk_stream::{PinArticle, PinMode};
+
+    for pinned in [false, true] {
+        let dir = std::env::temp_dir().join(format!("joined-{}", infinidysk_core::ItemId::new()));
+        let cache = disk_cache(&dir).await;
+        let article = PinArticle {
+            id: id(0).into(),
+            expect: Expect::exact(2000, 1000).with_number(std::num::NonZeroU32::new(3)),
+        };
+        let pin = cache
+            .reserve_pin(std::slice::from_ref(&article), PinMode::New)
+            .await
+            .unwrap();
+        cache
+            .fill_pin(&client(&[&copy(3, 3).await]), &article)
+            .await
+            .unwrap();
+        let pin = pinned.then_some(pin);
+
+        // Part 3 is now available only on disk. Hold the leader until the
+        // reader looking for part 3 has joined its request for part 4.
+        let server = copy(4, 4).await;
+        let online = client(&[&server]);
+        let (leader, follower) = shared_reads(&server, &online, &cache, 4, 3, false).await;
+        assert_eq!(leader, [4; SIZE]);
+        assert_eq!(follower, [3; SIZE]);
+        assert_eq!(server.body_commands(), 1);
+        if let Some(pin) = pin {
+            assert!(pin.intact());
+            assert_eq!(
+                read_cached(&client(&[]), &numbered(3, true), &cache).await,
+                [3; SIZE]
+            );
+        }
+        drop(cache);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[tokio::test]
