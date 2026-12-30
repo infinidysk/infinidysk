@@ -17,6 +17,7 @@ use infinidysk_core::wait::Wait;
 use infinidysk_nntp::{Body, Client, Demand, Error, Expect, FollowGuard, Progress, Workload};
 use quick_cache::sync::{DefaultLifecycle, EntryAction, EntryResult};
 use quick_cache::{OptionsBuilder, Weighter};
+use sha2::{Digest as _, Sha256};
 
 use crate::disk::{Disk, DiskStats, PinArticle, PinError, PinLease, PinMode, Posted, Replacement};
 
@@ -516,6 +517,38 @@ impl Cache {
     pub fn disk_touches_pending(&self) -> bool {
         self.disk()
             .is_some_and(|disk| Arc::strong_count(&disk.touches) > 1)
+    }
+
+    /// Share import and drained playback reads. A later whole-file proof
+    /// can disprove a cached copy even when it passed the yEnc checks.
+    pub fn attach(self: &Arc<Self>, client: &Client) {
+        let cache = Arc::clone(self);
+        client.set_sink(Box::new(move |id, workload, body, drained| {
+            if workload == Workload::Queue || (drained && workload == Workload::Stream) {
+                cache.insert(id, body);
+            }
+        }));
+        let cache = Arc::clone(self);
+        client.set_cache_check(Box::new(move |id, range, digest| {
+            let cache = Arc::clone(&cache);
+            Box::pin(async move {
+                if let Some(disk) = cache.disk() {
+                    disk.check(id, range, digest).await?;
+                }
+                // Hash outside the shard lock. Remove only the entry checked.
+                if let Some(old) = cache.memory.peek(id)
+                    && range.admits(old.posted.offset, old.data.len() as u64)
+                    && <[u8; 32]>::from(Sha256::digest(&old.data)) != digest
+                {
+                    cache.memory.remove_if(id, |e| {
+                        e.posted == old.posted
+                            && e.data.as_ptr() == old.data.as_ptr()
+                            && e.data.len() == old.data.len()
+                    });
+                }
+                Ok(())
+            })
+        }));
     }
 
     /// Keeps a decoded body for later readers, unless one is held: a body no layout

@@ -943,12 +943,20 @@ async fn plan(
             })
         })
         .collect();
+    // The committed repair whose article each NZB file lists. That names the protected file
+    // whatever a provider now serves as its first bytes.
+    let repaired: Vec<Option<&repair::Source>> = nzb
+        .files
+        .iter()
+        .map(|file| file.segments.iter().find_map(|s| listed.get(&s.id)))
+        .collect();
     let headers = Arc::new(Headers::default());
     let lengths = job.bodies().header_lengths.clone();
     let results = join_all(listings.iter().enumerate().map(|(i, listing)| {
         let (job, listing, headers) = (Arc::clone(job), Arc::clone(listing), Arc::clone(&headers));
         let length = lengths.get(&i).copied();
-        async move { articles::header(&job, &listing, &headers, length).await }
+        let bound = repaired[i].is_some();
+        async move { articles::header(&job, &listing, &headers, length, bound).await }
     }))
     .await;
     drop(headers);
@@ -957,13 +965,6 @@ async fn plan(
     at.headers = Some(started.elapsed());
 
     job.step(Step::Par2, rest);
-    // The committed repair whose article each NZB file lists. That names the protected file
-    // whatever a provider now serves as its first bytes.
-    let repaired: Vec<Option<&repair::Source>> = nzb
-        .files
-        .iter()
-        .map(|file| file.segments.iter().find_map(|s| listed.get(&s.id)))
-        .collect();
     let needed: HashSet<_> = repaired
         .iter()
         .flatten()

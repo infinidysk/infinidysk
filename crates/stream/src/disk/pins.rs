@@ -446,7 +446,7 @@ impl Disk {
         let (done, result) = tokio::sync::oneshot::channel();
         let queued = super::force_reserve_bytes(&self.queued_bytes, data.len());
         self.writes
-            .send(super::Write {
+            .send(super::Command::Store(super::Write {
                 message_id: Arc::clone(&article.id),
                 posted,
                 data,
@@ -454,7 +454,7 @@ impl Disk {
                 backup: false,
                 done: Some(done),
                 _queued: queued,
-            })
+            }))
             .await
             .map_err(|_| PinError::Unavailable)?;
         result.await.map_err(|_| PinError::Unavailable)?

@@ -106,7 +106,7 @@ pub(crate) struct Disk {
     changes: Arc<tokio::sync::Mutex<()>>,
     pub(crate) restoring: AtomicBool,
     pub(crate) damage: AtomicU64,
-    writes: mpsc::Sender<Write>,
+    writes: mpsc::Sender<Command>,
     queued_bytes: Arc<AtomicUsize>,
     max_queued_bytes: usize,
     /// Ends this run's unfinished writes, which the scan running alongside must keep.
@@ -419,7 +419,7 @@ impl Disk {
             done: None,
             _queued: queued,
         };
-        match self.writes.try_send(write) {
+        match self.writes.try_send(Command::Store(write)) {
             Err(mpsc::error::TrySendError::Full(write)) if correct => {
                 let writes = self.writes.clone();
                 tokio::spawn(async move { writes.send(write).await.ok() });
@@ -429,6 +429,29 @@ impl Disk {
             }
             Ok(()) => {}
         }
+    }
+
+    /// Wait for earlier offers, including a conflicting header that has not
+    /// reached the index yet. A check never competes with a rename.
+    pub(super) async fn check(
+        &self,
+        id: &str,
+        range: Expect,
+        digest: [u8; 32],
+    ) -> Result<(), infinidysk_nntp::Error> {
+        let (done, result) = tokio::sync::oneshot::channel();
+        self.writes
+            .send(Command::Check {
+                id: id.into(),
+                range,
+                digest,
+                done,
+            })
+            .await
+            .map_err(|_| infinidysk_nntp::Error::Unavailable)?;
+        result
+            .await
+            .map_err(|_| infinidysk_nntp::Error::Unavailable)?
     }
 
     /// The article's body and where it is posted.
@@ -848,9 +871,31 @@ struct Write {
     _queued: QueuedBytes,
 }
 
-async fn write_behind(disk: Weak<Disk>, mut queue: mpsc::Receiver<Write>) {
-    while let Some(mut write) = queue.recv().await {
+enum Command {
+    Store(Write),
+    Check {
+        id: Arc<str>,
+        range: Expect,
+        digest: [u8; 32],
+        done: tokio::sync::oneshot::Sender<Result<(), infinidysk_nntp::Error>>,
+    },
+}
+
+async fn write_behind(disk: Weak<Disk>, mut queue: mpsc::Receiver<Command>) {
+    while let Some(command) = queue.recv().await {
         let Some(disk) = disk.upgrade() else { return };
+        let mut write = match command {
+            Command::Store(write) => write,
+            Command::Check {
+                id,
+                range,
+                digest,
+                done,
+            } => {
+                let _ = done.send(disk.check_copy(id, range, digest).await);
+                continue;
+            }
+        };
         let done = write.done.take();
         if done
             .as_ref()
@@ -866,6 +911,46 @@ async fn write_behind(disk: Weak<Disk>, mut queue: mpsc::Receiver<Write>) {
 }
 
 impl Disk {
+    async fn check_copy(
+        self: Arc<Self>,
+        id: Arc<str>,
+        range: Expect,
+        digest: [u8; 32],
+    ) -> Result<(), infinidysk_nntp::Error> {
+        let key = key(&id);
+        let changes = Arc::clone(&self.changes).lock_owned().await;
+        if self.lock().entry(key).is_none() && !self.indexing.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let checked = tokio::task::spawn_blocking(move || {
+            use std::io::Read as _;
+            let _changes = changes;
+            let path = self.path(key);
+            let limit = (HEADER + id.len() + infinidysk_nntp::MAX_DECODED_LEN) as u64;
+            let mut file = Vec::new();
+            std::fs::File::open(&path)?
+                .take(limit + 1)
+                .read_to_end(&mut file)?;
+            if let Ok((data, posted)) = decode(file, &id)
+                && range.admits(posted.offset, data.len() as u64)
+                && <[u8; 32]>::from(Sha256::digest(&data)) != digest
+            {
+                // Leave the entry indexed on failure so a retry checks it again.
+                // A disproved pin keeps its reservation and needs a refill.
+                std::fs::remove_file(path)?;
+                self.lock().remove(key);
+                self.damage.fetch_add(1, Ordering::Release);
+            }
+            Ok::<_, io::Error>(())
+        })
+        .await
+        .map_err(|_| infinidysk_nntp::Error::Unavailable)?;
+        match checked {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result.map_err(infinidysk_nntp::Error::Io),
+        }
+    }
+
     /// The writer owns the operation through rename, even if the pin is cancelled.
     async fn store(&self, write: &Write, mut pin: bool) -> Result<(), PinError> {
         let key = key(&write.message_id);

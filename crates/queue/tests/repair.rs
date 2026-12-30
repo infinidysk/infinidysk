@@ -5637,7 +5637,7 @@ async fn repair_duplicate(
     // far enough back to cross the repaired boundary inside the member.
     let seek = if offset == 0 { size - 64 } else { offset - 1 };
     if offset == 0 {
-        check_read(&db, Arc::clone(&pool), &bytes, seek).await;
+        check_read(&db, Arc::clone(&pool), &bytes, seek, None).await;
     }
     drop((queue, pool, store));
     db.close().await;
@@ -5649,7 +5649,7 @@ async fn repair_duplicate(
         &db,
         Store::open(&root.join("store"), 1_000_000).unwrap(),
     );
-    check_read(&db, pool, &bytes, seek).await;
+    check_read(&db, pool, &bytes, seek, None).await;
     db.close().await;
 }
 
@@ -5753,7 +5753,13 @@ async fn check_header_retry(
 }
 
 #[allow(clippy::unwrap_used)] // A failed read fails this test.
-async fn check_read(db: &infinidysk_db::Db, pool: Arc<Client>, bytes: &[u8], seek: usize) {
+async fn check_read(
+    db: &infinidysk_db::Db,
+    pool: Arc<Client>,
+    bytes: &[u8],
+    seek: usize,
+    cache: Option<Arc<infinidysk_stream::Cache>>,
+) {
     use infinidysk_vfs::{Delivery, Origin, Vfs};
     use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
@@ -5764,6 +5770,11 @@ async fn check_read(db: &infinidysk_db::Db, pool: Arc<Client>, bytes: &[u8], see
         1 << 20,
         "/mnt",
     );
+    let vfs = if let Some(cache) = cache {
+        vfs.with_cache(cache)
+    } else {
+        vfs
+    };
     let node = vfs
         .lookup("/content/tv/input/input.mkv")
         .await
@@ -5951,14 +5962,15 @@ async fn a_repaired_listed_article_never_publishes_a_changed_neighbour() {
         xml = xml.replacen("bytes=\"1\"", &size, 1);
     }
     let missing = &listing[2].message_id;
-    // Every other article of the file as a provider serves it, with one byte changed.
-    let serve = |change: Option<usize>, conflict: bool| {
+    // Every available article as a provider serves it, with its own valid CRC.
+    let serve = |changes: &[usize], conflict: bool| {
         let mut now = bytes.clone();
-        if let Some(at) = change {
+        for &at in changes {
             now[at] ^= 1;
         }
         let mut articles = post("a", "clip.mkv", &now, 20_000);
         if conflict {
+            replace_wire(&mut articles[0], b"part=1 total=", b"part=2 total=");
             replace_wire(&mut articles[3], b"part=4 total=", b"part=5 total=");
         }
         let left = articles.into_iter().filter(|a| a.message_id != *missing);
@@ -5975,7 +5987,7 @@ async fn a_repaired_listed_article_never_publishes_a_changed_neighbour() {
             let case = format!(
                 "change {change:?}, conflict {conflict}, offsets {offsets}, PAR2 {still_on}"
             );
-            let server = serve(None, false).await.unwrap();
+            let server = serve(&[], false).await.unwrap();
             let root = tempfile::tempdir().unwrap();
             let url = format!("sqlite:{}", root.path().join("data.sqlite").display());
             let db = Db::connect(&url).await.unwrap();
@@ -6025,7 +6037,7 @@ async fn a_repaired_listed_article_never_publishes_a_changed_neighbour() {
                 .await
                 .unwrap();
 
-            let server = serve(change, conflict).await.unwrap();
+            let server = serve(change.as_slice(), conflict).await.unwrap();
             // Nothing is read again while the storage of the repair is out of reach.
             let pool = client(&server);
             pool.set_repairs(Box::new(|_| {
@@ -6039,16 +6051,26 @@ async fn a_repaired_listed_article_never_publishes_a_changed_neighbour() {
             assert_eq!(server.body_commands(), 0, "{case}");
             db.requeue_stuck(id, "due now").await.unwrap();
 
-            // Only the primary passes the file proof. The backup claims the NZB
-            // number and has a valid yEnc CRC for different bytes after the gap.
+            // Only the primary passes the proof. The backup has the NZB numbers
+            // but different bytes both in the header and after the gap.
             let backup = if conflict {
-                Some(serve(Some(60_143), false).await.unwrap())
+                Some(serve(&[17_143, 60_143], false).await.unwrap())
             } else {
                 None
             };
             let pool = backup
                 .as_ref()
                 .map_or_else(|| client(&server), |b| two_providers(&server, b));
+            let cache = Arc::new(infinidysk_stream::Cache::new(true, 4 << 20));
+            cache.attach(&pool);
+            // Cover both a cold retry and copies cached by a previous import.
+            if offsets && let Some(other) = &backup {
+                let earlier = client(other);
+                for i in [0, 3] {
+                    let id = &listing[i].message_id;
+                    cache.insert(id, &earlier.sized_body(id).await.unwrap());
+                }
+            }
             let patches = db.clone();
             pool.set_repairs(Box::new(move |key| {
                 let RepairKey::Article(id) = key else {
@@ -6079,9 +6101,16 @@ async fn a_repaired_listed_article_never_publishes_a_changed_neighbour() {
                 );
             } else {
                 assert_eq!(history.status, JobStatus::Completed, "{case}: {history:?}");
-                check_read(&db, pool, &bytes, 39_999).await;
+                check_read(&db, pool, &bytes, 39_999, Some(cache)).await;
                 if let Some(backup) = backup {
-                    assert!(!backup.body_counts().contains_key(&listing[3].message_id));
+                    let counts = backup.body_counts();
+                    for i in [0, 3] {
+                        assert_eq!(
+                            counts.get(&listing[i].message_id).copied().unwrap_or(0),
+                            usize::from(offsets),
+                            "{case}"
+                        );
+                    }
                 }
             }
             db.close().await;

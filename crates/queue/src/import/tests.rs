@@ -803,7 +803,7 @@ async fn a_held_conflict_is_rechecked_after_the_matching_provider_resets_its_quo
         numbers: vec![NonZeroU32::new(1), NonZeroU32::new(2)],
     };
     let expect = Expect::exact(0, 4).with_number(listing.numbers[0]);
-    let (header, _) = articles::header(&job, &listing, &Headers::default(), None)
+    let (header, _) = articles::header(&job, &listing, &Headers::default(), None, false)
         .await
         .unwrap();
     assert!(header.is_some());

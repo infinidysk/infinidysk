@@ -22,6 +22,9 @@ use crate::nzb;
 /// Placement can reorder entries and the same message ID can occur more than once.
 type Sizes = Vec<(Option<usize>, u64)>;
 
+/// Keep a digest only for entries whose verified bytes contradict the NZB number.
+type Conflicts = HashMap<usize, [u8; 32]>;
+
 impl Listing {
     /// Prefer the NZB number without assuming a uniform split or listed order.
     fn as_posted(&self, index: usize) -> Option<Expect> {
@@ -295,7 +298,7 @@ pub(super) async fn layout(
     // file and check every other entry, including the displaced one.
     if first.index != 0 {
         let sizes = fit_positions(job, &name, listing, &first, &[], file_size, complete).await?;
-        return Ok(volume(name, listing, sizes, true, proof, &HashSet::new()));
+        return Ok(volume(name, listing, sizes, true, proof, &Conflicts::new()));
     }
     let verify = job.verify_article_offsets && n > 2;
     let scan = verify || !probes.disputed.is_empty();
@@ -526,7 +529,7 @@ pub(super) async fn layout(
         sizes,
         trusted,
         proof,
-        &HashSet::new(),
+        &Conflicts::new(),
     ))
 }
 
@@ -555,7 +558,7 @@ fn volume(
     sizes: Sizes,
     trusted: bool,
     proof: Option<Par2Proof>,
-    conflicts: &HashSet<usize>,
+    conflicts: &Conflicts,
 ) -> Volume {
     let end = sizes.iter().map(|&(_, size)| size).sum();
     // Dropping a surplus repost can shift the numbering of the whole listing.
@@ -575,7 +578,7 @@ fn volume(
             id: index.map_or_else(String::new, |i| listing.ids[i].clone()),
             size: u32::try_from(size).unwrap_or(u32::MAX),
             number: index
-                .filter(|i| complete && !conflicts.contains(i))
+                .filter(|i| complete && !conflicts.contains_key(i))
                 .and_then(|i| listing.numbers[i]),
             fallbacks: Vec::new(),
         })
@@ -697,7 +700,7 @@ async fn verified(
     omitted: &[Omitted],
     read: Vec<(Option<Body>, Option<Error>)>,
     header: Option<Bytes>,
-) -> Result<(Sizes, Vec<u8>, HashSet<usize>), Error> {
+) -> Result<(Sizes, Vec<u8>, Conflicts), Error> {
     let mut unread = None;
     let result = prove(
         job,
@@ -729,7 +732,7 @@ async fn prove(
     mut read: Vec<(Option<Body>, Option<Error>)>,
     header: Option<Bytes>,
     unread: &mut Option<Error>,
-) -> Result<(Sizes, Vec<u8>, HashSet<usize>), Error> {
+) -> Result<(Sizes, Vec<u8>, Conflicts), Error> {
     let ids = &listing.ids;
     // An outage can pass, so it outranks a lost patch.
     let mut defer = |error: Option<Error>| {
@@ -775,10 +778,10 @@ async fn prove(
     };
     // A numbered alternative may have a valid yEnc CRC but different bytes.
     // Never steer playback away from a copy that passed the whole-file proof.
-    let mut conflicts = HashSet::new();
+    let mut conflicts = Conflicts::new();
     let mut record = |i: usize, body: &Body| {
         if listing.as_posted(i).is_some_and(|e| e.conflicts(body.part)) {
-            conflicts.insert(i);
+            conflicts.insert(i, super::articles::digest(&body.data));
         }
     };
     let mut checked = Vec::new();
@@ -910,6 +913,23 @@ async fn prove(
     verifier.finish(|| false).map_err(|_| lacks(name))?;
     if infinidysk_par2::hash_16k(&head) != proof.md5_16k {
         return Err(lacks(name));
+    }
+    // An earlier import can have warmed the other copy. Only the complete
+    // proof authorizes invalidation, and only for the exact range we used.
+    if !conflicts.is_empty() {
+        let mut offset = 0;
+        for &(index, len) in &sizes {
+            if let Some(i) = index
+                && let Some(&digest) = conflicts.get(&i)
+            {
+                let len = u32::try_from(len).map_err(|_| lacks(name))?;
+                job.client
+                    .check_cached(&ids[i], Expect::exact(offset, len), digest)
+                    .await
+                    .map_err(Error::Retry)?;
+            }
+            offset += len;
+        }
     }
     Ok((sizes, head, conflicts))
 }

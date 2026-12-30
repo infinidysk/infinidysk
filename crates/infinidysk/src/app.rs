@@ -20,7 +20,7 @@ use infinidysk_health::{
 };
 use infinidysk_nntp::{
     Articles, Bandwidth, Client, Credentials, Endpoint, IoRuntime, IoRuntimeConfig, Pool,
-    PoolConfig, PrimaryHooks, Provider, ProviderRoute, Proxy, TlsMode, Workload, spawn_named,
+    PoolConfig, PrimaryHooks, Provider, ProviderRoute, Proxy, TlsMode, spawn_named,
 };
 use infinidysk_queue::Queue;
 use infinidysk_queue::import::{self, Output, Verifier};
@@ -1235,16 +1235,7 @@ async fn build_cache(tuning: &Tuning, client: &Client, restoring: bool) -> Arc<C
     cache
         .configure_for_start(&cache_config(tuning), restoring)
         .await;
-    {
-        // Imports read a release's first segments; playback usually starts there. A
-        // stream's abandoned read-ahead arrives anyway, and seeks often come back to it.
-        let cache = Arc::clone(&cache);
-        client.set_sink(Box::new(move |id, workload, body, drained| {
-            if workload == Workload::Queue || (drained && workload == Workload::Stream) {
-                cache.insert(id, body);
-            }
-        }));
-    }
+    cache.attach(client);
     cache
 }
 

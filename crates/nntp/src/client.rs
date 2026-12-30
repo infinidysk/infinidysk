@@ -33,6 +33,10 @@ pub use diagnostic::{
 /// caller had already left (the reply was drained to keep the connection in sync).
 pub type BodySink = Box<dyn Fn(&str, Workload, &Body, bool) + Send + Sync>;
 
+/// Check a cached range against the SHA-256 of the bytes that passed PAR2.
+pub type CacheCheck =
+    Box<dyn for<'a> Fn(&'a str, Expect, [u8; 32]) -> ArticleFuture<'a, ()> + Send + Sync>;
+
 /// None skips the lookup without allocating a future when no repairs can exist.
 pub type RepairLookup =
     Box<dyn for<'a> Fn(RepairKey<'a>) -> Option<ArticleFuture<'a, Option<Body>>> + Send + Sync>;
@@ -89,6 +93,7 @@ pub struct Client {
     known: Mutex<Vec<Known>>,
     missing: Missing,
     sink: Arc<OnceLock<BodySink>>,
+    cache_check: OnceLock<CacheCheck>,
     repairs: OnceLock<RepairLookup>,
     /// Rare (a miss followed by a hit), so a lock is fine.
     rescues: Mutex<HashMap<(u16, u16, trace::Outcome), u64>>,
@@ -325,6 +330,7 @@ impl Client {
             known: Mutex::default(),
             missing: Missing::default(),
             sink: Arc::default(),
+            cache_check: OnceLock::new(),
             repairs: OnceLock::new(),
             rescues: Mutex::default(),
             gate: Arc::default(),
@@ -478,6 +484,23 @@ impl Client {
     /// Sets the [`BodySink`]; only the first call takes effect.
     pub fn set_sink(&self, sink: BodySink) {
         let _ = self.sink.set(sink);
+    }
+
+    pub fn set_cache_check(&self, check: CacheCheck) {
+        let _ = self.cache_check.set(check);
+    }
+
+    /// Finish checking earlier cache writes before publishing a repaired file.
+    pub async fn check_cached(
+        &self,
+        id: &str,
+        range: Expect,
+        digest: [u8; 32],
+    ) -> Result<(), Error> {
+        if let Some(check) = self.cache_check.get() {
+            check(id, range, digest).await?;
+        }
+        Ok(())
     }
 
     /// Install the verified, committed repair source once, below every delivery method.

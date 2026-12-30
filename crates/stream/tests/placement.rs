@@ -739,6 +739,69 @@ async fn disk_cache(dir: &std::path::Path) -> Arc<Cache> {
 }
 
 #[tokio::test]
+async fn a_file_proof_invalidates_only_disproved_ranges_in_pending_disk_writes() {
+    use infinidysk_stream::{PinArticle, PinMode};
+    use sha2::{Digest as _, Sha256};
+
+    let dir = std::env::temp_dir().join(format!("proof-{}", infinidysk_core::ItemId::new()));
+    let cache = disk_cache(&dir).await;
+    let offline = client(&[]);
+    cache.attach(&offline);
+    let verified = Sha256::digest([3; SIZE]).into();
+    let range = Expect::exact(2000, 1000);
+    for (i, offset, byte, remaining) in [(0, 2000, 4, 0), (1, 2000, 3, 1), (2, 1000, 4, 2)] {
+        cache.insert(&id(i), &kept(offset, Bytes::from(vec![byte; SIZE])));
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            offline.check_cached(&id(i), range, verified),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(cache.stats().disk.unwrap().items, remaining);
+    }
+    // A disproved pin must still reserve space for the verified copy.
+    let article = PinArticle {
+        id: id(0).into(),
+        expect: range,
+    };
+    let pin = cache
+        .reserve_pin(std::slice::from_ref(&article), PinMode::New)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        cache
+            .fill_pin(&client(&[&copy(4, 4).await]), &article)
+            .await
+            .unwrap();
+        assert!(pin.intact());
+        let before = cache.damage_epoch();
+        offline
+            .check_cached(&article.id, range, verified)
+            .await
+            .unwrap();
+        assert!(!pin.intact());
+        assert!(cache.damage_epoch() > before);
+        cache
+            .fill_pin(&client(&[&copy(3, 3).await]), &article)
+            .await
+            .unwrap();
+        assert!(pin.intact());
+    })
+    .await
+    .unwrap();
+    drop((pin, cache, offline));
+    let reopened = disk_cache(&dir).await;
+    assert_eq!(reopened.stats().disk.unwrap().items, 3);
+    assert_eq!(
+        read_cached(&client(&[]), &numbered(3, true), &reopened).await,
+        [3; SIZE]
+    );
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn a_numbered_pin_rechecks_a_shared_copy_and_preserves_the_winner_offline() {
     use infinidysk_stream::{PinArticle, PinMode};
     let dir = std::env::temp_dir().join(format!("numbered-{}", infinidysk_core::ItemId::new()));

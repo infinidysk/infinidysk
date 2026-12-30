@@ -112,10 +112,14 @@ pub(super) async fn header(
     listing: &Listing,
     headers: &Headers,
     length: Option<u32>,
+    bound: bool,
 ) -> Result<(Option<First>, bool), Error> {
     let id = &listing.ids[0];
     let start = length.map_or_else(|| Expect::at(0), |len| Expect::exact(0, len));
-    let expect = start.with_number(listing.numbers[0]);
+    // A committed repair already identifies this source. Discover its header
+    // in the same provider order as the proof, without warming a numbered backup.
+    let number = |i: usize| if bound { None } else { listing.numbers[i] };
+    let expect = start.with_number(number(0));
     match request(job, id, Some(expect), false).await? {
         Reply::Found(body, searched) => Ok((
             Some(First::keep(job, listing, 0, body, searched, headers)),
@@ -132,7 +136,7 @@ pub(super) async fn header(
             // Classify the copy chosen for the actual header entry. Placement
             // still comes first. A later surplus removal clears stored numbers.
             // ponytail: cover one leading repost. Extend only with a bounded search budget.
-            let expect = Some(Expect::at(0).with_number(listing.numbers[1]));
+            let expect = Some(Expect::at(0).with_number(number(1)));
             let (body, searched) = read(job, next, expect, false).await?;
             let first = body.map(|body| First::keep(job, listing, 1, body, searched, headers));
             Ok((first, true))
