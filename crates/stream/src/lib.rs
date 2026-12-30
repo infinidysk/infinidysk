@@ -2676,15 +2676,20 @@ async fn request(
                 // A copy within the original bounds can win immediately after
                 // an as-posted retry starts. Keep it even if the retry has
                 // streamed bytes and must finish before we can use the backup.
-                let wait =
+                let mut wait =
                     active.expect == expect && expect.is_some_and(|e| e.conflicts(body.part));
+                // A relaxed hedge must still fit the original range to
+                // displace an early reply that already met those bounds.
+                if let Some(backup) = &active.fallback {
+                    bounds = backup.expect;
+                    wait |= bounds.is_some_and(|e| !e.admits_body(&body));
+                }
                 if wait && let Some(backup) = &active.fallback {
                     body = backup.copy.0.clone();
-                    bounds = backup.expect;
                 } else {
                     active.fallback = Some(Box::new(early::Backup {
                         copy: (body.clone(), None),
-                        expect,
+                        expect: bounds,
                         published: !wait,
                     }));
                 }
@@ -2703,7 +2708,7 @@ async fn request(
                 true
             };
             if publish && let Some(cache) = cache {
-                cache.keep_hedge(id, &body, bounds, disk::Replacement::Upgrade);
+                cache.keep_hedge(id, &body, bounds);
             }
             Ok((body.data, true, None))
         }

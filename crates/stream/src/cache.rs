@@ -742,16 +742,16 @@ impl Cache {
         Ok((hit.entry.data, hit.tier.is_none(), hit.exhausted_part))
     }
 
-    pub(super) fn keep_hedge(
-        &self,
-        message_id: &str,
-        body: &Body,
-        expect: Option<Expect>,
-        replacement: Replacement,
-    ) {
+    /// A hedge can finish after the primary, even before the reader polls either.
+    pub(super) fn keep_hedge(&self, message_id: &str, body: &Body, expect: Option<Expect>) {
         self.misses.fetch_add(1, Ordering::Relaxed);
         let checked = expect.filter(|e| e.offset.is_some());
-        self.keep(message_id, &Entry::new(body), checked, Some(replacement));
+        self.keep(
+            message_id,
+            &Entry::new(body),
+            checked,
+            Some(Replacement::Backup),
+        );
     }
 
     /// Select the winner before publishing it to either cache tier.

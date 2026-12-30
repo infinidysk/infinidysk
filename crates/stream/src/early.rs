@@ -12,7 +12,6 @@ use infinidysk_nntp::{Body, Demand, Expect, RepairKey};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::disk::Replacement;
 use super::{Fetched, HEDGE_RECHECK, Held, SegmentReader, segment_id};
 
 const SILENCE: Duration = Duration::from_millis(1500);
@@ -456,7 +455,6 @@ impl SegmentReader {
                 &self.layout.segments[index].message_id,
                 &body,
                 backup.expect,
-                Replacement::Backup,
             );
         }
         Some((body.data, held))
@@ -535,12 +533,7 @@ impl SegmentReader {
                     backup.copy
                 };
                 if let Some(cache) = &self.cache {
-                    cache.keep_hedge(
-                        &self.layout.segments[target].message_id,
-                        &body,
-                        expect,
-                        Replacement::Upgrade,
-                    );
+                    cache.keep_hedge(&self.layout.segments[target].message_id, &body, expect);
                 }
                 primary.task.abort();
                 primary.failed = None;
