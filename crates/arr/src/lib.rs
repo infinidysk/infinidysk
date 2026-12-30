@@ -44,6 +44,7 @@ pub enum Profile {
     Chaptarr,
     Whisparr,
     Sportarr,
+    HolyArrs,
 }
 
 impl Profile {
@@ -52,7 +53,7 @@ impl Profile {
         match self {
             Self::Lidarr | Self::Chaptarr => "api/v1",
             Self::Sportarr => "api",
-            Self::Sonarr | Self::Radarr | Self::Whisparr => "api/v3",
+            Self::Sonarr | Self::Radarr | Self::Whisparr | Self::HolyArrs => "api/v3",
         }
     }
 
@@ -65,6 +66,7 @@ impl Profile {
             Self::Chaptarr => "Chaptarr",
             Self::Whisparr => "Whisparr",
             Self::Sportarr => "Sportarr",
+            Self::HolyArrs => "HolyArrs",
         }
     }
 
@@ -74,7 +76,9 @@ impl Profile {
         match self {
             Self::Lidarr => &[Kind::Audio],
             Self::Chaptarr => &[Kind::Book, Kind::Audio],
-            Self::Sonarr | Self::Radarr | Self::Whisparr | Self::Sportarr => &[Kind::Video],
+            Self::Sonarr | Self::Radarr | Self::Whisparr | Self::Sportarr | Self::HolyArrs => {
+                &[Kind::Video]
+            }
         }
     }
 
@@ -82,7 +86,7 @@ impl Profile {
     /// missing entry in this profile's inventory establishes ownership or removal.
     #[must_use]
     pub const fn link_only(self) -> bool {
-        matches!(self, Self::Sportarr)
+        matches!(self, Self::Sportarr | Self::HolyArrs)
     }
 
     /// Health repair can ask it for a replacement.
@@ -109,6 +113,10 @@ pub enum Error {
     },
     #[error("unexpected response: {0}")]
     Unexpected(&'static str),
+    #[error(
+        "HolyArrs compatibility API detected. Switch this entry to HolyArrs to resume imports."
+    )]
+    Emulated,
     #[error("it answers as {found}, not {expected}")]
     WrongApp {
         expected: &'static str,
@@ -135,6 +143,7 @@ impl Error {
             }
             Self::Rejected { status, .. } => status.is_server_error(),
             Self::Unexpected(_)
+            | Self::Emulated
             | Self::WrongApp { .. }
             | Self::Unsupported(_)
             | Self::Searching => false,
@@ -194,6 +203,56 @@ struct SystemStatus {
     app_name: Option<String>,
     version: Option<String>,
     sportarr_version: Option<String>,
+    instance_name: Option<String>,
+    package_author: Option<String>,
+}
+
+/// The compatibility API uses a separate key and URL for each side.
+pub fn holy_side(url: &str) -> Result<Profile, Error> {
+    let invalid = Error::Unexpected("use a HolyArrs URL ending in /sonarr or /radarr");
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return Err(invalid);
+    };
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host().is_none()
+        || url
+            .split_once("://")
+            .is_none_or(|(_, authority)| authority.starts_with('/'))
+        || parsed.path().trim_end_matches('/').contains("//")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || url.contains(['?', '#', '\\', '%', '@'])
+        || url.chars().any(char::is_whitespace)
+        || url.split('/').any(|s| matches!(s, "." | ".."))
+    {
+        return Err(invalid);
+    }
+    match parsed.path().trim_end_matches('/').rsplit('/').next() {
+        Some("sonarr") => Ok(Profile::Sonarr),
+        Some("radarr") => Ok(Profile::Radarr),
+        _ => Err(invalid),
+    }
+}
+
+/// The API key is a custom header, so the default redirect policy cannot protect it.
+#[must_use]
+pub fn redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let next = attempt.url();
+        let allowed = attempt.previous().last().is_some_and(|from| {
+            from.origin() == next.origin()
+                || (from.scheme() == "http"
+                    && next.scheme() == "https"
+                    && from.host() == next.host()
+                    && from.port().is_none()
+                    && next.port().is_none())
+        });
+        if allowed && attempt.previous().len() < 10 {
+            attempt.follow()
+        } else {
+            attempt.error("refused Arr redirect")
+        }
+    })
 }
 
 /// Checks the instance answers as its profile and returns its version.
@@ -208,7 +267,22 @@ pub async fn version(http: &reqwest::Client, arr: &Arr) -> Result<String, Error>
     } else {
         status.app_name.as_deref().unwrap_or("an unknown app")
     };
-    let expected = arr.profile.app_name();
+    let holy = status.instance_name.as_deref() == Some("HolyArrs")
+        && status.package_author.as_deref() == Some("HolyArrs");
+    let expected = if arr.profile == Profile::HolyArrs {
+        if !holy {
+            return Err(Error::WrongApp {
+                expected: "HolyArrs",
+                found: found.to_owned(),
+            });
+        }
+        holy_side(&arr.url)?.app_name()
+    } else {
+        if holy && found.eq_ignore_ascii_case(arr.profile.app_name()) {
+            return Err(Error::Emulated);
+        }
+        arr.profile.app_name()
+    };
     if !found.eq_ignore_ascii_case(expected) {
         return Err(Error::WrongApp {
             expected,
@@ -233,7 +307,43 @@ fn whisparr_has_movies(version: &str) -> bool {
 /// The SABnzbd download clients the instance holds.
 pub async fn sab_clients(http: &reqwest::Client, arr: &Arr) -> Result<Vec<SabClient>, Error> {
     let s = Session::open(http, arr).await?;
-    let clients: Vec<Value> = fetch(s.call(Method::GET, "downloadclient")).await?;
+    let clients: Vec<Value> = inventory::listing(s.call(Method::GET, "downloadclient")).await?;
+    if arr.profile == Profile::HolyArrs {
+        let side = holy_side(&arr.url)?;
+        let field = if side == Profile::Sonarr {
+            "tvCategory"
+        } else {
+            "movieCategory"
+        };
+        let mut result = Vec::new();
+        for client in &clients {
+            let implementation = client["implementation"]
+                .as_str()
+                .ok_or(Error::Unexpected("missing download client type"))?;
+            if !implementation.eq_ignore_ascii_case("sabnzbd") {
+                continue;
+            }
+            let mut sab =
+                sab_client(client, arr.profile).ok_or(Error::Unexpected("invalid SAB client"))?;
+            let value = client["fields"]
+                .as_array()
+                .and_then(|fields| fields.iter().find(|f| f["name"] == field))
+                .and_then(|f| f["value"].as_str())
+                .ok_or(Error::Unexpected("missing HolyArrs category"))?;
+            if !client["enable"].is_boolean() || sab.host.is_empty() || sab.port == 0 {
+                return Err(Error::Unexpected("incomplete HolyArrs SAB client"));
+            }
+            sab.categories.clear();
+            sab.uncategorized = value.is_empty();
+            if !value.is_empty() {
+                sab.categories.push((value.to_owned(), arr.profile.media()));
+            }
+            // Always prove the saved key through a callback.
+            sab.api_key = None;
+            result.push(sab);
+        }
+        return Ok(result);
+    }
     Ok(clients
         .iter()
         .filter_map(|c| sab_client(c, arr.profile))
@@ -342,7 +452,11 @@ pub async fn writes_audio_tags(http: &reqwest::Client, arr: &Arr) -> Result<bool
 /// whether those calls arrived is the evidence.
 pub async fn probe(http: &reqwest::Client, arr: &Arr, id: i64, marker: &str) -> Result<(), Error> {
     let s = Session::open(http, arr).await?;
-    let mut client: Value = fetch(s.call(Method::GET, &format!("downloadclient/{id}"))).await?;
+    let mut client: Value =
+        inventory::listing(s.call(Method::GET, &format!("downloadclient/{id}"))).await?;
+    if arr.profile == Profile::HolyArrs && client["id"].as_i64() != Some(id) {
+        return Err(Error::Unexpected("download client id changed"));
+    }
     let base = client["fields"]
         .as_array_mut()
         .and_then(|fields| fields.iter_mut().find(|f| f["name"] == "urlBase"))
@@ -365,7 +479,7 @@ pub async fn probe(http: &reqwest::Client, arr: &Arr, id: i64, marker: &str) -> 
 /// Asks the Arr to check its download clients now rather than at its next poll. Sportarr
 /// has no such command and polls on its own.
 pub async fn refresh_downloads(http: &reqwest::Client, arr: &Arr) -> Result<(), Error> {
-    if arr.profile == Profile::Sportarr {
+    if arr.profile.link_only() {
         return Ok(());
     }
     let s = Session::open(http, arr).await?;

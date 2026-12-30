@@ -12,7 +12,7 @@ use crate::{Arr, Error, Profile, Session, fetch, version};
 const BATCH: usize = 100;
 
 /// A file in an Arr's library.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct LibraryFile {
     pub id: i64,
     pub path: String,
@@ -26,7 +26,7 @@ pub async fn files(http: &reqwest::Client, arr: &Arr) -> Result<Option<Vec<Libra
         Profile::Radarr => true,
         Profile::Whisparr => crate::whisparr_has_movies(&version),
         Profile::Sonarr | Profile::Lidarr | Profile::Chaptarr => false,
-        Profile::Sportarr => return Ok(None),
+        Profile::Sportarr | Profile::HolyArrs => return Ok(None),
     };
     let s = Session::open(http, arr).await?;
     let mut files = Vec::new();
@@ -82,18 +82,18 @@ fn parse(list: &[Value]) -> Result<Vec<LibraryFile>, Error> {
 const MAX_PAGE_BYTES: usize = 32_000_000;
 const MAX_PAGES: usize = 10_000;
 
-async fn listing<T: serde::de::DeserializeOwned>(
+pub(crate) async fn listing<T: serde::de::DeserializeOwned>(
     request: reqwest::RequestBuilder,
 ) -> Result<T, Error> {
     let mut response = crate::accepted(request).await?;
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         if chunk.len() > MAX_PAGE_BYTES - bytes.len() {
-            return Err(Error::Unexpected("Sportarr listing too large"));
+            return Err(Error::Unexpected("Arr listing too large"));
         }
         bytes.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&bytes).map_err(|_| Error::Unexpected("invalid Sportarr listing"))
+    serde_json::from_slice(&bytes).map_err(|_| Error::Unexpected("invalid Arr listing"))
 }
 
 #[derive(Deserialize)]
@@ -131,6 +131,9 @@ pub async fn link_candidates(http: &reqwest::Client, arr: &Arr) -> Result<Vec<Li
     }
     version(http, arr).await?;
     let session = Session::open(http, arr).await?;
+    if arr.profile == Profile::HolyArrs {
+        return holy_files(&session).await;
+    }
     let leagues: Vec<League> = listing(session.library_list("leagues")).await?;
     let mut files = Vec::new();
     let mut remaining = MAX_PAGES;
@@ -176,4 +179,74 @@ pub async fn link_candidates(http: &reqwest::Client, arr: &Arr) -> Result<Vec<Li
         }
     }
     Ok(files)
+}
+
+fn holy_endpoints(arr: &Arr) -> Result<(&'static str, &'static str, &'static str, usize), Error> {
+    if crate::holy_side(&arr.url)? == Profile::Radarr {
+        Ok(("movie", "movieId", "moviefile", BATCH))
+    } else {
+        Ok(("series", "seriesId", "episodefile", 1))
+    }
+}
+
+async fn holy_files(s: &Session<'_>) -> Result<Vec<LibraryFile>, Error> {
+    use std::collections::HashMap;
+    #[derive(Deserialize)]
+    struct Parent {
+        id: i64,
+    }
+    let (parents, key, endpoint, batch) = holy_endpoints(s.arr)?;
+    let parents: Vec<Parent> = listing(s.library_list(parents)).await?;
+    if parents.len().div_ceil(batch) > MAX_PAGES {
+        return Err(Error::Unexpected("too many HolyArrs requests"));
+    }
+    let mut paths = HashMap::new();
+    let mut files = Vec::new();
+    let mut remaining = 128_000_000_usize;
+    for group in parents.chunks(batch) {
+        let query: Vec<_> = group.iter().map(|p| (key, p.id)).collect();
+        let page: Vec<LibraryFile> = listing(s.library_list(endpoint).query(&query)).await?;
+        for file in page {
+            if file.id <= 0 || !valid_path(&file.path) {
+                return Err(Error::Unexpected("invalid HolyArrs library file"));
+            }
+            if let Some(previous) = paths.get(&file.id) {
+                if previous != &file.path {
+                    return Err(Error::Unexpected("conflicting HolyArrs file paths"));
+                }
+                continue;
+            }
+            remaining = remaining
+                .checked_sub(file.path.len() + 128)
+                .ok_or(Error::Unexpected("HolyArrs inventory too large"))?;
+            paths.insert(file.id, file.path.clone());
+            files.push(file);
+        }
+    }
+    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    if files.windows(2).any(|w| w[0].path == w[1].path) {
+        return Err(Error::Unexpected("conflicting HolyArrs file IDs"));
+    }
+    Ok(files)
+}
+
+pub(crate) fn valid_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.contains('\0')
+        && path[1..].split('/').all(|p| !matches!(p, "" | "." | ".."))
+}
+
+/// Confirm the current file before changing a `HolyArrs` claim. A missing file
+/// only invalidates this candidate. It never authorizes removal.
+pub async fn holy_current(
+    http: &reqwest::Client,
+    arr: &Arr,
+    id: i64,
+    path: &str,
+) -> Result<bool, Error> {
+    let (_, _, endpoint, _) = holy_endpoints(arr)?;
+    let session = Session::open(http, arr).await?;
+    let current: LibraryFile =
+        listing(session.call(Method::GET, &format!("{endpoint}/{id}"))).await?;
+    Ok(current.id == id && current.path == path)
 }
