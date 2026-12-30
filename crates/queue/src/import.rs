@@ -964,7 +964,7 @@ async fn plan(
         .flatten()
         .map(|source| (source.set, source.file))
         .collect();
-    let par2 = read_par2(job, nzb, &firsts, &needed).await?;
+    let par2 = read_par2(job, nzb, &listings, &firsts, &needed).await?;
     for first in firsts.iter_mut().flatten() {
         first.par2 = None;
     }

@@ -6026,6 +6026,47 @@ fn par2_header_blob(set: [u8; 16], kind: &[u8; 16], claimed_len: u64, total_len:
 }
 
 #[tokio::test]
+async fn a_par2_index_continues_where_the_selected_header_ends() {
+    let indexed = set_fixture_a_bin();
+    let index = fixture("par2/tests/fixtures/set.par2");
+    // The two splits cut through the file description and slice hashes respectively.
+    for boundary in [180, 600] {
+        let source = post("a", "0123abcdef", &indexed, 20_000);
+        let parts = |at: usize, [a, b]: [usize; 2]| {
+            [
+                placed("left@test", a, 2, index.len(), 0, &index[..at]),
+                placed("right@test", b, 2, index.len(), at, &index[at..]),
+            ]
+        };
+        let primary = parts(boundary, [2, 1]);
+        let backup = parts(boundary + 20, [1, 2]);
+        let xml = nzb_segments(
+            [("0123abcdef", source.as_slice()), ("set.par2", &backup[..])]
+                .into_iter()
+                .map(|(name, parts)| (name, parts.iter().map(|a| (a, a.wire.len())))),
+        );
+        let first = LoopbackServer::start(source.into_iter().chain(primary))
+            .await
+            .unwrap();
+        let second = LoopbackServer::start(backup).await.unwrap();
+        let queue = queue_on(&[&first, &second]).await;
+        let history = run(&queue, queue.db(), &xml).await;
+        assert_eq!(
+            history.status,
+            JobStatus::Completed,
+            "{:?}",
+            history.fail_message
+        );
+        let Some(FileMeta::Nzb(file)) = meta(queue.db(), "/content/tv/job/a.bin").await else {
+            panic!("the index should restore the protected filename");
+        };
+        let proof = file.proof.expect("the complete index gives a proof");
+        assert_eq!(proof.slice_size, 4096);
+        assert_eq!(proof.slice_md5.len(), indexed.len().div_ceil(4096));
+    }
+}
+
+#[tokio::test]
 async fn a_displaced_par2_header_keeps_earlier_entries_in_decoded_order() {
     let indexed = set_fixture_a_bin();
     let index = fixture("par2/tests/fixtures/set.par2");

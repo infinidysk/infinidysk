@@ -97,7 +97,7 @@ where
         .collect()
 }
 
-enum Reply {
+pub(super) enum Reply {
     Found(Body, Option<Expect>),
     Misplaced(Option<Expect>),
     Missing(Option<Expect>),
@@ -172,7 +172,12 @@ pub(super) async fn read(
     })
 }
 
-async fn request(job: &Job, id: &str, expect: Option<Expect>, scan: bool) -> Result<Reply, Error> {
+pub(super) async fn request(
+    job: &Job,
+    id: &str,
+    expect: Option<Expect>,
+    scan: bool,
+) -> Result<Reply, Error> {
     use infinidysk_nntp::Error as E;
     let (_slot, probe) = job.slot().await;
     // After the slot: only the requests in flight can pass the budget.

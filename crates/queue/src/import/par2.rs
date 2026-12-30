@@ -2,14 +2,15 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use infinidysk_core::Par2Proof;
-use infinidysk_nntp::Body;
+use infinidysk_nntp::{Body, Expect};
 
-use super::articles::fetch;
+use super::articles::{Reply, request};
 use super::{
-    Error, First, HEAD, Job, PAR2_MAGIC, PAR2_MAX_ARTICLES, PAR2_MAX_BYTES, PAR2_TOTAL_ARTICLES,
-    PAR2_TOTAL_BYTES,
+    Error, First, HEAD, Job, Listing, PAR2_MAGIC, PAR2_MAX_ARTICLES, PAR2_MAX_BYTES,
+    PAR2_TOTAL_ARTICLES, PAR2_TOTAL_BYTES,
 };
 use crate::names::{self, Kind};
 use crate::nzb::Nzb;
@@ -35,6 +36,7 @@ pub(super) struct Par2 {
 pub(super) async fn read_par2(
     job: &Job,
     nzb: &Nzb,
+    listings: &[Arc<Listing>],
     firsts: &[Option<First>],
     repaired: &HashSet<(infinidysk_par2::Id, infinidysk_par2::Id)>,
 ) -> Result<Par2, Error> {
@@ -84,11 +86,11 @@ pub(super) async fn read_par2(
         // only from contiguous bytes the index reader already needs.
         let mut prefix = Cow::Borrowed(data.as_ref());
         let mut segments_read = 1usize;
-        let posting = &nzb.files[i].segments;
+        let listing = &listings[i];
+        let posting = &listing.ids;
         // Header discovery has already tried every entry through `start`.
-        let mut remaining = posting[..start]
-            .iter()
-            .chain(&posting[start + 1..])
+        let mut remaining = (0..start)
+            .chain(start + 1..posting.len())
             .take(PAR2_MAX_ARTICLES.saturating_sub(start + 1));
         let mut pending: HashMap<u64, Body> = HashMap::new();
         let mut admitted = data.len();
@@ -116,21 +118,30 @@ pub(super) async fn read_par2(
                 if articles >= PAR2_TOTAL_ARTICLES || admitted >= limit {
                     break;
                 }
-                let Some(segment) = remaining.next() else {
+                let Some(index) = remaining.next() else {
                     break;
                 };
                 articles += 1;
-                let Some(body) = fetch(job, &segment.id, None).await? else {
-                    if start != 0 {
-                        continue;
+                // Providers can split the same index at different offsets.
+                // A displaced header still needs out-of-order reads below.
+                let expect =
+                    (start == 0).then(|| Expect::at(at).with_number(listing.numbers[index]));
+                let body = match request(job, &posting[index], expect, false).await? {
+                    Reply::Found(body, _) => body,
+                    Reply::Misplaced(_) => {
+                        // A source file can start with PAR2 magic. This read
+                        // rules out inferring its layout from just the ends.
+                        nonuniform.insert(i);
+                        break;
                     }
-                    break;
+                    Reply::Missing(_) if start != 0 => continue,
+                    Reply::Missing(_) => break,
                 };
                 if body.data.len() > limit - admitted {
                     break;
                 }
                 admitted += body.data.len();
-                if start != 0 && body.offset != at {
+                if body.offset != at {
                     // Prefer the posting's width when two copies are
                     // waiting at the same offset. Keep the first on ties.
                     if body.offset > at
