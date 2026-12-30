@@ -4,8 +4,9 @@
 
 use std::fs::OpenOptions;
 use std::io;
+use std::mem::DropGuard;
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -93,17 +94,6 @@ struct Table {
     columns: Vec<(String, String)>,
 }
 
-/// Removes a partial `.tmp` file if the copy returns an error or is cancelled.
-struct CleanTmp(Option<PathBuf>);
-
-impl Drop for CleanTmp {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
 /// Copies `options.tables` from an open PostgreSQL connection (already inside a
 /// `REPEATABLE READ, READ ONLY` transaction) into `dest` via atomic rename from `tmp`.
 pub(crate) async fn copy_tables_to_sqlite(
@@ -146,7 +136,10 @@ pub(crate) async fn copy_tables_to_sqlite(
         .mode(0o600)
         .open(tmp)
         .map_err(CopyError::Stage)?;
-    let mut cleanup = CleanTmp(Some(tmp.to_owned()));
+    // Remove our partial copy on error or cancellation.
+    let cleanup = DropGuard::new(tmp, |path| {
+        let _ = std::fs::remove_file(path);
+    });
 
     let mut copy = SqliteConnectOptions::new()
         .filename(tmp)
@@ -218,7 +211,7 @@ pub(crate) async fn copy_tables_to_sqlite(
     sqlx::raw_sql("COMMIT").execute(&mut copy).await?;
     copy.close().await?;
     std::fs::rename(tmp, dest).map_err(CopyError::Stage)?;
-    cleanup.0 = None;
+    DropGuard::dismiss(cleanup);
     progress(Progress::at(Stage::Copying, done, total.max(done)));
     tracing::info!(rows = done, "{}", options.log_label);
     Ok(done)
