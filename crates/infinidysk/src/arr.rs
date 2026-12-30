@@ -1065,7 +1065,7 @@ fn merge_warnings(previous: &[String], found: [(&'static str, Option<bool>); 2])
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1116,7 +1116,7 @@ mod tests {
         }
     }
 
-    pub(super) async fn enable_sonarr(discovery: &Discovery, arr: &Arr) {
+    pub(crate) async fn enable_sonarr(discovery: &Discovery, arr: &Arr) {
         let mut store = discovery.config.write().await;
         let mut settings = store.settings().clone();
         settings.arr_instances.push(crate::config::ArrInstance {

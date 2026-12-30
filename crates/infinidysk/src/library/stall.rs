@@ -2324,15 +2324,22 @@ async fn a_replacement_source_during_target_sync_is_kept() {
     );
 }
 
-/// An Arr that refuses every request, so a remap stays pending for a known reason
-/// and no request waits for the client timeout.
-async fn refusing_arr() -> String {
+/// Sonarr was identified before the outage. Conversion can start, but
+/// rescans fail immediately so the remap stays pending.
+async fn refusing_sonarr(f: &Fixture, id: uuid::Uuid) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let app =
         axum::Router::new().fallback(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE });
     tokio::spawn(async move { axum::serve(listener, app).await });
-    url
+    let arr = infinidysk_arr::Arr {
+        id,
+        name: "sonarr".to_owned(),
+        profile: infinidysk_arr::Profile::Sonarr,
+        url,
+        api_key: "placeholder-sonarr".to_owned(),
+    };
+    crate::arr::tests::enable_sonarr(&f.library.parts.discovery, &arr).await;
 }
 
 /// A failed reverse conversion keeps the earlier pending remap until the reverse move
@@ -2385,14 +2392,6 @@ async fn a_failed_reverse_move_preserves_the_earlier_pending_remap() {
     f.db.put_conversion(&row).await.unwrap();
     let mut settings = f.library.settings().await;
     settings.imports.strategy = super::ImportStrategy::Strm;
-    settings.arr_instances.push(crate::config::ArrInstance {
-        id: instance,
-        name: "sonarr".to_owned(),
-        profile: crate::config::ArrProfile::Sonarr,
-        url: refusing_arr().await,
-        api_key: crate::config::Secret(uuid::Uuid::now_v7().to_string()),
-        enabled: true,
-    });
     f.library
         .parts
         .config
@@ -2401,6 +2400,7 @@ async fn a_failed_reverse_move_preserves_the_earlier_pending_remap() {
         .save(settings)
         .await
         .unwrap();
+    refusing_sonarr(&f, instance).await;
     f.library.start(Run::default()).await;
     let cancel = tokio_util::sync::CancellationToken::new();
     FAILS.lock().unwrap().push((source.clone(), Fail::Sync));
@@ -2554,23 +2554,7 @@ async fn reusing_a_source_path_does_not_overwrite_a_pending_remap() {
         .await
         .unwrap();
     f.db.put_conversion(&row).await.unwrap();
-    let mut settings = f.library.settings().await;
-    settings.arr_instances.push(crate::config::ArrInstance {
-        id: instance,
-        name: "sonarr".to_owned(),
-        profile: crate::config::ArrProfile::Sonarr,
-        url: refusing_arr().await,
-        api_key: crate::config::Secret(uuid::Uuid::now_v7().to_string()),
-        enabled: true,
-    });
-    f.library
-        .parts
-        .config
-        .write()
-        .await
-        .save(settings)
-        .await
-        .unwrap();
+    refusing_sonarr(&f, instance).await;
     f.library.start(Run::default()).await;
     let cancel = tokio_util::sync::CancellationToken::new();
     let _ = f.library.convert(&cancel).await;

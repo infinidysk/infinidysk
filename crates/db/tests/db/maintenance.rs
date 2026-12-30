@@ -393,22 +393,22 @@ pub(super) async fn unlinked(db: &Db) {
     let id = loose_file.id;
     db.record_owner(instance, id, Some(7), "/data/a.mkv", None)
         .await
-        .unwrap();
-    let snapshot = db.item_claims(id).await.unwrap();
-    assert!(!db.delete_unlinked(id, before, 300).await.unwrap());
+        .expect("record owner");
+    let snapshot = db.item_claims(id).await.expect("read claims");
+    assert!(!db.delete_unlinked(id, before, 300).await.expect("delete"));
     db.record_owner(instance, id, Some(7), "/data/b.mkv", None)
         .await
-        .unwrap();
+        .expect("move owner");
     assert!(
         !db.delete_unlinked_exact(id, before, 300, &snapshot)
             .await
-            .unwrap()
+            .expect("delete with stale claims")
     );
-    let current = db.library_claims().await.unwrap();
+    let current = db.library_claims().await.expect("read library claims");
     assert!(
         db.delete_unlinked_exact(id, before, 300, &current[&id])
             .await
-            .unwrap()
+            .expect("delete with current claims")
     );
     assert!(
         !db.delete_unlinked(loose_file.id, before, 300)

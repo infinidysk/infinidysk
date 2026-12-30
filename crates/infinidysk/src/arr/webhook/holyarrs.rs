@@ -109,6 +109,7 @@ async fn compatibility_sides_require_live_links_and_keep_hidden_files() {
     edit.url.clone_from(&arrs[1].url);
     assert!(discovery.check_edit(&edit, &legacy).is_err());
     assert!(discovery.discover(&arrs).await);
+    let no_failures: [Uuid; 0] = [];
     for arr in arrs {
         let (item, job) = download(&db, &category, &arr.name).await;
         let path = lib.join(format!("{}.mkv", arr.name));
@@ -120,7 +121,7 @@ async fn compatibility_sides_require_live_links_and_keep_hidden_files() {
                 .await
                 .is_ok()
         );
-        assert!(db.owners(arr.id).await.unwrap().is_empty());
+        assert_eq!(db.owners(arr.id).await.unwrap(), []);
         let scan = || discovery.reconcile(vec![arr.clone()]);
         symlink(format!("/mnt/test/{}", item.id.ids_path()), &path).unwrap();
         if arr.name == "sonarr" {
@@ -136,7 +137,7 @@ async fn compatibility_sides_require_live_links_and_keep_hidden_files() {
             );
             fs::remove_file(stale).unwrap();
         } else {
-            assert!(scan().await.is_empty());
+            assert_eq!(scan().await, no_failures);
         }
         assert_eq!(db.owner_file(arr.id, item.id).await.unwrap(), Some(7));
         db.note_unlinked(&[item.id], &[item.id], 1, 0)
@@ -144,18 +145,18 @@ async fn compatibility_sides_require_live_links_and_keep_hidden_files() {
             .unwrap();
         let confirmed = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
         *discovery.link_lock.lock().await = Arc::downgrade(&confirmed);
-        assert!(scan().await.is_empty());
+        assert_eq!(scan().await, no_failures);
         assert!(confirmed.lock().unwrap().contains(&item.id));
-        assert!(db.unlinked_records().await.unwrap().is_empty());
+        assert_eq!(db.unlinked_records().await.unwrap(), []);
         fs::remove_file(&path).unwrap();
         symlink("/mnt/test/completed-symlinks/tv/a.mkv", &path).unwrap();
-        assert!(scan().await.is_empty());
+        assert_eq!(scan().await, no_failures);
         assert_eq!(db.owner_jobs(item.id).await.unwrap(), [(arr.id, job)]);
         // Only a fresh current link can take over a reused path.
         let (new, _) = download(&db, &category, &format!("{}2", arr.name)).await;
         fs::remove_file(&path).unwrap();
         symlink(format!("/mnt/test/{}", new.id.ids_path()), &path).unwrap();
-        assert!(scan().await.is_empty());
+        assert_eq!(scan().await, no_failures);
         assert_eq!(db.owner_file(arr.id, new.id).await.unwrap(), Some(7));
         assert!(db.item(item.id).await.unwrap().is_some());
     }
