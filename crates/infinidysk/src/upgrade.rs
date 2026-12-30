@@ -4922,7 +4922,7 @@ providers:
             .await
             .unwrap();
             let cache = work.join("cache").to_string_lossy().into_owned();
-            let err = import_altmount_with_progress(
+            let err = Box::pin(import_altmount_with_progress(
                 &db,
                 &config_dir,
                 &src,
@@ -4930,7 +4930,7 @@ providers:
                 &[],
                 &cache,
                 |_| {},
-            )
+            ))
             .await
             .unwrap_err();
             assert!(err.to_string().contains("NONE is not supported"), "{err}");
