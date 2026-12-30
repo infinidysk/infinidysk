@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
+use std::mem::DropGuard;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1770,10 +1771,8 @@ impl Metrics {
             drop(state);
             (pending, open)
         };
-        let mut clear_flushing = ClearFlushing {
-            state: &self.state,
-            armed: true,
-        };
+        // A cancelled write must stop exposing its counters to server_stats readers.
+        let clear_flushing = DropGuard::new(self, |metrics| metrics.state().flushing = None);
         let Some(store) = self.store.get() else {
             return;
         };
@@ -1791,7 +1790,7 @@ impl Metrics {
             .await;
         let mut state = self.state();
         state.flushing = None;
-        clear_flushing.armed = false;
+        DropGuard::dismiss(clear_flushing);
         match written {
             Ok(()) => {
                 state.invalidate_server_stats_cache();
@@ -2522,21 +2521,6 @@ fn merge(sums: &mut HashMap<String, u64>, key: &str, value: u64) {
     } else {
         slot.saturating_add(value)
     };
-}
-
-/// Clears `Sampled::flushing` if `Metrics::write` returns early or is dropped mid-flush.
-struct ClearFlushing<'a> {
-    state: &'a Mutex<Sampled>,
-    armed: bool,
-}
-
-impl Drop for ClearFlushing<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.flushing = None;
-        }
-    }
 }
 
 async fn sab_server_stats_with(
