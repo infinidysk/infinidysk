@@ -3238,7 +3238,7 @@
       "client_delete_hint": "Anyone with the WebDAV login or write access to the FUSE mount can permanently delete downloads in categories no Arr uses. infinidysk does not ask for confirmation. Changes take effect after a restart.",
       "client_delete_history": "Deleting a download folder removes its history entry. Deleting files inside it keeps the entry.",
       "client_delete_how": "How it works for deletions",
-      "client_delete_protection": "Files in use and downloads an Arr imported stay protected. If infinidysk cannot check which categories an Arr uses, it refuses the delete.",
+      "client_delete_limits": "You cannot delete files that clients have open for reading or downloads imported by an Arr. If infinidysk cannot check which categories an Arr uses, it refuses the delete.",
       "client_delete_scope": "You can delete download folders and their contents under <code>/content</code>. Category folders stay.",
       "connection": "Connection",
       "download_key": "Download key",

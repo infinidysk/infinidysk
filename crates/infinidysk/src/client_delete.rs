@@ -1,6 +1,6 @@
 //! Optional deletes over `WebDAV` and FUSE. Only in categories no Arr uses,
 //! and never for downloads an Arr imported.
-//! [`infinidysk_vfs::Vfs::remove`] checks the path and open readers first.
+//! [`infinidysk_vfs::Vfs::remove`] checks the path and open client sessions first.
 
 use std::sync::Arc;
 

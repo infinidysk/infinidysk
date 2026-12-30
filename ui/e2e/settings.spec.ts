@@ -18,6 +18,8 @@ test("file manager deletes need an advanced opt-in and a restart", async ({ sign
   await advanced.click();
   await expect(allow).not.toBeChecked();
   await expect(allow).toHaveAccessibleDescription(msg("settings.webdav.client_delete_hint"));
+  await page.getByRole("button", { name: msg("settings.webdav.client_delete_how") }).click();
+  await expect(page.getByText(msg("settings.webdav.client_delete_limits"))).toBeVisible();
   await allow.click();
   await save.click();
   const restart = page.getByRole("alertdialog", { name: msg("settings.restart.title") });

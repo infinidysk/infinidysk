@@ -1795,7 +1795,7 @@ export function Settings() {
                         <li>
                           <Trans i18nKey="settings.webdav.client_delete_scope" components={{ code: <code /> }} />
                         </li>
-                        <li>{t("settings.webdav.client_delete_protection")}</li>
+                        <li>{t("settings.webdav.client_delete_limits")}</li>
                         <li>{t("settings.webdav.client_delete_history")}</li>
                       </HowItWorks>
                     </div>
