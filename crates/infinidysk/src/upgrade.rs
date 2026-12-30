@@ -265,10 +265,12 @@ pub fn settings(cs: &Config, default_cache_dir: &str) -> anyhow::Result<Upgrade>
         user.clone_into(&mut s.webdav.user);
     }
     let mut webdav_hash = None;
-    if let Some(pass) = cs.var("WEBDAV_PASSWORD") {
+    if let Some(pass) = cs.var("NZBDAV_CONFIG__WEBDAV__PASS") {
         s.webdav.password = Secret(pass.to_owned());
     } else if let Some(hash) = cs.get("webdav.pass") {
         webdav_hash = Some(infinidysk_import::legacy_hash(hash, ""));
+    } else if let Some(pass) = cs.var("WEBDAV_PASSWORD") {
+        s.webdav.password = Secret(pass.to_owned());
     }
     if flag(cs, "webdav.enforce-readonly") == Some(false) {
         notes.push(
@@ -3302,6 +3304,91 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn csharp_webdav_password_follows_1x_precedence() {
+        use sqlx::ConnectOptions as _;
+        use sqlx::sqlite::SqliteConnectOptions;
+
+        const OVERLAY: &str = "NZBDAV_CONFIG__WEBDAV__PASS";
+        const FALLBACK: &str = "WEBDAV_PASSWORD";
+        const CURRENT: &str = "placeholder-current";
+        const SAVED: &str = "placeholder-saved";
+        const OLD: &str = "placeholder-old";
+        // Identity v3 hash of SAVED with HMAC-SHA512, 1000 rounds and salt 0123456789abcdef.
+        const HASH: &str = concat!(
+            "AQAAAAIAAAPoAAAAEDAxMjM0NTY3ODlhYmNkZWbOMCVk",
+            "ACVGYjfyNLNBAE9xuL6E0IeJ9OsJV3fsXd1WLQ==",
+        );
+
+        let dir = v1_dir();
+        let mut db = SqliteConnectOptions::new()
+            .filename(dir.join("db.sqlite"))
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE ConfigItems (ConfigName TEXT PRIMARY KEY, ConfigValue TEXT NOT NULL);
+             CREATE TABLE Accounts (
+                 Type INTEGER, Username TEXT, PasswordHash TEXT, RandomSalt TEXT
+             );",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+
+        let overlay = (OVERLAY, CURRENT);
+        let fallback = (FALLBACK, OLD);
+        let padded = " placeholder-current ";
+        let mixed = ("nzbdav_config__WebDav__Pass", padded);
+        let blank = (OVERLAY, "  ");
+        let mut failures = Vec::new();
+        for (case, row, env, expected) in [
+            ("overlay only", None, vars(&[overlay]), CURRENT),
+            ("row over fallback", Some(HASH), vars(&[fallback]), SAVED),
+            ("all three", Some(HASH), vars(&[overlay, fallback]), CURRENT),
+            ("mixed case", Some(HASH), vars(&[mixed]), padded),
+            ("blank overlay", Some(HASH), vars(&[blank, fallback]), SAVED),
+            ("fallback only", None, vars(&[(FALLBACK, padded)]), padded),
+            ("blank fallback", None, vars(&[(FALLBACK, " ")]), ""),
+        ] {
+            sqlx::query("DELETE FROM ConfigItems")
+                .execute(&mut db)
+                .await
+                .unwrap();
+            if let Some(hash) = row {
+                sqlx::query("INSERT INTO ConfigItems VALUES ('webdav.pass', ?)")
+                    .bind(hash)
+                    .execute(&mut db)
+                    .await
+                    .unwrap();
+            }
+            let cs = Config::read(&dir, env).await.unwrap();
+            let up = settings(&cs, crate::config::DEFAULT_CACHE_DIR).unwrap();
+            let pass = &up.settings.webdav.password.0;
+            let (correct, result) = match expected {
+                SAVED => (
+                    pass.is_empty()
+                        && up.webdav_hash.as_deref().is_some_and(|hash| {
+                            infinidysk_import::verify_legacy(hash, SAVED) == Some(true)
+                                && infinidysk_import::verify_legacy(hash, OLD) == Some(false)
+                        }),
+                    "accepted from C# at the first sign-in",
+                ),
+                "" => (pass.is_empty() && up.webdav_hash.is_none(), "new"),
+                plain => (pass == plain && up.webdav_hash.is_none(), "kept"),
+            };
+            let report = describe(&infinidysk_import::Survey::default(), &cs, &up).unwrap();
+            let line = format!("  WebDAV user admin, password {result}");
+            if !correct || !report.lines().any(|s| s == line) {
+                failures.push(case);
+            }
+        }
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(failures.is_empty(), "failed WebDAV cases {failures:?}");
     }
 
     #[tokio::test]
