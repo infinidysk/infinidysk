@@ -9,7 +9,7 @@ import { ago, bytes, duration, num, stamp } from "./format";
 import type { MessageKey } from "./i18n";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import { ConfirmButton, Failure, InfoTip, Loading, Status, type Tone } from "./ui";
+import { ConfirmButton, Failure, InfoTip, inlineLink, Loading, Status, type Tone } from "./ui";
 import {
   type Access,
   type BucketStatus,
@@ -642,11 +642,11 @@ function BucketSummary({ bucket, status }: { bucket: Schemas["BucketStorage"]; s
   );
 }
 
-/** "Turn on PAR2 repair in Settings → Health monitoring and restart first." */
+/** Reach the switch even when its section is collapsed. */
 function EnableHint({ className }: { className: string }) {
   return (
     <p className={className}>
-      <Trans i18nKey="par2.turn_on_hint" components={{ link: <Link className="underline" to="/settings/health" /> }} />
+      <Trans i18nKey="par2.enable_advanced" components={{ link: <Link className={inlineLink} to="/settings/health#health-par2" /> }} />
     </p>
   );
 }

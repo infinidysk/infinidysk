@@ -556,7 +556,7 @@ async fn shared_category_consent_follows_all_submitters_after_history_pruning() 
                 .await
                 .unwrap()
         );
-        assert_eq!(db.prune_history(2).await.unwrap(), 1);
+        assert_eq!(db.prune_history(Some(2), 2).await.unwrap(), 1);
         let roots = db.unread_roots(i64::MAX).await.unwrap();
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0].unread_consent, consent);

@@ -1,6 +1,7 @@
-import { type ComponentProps, type ReactNode, type Ref, useEffect, useId, useRef, useState } from "react";
+import { type ComponentProps, createContext, type ReactNode, type Ref, useContext, useEffect, useId, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
-import { ChevronLeft, ChevronRight, CircleAlert, Ellipsis, Info, Loader2, Plus, Trash2 } from "lucide-react";
+import { useLocation } from "react-router";
+import { ChevronLeft, ChevronRight, CircleAlert, Ellipsis, Glasses, Info, Loader2, Plus, RotateCcw, Trash2 } from "lucide-react";
 import { RadioGroup } from "radix-ui";
 import { cn } from "@/lib/utils";
 import { FieldContext } from "@/lib/field";
@@ -35,6 +36,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { HttpError, type Schemas } from "./api/client";
 import type { MessageKey } from "./i18n";
 import { StaleSettings, useSettings } from "./settings";
+
+export const inlineLink = "hover:text-foreground relative underline underline-offset-4 after:absolute after:-inset-y-1 after:inset-x-0";
 
 /** Sets the browser title, most specific part first, and restores the previous one on unmount. */
 export function useTitle(...parts: (string | undefined)[]) {
@@ -161,6 +164,8 @@ export function Field({
 }) {
   const auto = useId();
   const base = id ?? auto;
+  const advanced = useContext(AdvancedFields)[base];
+  error ??= advanced?.error;
   const describedBy = [error && `${base}-error`, hint && `${base}-hint`].filter(Boolean).join(" ") || undefined;
   const control = (
     <FieldContext value={{ "aria-describedby": describedBy, "aria-invalid": error ? true : undefined }}>{children}</FieldContext>
@@ -206,11 +211,36 @@ export function Field({
 }
 
 function FieldLabel({ id, label, aside }: { id?: string; label: ReactNode; aside?: ReactNode }) {
-  if (!aside) return <Label htmlFor={id}>{label}</Label>;
+  const { t } = useTranslation();
+  const fields = useContext(AdvancedFields);
+  const field = id ? fields[id] : undefined;
+  const reset = field?.changed && field.reset;
+  if (!aside && !field) return <Label htmlFor={id}>{label}</Label>;
   return (
-    <div className="flex items-center gap-2">
-      <Label htmlFor={id}>{label}</Label>
+    <div className={cn("flex items-center gap-2", field && "min-h-6")}>
+      <Label
+        id={reset ? `${id}-label` : undefined}
+        htmlFor={id}
+        // Keep a full-width slider's value in place when its reset appears.
+        className={cn(field && "min-w-0 has-[>.w-full]:flex-1", field?.reset && !reset && "has-[>.w-full]:pr-8")}
+      >
+        {label}
+      </Label>
       {aside}
+      {id && reset && (
+        <IconButton
+          id={`${id}-reset`}
+          label={t("common.reset_default")}
+          aria-labelledby={`${id}-reset ${id}-label`}
+          size="icon-xs"
+          onClick={() => {
+            reset();
+            requestAnimationFrame(() => focusSetting(id));
+          }}
+        >
+          <RotateCcw />
+        </IconButton>
+      )}
     </div>
   );
 }
@@ -410,16 +440,83 @@ export function SettingsPanel({ title, children }: { title?: string; children: R
   );
 }
 
-/** Settings most people never change, behind a disclosure. */
-export function AdvancedSettings({ children }: { children: ReactNode }) {
+/** Keyed by control ID. A locked override counts, but has no reset. */
+type AdvancedFieldMap = Record<string, { changed: boolean; reset?: () => void; error?: ReactNode }>;
+const AdvancedFields = createContext<AdvancedFieldMap>({});
+
+function focusSetting(id: string) {
+  const control = document.getElementById(id);
+  control?.scrollIntoView({ block: "center" });
+  (control?.querySelector<HTMLElement>('[role="slider"]') ?? control)?.focus({ preventScroll: true });
+}
+
+export function AdvancedSettings({ fields, children }: { fields: AdvancedFieldMap; children: ReactNode }) {
+  const { t } = useTranslation();
+  const { hash, key } = useLocation();
+  const target = Object.hasOwn(fields, hash.slice(1)) ? hash.slice(1) : undefined;
+  const ids = Object.keys(fields);
+  const changed = ids.filter((id) => fields[id]?.changed);
+  const error = ids.find((id) => fields[id]?.error);
+  const [open, setOpen] = useState(!!(changed.length || error || target));
+  const content = useRef<HTMLDivElement>(null);
+  // A refresh can bring in an override from another browser. Respect a manual collapse until then.
+  const overrides = changed.join(" ");
+  useEffect(() => {
+    if (overrides) setOpen(true);
+  }, [overrides]);
+  const reveal = (id?: string) => {
+    if (!id) return;
+    setOpen(true);
+    const frame = requestAnimationFrame(() => focusSetting(id));
+    return () => cancelAnimationFrame(frame);
+  };
+  // Clearing an error while typing must not refocus an earlier link.
+  useEffect(() => reveal(target), [target, key]);
+  useEffect(() => reveal(error), [error]);
+  return (
+    <Collapsible
+      className="group/advanced space-y-4"
+      open={open}
+      onOpenChange={(next) => {
+        // A blank number must never leave the form and become null in the PATCH.
+        const invalid = content.current?.querySelector<HTMLInputElement>("input:invalid");
+        if (!next && invalid) return void invalid.reportValidity();
+        setOpen(next);
+      }}
+    >
+      <CollapsibleTrigger className="text-muted-foreground hover:text-foreground relative flex flex-wrap items-center gap-1.5 rounded-sm text-xs font-medium tracking-wide uppercase after:absolute after:-inset-x-2 after:-inset-y-3">
+        <ChevronRight className="size-3.5 transition-transform group-data-[state=open]/advanced:rotate-90" />
+        <Glasses className="text-primary size-4" />
+        {t("common.advanced_settings")}
+        {changed.length > 0 && (
+          <Badge variant="secondary" className="tracking-normal normal-case">
+            {t("common.advanced_changed", { count: changed.length })}
+          </Badge>
+        )}
+      </CollapsibleTrigger>
+      <CollapsibleContent ref={content} forceMount className="space-y-4 data-[state=closed]:hidden">
+        <AdvancedFields value={fields}>{children}</AdvancedFields>
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}
+
+export function HowItWorks({ label, children }: { label: string; children: ReactNode }) {
   const { t } = useTranslation();
   return (
-    <Collapsible className="group/advanced space-y-4">
-      <CollapsibleTrigger className="text-muted-foreground hover:text-foreground relative flex items-center gap-1 rounded-sm text-xs font-medium tracking-wide uppercase after:absolute after:-inset-x-2 after:-inset-y-3">
-        <ChevronRight className="size-3.5 transition-transform group-data-[state=open]/advanced:rotate-90" />
-        {t("common.advanced_settings")}
+    <Collapsible className="group/how mt-2">
+      <CollapsibleTrigger
+        aria-label={label}
+        className="text-muted-foreground hover:text-foreground relative flex items-center gap-1 rounded-sm text-xs font-medium after:absolute after:-inset-x-2 after:-inset-y-1.5"
+      >
+        <ChevronRight className="size-3.5 transition-transform group-data-[state=open]/how:rotate-90" />
+        {t("maintenance.job.how_it_works")}
       </CollapsibleTrigger>
-      <CollapsibleContent className="space-y-4">{children}</CollapsibleContent>
+      <CollapsibleContent>
+        <ul className="text-muted-foreground mt-2 max-w-prose list-disc space-y-1 pl-4 text-xs">
+          {children}
+        </ul>
+      </CollapsibleContent>
     </Collapsible>
   );
 }
@@ -443,10 +540,12 @@ export function Toggle({
   disabled?: boolean;
   onChange: (checked: boolean) => void;
 }) {
+  const error = useContext(AdvancedFields)[id]?.error;
   return (
     <div className="flex items-start justify-between gap-4">
       <div>
         <FieldLabel id={id} label={label} aside={aside} />
+        {error && <p id={`${id}-error`} className="text-destructive mt-1 text-xs">{error}</p>}
         {hint && (
           <p id={`${id}-hint`} className="text-muted-foreground mt-1 text-xs">
             {hint}
@@ -456,7 +555,8 @@ export function Toggle({
       <Switch
         id={id}
         className="mt-px"
-        aria-describedby={hint ? `${id}-hint` : undefined}
+        aria-invalid={error ? true : undefined}
+        aria-describedby={[error && `${id}-error`, hint && `${id}-hint`].filter(Boolean).join(" ") || undefined}
         checked={checked}
         disabled={disabled}
         onCheckedChange={onChange}

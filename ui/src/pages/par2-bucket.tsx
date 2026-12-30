@@ -17,7 +17,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { Failure, Field, Locked, SettingsPanel, Status, type Tone, Toggle } from "../ui";
+import { Failure, Field, inlineLink, Locked, SettingsPanel, Status, type Tone, Toggle } from "../ui";
 
 type Bucket = Schemas["Par2Bucket"];
 type View = Schemas["SettingsView"];
@@ -335,7 +335,14 @@ export function BucketSettings({
                 <span className="mt-1 block">{t("settings.par2_bucket.recovery_needs_store")}</span>
               ) : (
                 draft.save_recovery &&
-                !repairOn && <span className="mt-1 block">{t("settings.par2_bucket.recovery_needs_par2")}</span>
+                !repairOn && (
+                  <span className="mt-1 block">
+                    <Trans
+                      i18nKey="settings.par2_bucket.recovery_enable_par2"
+                      components={{ link: <Link className={inlineLink} to="#health-par2" /> }}
+                    />
+                  </span>
+                )
               )}
             </>
           }

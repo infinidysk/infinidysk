@@ -405,13 +405,17 @@ test("a save that loses its reply does not hide what someone else changed after 
 
 test("a cleared number blocks the save, and a typed 0 is saved", async ({ signedIn: page }) => {
   await page.goto("/settings/imports");
-  const days = page.getByLabel(msg("settings.imports.retention"), { exact: true });
+  const advanced = page.getByRole("button", { name: msg("common.advanced_settings") });
+  await advanced.click();
+  const days = page.getByRole("spinbutton", { name: msg("settings.imports.retention"), exact: true });
   const save = page.getByRole("button", { name: msg("settings.save.save") });
   const before = (await savedSettings(page)).queue.nzb_retention_days;
   expect(before).toBeGreaterThan(0);
   await expect(days).toHaveValue(String(before));
 
   await days.fill("");
+  await advanced.click();
+  await expect(advanced).toHaveAttribute("aria-expanded", "true");
   await expect(days).toHaveValue("");
   await expect(page.getByText(msg("settings.save.unsaved"))).toBeVisible();
   await save.click();
@@ -427,6 +431,56 @@ test("a cleared number blocks the save, and a typed 0 is saved", async ({ signed
   await expect(page.getByText(msg("settings.save.unsaved"))).toBeHidden();
   await expect(days).toHaveValue("0");
   expect((await savedSettings(page)).queue.nzb_retention_days).toBe(0);
+});
+
+test("completed history survives reload and a shorter reset needs confirmation", async ({ signedIn: page }) => {
+  await page.goto("/settings/imports");
+  const advanced = page.getByRole("button", { name: msg("common.advanced_settings") });
+  const days = page.getByRole("spinbutton", { name: msg("settings.imports.history"), exact: true });
+  const never = page.getByRole("checkbox", { name: msg("settings.imports.history_never") });
+  const save = page.getByRole("button", { name: msg("settings.save.save") });
+  await expect(advanced).toHaveAttribute("aria-expanded", "false");
+  await advanced.click();
+  await expect(days).toHaveValue("30");
+  await never.check();
+  await expect(page.getByText(msg("settings.imports.history_unlimited"))).toBeVisible();
+  await save.click();
+  await expect(save).toBeHidden();
+  expect((await savedSettings(page)).queue.history_retention_days).toBeNull();
+
+  await page.reload();
+  await expect(never).toBeChecked();
+  await advanced.click();
+  await expect(advanced).toContainText(msg("common.advanced_changed", { count: 1 }));
+  await advanced.click();
+  await never.uncheck();
+  await days.clear();
+  await save.click();
+  await expect(days).toBeFocused();
+  await page.getByRole("button", { name: msg("settings.save.discard") }).click();
+  await expect(never).toBeChecked();
+  await page.getByRole("button", { name: msg("common.reset_default") }).click();
+  await expect(days).toHaveValue("30");
+  await save.click();
+  const confirm = page.getByRole("alertdialog", { name: msg("settings.imports.shorten_title") });
+  await confirm.getByRole("button", { name: msg("common.cancel") }).click();
+  expect((await savedSettings(page)).queue.history_retention_days).toBeNull();
+  await days.fill("90");
+  await never.check();
+  await never.uncheck();
+  await expect(days).toHaveValue("90");
+  await save.click();
+  await expect(confirm).toContainText(msg("settings.imports.shorten_message", { count: 90 }));
+  await confirm.getByRole("button", { name: msg("settings.imports.shorten_confirm") }).click();
+  await expect(save).toBeHidden();
+  expect((await savedSettings(page)).queue.history_retention_days).toBe(90);
+});
+
+test("a PAR2 link opens Advanced settings without enabling repair", async ({ signedIn: page }) => {
+  await page.goto("/settings/health#health-par2");
+  const repair = page.getByRole("switch", { name: msg("settings.health.par2"), exact: true });
+  await expect(repair).toBeFocused();
+  await expect(repair).not.toBeChecked();
 });
 
 test("the keyboard removes a category, except when the environment sets them", async ({ signedIn: page }) => {

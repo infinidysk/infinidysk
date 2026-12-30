@@ -94,6 +94,11 @@ export function PerformanceSettings({
     const message = invalid(path);
     return message ? <span lang="en">{message}</span> : undefined;
   };
+  const advanced = (k: Key) => ({
+    changed: value[k] != null,
+    reset: off(k) ? undefined : () => set(k, base[k]),
+    error: serverError(`performance.${k}`),
+  });
 
   return (
     <>
@@ -281,7 +286,13 @@ export function PerformanceSettings({
         )}
       </SettingsPanel>
 
-      <AdvancedSettings>
+      <AdvancedSettings
+        fields={{
+          "read-ahead-memory": advanced("read_ahead_memory_mb"),
+          "fuse-readahead": advanced("fuse_max_readahead_kb"),
+          "fuse-background": advanced("fuse_max_background"),
+        }}
+      >
         <SettingsPanel>
           <PowerSlider
             id="read-ahead-memory"
@@ -400,7 +411,7 @@ function PowerSlider({
       id={id}
       layout="row"
       label={
-        <span className="flex w-full justify-between">
+        <span className="flex w-full flex-wrap items-center justify-between gap-2">
           <span className="flex items-center gap-1.5">
             {label}
             {tip && <InfoTip label={tip.label}>{tip.text}</InfoTip>}
