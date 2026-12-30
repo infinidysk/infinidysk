@@ -5474,6 +5474,13 @@ async fn repair_duplicate(
             &mut covered
         ));
         assert_eq!(covered, [true]);
+        // A discarded repost makes even unchanged IDs ambiguous.
+        assert!(
+            meta.segment_lists()
+                .iter()
+                .flat_map(|s| &s.items)
+                .all(|s| s.number.is_none())
+        );
         blob::encode_meta(&meta).unwrap()
     });
     assert!(

@@ -346,16 +346,22 @@ impl Refresh<'_> {
             self.changed = true;
         }
         for (current, verified) in segments.items.iter_mut().zip(items) {
-            if current.id != verified.id {
+            let replaced = current.id != verified.id;
+            if replaced {
                 let required = verified.id.len();
                 self.available = self.available.checked_sub(required).ok_or(Error::Memory {
                     required,
                     available: self.available,
                 })?;
-                current.number = verified.number;
                 let old = std::mem::replace(&mut current.id, verified.id.clone());
                 self.available = self.available.saturating_add(old.capacity());
                 self.changed = true;
+            }
+            // A discarded repost can invalidate numbers even on unchanged IDs.
+            // Leave unnumbered entries alone unless their source changed.
+            if replaced || current.number.is_some() {
+                self.changed |= current.number != verified.number;
+                current.number = verified.number;
             }
             self.changed |= current.size != verified.size;
             current.size = verified.size;

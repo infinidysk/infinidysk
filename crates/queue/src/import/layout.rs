@@ -492,7 +492,15 @@ fn volume(
     let end = sizes.iter().map(|&(_, size)| size).sum();
     // Dropping a surplus repost can shift the numbering of the whole listing.
     // Reordering alone preserves the association with every original entry.
-    let complete = sizes.iter().filter(|(index, _)| index.is_some()).count() == listing.ids.len();
+    // Restoring a verified prefix can reuse an index already in the suffix.
+    // Ordinary ordered layouts need no extra storage.
+    let count = listing.ids.len();
+    let mut indices = sizes.iter().filter_map(|&(index, _)| index);
+    let complete = indices.clone().eq(0..count)
+        || (indices.clone().count() == count && {
+            let mut seen = vec![false; count];
+            indices.all(|i| !std::mem::replace(&mut seen[i], true))
+        });
     let segments: Vec<Segment> = sizes
         .into_iter()
         .map(|(index, size)| Segment {
