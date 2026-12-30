@@ -62,11 +62,7 @@ pub(super) fn apply_promoted(env: &mut Vec<Override>, extra: &str) {
         tracing::warn!(variable, name, %setting, "experiment retired, use the setting instead");
         // An explicit refusal must always win for permanent deletes. PAR2 keeps its
         // original precedence because its process-wide flag is additive.
-        if name == "client-delete"
-            && env.iter().any(|o| {
-                o.path == [section, field] || (o.path == [section] && o.value.get(field).is_some())
-            })
-        {
+        if name == "client-delete" && overrides_path(env, &[section, field]) {
             continue;
         }
         let path = [section, field].map(str::to_owned).to_vec();

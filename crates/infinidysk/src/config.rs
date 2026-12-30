@@ -933,6 +933,18 @@ pub(crate) fn parse_overrides(
         };
         return Err(input(path.join("."), reason));
     }
+    // Before client_delete, INFINIDYSK__WEBDAV controlled only the login. Keep all
+    // three fields locked (including the default user) without masking the opt-in.
+    if let Some(index) = env
+        .iter()
+        .position(|o| o.path == ["webdav"] && o.value.get("client_delete").is_none())
+    {
+        env.remove(index);
+        env.extend(["user", "password", "download_key"].map(|field| Override {
+            path: vec!["webdav".into(), field.into()],
+            value: decoded["webdav"][field].clone(),
+        }));
+    }
     experiments::apply_promoted(&mut env, &extra_experiments);
     Ok(env)
 }
