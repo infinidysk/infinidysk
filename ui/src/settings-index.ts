@@ -110,7 +110,7 @@ const categoryMatches: Partial<Record<Slug, MessageKey[]>> = {
     "providers.row.speed_test",
   ],
   webdav: ["settings.webdav.address"],
-  arr: ["arr.sheet.type", "arr.sheet.name", "arr.sheet.url", "arr.sheet.api_key", "arr.sheet.discovered", "arr.sheet.description"],
+  arr: ["arr.sheet.type", "arr.sheet.library", "arr.sheet.name", "arr.sheet.url", "arr.sheet.api_key", "arr.sheet.discovered", "arr.sheet.description"],
   library: ["settings.library.strm.address", "settings.library.strm.address_hint"],
   "download-client": ["settings.sab.host", "settings.sab.port", "settings.sab.ssl", "settings.sab.url_base"],
   notifications: [

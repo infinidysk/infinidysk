@@ -67,6 +67,7 @@ test("a setting path finds its setting, or what holds it when it has no place of
   assert.deepEqual(find("queue.history_retention_days"), ["queue.history_retention_days"]);
   assert.deepEqual(find("network.provider_proxy.port"), ["network.provider_proxy.enabled"]);
   assert.deepEqual(find("arr_instances"), ["arr"]);
+  assert.deepEqual(find("holyarrs"), ["arr"]);
   const paths = Object.entries(index.rows).filter(([path, row]) => path.includes(".") && row !== null);
   assert.deepEqual(paths.filter(([path]) => find(path, { on: true }).length === 0), [], "every path finds something");
 });

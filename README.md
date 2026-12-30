@@ -151,7 +151,7 @@ Next steps in the docs:
 
 - Streaming over the built-in FUSE mount and WebDAV, with one memory and disk segment cache shared by both
 - Optional [deletion from file managers](https://www.infinidysk.com/v2/operate/webdav/#delete-downloads-from-a-file-manager) in categories no Arr uses
-- SABnzbd API for Sonarr, Radarr, Lidarr, Whisparr, Sportarr and Chaptarr
+- SABnzbd API for Sonarr, Radarr, Lidarr, Whisparr, Sportarr, Chaptarr and [HolyArrs movies and shows](https://www.infinidysk.com/v2/install/connect-arr/#holyarrs)
 - Symlink or STRM import: symlinks for Plex and other apps on the mount host, STRM files for Emby, Jellyfin and Kodi without the mount
 - NZBs with plain files, multipart files and stored RAR4, RAR5 and 7z members, including encrypted members when the NZB name or metadata carries the password
 - Providers picked from a built-in catalog with backbones, priority levels, a download speed limit and per-provider quotas, optionally all through one SOCKS5 proxy
