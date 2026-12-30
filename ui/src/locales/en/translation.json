@@ -1710,6 +1710,7 @@
         "nzbs": "NZBs",
         "queued": "Queued jobs"
       },
+      "file_dates": "If the built-in mount replaces an rclone mount that used <code>--no-modtime</code>, turn on <settings_link>Mount → Disable file timestamps</settings_link> and restart infinidysk before your media server scans, so it does not re-read every file. The setting does not affect an rclone mount you keep.",
       "full_report": "Full report",
       "not_carried_over": "Not carried over",
       "notes": "Notes",
@@ -2094,11 +2095,12 @@
   "performance": {
     "advanced": {
       "fuse_background": "Mount background requests",
-      "fuse_background_hint": "Kernel requests in flight on the mount. Takes effect after a restart.",
+      "fuse_background_effect": "How many background reads the kernel may have waiting on the mount. Raise it if playback slows down when many files are open; with a lower value the kernel holds reads back sooner. Takes effect after a restart.",
       "fuse_readahead": "Mount read-ahead",
-      "fuse_readahead_hint": "How far the kernel reads ahead on the mount. Takes effect after a restart.",
+      "fuse_readahead_effect": "How far ahead the kernel reads on the mount. Higher values help fast reads from start to end; lower values waste less after a seek. In Docker this needs the /sys/devices/virtual/bdi volume. Takes effect after a restart.",
       "read_ahead_memory": "Read-ahead memory, all files",
-      "read_ahead_memory_hint": "Upper bound on data fetched ahead across every open file. Takes effect after a restart."
+      "read_ahead_memory_effect": "Memory that all open files share for data fetched ahead. Raise it so more files can play at full read-ahead; lower it to save memory. Takes effect after a restart.",
+      "summary": "Read-ahead memory and FUSE mount tuning"
     },
     "cache": {
       "title": "Read-ahead and cache"
@@ -2115,7 +2117,8 @@
       "label": "Disk cache",
       "size": "Size limit",
       "size_hint": "Shrinks to leave 1 GB free.",
-      "size_hint_in_use": "Shrinks to leave 1 GB free. {{used}} of {{capacity}} in use."
+      "size_hint_in_use": "Shrinks to leave 1 GB free. {{used}} of {{capacity}} in use.",
+      "unconfirmed": "The last save is not confirmed, so you cannot turn this off yet. Save again, or discard your changes."
     },
     "download": {
       "limit": "Limit download speed",
@@ -2409,6 +2412,7 @@
     },
     "sheet": {
       "add_anyway": "Add anyway",
+      "advanced": "Pipeline depth",
       "backbone": "Backbone",
       "backbone_hint": "Providers on the same backbone share articles, so a miss on one is not retried on the other.",
       "backbone_none": "Unknown (its own group)",
@@ -2431,7 +2435,7 @@
       "period_block": "Never (block)",
       "period_monthly": "Monthly",
       "pipeline": "Pipeline depth",
-      "pipeline_per_connection": "Requests in flight on each connection.",
+      "pipeline_effect": "Requests in flight on each connection. Higher values help when the provider is far away; 1 waits for each reply.",
       "port": "Port",
       "profile": "Provider",
       "profile_placeholder": "Pick your provider",
@@ -2765,6 +2769,7 @@
       "prometheus_hint": "Serves <code>/metrics</code>. Scrapers send <code>Authorization: Bearer</code> with the admin API key; scripts can also use an <code>X-Api-Key</code> header.",
       "sign_in": "Sign-in",
       "sso": {
+        "advanced": "Scopes and username claim",
         "client_id": "Client ID",
         "client_secret": "Client secret",
         "client_secret_clear": "Clear saved secret",
@@ -2781,7 +2786,7 @@
         "scopes": "Scopes",
         "scopes_hint": "Space-separated permissions to request at sign-in. Only change these if your identity provider requires it.",
         "username_claim": "Username claim",
-        "username_claim_hint": "Falls back to preferred_username, email, then sub."
+        "username_claim_effect": "The token field that names the signed-in user. Falls back to preferred_username, email, then sub."
       }
     },
     "address": {
@@ -2889,6 +2894,7 @@
       "system": "System"
     },
     "health": {
+      "advanced": "Health sample size and PAR2 repair",
       "auto_repair": "Replace broken files automatically",
       "auto_repair_hint": "Asks the Arr that imported a broken file to find another release. When off, broken files wait in Needs action.",
       "checks": "Checks",
@@ -2917,6 +2923,7 @@
       "unowned_keep": "Keep them in Needs action"
     },
     "imports": {
+      "advanced": "Sample size, article offsets, and how long history and NZBs are kept",
       "arr_queue": "Arr queue",
       "blocklist": "Blocked files",
       "blocklist_add": "Add pattern",
@@ -2935,7 +2942,7 @@
       "history": "Completed download history (days)",
       "history_hint": "Keep entries for 1 to {{max, number}} days or until removed. Expiring entries leaves downloads in place. Failed downloads and health checks stay in history for 30 days.",
       "history_never": "Never expire",
-      "history_unlimited": "History and its NZBs can grow indefinitely, increasing backup size. Remove unlinked files skips downloads still in history. Remove unread downloads can still delete them.",
+      "history_unlimited": "History and its NZBs can grow indefinitely, increasing backup size. The <settings_link>Remove unlinked files</settings_link> job skips downloads still in history. The Remove unread downloads job can still delete them.",
       "nzb_lifetime": "Starts when the last job, history entry or file stops using the NZB. Set to 0 to delete it immediately.",
       "nzb_reuse": "Sending the same NZB again reuses the stored copy.",
       "panel": "Imports",
@@ -2944,8 +2951,8 @@
       "sample": "Import sample size",
       "sample_cost": "Larger samples check more articles and can slow imports. At 100%, a passed import counts as its first health check. Sampling alone can miss misplaced articles.",
       "shorten_confirm": "Save shorter retention",
-      "shorten_message_one": "The next daily cleanup will permanently remove completed entries older than one day. Downloads stay, but Remove unlinked files can later delete files without library links.",
-      "shorten_message_other": "The next daily cleanup will permanently remove completed entries older than {{count, number}} days. Downloads stay, but Remove unlinked files can later delete files without library links.",
+      "shorten_message_one": "The next daily cleanup will permanently remove completed entries older than one day. Downloads stay, but the Remove unlinked files job can later delete files without library links.",
+      "shorten_message_other": "The next daily cleanup will permanently remove completed entries older than {{count, number}} days. Downloads stay, but the Remove unlinked files job can later delete files without library links.",
       "shorten_title": "Keep less download history?",
       "verify_offsets": "Verify article offsets",
       "verify_offsets_hint": "Reads whole files before import completes to find missing parts hidden by duplicates. This slows imports and can use substantial provider quota."
@@ -2999,11 +3006,13 @@
       }
     },
     "mount": {
+      "advanced": "File timestamps",
       "dir": "Directory",
       "dir_hint": "An absolute path. Takes effect after a restart; symlinks in your library folders are rewritten then.",
       "epoch": "Disable file timestamps",
       "epoch_hint": "Every file shows a 1970 date. Turn on if your old rclone mount used <code>--no-modtime</code>, before your media server scans, so it does not re-read every file. Takes effect after a restart.",
       "fuse": "Built-in FUSE mount",
+      "fuse_deletions": "Deleting downloads on the mount is off unless you turn on <settings_link>WebDAV → Allow deletions</settings_link>.",
       "fuse_hint": "Turn off if you do not use the built-in FUSE mount. Takes effect after a restart.",
       "status_mounted": "Mounted",
       "status_off": "Built-in FUSE mount off",
@@ -3155,8 +3164,8 @@
     },
     "preview_change": "Preview change",
     "restart": {
+      "affected": "Changes to the mount, read-ahead memory, FUSE mount tuning, Allow deletions, rclone notifications, PAR2 repair and experiments take effect after a restart. This takes a few seconds.",
       "banner": "Some changes take effect after a restart.",
-      "changes": "Changes to the mount, file manager permissions, read-ahead memory, FUSE tuning, PAR2 repair and experiments take effect after a restart. This takes a few seconds.",
       "confirm": "Restart now",
       "done": "Restarted",
       "idle": "Nothing is streaming or importing right now.",
@@ -3233,6 +3242,7 @@
     "webdav": {
       "address": "Address",
       "address_copy": "Copy address",
+      "advanced": "Deleting downloads through WebDAV and the FUSE mount",
       "clear_password": "Clear saved password",
       "client_delete": "Allow deletions",
       "client_delete_hint": "Anyone with the WebDAV login or write access to the FUSE mount can permanently delete downloads in categories no Arr uses. infinidysk does not ask for confirmation. Changes take effect after a restart.",

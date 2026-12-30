@@ -768,11 +768,11 @@ function Samples({ samples }: { samples: Sample[] }) {
           <Slider
             aria-label={t("traces.samples.title")}
             aria-valuetext={detail}
-            value={[index]}
-            max={samples.length - 1}
+            stops={samples.map((sample) => sample.at_ns)}
+            value={[x.at_ns]}
             onFocus={() => setSliding(true)}
             onBlur={() => setSliding(false)}
-            onValueChange={([i]) => setSelected(samples[i!]!.at_ns)}
+            onValueChange={([at]) => setSelected(at!)}
           />
           <IconButton
             label={t("traces.samples.next")}

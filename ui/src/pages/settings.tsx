@@ -54,6 +54,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { focusSectionTitle } from "@/components/ui/return-focus";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
 import { TagInput } from "@/components/ui/tag-input";
@@ -685,9 +686,31 @@ function LibraryDirs({ value, locked, onChange }: { value: LibraryDir[]; locked:
   );
 }
 
-/** The save bar goes away with the edits; keep focus on the category heading instead of <body>. */
-const focusHeading = (options?: FocusOptions) =>
-  document.querySelector<HTMLElement>('main [data-slot="section-title"]')?.focus(options);
+/** Keeps a focused control above the save bar: the browser scrolls as if the page ended where the bar starts. */
+const reserveSaveBar = (bar: HTMLDivElement | null) => {
+  if (!bar) return;
+  const page = document.documentElement;
+  let height = innerHeight;
+  const reserve = () => {
+    const before = height;
+    height = innerHeight;
+    page.style.scrollPaddingBottom = `${bar.offsetHeight}px`;
+    // The bar also appears over a field that is being edited. A control below the window is one the user scrolled away from.
+    const focused = document.activeElement;
+    if (!focused || bar.contains(focused) || !bar.closest("main")?.contains(focused)) return;
+    const { top, bottom } = focused.getBoundingClientRect();
+    if (top < before && bottom > bar.getBoundingClientRect().top) focused.scrollIntoView({ block: "nearest" });
+  };
+  // Its height changes with the message in it and with the width of the page.
+  const observer = new ResizeObserver(reserve);
+  observer.observe(bar);
+  addEventListener("resize", reserve);
+  return () => {
+    observer.disconnect();
+    removeEventListener("resize", reserve);
+    page.style.scrollPaddingBottom = "";
+  };
+};
 
 /** Offers a restart when a save starts needing one, and keeps offering it until then. */
 function RestartBanner({ required }: { required: boolean }) {
@@ -731,7 +754,7 @@ function RestartBanner({ required }: { required: boolean }) {
             <AlertDialogDescription>
               {/* Whole sentences, each its own message, shown one after another. */}
               {[
-                t("settings.restart.changes"),
+                t("settings.restart.affected"),
                 reads + imports === 0 && t("settings.restart.idle"),
                 reads > 0 && t("settings.restart.streams", { count: reads }),
                 imports > 0 && t("settings.restart.imports", { count: imports }),
@@ -967,7 +990,7 @@ export function Settings() {
         // The save moved the revision, so an earlier test no longer counts.
         bucketCheck.reset();
         // The save bar goes away unless edits followed; the page must not jump to its top on every save.
-        if (document.activeElement === saveButton.current && same(latest.current, draft)) focusHeading({ preventScroll: true });
+        if (document.activeElement === saveButton.current && same(latest.current, draft)) focusSectionTitle({ preventScroll: true });
         // The save bar stays for those edits, and the usual corner would cover its buttons.
         toast.success(t("settings.save.done"), same(latest.current, draft) ? undefined : { position: "top-right" });
       },
@@ -1372,6 +1395,7 @@ export function Settings() {
                   />
                 </SettingsPanel>
                 <AdvancedSettings
+                  summary={t("settings.imports.advanced")}
                   fields={{
                     "health-import-percent": advanced("health", "import_check_percent"),
                     "queue-verify-article-offsets": advanced("queue", "verify_article_offsets"),
@@ -1421,7 +1445,12 @@ export function Settings() {
                         <>
                           {t("settings.imports.history_hint", { max: 3650 })}
                           {historyDays == null && (
-                            <span className="text-warning-text mt-1 block">{t("settings.imports.history_unlimited")}</span>
+                            <span className="text-warning-text mt-1 block">
+                              <Trans
+                                i18nKey="settings.imports.history_unlimited"
+                                components={{ settings_link: <Link to="/settings/maintenance" className={inlineLink} /> }}
+                              />
+                            </span>
                           )}
                         </>
                       }
@@ -1529,6 +1558,7 @@ export function Settings() {
                   />
                 </SettingsPanel>
                 <AdvancedSettings
+                  summary={t("settings.health.advanced")}
                   fields={{
                     "health-percent": advanced("health", "check_percent"),
                     "health-par2": advanced("health", "par2_repair"),
@@ -1789,7 +1819,10 @@ export function Settings() {
                     </>
                   )}
                 </SettingsPanel>
-                <AdvancedSettings fields={{ "dav-client-delete": advanced("webdav", "client_delete") }}>
+                <AdvancedSettings
+                  summary={t("settings.webdav.advanced")}
+                  fields={{ "dav-client-delete": advanced("webdav", "client_delete") }}
+                >
                   <SettingsPanel>
                     <div>
                       <Toggle
@@ -1841,7 +1874,17 @@ export function Settings() {
                   <Toggle
                     id="mount-fuse"
                     label={label(t("settings.mount.fuse"), "mount.fuse")}
-                    hint={t("settings.mount.fuse_hint")}
+                    hint={
+                      <>
+                        {t("settings.mount.fuse_hint")}
+                        <span className="mt-1 block">
+                          <Trans
+                            i18nKey="settings.mount.fuse_deletions"
+                            components={{ settings_link: <Link to="/settings/webdav#dav-client-delete" className={inlineLink} /> }}
+                          />
+                        </span>
+                      </>
+                    }
                     disabled={locked("mount.fuse")}
                     checked={draft.mount.fuse}
                     onChange={(fuse) => patch("mount", { fuse })}
@@ -1861,6 +1904,7 @@ export function Settings() {
                   </Field>
                 </SettingsPanel>
                 <AdvancedSettings
+                  summary={t("settings.mount.advanced")}
                   fields={{
                     "mount-epoch-times": advanced("mount", "epoch_times"),
                   }}
@@ -1883,6 +1927,9 @@ export function Settings() {
               <Section category={category}>
                 <PerformanceSettings
                   value={draft.performance}
+                  saved={saved.performance}
+                  saving={saving}
+                  unconfirmed={unconfirmed}
                   locked={locked}
                   invalid={invalid}
                   onChange={(performance) => setDraft((d) => (d ? { ...d, performance } : d))}
@@ -2026,6 +2073,7 @@ export function Settings() {
                     </div>
                   )}
                   <AdvancedSettings
+                    summary={t("settings.access.sso.advanced")}
                     fields={{
                       "oidc-scopes": advanced("auth.oidc", "scopes"),
                       "oidc-username-claim": advanced("auth.oidc", "username_claim"),
@@ -2044,7 +2092,7 @@ export function Settings() {
                     <Field
                       id="oidc-username-claim"
                       label={label(t("settings.access.sso.username_claim"), "auth.oidc.username_claim")}
-                      hint={t("settings.access.sso.username_claim_hint")}
+                      hint={t("settings.access.sso.username_claim_effect")}
                     >
                       <Input
                         id="oidc-username-claim"
@@ -2184,7 +2232,7 @@ export function Settings() {
 
       {(dirty || save.isError) && (
         // On phones the message takes its own row above the buttons, instead of a narrow column beside them.
-        <div className="bg-background/90 sticky bottom-0 -mx-4 mt-8 flex flex-wrap items-center justify-end gap-2 border-t px-4 py-3 backdrop-blur lg:-mx-8 lg:px-8">
+        <div ref={reserveSaveBar} className="bg-background/90 sticky bottom-0 -mx-4 mt-8 flex flex-wrap items-center justify-end gap-2 border-t px-4 py-3 backdrop-blur lg:-mx-8 lg:px-8">
           {save.isError || (refused && dirty) ? (
             <p role="alert" className="text-destructive flex min-w-0 basis-full items-start gap-2 break-words sm:basis-0 sm:grow">
               <CircleAlert className="mt-0.5 size-4 shrink-0" />
@@ -2207,7 +2255,7 @@ export function Settings() {
             disabled={!(dirty || save.isError) || save.isPending}
             onClick={() => {
               discard();
-              focusHeading();
+              focusSectionTitle();
             }}
           >
             {t("settings.save.discard")}

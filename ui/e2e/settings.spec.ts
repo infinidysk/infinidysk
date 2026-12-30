@@ -471,7 +471,7 @@ test("completed history survives reload and a shorter reset needs confirmation",
   await advanced.click();
   await expect(days).toHaveValue("30");
   await never.check();
-  await expect(page.getByText(msg("settings.imports.history_unlimited"))).toBeVisible();
+  await expect(page.getByText(msgText("settings.imports.history_unlimited"))).toBeVisible();
   await save.click();
   await expect(save).toBeHidden();
   expect((await savedSettings(page)).queue.history_retention_days).toBeNull();
@@ -501,7 +501,221 @@ test("completed history survives reload and a shorter reset needs confirmation",
   await expect(confirm).toContainText(msg("settings.imports.shorten_message", { count: 90 }));
   await confirm.getByRole("button", { name: msg("settings.imports.shorten_confirm") }).click();
   await expect(save).toBeHidden();
+  // The save can end before the dialog has closed, and Save is gone by then.
+  await expect(page.getByRole("heading", { name: msg("settings.category.imports.title"), exact: true, level: 2 })).toBeFocused();
   expect((await savedSettings(page)).queue.history_retention_days).toBe(90);
+});
+
+test("a refused save opens Advanced settings and moves to the field", async ({ signedIn: page }) => {
+  const path = "queue.history_retention_days";
+  await page.route("/api/v1/settings", (route) =>
+    route.request().method() === "PATCH" ? route.fulfill({ status: 400, json: { error: "refused by the test", path } }) : route.fallback(),
+  );
+  await page.goto("/settings/imports");
+  const advanced = page.getByRole("button", { name: msg("common.advanced_settings") });
+  await expect(advanced).toHaveAccessibleDescription(msg("settings.imports.advanced"));
+  await page.getByRole("switch", { name: msg("settings.imports.clear_stuck"), exact: true }).click();
+  await page.getByRole("button", { name: msg("settings.save.save") }).click();
+  await expect(advanced).toHaveAttribute("aria-expanded", "true");
+  await expect(page.getByRole("spinbutton", { name: msg("settings.imports.history"), exact: true })).toBeFocused();
+});
+
+test("the save bar never covers the focused control", async ({ signedIn: page }) => {
+  await page.goto("/settings/imports");
+  await page.getByRole("button", { name: msg("common.advanced_settings") }).click();
+  const first = page.getByRole("switch", { name: msg("settings.imports.clear_stuck"), exact: true });
+  const last = page.getByRole("spinbutton", { name: msg("settings.imports.retention"), exact: true });
+  const bar = page.getByRole("button", { name: msg("settings.save.discard") });
+  /** How far the focused control reaches into the bar, which is the parent of its buttons. */
+  const covered = () =>
+    bar.evaluate((el) => document.activeElement!.getBoundingClientRect().bottom - el.parentElement!.getBoundingClientRect().top);
+
+  // The bar appears where the edited control is.
+  await first.evaluate((el) => el.scrollIntoView({ block: "end" }));
+  await first.press("Space");
+  await expect.poll(covered).toBeLessThanOrEqual(0);
+
+  while (!(await last.evaluate((el) => el === document.activeElement))) {
+    await page.keyboard.press("Tab");
+    expect(await covered()).toBeLessThanOrEqual(0);
+  }
+});
+
+test("a preset keeps the disk cache and values set by the environment", async ({ signedIn: page }) => {
+  // A spec cannot give the server a variable, so the answer says this value is locked.
+  await page.route("/api/v1/settings", async (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    const view = (await api(page).get("/api/v1/settings")).json<Schemas["SettingsView"]>();
+    view.settings.performance.read_ahead_mb = 100;
+    return route.fulfill({ json: { ...view, locked: ["performance.read_ahead_mb"] } });
+  });
+  await page.goto("/settings/performance");
+  const cache = page.getByRole("switch", { name: msg("performance.disk_cache.label"), exact: true });
+  const size = page.getByRole("spinbutton", { name: msg("performance.disk_cache.size"), exact: true });
+  const preset = page.getByRole("radio", { name: msg("performance.preset.max_playback") });
+  const reset = page.getByRole("button", { name: msg("performance.reset_to.max_playback") });
+  await cache.click();
+  await size.press("End");
+  for (let i = 0; i < 2; i++) await size.press("Backspace");
+  await expect(size).toHaveValue("");
+  await size.pressSequentially("50");
+  await preset.click();
+  await expect(cache).toBeChecked();
+  await expect(size).toHaveValue("50");
+  await expect(page.getByRole("slider", { name: msg("performance.read_ahead.label") })).toHaveAttribute("aria-valuetext", "100 MB");
+
+  // Only a value the user can change offers the reset.
+  await expect(reset).toBeHidden();
+  await page.getByRole("switch", { name: msg("performance.memory_cache.label"), exact: true }).click();
+  await reset.click();
+  await expect(preset).toBeFocused();
+  await expect(cache).toBeChecked();
+});
+
+test("turning the disk cache off keeps the size a running save stores", async ({ signedIn: page }) => {
+  const release = await holdSaves(page);
+  await page.goto("/settings/performance");
+  const cache = page.getByRole("switch", { name: msg("performance.disk_cache.label"), exact: true });
+  const save = page.getByRole("button", { name: msg("settings.save.save") });
+  await cache.click();
+  await page.getByRole("spinbutton", { name: msg("performance.disk_cache.size"), exact: true }).fill("50");
+  await save.click();
+  await expect(page.getByRole("button", { name: msg("settings.save.saving") })).toBeVisible();
+  // It would put back the size from before the save.
+  await expect(cache).toBeDisabled();
+  await cache.press("Space");
+  await expect(cache).toBeChecked();
+  release();
+  await expect(save).toBeHidden();
+  await cache.click();
+  await save.click();
+  await expect(save).toBeHidden();
+  expect((await savedSettings(page)).performance).toMatchObject({ disk_cache_enabled: null, disk_cache_gb: 50 });
+});
+
+test("the disk cache switch says why it waits after a save with an unknown end", async ({ signedIn: page }) => {
+  const network = { reads: true };
+  const { saved, release, error } = await loseReplies(page, network);
+  await page.goto("/settings/performance");
+  const cache = page.getByRole("switch", { name: msg("performance.disk_cache.label"), exact: true });
+  const size = page.getByRole("spinbutton", { name: msg("performance.disk_cache.size"), exact: true });
+  await cache.click();
+  await size.fill("50");
+  await page.getByRole("button", { name: msg("settings.save.save") }).click();
+  await saved;
+  network.reads = false;
+  release();
+  await expect(error).toBeVisible();
+  await expect(cache).toBeDisabled();
+  await expect(cache).toHaveAccessibleDescription(msg("performance.disk_cache.unconfirmed"));
+  await cache.press("Space");
+  await expect(cache).toBeFocused();
+  await expect(cache).toBeChecked();
+
+  await page.unroute("/api/v1/settings");
+  await page.getByRole("button", { name: msg("settings.save.discard") }).click();
+  await expect(size).toHaveValue("50");
+  await expect(cache).toHaveAccessibleDescription(msg("performance.disk_cache.hint"));
+  await cache.click();
+  await expect(cache).not.toBeChecked();
+});
+
+/** Fingers on a touch screen, each given as its position. A finger left out of `move` lifts. */
+async function fingers(page: Page) {
+  const devtools = await page.context().newCDPSession(page);
+  const send = (type: "touchStart" | "touchMove" | "touchEnd" | "touchCancel") => (...points: [number, number][]) =>
+    devtools.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(([x, y], id) => ({ x, y, id })) });
+  return { down: send("touchStart"), move: send("touchMove"), up: send("touchEnd"), cancel: send("touchCancel") };
+}
+
+test("a second finger on a slider changes nothing", async ({ signedIn: page, hasTouch }) => {
+  test.skip(!hasTouch, "needs a touch screen");
+  await page.goto("/settings/performance");
+  await page.getByRole("button", { name: msg("common.advanced_settings") }).click();
+  const slider = page.getByRole("slider", { name: msg("performance.advanced.fuse_background") });
+  await slider.scrollIntoViewIfNeeded();
+  const box = (await slider.boundingBox())!;
+  const y = box.y + box.height / 2;
+  const [first, second] = [box.x - 60, box.x - 120];
+  const touch = await fingers(page);
+  await touch.down([first, y]);
+  await touch.down([first, y], [second, y]);
+  await touch.move([first, y], [second - 40, y]);
+  // The second finger lifts. The first one still only scrolls.
+  await touch.move([first, y]);
+  for (let i = 1; i <= 10; i++) await touch.move([first + i, y + i * 12]);
+  await touch.up();
+  await expect(slider).toHaveAttribute("aria-valuetext", "256");
+  await expect(page.getByText(msg("settings.save.unsaved"))).toBeHidden();
+});
+
+test("a slider drag the browser cancels goes back to its value after a save", async ({ signedIn: page, hasTouch }) => {
+  test.skip(!hasTouch, "needs a touch screen");
+  // Not a round size, so it is a stop only while it is the saved value.
+  const { revision } = (await api(page).get("/api/v1/settings")).json<Schemas["SettingsView"]>();
+  const changes = { performance: { fuse_max_background: 384 } };
+  expect((await api(page).patch("/api/v1/settings", { data: { revision, changes } })).status).toBe(200);
+  const release = await holdSaves(page);
+  await page.goto("/settings/performance");
+  const slider = page.getByRole("slider", { name: msg("performance.advanced.fuse_background") });
+  await expect(slider).toHaveAttribute("aria-valuetext", "384");
+  await slider.press("ArrowRight");
+  await expect(slider).toHaveAttribute("aria-valuetext", "400");
+  await page.getByRole("button", { name: msg("settings.save.save") }).click();
+  await expect(page.getByRole("button", { name: msg("settings.save.saving") })).toBeVisible();
+  const stops = (await slider.getAttribute("aria-valuemax"))!;
+
+  await slider.scrollIntoViewIfNeeded();
+  const box = (await slider.boundingBox())!;
+  const [x, y] = [box.x - 60, box.y + box.height / 2];
+  const touch = await fingers(page);
+  await touch.down([x, y]);
+  for (let i = 1; i <= 4; i++) await touch.move([x - i * 10, y]);
+  await expect(slider).not.toHaveAttribute("aria-valuetext", "400");
+  release();
+  await expect(slider).not.toHaveAttribute("aria-valuemax", stops);
+  await touch.cancel();
+  await expect(slider).toHaveAttribute("aria-valuetext", "400");
+});
+
+test("a swipe on a slider scrolls the page and leaves the value", async ({ signedIn: page, hasTouch }) => {
+  test.skip(!hasTouch, "needs a touch screen");
+  await page.goto("/settings/performance");
+  await page.getByRole("button", { name: msg("common.advanced_settings") }).click();
+  // Its default, 256, is not one of the round sizes the slider stops at.
+  const slider = page.getByRole("slider", { name: msg("performance.advanced.fuse_background") });
+  await expect(slider).toHaveAttribute("aria-valuetext", "256");
+  const touch = await fingers(page);
+  /** Moves a finger to each of these offsets in turn, ten steps each. */
+  const swipe = async (...offsets: [number, number][]) => {
+    const box = (await slider.boundingBox())!;
+    // Left of the thumb, on the track, where a touch would move the value.
+    const [x, y] = [box.x - 60, box.y + box.height / 2];
+    await touch.down([x, y]);
+    let from: [number, number] = [0, 0];
+    for (const to of offsets) {
+      for (let i = 1; i <= 10; i++) {
+        const [dx, dy] = [0, 1].map((axis) => from[axis]! + ((to[axis]! - from[axis]!) * i) / 10) as [number, number];
+        await touch.move([x + dx, y + dy]);
+      }
+      from = to;
+    }
+    await touch.up();
+  };
+  // A sideways drag sets where it ends, not where it starts.
+  await slider.scrollIntoViewIfNeeded();
+  await swipe([300, 0]);
+  await expect(slider).toHaveAttribute("aria-valuenow", (await slider.getAttribute("aria-valuemax"))!);
+  await page.getByRole("button", { name: msg("settings.save.discard") }).click();
+  await expect(slider).toHaveAttribute("aria-valuetext", "256");
+
+  // A swipe starts a little sideways, as a thumb does. It comes last, because the page goes on scrolling after it.
+  await slider.scrollIntoViewIfNeeded();
+  const top = await page.evaluate(() => scrollY);
+  await swipe([10, 0], [10, 120]);
+  await expect.poll(() => page.evaluate(() => scrollY)).toBeLessThan(top);
+  await expect(slider).toHaveAttribute("aria-valuetext", "256");
+  await expect(page.getByText(msg("settings.save.unsaved"))).toBeHidden();
 });
 
 test("a PAR2 link opens Advanced settings without enabling repair", async ({ signedIn: page }) => {
