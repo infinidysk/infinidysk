@@ -19,8 +19,8 @@ impl PinArticle {
     // Reserve at least the required span, or the entire known copy.
     fn bytes(&self, entry: Option<&Entry>) -> u64 {
         let payload = self.id.len() as u64 + u64::from(self.expect.min_len);
-        // A smaller v2 file may cover the span. Confirm its header before
-        // reserving less than a new write would need.
+        // A smaller v2 file may cover the span. New pins confirm its
+        // header before relying on the smaller size for admission.
         entry
             .filter(|e| e.bytes >= super::V2_HEADER as u64 + payload)
             .map_or(HEADER as u64 + payload, |e| e.bytes)
@@ -269,7 +269,8 @@ impl Disk {
             let index = self.lock();
             for (&k, (a, bytes)) in &mut distinct {
                 *bytes = a.bytes(index.entry(k));
-                check_headers |= *bytes < a.bytes(None);
+                // Restore protects existing pins without a capacity check.
+                check_headers |= mode == PinMode::New && *bytes < a.bytes(None);
             }
             drop(index);
         }
