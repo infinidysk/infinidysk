@@ -869,8 +869,8 @@ impl Disk {
             && let Some(expect) = write
                 .expect
                 .filter(|e| write.backup || e.conflicts(write.posted.part))
-            // After indexing, recheck has already discarded any unreadable
-            // ordinary entry. Its file stays in place for atomic replacement.
+            // During the scan an absent index entry tells us nothing.
+            // Afterwards, recheck can forget an unreadable file for replacement.
             && (self.indexing.load(Ordering::Acquire) || self.lock().entry(key).is_some())
         {
             match tokio::fs::read(self.path(key)).await {
@@ -883,7 +883,6 @@ impl Disk {
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) if self.lock().entry(key).is_none() => {}
                 Err(_) => return Err(PinError::Unavailable),
             }
         }

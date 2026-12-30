@@ -1587,10 +1587,11 @@ impl SegmentReader {
         // failure on the stalled head fetch.
         if let Some(hedge) = &mut self.hedge {
             match Pin::new(&mut hedge.task).poll(cx) {
-                Poll::Ready(Ok(Ok((data, filled, _))))
+                Poll::Ready(Ok(Ok((data, filled, provider))))
                     if hedge.expect.is_none_or(|e| e.number.is_none())
                         || head.accepts_hedge(hedge.expect) =>
                 {
+                    let relaxed = provider && hedge.expect.is_none_or(|e| e.offset.is_none());
                     self.hedge = None;
                     self.recheck_at = None;
                     self.hedge_after = None;
@@ -1599,6 +1600,16 @@ impl SegmentReader {
                     self.note(Event::HedgeWon {
                         segment: segment_id(self.head),
                     });
+                    // Cache the placed copy, but finish a streamed retry with
+                    // its own bytes if the placed copy would mix two replies.
+                    let head = &self.pending[0];
+                    if relaxed
+                        && let Some((placed, held)) = self.take_fallback(head, self.head)
+                        && placed.len() == data.len()
+                        && head.partial.as_ref().is_none_or(|p| p.served_from(&placed))
+                    {
+                        return Poll::Ready(Ok(((placed, held, false), true)));
+                    }
                     return Poll::Ready(Ok(((data, None, filled), true)));
                 }
                 // A failed hedge leaves the head fetch to finish on its own (or lets the
@@ -2676,13 +2687,15 @@ async fn request(
                 // A copy within the original bounds can win immediately after
                 // an as-posted retry starts. Keep it even if the retry has
                 // streamed bytes and must finish before we can use the backup.
-                let mut wait =
+                let wait =
                     active.expect == expect && expect.is_some_and(|e| e.conflicts(body.part));
-                // A relaxed hedge must still fit the original range to
-                // displace an early reply that already met those bounds.
                 if let Some(backup) = &active.fallback {
                     bounds = backup.expect;
-                    wait |= bounds.is_some_and(|e| !e.admits_body(&body));
+                    // Only the reader knows which bytes the retry has served.
+                    // Leave the placed copy in reserve for poll_head or a seek.
+                    if !wait && bounds.is_some_and(|e| !e.admits_body(&body)) {
+                        return Ok((body.data, true, None));
+                    }
                 }
                 if wait && let Some(backup) = &active.fallback {
                     body = backup.copy.0.clone();
