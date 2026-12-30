@@ -477,6 +477,8 @@ impl Discovery {
             }
         }
         self.publish();
+        // Pruning the last instance also releases its paused deliveries.
+        self.wake.notify_one();
         let mut ok = true;
         let mut checked = Vec::new();
         for arr in arrs {
@@ -494,25 +496,8 @@ impl Discovery {
                 Err(_) => None,
             };
             ok &= check_ok && !matches!(hook, Some(Err(_)));
-            // Populate existing libraries on the first successful discovery,
-            // even when today's cleanup ran before the upgrade.
-            let scan = check_ok
-                && arr.profile.link_only()
-                && self.lock().get_mut(&arr.id).is_some_and(|k| {
-                    let changed = arr.profile == Profile::HolyArrs && k.mapping != mapping;
-                    if changed {
-                        k.mapping.clone_from(&mapping);
-                    }
-                    changed || k.version.is_none()
-                });
-            {
-                let _identity = self.identity.write().await;
-                self.record(arr, found);
-            }
+            self.record(arr, found, &mapping).await;
             self.wake.notify_one();
-            if scan {
-                self.request_reconcile(arr.id);
-            }
             if let (Some(hook), Some(k)) = (hook, self.lock().get_mut(&arr.id)) {
                 (k.webhook_url, k.webhook_error) = match hook {
                     Ok(url) => (url, None),
@@ -550,7 +535,15 @@ impl Discovery {
     }
 
     /// Stores a discovery result; a transient failure keeps what was found before.
-    fn record(&self, arr: &Arr, found: Result<(String, Vec<(SabClient, ArrBinding)>), arr::Error>) {
+    async fn record(
+        &self,
+        arr: &Arr,
+        found: Result<(String, Vec<(SabClient, ArrBinding)>), arr::Error>,
+        mapping: &[crate::config::LibraryDir],
+    ) {
+        // Cancellation while waiting must leave the previous mapping intact.
+        // Publish the new mapping and request its scan without another await.
+        let _identity = self.identity.write().await;
         let (update, error) = match found {
             Ok((version, clients)) => {
                 let clients = clients
@@ -567,6 +560,7 @@ impl Discovery {
                 )
             }
         };
+        let mut scan = false;
         if let Some(k) = self.lock().get_mut(&arr.id) {
             k.checked_at_ms = Some(now_ms());
             k.checking = false;
@@ -578,9 +572,17 @@ impl Discovery {
             }
             k.error = error;
             if let Some((version, clients)) = update {
+                scan = version.is_some() && arr.profile.link_only() && k.version.is_none();
+                if version.is_some() && arr.profile == Profile::HolyArrs && k.mapping != mapping {
+                    mapping.clone_into(&mut k.mapping);
+                    scan = true;
+                }
                 k.version = version;
                 k.clients = clients;
             }
+        }
+        if scan {
+            self.request_reconcile(arr.id);
         }
     }
 

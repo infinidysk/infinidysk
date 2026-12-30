@@ -1,6 +1,7 @@
 //! Only the mapped permanent link can establish a `HolyArrs` owner.
 
 use axum::{Json, Router, http::Uri, response::IntoResponse};
+use futures_util::FutureExt as _;
 use infinidysk_core::{ItemId, ItemKind};
 use infinidysk_db::{Db, HealthStatus, Item};
 use infinidysk_nntp::Client;
@@ -109,6 +110,26 @@ async fn compatibility_sides_require_live_links_and_keep_hidden_files() {
     edit.url.clone_from(&arrs[1].url);
     assert!(discovery.check_edit(&edit, &legacy).is_err());
     assert!(discovery.discover(&arrs).await);
+    // Cancel a mapping change behind a delete. The next completed pass
+    // must request the missed scan even though the version is unchanged.
+    let shows = &arrs[0];
+    let record = || discovery.record(shows, Ok(("4.0".into(), vec![])), &[]);
+    let guard = discovery.deletion_guard().unwrap();
+    assert!(discovery.config.try_write().is_err());
+    assert!(record().now_or_never().is_none());
+    drop(guard);
+    let take_scan = || {
+        discovery
+            .reconcile_requests
+            .lock()
+            .unwrap()
+            .remove(&shows.id)
+    };
+    assert!(take_scan(), "first discovery");
+    record().await;
+    assert!(take_scan(), "changed mapping");
+    record().await;
+    assert!(!take_scan(), "unchanged mapping");
     let no_failures: [Uuid; 0] = [];
     for arr in arrs {
         let (item, job) = download(&db, &category, &arr.name).await;
@@ -160,5 +181,10 @@ async fn compatibility_sides_require_live_links_and_keep_hidden_files() {
         assert_eq!(db.owner_file(arr.id, new.id).await.unwrap(), Some(7));
         assert!(db.item(item.id).await.unwrap().is_some());
     }
+    // Drain the last identity notification. An empty pass must wake the
+    // worker again so it can drop deliveries from disabled instances.
+    assert!(discovery.wake.notified().now_or_never().is_some());
+    assert!(discovery.discover(&[]).await);
+    assert!(discovery.wake.notified().now_or_never().is_some());
     fs::remove_dir_all(lib).unwrap();
 }
