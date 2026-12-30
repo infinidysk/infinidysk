@@ -70,7 +70,7 @@ pub struct Facts {
     /// Why this build is not one that updates itself; see [`build_blocked`].
     pub build: Option<Reason>,
     pub version: String,
-    pub container: bool,
+    pub container_blocks_update: bool,
     /// The running binary, with symlinks resolved; `None` when the system does not tell.
     pub exe: Option<PathBuf>,
     /// `version.txt` beside the binary, when `commit.txt` is there too.
@@ -82,7 +82,7 @@ pub struct Facts {
 
 /// The first rule that stops this install from updating itself; `None` when it may.
 pub fn blocked(facts: &Facts) -> Option<Reason> {
-    if facts.container {
+    if facts.container_blocks_update {
         return Some(Reason::Container);
     }
     if facts.exe.as_deref().is_some_and(package_owned) {
@@ -152,10 +152,20 @@ pub struct Install {
 
 impl Install {
     pub async fn detect() -> Self {
-        let facts = facts().await;
+        #[cfg(target_os = "linux")]
+        let (container, container_blocks_update) = {
+            let kind = infinidysk_mount::detect_container().await;
+            #[cfg(debug_assertions)]
+            let kind = kind.filter(|_| super::hooks::update().is_none());
+            container_flags(kind)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (container, container_blocks_update) = (false, false);
+
+        let facts = facts(container_blocks_update).await;
         Self {
             blocked: blocked(&facts),
-            container: facts.container,
+            container,
             exe: facts.exe,
         }
     }
@@ -209,7 +219,7 @@ impl Install {
     }
 }
 
-async fn facts() -> Facts {
+async fn facts(container_blocks_update: bool) -> Facts {
     let exe = std::env::current_exe().ok();
     let dir = exe.as_deref().and_then(Path::parent);
     let archive_version = match dir {
@@ -236,13 +246,10 @@ async fn facts() -> Facts {
     let release = release || super::hooks::update().is_some();
     let build =
         build_blocked(release, super::running()).or_else(|| keyless.then_some(Reason::TestBuild));
-    let container = in_container().await;
-    #[cfg(debug_assertions)]
-    let container = container && super::hooks::update().is_none();
     Facts {
         build,
         version: super::running().to_owned(),
-        container,
+        container_blocks_update,
         // The effective user decides, as it does for the writes themselves.
         writable: dir.is_some_and(|dir| {
             let needed = AccessFlags::W_OK | AccessFlags::X_OK;
@@ -258,16 +265,16 @@ async fn facts() -> Facts {
     }
 }
 
+/// The support pack's container flag and the updater's container block, in that order.
 #[cfg(target_os = "linux")]
-async fn in_container() -> bool {
-    infinidysk_mount::in_container().await
-}
+fn container_flags(kind: Option<infinidysk_mount::Container>) -> (bool, bool) {
+    use infinidysk_mount::Container;
 
-/// Only the Linux image is a container; a macOS build is a development build.
-#[cfg(not(target_os = "linux"))]
-#[expect(clippy::unused_async, reason = "the Linux twin reads /proc")]
-async fn in_container() -> bool {
-    false
+    match kind {
+        None => (false, false),
+        Some(Container::System) => (true, false),
+        Some(Container::Kubernetes | Container::Docker | Container::Other) => (true, true),
+    }
 }
 
 #[cfg(test)]
@@ -278,7 +285,7 @@ mod tests {
         Facts {
             build: None,
             version: "2.1.0".to_owned(),
-            container: false,
+            container_blocks_update: false,
             exe: Some(PathBuf::from("/opt/infinidysk-v2.1.0-linux-x64/infinidysk")),
             archive_version: Some("2.1.0".to_owned()),
             writable: true,
@@ -291,11 +298,30 @@ mod tests {
         assert_eq!(blocked(&archive()), None);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_system_container_keeps_the_archive_update_rules() {
+        use infinidysk_mount::Container;
+
+        assert_eq!(container_flags(None), (false, false));
+        let (container, block) = container_flags(Some(Container::System));
+        assert!(container);
+        let mut facts = archive();
+        facts.container_blocks_update = block;
+        assert_eq!(blocked(&facts), None);
+        facts.writable = false;
+        assert_eq!(blocked(&facts), Some(Reason::NotWritable));
+
+        for kind in [Container::Kubernetes, Container::Docker, Container::Other] {
+            assert_eq!(container_flags(Some(kind)), (true, true));
+        }
+    }
+
     #[test]
     fn each_rule_stops_the_update_with_its_own_reason() {
         type Change = fn(&mut Facts);
         let cases: [(Change, Reason); 9] = [
-            (|f| f.container = true, Reason::Container),
+            (|f| f.container_blocks_update = true, Reason::Container),
             (
                 |f| f.exe = Some(PathBuf::from("/usr/bin/infinidysk")),
                 Reason::Package,
@@ -353,9 +379,9 @@ mod tests {
         // `/usr/bin` does not make the binary infinidysk's own.
         let mut facts = archive();
         facts.build = Some(Reason::TestBuild);
-        facts.container = true;
+        facts.container_blocks_update = true;
         assert_eq!(blocked(&facts), Some(Reason::Container));
-        facts.container = false;
+        facts.container_blocks_update = false;
         facts.exe = Some(PathBuf::from("/usr/bin/infinidysk"));
         assert_eq!(blocked(&facts), Some(Reason::Package));
     }
