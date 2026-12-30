@@ -35,6 +35,7 @@ pub(super) struct SettingsView {
 /// Only the fields shown under Advanced settings. Never send a second settings
 /// document with credentials or generated keys.
 #[derive(Serialize, ToSchema)]
+#[expect(clippy::struct_excessive_bools, reason = "independent switch defaults")]
 struct AdvancedDefaults {
     client_delete: bool,
     history_retention_days: u32,
