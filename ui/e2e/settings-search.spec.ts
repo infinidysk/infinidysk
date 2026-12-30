@@ -342,8 +342,7 @@ test.describe("on a wide page", () => {
     const first = await results(page).allTextContents();
     expect(first.length).toBeGreaterThan(80);
     await searchInput(page).fill("zz-no-such-setting");
-    await expect(searchDialog(page).getByRole("status")).toContainText(msg("settings.search.none"));
-    await expect(searchDialog(page).getByRole("status")).toContainText(msg("settings.search.elsewhere"));
+    await expect(searchDialog(page).getByRole("status")).toHaveText(msg("settings.search.none") + msg("settings.search.elsewhere"));
     // The first result is in sight again when the list was scrolled and it stays the same.
     await searchInput(page).fill("p");
     await results(page).last().scrollIntoViewIfNeeded();
