@@ -1,16 +1,21 @@
 //! Settings, revealed keys, the provider catalog and performance tuning.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use infinidysk_nntp::catalog;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use tokio::time::{Instant, timeout_at};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use super::{Admin, ApiError, Fail};
 use crate::config::{self, ConfigStore, ImportStrategy, Settings};
+use crate::healthcheck::{ProbeError, bounded};
 
 #[derive(Serialize, ToSchema)]
 pub(super) struct SettingsView {
@@ -523,6 +528,39 @@ pub(super) struct CacheView {
     bytes_served: u64,
 }
 
+/// Overlapping edits wait their turn. If a request goes away, only the worker
+/// keeps its slot, so a stuck filesystem cannot collect more blocked threads.
+#[derive(Default)]
+pub(crate) struct SpacePreview {
+    serial: Mutex<()>,
+    asking: Arc<AtomicBool>,
+}
+
+impl SpacePreview {
+    async fn probe(
+        &self,
+        deadline: Instant,
+        call: impl FnOnce() -> Option<u64> + Send + 'static,
+    ) -> Option<u64> {
+        let turn = timeout_at(deadline, self.serial.lock()).await.ok()?;
+        // Tokio can return a ready lock or reply even after the deadline.
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let result = bounded(&self.asking, "free-space", deadline, call).await;
+        drop(turn);
+        let reason = match result {
+            Ok(bytes) if Instant::now() < deadline => return bytes,
+            Err(ProbeError::Busy) => return None,
+            Ok(_) | Err(ProbeError::TimedOut) => "the check timed out".to_owned(),
+            Err(ProbeError::Spawn(error)) => format!("could not start the check: {error}"),
+            Err(ProbeError::Panicked) => "the check panicked".to_owned(),
+        };
+        tracing::warn!(%reason, "could not preview free disk space");
+        None
+    }
+}
+
 /// Presets, effective tuning and live cache counters.
 #[utoipa::path(get, path = "/api/v1/performance", tag = "settings", params(PerformanceQuery),
     responses((status = 200, body = PerformanceView)))]
@@ -538,11 +576,23 @@ pub(super) async fn get_performance(
     let dir = query
         .dir
         .unwrap_or_else(|| effective.disk_cache_dir.clone());
-    let free_bytes = std::path::Path::new(&dir)
-        .is_absolute()
-        .then(|| infinidysk_stream::free_space(dir.as_ref()))
-        .flatten();
     let s = admin.live.cache().stats();
+    let missing_hits = admin.client.missing_hits();
+    let mount = admin.live.mount_dir();
+    let path = std::path::Path::new(&dir);
+    let free_bytes = if !path.is_absolute() || (!mount.is_empty() && path.starts_with(mount)) {
+        None
+    } else {
+        // Even a path outside the mount can resolve through FUSE. The same runtime
+        // serves the mount, so every lookup, including parent fallback, runs off it.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        admin
+            .space_preview
+            .probe(deadline, move || {
+                infinidysk_stream::free_space(dir.as_ref())
+            })
+            .await
+    };
     let disk = s.disk.as_ref();
     Json(PerformanceView {
         presets: config::Preset::ALL
@@ -571,7 +621,7 @@ pub(super) async fn get_performance(
             misses: s.misses,
             bytes_served: s.bytes_served,
         },
-        missing_hits: admin.client.missing_hits(),
+        missing_hits,
         free_bytes,
     })
 }
@@ -580,6 +630,44 @@ pub(super) async fn get_performance(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn previews_queue_until_the_caller_leaves_but_never_stack_workers() {
+        use futures_util::FutureExt as _;
+
+        let preview = SpacePreview::default();
+        let by = Instant::now() + Duration::from_secs(5);
+        // An already expired request can acquire a free mutex on the first poll.
+        let (started, called) = tokio::sync::oneshot::channel();
+        let expired = preview.probe(Instant::now(), move || {
+            let _ = started.send(());
+            Some(0)
+        });
+        assert_eq!(expired.await, None);
+        assert!(timeout_at(by, called).await.unwrap().is_err());
+
+        let (release, held) = std::sync::mpsc::channel();
+        let mut first = std::pin::pin!(preview.probe(by, move || {
+            held.recv_timeout(Duration::from_secs(5)).ok()
+        }));
+        assert!(first.as_mut().now_or_never().is_none());
+        let mut next = std::pin::pin!(preview.probe(by, || Some(2)));
+        assert!(next.as_mut().now_or_never().is_none());
+        release.send(1).unwrap();
+        assert_eq!(first.await, Some(1));
+        assert_eq!(next.await, Some(2));
+
+        let (release, held) = std::sync::mpsc::channel();
+        let mut cancelled =
+            Box::pin(preview.probe(by, move || held.recv_timeout(Duration::from_secs(5)).ok()));
+        assert!(cancelled.as_mut().now_or_never().is_none());
+        let mut queued = std::pin::pin!(preview.probe(by, || Some(4)));
+        assert!(queued.as_mut().now_or_never().is_none());
+        drop(cancelled);
+        // The caller released its turn, but the worker is still in the syscall.
+        assert_eq!(queued.now_or_never(), Some(None));
+        release.send(3).unwrap();
+    }
 
     #[test]
     fn notification_patch_keeps_omitted_credentials_only_for_the_same_endpoint() {

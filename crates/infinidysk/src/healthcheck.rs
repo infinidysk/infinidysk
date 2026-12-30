@@ -6,9 +6,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-#[cfg(any(target_os = "linux", test))]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
@@ -191,7 +189,7 @@ impl Healthcheck {
         if let Some(outcome) = mount_state(device, &self.mount.borrow()) {
             return outcome;
         }
-        match bounded(&self.asking, CHECK_TIMEOUT, move || {
+        match check_mount(&self.asking, CHECK_TIMEOUT, move || {
             infinidysk_mount::answers(&dir)
         })
         .await
@@ -214,33 +212,55 @@ fn mount_state(device: bool, state: &Result<Kernel, String>) -> Option<Outcome> 
     }
 }
 
-/// Clears the in-flight flag when the blocking call returns, even by panic.
 #[cfg(any(target_os = "linux", test))]
+async fn check_mount(
+    asking: &Arc<AtomicBool>,
+    limit: Duration,
+    call: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + limit;
+    match bounded(asking, "healthcheck", deadline, call).await {
+        Ok(result) => result.map_err(|error| error.to_string()),
+        Err(ProbeError::Busy) => Err("an earlier check still waits for an answer".to_owned()),
+        Err(ProbeError::Spawn(error)) => Err(format!("could not start the check: {error}")),
+        Err(ProbeError::Panicked) => Err("the check panicked".to_owned()),
+        Err(ProbeError::TimedOut) => Err(format!("no answer within {} s", limit.as_secs())),
+    }
+}
+
+pub(crate) enum ProbeError {
+    Busy,
+    Spawn(std::io::Error),
+    Panicked,
+    TimedOut,
+}
+
+/// Clears the in-flight flag when the blocking call returns, even by panic.
 struct Asked(Arc<AtomicBool>);
 
-#[cfg(any(target_os = "linux", test))]
 impl Drop for Asked {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
 }
 
-/// Runs `call` on its own thread for up to `limit`. A call that overruns keeps its
+/// Waits until `deadline` for `call` on its own thread. A call that overruns keeps its
 /// thread; until it returns, later calls fail at once instead of piling up threads.
 /// Not the blocking pool: the runtime waits for that on shutdown, and a hung mount
 /// would then hold up the exit.
-#[cfg(any(target_os = "linux", test))]
-async fn bounded<F>(asking: &Arc<AtomicBool>, limit: Duration, call: F) -> Result<(), String>
-where
-    F: FnOnce() -> std::io::Result<()> + Send + 'static,
-{
+pub(crate) async fn bounded<T: Send + 'static>(
+    asking: &Arc<AtomicBool>,
+    name: &'static str,
+    deadline: tokio::time::Instant,
+    call: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ProbeError> {
     if asking.swap(true, Ordering::AcqRel) {
-        return Err("an earlier check still waits for an answer".to_owned());
+        return Err(ProbeError::Busy);
     }
     let asked = Asked(Arc::clone(asking));
     let (done, answer) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
-        .name("healthcheck".to_owned())
+        .name(name.to_owned())
         .spawn(move || {
             // Clear the flag before answering, so the next check never sees it set.
             let answer = {
@@ -249,13 +269,11 @@ where
             };
             let _ = done.send(answer);
         })
-        .map_err(|error| format!("could not start the check: {error}"))?;
-    match tokio::time::timeout(limit, answer).await {
-        Ok(Ok(Ok(()))) => Ok(()),
-        Ok(Ok(Err(error))) => Err(error.to_string()),
-        Ok(Err(_)) => Err("the check panicked".to_owned()),
-        Err(_) => Err(format!("no answer within {} s", limit.as_secs())),
-    }
+        .map_err(ProbeError::Spawn)?;
+    tokio::time::timeout_at(deadline, answer)
+        .await
+        .map_err(|_| ProbeError::TimedOut)?
+        .map_err(|_| ProbeError::Panicked)
 }
 
 pub fn router(check: Arc<Healthcheck>) -> Router {
@@ -356,15 +374,17 @@ mod tests {
     async fn a_hung_check_holds_one_thread_and_fails_the_next_at_once() {
         let asking = Arc::new(AtomicBool::new(false));
         let (release, hung) = std::sync::mpsc::channel::<()>();
-        let limit = Duration::from_millis(50);
-        let first = bounded(&asking, limit, move || {
-            let _ = hung.recv();
-            Ok(())
+        let (reply, dropped) = tokio::sync::oneshot::channel::<()>();
+        let limit = Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        let first = bounded(&asking, "healthcheck", deadline, move || {
+            let _ = hung.recv_timeout(limit);
+            reply
         })
         .await;
-        assert!(first.unwrap_err().starts_with("no answer"));
+        assert!(matches!(first, Err(ProbeError::TimedOut)));
         let started = Instant::now();
-        let second = bounded(&asking, Duration::from_secs(60), || {
+        let second = check_mount(&asking, limit, || {
             panic!("a second call must not start while the first hangs")
         })
         .await;
@@ -372,11 +392,10 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
 
         release.send(()).unwrap();
-        while asking.load(Ordering::Acquire) {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(bounded(&asking, limit, || Ok(())).await, Ok(()));
-        let error = bounded(&asking, limit, || Err(std::io::Error::other("gone"))).await;
+        // The worker drops its undeliverable reply after clearing the flag.
+        assert!(tokio::time::timeout(limit, dropped).await.unwrap().is_err());
+        assert_eq!(check_mount(&asking, limit, || Ok(())).await, Ok(()));
+        let error = check_mount(&asking, limit, || Err(std::io::Error::other("gone"))).await;
         assert_eq!(error, Err("gone".to_owned()));
     }
 
@@ -390,10 +409,11 @@ mod tests {
                 .build()
                 .unwrap();
             let asking = Arc::new(AtomicBool::new(false));
-            let result = runtime.block_on(bounded(&asking, Duration::from_millis(50), move || {
-                let _ = hung.recv();
-                Ok(())
-            }));
+            let result =
+                runtime.block_on(check_mount(&asking, Duration::from_millis(50), move || {
+                    let _ = hung.recv();
+                    Ok(())
+                }));
             drop(runtime);
             stopped.send(result).unwrap();
         });
