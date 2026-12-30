@@ -1,6 +1,6 @@
 import { Fragment, type ReactNode, useState } from "react";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowRight, ChevronRight, CircleAlert, Loader2, ScrollText, TriangleAlert } from "lucide-react";
+import { ArrowRight, CircleAlert, Loader2, ScrollText, TriangleAlert } from "lucide-react";
 import type { TFunction } from "i18next";
 import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
@@ -11,7 +11,6 @@ import type { MessageKey } from "./i18n";
 import type { Settings as Doc } from "./settings";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -21,6 +20,7 @@ import {
   ConfirmDialog,
   Failure,
   Field,
+  HowItWorks,
   InfoTip,
   Locked,
   NumberInput,
@@ -690,31 +690,6 @@ function RecoveryJob({
   );
 }
 
-/** The job's rules behind a disclosure, so its InfoTip stays one sentence. */
-function HowItWorks({ job }: { job: Job }) {
-  const { t } = useTranslation();
-  return (
-    <Collapsible className="group/how mt-2">
-      <CollapsibleTrigger
-        aria-label={t(jobHow[job])}
-        className="text-muted-foreground hover:text-foreground relative flex items-center gap-1 rounded-sm text-xs font-medium after:absolute after:-inset-x-2 after:-inset-y-1.5"
-      >
-        <ChevronRight className="size-3.5 transition-transform group-data-[state=open]/how:rotate-90" />
-        {t("maintenance.job.how_it_works")}
-      </CollapsibleTrigger>
-      <CollapsibleContent>
-        <ul className="text-muted-foreground mt-2 max-w-prose list-disc space-y-1 pl-4 text-xs">
-          {(Object.keys(jobRules) as (keyof typeof jobRules)[])
-            .filter((id) => id.startsWith(`${job}/`))
-            .map((id) => (
-              <li key={id}>{t(jobRules[id])}</li>
-            ))}
-        </ul>
-      </CollapsibleContent>
-    </Collapsible>
-  );
-}
-
 function StepNumber({ step }: { step: number }) {
   return (
     <span className="bg-muted text-muted-foreground mr-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded text-xs tabular-nums">
@@ -785,7 +760,13 @@ export function JobCard({
             <InfoTip label={t(jobAbout[job.job])}>{t(jobTips[job.job])}</InfoTip>
           </div>
           <p className="text-muted-foreground mt-0.5 text-xs">{t(jobBlurbs[job.job])}</p>
-          <HowItWorks job={job.job} />
+          <HowItWorks label={t(jobHow[job.job])}>
+            {(Object.keys(jobRules) as (keyof typeof jobRules)[])
+              .filter((id) => id.startsWith(`${job.job}/`))
+              .map((id) => (
+                <li key={id}>{t(jobRules[id])}</li>
+              ))}
+          </HowItWorks>
         </div>
         {job.always_scheduled ? (
           <span className="text-muted-foreground shrink-0 text-xs">{t("maintenance.schedule.always")}</span>

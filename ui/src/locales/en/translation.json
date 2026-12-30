@@ -333,6 +333,8 @@
   },
   "common": {
     "actions": "Actions",
+    "advanced_changed_one": "{{count, number}} changed",
+    "advanced_changed_other": "{{count, number}} changed",
     "advanced_settings": "Advanced settings",
     "cancel": "Cancel",
     "clear_filters": "Clear filters",
@@ -355,6 +357,7 @@
       "previous": "Previous"
     },
     "remove": "Remove",
+    "reset_default": "Reset to default",
     "save_changes": "Save changes",
     "selection": {
       "clear": "Clear selection",
@@ -2010,6 +2013,7 @@
       "without_set_one": "{{count, number}} posted files this file reads name no PAR2 set",
       "without_set_other": "{{count, number}} posted files this file reads name no PAR2 set"
     },
+    "enable_advanced": "Turn on PAR2 repair in <link>Settings → Health monitoring → Advanced settings</link> and restart first.",
     "jobs": {
       "cancel": "Cancel job",
       "current": "Current job",
@@ -2085,8 +2089,7 @@
       "cancel_requested": "Cancellation requested",
       "check_queued": "Availability check queued",
       "repair_queued": "PAR2 repair queued"
-    },
-    "turn_on_hint": "Turn on PAR2 repair in <link>Settings → Health monitoring</link> and restart first."
+    }
   },
   "performance": {
     "advanced": {
@@ -2776,6 +2779,7 @@
         "redirect_uri": "Redirect URI",
         "redirect_uri_hint": "Register exactly this address at your identity provider. Empty uses <code>{{callback}}</code> when the server sees the same address; behind a TLS proxy, set the public URL or list the proxy under trusted proxies.",
         "scopes": "Scopes",
+        "scopes_hint": "Space-separated permissions to request at sign-in. Only change these if your identity provider requires it.",
         "username_claim": "Username claim",
         "username_claim_hint": "Falls back to preferred_username, email, then sub."
       }
@@ -2893,14 +2897,17 @@
       "media_hint": "Lists codecs, resolution and audio tracks once a file passes its first check.",
       "media_tip": "ffprobe reads each container once, only while nothing is streaming or importing. The Docker image includes ffprobe.",
       "par2": "PAR2 repair",
-      "par2_about": "About PAR2 repair",
-      "par2_hint": "Rebuilds missing articles from the release’s PAR2 files when an import fails or no Arr can replace a broken file. Takes effect after a restart.",
-      "par2_tip": "A repair reads the whole release about three times, and an import can wait hours for it. Limits: 16 GB per release, 8 missing slices per PAR2 set, one hour per attempt and 4 GB of saved repairs. Broken files are repaired automatically only while Replace broken files automatically is on. If a repair fails, a file that no Arr imported stays in Needs action and is not deleted.",
+      "par2_cost": "Rebuilds missing articles from PAR2 files. A repair can read the whole release several times, use substantial CPU and provider quota, and delay a damaged import for hours. Takes effect after a restart.",
+      "par2_how": "How it works for PAR2 repair",
+      "par2_imports": "Healthy imports skip repair. Other imports can continue while a damaged one waits.",
+      "par2_library": "For automatic library repairs, also turn on Replace broken files automatically. You can start a check or repair in the Explorer either way.",
+      "par2_limits": "Limits are 16 GB per release, 8 missing slices per PAR2 set, one hour per attempt and 4 GB of saved repairs.",
+      "par2_saved": "Turning this off keeps saved repairs. Health monitoring still keeps unowned files that had a repair job for the current NZB.",
       "repair": "Repair",
       "routine": "Routine checks",
       "routine_hint": "Checks every file on a schedule that slows as it ages. Re-checks you start and problems found during playback are handled either way.",
       "sample": "Health sample size",
-      "sample_hint": "Used for scheduled checks, re-checks and playback reports. At 100%, every article is checked for availability; the whole file is not downloaded.",
+      "sample_cost": "Larger samples send more requests to your providers during routine checks, re-checks and playback investigations. At 100%, every article is checked for availability without downloading the whole file.",
       "tolerance": "Keep files with small gaps",
       "tolerance_hint": "A video missing a few small pieces keeps playing, with a brief glitch, instead of being replaced.",
       "unowned": "Broken files not imported by an Arr",
@@ -2910,7 +2917,6 @@
     },
     "imports": {
       "arr_queue": "Arr queue",
-      "availability_hint": "Checks article availability before import completes. At 100%, a passed import counts as its first health check. The sample alone can miss misplaced articles.",
       "blocklist": "Blocked files",
       "blocklist_add": "Add pattern",
       "blocklist_empty": "None. Only the built-in list applies.",
@@ -2925,12 +2931,21 @@
       "concurrency_about": "About imports at once",
       "concurrency_hint": "More clear a long queue sooner but share your provider connections.",
       "concurrency_tip": "Playback always goes first. Lowering it lets running imports finish.",
+      "history": "Completed download history (days)",
+      "history_hint": "Keep entries for 1 to {{max, number}} days or until removed. Expiring entries leaves downloads in place. Failed downloads and health checks stay in history for 30 days.",
+      "history_never": "Never expire",
+      "history_unlimited": "History and its NZBs can grow indefinitely, increasing backup size. Remove unlinked files skips downloads still in history. Remove unread downloads can still delete them.",
+      "nzb_lifetime": "Starts when the last job, history entry or file stops using the NZB. Set to 0 to delete it immediately.",
+      "nzb_reuse": "Sending the same NZB again reuses the stored copy.",
       "panel": "Imports",
       "retention": "Keep unused NZBs (days)",
       "retention_about": "About keep unused NZBs (days)",
-      "retention_hint": "How long an NZB stays stored after its job and files are gone. 0 deletes it at once.",
-      "retention_tip": "So the same NZB sent again reuses it. History itself is forgotten after 30 days; downloads stay.",
       "sample": "Import sample size",
+      "sample_cost": "Larger samples check more articles and can slow imports. At 100%, a passed import counts as its first health check. Sampling alone can miss misplaced articles.",
+      "shorten_confirm": "Save shorter retention",
+      "shorten_message_one": "The next daily cleanup will permanently remove completed entries older than one day. Downloads stay, but Remove unlinked files can later delete files without library links.",
+      "shorten_message_other": "The next daily cleanup will permanently remove completed entries older than {{count, number}} days. Downloads stay, but Remove unlinked files can later delete files without library links.",
+      "shorten_title": "Keep less download history?",
       "verify_offsets": "Verify article offsets",
       "verify_offsets_hint": "Reads whole files before import completes to find missing parts hidden by duplicates. This slows imports and can use substantial provider quota."
     },
@@ -3093,8 +3108,8 @@
         "hint": "The test passed. Reconnect to use the saved settings again."
       },
       "recovery": "Save recovery data",
+      "recovery_enable_par2": "Saves nothing until you turn on <link>PAR2 repair</link> and restart.",
       "recovery_hint": "Keeps PAR2 recovery data that a repair already read, for damage found after the volumes expire. Downloads nothing extra from Usenet.",
-      "recovery_needs_par2": "Saves nothing until PAR2 repair is on.",
       "recovery_needs_store": "Turn on Store repairs in my bucket first.",
       "region": "Region",
       "region_hint": "Use us-east-1 or auto when the service has no regions.",

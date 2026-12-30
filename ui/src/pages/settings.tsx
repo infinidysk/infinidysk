@@ -50,6 +50,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -57,13 +58,16 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrig
 import { Slider } from "@/components/ui/slider";
 import { TagInput } from "@/components/ui/tag-input";
 import {
+  AdvancedSettings,
   choiceCard,
   ConfirmDialog,
   DiscardDialog,
   Failure,
   Field,
+  HowItWorks,
   IconButton,
   InfoTip,
+  inlineLink,
   Loading,
   Locked,
   NumberInput,
@@ -98,13 +102,13 @@ const strategies: { value: Schemas["ImportStrategy"]; title: MessageKey; blurb: 
   },
 ];
 
-const inlineLink = "hover:text-foreground relative underline underline-offset-4 after:absolute after:-inset-y-1 after:inset-x-0";
-
 function randomKey(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+// An empty number input is NaN. JSON alone would make it equal to "Never expire" (null).
+const comparable = (value: unknown) => JSON.stringify(value, (_, v) => (Number.isNaN(v) ? "NaN" : v));
+const same = (a: unknown, b: unknown) => comparable(a) === comparable(b);
 /** The value at a dotted settings path, like `sab.api_key`. */
 const at = (doc: unknown, path: string): unknown => path.split(".").reduce((v, k) => (isObject(v) ? v[k] : undefined), doc);
 
@@ -826,6 +830,9 @@ export function Settings() {
   const bucketCheck = useBucketCheck();
   const bucketTest = useRef<HTMLButtonElement>(null);
   const saveButton = useRef<HTMLButtonElement>(null);
+  const [shortenHistory, setShortenHistory] = useState(false);
+  // Keep the typed period while "Never expire" temporarily replaces it in the draft.
+  const previousHistoryDays = useRef<number | null>(null);
   const [bucketOff, setBucketOff] = useState(false);
   const bucketEstimate = useBucketEstimate(slug === "health" && !!settings.data && bucketShown(settings.data));
   const [preview, setPreview] = useState<PreviewRequest | null>(null);
@@ -902,6 +909,7 @@ export function Settings() {
     setDraft((d) => (d ? { ...d, [key]: { ...d[key], ...value } } : d));
   const discard = () => {
     setDraft(view.settings);
+    previousHistoryDays.current = null;
     setDiscards((n) => n + 1);
     inFlight.current = [];
     setRefused(null);
@@ -910,6 +918,13 @@ export function Settings() {
     if (unread) void settings.refetch();
   };
   const saved = view.settings;
+  const defaults = view.advanced_defaults;
+  const historyDays = draft.queue.history_retention_days;
+  const setNeverExpire = (never: boolean) => {
+    const days = previousHistoryDays.current ?? saved.queue.history_retention_days ?? defaults.history_retention_days;
+    previousHistoryDays.current = never && Number.isFinite(historyDays) ? historyDays : null;
+    patch("queue", { history_retention_days: never ? null : days });
+  };
   const secrets = { revision: view.revision, cleared, saving };
   const ssoSaved = saved.auth.oidc.issuer !== "";
   const proven = auth.data?.method === "sso" && auth.data.sso_current;
@@ -946,6 +961,7 @@ export function Settings() {
         // masked) and keeps the edits made since.
         base.current = { ...from, settings: draft };
         inFlight.current = [];
+        if (latest.current === draft) previousHistoryDays.current = null;
         setRefused(null);
         // The save moved the revision, so an earlier test no longer counts.
         bucketCheck.reset();
@@ -967,6 +983,11 @@ export function Settings() {
     if (bucket.blocked) {
       bucketTest.current?.scrollIntoView({ block: "center" });
       bucketTest.current?.focus({ preventScroll: true });
+      return;
+    }
+    const before = (base.current ?? view).settings.queue.history_retention_days;
+    if (historyDays != null && (before == null || historyDays < before)) {
+      setShortenHistory(true);
       return;
     }
     // Eviction can change this count while the page is open. Always confirm.
@@ -1000,6 +1021,16 @@ export function Settings() {
   const fieldError = (path: string, ...also: string[]) => {
     const message = invalid(path, ...also);
     return message && <span lang="en">{message}</span>;
+  };
+  type Groups = Pick<Doc, "health" | "queue" | "mount"> & { "auth.oidc": Schemas["Oidc"] };
+  const advanced = <S extends keyof Groups>(section: S, key: keyof Groups[S] & keyof typeof defaults) => {
+    const path = `${section}.${key}`;
+    const reset = () => {
+      const value = { [key]: defaults[key] };
+      if (section === "auth.oidc") oidc(value);
+      else patch(section, value);
+    };
+    return { changed: at(draft, path) !== defaults[key], reset: locked(path) ? undefined : reset, error: fieldError(path) };
   };
   const address = new URL(URL.canParse(saved.network.public_url) ? saved.network.public_url : location.origin);
   const urlBase = address.pathname.replace(/\/+$/, "");
@@ -1312,40 +1343,6 @@ export function Settings() {
                     />
                   </Field>
                   <Field
-                    id="health-import-percent"
-                    layout="row"
-                    label={
-                      <span className="flex w-full flex-wrap items-center justify-between gap-2">
-                        {label(t("settings.imports.sample"), "health.import_check_percent")}
-                        <span className="font-mono tabular-nums">
-                          {draft.health.import_check_percent === 100 ? t("settings.every_segment") : pct(draft.health.import_check_percent)}
-                        </span>
-                      </span>
-                    }
-                    hint={t("settings.imports.availability_hint")}
-                    error={fieldError("health.import_check_percent")}
-                  >
-                    <Slider
-                      id="health-import-percent"
-                      aria-label={t("settings.imports.sample")}
-                      aria-valuetext={draft.health.import_check_percent === 100 ? t("settings.every_segment") : pct(draft.health.import_check_percent)}
-                      min={5}
-                      max={100}
-                      step={5}
-                      disabled={locked("health.import_check_percent")}
-                      value={[draft.health.import_check_percent]}
-                      onValueChange={([import_check_percent]) => patch("health", { import_check_percent })}
-                    />
-                  </Field>
-                  <Toggle
-                    id="queue-verify-article-offsets"
-                    label={label(t("settings.imports.verify_offsets"), "queue.verify_article_offsets")}
-                    hint={t("settings.imports.verify_offsets_hint")}
-                    disabled={locked("queue.verify_article_offsets")}
-                    checked={draft.queue.verify_article_offsets}
-                    onChange={(verify_article_offsets) => patch("queue", { verify_article_offsets })}
-                  />
-                  <Field
                     label={label(t("settings.imports.blocklist"), "queue.extra_blocklist")}
                     hint={<Trans i18nKey="settings.imports.blocklist_hint" components={{ code: <code /> }} />}
                   >
@@ -1361,24 +1358,6 @@ export function Settings() {
                       empty={t("settings.imports.blocklist_empty")}
                     />
                   </Field>
-                  <Field
-                    id="queue-retention"
-                    layout="row"
-                    label={label(t("settings.imports.retention"), "queue.nzb_retention_days")}
-                    aside={<InfoTip label={t("settings.imports.retention_about")}>{t("settings.imports.retention_tip")}</InfoTip>}
-                    hint={t("settings.imports.retention_hint")}
-                    error={fieldError("queue.nzb_retention_days")}
-                  >
-                    <NumberInput
-                      id="queue-retention"
-                      className="w-28"
-                      min={0}
-                      max={3650}
-                      disabled={locked("queue.nzb_retention_days")}
-                      value={draft.queue.nzb_retention_days}
-                      onChange={(nzb_retention_days) => patch("queue", { nzb_retention_days })}
-                    />
-                  </Field>
                 </SettingsPanel>
                 <SettingsPanel title={t("settings.imports.arr_queue")}>
                   <Toggle
@@ -1391,6 +1370,100 @@ export function Settings() {
                     onChange={(queue_management) => patch("arr", { queue_management })}
                   />
                 </SettingsPanel>
+                <AdvancedSettings
+                  fields={{
+                    "health-import-percent": advanced("health", "import_check_percent"),
+                    "queue-verify-article-offsets": advanced("queue", "verify_article_offsets"),
+                    "queue-history": advanced("queue", "history_retention_days"),
+                    "queue-retention": advanced("queue", "nzb_retention_days"),
+                  }}
+                >
+                  <SettingsPanel>
+                    <Field
+                      id="health-import-percent"
+                      layout="row"
+                      label={
+                        <span className="flex w-full flex-wrap items-center justify-between gap-2">
+                          {label(t("settings.imports.sample"), "health.import_check_percent")}
+                          <span className="font-mono tabular-nums">
+                            {draft.health.import_check_percent === 100 ? t("settings.every_segment") : pct(draft.health.import_check_percent)}
+                          </span>
+                        </span>
+                      }
+                      hint={t("settings.imports.sample_cost")}
+                    >
+                      <Slider
+                        id="health-import-percent"
+                        aria-label={t("settings.imports.sample")}
+                        aria-valuetext={draft.health.import_check_percent === 100 ? t("settings.every_segment") : pct(draft.health.import_check_percent)}
+                        min={5}
+                        max={100}
+                        step={5}
+                        disabled={locked("health.import_check_percent")}
+                        value={[draft.health.import_check_percent]}
+                        onValueChange={([import_check_percent]) => patch("health", { import_check_percent })}
+                      />
+                    </Field>
+                    <Toggle
+                      id="queue-verify-article-offsets"
+                      label={label(t("settings.imports.verify_offsets"), "queue.verify_article_offsets")}
+                      hint={t("settings.imports.verify_offsets_hint")}
+                      disabled={locked("queue.verify_article_offsets")}
+                      checked={draft.queue.verify_article_offsets}
+                      onChange={(verify_article_offsets) => patch("queue", { verify_article_offsets })}
+                    />
+                    <Field
+                      id="queue-history"
+                      layout="row"
+                      label={label(t("settings.imports.history"), "queue.history_retention_days")}
+                      hint={
+                        <>
+                          {t("settings.imports.history_hint", { max: 3650 })}
+                          {historyDays == null && (
+                            <span className="text-warning-text mt-1 block">{t("settings.imports.history_unlimited")}</span>
+                          )}
+                        </>
+                      }
+                    >
+                      <div className="flex flex-wrap items-center gap-4">
+                        <NumberInput
+                          id="queue-history"
+                          className="w-24"
+                          min={1}
+                          max={3650}
+                          disabled={locked("queue.history_retention_days") || historyDays == null}
+                          value={historyDays ?? NaN}
+                          onChange={(history_retention_days) => patch("queue", { history_retention_days })}
+                        />
+                        <Label>
+                          <Checkbox
+                            checked={historyDays == null}
+                            disabled={locked("queue.history_retention_days")}
+                            onCheckedChange={(never) => setNeverExpire(never === true)}
+                          />
+                          {t("settings.imports.history_never")}
+                        </Label>
+                      </div>
+                    </Field>
+                    <Field
+                      id="queue-retention"
+                      layout="row"
+                      label={label(t("settings.imports.retention"), "queue.nzb_retention_days")}
+                      aside={<InfoTip label={t("settings.imports.retention_about")}>{t("settings.imports.nzb_reuse")}</InfoTip>}
+                      hint={t("settings.imports.nzb_lifetime")}
+                    >
+                      <NumberInput
+                        id="queue-retention"
+                        className="w-28"
+                        min={0}
+                        max={3650}
+                        disabled={locked("queue.nzb_retention_days")}
+                        value={draft.queue.nzb_retention_days}
+                        onChange={(nzb_retention_days) => patch("queue", { nzb_retention_days })}
+                      />
+                    </Field>
+                  </SettingsPanel>
+                </AdvancedSettings>
               </Section>
             )}
 
@@ -1405,32 +1478,6 @@ export function Settings() {
                     checked={draft.health.enabled}
                     onChange={(enabled) => patch("health", { enabled })}
                   />
-                  <Field
-                    id="health-percent"
-                    layout="row"
-                    label={
-                      <span className="flex w-full flex-wrap items-center justify-between gap-2">
-                        {label(t("settings.health.sample"), "health.check_percent")}
-                        <span className="font-mono tabular-nums">
-                          {draft.health.check_percent === 100 ? t("settings.every_segment") : pct(draft.health.check_percent)}
-                        </span>
-                      </span>
-                    }
-                    hint={t("settings.health.sample_hint")}
-                    error={fieldError("health.check_percent")}
-                  >
-                    <Slider
-                      id="health-percent"
-                      aria-label={t("settings.health.sample")}
-                      aria-valuetext={draft.health.check_percent === 100 ? t("settings.every_segment") : pct(draft.health.check_percent)}
-                      min={5}
-                      max={100}
-                      step={5}
-                      disabled={locked("health.check_percent")}
-                      value={[draft.health.check_percent]}
-                      onValueChange={([check_percent]) => patch("health", { check_percent })}
-                    />
-                  </Field>
                   <Toggle
                     id="health-media"
                     label={label(t("settings.health.media"), "health.media_probe")}
@@ -1479,15 +1526,6 @@ export function Settings() {
                     checked={draft.health.degraded_tolerance}
                     onChange={(degraded_tolerance) => patch("health", { degraded_tolerance })}
                   />
-                  <Toggle
-                    id="health-par2"
-                    label={label(t("settings.health.par2"), "health.par2_repair")}
-                    aside={<InfoTip label={t("settings.health.par2_about")}>{t("settings.health.par2_tip")}</InfoTip>}
-                    hint={t("settings.health.par2_hint")}
-                    disabled={locked("health.par2_repair")}
-                    checked={draft.health.par2_repair}
-                    onChange={(par2_repair) => patch("health", { par2_repair })}
-                  />
                 </SettingsPanel>
                 {bucketShown(view) && (
                   <BucketSettings
@@ -1502,6 +1540,56 @@ export function Settings() {
                     onChange={(value) => patch("par2_bucket", value)}
                   />
                 )}
+                <AdvancedSettings
+                  fields={{
+                    "health-percent": advanced("health", "check_percent"),
+                    "health-par2": advanced("health", "par2_repair"),
+                  }}
+                >
+                  <SettingsPanel>
+                    <Field
+                      id="health-percent"
+                      layout="row"
+                      label={
+                        <span className="flex w-full flex-wrap items-center justify-between gap-2">
+                          {label(t("settings.health.sample"), "health.check_percent")}
+                          <span className="font-mono tabular-nums">
+                            {draft.health.check_percent === 100 ? t("settings.every_segment") : pct(draft.health.check_percent)}
+                          </span>
+                        </span>
+                      }
+                      hint={t("settings.health.sample_cost")}
+                    >
+                      <Slider
+                        id="health-percent"
+                        aria-label={t("settings.health.sample")}
+                        aria-valuetext={draft.health.check_percent === 100 ? t("settings.every_segment") : pct(draft.health.check_percent)}
+                        min={5}
+                        max={100}
+                        step={5}
+                        disabled={locked("health.check_percent")}
+                        value={[draft.health.check_percent]}
+                        onValueChange={([check_percent]) => patch("health", { check_percent })}
+                      />
+                    </Field>
+                    <div>
+                      <Toggle
+                        id="health-par2"
+                        label={label(t("settings.health.par2"), "health.par2_repair")}
+                        hint={t("settings.health.par2_cost")}
+                        disabled={locked("health.par2_repair")}
+                        checked={draft.health.par2_repair}
+                        onChange={(par2_repair) => patch("health", { par2_repair })}
+                      />
+                      <HowItWorks label={t("settings.health.par2_how")}>
+                        <li>{t("settings.health.par2_imports")}</li>
+                        <li>{t("settings.health.par2_library")}</li>
+                        <li>{t("settings.health.par2_limits")}</li>
+                        <li>{t("settings.health.par2_saved")}</li>
+                      </HowItWorks>
+                    </div>
+                  </SettingsPanel>
+                </AdvancedSettings>
               </Section>
             )}
 
@@ -1733,15 +1821,23 @@ export function Settings() {
                       onPreview={(mount_dir) => previewChange({ mount_dir })}
                     />
                   </Field>
-                  <Toggle
-                    id="mount-epoch-times"
-                    label={label(t("settings.mount.epoch"), "mount.epoch_times")}
-                    hint={<Trans i18nKey="settings.mount.epoch_hint" components={{ code: <code /> }} />}
-                    disabled={locked("mount.epoch_times")}
-                    checked={draft.mount.epoch_times}
-                    onChange={(epoch_times) => patch("mount", { epoch_times })}
-                  />
                 </SettingsPanel>
+                <AdvancedSettings
+                  fields={{
+                    "mount-epoch-times": advanced("mount", "epoch_times"),
+                  }}
+                >
+                  <SettingsPanel>
+                    <Toggle
+                      id="mount-epoch-times"
+                      label={label(t("settings.mount.epoch"), "mount.epoch_times")}
+                      hint={<Trans i18nKey="settings.mount.epoch_hint" components={{ code: <code /> }} />}
+                      disabled={locked("mount.epoch_times")}
+                      checked={draft.mount.epoch_times}
+                      onChange={(epoch_times) => patch("mount", { epoch_times })}
+                    />
+                  </SettingsPanel>
+                </AdvancedSettings>
               </Section>
             )}
 
@@ -1870,31 +1966,6 @@ export function Settings() {
                       onChange={(e) => oidc({ redirect_uri: e.target.value })}
                     />
                   </Field>
-                  <Field id="oidc-scopes" label={label(t("settings.access.sso.scopes"), "auth.oidc.scopes")} error={fieldError("auth.oidc.scopes")}>
-                    <Input
-                      id="oidc-scopes"
-                      className="font-mono"
-                      // OpenID scope names. i18next-instrument-ignore-next-line
-                      placeholder="openid profile email"
-                      disabled={locked("auth.oidc.scopes")}
-                      value={draft.auth.oidc.scopes}
-                      onChange={(e) => oidc({ scopes: e.target.value })}
-                    />
-                  </Field>
-                  <Field
-                    id="oidc-username-claim"
-                    label={label(t("settings.access.sso.username_claim"), "auth.oidc.username_claim")}
-                    hint={t("settings.access.sso.username_claim_hint")}
-                    error={fieldError("auth.oidc.username_claim")}
-                  >
-                    <Input
-                      id="oidc-username-claim"
-                      className="font-mono"
-                      disabled={locked("auth.oidc.username_claim")}
-                      value={draft.auth.oidc.username_claim}
-                      onChange={(e) => oidc({ username_claim: e.target.value })}
-                    />
-                  </Field>
                   {auth.data?.account && (
                     <div className="space-y-2">
                       <Toggle
@@ -1916,6 +1987,36 @@ export function Settings() {
                       {passwordOffRefusal && <p className="text-destructive text-xs">{passwordOffRefusal}</p>}
                     </div>
                   )}
+                  <AdvancedSettings
+                    fields={{
+                      "oidc-scopes": advanced("auth.oidc", "scopes"),
+                      "oidc-username-claim": advanced("auth.oidc", "username_claim"),
+                    }}
+                  >
+                    <Field id="oidc-scopes" label={label(t("settings.access.sso.scopes"), "auth.oidc.scopes")} hint={t("settings.access.sso.scopes_hint")}>
+                      <Input
+                        id="oidc-scopes"
+                        className="font-mono"
+                        placeholder={defaults.scopes}
+                        disabled={locked("auth.oidc.scopes")}
+                        value={draft.auth.oidc.scopes}
+                        onChange={(e) => oidc({ scopes: e.target.value })}
+                      />
+                    </Field>
+                    <Field
+                      id="oidc-username-claim"
+                      label={label(t("settings.access.sso.username_claim"), "auth.oidc.username_claim")}
+                      hint={t("settings.access.sso.username_claim_hint")}
+                    >
+                      <Input
+                        id="oidc-username-claim"
+                        className="font-mono"
+                        disabled={locked("auth.oidc.username_claim")}
+                        value={draft.auth.oidc.username_claim}
+                        onChange={(e) => oidc({ username_claim: e.target.value })}
+                      />
+                    </Field>
+                  </AdvancedSettings>
                 </SettingsPanel>
                 <SettingsPanel title={t("settings.access.api.panel")}>
                   <SecretField
@@ -2012,6 +2113,14 @@ export function Settings() {
         </div>
       </div>
       <PreviewDialog request={preview} onClose={() => setPreview(null)} />
+      <ConfirmDialog
+        open={shortenHistory}
+        onOpenChange={setShortenHistory}
+        title={t("settings.imports.shorten_title")}
+        message={t("settings.imports.shorten_message", { count: historyDays ?? defaults.history_retention_days })}
+        confirm={t("settings.imports.shorten_confirm")}
+        onConfirm={send}
+      />
       <ConfirmDialog
         open={bucketOff}
         onOpenChange={setBucketOff}
