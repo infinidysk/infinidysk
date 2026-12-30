@@ -13,8 +13,8 @@ use infinidysk_core::crypt::{BLOCK, Key};
 /// Leading magic byte of codec v2 `.meta` files (`pkg/usenet/nzbcodec.go:codecMagicV2`).
 pub const CODEC_MAGIC_V2: u8 = 0xB1;
 
-/// Zstd decoder window cap (2^22 = 4 MiB; Decypharr encodes with a 1 MiB window).
-const MAX_ZSTD_WINDOW_LOG: u32 = 22;
+/// Decypharr v2.4 used windows up to 2^23 bytes. Upgrades retain codec v2 files.
+const MAX_ZSTD_WINDOW_LOG: u32 = 23;
 const MAX_HEADER_DECODED: usize = 16 << 20;
 const MAX_SEGMETA_DECODED: usize = 128 << 20;
 const MAX_MSGIDS_DECODED: usize = 128 << 20;
@@ -476,6 +476,20 @@ mod tests {
             assert_eq!(r.varint().unwrap(), v);
             assert!(r.is_empty());
         }
+    }
+
+    #[test]
+    fn decompress_accepts_older_windows_and_keeps_both_limits() {
+        // Zstd magic, flags, 2^23 window, final raw block of one byte, payload.
+        let mut frame = [0x28, 0xb5, 0x2f, 0xfd, 0, 0x68, 9, 0, 0, b'x'];
+        assert_eq!(decompress(&frame, 1).unwrap(), b"x");
+        assert_eq!(
+            decompress(&frame, 0),
+            Err("decompressed .meta region exceeds limit")
+        );
+
+        frame[5] = 0x69; // Next larger window, 2^23 + 2^20 bytes.
+        assert_eq!(decompress(&frame, 1), Err("zstd decompression failed"));
     }
 
     #[test]

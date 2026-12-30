@@ -276,8 +276,8 @@ pub(super) fn survey_blocking(
     // Inventory `.meta` files on disk so we can classify v2 vs legacy and report unmatched ones.
     let meta_files = scan_meta_dir(&meta_canon, &mut s);
 
-    // Decode all live `entries.db` records in deterministic key order, marking any
-    // case-insensitive key collisions as `EntrySlot::Conflict` so neither wins silently.
+    // Visit live keys in deterministic order. Mark case-insensitive collisions between
+    // library entries as `EntrySlot::Conflict` so neither wins silently.
     let mut entry_keys: Vec<&String> = entries_store.entries.keys().collect();
     entry_keys.sort();
     let mut entries_reader = entries_store.open_reader()?;
@@ -288,6 +288,11 @@ pub(super) fn survey_blocking(
         let raw = read_value_from(&mut entries_reader, live, "entries")?;
         if let Some(m) = &mut manifest {
             m.record(key, &raw);
+        }
+        // Keep system records such as __migration_status__ in the resume fingerprint.
+        // Their values use a different protobuf schema.
+        if key.starts_with("__") {
+            continue;
         }
         let entry = proto::decode_entry(&raw).map_err(|reason| Error::Database {
             name: "entries",
@@ -1295,6 +1300,51 @@ mod tests {
             buf.extend_from_slice(&crc.to_le_bytes());
         }
         std::fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn survey_skips_system_keys_but_rejects_corrupt_entries() {
+        use prost::Message as _;
+
+        let dir = std::env::temp_dir().join(format!("infinidysk-status-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("db")).unwrap();
+        std::fs::create_dir_all(dir.join("usenet/meta")).unwrap();
+        std::fs::write(dir.join("config.json"), b"{}").unwrap();
+        write_test_store(&dir.join("db/items.db"), &[]);
+        let path = dir.join("db/entries.db");
+        let entry = EntryProto {
+            protocol: "nzb".to_owned(),
+            info_hash: "job".to_owned(),
+            ..EntryProto::default()
+        }
+        .encode_to_vec();
+        let status = [0x10, 0x01]; // SystemMigrationStatusProto.total = 1
+        write_test_store(
+            &path,
+            &[
+                ("__migration_status__", &status),
+                ("__test", &[0x28, 0x01]), // Also skip records that decode as EntryProto.
+                ("job", &entry),
+            ],
+        );
+        let (tx, _rx) = tokio::sync::watch::channel((0, None));
+        let result = survey_blocking(&dir, &[], &tx, None);
+
+        write_test_store(&path, &[("job", &status)]);
+        let corrupt = survey_blocking(&dir, &[], &tx, None);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let report = result.unwrap();
+        assert_eq!(report.entries_total, 1);
+        assert_eq!(report.entries_nzb, 1);
+        assert!(!report.is_mixed_library());
+        std::assert_matches!(
+            corrupt,
+            Err(Error::Database {
+                name: "entries",
+                reason: "corrupt entry protobuf",
+            })
+        );
     }
 
     #[test]
