@@ -652,6 +652,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 ### Loading and progress
 
 - `Loading` (three `h-9` skeleton bars, `aria-busy`) for a first load. Shape skeletons like what they replace (rows, tiles, chart height) so nothing jumps when data lands (Supabase Empty States: mind layout shift): Overview renders its cards with titles, tile-grid skeletons and a plot-height skeleton.
+- No skeleton matches a list of any length. On a page that stacks several (Health), what follows a list stays hidden until that list has its first answer (`[&>[aria-busy]~*]:hidden` on the page), so the page fills from the top and nothing moves. All of them still load at the same time. A header action and a sidebar block keep their place while they load: disabled, or an empty box of their height.
 - Refetches keep the previous data on screen (`placeholderData: keepPreviousData`) and may dim it (`opacity-80`); never swap back to a skeleton.
 - Spinners (`Loader2 animate-spin`) only in buttons and inline status, never full page.
 - Progress: an `h-1.5 rounded-full bg-muted` track with a `bg-primary` fill, `role="progressbar"` with `aria-valuenow`, and the numbers as text beside it.

@@ -179,7 +179,9 @@ function Brand() {
 
 function Version() {
   const { t } = useTranslation();
-  const status = useQuery({ queryKey: ["status"], queryFn: () => body(api.GET("/api/v1/status")) }).data;
+  const query = useQuery({ queryKey: ["status"], queryFn: () => body(api.GET("/api/v1/status")) });
+  const status = query.data;
+  if (query.isPending) return <div className="h-12.5" />;
   if (!status) return null;
   // An unreleased build (edge, nightly) has changes past `version`, so it shows its own name.
   const label = status.build ?? status.version;
@@ -226,11 +228,13 @@ function Version() {
 function Now() {
   const { t } = useTranslation();
   // Kept fresh by the `live` server-sent event.
-  const live = useQuery({
+  const query = useQuery({
     queryKey: ["live"],
     queryFn: () => body(api.GET("/api/v1/live")),
     staleTime: Infinity,
-  }).data;
+  });
+  const live = query.data;
+  if (query.isPending) return <div className="h-11.5" />;
   if (!live) return null;
   const busy = live.providers.reduce((n, p) => n + p.active, 0);
   const max = live.providers.reduce((n, p) => n + p.max_connections, 0);
@@ -464,6 +468,7 @@ class PageBoundary extends Component<{ children: ReactNode }, { error?: Error }>
   }
 }
 
+/** The live status and the version keep their places while they load, so the account button between them stays put. */
 function Footer() {
   return (
     <div className="space-y-1 border-t p-2">
