@@ -265,9 +265,8 @@ async fn a_strm_folder_that_fails_its_check_keeps_the_preview() {
 #[cfg(target_os = "linux")]
 const FREEZE_CHILD: &str = "INFINIDYSK_TEST_FREEZE_ROOT";
 
-/// One runtime thread serves both the FUSE mount and the library task, so a blocking
-/// look at the mount from the task never returns. Reruns itself as the app's process
-/// and watches it from here.
+/// One runtime thread serves FUSE, HTTP and the library task. A blocking lookup on
+/// our mount would also stop Tokio's timers, so watch the app from another process.
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs FUSE: Linux, root and /dev/fuse"]
@@ -319,6 +318,8 @@ fn a_library_check_does_not_freeze_the_mount_it_checks() {
 
 #[cfg(target_os = "linux")]
 fn freeze_child(root: &Path) {
+    use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -343,9 +344,24 @@ fn freeze_child(root: &Path) {
         .await
         .unwrap();
         println!("MOUNTED");
+        // Keep both lookups cold. The direct path is skipped. The alias needs a
+        // FUSE lookup and then statfs on its parent, which reports zero free bytes.
+        let alias = root.join("alias");
+        tokio::fs::symlink(&mount, &alias).await.unwrap();
+        for (dir, expected) in [
+            (mount.join("missing-direct"), Value::Null),
+            (alias.join("missing-alias"), json!(0)),
+        ] {
+            let dir = utf8_percent_encode(dir.to_str().unwrap(), NON_ALPHANUMERIC);
+            let path = format!("/api/v1/performance?dir={dir}");
+            let (code, body) = admin(addr, "GET", &path, "").await;
+            assert_eq!(code, "HTTP/1.1 200 OK");
+            assert_eq!(body.get("free_bytes"), Some(&expected));
+        }
         check(addr).await;
         tokio::time::sleep(Duration::from_secs(1)).await;
-        admin(addr, "GET", "/api/v1/library", "").await;
+        let (code, _) = admin(addr, "GET", "/api/v1/library", "").await;
+        assert_eq!(code, "HTTP/1.1 200 OK");
         println!("CHECKED");
         cancel.cancel();
         join(server).await;

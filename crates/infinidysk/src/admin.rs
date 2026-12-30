@@ -53,6 +53,7 @@ pub use health::{
     ActionNeededFile, ActionNeededPage, CheckRepair, CheckResult, HealthCheckView,
     HealthHistoryEntry, ItemHealth, ScheduledCheck, StateCount, UserRequestAction, UserRequestView,
 };
+pub(crate) use settings::SpacePreview;
 pub use traces::TRACE_CAPACITY;
 
 const DEFAULT_PAGE: usize = 500;
@@ -67,6 +68,7 @@ pub struct Admin {
     pub health: Arc<Health>,
     pub repairs: Arc<crate::repair::Repairs>,
     pub live: Live,
+    pub(crate) space_preview: SpacePreview,
     pub metrics: Arc<Metrics>,
     pub arr: Arc<crate::arr::Discovery>,
     pub tests: provider_test::Tests,
