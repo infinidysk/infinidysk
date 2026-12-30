@@ -119,6 +119,8 @@ impl Health {
         if exhausted && status.hidden_until.is_none() {
             return self.budget_spent(item, status).await;
         }
+        let instances = self.arr.borrow().clone();
+        let claims = self.db.item_claims(item.id).await?;
         let lookup = self.released(writing, self.owner(item)).await?;
         if !matches!(lookup, Lookup::Unowned(_) | Lookup::Unrepairable(_))
             && let Some(until) = self.playback_retry(item, status)
@@ -166,13 +168,10 @@ impl Health {
                             Repair::Deleted,
                             &format!("{reason}; deleted"),
                         );
-                        if self
-                            .db
-                            .delete_after_check(&check, status.repair_request, || {
-                                self.playback_retry(item, status)
-                            })
-                            .await?
-                        {
+                        let removed = self
+                            .finish_delete(item, status, &check, (&instances, claims), None)
+                            .await?;
+                        if removed {
                             tracing::warn!(target: TARGET, path = %item.path, reason = %reason, "deleted a broken file no Arr can replace");
                         }
                         Ok(())
@@ -184,6 +183,11 @@ impl Health {
                 return self.give_up(item, status, &reason).await;
             }
         };
+        if !(self.eligible)(&arr) || !self.arr.borrow().contains(&arr) {
+            return self
+                .retry(item, status, "waiting for Arr identity verification", true)
+                .await;
+        }
         let (kind, ids) = owner.searches();
         let job_id = job.map(|j| j.to_string());
         let resume = status
@@ -885,11 +889,17 @@ impl Health {
             next_check: Some(now + HOUR_MS),
             ..status
         };
+        let instances = self.arr.borrow().clone();
+        let claims = self.db.item_claims(item.id).await?;
         let lookup = self.released(writing, self.owner(item)).await?;
         let again = match &lookup {
             Lookup::Found {
                 arr, owner, job, ..
-            } if !owner.replaced() && settings.auto_repair => {
+            } if !owner.replaced()
+                && settings.auto_repair
+                && (self.eligible)(arr)
+                && self.arr.borrow().contains(arr) =>
+            {
                 self.search_again(item, status, arr, owner, *job, writing)
                     .await?
             }
@@ -917,15 +927,20 @@ impl Health {
                 // Every linked successor reports before the file goes, also one whose
                 // report an earlier step or its webhook did not finish after the link.
                 self.report_successors(item).await?;
-                tracing::info!(target: TARGET, path = %item.path, arr = %arr.name, "replacement imported; deleting the broken file");
+
                 let message = if self.db.replacement_linked(item.id).await? {
                     format!("{} imported a replacement", arr.name)
                 } else {
                     format!("{} imported a replacement; its health is unknown", arr.name)
                 };
-                self.record(item, HealthResult::Missing, Repair::Replaced, &message)
-                    .await?;
-                return Ok(self.db.delete_item(item.id).await?);
+                let check = history_row(item, HealthResult::Missing, Repair::Replaced, &message);
+                if self
+                    .finish_delete(item, status, &check, (&instances, claims), Some(&arr))
+                    .await?
+                {
+                    tracing::info!(target: TARGET, path = %item.path, arr = %arr.name, "replacement imported and broken file removed");
+                }
+                return Ok(());
             }
             // An Arr that could not be asked is asked again in an hour, whichever call
             // failed. So is a fallback that started: the wait running out does not end
@@ -1114,7 +1129,46 @@ impl Health {
         Ok(())
     }
 
-    /// Finds the Arr instance and media that imported `item`.
+    /// Only an unchanged set of claims disproved by this lookup can retire.
+    async fn finish_delete(
+        &self,
+        item: &Item,
+        status: HealthStatus,
+        check: &infinidysk_db::HealthCheck,
+        (instances, claims): (&[Arr], Vec<infinidysk_db::ArrClaim>),
+        replaced: Option<&Arr>,
+    ) -> Result<bool, Error> {
+        use infinidysk_db::CheckedDelete;
+        let safe = || {
+            *self.arr.borrow() == instances
+                && self.category_fallback(item).is_none()
+                && claims.iter().all(|c| {
+                    instances.iter().any(|a| {
+                        a.id == c.instance
+                            && a.profile.repairs()
+                            && (self.eligible)(a)
+                            && replaced.is_none_or(|r| r == a)
+                    })
+                })
+        };
+        let result = if safe() {
+            self.db
+                .delete_checked(check, status.state, status.repair_request, &claims, || {
+                    self.playback_retry(item, status)
+                        .or_else(|| (!safe()).then(|| now_ms() + HOUR_MS))
+                })
+                .await?
+        } else {
+            CheckedDelete::Protected
+        };
+        if result == CheckedDelete::Protected {
+            self.give_up(item, status, "an Arr may still use this file")
+                .await?;
+        }
+        Ok(result == CheckedDelete::Deleted)
+    }
+
+    /// Finds the Arr instance and media that imported this item.
     async fn owner(&self, item: &Item) -> Result<Lookup, Error> {
         // `/content/<category>/<job>/<file…>`; the Arr saw it under `<category>/<job>/<file…>`.
         let Some(dropped) = item.path.strip_prefix("/content") else {
@@ -1143,14 +1197,17 @@ impl Health {
             .iter()
             .filter(|a| a.profile.repairs() || recorded.contains(&a.id))
             .cloned()
-            .partition(|a| a.profile.repairs());
+            .partition(|a| a.profile.repairs() && (self.eligible)(a));
         // A recorded owner that cannot repair still owns it, so it is never unowned.
-        let unrepairable = unrepairable.first().map(|a| {
-            Lookup::Unrepairable(format!(
-                "{} owns it but cannot be asked for a replacement",
-                a.name
-            ))
-        });
+        let unrepairable = unrepairable
+            .iter()
+            .find(|a| recorded.contains(&a.id))
+            .map(|a| {
+                Lookup::Unrepairable(format!(
+                    "{} owns it but cannot be asked for a replacement",
+                    a.name
+                ))
+            });
         let dir_name = job_dir.rsplit('/').next().unwrap_or_default();
         // Instances whose webhook told us they own it go first.
         instances.sort_by_key(|a| !recorded.contains(&a.id));
@@ -1231,7 +1288,12 @@ impl Health {
     fn category_fallback(&self, item: &Item) -> Option<Lookup> {
         let folder = item.path.strip_prefix("/content/")?.split_once('/')?.0;
         let mut failure = None;
-        for arr in self.arr.borrow().iter().filter(|a| a.profile.link_only()) {
+        for arr in self
+            .arr
+            .borrow()
+            .iter()
+            .filter(|a| a.profile.link_only() || !(self.eligible)(a))
+        {
             match (self.category_owner)(arr, folder) {
                 crate::CategoryMatch::Owned => {
                     return Some(Lookup::Unrepairable(format!(

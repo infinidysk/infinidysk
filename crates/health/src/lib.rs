@@ -126,6 +126,7 @@ type ActionObserver = Box<dyn Fn(&Item, bool) + Send + Sync>;
 
 pub struct Health {
     category_owner: CategoryOwner,
+    eligible: Box<dyn Fn(&Arr) -> bool + Send + Sync>,
     db: Db,
     client: Arc<Client>,
     arr: watch::Receiver<Vec<Arr>>,
@@ -170,6 +171,7 @@ impl Health {
         settings: watch::Receiver<Settings>,
     ) -> Result<Self, Error> {
         let http = reqwest::Client::builder()
+            .redirect(infinidysk_arr::redirects())
             // The S3 client turns on reqwest's HTTP/2; this one stays on HTTP/1.1.
             .http1_only()
             .timeout(Duration::from_secs(30))
@@ -179,6 +181,7 @@ impl Health {
             client,
             arr,
             settings,
+            eligible: Box::new(|_| true),
             category_owner: Box::new(|_, _| CategoryMatch::Other),
             importing: Box::new(|| false),
             streaming: Arc::new(|| false),
@@ -192,6 +195,16 @@ impl Health {
             wake: Notify::new(),
             par2: false,
         })
+    }
+
+    /// Discovery keeps a paused instance visible without allowing it to repair.
+    #[must_use]
+    pub fn with_arr_identity(
+        mut self,
+        eligible: impl Fn(&Arr) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.eligible = Box::new(eligible);
+        self
     }
 
     /// Checks whether a verified client uses the given category folder.
