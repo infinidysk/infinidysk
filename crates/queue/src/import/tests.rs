@@ -827,6 +827,35 @@ async fn a_held_conflict_is_rechecked_after_the_matching_provider_resets_its_quo
     assert_eq!((first.body_commands(), backup.body_commands()), (4, 2));
 }
 
+#[tokio::test]
+async fn a_completed_search_covers_repeated_slices_but_not_a_longer_tail() {
+    use infinidysk_testkit::{LoopbackServer, placed};
+
+    let mut meta = sample_output("tail", 1).meta;
+    let id = "tail-0@loopback";
+    let number = NonZeroU32::new(1);
+    meta.segment_lists_mut()[0].items[0].number = number;
+    let volume = Volume::of("data.bin".into(), &meta);
+    let server = LoopbackServer::start([placed(id, 1, 2, 4000, 0, &[7; 2000])])
+        .await
+        .unwrap();
+    let job = check_job(&check_client(&server, 1));
+    job.hold(
+        id.into(),
+        Held::whole(0, Bytes::from(vec![3; 1000])).with_part(Some(2)),
+    );
+    for at in [0, 4] {
+        assert_eq!(volume.read(&job, at, 4).await.unwrap(), [3; 4]);
+    }
+    assert_eq!(server.body_commands(), 1);
+    let wider = Expect::at_least(0, 1000).with_number(number);
+    assert_eq!(
+        job.body(id, Some(wider)).await.unwrap().as_ref(),
+        &[7; 2000]
+    );
+    assert_eq!(server.body_commands(), 2);
+}
+
 fn sample_output(prefix: &str, count: usize) -> Output {
     Output {
         path: vec!["media.mkv".to_owned()],

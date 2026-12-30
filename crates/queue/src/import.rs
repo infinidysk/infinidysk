@@ -231,8 +231,8 @@ struct Listing {
 /// where archive headers and the edges of members lie.
 struct Held {
     part: Option<u32>,
-    /// Number already checked for this copy during this import.
-    searched: Option<NonZeroU32>,
+    /// The completed search can rule out matches only within its bounds.
+    searched: Option<Expect>,
     /// Where yEnc places the body in its posted file. An id listed twice can name another
     /// part on another provider, so a body serves only this place.
     offset: u64,
@@ -249,7 +249,13 @@ struct Held {
 
 impl Held {
     fn conflicts(&self, expect: Expect) -> bool {
-        self.searched != expect.number && expect.conflicts(self.part)
+        expect.conflicts(self.part)
+            && !self.searched.is_some_and(|old| {
+                old.number == expect.number
+                    && (old.offset.is_none() || old.offset == expect.offset)
+                    && old.min_len <= expect.min_len
+                    && old.max_len >= expect.max_len
+            })
     }
 
     fn with_part(mut self, part: Option<u32>) -> Self {
@@ -351,7 +357,7 @@ impl First {
         listing: &Listing,
         index: usize,
         mut body: Body,
-        searched: Option<NonZeroU32>,
+        searched: Option<Expect>,
         headers: &Headers,
     ) -> Self {
         let segments = listing.ids.len();
@@ -649,7 +655,7 @@ impl Job {
         })
     }
 
-    /// One search per held copy and requested number, even if a scanner reads
+    /// One search per held copy and expectation, even if a scanner reads
     /// several small headers from the same article. Keep the actual posted part.
     fn checked(&self, id: &str, expect: Expect, winner: Option<&Body>) {
         if let Some(held) = self.bodies().entries.get_mut(id)
@@ -661,7 +667,7 @@ impl Job {
                 *held = Held::cut(body.offset, body.data.clone(), cut.start, cut.end)
                     .with_part(body.part);
             }
-            held.searched = expect.number;
+            held.searched = Some(expect);
         }
     }
 
@@ -670,7 +676,7 @@ impl Job {
         &self,
         id: &str,
         expect: Option<Expect>,
-    ) -> Result<(Bytes, Option<u32>, Option<NonZeroU32>), infinidysk_nntp::Error> {
+    ) -> Result<(Bytes, Option<u32>, Option<Expect>), infinidysk_nntp::Error> {
         let cached = self
             .bodies()
             .entries
@@ -723,9 +729,7 @@ impl Job {
                 }
                 other => {
                     if let Some((data, part, _)) = cached {
-                        if searched.is_some()
-                            && let Some(e) = expect
-                        {
+                        if let Some(e) = searched {
                             self.checked(id, e, None);
                         }
                         return Ok((data, part, searched));

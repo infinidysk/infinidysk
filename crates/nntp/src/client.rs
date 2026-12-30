@@ -1222,15 +1222,15 @@ impl Client {
         self.select_body(message_id, tag).await
     }
 
-    /// Import may hold a fallback across reads. Only remember a conflicting
-    /// number after every eligible provider answered. Inspections skip miss writes.
+    /// Import may hold a fallback across reads. Return the searched bounds
+    /// only after every eligible provider answered. Inspections skip miss writes.
     pub async fn import_body(
         &self,
         message_id: &str,
         probe: &Probe,
         expect: Option<Expect>,
         inspect: bool,
-    ) -> (Result<Body, Error>, Option<std::num::NonZeroU32>) {
+    ) -> (Result<Body, Error>, Option<Expect>) {
         let tag = Tag {
             workload: Workload::Queue,
             probe: Some(probe.clone()),
@@ -1243,7 +1243,7 @@ impl Client {
             ..Tag::UNTRACKED
         };
         let (body, exhausted) = self.select_with_repairs(message_id, tag).await;
-        (body, expect.filter(|_| exhausted).and_then(|e| e.number))
+        (body, expect.filter(|e| exhausted && e.number.is_some()))
     }
 
     /// A playback body racing a slow fetch of the same article: waits for an idle

@@ -226,8 +226,8 @@ impl Volume {
             match articles::read(job, &segment.id, expect, false).await {
                 Ok((Some(body), _)) if !bounds.conflicts(body.part) => (body.data, body.part, None),
                 Ok((_, searched)) => {
-                    if searched.is_some() {
-                        job.checked(&segment.id, bounds, None);
+                    if let Some(checked) = searched {
+                        job.checked(&segment.id, checked, None);
                     }
                     return Ok(bytes);
                 }

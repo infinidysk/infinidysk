@@ -2,7 +2,6 @@
 //! fetches count against an inspection's article budget.
 
 use std::future::Future;
-use std::num::NonZeroU32;
 
 use infinidysk_core::trace::Probe;
 use infinidysk_nntp::{Body, Expect, Workload};
@@ -99,9 +98,9 @@ where
 }
 
 enum Reply {
-    Found(Body, Option<NonZeroU32>),
-    Misplaced,
-    Missing,
+    Found(Body, Option<Expect>),
+    Misplaced(Option<Expect>),
+    Missing(Option<Expect>),
 }
 
 /// A misplaced first entry can be an extra copy ahead of the real header.
@@ -120,7 +119,7 @@ pub(super) async fn header(
             Some(First::keep(job, listing, 0, body, searched, headers)),
             false,
         )),
-        Reply::Misplaced => {
+        Reply::Misplaced(_) => {
             // Inspection stops at the first ID. Recovering a later header
             // can require placing every article of a source file.
             let Some(next) = listing.ids.get(1).filter(|s| !job.inspected() && *s != id) else {
@@ -134,7 +133,7 @@ pub(super) async fn header(
             let first = body.map(|body| First::keep(job, listing, 1, body, searched, headers));
             Ok((first, true))
         }
-        Reply::Missing => Ok((None, false)),
+        Reply::Missing(_) => Ok((None, false)),
     }
 }
 
@@ -166,10 +165,10 @@ pub(super) async fn read(
     id: &str,
     expect: Option<Expect>,
     scan: bool,
-) -> Result<(Option<Body>, Option<NonZeroU32>), Error> {
+) -> Result<(Option<Body>, Option<Expect>), Error> {
     Ok(match request(job, id, expect, scan).await? {
         Reply::Found(body, searched) => (Some(body), searched),
-        Reply::Missing | Reply::Misplaced => (None, None),
+        Reply::Missing(searched) | Reply::Misplaced(searched) => (None, searched),
     })
 }
 
@@ -195,11 +194,11 @@ async fn request(job: &Job, id: &str, expect: Option<Expect>, scan: bool) -> Res
         }
         Err(E::NotFound) => {
             job.missed(id);
-            Ok(Reply::Missing)
+            Ok(Reply::Missing(searched))
         }
-        Err(E::Placement(_)) => Ok(Reply::Misplaced),
+        Err(E::Placement(_)) => Ok(Reply::Misplaced(searched)),
         Err(E::CrcMismatch { .. } | E::Yenc(_) | E::TooLarge | E::InvalidArgument(_)) => {
-            Ok(Reply::Missing)
+            Ok(Reply::Missing(searched))
         }
         Err(error) => Err(Error::Retry(error)),
     }
