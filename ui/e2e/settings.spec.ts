@@ -798,3 +798,22 @@ test("the keyboard removes a category, except when the environment sets them", a
   await page.reload();
   await expect(remove).toBeDisabled();
 });
+
+test("on a narrow phone, the environment badge stays off the value beside it", async ({ signedIn: page }) => {
+  // German has the longest text for the badge, and "every article" is the longest value.
+  await page.addInitScript(() => localStorage.setItem("language", "de"));
+  await page.route("/api/v1/settings", async (route) => {
+    const view = (await api(page).get("/api/v1/settings")).json<Schemas["SettingsView"]>();
+    view.settings.health.check_percent = 100;
+    return route.fulfill({ json: { ...view, locked: ["health.check_percent"] } });
+  });
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.goto("/settings/health");
+  await expect(page.locator("html")).toHaveAttribute("lang", "de");
+  // The group is open, since the value is not the default.
+  const label = page.locator('label[for="health-percent"]');
+  await expect(label).toBeVisible();
+  const badge = (await label.locator("[data-slot=badge]").boundingBox())!;
+  const value = (await label.locator("xpath=following-sibling::span").boundingBox())!;
+  expect(badge.x + badge.width).toBeLessThanOrEqual(value.x);
+});

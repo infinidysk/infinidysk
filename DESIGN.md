@@ -711,7 +711,7 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 - **Description**: `text-xs text-muted-foreground`; constraints or effects in the present tense ("Created if missing."); one or two short sentences, longer explanations in an `InfoTip`.
 - **Error**: under the control in `text-xs text-destructive`, linked with `aria-describedby`; the control gets `aria-invalid`. Native constraints (`required`, `pattern`, `min`, `type`) catch the basics; server errors about a field go to that field.
 - **Number**: a cleared field stays empty and counts as unsaved; it is never read as 0 (`NumberInput`). A button that sends the draft without submitting the form checks `hasInvalidNumber` first.
-- **Locked**: a value set by an environment variable renders disabled with a `Set by environment` outline badge after the label, or below it where the row is narrow, the visible reason for the disabled control.
+- **Locked**: a value set by an environment variable renders disabled with a `Set by environment` outline badge after the label, or below it where the row is narrow, the visible reason for the disabled control. It is the one badge whose text wraps, since a translation can be wider than the label column of a phone.
 
 **Layout** (Supabase picks the layout by available width)
 
