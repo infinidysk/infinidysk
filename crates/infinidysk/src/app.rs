@@ -646,7 +646,7 @@ pub async fn serve_with_primary(
         record_playback_damage(fault_rx, Arc::clone(&health), db.clone()),
     );
     let mut experiments = infinidysk_core::experiments().to_vec();
-    experiments.retain(|name| name != "par2-repair");
+    experiments.retain(|name| !config::promoted_experiment(name));
     if !experiments.is_empty() {
         tracing::warn!(?experiments, "experiments on");
     }
@@ -654,8 +654,8 @@ pub async fn serve_with_primary(
     let unread = crate::metrics::unread::Unread::load(&db, replaced)
         .await
         .context("loading read recording")?;
-    // Installed before FUSE mounts so the first lookup and delete see the experiment.
-    if infinidysk_core::experiment(crate::client_delete::EXPERIMENT) {
+    // Install before FUSE mounts so even the first lookup gets the right directory modes.
+    if settings.webdav.client_delete {
         vfs.set_remover(crate::client_delete::remover(crate::client_delete::Parts {
             db: db.clone(),
             config: Arc::clone(&config),
@@ -1809,6 +1809,7 @@ impl Live {
         settings.mount.dir != self.mount_dir
             || settings.mount.fuse != self.fuse
             || settings.mount.epoch_times != self.epoch_times
+            || settings.webdav.client_delete != self.dav.vfs.can_remove()
             || tuning.read_ahead_memory_mb != self.tuning.read_ahead_memory_mb
             || tuning.fuse_max_readahead_kb != self.tuning.fuse_max_readahead_kb
             || tuning.fuse_max_background != self.tuning.fuse_max_background

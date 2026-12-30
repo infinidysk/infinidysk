@@ -1073,6 +1073,92 @@ async fn a_par2_experiment_opt_in_becomes_the_health_setting() {
     assert_eq!(state(&load(&[]).await), (false, false));
 }
 
+#[tokio::test]
+async fn client_delete_opt_ins_survive_upgrade_but_never_override_an_explicit_refusal() {
+    let db = Db::connect("sqlite::memory:").await.expect("connect");
+    let load = async |pairs: &[(&str, &str)]| {
+        let vars = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));
+        ConfigStore::load(db.clone(), vars).await.expect("load")
+    };
+    let off = ("INFINIDYSK__WEBDAV__CLIENT_DELETE", "false");
+    let list = (
+        "INFINIDYSK__EXPERIMENTS",
+        r#"["client-delete","win-floor"]"#,
+    );
+    for old in [("INFINIDYSK_EXPERIMENTS", "win-floor, client-delete"), list] {
+        let store = load(&[old]).await;
+        assert!(store.settings().webdav.client_delete);
+        assert!(store.locked().any(|path| path == "webdav.client_delete"));
+        assert!(!load(&[old, off]).await.settings().webdav.client_delete);
+    }
+    let webdav = "INFINIDYSK__WEBDAV";
+    let mut object = serde_json::json!({
+        "password": "placeholder-password", "download_key": "placeholder-key"
+    });
+    let login_json = object.to_string();
+    let login = (webdav, login_json.as_str());
+    let mut store = load(&[login, list]).await;
+    assert!(store.settings().webdav.client_delete);
+    store.save(store.settings().masked()).await.expect("save");
+    assert!(!load(&[]).await.settings().webdav.client_delete);
+    object["client_delete"] = false.into();
+    let denied_json = object.to_string();
+    let disabled = (webdav, denied_json.as_str());
+    let denied = load(&[disabled, list]).await;
+    assert!(!denied.settings().webdav.client_delete);
+
+    // Saved by an earlier version or restored from a backup. Both old names can coexist.
+    let saved = [
+        (
+            "experiments",
+            r#"["client-delete","par2-repair","win-floor"]"#,
+        ),
+        ("webdav", r#"{"user":"files"}"#),
+    ];
+    db.write_config(&saved, &[]).await.expect("write");
+    let empty = ("INFINIDYSK__EXPERIMENTS", "[]");
+    assert!(!load(&[empty]).await.settings().webdav.client_delete);
+    assert!(!load(&[login, empty]).await.settings().webdav.client_delete);
+    assert!(!load(&[disabled]).await.settings().webdav.client_delete);
+
+    // An old WebDAV object sets the entire login, including the default user.
+    // The deletion opt-in must survive both the upgrade and the first save.
+    let mut upgraded = load(&[login]).await;
+    assert!(upgraded.settings().webdav.client_delete);
+    assert_eq!(upgraded.settings().webdav.user, "admin");
+    for path in ["webdav.user", "webdav.password", "webdav.download_key"] {
+        assert!(upgraded.locked().any(|p| p == path), "{path}");
+    }
+    upgraded
+        .save(upgraded.settings().masked())
+        .await
+        .expect("save");
+    assert!(upgraded.settings().webdav.client_delete);
+    assert!(load(&[login]).await.settings().webdav.client_delete);
+    let restored = load(&[]).await;
+    assert!(restored.settings().webdav.client_delete);
+    assert_eq!(restored.settings().webdav.user, "files");
+    assert_eq!(restored.settings().webdav.password, Secret::default());
+    assert_eq!(restored.settings().webdav.download_key, Secret::default());
+
+    db.write_config(&saved, &[]).await.expect("write");
+    let mut locked = load(&[off]).await;
+    assert!(!locked.settings().webdav.client_delete);
+    locked.save(locked.settings().masked()).await.expect("save");
+
+    let mut store = load(&[]).await;
+    assert!(store.settings().webdav.client_delete);
+    assert_eq!(store.settings().webdav.user, "files");
+    assert!(store.settings().health.par2_repair);
+    assert_eq!(store.settings().experiments, ["win-floor"]);
+    let mut settings = store.settings().clone();
+    settings.webdav.client_delete = false;
+    store.save(settings).await.expect("turn off");
+    assert!(!load(&[]).await.settings().webdav.client_delete);
+}
+
 #[test]
 fn retired_idle_memory_trim_experiment_is_dropped_on_load() {
     let settings: Settings =

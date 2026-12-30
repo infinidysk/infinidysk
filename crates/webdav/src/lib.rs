@@ -1,8 +1,9 @@
 //! `WebDAV` over the virtual tree, plus `/view/<path>` downloads keyed by query string.
 //!
-//! Read-only except `/nzbs/<category>/<file>`, where `PUT` queues an NZB and `DELETE`
-//! drops a queued one. Links under `/completed-symlinks` appear as `<name>.rclonelink`
-//! files whose body is the link target.
+//! At `/nzbs/<category>/<file>`, `PUT` queues an NZB and `DELETE` drops a queued one.
+//! Links under `/completed-symlinks` appear as `<name>.rclonelink` files whose body is
+//! the link target. Deleting a link hides it. Authenticated clients can also delete
+//! eligible downloads under `/content` when file manager deletes are enabled.
 
 mod body;
 mod decypharr;

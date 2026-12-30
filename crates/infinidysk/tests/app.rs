@@ -1709,6 +1709,7 @@ async fn settings_patch_preserves_omissions_and_rejects_stale_writes() {
         &revision,
         json!({
             "providers": [provider(P1, Some("placeholder-provider"))],
+            "webdav": {"client_delete": true},
             "queue": {"history_retention_days": null}
         }),
     )
@@ -1716,7 +1717,11 @@ async fn settings_patch_preserves_omissions_and_rejects_stale_writes() {
     assert_eq!(code, ok, "{body}");
     let (revision, masked) = (body["revision"].clone(), body["settings"].clone());
     let mut settings = masked.clone();
-    // A client from before history retention existed must not shorten it to 30 days.
+    // An older client knows neither the file manager switch nor the history period.
+    settings["webdav"]
+        .as_object_mut()
+        .unwrap()
+        .remove("client_delete");
     settings["queue"]
         .as_object_mut()
         .unwrap()

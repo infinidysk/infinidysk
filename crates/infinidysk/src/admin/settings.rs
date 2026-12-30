@@ -21,8 +21,8 @@ pub(super) struct SettingsView {
     /// Dotted paths fixed by environment variables.
     locked: Vec<String>,
     /// Saved changes that apply only after a restart (mount directory, built-in FUSE
-    /// mount on or off, read-ahead memory, FUSE tuning, PAR2 repair, experiments, remote
-    /// rclone mount).
+    /// mount on or off, file manager deletes, read-ahead memory, FUSE tuning, PAR2 repair,
+    /// experiments, remote rclone mount).
     restart_required: bool,
     /// What `settings.experiments` may name.
     experiments: &'static [config::Experiment],
@@ -35,7 +35,9 @@ pub(super) struct SettingsView {
 /// Only the fields shown under Advanced settings. Never send a second settings
 /// document with credentials or generated keys.
 #[derive(Serialize, ToSchema)]
+#[expect(clippy::struct_excessive_bools, reason = "independent switch defaults")]
 struct AdvancedDefaults {
+    client_delete: bool,
     history_retention_days: u32,
     nzb_retention_days: u32,
     verify_article_offsets: bool,
@@ -53,6 +55,7 @@ impl Default for AdvancedDefaults {
         let health = config::Health::default();
         let oidc = config::Oidc::default();
         Self {
+            client_delete: config::WebDav::default().client_delete,
             history_retention_days: config::Queue::HISTORY_DAYS,
             nzb_retention_days: queue.nzb_retention_days,
             verify_article_offsets: queue.verify_article_offsets,
@@ -74,7 +77,10 @@ fn view(admin: &Admin, store: &ConfigStore) -> SettingsView {
         locked: store.locked().collect(),
         restart_required: admin.live.restart_required(store.settings()),
         experiments: &config::EXPERIMENTS,
-        env_experiments: infinidysk_core::env_experiments(),
+        env_experiments: infinidysk_core::env_experiments()
+            .into_iter()
+            .filter(|name| !config::promoted_experiment(name))
+            .collect(),
     }
 }
 
@@ -87,8 +93,8 @@ pub(super) async fn get_settings(State(admin): State<Arc<Admin>>) -> Json<Settin
     Json(view(&admin, &store))
 }
 
-/// Replaces settings. Older documents that omit `notification_destinations` or
-/// `queue.history_retention_days` keep the respective saved values. Send `[]` to clear
+/// Replaces settings. Older documents that omit `notification_destinations`,
+/// `webdav.client_delete` or `queue.history_retention_days` keep the saved values. Send `[]` to clear
 /// destinations or `null` for indefinite completed download history.
 #[utoipa::path(put, path = "/api/v1/settings", tag = "settings", request_body = Settings,
     responses(
@@ -104,12 +110,15 @@ pub(super) async fn put_settings(
         return Err(Fail::Bad("Expected a valid settings object".into()));
     };
     let keep_destinations = !tree.contains_key("notification_destinations");
+    let keep_client_delete = tree
+        .get("webdav")
+        .is_none_or(|webdav| webdav.get("client_delete").is_none());
     let keep_history = tree
         .get("queue")
         .is_none_or(|queue| queue.get("history_retention_days").is_none());
     let mut settings = config::decode_settings(serde_json::Value::Object(tree))?;
     let mut expected = None;
-    if keep_destinations || keep_history {
+    if keep_destinations || keep_history || keep_client_delete {
         let store = admin.config.read().await;
         if keep_destinations {
             // Masked secrets are restored on save for entries that keep their IDs.
@@ -119,7 +128,10 @@ pub(super) async fn put_settings(
         if keep_history {
             settings.queue.history_retention_days = store.settings().queue.history_retention_days;
         }
-        // A concurrent save may have changed either value.
+        if keep_client_delete {
+            settings.webdav.client_delete = store.settings().webdav.client_delete;
+        }
+        // A concurrent save may have changed an omitted value.
         expected = Some(store.revision());
     }
     write_settings(admin, settings, expected).await

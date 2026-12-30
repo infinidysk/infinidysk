@@ -2865,8 +2865,8 @@
         "title": "Providers"
       },
       "webdav": {
-        "description": "Credentials for media servers and other WebDAV clients",
         "discard": "Your unsaved changes to WebDAV will be lost.",
+        "overview": "Connection details, download links and permissions",
         "title": "WebDAV"
       }
     },
@@ -3155,8 +3155,8 @@
     },
     "preview_change": "Preview change",
     "restart": {
-      "applies": "The mount directory, mount file dates, read-ahead memory, FUSE tuning, PAR2 repair and experiments apply after a restart, which takes a few seconds.",
       "banner": "Some changes take effect after a restart.",
+      "changes": "Changes to the mount, file manager permissions, read-ahead memory, FUSE tuning, PAR2 repair and experiments take effect after a restart. This takes a few seconds.",
       "confirm": "Restart now",
       "done": "Restarted",
       "idle": "Nothing is streaming or importing right now.",
@@ -3234,6 +3234,12 @@
       "address": "Address",
       "address_copy": "Copy address",
       "clear_password": "Clear saved password",
+      "client_delete": "Allow deletions",
+      "client_delete_hint": "Anyone with the WebDAV login or write access to the FUSE mount can permanently delete downloads in categories no Arr uses. infinidysk does not ask for confirmation. Changes take effect after a restart.",
+      "client_delete_history": "Deleting a download folder removes its history entry. Deleting files inside it keeps the entry.",
+      "client_delete_how": "How it works for deletions",
+      "client_delete_limits": "You cannot delete files that clients have open for reading or downloads imported by an Arr. If infinidysk cannot check which categories an Arr uses, it refuses the delete.",
+      "client_delete_scope": "You can delete download folders and their contents under <code>/content</code>. Category folders stay.",
       "connection": "Connection",
       "download_key": "Download key",
       "download_key_copy": "Copy download key",
