@@ -270,28 +270,31 @@ function FieldLabel({
       {label}
     </Label>
   );
-  if (!aside && !reset && value == null) return text;
+  if (!aside && !field?.reset && value == null) return text;
   return (
-    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+    <div className="flex items-center gap-2">
       {text}
       {aside}
-      {id && reset && (
+      {id && field?.reset && (
         <IconButton
           id={`${id}-reset`}
           label={field.resetLabel ?? t("common.reset_default")}
           aria-labelledby={`${id}-reset ${id}-label`}
           size="icon-xs"
-          // Taller than the text, but the row keeps its height when the button appears.
-          className="-my-1.5"
+          // It keeps its place while there is nothing to reset, and its margin keeps the row as low as the text. So
+          // nothing moves when it appears.
+          className={cn("-my-1.5", !reset && "invisible")}
           onClick={() => {
-            reset();
+            field.reset?.();
             requestAnimationFrame(() => focusSetting(id));
           }}
         >
           <RotateCcw />
         </IconButton>
       )}
-      {value != null && <span className="ml-auto font-mono text-sm leading-none font-medium tabular-nums">{value}</span>}
+      {value != null && (
+        <span className="ml-auto shrink-0 font-mono text-sm leading-none font-medium whitespace-nowrap tabular-nums">{value}</span>
+      )}
     </div>
   );
 }

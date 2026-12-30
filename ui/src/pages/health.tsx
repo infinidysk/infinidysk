@@ -116,7 +116,7 @@ function Summary() {
     queryKey: ["health", "summary"],
     queryFn: () => body(api.GET("/api/v1/health/summary")),
   });
-  if (summary.isPending) return <Loading />;
+  if (!summary.isFetched) return <Loading />;
   if (!summary.data?.length) return null;
   return (
     <div className="mb-6 flex flex-wrap gap-x-6 gap-y-2">
@@ -153,7 +153,7 @@ function Reconcile() {
     },
   });
   const [deleting, setDeleting] = useState<Schemas["HeldReconcile"]>();
-  if (held.isPending) return <Loading />;
+  if (!held.isFetched) return <Loading />;
   if (!held.data?.length) return null;
   return (
     <section className="mb-6">
@@ -518,7 +518,10 @@ function Attention() {
       setSelectingAll(false);
     }
   };
-  if (list.isPending) return <Loading />;
+  // Not on a later page, which is a new query with the rows of the last one.
+  if (list.isPending && !list.isFetched) return <Loading />;
+  // A failed list loads again.
+  if (!data && !list.isError) return null;
   // A failure shows with the last result and the selection, which stay until the next action even when no page could be
   // read.
   // A failed refresh can keep an earlier empty answer; its error still shows.
@@ -740,7 +743,7 @@ function Rejected() {
     queryKey: ["health", "rejected"],
     queryFn: () => body(api.GET("/api/v1/health/rejected")),
   });
-  if (rejected.isPending) return <Loading />;
+  if (!rejected.isFetched) return <Loading />;
   if (!rejected.data?.length) return null;
   return (
     <section className="mb-6">
@@ -796,7 +799,7 @@ function Disabled() {
   const { t } = useTranslation();
   const settings = useSettings();
   const view = settings.data;
-  if (settings.isPending) return <Loading />;
+  if (!settings.isFetched) return <Loading />;
   if (!view || view.settings.health.enabled) return null;
   const locked = view.locked.some((l) => l === "health" || l === "health.enabled");
   return (
@@ -829,11 +832,13 @@ function Schedule() {
     queryFn: () => body(api.GET("/api/v1/health/schedule")),
     refetchInterval: 60_000,
   });
-  if (schedule.isPending) return <Loading />;
+  if (!schedule.isFetched) return <Loading />;
   return (
     <section className="mb-6">
       <h2 className="mb-3 font-medium">{t("health.schedule.title")}</h2>
-      {schedule.isError ? (
+      {schedule.isPending ? (
+        <Loading />
+      ) : schedule.isError ? (
         <Failure error={schedule.error} />
       ) : (
         <Panel>
@@ -887,8 +892,9 @@ export function Health() {
   });
 
   return (
-    // No skeleton can match lists of any length, so what follows one stays hidden until its list is there. The page then
-    // fills from the top, and nothing on it moves.
+    // No skeleton can match lists of any length, so what follows one stays hidden until its first answer. The page then
+    // fills from the top, and nothing on it moves. A failure is an answer too: `isPending` is true again when a query
+    // without data loads once more, so each list asks `isFetched`.
     <div className="[&>[aria-busy]~*]:hidden">
       <PageHeader title={t("health.title")} description={t("health.description")} />
       <Disabled />

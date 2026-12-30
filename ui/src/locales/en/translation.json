@@ -3152,7 +3152,7 @@
       "storage_experimental": "PAR2 storage · Experimental",
       "store": "Store repairs in my bucket",
       "store_hint": "Copies verified repairs to your S3-compatible bucket, so they outlive the PAR2 volumes. Imports never wait for an upload.",
-      "store_needs_par2": "PAR2 repair is off, so there are no new repairs to copy. Turn on <settings_link>PAR2 repair</settings_link> and restart.",
+      "store_needs_par2": "Copies only the repairs you already have until you turn on <settings_link>PAR2 repair</settings_link> and restart.",
       "test": {
         "conditional": "The service supports create-only writes, so an upload never replaces an object.",
         "failed": "Connection failed · {{time}}",

@@ -86,6 +86,9 @@ test("the start of a label comes first, then its later words, search words and h
   // Not the many "imPORT"s first, but what has a port. Of equal matches the category comes first.
   assert.deepEqual(find("port").slice(0, 3), ["providers", "webdav", "download-client"]);
   assert.equal(find("sabnzbd")[0], "download-client");
+  // The hint of a category is a hint, not a name.
+  assert.equal(find("repair")[0], "health.par2_repair");
+  assert.equal(find("miss")[0], "health.auto_repair");
 });
 
 test("a result says why it was found, unless its label and place show it", () => {
@@ -104,6 +107,8 @@ test("a result says why it was found, unless its label and place show it", () =>
   // An English word on a translated page.
   const english = index.reason(all({}, "de").find((entry) => entry.key === "webdav.password")!, "password");
   assert.deepEqual([english?.text, english?.lang], ["Password", "en"]);
+  // The page it belongs to, when the result leads to an experiment instead.
+  assert.deepEqual(why("par2_bucket.endpoint", "health"), [undefined, "Health monitoring"]);
 });
 
 test("a very long text does not fail", () => {
