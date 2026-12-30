@@ -1019,9 +1019,8 @@ impl SegmentReader {
         }
     }
 
-    /// Aborts the fetch of segment `index`, unless it already finished with a gap error
-    /// (which is still reported) or the reader already streamed all of it (that one
-    /// finishes in the background so a CRC failure is still reported).
+    /// Abort incomplete fetches. Observe the CRC of a fully streamed payload
+    /// even after cancellation. A valid backup keeps a failure out of the gap list.
     fn cancel(&self, mut fetch: Fetch, index: usize) {
         let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
         let fallback = self.take_fallback(&fetch, index).is_some();
@@ -2312,11 +2311,12 @@ impl ExpectPolicy {
         }
     }
 
-    /// Never relax placement if the early socket already supplied a fitting copy.
+    /// A numbered search keeps the original bounds if a hedge already fit them.
+    /// Unnumbered reads keep their existing as-posted retry.
     fn relax(&self, expect: Option<Expect>) -> bool {
         if let Self::Head(slot) = self {
             let mut search = slot.lock().unwrap_or_else(PoisonError::into_inner);
-            if search.fallback.is_some() {
+            if search.fallback.is_some() && search.expect.is_some_and(|e| e.number.is_some()) {
                 return false;
             }
             search.expect = expect;
@@ -2583,11 +2583,14 @@ fn cancelled_failure(segment: &Segment, hole: &Hole, error: &io::Error, fallback
         return;
     };
     if fallback {
-        tracing::warn!(
-            segment = hole.index,
-            reason = %error,
-            "a streamed copy failed with a valid backup available"
-        );
+        if let Some(suppressed) = hole.gaps.as_ref().map_or(Some(0), |gaps| gaps.log()) {
+            tracing::warn!(
+                segment = hole.index,
+                reason = %error,
+                suppressed,
+                "a streamed copy failed with a valid backup available"
+            );
+        }
     } else {
         let size = usize::try_from(segment.size).unwrap_or(usize::MAX);
         let _ = gap(segment, hole, size, error);
@@ -2663,25 +2666,27 @@ async fn request(
                 .provider_hedge_with(id, probe, None, expect, hint)
                 .await
                 .map_err(Arc::new)?;
-            // A copy that fits the original bounds beats a primary already
-            // retrying without them. Otherwise let the primary seek a match.
-            if expect.is_some_and(|e| e.conflicts(body.part)) {
-                let wait = {
-                    let mut active = search.lock().unwrap_or_else(PoisonError::into_inner);
-                    if active.expect == expect {
-                        body = active
-                            .fallback
-                            .get_or_insert_with(|| Box::new((body, None)))
-                            .0
-                            .clone();
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if wait {
-                    primary_failed.notified().await;
+            let wait = {
+                let mut active = search.lock().unwrap_or_else(PoisonError::into_inner);
+                if active.expect != expect {
+                    // The primary has already started its as-posted retry.
+                    false
+                } else if expect.is_some_and(|e| e.conflicts(body.part)) {
+                    body = active
+                        .fallback
+                        .get_or_insert_with(|| Box::new((body, None)))
+                        .0
+                        .clone();
+                    true
+                } else {
+                    // A seek can drop the hedge before the reader polls its
+                    // success. Keep the same bytes available to cancel or settle.
+                    active.fallback = Some(Box::new((body.clone(), None)));
+                    false
                 }
+            };
+            if wait {
+                primary_failed.notified().await;
             }
             if let Some(cache) = cache {
                 cache.hedge_winner(id, &body, expect);

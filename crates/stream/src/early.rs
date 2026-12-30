@@ -436,7 +436,11 @@ impl SegmentReader {
             (search.expect, search.fallback.take()?)
         };
         let (body, held) = *copy;
-        if let Some(cache) = &self.cache {
+        // A matching demand hedge publishes immediately. Read-ahead copies
+        // and conflicting replies wait for the reader to accept them.
+        if let Some(cache) = &self.cache
+            && (held.is_some() || expect.is_some_and(|e| e.conflicts(body.part)))
+        {
             cache.hedge_winner(&self.layout.segments[index].message_id, &body, expect);
         }
         Some((body.data, held))
