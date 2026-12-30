@@ -52,6 +52,13 @@ impl Health {
         Some(now_ms().saturating_add(ms))
     }
 
+    fn arr_delay(&self, arr: &Arr, item: &Item, status: HealthStatus) -> Option<i64> {
+        self.playback_retry(item, status).or_else(|| {
+            (!(self.eligible)(arr) || !self.arr.borrow().contains(arr))
+                .then(|| now_ms() + ARR_RETRY_MS)
+        })
+    }
+
     async fn defer_repair(
         &self,
         item: &Item,
@@ -310,7 +317,7 @@ impl Health {
         // search, so the shared search limit applies in the same decision. A resumed
         // blocklist sends nothing until its wait ends without a grab, so it is admitted
         // only then: media the file newly covers is charged only by a call that covers it.
-        let defer = || self.playback_retry(item, status);
+        let defer = || self.arr_delay(&arr, item, status);
         let (attempt, mut unsent) = if matches!(plan, arr::Plan::Resume { .. }) {
             (None, None)
         } else {
@@ -592,7 +599,7 @@ impl Health {
             Err(error) => return Ok(Fallback::Failed(error)),
         };
         let (kind, ids) = owner.searches();
-        let defer = || self.playback_retry(item, status);
+        let defer = || self.arr_delay(arr, item, status);
         let step = if owner.holds_file() {
             RepairStep::Replace(Some(attempt))
         } else {
@@ -1004,7 +1011,7 @@ impl Health {
             return Ok(Again::No);
         };
         let pending = self.db.pending_fallback(item.id, arr.id).await?;
-        let defer = || self.playback_retry(item, status);
+        let defer = || self.arr_delay(arr, item, status);
         if let Some(until) = defer() {
             return Ok(Again::Deferred(until));
         }
@@ -1139,6 +1146,15 @@ impl Health {
         replaced: Option<&Arr>,
     ) -> Result<bool, Error> {
         use infinidysk_db::CheckedDelete;
+        // A check in flight must not end an otherwise successful repair.
+        if let Some(Lookup::Failed { message, transient }) = self.category_fallback(item) {
+            if !transient && status.repair_attempts >= REPAIR_BUDGET {
+                self.budget_spent(item, status).await?;
+            } else {
+                self.retry(item, status, &message, transient).await?;
+            }
+            return Ok(false);
+        }
         let safe = || {
             *self.arr.borrow() == instances
                 && self.category_fallback(item).is_none()
@@ -1174,6 +1190,11 @@ impl Health {
         let Some(dropped) = item.path.strip_prefix("/content") else {
             return Ok(Lookup::Unowned("not part of a download".to_owned()));
         };
+        let folder = dropped
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .unwrap_or_default();
         // A video handed off as a STRM was imported under `<stem>.strm` or `<name>.strm`.
         let mut dropped = vec![dropped.to_owned()];
         if media::is_video(&item.name) {
@@ -1203,6 +1224,17 @@ impl Health {
             .iter()
             .find(|a| recorded.contains(&a.id))
             .map(|a| {
+                if a.profile.repairs()
+                    && !matches!(
+                        (self.category_owner)(a, folder),
+                        crate::CategoryMatch::Failed(_)
+                    )
+                {
+                    return Lookup::Failed {
+                        message: format!("waiting to verify {}", a.name),
+                        transient: true,
+                    };
+                }
                 Lookup::Unrepairable(format!(
                     "{} owns it but cannot be asked for a replacement",
                     a.name
@@ -1305,7 +1337,9 @@ impl Health {
                 crate::CategoryMatch::Pending => {
                     failure.get_or_insert_with(|| Lookup::Failed {
                         message: format!("waiting to check {} category ownership", arr.name),
-                        transient: true,
+                        // A link-only HolyArrs lookup cannot initiate replacement.
+                        // Give it the bounded backoff and local PAR2 fallback.
+                        transient: arr.profile != arr::Profile::HolyArrs,
                     });
                 }
                 crate::CategoryMatch::Failed(reason) => {
