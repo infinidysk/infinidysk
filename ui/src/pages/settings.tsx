@@ -1928,7 +1928,8 @@ export function Settings() {
                 <PerformanceSettings
                   value={draft.performance}
                   saved={saved.performance}
-                  unsure={saving || unconfirmed}
+                  saving={saving}
+                  unconfirmed={unconfirmed}
                   locked={locked}
                   invalid={invalid}
                   onChange={(performance) => setDraft((d) => (d ? { ...d, performance } : d))}

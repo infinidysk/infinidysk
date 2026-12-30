@@ -583,12 +583,41 @@ test("turning the disk cache off keeps the size a running save stores", async ({
   await expect(page.getByRole("button", { name: msg("settings.save.saving") })).toBeVisible();
   // It would put back the size from before the save.
   await expect(cache).toBeDisabled();
+  await cache.press("Space");
+  await expect(cache).toBeChecked();
   release();
   await expect(save).toBeHidden();
   await cache.click();
   await save.click();
   await expect(save).toBeHidden();
   expect((await savedSettings(page)).performance).toMatchObject({ disk_cache_enabled: null, disk_cache_gb: 50 });
+});
+
+test("the disk cache switch says why it waits after a save with an unknown end", async ({ signedIn: page }) => {
+  const network = { reads: true };
+  const { saved, release, error } = await loseReplies(page, network);
+  await page.goto("/settings/performance");
+  const cache = page.getByRole("switch", { name: msg("performance.disk_cache.label"), exact: true });
+  const size = page.getByRole("spinbutton", { name: msg("performance.disk_cache.size"), exact: true });
+  await cache.click();
+  await size.fill("50");
+  await page.getByRole("button", { name: msg("settings.save.save") }).click();
+  await saved;
+  network.reads = false;
+  release();
+  await expect(error).toBeVisible();
+  await expect(cache).toBeDisabled();
+  await expect(cache).toHaveAccessibleDescription(msg("performance.disk_cache.unconfirmed"));
+  await cache.press("Space");
+  await expect(cache).toBeFocused();
+  await expect(cache).toBeChecked();
+
+  await page.unroute("/api/v1/settings");
+  await page.getByRole("button", { name: msg("settings.save.discard") }).click();
+  await expect(size).toHaveValue("50");
+  await expect(cache).toHaveAccessibleDescription(msg("performance.disk_cache.hint"));
+  await cache.click();
+  await expect(cache).not.toBeChecked();
 });
 
 /** Fingers on a touch screen, each given as its position. A finger left out of `move` lifts. */

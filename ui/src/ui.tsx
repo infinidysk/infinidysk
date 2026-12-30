@@ -560,6 +560,7 @@ export function Toggle({
   hint,
   checked,
   disabled,
+  waits,
   onChange,
 }: {
   id: string;
@@ -569,6 +570,8 @@ export function Toggle({
   hint?: ReactNode;
   checked: boolean;
   disabled?: boolean;
+  /** Off limits for now. Unlike a `disabled` switch it keeps focus, so its hint can say why. */
+  waits?: boolean;
   onChange: (checked: boolean) => void;
 }) {
   const error = useContext(AdvancedFields)[id]?.error;
@@ -585,12 +588,13 @@ export function Toggle({
       </div>
       <Switch
         id={id}
-        className="mt-px"
+        className="mt-px aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+        aria-disabled={waits || undefined}
         aria-invalid={error ? true : undefined}
         aria-describedby={[error && `${id}-error`, hint && `${id}-hint`].filter(Boolean).join(" ") || undefined}
         checked={checked}
         disabled={disabled}
-        onCheckedChange={onChange}
+        onCheckedChange={(next) => !waits && onChange(next)}
       />
     </div>
   );

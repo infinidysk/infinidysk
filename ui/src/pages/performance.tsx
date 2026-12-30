@@ -51,7 +51,8 @@ const seconds = (mb: number) => `${fixed(Math.max(1, Math.round(mb / 5)))} s`;
 export function PerformanceSettings({
   value,
   saved,
-  unsure,
+  saving,
+  unconfirmed,
   locked,
   invalid,
   onChange,
@@ -60,8 +61,9 @@ export function PerformanceSettings({
 }: {
   value: Perf;
   saved: Perf;
-  /** A save runs, or failed without an answer, so the server may hold newer values than `saved`. */
-  unsure: boolean;
+  /** While a save runs, or when it failed and nobody knows how it ended, the server may hold newer values than `saved`. */
+  saving: boolean;
+  unconfirmed: boolean;
   locked: (path: string) => boolean;
   /** The save error about the setting at a dotted path. */
   invalid: (path: string) => string | undefined;
@@ -224,10 +226,11 @@ export function PerformanceSettings({
               <Locked locked={off("disk_cache_enabled")} />
             </>
           }
-          hint={t("performance.disk_cache.hint")}
+          hint={unconfirmed && get("disk_cache_enabled") ? t("performance.disk_cache.unconfirmed") : t("performance.disk_cache.hint")}
           checked={get("disk_cache_enabled")}
-          // Turning it off goes back to `saved`, which would undo what a running save stores.
-          disabled={off("disk_cache_enabled") || (unsure && get("disk_cache_enabled"))}
+          disabled={off("disk_cache_enabled")}
+          // Turning it off goes back to `saved`, which would undo what the save stores.
+          waits={(saving || unconfirmed) && get("disk_cache_enabled")}
           onChange={(v) =>
             onChange({
               ...value,

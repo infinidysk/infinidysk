@@ -2117,7 +2117,8 @@
       "label": "Disk cache",
       "size": "Size limit",
       "size_hint": "Shrinks to leave 1 GB free.",
-      "size_hint_in_use": "Shrinks to leave 1 GB free. {{used}} of {{capacity}} in use."
+      "size_hint_in_use": "Shrinks to leave 1 GB free. {{used}} of {{capacity}} in use.",
+      "unconfirmed": "The last save is not confirmed, so you cannot turn this off yet. Save again, or discard your changes."
     },
     "download": {
       "limit": "Limit download speed",

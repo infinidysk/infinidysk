@@ -735,7 +735,7 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 
 - Save stays disabled until something changed; Discard appears only when there is something to discard.
 - A settings category is one `<form id="settings">`. Its actions live in a sticky save bar at the bottom of the page that submits through `form="settings"` (Supabase: use a form ID when the submit button is outside the form). This replaces Supabase's per-card footer because a category saves as a whole. While it shows, the page reserves its height as `scroll-padding-bottom`, so it never covers the focused control. The bar shows while the form is dirty or the last save failed: the state on the left ("You have unsaved changes." or the save error, which also shows under the field it names through the error's `path`), then `Discard` (outline) and `Save changes` (primary).
-- Pending: the submit button disables and shows a spinner; slow saves read "Saving changes…". A control that puts saved values back into the form, such as turning the disk cache off, is disabled until the page knows how the save ended.
+- Pending: the submit button disables and shows a spinner; slow saves read "Saving changes…". A control that puts saved values back into the form, such as turning the disk cache off, waits until the page knows how the save ended (`Toggle` `waits`). It keeps focus, and after a save with an unknown end its hint says why it waits.
 - Success: a short toast ("Settings saved"); the bar goes away, unless the user edited the form while the save ran. Those edits stay unsaved, and the toast shows at the top right so it does not cover the bar.
 - Failure: shown beside the actions with `role="alert"`, edits kept; never only a toast. Field errors stay on their fields. The server may have stored the change before it failed, so the page reads the settings again and compares the edits with those. While it cannot tell, Save and Discard stay enabled. When nothing is left to save, Discard still dismisses the error. Maintenance jobs that use the settings wait until a read succeeds, also after Discard or after leaving the page and coming back.
 - Leaving a dirty form asks first: in-app navigation through a blocker dialog, closing the tab through `beforeunload`. Use the discard copy below.
@@ -1058,7 +1058,7 @@ Before shipping: every interactive element is keyboard-focusable; unavailable ac
 
 **Unavailable actions**
 
-- Native `disabled` removes a control from the Tab order. When the reason isn't obvious, keep it focusable (`aria-disabled="true"`, guard the handler) and explain it in a tooltip (Supabase `focusableWhenDisabled`). The shadcn `Button` sets `disabled:pointer-events-none`, so a natively disabled button can't show a tooltip.
+- Native `disabled` removes a control from the Tab order. When the reason isn't obvious, keep it focusable (`aria-disabled="true"`, guard the handler) and explain it in a tooltip (Supabase `focusableWhenDisabled`) or in its visible hint. The shadcn `Button` sets `disabled:pointer-events-none`, so a natively disabled button can't show a tooltip.
 - Significant restrictions also get visible page context: an `Alert` or the `Set by environment` badge.
 
 **Screen readers**
