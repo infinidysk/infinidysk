@@ -1,7 +1,8 @@
 //! Remove unlinked files: downloads no library symlink or STRM file leads to.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use infinidysk_core::ItemId;
 use infinidysk_db::now_ms;
@@ -47,13 +48,26 @@ impl Maintenance {
     ) -> Result<(), Stop> {
         let live = &self.parts.live;
         live.step("Checking settings", None);
-        let settings = self.settings().await;
+        let (settings, revision) = {
+            let store = self.parts.config.read().await;
+            (store.settings().clone(), store.revision())
+        };
         let dirs = &settings.imports.library_dirs;
         if dirs.is_empty() {
             return Err(Stop::Reason(NO_LIBRARY.to_owned()));
         }
         self.library_settled().await?;
         for arr in crate::app::arr_instances(&settings.arr_instances) {
+            if !self.parts.discovery.eligible(&arr) {
+                return Err(Stop::Reason(format!(
+                    "waiting for {} to confirm its identity",
+                    arr.name
+                )));
+            }
+            // Each physical walk verifies HolyArrs roots itself.
+            if arr.profile == infinidysk_arr::Profile::HolyArrs {
+                continue;
+            }
             let roots = infinidysk_arr::library::root_folders(self.parts.discovery.http(), &arr)
                 .await
                 .map_err(|e| Stop::Reason(format!("{} did not answer: {e}", arr.name)))?;
@@ -78,6 +92,10 @@ impl Maintenance {
         let files = self.parts.db.files_outside_history(report.at_ms).await?;
         report.checked = files.len() as u64;
 
+        let discovery = &self.parts.discovery;
+        let confirmed = Arc::new(Mutex::new(HashSet::new()));
+        *discovery.link_lock.lock().await = Arc::downgrade(&confirmed);
+        let claims = self.parts.db.library_claims().await?;
         live.step("Reading library folders", None);
         let pointers = self.read_library(&settings, true, cancel).await?;
         // A file is seen unlinked when the walk ends, not when the run started, so a slow
@@ -175,6 +193,25 @@ impl Maintenance {
         if cancel.is_cancelled() {
             return Err(Stop::Cancelled);
         }
+        // A positive verification can be newer than either walk. Serialize
+        // the filter and commit with adoption, never the walks themselves.
+        let guard = discovery.link_lock.lock().await;
+        let store = self.parts.config.read().await;
+        if store.revision() != revision {
+            return Err(Stop::Reason(
+                "library settings changed during cleanup".into(),
+            ));
+        }
+        {
+            let keep = confirmed.lock().unwrap_or_else(PoisonError::into_inner);
+            unlinked.retain(|f| !keep.contains(&f.id));
+            report.files.retain(|f| !keep.contains(&ItemId(f.id)));
+            count(report);
+        }
+        report.newly_unlinked = unlinked
+            .iter()
+            .filter(|f| !sightings.contains_key(&f.id))
+            .count() as u64;
         // Only a run that passed every check records what it saw.
         for file in report.files.iter_mut().filter(|f| f.removable_ms.is_none()) {
             file.removable_ms = Some(seen_at + UNLINKED_GRACE_MS);
@@ -190,6 +227,8 @@ impl Maintenance {
             .db
             .note_unlinked(&all, &seen, seen_at, stale_before)
             .await?;
+        drop(store);
+        drop(guard);
 
         live.step("Removing files", Some(report.unlinked - report.deferred));
         let baseline = UnlinkedBaseline {
@@ -203,6 +242,29 @@ impl Maintenance {
             }
             n += 1;
             let id = ItemId(file.id);
+            let _guard = discovery.link_lock.lock().await;
+            let store = self.parts.config.read().await;
+            if store.revision() != revision {
+                return Err(Stop::Reason(
+                    "library settings changed during cleanup".into(),
+                ));
+            }
+            let expected = claims.get(&id).map_or(&[][..], Vec::as_slice);
+            if confirmed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&id)
+                || expected.iter().any(|c| {
+                    c.pending
+                        || !settings.arr_instances.iter().any(|a| {
+                            a.id == c.instance
+                                && a.enabled
+                                && discovery.eligible(&crate::app::to_arr(a))
+                        })
+                })
+            {
+                continue;
+            }
             if self
                 .parts
                 .vfs
@@ -215,7 +277,7 @@ impl Maintenance {
             } else if self
                 .parts
                 .db
-                .delete_unlinked(id, at, due_at - UNLINKED_GRACE_MS)
+                .delete_unlinked_exact(id, at, due_at - UNLINKED_GRACE_MS, expected)
                 .await?
             {
                 info!(target: TARGET, path = %file.path, "removed an unlinked file");
@@ -223,6 +285,7 @@ impl Maintenance {
                 report.removed += 1;
                 report.removed_bytes += file.size_bytes;
             }
+            drop(store);
             live.done(n);
         }
         live.step("Removing empty folders", None);

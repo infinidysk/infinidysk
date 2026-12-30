@@ -1423,6 +1423,12 @@ impl Library {
             .filter(|k| k.key != settings.imports.strm_key.0 && k.rewritten_ms.is_none())
             .collect();
         let mut pass = Pass::new(settings, known);
+        pass.reserved = self
+            .parts
+            .discovery
+            .holy_roots(settings)
+            .await
+            .map_err(Stop::Wait)?;
         if run.is_some() {
             self.progress(|p| *p = Progress::default());
         }
@@ -1679,7 +1685,8 @@ impl Library {
             if cancel.is_cancelled() {
                 return Err(Stop::Cancelled);
             }
-            if pass.blocked.contains(&f.path) {
+            if pass.blocked.contains(&f.path) || pass.reserved.iter().any(|r| f.path.starts_with(r))
+            {
                 self.keep_strm(pass, &f, "skipped during recovery").await?;
                 self.progress(|p| p.done += 1);
                 continue;
@@ -1784,7 +1791,9 @@ impl Library {
                 a.id == *instance
                     && matches!(
                         a.profile,
-                        config::ArrProfile::Lidarr | config::ArrProfile::Chaptarr
+                        config::ArrProfile::Lidarr
+                            | config::ArrProfile::Chaptarr
+                            | config::ArrProfile::HolyArrs
                     )
             })
         });
@@ -1983,6 +1992,15 @@ impl Library {
         for c in rows {
             if cancel.is_cancelled() {
                 return Err(Stop::Cancelled);
+            }
+            if pass
+                .reserved
+                .iter()
+                .any(|r| Path::new(&c.source).starts_with(r) || Path::new(&c.target).starts_with(r))
+            {
+                return Err(Stop::Wait(
+                    "a pending conversion overlaps a HolyArrs folder".into(),
+                ));
             }
             if c.state == CONVERTED {
                 if let Ok(owned) = serde_json::from_str(&c.owners) {
@@ -2452,6 +2470,12 @@ impl Library {
                 }
                 continue;
             };
+            if !arr_library::converts(arr) || !self.parts.discovery.eligible(arr) {
+                return Err(Stop::Wait(format!(
+                    "{} cannot rescan this library",
+                    arr.name
+                )));
+            }
             for (media, list) in medias {
                 if cancel.is_cancelled() {
                     wait = Some(Stop::Cancelled);
@@ -2743,7 +2767,11 @@ impl Library {
         let arrs = crate::app::arr_instances(&settings.arr_instances);
         let http = self.parts.discovery.http();
         let mut roots: Vec<(String, Vec<String>)> = Vec::new();
-        for arr in arrs.iter().filter(|a| arr_library::converts(a)) {
+        let reserved = self.parts.discovery.holy_roots(next).await;
+        for arr in arrs
+            .iter()
+            .filter(|a| arr_library::converts(a) && self.parts.discovery.eligible(a))
+        {
             match arr_library::root_folders(http, arr).await {
                 Ok(list) => roots.push((arr.name.clone(), list)),
                 Err(error) => roots.push((arr.name.clone(), vec![format!("unreachable: {error}")])),
@@ -2792,6 +2820,12 @@ impl Library {
                     })
                     .collect(),
             };
+            if let Err(reason) = &reserved {
+                check.ok = false;
+                check.reason = Some(reason.clone());
+                p.folders.push(check);
+                continue;
+            }
             let probe = probe_folder(
                 &self.gates,
                 dir.path.clone(),
@@ -2815,6 +2849,12 @@ impl Library {
                     unread += walked.unread;
                     unread_reason = unread_reason.or(walked.reason);
                     for f in &walked.found {
+                        if reserved
+                            .as_ref()
+                            .is_ok_and(|roots| roots.iter().any(|r| f.path.starts_with(r)))
+                        {
+                            continue;
+                        }
                         let action = match self.parts.db.item(f.item).await {
                             Ok(Some(item)) => {
                                 match planned(&self.gates, f, &item, &target, &mut stems).await {
@@ -4061,6 +4101,7 @@ struct Pass {
     /// Neither end of an unresolved or conflicting move may be converted
     /// again by a later walk in this pass.
     blocked: HashSet<PathBuf>,
+    reserved: Vec<PathBuf>,
 }
 
 impl Pass {
@@ -4072,6 +4113,7 @@ impl Pass {
             arr_files: ArrFiles::default(),
             kept: Kept::default(),
             blocked: HashSet::new(),
+            reserved: Vec::new(),
         }
     }
 

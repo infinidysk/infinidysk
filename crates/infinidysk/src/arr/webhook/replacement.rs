@@ -87,6 +87,13 @@ async fn an_import_from_another_client_releases_what_it_replaced_and_adopts_noth
     .unwrap();
     let (arr, other) = (sonarr("series"), sonarr("other"));
 
+    for instance in [&arr, &other] {
+        discovery.lock().insert(
+            instance.id,
+            crate::arr::tests::known(instance, "placeholder-sab", &[]),
+        );
+    }
+
     // `other` shares one file, and numbers and places another like a file of `arr`.
     for (arr, job, folder, file) in [
         (&arr, old_job, "old", (1, "/tv/old.mkv")),

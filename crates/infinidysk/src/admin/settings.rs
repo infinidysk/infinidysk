@@ -354,6 +354,16 @@ async fn write_settings(
         {
             return Err(Fail::Conflict(STALE.to_owned()));
         }
+        for entry in &settings.arr_instances {
+            if let Some(old) = store
+                .settings()
+                .arr_instances
+                .iter()
+                .find(|a| a.id == entry.id)
+            {
+                admin.arr.check_edit(entry, old)?;
+            }
+        }
         if let Some(dir) = wanted(&store.settings().imports, &settings.imports)
             && probed.as_ref() != Some(&dir)
         {

@@ -3,6 +3,7 @@
 //! finished jobs (§10.2), get stuck imports cleared (§10.3) and tell us about theirs
 //! through webhooks (§10.4).
 
+mod holyarrs;
 mod queue;
 mod reconcile;
 mod webhook;
@@ -163,6 +164,8 @@ struct Known {
     /// A check fetched or is fetching newer clients that are not recorded yet, so
     /// `clients` may be outdated for remove unread downloads.
     checking: bool,
+    /// Successful status check, independent of access to download clients.
+    identified: bool,
     version: Option<String>,
     error: Option<Arc<arr::Error>>,
     clients: Vec<DiscoveredClient>,
@@ -225,6 +228,10 @@ pub struct CategoryOwners {
     pub instances: Vec<Uuid>,
 }
 
+/// Only a running remove-unlinked job owns the set. Cancellation drops
+/// the last strong reference, including on the early hold and dry-run exits.
+pub(crate) type LinkScan = std::sync::Weak<Mutex<HashSet<infinidysk_core::ItemId>>>;
+
 pub struct Discovery {
     http: reqwest::Client,
     config: Arc<RwLock<ConfigStore>>,
@@ -237,7 +244,8 @@ pub struct Discovery {
     rediscover: Notify,
     install: OnceCell<String>,
     /// Keep a link scan and a webhook from publishing the same path out of order.
-    link_lock: tokio::sync::Mutex<()>,
+    pub(crate) link_lock: tokio::sync::Mutex<LinkScan>,
+    last_mapping: Mutex<Vec<crate::config::LibraryDir>>,
     /// Serializes updates of the held reconciliations.
     held_lock: tokio::sync::Mutex<()>,
     /// Whether a discovery pass has finished since start.
@@ -284,6 +292,7 @@ impl Discovery {
     ) -> Result<Self, reqwest::Error> {
         Ok(Self {
             http: reqwest::Client::builder()
+                .redirect(infinidysk_arr::redirects())
                 // The S3 client turns on reqwest's HTTP/2; this one stays on HTTP/1.1.
                 .http1_only()
                 .timeout(Duration::from_secs(30))
@@ -295,7 +304,8 @@ impl Discovery {
             wake: Notify::new(),
             rediscover: Notify::new(),
             install: OnceCell::new(),
-            link_lock: tokio::sync::Mutex::new(()),
+            link_lock: tokio::sync::Mutex::default(),
+            last_mapping: Mutex::default(),
             held_lock: tokio::sync::Mutex::default(),
             discovered: watch::channel(false).0,
             reconcile_requests: Mutex::default(),
@@ -303,6 +313,38 @@ impl Discovery {
             rebinds: Mutex::default(),
             imported: Mutex::default(),
         })
+    }
+
+    pub(crate) fn check_edit(
+        &self,
+        entry: &crate::config::ArrInstance,
+        old: &crate::config::ArrInstance,
+    ) -> Result<(), crate::config::Error> {
+        entry.check_edit(old)?;
+        if entry.api_key.0 == crate::config::MASK
+            && entry.migration_from(old)
+            && !self.lock().get(&old.id).is_some_and(|k| {
+                k.arr == crate::app::to_arr(old)
+                    && matches!(k.error.as_deref(), Some(arr::Error::Emulated))
+            })
+        {
+            return Err(crate::config::Error::Invalid {
+                path: "arr_instances".into(),
+                message: "Verify the HolyArrs endpoint or enter its API key".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// A pending identity still protects downloads but cannot authorize writes.
+    pub(crate) fn eligible(&self, arr: &Arr) -> bool {
+        !matches!(
+            arr.profile,
+            Profile::Sonarr | Profile::Radarr | Profile::HolyArrs
+        ) || self
+            .lock()
+            .get(&arr.id)
+            .is_some_and(|k| k.arr == *arr && k.identified)
     }
 
     pub const fn http(&self) -> &reqwest::Client {
@@ -341,7 +383,18 @@ impl Discovery {
 
     /// One pass over `arrs`; `true` when every Arr answered and took our webhook.
     async fn discover(&self, arrs: &[Arr]) -> bool {
-        let sab_key = self.config.read().await.settings().sab.api_key.0.clone();
+        let (sab_key, mapping_changed) = {
+            let store = self.config.read().await;
+            let dirs = &store.settings().imports.library_dirs;
+            let mut previous = self
+                .last_mapping
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let changed = &*previous != dirs;
+            previous.clone_from(dirs);
+            drop(previous);
+            (store.settings().sab.api_key.0.clone(), changed)
+        };
         {
             // Removed instances go at once; changed ones start over.
             let mut known = self.lock();
@@ -358,6 +411,7 @@ impl Discovery {
                             sab_key: sab_key.clone(),
                             checked_at_ms: None,
                             checking: false,
+                            identified: false,
                             version: None,
                             error: None,
                             clients: Vec::new(),
@@ -397,7 +451,8 @@ impl Discovery {
                     .get(&arr.id)
                     .is_some_and(|k| k.version.is_none());
             self.record(arr, found);
-            if first {
+            self.wake.notify_one();
+            if first || (mapping_changed && arr.profile == Profile::HolyArrs && check_ok) {
                 self.request_reconcile(arr.id);
             }
             if let (Some(hook), Some(k)) = (hook, self.lock().get_mut(&arr.id)) {
@@ -457,6 +512,12 @@ impl Discovery {
         if let Some(k) = self.lock().get_mut(&arr.id) {
             k.checked_at_ms = Some(now_ms());
             k.checking = false;
+            if matches!(error.as_deref(), Some(arr::Error::Emulated)) {
+                k.warnings = vec![arr::Error::Emulated.to_string()];
+                k.webhook_url = None;
+                k.webhook_error = None;
+                k.queue_issues.clear();
+            }
             k.error = error;
             if let Some((version, clients)) = update {
                 k.version = version;
@@ -470,7 +531,14 @@ impl Discovery {
         arr: &Arr,
         sab_key: &str,
     ) -> Result<(String, Vec<(SabClient, ArrBinding)>), arr::Error> {
-        let version = arr::version(&self.http, arr).await?;
+        let status = arr::version(&self.http, arr).await;
+        if let Some(k) = self.lock().get_mut(&arr.id)
+            && k.arr == *arr
+            && k.sab_key == sab_key
+        {
+            k.identified = status.is_ok();
+        }
+        let version = status?;
         let mut clients = Vec::new();
         for mut client in arr::sab_clients(&self.http, arr).await? {
             if !client.enabled {
@@ -680,6 +748,10 @@ impl Discovery {
                 let Some(k) = known.iter().find(|k| k.arr.id == id) else {
                     continue;
                 };
+                if !self.eligible(&k.arr) {
+                    told = false;
+                    continue;
+                }
                 let ok = match sent.entry(id) {
                     Entry::Occupied(ok) => *ok.get(),
                     Entry::Vacant(slot) => {
@@ -710,7 +782,11 @@ impl Discovery {
                 id: k.arr.id,
                 name: k.arr.name.clone(),
                 checked_at_ms: k.checked_at_ms,
-                version: k.version.clone(),
+                version: if k.arr.profile == Profile::HolyArrs {
+                    None
+                } else {
+                    k.version.clone()
+                },
                 error: k.error.as_ref().map(ToString::to_string),
                 clients: k
                     .clients
@@ -990,12 +1066,13 @@ mod tests {
         }
     }
 
-    fn known(arr: &Arr, key: &str, clients: &[(&str, ArrBinding)]) -> Known {
+    pub(super) fn known(arr: &Arr, key: &str, clients: &[(&str, ArrBinding)]) -> Known {
         Known {
             arr: arr.clone(),
             sab_key: key.to_owned(),
             checked_at_ms: Some(1),
             checking: false,
+            identified: true,
             version: None,
             error: None,
             clients: clients

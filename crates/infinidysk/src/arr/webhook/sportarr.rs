@@ -306,6 +306,9 @@ async fn sportarr_imports_follow_links_without_releasing_items() {
         profile: Profile::Sonarr,
         ..second.clone()
     };
+    let mut verified = crate::arr::tests::known(&owner, "placeholder-sab", &[]);
+    verified.version = Some("4".into());
+    discovery.lock().insert(owner.id, verified);
     db.record_owner(owner.id, absent.id, Some(11), "/tv/a.mkv", Some(absent_job))
         .await
         .unwrap();

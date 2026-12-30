@@ -87,7 +87,10 @@ impl Maintenance {
     ) -> Result<(), Stop> {
         let live = &self.parts.live;
         live.step("Checking settings", None);
-        let settings = self.settings().await;
+        let (settings, revision) = {
+            let store = self.parts.config.read().await;
+            (store.settings().clone(), store.revision())
+        };
         let dirs = &settings.imports.library_dirs;
         if dirs.is_empty() {
             return Err(Stop::Reason(NO_LIBRARY.to_owned()));
@@ -117,6 +120,12 @@ impl Maintenance {
             .pointers(&settings, review)
             .await
             .map_err(Stop::Reason)?;
+        let protected = self
+            .parts
+            .discovery
+            .holy_roots(&settings)
+            .await
+            .map_err(Stop::Reason)?;
         report.checked = links.len() as u64;
         if cancel.is_cancelled() {
             return Err(Stop::Cancelled);
@@ -124,7 +133,9 @@ impl Maintenance {
         let items: HashSet<ItemId> = self.parts.db.item_ids().await?.into_iter().collect();
         let (dead, unseen): (Vec<library::Found>, Vec<library::Found>) = links
             .into_iter()
-            .filter(|l| !items.contains(&l.item))
+            .filter(|l| {
+                !items.contains(&l.item) && !protected.iter().any(|root| l.path.starts_with(root))
+            })
             .partition(|l| {
                 run.only
                     .as_ref()
@@ -194,6 +205,11 @@ impl Maintenance {
         'links: for (n, (link, file)) in (1..).zip(dead.into_iter().zip(report.files.iter_mut())) {
             if cancel.is_cancelled() {
                 return Err(Stop::Cancelled);
+            }
+            if self.parts.config.read().await.revision() != revision {
+                return Err(Stop::Reason(
+                    "library settings changed during cleanup".into(),
+                ));
             }
             live.done(n);
             // Searches are reserved before anything changes; without one the link waits.

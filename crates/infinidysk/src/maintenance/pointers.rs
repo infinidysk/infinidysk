@@ -41,14 +41,28 @@ impl Maintenance {
             skip.push((PathBuf::from(&settings.imports.strm_dir), "the STRM folder"));
             PathBuf::new()
         };
+        let required = self
+            .parts
+            .discovery
+            .holy_roots(settings)
+            .await
+            .map_err(Stop::Reason)?;
         let resolver = library::PointerResolver::load(&self.parts.db, settings)
             .await
             .map_err(Stop::Reason)?;
         let (cancel, live) = (cancel.clone(), Arc::clone(&self.parts.live));
         tokio::task::spawn_blocking(move || {
-            read_folders(&roots, &strm_dir, &skip, &resolver, &cancel, &|n| {
-                live.done(n);
-            })
+            read_folders(
+                &roots,
+                &required,
+                &strm_dir,
+                &skip,
+                &resolver,
+                &cancel,
+                &|n| {
+                    live.done(n);
+                },
+            )
         })
         .await
         .map_err(|e| Stop::Reason(format!("reading the library folders failed: {e}")))?
@@ -190,6 +204,7 @@ fn path_entries(target: &str, out: &mut Vec<Entry>) {
 /// folder, or one inside a `skip` folder.
 fn read_folders(
     roots: &[PathBuf],
+    required: &[PathBuf],
     strm_dir: &Path,
     skip: &[(PathBuf, &str)],
     resolver: &library::PointerResolver,
@@ -207,6 +222,8 @@ fn read_folders(
         })
         .collect();
     let mut walk = Walk {
+        required,
+        missing: required.iter().cloned().collect(),
         skip: mount_paths
             .iter()
             .filter_map(|(m, _)| fs::metadata(m).ok())
@@ -237,6 +254,12 @@ fn read_folders(
         // Walk the configured spelling, so relative links resolve as the sweep does.
         walk.dir(root)?;
     }
+    if let Some(root) = walk.missing.iter().next() {
+        return Err(Stop::Reason(format!(
+            "HolyArrs library folder {} is empty or was skipped",
+            root.display()
+        )));
+    }
     if strm_dir.is_dir() && !roots.iter().any(|r| strm_dir.starts_with(r)) {
         walk.dir(strm_dir)?;
     }
@@ -244,6 +267,8 @@ fn read_folders(
 }
 
 struct Walk<'a> {
+    required: &'a [PathBuf],
+    missing: HashSet<PathBuf>,
     /// `(device, inode)` of folders not to enter.
     skip: Vec<(u64, u64)>,
     pointers: Pointers,
@@ -263,6 +288,7 @@ impl Walk<'_> {
         };
         for entry in fs::read_dir(dir).map_err(|e| failed(e, dir))? {
             let path = entry.map_err(|e| failed(e, dir))?.path();
+            self.missing.remove(dir);
             let meta = fs::symlink_metadata(&path).map_err(|e| failed(e, &path))?;
             self.seen += 1;
             if self.seen.is_multiple_of(1000) {
@@ -274,12 +300,37 @@ impl Walk<'_> {
                     .resolver
                     .resolve_link(&path, &target.to_string_lossy())
                     .map_err(|e| failed(e, &path))?;
+                if self.required.iter().any(|root| dir.starts_with(root))
+                    && !resolved.to_str().is_some_and(|target| {
+                        target
+                            .rfind("/.ids/")
+                            .is_some_and(|at| ItemId::from_ids_path(&target[at + 1..]).is_some())
+                    })
+                {
+                    match fs::metadata(&path) {
+                        Ok(meta) if meta.is_dir() => {
+                            return Err(Stop::Reason(format!(
+                                "directory symlink in a HolyArrs folder: {}",
+                                path.display()
+                            )));
+                        }
+                        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                            return Err(failed(e, &path));
+                        }
+                        _ => {}
+                    }
+                }
                 let imported = self.resolver.imported_link(&resolved);
                 self.pointers
                     .add_link(imported, &resolved.to_string_lossy());
             } else if meta.is_dir() {
                 if !self.skip.contains(&(meta.dev(), meta.ino())) {
                     self.dir(&path)?;
+                } else if self.required.iter().any(|root| dir.starts_with(root)) {
+                    return Err(Stop::Reason(format!(
+                        "skipped a folder under a HolyArrs root: {}",
+                        path.display()
+                    )));
                 }
             } else if meta.is_file()
                 && meta.len() <= MAX_STRM_BYTES
@@ -321,6 +372,7 @@ mod tests {
         let unread = || {
             read_folders(
                 std::slice::from_ref(&library),
+                &[],
                 Path::new(""),
                 &[(handoff.clone(), "the STRM folder")],
                 &resolver,
@@ -335,6 +387,7 @@ mod tests {
         // As remove unlinked files reads, it does.
         let Ok(all) = read_folders(
             std::slice::from_ref(&library),
+            &[],
             &handoff,
             &[],
             &resolver,
@@ -355,6 +408,7 @@ mod tests {
         symlink(&handoff, &into).unwrap();
         let refused = read_folders(
             &[into],
+            &[],
             Path::new(""),
             &[(handoff.clone(), "the STRM folder")],
             &resolver,
@@ -421,9 +475,34 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let resolver = library::PointerResolver::default();
+        // A populated parent does not prove its nested mounts are visible.
+        let nested = library.join("nested");
+        fs::create_dir(&nested).unwrap();
+        let covered = |required: &Path| {
+            read_folders(
+                std::slice::from_ref(&library),
+                &[required.to_path_buf()],
+                Path::new(""),
+                &[(mount.clone(), "the mount")],
+                &resolver,
+                &cancel,
+                &|_| {},
+            )
+            .is_ok()
+        };
+        assert!(!covered(&nested));
+        assert!(!covered(&mount));
+        fs::write(nested.join("a.mkv"), []).unwrap();
+        assert!(covered(&nested));
+        fs::remove_file(nested.join("a.mkv")).unwrap();
+        fs::remove_dir(&nested).unwrap();
+        symlink(library.join("show"), &nested).unwrap();
+        assert!(!covered(&nested));
+        fs::remove_file(nested).unwrap();
         let read = |roots: &[PathBuf]| {
             read_folders(
                 roots,
+                &[],
                 Path::new(""),
                 &[(mount.clone(), "the mount")],
                 &resolver,
@@ -528,6 +607,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let Ok(found) = read_folders(
             std::slice::from_ref(&library),
+            &[],
             Path::new(""),
             &[],
             &resolver,

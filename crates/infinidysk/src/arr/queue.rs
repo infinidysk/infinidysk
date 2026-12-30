@@ -49,6 +49,7 @@ impl Discovery {
             let known: Vec<(Arr, Vec<String>)> = self
                 .lock()
                 .values_mut()
+                .filter(|k| k.arr.profile != Profile::HolyArrs)
                 .map(|k| {
                     if !on {
                         k.queue_issues.clear();
@@ -66,6 +67,9 @@ impl Discovery {
                 continue;
             }
             for (arr, ours) in known {
+                if !self.eligible(&arr) {
+                    continue;
+                }
                 let (issues, completeness) = if ours.is_empty() {
                     (Vec::new(), None)
                 } else {
@@ -176,6 +180,9 @@ impl Discovery {
     }
 
     async fn act(&self, db: &Db, arr: &Arr, entries: &[Entry], action: Action) {
+        if !self.eligible(arr) {
+            return;
+        }
         let blocklist = match action {
             Action::Remove => None,
             Action::Replace(reason) => Some(reason),

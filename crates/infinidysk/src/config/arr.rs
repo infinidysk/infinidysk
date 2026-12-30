@@ -47,6 +47,7 @@ pub enum ArrProfile {
     Chaptarr,
     Whisparr,
     Sportarr,
+    HolyArrs,
 }
 
 impl ArrInstance {
@@ -72,8 +73,59 @@ impl ArrInstance {
                 format!("{label}: URL must start with http:// or https://"),
             ));
         }
+        if self.profile == ArrProfile::HolyArrs {
+            infinidysk_arr::holy_side(&self.url).map_err(|_| {
+                invalid(
+                    A,
+                    format!("{label}: use a HolyArrs URL ending in /sonarr or /radarr"),
+                )
+            })?;
+        }
         if self.api_key.0.is_empty() {
             return Err(invalid(A, format!("{label}: API key is required")));
+        }
+        Ok(())
+    }
+}
+
+impl ArrInstance {
+    pub(crate) fn same_endpoint(&self, other: &Self) -> bool {
+        let url = |a: &Self| reqwest::Url::parse(a.url.trim_end_matches('/')).ok();
+        self.url == other.url || url(self).is_some_and(|u| Some(u) == url(other))
+    }
+
+    pub(crate) fn migration_from(&self, old: &Self) -> bool {
+        self.profile == ArrProfile::HolyArrs
+            && self.same_endpoint(old)
+            && matches!(
+                (old.profile, infinidysk_arr::holy_side(&self.url)),
+                (ArrProfile::Sonarr, Ok(infinidysk_arr::Profile::Sonarr))
+                    | (ArrProfile::Radarr, Ok(infinidysk_arr::Profile::Radarr))
+            )
+    }
+
+    pub(crate) fn check_edit(&self, old: &Self) -> Result<(), Error> {
+        if (self.profile == ArrProfile::HolyArrs
+            && old.profile != self.profile
+            && !self.migration_from(old))
+            || old.profile == ArrProfile::HolyArrs
+                && (self.profile != old.profile
+                    || infinidysk_arr::holy_side(&self.url).ok()
+                        != infinidysk_arr::holy_side(&old.url).ok())
+        {
+            return Err(invalid(
+                "arr_instances",
+                "Add a new entry to change a HolyArrs side or profile".into(),
+            ));
+        }
+        if self.api_key.0 == super::MASK
+            && (!self.same_endpoint(old)
+                || (self.profile != old.profile && !self.migration_from(old)))
+        {
+            return Err(invalid(
+                "arr_instances",
+                "Enter an API key for the new endpoint or profile".into(),
+            ));
         }
         Ok(())
     }

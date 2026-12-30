@@ -194,7 +194,13 @@ impl Discovery {
         let mut retry = Duration::ZERO;
         loop {
             self.rebind_due(&db, &instances).await;
-            let next = match db.next_arr_event().await {
+            let paused: Vec<_> = instances
+                .borrow()
+                .iter()
+                .filter(|a| !self.eligible(a))
+                .map(|a| a.id)
+                .collect();
+            let next = match db.next_ready_event(&paused).await {
                 Ok(Some(next)) => next,
                 Ok(None) => {
                     match self.next_rebind() {
@@ -223,6 +229,7 @@ impl Discovery {
                 .find(|a| a.id == instance)
                 .cloned();
             let result = match &arr {
+                Some(arr) if !self.eligible(arr) => continue,
                 Some(arr) => self.apply(&db, arr, &body).await,
                 None => Err(Failure::Drop("the instance is not enabled".to_owned())),
             };
@@ -281,6 +288,9 @@ impl Discovery {
                 .find(|a| a.id == instance)
                 .cloned();
             let Some(arr) = arr else { continue };
+            if !self.eligible(&arr) || !arr_library::converts(&arr) {
+                continue;
+            }
             match self.rebind(db, &arr, &media).await {
                 Ok(0) => {}
                 Ok(files) => {
@@ -363,6 +373,15 @@ impl Discovery {
 
     async fn apply(&self, db: &Db, arr: &Arr, body: &[u8]) -> Result<(), Failure> {
         let event = webhook::parse(body).map_err(|e| Failure::Drop(e.to_string()))?;
+        if arr.profile == arr::Profile::HolyArrs {
+            if matches!(
+                event,
+                Event::Imported { .. } | Event::Renamed(_) | Event::Reconcile
+            ) {
+                self.request_reconcile(arr.id);
+            }
+            return Ok(());
+        }
         if arr.profile.link_only() {
             // A path-only delete may refer to the previous occupant of a reused path.
             // Only the pointer on disk can establish the new owner.
@@ -375,7 +394,7 @@ impl Discovery {
                 } => {
                     if let Ok(job) = Uuid::parse_str(&id) {
                         let adoption = self
-                            .adopt_pointers(arr, &files, Some(JobId(job)), &replaced)
+                            .adopt_pointers(arr, &files, Some(JobId(job)), &replaced, None)
                             .await
                             .map_err(Failure::Retry)?;
                         // ponytail: a scan finds only events its leagues list; persist the
@@ -399,7 +418,7 @@ impl Discovery {
                 media,
             } => {
                 for file in &replaced {
-                    release(db, arr, which(file.id, &file.path)).await?;
+                    release(self, db, arr, which(file.id, &file.path)).await?;
                 }
                 let job = download_id.and_then(|d| Uuid::parse_str(&d).ok());
                 if let Some(job) = job {
@@ -409,7 +428,7 @@ impl Discovery {
             }
             Event::Deleted(files) => {
                 for file in &files {
-                    release(db, arr, which(file.id, &file.path)).await?;
+                    release(self, db, arr, which(file.id, &file.path)).await?;
                 }
             }
             Event::Reassigned { files, within } => {
@@ -430,7 +449,9 @@ impl Discovery {
                         );
                 }
             }
-            Event::FolderDeleted(folder) => release(db, arr, OwnedFile::Under(folder)).await?,
+            Event::FolderDeleted(folder) => {
+                release(self, db, arr, OwnedFile::Under(folder)).await?;
+            }
             Event::Reconcile => self.request_reconcile(arr.id),
             Event::Renamed(moves) => {
                 // An owner whose id a reassignment cleared moves without taking the id;
@@ -511,9 +532,17 @@ impl Discovery {
 }
 
 /// Forgets `arr`'s files matching `which` and deletes the items nobody owns anymore.
-async fn release(db: &Db, arr: &Arr, which: OwnedFile) -> Result<(), Failure> {
+async fn release(
+    discovery: &Discovery,
+    db: &Db,
+    arr: &Arr,
+    which: OwnedFile,
+) -> Result<(), Failure> {
+    if !discovery.eligible(arr) {
+        return Err(Failure::Retry("Arr identity changed".into()));
+    }
     for item in db.forget_owners(arr.id, &which).await? {
-        if db.delete_unowned(item).await? {
+        if discovery.remove_released(item).await? {
             tracing::info!(arr = %arr.name, item = %item, "deleted a file its Arr deleted");
         }
     }
@@ -568,6 +597,8 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod holyarrs;
 #[cfg(test)]
 mod replacement;
 #[cfg(test)]

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use infinidysk_arr::inventory::{self, LibraryFile};
 use infinidysk_arr::webhook::File;
-use infinidysk_arr::{Arr, Import};
+use infinidysk_arr::{Arr, Import, Profile};
 use infinidysk_core::{ItemId, ItemKind, JobId};
 use infinidysk_db::{ArrOwner, Db, OwnedFile, now_ms};
 use serde::{Deserialize, Serialize};
@@ -290,16 +290,32 @@ impl Discovery {
     /// Waits for reconcile requests and takes them. Cancel safe.
     pub async fn requested_reconciles(&self) -> BTreeSet<Uuid> {
         loop {
-            let taken = std::mem::take(
-                &mut *self
-                    .reconcile_requests
+            let pending = || {
+                self.reconcile_requests
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            };
+            if pending().is_empty() {
+                self.reconcile_wake.notified().await;
+                continue;
+            }
+            // Keep requests queued across cancellation. Include a burst that
+            // arrived while the previous scan was still running.
+            let holy = {
+                let known = self.lock();
+                pending().iter().any(|id| {
+                    known
+                        .get(id)
+                        .is_some_and(|k| k.arr.profile == Profile::HolyArrs)
+                })
+            };
+            if holy {
+                tokio::time::sleep(super::COALESCE).await;
+            }
+            let taken = std::mem::take(&mut *pending());
             if !taken.is_empty() {
                 return taken;
             }
-            self.reconcile_wake.notified().await;
         }
     }
 
@@ -311,22 +327,24 @@ impl Discovery {
         }
         let db = self.queue.db();
         if arr.profile.link_only() {
-            // ponytail: a league walk can miss events without a league. Only enable
-            // removal once the API can enumerate the entire library.
-            if self
-                .config
-                .read()
-                .await
-                .settings()
-                .imports
-                .library_dirs
-                .is_empty()
-            {
+            let (settings, revision) = {
+                let store = self.config.read().await;
+                (store.settings().clone(), store.revision())
+            };
+            if settings.imports.library_dirs.is_empty() {
                 return Ok(true);
             }
-            let files = inventory::link_candidates(&self.http, arr)
-                .await
-                .map_err(|e| e.to_string())?;
+            let holy = arr.profile == Profile::HolyArrs;
+            let files = if holy {
+                if !self.eligible(arr) {
+                    return Err("waiting for HolyArrs identity".into());
+                }
+                self.holy_inventory(arr, &settings).await?
+            } else {
+                inventory::link_candidates(&self.http, arr)
+                    .await
+                    .map_err(|e| e.to_string())?
+            };
             let files = files
                 .into_iter()
                 .map(|f| File {
@@ -335,7 +353,9 @@ impl Discovery {
                     source: None,
                 })
                 .collect::<Vec<_>>();
-            let adoption = self.adopt_pointers(arr, &files, None, &[]).await?;
+            let adoption = self
+                .adopt_pointers(arr, &files, None, &[], holy.then_some(revision))
+                .await?;
             return Ok(adoption.complete(arr));
         }
         // Read before the library, so files imported meanwhile are not taken for gone.
@@ -410,7 +430,9 @@ impl Discovery {
         }
         match judge(&owners, &files) {
             Verdict::Delete(gone) => {
-                forget(db, arr, &gone).await.map_err(|e| e.to_string())?;
+                forget(self, db, arr, &gone)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 self.set_held(arr.id, None).await
             }
             Verdict::Hold(gone) => {
@@ -494,8 +516,8 @@ impl Discovery {
         files: &[File],
         job: Option<JobId>,
         replaced: &[File],
+        revision: Option<Uuid>,
     ) -> Result<Adoption, String> {
-        let _guard = self.link_lock.lock().await;
         let settings = self.config.read().await.settings().clone();
         let candidates = files
             .iter()
@@ -508,9 +530,59 @@ impl Discovery {
             return Ok(Adoption::default());
         }
         let db = self.queue.db();
-        let (linked, unreadable) = self
-            .read_links(&settings, candidates, job.is_none())
+        // Verify changed IDs outside the publication lock. Re-read the
+        // same pointers below so a repointed path cannot inherit an old ID.
+        let mut verified = HashMap::new();
+        if revision.is_some() {
+            let (links, _) = self
+                .read_links(&settings, candidates.clone(), false, true)
+                .await?;
+            let existing: HashMap<_, _> = db
+                .owners(arr.id)
+                .await
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|o| (o.item, o))
+                .collect();
+            for (i, id) in links {
+                let file = &files[i];
+                if !existing
+                    .get(&id)
+                    .is_some_and(|o| o.file_id == file.id && o.path == file.path)
+                    && let Some(file_id) = file.id
+                {
+                    if !inventory::holy_current(&self.http, arr, file_id, &file.path)
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        self.request_reconcile(arr.id);
+                        return Ok(Adoption {
+                            recorded: 0,
+                            unreadable: 1,
+                        });
+                    }
+                    verified.insert(i, id);
+                }
+            }
+        }
+        let guard = self.link_lock.lock().await;
+        let (linked, mut unreadable) = self
+            .read_links(&settings, candidates, job.is_none(), revision.is_some())
             .await?;
+        let store = self.config.read().await;
+        if let Some(expected) = revision
+            && (store.revision() != expected
+                || !self.eligible(arr)
+                || !crate::app::arr_instances(&store.settings().arr_instances).contains(arr))
+        {
+            self.request_reconcile(arr.id);
+            return Err("HolyArrs settings changed during the scan".into());
+        }
+        if let Some(scan) = guard.upgrade() {
+            scan.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend(linked.iter().map(|(_, id)| *id));
+        }
         // Re-read the pointers on every pass, but avoid writing the whole library daily.
         let mut current = HashMap::new();
         if job.is_none() {
@@ -518,20 +590,55 @@ impl Discovery {
                 current.insert(owner.item, owner);
             }
         }
+        // The cleanup writer shares link_lock. Clear only existing
+        // sightings instead of taking a transaction per unchanged file.
+        let sightings: HashSet<_> = if current.is_empty() {
+            HashSet::new()
+        } else {
+            db.unlinked_records()
+                .await
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|r| r.id)
+                .collect()
+        };
         let mut seen = HashSet::new();
         let mut recorded = 0;
         for (i, id) in linked {
             let file = &files[i];
-            if !seen.insert(id)
-                || current
-                    .get(&id)
-                    .is_some_and(|o| o.file_id == file.id && o.path == file.path)
+            if !seen.insert(id) {
+                continue;
+            }
+            if current
+                .get(&id)
+                .is_some_and(|o| o.file_id == file.id && o.path == file.path)
             {
+                if sightings.contains(&id) {
+                    db.confirm_link(id).await.map_err(|e| e.to_string())?;
+                }
+                continue;
+            }
+            if revision.is_some() && verified.get(&i) != Some(&id) {
+                unreadable += 1;
+                self.request_reconcile(arr.id);
                 continue;
             }
             let Some(item) = db.item(id).await.map_err(|e| e.to_string())? else {
                 continue;
             };
+            if revision.is_some()
+                && let Some(folder) = item
+                    .path
+                    .strip_prefix("/content/")
+                    .and_then(|p| p.split_once('/'))
+                    .map(|(f, _)| f)
+                && self.lock().get(&arr.id).is_some_and(|k| {
+                    k.owns_folder(arr, &settings.sab, folder)
+                        == infinidysk_health::CategoryMatch::Other
+                })
+            {
+                tracing::warn!(arr = %arr.name, reason = "the category is not in the verified SAB clients", "found a HolyArrs link outside the configured categories");
+            }
             if db
                 .record_link_owner(arr.id, &item, file.id, &file.path, job)
                 .await
@@ -570,6 +677,9 @@ impl Discovery {
                 }
             }
         }
+        // Keep both guards through the last ownership and sighting write.
+        drop(store);
+        drop(guard);
         Ok(Adoption {
             recorded,
             unreadable,
@@ -581,10 +691,12 @@ impl Discovery {
         settings: &crate::config::Settings,
         candidates: Vec<(usize, PathBuf)>,
         check_dirs: bool,
+        permanent: bool,
     ) -> Result<(Vec<(usize, ItemId)>, usize), String> {
         let resolver = library::PointerResolver::load(self.queue.db(), settings).await?;
         let dirs = settings.imports.library_dirs.clone();
         tokio::task::spawn_blocking(move || {
+            let roots: Vec<PathBuf> = dirs.iter().map(|d| PathBuf::from(&d.path)).collect();
             let mut failed_dirs = Vec::new();
             if check_dirs {
                 for d in &dirs {
@@ -602,7 +714,12 @@ impl Discovery {
             let mut unreadable = failed_dirs.len();
             let mut linked = Vec::new();
             for (i, local) in candidates {
-                match resolver.pointed(&local) {
+                let result = if permanent {
+                    resolver.permanent(&roots, &local)
+                } else {
+                    resolver.pointed(&local)
+                };
+                match result {
                     Ok(Some(id)) => linked.push((i, id)),
                     Ok(None) => {}
                     Err(reason) => {
@@ -652,7 +769,7 @@ impl Discovery {
         if candidates.is_empty() {
             return Ok(Adoption::default());
         }
-        let (linked, unreadable) = self.read_links(&settings, candidates, true).await?;
+        let (linked, unreadable) = self.read_links(&settings, candidates, true, false).await?;
         let mut adopted = 0;
         for (i, id) in linked {
             if owned_items.contains(&id) {
@@ -709,6 +826,9 @@ impl Discovery {
 
     /// The whole library; `None` when there is none to compare against.
     async fn library(&self, arr: &Arr) -> Result<Option<Vec<LibraryFile>>, String> {
+        if !self.eligible(arr) {
+            return Err("waiting for Arr identity verification".into());
+        }
         match inventory::files(&self.http, arr).await {
             Ok(Some(files)) if files.is_empty() => Err("it listed no files".to_owned()),
             Ok(files) => Ok(files),
@@ -752,7 +872,7 @@ impl Discovery {
         };
         let reviewed: Vec<ArrOwner> = held.files.iter().map(ArrOwner::from).collect();
         let gone = missing(&reviewed, &files);
-        let deleted = forget(self.queue.db(), &arr, &gone)
+        let deleted = forget(self, self.queue.db(), &arr, &gone)
             .await
             .map_err(|e| e.to_string())?;
         self.drop_held(instance, at_ms).await?;
@@ -809,11 +929,19 @@ fn content_paths(dropped: &str, categories: &[String]) -> Vec<(String, String)> 
 
 /// Forgets `arr`'s `gone` files and deletes the items nobody owns anymore; returns how
 /// many items went.
-async fn forget(db: &Db, arr: &Arr, gone: &[ArrOwner]) -> Result<usize, infinidysk_db::Error> {
+async fn forget(
+    discovery: &Discovery,
+    db: &Db,
+    arr: &Arr,
+    gone: &[ArrOwner],
+) -> Result<usize, infinidysk_db::Error> {
     let mut deleted = 0;
     for owner in gone {
+        if !discovery.eligible(arr) {
+            break;
+        }
         if let Some(item) = db.forget_owner(arr.id, owner).await?
-            && db.delete_unowned(item).await?
+            && discovery.remove_released(item).await?
         {
             tracing::info!(arr = %arr.name, item = %item, "deleted a file its Arr no longer has");
             deleted += 1;

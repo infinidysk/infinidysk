@@ -347,6 +347,26 @@ impl PointerResolver {
         })
     }
 
+    /// `HolyArrs` places absolute symlinks directly into the permanent mount.
+    pub(crate) fn permanent(&self, roots: &[PathBuf], path: &Path) -> io::Result<Option<ItemId>> {
+        let root = crate::confined::Root::below(roots, path)?;
+        if root.entry(path)? != Some(crate::confined::Entry::Link) {
+            return Ok(None);
+        }
+        let link = PathBuf::from(root.read_link(path)?);
+        if !link.is_absolute()
+            || link
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .mount_dirs
+            .iter()
+            .find_map(|m| ItemId::from_ids_path(link.strip_prefix(m).ok()?.to_str()?)))
+    }
+
     /// The item pointed to by `path`, checking native pointers first and then active
     /// imported symlinks / STRM files.
     pub(crate) fn pointed(&self, path: &Path) -> io::Result<Option<ItemId>> {

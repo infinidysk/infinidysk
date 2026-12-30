@@ -621,6 +621,7 @@ pub async fn serve_with_primary(
         )
         .context("building the Arr client")?,
     );
+    let identities = Arc::clone(&discovery);
     let categories = Arc::clone(&discovery);
     let health_events = Arc::clone(&notifications);
     let health_queue = Arc::clone(&queue);
@@ -634,6 +635,7 @@ pub async fn serve_with_primary(
             };
             health_events.emit_file(event, item.id.0, health_queue.file_report_name(item));
         })
+        .with_arr_identity(move |arr| identities.eligible(arr))
         .with_category_owner(move |arr, folder| categories.owns_folder(arr, folder));
     let (health, busy) = gate_health(health, &queue, &vfs, analyzes, boot);
     let health_task = {
@@ -1575,6 +1577,7 @@ pub(crate) fn to_arr(a: &config::ArrInstance) -> Arr {
             config::ArrProfile::Chaptarr => Profile::Chaptarr,
             config::ArrProfile::Whisparr => Profile::Whisparr,
             config::ArrProfile::Sportarr => Profile::Sportarr,
+            config::ArrProfile::HolyArrs => Profile::HolyArrs,
         },
         url: a.url.clone(),
         api_key: a.api_key.0.clone(),
