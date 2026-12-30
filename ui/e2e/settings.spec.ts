@@ -524,15 +524,20 @@ test("the save bar never covers the focused control", async ({ signedIn: page })
   await page.goto("/settings/imports");
   await page.getByRole("button", { name: msg("common.advanced_settings") }).click();
   const first = page.getByRole("switch", { name: msg("settings.imports.clear_stuck"), exact: true });
-  await first.click();
-  await page.evaluate(() => scrollTo(0, 0));
-  await first.focus();
   const last = page.getByRole("spinbutton", { name: msg("settings.imports.retention"), exact: true });
-  const discard = page.getByRole("button", { name: msg("settings.save.discard") });
+  const bar = page.getByRole("button", { name: msg("settings.save.discard") });
+  /** How far the focused control reaches into the bar, which is the parent of its buttons. */
+  const covered = () =>
+    bar.evaluate((el) => document.activeElement!.getBoundingClientRect().bottom - el.parentElement!.getBoundingClientRect().top);
+
+  // The bar appears where the edited control is.
+  await first.evaluate((el) => el.scrollIntoView({ block: "end" }));
+  await first.press("Space");
+  await expect.poll(covered).toBeLessThanOrEqual(0);
+
   while (!(await last.evaluate((el) => el === document.activeElement))) {
     await page.keyboard.press("Tab");
-    const focused = await page.evaluate(() => document.activeElement!.getBoundingClientRect().bottom);
-    expect(focused).toBeLessThanOrEqual((await discard.boundingBox())!.y);
+    expect(await covered()).toBeLessThanOrEqual(0);
   }
 });
 
@@ -574,24 +579,26 @@ test("a swipe on a slider scrolls the page and leaves the value", async ({ signe
   const before = await slider.getAttribute("aria-valuenow");
   await slider.scrollIntoViewIfNeeded();
   const devtools = await page.context().newCDPSession(page);
+  /** Moves a finger by this distance in ten steps. */
   const swipe = async (dx: number, dy: number) => {
     const box = (await slider.boundingBox())!;
     // Right of the thumb, on the track, where a touch would move the value.
     const [x, y] = [box.x + 60, box.y + box.height / 2];
     await devtools.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
     for (let i = 1; i <= 10; i++) {
-      await devtools.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: x + dx * i, y: y + dy * i }] });
+      await devtools.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: x + (dx * i) / 10, y: y + (dy * i) / 10 }] });
     }
     await devtools.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   };
   const top = await page.evaluate(() => scrollY);
-  await swipe(1, 12);
+  await swipe(10, 120);
   await expect.poll(() => page.evaluate(() => scrollY)).toBeLessThan(top);
   await expect(slider).toHaveAttribute("aria-valuenow", before!);
   await expect(page.getByText(msg("settings.save.unsaved"))).toBeHidden();
 
-  await swipe(4, 0);
-  await expect(slider).not.toHaveAttribute("aria-valuenow", before!);
+  // A sideways drag sets where it ends, not where it starts.
+  await swipe(300, 0);
+  await expect(slider).toHaveAttribute("aria-valuenow", (await slider.getAttribute("aria-valuemax"))!);
 });
 
 test("a PAR2 link opens Advanced settings without enabling repair", async ({ signedIn: page }) => {

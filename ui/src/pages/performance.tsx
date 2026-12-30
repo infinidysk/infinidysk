@@ -5,7 +5,7 @@ import { useTranslation } from "react-i18next";
 import { api, body, type Schemas } from "../api/client";
 import { bytes, fixed, mbps, pct, setting, typedNumber } from "../format";
 import type { MessageKey } from "../i18n";
-import { AdvancedSettings, Failure, Field, InfoTip, Loading, Locked, NumberInput, OptionCards, SettingsPanel, Toggle } from "../ui";
+import { AdvancedSettings, Failure, Field, InfoTip, isInvalidField, Loading, Locked, NumberInput, OptionCards, SettingsPanel, Toggle } from "../ui";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -76,8 +76,8 @@ export function PerformanceSettings({
     placeholderData: keepPreviousData,
     refetchInterval: 5000,
   });
-  if (view.isPending) return <Loading />;
-  if (view.isError) return <Failure error={view.error} />;
+  // A failed refresh keeps the form: it may hold edits, and only a field on the page stops a save of an empty number.
+  if (!view.data) return view.isError ? <Failure error={view.error} /> : <Loading />;
 
   const base = view.data.presets.find((p) => p.preset === value.preset)?.tuning ?? view.data.effective;
   const get = <K extends Key>(k: K) => (value[k] ?? base[k]) as Tuning[K];
@@ -106,6 +106,7 @@ export function PerformanceSettings({
 
   return (
     <>
+      {view.isError && <Failure error={view.error} />}
       <SinceStart view={view.data} />
       <div ref={presets} className="@container space-y-2">
         <div className="flex min-h-7 flex-wrap items-center justify-between gap-2">
@@ -216,9 +217,9 @@ export function PerformanceSettings({
             onChange({
               ...value,
               disk_cache_enabled: v === base.disk_cache_enabled ? null : v,
-              // Turning the cache off hides its numbers. An empty one would be saved as null, so it goes back.
-              ...(Number.isNaN(value.disk_cache_gb) && { disk_cache_gb: saved.disk_cache_gb }),
-              ...(Number.isNaN(value.disk_cache_max_age_hours) && { disk_cache_max_age_hours: saved.disk_cache_max_age_hours }),
+              // Turning the cache off hides its numbers, so one that cannot be saved goes back.
+              ...(isInvalidField("disk-cache-size") && { disk_cache_gb: saved.disk_cache_gb }),
+              ...(isInvalidField("disk-cache-age") && { disk_cache_max_age_hours: saved.disk_cache_max_age_hours }),
             })
           }
         />

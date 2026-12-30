@@ -8,7 +8,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { AdvancedSettings, EditorSheet, Field, FieldGroup, hasInvalidNumber, NumberInput, Status, Toggle } from "../ui";
+import { AdvancedSettings, EditorSheet, Field, FieldGroup, hasInvalidNumber, isInvalidField, NumberInput, Status, Toggle } from "../ui";
 
 type Provider = Schemas["Provider"];
 type Catalog = Schemas["Catalog"];
@@ -402,10 +402,12 @@ export function ProviderSheet({
                 <Field id="quota-period" label={t("providers.sheet.quota_period")} layout="horizontal">
                   <Select
                     value={draft.quota.period}
-                    // Another period hides the reset day, so an empty one goes back to the first.
-                    onValueChange={(period) =>
-                      draft.quota && set({ quota: { ...draft.quota, period: period as Quota["period"], reset_day: draft.quota.reset_day || 1 } })
-                    }
+                    onValueChange={(value) => {
+                      if (!draft.quota) return;
+                      const period = value as Quota["period"];
+                      // Another period hides the reset day, so one that cannot be saved goes back to the first.
+                      set({ quota: { ...draft.quota, period, ...(isInvalidField("quota-day") && { reset_day: 1 }) } });
+                    }}
                   >
                     <SelectTrigger id="quota-period" className="w-36">
                       <SelectValue />

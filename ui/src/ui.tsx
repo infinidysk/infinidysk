@@ -444,10 +444,12 @@ export function SettingsPanel({ title, children }: { title?: string; children: R
 type AdvancedFieldMap = Record<string, { changed: boolean; reset?: () => void; error?: ReactNode }>;
 const AdvancedFields = createContext<AdvancedFieldMap>({});
 
+/** Returns whether the control took the focus. A locked one does not. */
 function focusSetting(id: string) {
   const control = document.getElementById(id);
   control?.scrollIntoView({ block: "center" });
   (control?.querySelector<HTMLElement>('[role="slider"]') ?? control)?.focus({ preventScroll: true });
+  return !!control?.contains(document.activeElement);
 }
 
 export function AdvancedSettings({
@@ -485,8 +487,9 @@ export function AdvancedSettings({
   // Clearing an error while typing must not refocus an earlier link.
   useEffect(() => reveal(target), [target, key]);
   useEffect(() => reveal(error), [error]);
+  const trigger = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    if (revealed) focusSetting(revealed.id);
+    if (revealed && !focusSetting(revealed.id)) trigger.current?.focus({ preventScroll: true });
   }, [revealed]);
   return (
     <Collapsible
@@ -502,6 +505,7 @@ export function AdvancedSettings({
       <div className="space-y-1">
         <h3>
           <CollapsibleTrigger
+            ref={trigger}
             aria-describedby={open ? undefined : summaryId}
             className="text-muted-foreground hover:text-foreground relative flex flex-wrap items-center gap-1.5 rounded-sm text-xs font-medium tracking-wide uppercase after:absolute after:-inset-x-2 after:-inset-y-3"
           >
@@ -1175,6 +1179,9 @@ export function hasInvalidNumber(form: HTMLFormElement | null) {
   input?.reportValidity();
   return !!input;
 }
+
+/** Whether the field on the page breaks its own limits. Ask before hiding it: nothing checks a hidden field on save. */
+export const isInvalidField = (id: string) => (document.getElementById(id) as HTMLInputElement | null)?.validity.valid === false;
 
 /**
  * A list of literal strings, one input per entry; nothing is split or rewritten.

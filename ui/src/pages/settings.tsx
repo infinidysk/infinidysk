@@ -693,6 +693,10 @@ const reserveSaveBar = (bar: HTMLDivElement | null) => {
   // Its height changes with the message in it and with the width of the page.
   const observer = new ResizeObserver(() => {
     page.style.scrollPaddingBottom = `${bar.offsetHeight}px`;
+    // The bar also appears over a field that is being edited.
+    const focused = document.activeElement;
+    if (!focused || bar.contains(focused) || !bar.closest("main")?.contains(focused)) return;
+    if (focused.getBoundingClientRect().bottom > bar.getBoundingClientRect().top) focused.scrollIntoView({ block: "nearest" });
   });
   observer.observe(bar);
   return () => {

@@ -1710,7 +1710,7 @@
         "nzbs": "NZBs",
         "queued": "Queued jobs"
       },
-      "file_dates": "If your old rclone mount used <code>--no-modtime</code>, turn on <settings_link>Mount → Disable file timestamps</settings_link> before your media server scans, so it does not re-read every file.",
+      "file_dates": "If your old rclone mount used <code>--no-modtime</code>, turn on <settings_link>Mount → Disable file timestamps</settings_link> and restart infinidysk before your media server scans, so it does not re-read every file.",
       "full_report": "Full report",
       "not_carried_over": "Not carried over",
       "notes": "Notes",
@@ -2095,7 +2095,7 @@
   "performance": {
     "advanced": {
       "fuse_background": "Mount background requests",
-      "fuse_background_effect": "How many background reads the kernel may have waiting on the mount. Raise it if playback slows down when many files are open. Takes effect after a restart.",
+      "fuse_background_effect": "How many background reads the kernel may have waiting on the mount. Raise it if playback slows down when many files are open; with a lower value the kernel holds reads back sooner. Takes effect after a restart.",
       "fuse_readahead": "Mount read-ahead",
       "fuse_readahead_effect": "How far ahead the kernel reads on the mount. Higher values help fast reads from start to end; lower values waste less after a seek. Takes effect after a restart.",
       "read_ahead_memory": "Read-ahead memory, all files",
