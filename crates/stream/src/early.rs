@@ -134,7 +134,7 @@ impl FetchTask {
         }
     }
 
-    fn completed(&mut self) -> Option<&ResultOfFetch> {
+    pub(super) fn completed(&mut self) -> Option<&ResultOfFetch> {
         if let Self::Running(task) = self
             && task.is_finished()
         {
@@ -480,15 +480,15 @@ impl SegmentReader {
             self.cancel_early();
             return;
         };
-        // A completed numbered reply may beat a ready primary on part
-        // number or original placement. Never wait for it after success.
-        let numbered = race.expect.is_some_and(|e| e.number.is_some());
+        // Only improve the part number or placement before serving any bytes.
+        let can_upgrade = race.expect.is_some_and(|e| e.number.is_some())
+            && !primary.has_served_bytes()
+            && race.task.is_finished();
         if primary
             .wait
             .as_ref()
             .is_none_or(|w| !Arc::ptr_eq(w, &race.generation))
-            || ((!numbered || !race.task.is_finished())
-                && primary.task.completed().is_some_and(Result::is_ok))
+            || (!can_upgrade && primary.task.completed().is_some_and(Result::is_ok))
         {
             self.cancel_early();
             return;

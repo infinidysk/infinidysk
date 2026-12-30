@@ -514,11 +514,14 @@ struct Fetch {
 }
 
 impl Fetch {
+    fn has_served_bytes(&self) -> bool {
+        self.partial.as_ref().is_some_and(|p| !p.served.is_empty())
+    }
+
     // Once a retry has served bytes, a reply to the original request
     // cannot replace it on the strength of its placement or part number.
     fn accepts_hedge(&self, expect: Option<Expect>) -> bool {
-        (expect.is_some_and(|e| e.number.is_some())
-            && self.partial.as_ref().is_none_or(|p| p.served.is_empty()))
+        (expect.is_some_and(|e| e.number.is_some()) && !self.has_served_bytes())
             || self
                 .search
                 .lock()
@@ -1583,9 +1586,11 @@ impl SegmentReader {
         let gap_epoch = head.gap_epoch;
         let view = head.wait.as_ref().map(|wait| wait.view());
 
-        // Poll an active hedge first so a winning hedge is never aborted by a concurrent
-        // failure on the stalled head fetch.
-        if let Some(hedge) = &mut self.hedge {
+        // Keep a successful head that already served bytes. Otherwise poll
+        // the hedge first so a concurrent primary failure cannot abort it.
+        if let Some(hedge) = &mut self.hedge
+            && !(head.has_served_bytes() && head.task.completed().is_some_and(Result::is_ok))
+        {
             match Pin::new(&mut hedge.task).poll(cx) {
                 Poll::Ready(Ok(Ok((data, filled, provider))))
                     if hedge.expect.is_none_or(|e| e.number.is_none())
