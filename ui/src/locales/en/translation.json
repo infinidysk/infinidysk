@@ -2097,7 +2097,7 @@
       "fuse_background": "Mount background requests",
       "fuse_background_effect": "How many background reads the kernel may have waiting on the mount. Raise it if playback slows down when many files are open; with a lower value the kernel holds reads back sooner. Takes effect after a restart.",
       "fuse_readahead": "Mount read-ahead",
-      "fuse_readahead_effect": "How far ahead the kernel reads on the mount. Higher values help fast reads from start to end; lower values waste less after a seek. In Docker it needs the readahead volume. Takes effect after a restart.",
+      "fuse_readahead_effect": "How far ahead the kernel reads on the mount. Higher values help fast reads from start to end; lower values waste less after a seek. In Docker this needs the /sys/devices/virtual/bdi volume. Takes effect after a restart.",
       "read_ahead_memory": "Read-ahead memory, all files",
       "read_ahead_memory_effect": "Memory that all open files share for data fetched ahead. Raise it so more files can play at full read-ahead; lower it to save memory. Takes effect after a restart.",
       "summary": "Read-ahead memory and FUSE mount tuning"

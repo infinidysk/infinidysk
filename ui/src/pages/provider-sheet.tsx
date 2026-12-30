@@ -8,7 +8,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { AdvancedSettings, EditorSheet, Field, FieldGroup, hasInvalidNumber, isInvalidField, NumberInput, Status, Toggle } from "../ui";
+import { AdvancedSettings, EditorSheet, Field, FieldGroup, hasInvalidNumber, NumberInput, Status, Toggle } from "../ui";
 
 type Provider = Schemas["Provider"];
 type Catalog = Schemas["Catalog"];
@@ -405,8 +405,9 @@ export function ProviderSheet({
                     onValueChange={(value) => {
                       if (!draft.quota) return;
                       const period = value as Quota["period"];
-                      // Another period hides the reset day, so one that cannot be saved goes back to the first.
-                      set({ quota: { ...draft.quota, period, ...(isInvalidField("quota-day") && { reset_day: 1 }) } });
+                      // Another period hides the reset day, so it must be one the server takes.
+                      const reset_day = Math.min(31, Math.max(1, Math.trunc(draft.quota.reset_day || 1)));
+                      set({ quota: { ...draft.quota, period, reset_day } });
                     }}
                   >
                     <SelectTrigger id="quota-period" className="w-36">

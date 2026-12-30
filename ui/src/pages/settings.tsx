@@ -690,12 +690,16 @@ function LibraryDirs({ value, locked, onChange }: { value: LibraryDir[]; locked:
 const reserveSaveBar = (bar: HTMLDivElement | null) => {
   if (!bar) return;
   const page = document.documentElement;
+  let height = innerHeight;
   const reserve = () => {
+    const before = height;
+    height = innerHeight;
     page.style.scrollPaddingBottom = `${bar.offsetHeight}px`;
-    // The bar also appears over a field that is being edited.
+    // The bar also appears over a field that is being edited. A control below the window is one the user scrolled away from.
     const focused = document.activeElement;
     if (!focused || bar.contains(focused) || !bar.closest("main")?.contains(focused)) return;
-    if (focused.getBoundingClientRect().bottom > bar.getBoundingClientRect().top) focused.scrollIntoView({ block: "nearest" });
+    const { top, bottom } = focused.getBoundingClientRect();
+    if (top < before && bottom > bar.getBoundingClientRect().top) focused.scrollIntoView({ block: "nearest" });
   };
   // Its height changes with the message in it and with the width of the page.
   const observer = new ResizeObserver(reserve);

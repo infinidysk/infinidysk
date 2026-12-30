@@ -575,30 +575,41 @@ test("a preset keeps the disk cache and values set by the environment", async ({
 test("a swipe on a slider scrolls the page and leaves the value", async ({ signedIn: page, hasTouch }) => {
   test.skip(!hasTouch, "needs a touch screen");
   await page.goto("/settings/performance");
-  const slider = page.getByRole("slider", { name: msg("performance.memory_cache.size") });
-  const before = await slider.getAttribute("aria-valuenow");
-  await slider.scrollIntoViewIfNeeded();
+  await page.getByRole("button", { name: msg("common.advanced_settings") }).click();
+  // Its default, 256, is not one of the round sizes the slider stops at.
+  const slider = page.getByRole("slider", { name: msg("performance.advanced.fuse_background") });
+  await expect(slider).toHaveAttribute("aria-valuetext", "256");
   const devtools = await page.context().newCDPSession(page);
-  /** Moves a finger by this distance in ten steps. */
-  const swipe = async (dx: number, dy: number) => {
+  /** Moves a finger to each of these offsets in turn, ten steps each. */
+  const swipe = async (...offsets: [number, number][]) => {
     const box = (await slider.boundingBox())!;
-    // Right of the thumb, on the track, where a touch would move the value.
-    const [x, y] = [box.x + 60, box.y + box.height / 2];
+    // Left of the thumb, on the track, where a touch would move the value.
+    const [x, y] = [box.x - 60, box.y + box.height / 2];
     await devtools.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
-    for (let i = 1; i <= 10; i++) {
-      await devtools.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: x + (dx * i) / 10, y: y + (dy * i) / 10 }] });
+    let from: [number, number] = [0, 0];
+    for (const to of offsets) {
+      for (let i = 1; i <= 10; i++) {
+        const [dx, dy] = [0, 1].map((axis) => from[axis]! + ((to[axis]! - from[axis]!) * i) / 10) as [number, number];
+        await devtools.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: x + dx, y: y + dy }] });
+      }
+      from = to;
     }
     await devtools.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   };
-  const top = await page.evaluate(() => scrollY);
-  await swipe(10, 120);
-  await expect.poll(() => page.evaluate(() => scrollY)).toBeLessThan(top);
-  await expect(slider).toHaveAttribute("aria-valuenow", before!);
-  await expect(page.getByText(msg("settings.save.unsaved"))).toBeHidden();
-
   // A sideways drag sets where it ends, not where it starts.
-  await swipe(300, 0);
+  await slider.scrollIntoViewIfNeeded();
+  await swipe([300, 0]);
   await expect(slider).toHaveAttribute("aria-valuenow", (await slider.getAttribute("aria-valuemax"))!);
+  await page.getByRole("button", { name: msg("settings.save.discard") }).click();
+  await expect(slider).toHaveAttribute("aria-valuetext", "256");
+
+  // A swipe starts a little sideways, as a thumb does. It comes last, because the page goes on scrolling after it.
+  await slider.scrollIntoViewIfNeeded();
+  const top = await page.evaluate(() => scrollY);
+  await swipe([10, 0], [10, 120]);
+  await expect.poll(() => page.evaluate(() => scrollY)).toBeLessThan(top);
+  await expect(slider).toHaveAttribute("aria-valuetext", "256");
+  await expect(page.getByText(msg("settings.save.unsaved"))).toBeHidden();
 });
 
 test("a PAR2 link opens Advanced settings without enabling repair", async ({ signedIn: page }) => {

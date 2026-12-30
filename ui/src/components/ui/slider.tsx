@@ -9,7 +9,7 @@ function Slider({ className, "aria-label": label, "aria-valuetext": valueText, o
   // A finger or pen that lands on the slider may only want to scroll the page. The value it points at waits until it
   // moves sideways or lifts, and is dropped when it moves up or down. When the browser scrolls after a move that began
   // sideways, it cancels the pointer and the value from before goes back.
-  const touch = React.useRef<{ x: number; y: number; state: "waits" | "drags" | "scrolls"; before?: number[]; value?: number[] }>(null)
+  const touch = React.useRef<{ x: number; y: number; state: "waits" | "drags" | "scrolls"; before?: number[]; value?: number[]; changed?: boolean }>(null)
   return (
     <SliderPrimitive.Root
       data-slot="slider"
@@ -20,8 +20,8 @@ function Slider({ className, "aria-label": label, "aria-valuetext": valueText, o
       // A style, because Radix sets `touch-action: none` as one.
       style={{ touchAction: "pan-y" }}
       onPointerDownCapture={(event) => {
-        // Radix ignores the other buttons, so nothing would end what starts here.
-        const held = event.pointerType !== "mouse" && event.button === 0
+        // Radix ignores a disabled slider and the other buttons, so nothing would end what starts here.
+        const held = event.pointerType !== "mouse" && event.button === 0 && !props.disabled
         touch.current = held ? { x: event.clientX, y: event.clientY, state: "waits", before: props.value } : null
       }}
       onPointerMoveCapture={(event) => {
@@ -41,12 +41,17 @@ function Slider({ className, "aria-label": label, "aria-valuetext": valueText, o
       onPointerCancelCapture={() => {
         const held = touch.current
         touch.current = null
-        if (held?.state === "drags" && held.before) onValueChange?.(held.before)
+        if (held?.changed && held.before) onValueChange?.(held.before)
       }}
       onValueChange={(value) => {
         const held = touch.current
-        if (!held || held.state === "drags") onValueChange?.(value)
-        else if (held.state === "waits") held.value = value
+        if (held?.state === "scrolls") return
+        if (held?.state === "waits") {
+          held.value = value
+          return
+        }
+        if (held) held.changed = true
+        onValueChange?.(value)
       }}
       {...props}
     >

@@ -5,7 +5,7 @@ import { useTranslation } from "react-i18next";
 import { api, body, type Schemas } from "../api/client";
 import { bytes, fixed, mbps, pct, setting, typedNumber } from "../format";
 import type { MessageKey } from "../i18n";
-import { AdvancedSettings, Failure, Field, InfoTip, isInvalidField, Loading, Locked, NumberInput, OptionCards, SettingsPanel, Toggle } from "../ui";
+import { AdvancedSettings, Failure, Field, InfoTip, Loading, Locked, NumberInput, OptionCards, SettingsPanel, Toggle } from "../ui";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -88,6 +88,11 @@ export function PerformanceSettings({
   // An override equal to the preset's value is stored as none, so the preset stays in charge of it.
   const set = <K extends Key>(k: K, v: Tuning[K]) => onChange({ ...value, [k]: v === base[k] ? null : v });
   const off = (k: Key) => locked(`performance.${k}`);
+  /** What a slider can start from: the preset's value and the saved one, which may both lie between its round stops. */
+  const starts = (k: "read_ahead_mb" | "memory_cache_mb" | "read_ahead_memory_mb" | "fuse_max_readahead_kb" | "fuse_max_background") => [
+    base[k],
+    saved[k] ?? base[k],
+  ];
   const custom = presetKeys.some((k) => value[k] != null);
   // A value set by the environment stays: the server refuses a save that changes it.
   const resettable = presetKeys.filter((k) => value[k] != null && !off(k));
@@ -164,6 +169,7 @@ export function PerformanceSettings({
           id="read-ahead"
           label={t("performance.read_ahead.label")}
           value={get("read_ahead_mb")}
+          starts={starts("read_ahead_mb")}
           min={1}
           max={1250}
           unit="MB"
@@ -190,6 +196,7 @@ export function PerformanceSettings({
             id="memory-cache-size"
             label={t("performance.memory_cache.size")}
             value={get("memory_cache_mb")}
+            starts={starts("memory_cache_mb")}
             min={16}
             max={65536}
             unit="MB"
@@ -220,11 +227,14 @@ export function PerformanceSettings({
           onChange={(v) =>
             onChange({
               ...value,
+              // Turning the cache off hides its fields. Their edits go too, because the server checks them all the same
+              // and no field would be there to show why it refused one.
+              ...(!v && {
+                disk_cache_dir: saved.disk_cache_dir,
+                disk_cache_gb: saved.disk_cache_gb,
+                disk_cache_max_age_hours: saved.disk_cache_max_age_hours,
+              }),
               disk_cache_enabled: v === base.disk_cache_enabled ? null : v,
-              // Turning the cache off hides its fields, so a value that cannot be saved goes back.
-              ...(isInvalidField("disk-cache-dir") && { disk_cache_dir: saved.disk_cache_dir }),
-              ...(isInvalidField("disk-cache-size") && { disk_cache_gb: saved.disk_cache_gb }),
-              ...(isInvalidField("disk-cache-age") && { disk_cache_max_age_hours: saved.disk_cache_max_age_hours }),
             })
           }
         />
@@ -326,6 +336,7 @@ export function PerformanceSettings({
             id="read-ahead-memory"
             label={t("performance.advanced.read_ahead_memory")}
             value={get("read_ahead_memory_mb")}
+            starts={starts("read_ahead_memory_mb")}
             min={64}
             max={65536}
             unit="MB"
@@ -337,6 +348,7 @@ export function PerformanceSettings({
             id="fuse-readahead"
             label={t("performance.advanced.fuse_readahead")}
             value={get("fuse_max_readahead_kb")}
+            starts={starts("fuse_max_readahead_kb")}
             min={128}
             max={65536}
             unit="KB"
@@ -348,6 +360,7 @@ export function PerformanceSettings({
             id="fuse-background"
             label={t("performance.advanced.fuse_background")}
             value={get("fuse_max_background")}
+            starts={starts("fuse_max_background")}
             min={1}
             max={1024}
             disabled={off("fuse_max_background")}
@@ -366,7 +379,10 @@ const DEFAULT_DOWNLOAD_LIMIT = 63;
 
 function DownloadLimit({ value, disabled, onChange }: { value: number; disabled: boolean; onChange: (value: number) => void }) {
   const { t } = useTranslation();
-  const at = DOWNLOAD_LIMIT_STOPS.findIndex((v) => v >= value);
+  // The saved limit is a stop too, so going back to it is exact.
+  const [first] = useState(value);
+  const stops = [...new Set([...DOWNLOAD_LIMIT_STOPS, first])].sort((a, b) => a - b);
+  const at = stops.findIndex((v) => v >= value);
   return (
     <Field
       id="download-limit-speed"
@@ -384,11 +400,11 @@ function DownloadLimit({ value, disabled, onChange }: { value: number; disabled:
         aria-label={t("performance.download.slider")}
         aria-valuetext={mbps(value, 3, true)}
         min={0}
-        max={DOWNLOAD_LIMIT_STOPS.length - 1}
+        max={stops.length - 1}
         step={1}
         disabled={disabled}
-        value={[at === -1 ? DOWNLOAD_LIMIT_STOPS.length - 1 : at]}
-        onValueChange={([i]) => onChange(DOWNLOAD_LIMIT_STOPS[i!]!)}
+        value={[at === -1 ? stops.length - 1 : at]}
+        onValueChange={([i]) => onChange(stops[i!]!)}
       />
     </Field>
   );
@@ -397,14 +413,15 @@ function DownloadLimit({ value, disabled, onChange }: { value: number; disabled:
 /** Round sizes per decade, so slider stops read as plain decimal numbers. */
 const STEPS = [1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 7, 8];
 
-function ladder(min: number, max: number): number[] {
-  const out = new Set<number>();
+/** The stops of a slider. `starts` are stops too, so going back to one of them is exact. */
+function ladder(min: number, max: number, starts: number[]): number[] {
+  const out = new Set(starts);
   for (let decade = 1; decade <= max; decade *= 10)
     for (const step of STEPS) {
       const v = Math.round(step * decade);
       if (v >= min && v <= max) out.add(v);
     }
-  return [...out];
+  return [...out].sort((a, b) => a - b);
 }
 
 /** A slider over round decimal sizes, for sizes that span several orders of magnitude. */
@@ -412,6 +429,7 @@ function PowerSlider({
   id,
   label,
   value,
+  starts,
   min,
   max,
   unit,
@@ -423,6 +441,7 @@ function PowerSlider({
   id: string;
   label: string;
   value: number;
+  starts: number[];
   min: number;
   max: number;
   unit?: "KB" | "MB";
@@ -432,7 +451,7 @@ function PowerSlider({
   disabled: boolean;
   onChange: (value: number) => void;
 }) {
-  const stops = ladder(min, max);
+  const stops = ladder(min, max, starts);
   const at = stops.findIndex((v) => v >= value);
   return (
     <Field

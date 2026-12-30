@@ -1180,9 +1180,6 @@ export function hasInvalidNumber(form: HTMLFormElement | null) {
   return !!input;
 }
 
-/** Whether the field on the page breaks its own limits. Ask before hiding it: nothing checks a hidden field on save. */
-export const isInvalidField = (id: string) => (document.getElementById(id) as HTMLInputElement | null)?.validity.valid === false;
-
 /**
  * A list of literal strings, one input per entry; nothing is split or rewritten.
  * The caller gives every label as a whole message, because a label built from parts cannot be translated.
