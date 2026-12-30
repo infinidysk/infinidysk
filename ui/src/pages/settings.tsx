@@ -1281,16 +1281,9 @@ export function Settings() {
                   <Field
                     id="queue-concurrency"
                     layout="row"
-                    label={
-                      <span className="flex w-full justify-between">
-                        {/* The slider is named by its aria-label, so the tip may sit in the label here. */}
-                        <span className="flex items-center gap-2">
-                          {label(t("settings.imports.concurrency"), "queue.concurrency")}
-                          <InfoTip label={t("settings.imports.concurrency_about")}>{t("settings.imports.concurrency_tip")}</InfoTip>
-                        </span>
-                        <span className="font-mono tabular-nums">{num(draft.queue.concurrency)}</span>
-                      </span>
-                    }
+                    label={label(t("settings.imports.concurrency"), "queue.concurrency")}
+                    aside={<InfoTip label={t("settings.imports.concurrency_about")}>{t("settings.imports.concurrency_tip")}</InfoTip>}
+                    value={num(draft.queue.concurrency)}
                     hint={t("settings.imports.concurrency_hint")}
                     error={fieldError("queue.concurrency")}
                   >
@@ -1349,14 +1342,8 @@ export function Settings() {
                     <Field
                       id="health-import-percent"
                       layout="row"
-                      label={
-                        <span className="flex w-full flex-wrap items-center justify-between gap-2">
-                          {label(t("settings.imports.sample"), "health.import_check_percent")}
-                          <span className="font-mono tabular-nums">
-                            {draft.health.import_check_percent === 100 ? t("settings.every_segment") : pct(draft.health.import_check_percent)}
-                          </span>
-                        </span>
-                      }
+                      label={label(t("settings.imports.sample"), "health.import_check_percent")}
+                      value={draft.health.import_check_percent === 100 ? t("settings.every_segment") : pct(draft.health.import_check_percent)}
                       hint={t("settings.imports.sample_cost")}
                     >
                       <Slider
@@ -1534,14 +1521,8 @@ export function Settings() {
                     <Field
                       id="health-percent"
                       layout="row"
-                      label={
-                        <span className="flex w-full flex-wrap items-center justify-between gap-2">
-                          {label(t("settings.health.sample"), "health.check_percent")}
-                          <span className="font-mono tabular-nums">
-                            {draft.health.check_percent === 100 ? t("settings.every_segment") : pct(draft.health.check_percent)}
-                          </span>
-                        </span>
-                      }
+                      label={label(t("settings.health.sample"), "health.check_percent")}
+                      value={draft.health.check_percent === 100 ? t("settings.every_segment") : pct(draft.health.check_percent)}
                       hint={t("settings.health.sample_cost")}
                     >
                       <Slider

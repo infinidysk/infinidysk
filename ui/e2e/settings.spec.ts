@@ -763,13 +763,14 @@ test("the storage experiment reveals bucket settings even with PAR2 repair off",
   await page.goto("/settings/health");
   const advanced = page.getByRole("button", { name: msg("common.advanced_settings") });
   await expect(advanced).toHaveAttribute("aria-expanded", "false");
-  // Until restart, the experiment reminder is the first focusable item in PAR2 storage.
-  const reminder = page.getByText(msgText("par2.bucket.detail.experiment_required")).getByRole("link");
-  await expect(reminder).toBeVisible();
+  // The experiment is on, so only the restart is missing.
+  await expect(page.getByText(msg("par2.bucket.detail.experiment_restart"))).toBeVisible();
   await advanced.press("Tab");
-  await expect(reminder).toBeFocused();
-  await expect(store).toBeEnabled();
+  await expect(store).toBeFocused();
   await expect(store).not.toBeChecked();
+  await store.click();
+  await expect(page.getByText(msgText("settings.par2_bucket.store_needs_par2"))).toBeVisible();
+  await store.click();
   await expect(page.getByLabel(msg("settings.par2_bucket.endpoint"), { exact: true })).toBeVisible();
   await advanced.click();
   await expect(page.getByRole("switch", { name: msg("settings.health.par2"), exact: true })).toBeVisible();

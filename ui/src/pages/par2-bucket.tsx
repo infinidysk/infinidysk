@@ -275,7 +275,19 @@ export function BucketSettings({
           <Toggle
             id="bucket-enabled"
             label={label(t("settings.par2_bucket.store"), "enabled")}
-            hint={t("settings.par2_bucket.store_hint")}
+            hint={
+              <>
+                {t("settings.par2_bucket.store_hint")}
+                {draft.enabled && !repairOn && (
+                  <span className="mt-1 block">
+                    <Trans
+                      i18nKey="settings.par2_bucket.store_needs_par2"
+                      components={{ settings_link: <Link className={inlineLink} to="#health-par2" /> }}
+                    />
+                  </span>
+                )}
+              </>
+            }
             disabled={fieldLocked("enabled")}
             checked={draft.enabled}
             onChange={(enabled) => onChange({ enabled })}

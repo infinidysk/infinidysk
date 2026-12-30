@@ -510,7 +510,8 @@ export function Layout() {
       >
         {t("layout.skip_to_content")}
       </a>
-      <div className="bg-sidebar sticky top-0 hidden h-screen w-56 shrink-0 flex-col border-r lg:flex">
+      {/* The banner of the page from `lg`, as the top bar is below it: exactly one of the two shows. */}
+      <header className="bg-sidebar sticky top-0 hidden h-screen w-56 shrink-0 flex-col border-r lg:flex">
         <div className="flex h-12 items-center border-b px-4">
           <Brand />
         </div>
@@ -518,7 +519,7 @@ export function Layout() {
           <Nav />
         </div>
         <Footer />
-      </div>
+      </header>
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="bg-sidebar sticky top-0 z-30 border-b lg:hidden">
           <div className="flex h-12 items-center justify-between px-3">
