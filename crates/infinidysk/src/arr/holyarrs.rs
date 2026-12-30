@@ -121,6 +121,7 @@ impl Discovery {
             matches!(arr.profile, Profile::Sonarr | Profile::Radarr)
                 && known.get(&arr.id).is_none_or(|k| {
                     k.arr != *arr
+                        || k.checking
                         || (!k.identified
                             && !matches!(k.error.as_deref(), Some(infinidysk_arr::Error::Emulated)))
                 })

@@ -355,7 +355,7 @@ impl Discovery {
         ) || self
             .lock()
             .get(&arr.id)
-            .is_some_and(|k| k.arr == *arr && k.identified)
+            .is_some_and(|k| k.arr == *arr && k.identified && !k.checking)
     }
 
     /// A settings save may need a database write permit through cache pins.
