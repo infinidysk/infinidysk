@@ -2347,7 +2347,7 @@ mod tests {
         let db = Db::connect(&pg.url).await.expect("reopen");
         let (username, stored) = db.admin().await.expect("query").expect("existing admin");
         assert_eq!(username, "Admin");
-        assert!(stored == "placeholder-new-hash");
+        assert_eq!(stored, "placeholder-new-hash");
         db.close().await;
         pg.drop().await;
     }

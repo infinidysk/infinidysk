@@ -766,7 +766,7 @@ async fn reset_password_refuses_unsafe_starts_without_printing_secrets() {
     };
     let failed = |out: std::process::Output, reason: &str| {
         assert_eq!(out.status.code(), Some(1));
-        assert!(out.stdout.is_empty());
+        assert_eq!(out.stdout, b"");
         let line = String::from_utf8(out.stderr).expect("UTF-8 warning");
         assert_eq!(line.lines().count(), 1);
         assert!(line.contains("WARN") && line.contains("reason=") && line.contains(reason));
@@ -774,8 +774,8 @@ async fn reset_password_refuses_unsafe_starts_without_printing_secrets() {
     };
     let usage = run(&["placeholder-argument"], None).await;
     assert_eq!(usage.status.code(), Some(2));
-    assert!(usage.stdout.is_empty());
-    assert!(usage.stderr == b"usage: infinidysk reset-password\n");
+    assert_eq!(usage.stdout, b"");
+    assert_eq!(usage.stderr, b"usage: infinidysk reset-password\n");
 
     let bad_url = "postgres://user:placeholder-db-password@localhost/db?unknown=placeholder-value";
     failed(run(&[], Some(bad_url)).await, "service environment");

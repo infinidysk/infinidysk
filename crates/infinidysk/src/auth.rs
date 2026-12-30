@@ -1022,17 +1022,22 @@ pub(crate) fn now() -> u64 {
 mod tests {
     use super::*;
 
+    fn test_password() -> String {
+        format!("placeholder-{}", uuid::Uuid::new_v4().simple())
+    }
+
     #[test]
     fn reset_password_requires_matching_valid_input() {
         let short = "é".repeat(MIN_PASSWORD - 1);
         assert!(reset_password_hash(&short, &short).is_err());
-        assert!(reset_password_hash("placeholder-new", "placeholder-other").is_err());
+        let password = test_password();
+        assert!(reset_password_hash(&password, &format!("{password} ")).is_err());
     }
 
     #[tokio::test]
     async fn reset_password_preserves_the_account_and_ends_password_sessions() {
-        const OLD: &str = "placeholder-old";
-        const NEW: &str = " placeholder-new ";
+        let old = test_password();
+        let new = format!(" {old} ");
         let dir = tempfile::tempdir().expect("temporary config folder");
         let url = crate::app::sqlite_url(&dir.path().join("infinidysk.sqlite"));
         let load = async |db: &Db| {
@@ -1062,7 +1067,7 @@ mod tests {
         let Ok(reply) = setup(
             State(Arc::clone(&before)),
             HeaderMap::new(),
-            credentials(OLD),
+            credentials(&old),
         )
         .await
         else {
@@ -1080,7 +1085,7 @@ mod tests {
         drop(before);
         db.close().await;
 
-        let hash = reset_password_hash(NEW, NEW).expect("matching entries");
+        let hash = reset_password_hash(&new, &new).expect("matching entries");
         assert!(
             infinidysk_db::reset_admin_password(&url, &hash)
                 .await
@@ -1093,7 +1098,7 @@ mod tests {
         assert!(state.account && !state.setup_required && state.user.is_none());
         let (username, stored) = db.admin().await.expect("read").expect("existing admin");
         assert_eq!(username, "Admin");
-        assert!(stored == hash);
+        assert_eq!(stored, hash);
         let try_login = async |password: &str| {
             login(
                 State(Arc::clone(&after)),
@@ -1103,8 +1108,8 @@ mod tests {
             )
             .await
         };
-        assert!(matches!(try_login(OLD).await, Err(Fail::WrongLogin)));
-        let Ok(reply) = try_login(NEW).await else {
+        assert!(matches!(try_login(&old).await, Err(Fail::WrongLogin)));
+        let Ok(reply) = try_login(&new).await else {
             panic!("new password must sign in");
         };
         assert_eq!(reply.status(), StatusCode::NO_CONTENT);
