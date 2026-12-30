@@ -166,7 +166,8 @@ type SettingPath = Paths<Schemas["Settings"]>;
 /** Controls that are not a setting of their own. */
 type Extra = "backup-list" | "database-move" | "download-speed" | "password";
 
-type RowKey = SettingPath | Schemas["MaintenanceJob"] | Extra;
+type Job = Schemas["MaintenanceJob"];
+type RowKey = SettingPath | Job | Extra;
 
 interface Row {
   category: Slug;
@@ -959,15 +960,20 @@ const fold = (text: string) =>
 /** A message in that form, without its tags and placeholders. */
 const plain = (message: string) => fold(message.replace(/<[^>]*>|\{\{[^}]*\}\}/g, " "));
 
-/** Whether the server runs the experiment. A change of the settings waits for a restart. */
-const bucketExperimentRuns = (view: View) =>
-  view.env_experiments.includes(BUCKET_EXPERIMENT) || (view.settings.experiments.includes(BUCKET_EXPERIMENT) && !view.restart_required);
+/**
+ * Whether the server lists the job that needs the experiment. The settings tell that too, except while a restart is due:
+ * it may be for this experiment or for something else.
+ */
+const recoveryJobShows = (view: View, jobs?: Job[]) =>
+  jobs?.includes("fetch-recovery-data") ??
+  (view.env_experiments.includes(BUCKET_EXPERIMENT) || (view.settings.experiments.includes(BUCKET_EXPERIMENT) && !view.restart_required));
 
 /**
  * Everything the search finds, in the order of the pages. `languages` reads a message in the language shown, then in
- * English, so a word without a translation still finds its setting.
+ * English, so a word without a translation still finds its setting. `jobs` are the ones the server lists now, for when a
+ * restart is due.
  */
-export function entries(view: View, languages: [shown: ReadMessage, english: ReadMessage]): Entry[] {
+export function entries(view: View, languages: [shown: ReadMessage, english: ReadMessage], jobs?: Job[]): Entry[] {
   const [shown] = languages;
   const read = (keys: MessageKey[]) => [...new Set(keys.flatMap((key) => languages.map((language) => plain(language(key)))))];
   // Read as `t(table[id])` with a plain string, the form in which `npm run i18n` sees that a message is in use.
@@ -1004,7 +1010,7 @@ export function entries(view: View, languages: [shown: ReadMessage, english: Rea
       rest: read([categoryTitles[row.category], ...(row.panel ? [row.panel] : []), ...(row.match ?? [])]),
     };
     if (row.bucket && !experiment) return [];
-    const shows = row.bucket === "settings" ? bucketVisibility(view) === "settings" : bucketExperimentRuns(view);
+    const shows = row.bucket === "settings" ? bucketVisibility(view) === "settings" : recoveryJobShows(view, jobs);
     if (!experiment || !row.bucket || shows) return [entry];
     // Its control does not exist until the experiment runs, so the link goes to the switch of the experiment.
     const { id, label, labels } = experiment;

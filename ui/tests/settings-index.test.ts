@@ -135,6 +135,12 @@ test("a repair bucket setting leads to its experiment until it is on", () => {
   // A new choice waits for a restart: the settings show, the job does not.
   assert.equal(entry("par2_bucket.endpoint", { on: true, restart: true })?.category, "health");
   assert.equal(entry("fetch-recovery-data", { on: true, restart: true })?.category, "experiments");
+  // Unless the server has the job already, and something else needs the restart.
+  const due = view({ on: true, restart: true });
+  const job = (jobs: Schemas["MaintenanceJob"][]) =>
+    index.entries(due, [read("en"), read("en")], jobs).find((e) => e.key === "maintenance.recovery_download_mb")?.category;
+  assert.equal(job(["remove-unlinked", "fetch-recovery-data"]), "maintenance");
+  assert.equal(job(["remove-unlinked"]), "experiments");
   // What leads there is found by it, and listed with it.
   includes(find("experiments bucket endpoint"), "par2_bucket.endpoint");
   const places = all().map((e) => e.category);

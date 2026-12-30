@@ -198,8 +198,9 @@ const triggers: Record<Schemas["RunTrigger"], MessageKey> = {
   review: "maintenance.trigger.review",
 };
 
-export function useMaintenance() {
+export function useMaintenance(enabled = true) {
   return useQuery({
+    enabled,
     queryKey: ["maintenance"],
     queryFn: () => body(api.GET("/api/v1/maintenance")),
     refetchInterval: (q) => (q.state.data?.running ? 2000 : 30_000),

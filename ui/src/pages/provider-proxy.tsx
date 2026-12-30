@@ -30,6 +30,7 @@ export function ProviderProxy({ view, locked }: { view: View; locked: (path: str
         <div className="min-w-0">
           <p id="provider-proxy-label" className="font-medium">
             {t("providers.proxy.name")}
+            <Locked locked={locked(PATH)} />
           </p>
           <p id="provider-proxy-hint" className="text-muted-foreground mt-1 text-xs break-all">
             {proxy.enabled ? (

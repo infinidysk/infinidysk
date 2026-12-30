@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { useLocation, useNavigate } from "react-router";
 import type { Schemas } from "./api/client";
 import type { MessageKey } from "./i18n";
+import { useMaintenance } from "./maintenance";
 import { entries, type Entry, search, type Shown, type Slug } from "./settings-index";
 import { dropRepeats, TO_TITLE } from "./settings-link";
 import { Button } from "@/components/ui/button";
@@ -37,12 +38,15 @@ export function SettingsSearch({ view, current }: { view: Schemas["SettingsView"
   const list = useRef<HTMLDivElement>(null);
   const chosen = useRef<Entry | null>(null);
 
+  // Only then the settings do not tell which jobs the server has.
+  const maintenance = useMaintenance(view.restart_required).data;
   const all = useMemo(() => {
     // Messages as the catalog has them: a placeholder has no value here, and `count` picks a plural form.
     const raw = { skipInterpolation: true, count: 2 } as const;
     const english = i18n.getFixedT("en");
-    return entries(view, [(key: MessageKey) => t(key, raw), (key: MessageKey) => english(key, raw)]);
-  }, [view, t, i18n]);
+    const jobs = view.restart_required ? maintenance?.jobs.map((j) => j.job) : undefined;
+    return entries(view, [(key: MessageKey) => t(key, raw), (key: MessageKey) => english(key, raw)], jobs);
+  }, [view, maintenance, t, i18n]);
   const found = useMemo(() => search(all, typed), [all, typed]);
   // The first result is the active one after each change, so it has to be in sight.
   useLayoutEffect(() => {
