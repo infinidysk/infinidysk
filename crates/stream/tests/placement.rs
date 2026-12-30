@@ -798,17 +798,42 @@ async fn a_joining_reader_checks_the_disk_copy_before_the_leader_replaces_it() {
 
         // Part 3 is now available only on disk. Hold the leader until the
         // reader looking for part 3 has joined its request for part 4.
-        let server = copy(4, 4).await;
+        let server = LoopbackServer::start([
+            placed(&id(0), 4, 5, 5000, 2000, &[4; SIZE]),
+            placed(&id(1), 1, 1, SIZE, 0, &[1; SIZE]),
+        ])
+        .await
+        .unwrap();
         let online = client(&[&server]);
         let (leader, follower) = shared_reads(&server, &online, &cache, 4, 3, false).await;
         assert_eq!(leader, [4; SIZE]);
         assert_eq!(follower, [3; SIZE]);
         assert_eq!(server.body_commands(), 1);
+        // A fresh pin waits for acknowledgment from the same FIFO writer,
+        // even if it rejected the earlier replacement to protect part 3.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let last = PinArticle {
+                id: id(1).into(),
+                expect: Expect::exact(0, 1000),
+            };
+            let _lease = cache
+                .reserve_pin(std::slice::from_ref(&last), PinMode::New)
+                .await
+                .unwrap();
+            cache.fill_pin(&online, &last).await.unwrap();
+        })
+        .await
+        .unwrap();
         if let Some(pin) = pin {
             assert!(pin.intact());
             assert_eq!(
                 read_cached(&client(&[]), &numbered(3, true), &cache).await,
                 [3; SIZE]
+            );
+        } else {
+            assert_eq!(
+                read_cached(&client(&[]), &numbered(4, true), &cache).await,
+                [4; SIZE]
             );
         }
         drop(cache);
