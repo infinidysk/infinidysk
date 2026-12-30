@@ -183,16 +183,24 @@ macro_rules! insert_history_row {
 pub(crate) use insert_history_row;
 
 impl Db {
-    /// Forgets finished jobs older than `before` (Unix milliseconds) like
-    /// [`Db::delete_history`], in bounded batches; their downloads stay. Returns how many.
-    pub async fn prune_history(&self, before: i64) -> Result<u64, Error> {
+    /// Forgets jobs older than their stored status's cutoff (Unix milliseconds).
+    /// A null cutoff never matches. As in [`Db::delete_history`], downloads stay.
+    pub async fn prune_history(
+        &self,
+        completed_before: Option<i64>,
+        failed_before: i64,
+    ) -> Result<u64, Error> {
         const BATCH: u16 = 500;
         let mut pruned = 0;
         loop {
             let ids: Vec<Uuid> = on!(self, pool => sqlx::query_scalar(
-                "SELECT id FROM history WHERE created_at < $1 ORDER BY created_at LIMIT $2",
+                "SELECT id FROM history WHERE (status = $1 AND created_at < $2) \
+                 OR (status = $3 AND created_at < $4) ORDER BY created_at LIMIT $5",
             )
-            .bind(before)
+            .bind(JobStatus::Completed as i16)
+            .bind(completed_before)
+            .bind(JobStatus::Failed as i16)
+            .bind(failed_before)
             .bind(i64::from(BATCH))
             .fetch_all(pool)
             .await?);

@@ -758,10 +758,8 @@ async fn exercise(db: &Db) {
         history_ids(db, at_cutoff_ids).await,
         (vec![stored_failure], 1)
     );
-    assert_eq!(
-        db.delete_history(&[stored_failure]).await.expect("delete"),
-        1
-    );
+    // Indefinite retention only protects completed jobs, even if the folder is gone.
+    assert_eq!(db.prune_history(None, 3).await.expect("prune"), 1);
     let by_id = HistoryQuery {
         ids: Some(&[gone, JobId::new(), job.id]),
         offset: 1,
@@ -1166,8 +1164,9 @@ async fn exercise(db: &Db) {
     assert_eq!(db.delete_expired_nzbs().await.expect("expire"), 1);
     assert_eq!(db.blob(job.nzb_blob).await.expect("query"), None);
 
-    assert_eq!(db.prune_history(3).await.expect("prune"), 1);
-    assert_eq!(db.prune_history(3).await.expect("prune"), 0);
+    assert_eq!(db.prune_history(Some(2), 3).await.expect("prune"), 0);
+    assert_eq!(db.prune_history(Some(3), 3).await.expect("prune"), 1);
+    assert_eq!(db.prune_history(Some(3), 3).await.expect("prune"), 0);
     assert!(
         db.item(out.id).await.expect("query").is_some(),
         "pruning keeps downloads"

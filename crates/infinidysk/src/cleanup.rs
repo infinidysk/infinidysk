@@ -1,4 +1,4 @@
-//! The daily cleanup (import policy §8, §9, §10.4): forgets history older than 30 days,
+//! The daily cleanup (import policy §8, §9, §10.4): forgets expired history,
 //! deletes NZBs past their retention window, reconciles with each Arr's library and
 //! removes handed-off STRM files no Arr imported. Downloads always stay.
 
@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use infinidysk_arr::Arr;
 use infinidysk_db::{Db, now_ms};
-use tokio::sync::{Notify, watch};
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -15,16 +15,16 @@ use uuid::Uuid;
 use crate::arr::Discovery;
 use crate::handoff::Writer;
 
-const HISTORY_MS: i64 = 30 * DAY_MS;
+const FAILED_HISTORY_MS: i64 = 30 * DAY_MS;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const RETRY: Duration = Duration::from_hours(1);
 /// When the last full run finished, so a restart does not run it again early.
 const LAST_KEY: &str = "cleanup.last_run";
 
-/// Runs when due, then daily. `wake` (a retention change) deletes expired NZBs at once.
+/// Runs when due, then daily. Only NZB expiry also runs on settings saves.
 pub async fn run(
     db: Db,
-    wake: Arc<Notify>,
+    mut history_days: watch::Receiver<Option<u32>>,
     discovery: Arc<Discovery>,
     arrs: watch::Receiver<Vec<Arr>>,
     handoff: Arc<Writer>,
@@ -49,7 +49,9 @@ pub async fn run(
         let wait = last + DAY_MS - now_ms();
         if wait <= 0 {
             let writing = db.write_permit().await;
-            daily(&db).await;
+            // Sample once per run without taking the settings lock under a write permit.
+            let days = *history_days.borrow();
+            daily(&db, days).await;
             drop(writing);
             let enabled = arrs.borrow().clone();
             let writing = db.write_permit().await;
@@ -83,7 +85,10 @@ pub async fn run(
                     retry_asked = discovery.reconcile_each(asked, &mut retry).await;
                 }
             }
-            () = wake.notified() => {
+            changed = history_days.changed() => {
+                if changed.is_err() {
+                    return;
+                }
                 let _writing = db.write_permit().await;
                 expire(&db).await;
             }
@@ -103,10 +108,15 @@ pub async fn run(
     }
 }
 
-async fn daily(db: &Db) {
-    match db.prune_history(now_ms() - HISTORY_MS).await {
+async fn daily(db: &Db, history_days: Option<u32>) {
+    let now = now_ms();
+    let completed_before = history_days.map(|days| now - i64::from(days) * DAY_MS);
+    match db
+        .prune_history(completed_before, now - FAILED_HISTORY_MS)
+        .await
+    {
         Ok(0) => {}
-        Ok(n) => info!(jobs = n, "forgot history older than 30 days"),
+        Ok(n) => info!(jobs = n, "removed expired download history entries"),
         Err(error) => warn!(reason = %error, "could not prune history"),
     }
     expire(db).await;

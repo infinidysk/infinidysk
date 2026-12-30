@@ -16,6 +16,8 @@ use crate::config::{self, ConfigStore, ImportStrategy, Settings};
 pub(super) struct SettingsView {
     /// Secrets are masked; send the mask back to keep them.
     settings: Settings,
+    /// Factory values for individual resets, before environment overrides.
+    advanced_defaults: AdvancedDefaults,
     /// Dotted paths fixed by environment variables.
     locked: Vec<String>,
     /// Saved changes that apply only after a restart (mount directory, built-in FUSE
@@ -30,10 +32,45 @@ pub(super) struct SettingsView {
     revision: Uuid,
 }
 
+/// Only the fields shown under Advanced settings. Never send a second settings
+/// document with credentials or generated keys.
+#[derive(Serialize, ToSchema)]
+struct AdvancedDefaults {
+    history_retention_days: u32,
+    nzb_retention_days: u32,
+    verify_article_offsets: bool,
+    import_check_percent: u8,
+    check_percent: u8,
+    par2_repair: bool,
+    epoch_times: bool,
+    scopes: String,
+    username_claim: String,
+}
+
+impl Default for AdvancedDefaults {
+    fn default() -> Self {
+        let queue = config::Queue::default();
+        let health = config::Health::default();
+        let oidc = config::Oidc::default();
+        Self {
+            history_retention_days: config::Queue::HISTORY_DAYS,
+            nzb_retention_days: queue.nzb_retention_days,
+            verify_article_offsets: queue.verify_article_offsets,
+            import_check_percent: health.import_check_percent,
+            check_percent: health.check_percent,
+            par2_repair: health.par2_repair,
+            epoch_times: config::Mount::default().epoch_times,
+            scopes: oidc.scopes,
+            username_claim: oidc.username_claim,
+        }
+    }
+}
+
 fn view(admin: &Admin, store: &ConfigStore) -> SettingsView {
     SettingsView {
         revision: store.revision(),
         settings: store.settings().masked(),
+        advanced_defaults: AdvancedDefaults::default(),
         locked: store.locked().collect(),
         restart_required: admin.live.restart_required(store.settings()),
         experiments: &config::EXPERIMENTS,
@@ -50,37 +87,43 @@ pub(super) async fn get_settings(State(admin): State<Arc<Admin>>) -> Json<Settin
     Json(view(&admin, &store))
 }
 
-/// Replaces every setting; provider, `WebDAV` and Arr changes apply at once. A document
-/// without `notification_destinations`, such as one saved before notifications existed,
-/// keeps the saved destinations; send `[]` to remove them.
+/// Replaces settings. Older documents that omit `notification_destinations` or
+/// `queue.history_retention_days` keep the respective saved values. Send `[]` to clear
+/// destinations or `null` for indefinite completed download history.
 #[utoipa::path(put, path = "/api/v1/settings", tag = "settings", request_body = Settings,
     responses(
         (status = 200, body = SettingsView),
         (status = 400, body = ApiError, description = "Invalid or locked by the environment"),
-        (status = 409, body = ApiError, description = "The kept notification destinations changed during the write"),
+        (status = 409, body = ApiError, description = "Settings changed during the write"),
     ))]
 pub(super) async fn put_settings(
     State(admin): State<Arc<Admin>>,
     body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<SettingsView>, Fail> {
-    let Ok(Json(serde_json::Value::Object(mut tree))) = body else {
+    let Ok(Json(serde_json::Value::Object(tree))) = body else {
         return Err(Fail::Bad("Expected a valid settings object".into()));
     };
+    let keep_destinations = !tree.contains_key("notification_destinations");
+    let keep_history = tree
+        .get("queue")
+        .is_none_or(|queue| queue.get("history_retention_days").is_none());
+    let mut settings = config::decode_settings(serde_json::Value::Object(tree))?;
     let mut expected = None;
-    if !tree.contains_key(NOTIFICATIONS) {
-        // Masked secrets are restored on save, as for any masked entry that keeps its id.
+    if keep_destinations || keep_history {
         let store = admin.config.read().await;
-        let kept = serde_json::to_value(&store.settings().masked().notification_destinations)
-            .map_err(|_| Fail::Internal)?;
-        tree.insert(NOTIFICATIONS.to_owned(), kept);
-        // Fail rather than write back a list another writer has since changed.
+        if keep_destinations {
+            // Masked secrets are restored on save for entries that keep their IDs.
+            settings.notification_destinations =
+                store.settings().masked().notification_destinations;
+        }
+        if keep_history {
+            settings.queue.history_retention_days = store.settings().queue.history_retention_days;
+        }
+        // A concurrent save may have changed either value.
         expected = Some(store.revision());
     }
-    let settings = config::decode_settings(serde_json::Value::Object(tree))?;
     write_settings(admin, settings, expected).await
 }
-
-const NOTIFICATIONS: &str = "notification_destinations";
 
 const STALE: &str = "the settings changed after this revision was read; read them again";
 

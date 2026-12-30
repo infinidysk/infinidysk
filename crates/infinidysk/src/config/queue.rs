@@ -11,10 +11,16 @@ pub struct Queue {
     pub concurrency: u8,
     /// Filename globs (`*`, `?`) dropped from imports on top of the built-in list.
     pub extra_blocklist: Vec<String>,
+    /// Days to keep completed downloads in history, 1 to 3650. Null keeps them indefinitely.
+    pub history_retention_days: Option<u32>,
     /// Days an NZB is kept after nothing uses it anymore; 0 deletes it at once.
     pub nzb_retention_days: u32,
     /// Read whole files during import to verify each article's decoded offset.
     pub verify_article_offsets: bool,
+}
+
+impl Queue {
+    pub(crate) const HISTORY_DAYS: u32 = 30;
 }
 
 impl Default for Queue {
@@ -22,6 +28,7 @@ impl Default for Queue {
         Self {
             concurrency: 2,
             extra_blocklist: Vec::new(),
+            history_retention_days: Some(Self::HISTORY_DAYS),
             nzb_retention_days: 30,
             verify_article_offsets: false,
         }

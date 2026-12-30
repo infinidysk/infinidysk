@@ -1651,12 +1651,20 @@ async fn settings_patch_preserves_omissions_and_rejects_stale_writes() {
     // A PUT changes a secret behind an identical mask; the old revision is stale.
     let (code, body) = patch(
         &revision,
-        json!({"providers": [provider(P1, Some("pw-set"))]}),
+        json!({
+            "providers": [provider(P1, Some("placeholder-provider"))],
+            "queue": {"history_retention_days": null}
+        }),
     )
     .await;
     assert_eq!(code, ok, "{body}");
     let (revision, masked) = (body["revision"].clone(), body["settings"].clone());
     let mut settings = masked.clone();
+    // A client from before history retention existed must not shorten it to 30 days.
+    settings["queue"]
+        .as_object_mut()
+        .unwrap()
+        .remove("history_retention_days");
     settings["providers"][0]["password"] = "pw-put".into();
     let (code, body) = send(
         addr,
@@ -1668,7 +1676,7 @@ async fn settings_patch_preserves_omissions_and_rejects_stale_writes() {
     assert_eq!(get().await["settings"], masked, "the mask hides the change");
     let (code, _) = patch(&revision, json!({"queue": {"concurrency": 5}})).await;
     assert_eq!(code, conflict);
-    // PUT still replaces the whole document: what it leaves out returns to its default.
+    // Omitting the whole queue keeps retention but resets ordinary fields to their defaults.
     let mut settings = get().await["settings"].clone();
     let sections = settings.as_object_mut().unwrap();
     sections.remove("queue");
@@ -1681,6 +1689,10 @@ async fn settings_patch_preserves_omissions_and_rejects_stale_writes() {
     assert_eq!(code, ok, "{body}");
     let body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["settings"]["queue"]["concurrency"], 2);
+    assert_eq!(
+        body["settings"]["queue"]["history_retention_days"],
+        Value::Null
+    );
     assert_eq!(body["settings"]["providers"], json!([]));
 
     cancel.cancel();

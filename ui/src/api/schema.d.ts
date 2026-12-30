@@ -1794,9 +1794,9 @@ export interface paths {
          */
         get: operations["get_settings"];
         /**
-         * Replaces every setting; provider, `WebDAV` and Arr changes apply at once. A document
-         *     without `notification_destinations`, such as one saved before notifications existed,
-         *     keeps the saved destinations; send `[]` to remove them.
+         * Replaces settings. Older documents that omit `notification_destinations` or
+         *     `queue.history_retention_days` keep the respective saved values. Send `[]` to clear
+         *     destinations or `null` for indefinite completed download history.
          */
         put: operations["put_settings"];
         post?: never;
@@ -2224,6 +2224,25 @@ export interface components {
             skipped: components["schemas"]["Skipped"][];
             /** @description Files not attempted because a write failed; send them again to retry. */
             unfinished: string[];
+        };
+        /**
+         * @description Only the fields shown under Advanced settings. Never send a second settings
+         *     document with credentials or generated keys.
+         */
+        AdvancedDefaults: {
+            /** Format: int32 */
+            check_percent: number;
+            epoch_times: boolean;
+            /** Format: int32 */
+            history_retention_days: number;
+            /** Format: int32 */
+            import_check_percent: number;
+            /** Format: int32 */
+            nzb_retention_days: number;
+            par2_repair: boolean;
+            scopes: string;
+            username_claim: string;
+            verify_article_offsets: boolean;
         };
         /** @description Linux glibc allocator counters from `mallinfo2`, sampled on a blocking thread. */
         AllocatorMemory: {
@@ -5124,6 +5143,12 @@ export interface components {
             extra_blocklist: string[];
             /**
              * Format: int32
+             * @description Days to keep completed downloads in history, 1 to 3650. Null keeps them indefinitely.
+             * @default 30
+             */
+            history_retention_days: number | null;
+            /**
+             * Format: int32
              * @description Days an NZB is kept after nothing uses it anymore; 0 deletes it at once.
              * @default 30
              */
@@ -5994,6 +6019,7 @@ export interface components {
              * @default {
              *       "concurrency": 2,
              *       "extra_blocklist": [],
+             *       "history_retention_days": 30,
              *       "nzb_retention_days": 30,
              *       "verify_article_offsets": false
              *     }
@@ -6053,6 +6079,8 @@ export interface components {
             revision: string;
         };
         SettingsView: {
+            /** @description Factory values for individual resets, before environment overrides. */
+            advanced_defaults: components["schemas"]["AdvancedDefaults"];
             /** @description Experiments `INFINIDYSK_EXPERIMENTS` switches on whatever the settings say. */
             env_experiments: string[];
             /** @description What `settings.experiments` may name. */
@@ -10021,7 +10049,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description The kept notification destinations changed during the write */
+            /** @description Settings changed during the write */
             409: {
                 headers: {
                     [name: string]: unknown;

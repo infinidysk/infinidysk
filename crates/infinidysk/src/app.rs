@@ -28,7 +28,7 @@ use infinidysk_stream::{Budget, Cache, CacheConfig, DiskConfig, Fault};
 use infinidysk_vfs::{ReadAhead, ReadVersion, Tracing, Vfs};
 use infinidysk_webdav::{Access, Auth as DavAuth, WebDav};
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, RwLock, mpsc, watch};
+use tokio::sync::{RwLock, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tower::Layer as _;
@@ -513,7 +513,7 @@ pub async fn serve_with_primary(
     queue.restore().await.context("loading the queue pause")?;
     queue.set_concurrency(settings.queue.concurrency.into());
     db.set_nzb_retention_days(settings.queue.nzb_retention_days);
-    let cleanup = Arc::new(Notify::new());
+    let (cleanup, history_days) = watch::channel(settings.queue.history_retention_days);
     set_rules(&queue, &settings);
     // Subscribed before anything is added, so the first forget covers it.
     let remote = if settings.rclone_rc.enabled {
@@ -716,7 +716,7 @@ pub async fn serve_with_primary(
         "cleanup",
         crate::cleanup::run(
             db.clone(),
-            Arc::clone(&live.cleanup),
+            history_days,
             Arc::clone(&discovery),
             arr_tx.subscribe(),
             Arc::clone(&handoff),
@@ -1580,8 +1580,8 @@ pub struct Live {
     applied: Mutex<Box<Applied>>,
     quotas: Arc<Quotas>,
     bandwidth: Arc<Bandwidth>,
-    /// Wakes the cleanup after a retention change.
-    cleanup: Arc<Notify>,
+    /// Publishes the next daily history period and wakes NZB expiry on every save.
+    cleanup: watch::Sender<Option<u32>>,
     /// What FUSE mounted; changing it needs a restart.
     mount_dir: String,
     /// `mount.fuse` as saved at startup.
@@ -1709,7 +1709,8 @@ impl Live {
             .queue
             .db()
             .set_nzb_retention_days(settings.queue.nzb_retention_days);
-        self.cleanup.notify_one();
+        self.cleanup
+            .send_replace(settings.queue.history_retention_days);
         set_rules(&self.dav.queue, settings);
         self.handoff.configure(settings);
         add_categories(&self.dav.queue, settings).await;

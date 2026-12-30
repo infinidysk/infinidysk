@@ -114,6 +114,7 @@ fn invalid(path: impl Into<Cow<'static, str>>, message: String) -> Error {
 
 const CHECK_PERCENT: RangeInclusive<u8> = 5..=100;
 const QUEUE_CONCURRENCY: RangeInclusive<u8> = 1..=10;
+const HISTORY_RETENTION_DAYS: RangeInclusive<u32> = 1..=3650;
 const NZB_RETENTION_DAYS: RangeInclusive<u32> = 0..=3650;
 const READ_AHEAD_MB: RangeInclusive<u32> = 1..=1250;
 const MEMORY_CACHE_MB: RangeInclusive<u32> = 16..=65_536;
@@ -324,6 +325,14 @@ impl Settings {
             &QUEUE_CONCURRENCY,
             d.queue.concurrency,
         );
+        if let Some(days) = &mut self.queue.history_retention_days {
+            reset(
+                "queue.history_retention_days",
+                days,
+                &HISTORY_RETENTION_DAYS,
+                Queue::HISTORY_DAYS,
+            );
+        }
         reset(
             "queue.nzb_retention_days",
             &mut self.queue.nzb_retention_days,
@@ -549,6 +558,14 @@ impl Settings {
             self.queue.concurrency,
             &QUEUE_CONCURRENCY,
         )?;
+        if let Some(days) = self.queue.history_retention_days {
+            check(
+                "queue.history_retention_days",
+                "Completed download history days",
+                days,
+                &HISTORY_RETENTION_DAYS,
+            )?;
+        }
         check(
             "queue.nzb_retention_days",
             "NZB retention days",

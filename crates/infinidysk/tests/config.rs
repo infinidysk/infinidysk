@@ -400,6 +400,29 @@ async fn rclone_rc_env_overrides_never_rebind_what_is_saved() {
 }
 
 #[tokio::test]
+async fn completed_history_distinguishes_missing_days_from_explicit_null() {
+    let db = Db::connect("sqlite::memory:").await.expect("connect");
+    db.write_config(&[("queue", r#"{"concurrency":3}"#)], &[])
+        .await
+        .expect("old settings");
+    let mut store = ConfigStore::load(db.clone(), []).await.expect("load");
+    assert_eq!(store.settings().queue.history_retention_days, Some(30));
+    for days in [None, Some(3650), Some(30)] {
+        let mut settings = store.settings().clone();
+        settings.queue.history_retention_days = days;
+        store.save(settings).await.expect("save");
+        store = ConfigStore::load(db.clone(), []).await.expect("reload");
+        assert_eq!(store.settings().queue.history_retention_days, days);
+    }
+    for days in [0, 3651] {
+        let mut settings = store.settings().clone();
+        settings.queue.history_retention_days = Some(days);
+        let error = settings.validate().expect_err("invalid history days");
+        assert_eq!(error.path(), Some("queue.history_retention_days"));
+    }
+}
+
+#[tokio::test]
 async fn import_sample_percent_defaults_independently_and_rejects_invalid_values() {
     let path =
         std::env::temp_dir().join(format!("infinidysk-config-{}.sqlite", uuid::Uuid::now_v7()));
