@@ -1142,7 +1142,7 @@ mod tests {
         let downloads = Downloads::new(8);
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         let mut now = |request, weight| {
-            let mut acquire = Box::pin(downloads.acquire(request, weight));
+            let mut acquire = std::pin::pin!(downloads.acquire(request, weight));
             match acquire.as_mut().poll(&mut cx) {
                 std::task::Poll::Ready(permit) => permit,
                 std::task::Poll::Pending => None,

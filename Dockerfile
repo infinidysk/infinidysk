@@ -19,7 +19,7 @@ COPY rust-toolchain.toml ./
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
         | sh -s -- -y --profile minimal --default-toolchain none \
     && rustup toolchain install \
-    && cargo install cargo-chef --version 0.1.78 --locked
+    && cargo install cargo-chef --version 0.1.79 --locked
 
 FROM rust AS plan
 COPY . .
