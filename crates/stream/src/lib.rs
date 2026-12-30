@@ -1024,9 +1024,10 @@ impl SegmentReader {
     /// finishes in the background so a CRC failure is still reported).
     fn cancel(&self, mut fetch: Fetch, index: usize) {
         let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
-        let streamed = fetch.partial.as_ref().is_some_and(|p| p.received() >= size);
-        // Save the hedge, but its CRC cannot validate bytes from the primary.
-        if self.take_fallback(&fetch, index).is_some() && !streamed {
+        let fallback = self.take_fallback(&fetch, index).is_some();
+        // A deferred failure stops delivery, so received() can be zero
+        // even when the reader already took bytes from the failed copy.
+        if fallback && fetch.partial.as_ref().is_none_or(|p| p.served.is_empty()) {
             fetch.task.abort();
             return;
         }
@@ -1038,8 +1039,8 @@ impl SegmentReader {
                 Some(Ok(_)) => return,
                 None => {
                     if let FetchTask::Running(task) = fetch.task {
-                        if streamed {
-                            self.detach_for_crc(task, index, fetch.gap_epoch);
+                        if fetch.partial.is_some_and(|p| p.received() >= size) {
+                            self.detach_for_crc(task, index, fetch.gap_epoch, fallback);
                         } else {
                             task.abort();
                         }
@@ -1048,11 +1049,9 @@ impl SegmentReader {
                 }
             }
         };
-        if !self.strict
-            && let Some(error) = provider_error(&error).filter(|e| is_gap(e))
-        {
+        if !self.strict {
             let hole = self.hole(index, fetch.gap_epoch);
-            let _ = gap(&self.layout.segments[index], &hole, size, error);
+            cancelled_failure(&self.layout.segments[index], &hole, &error, fallback);
         }
     }
 
@@ -1063,22 +1062,20 @@ impl SegmentReader {
         task: JoinHandle<io::Result<T>>,
         index: usize,
         gap_epoch: u64,
+        fallback: bool,
     ) {
         if self.strict {
             return;
         }
         let layout = Arc::clone(&self.layout);
         let hole = self.hole(index, gap_epoch);
-        let size = usize::try_from(layout.segments[index].size).unwrap_or(usize::MAX);
         // The reader may be dropped outside the runtime its fetches run on.
         let Some(runtime) = self.runtime.clone().or_else(|| Handle::try_current().ok()) else {
             return;
         };
         runtime.spawn(async move {
-            if let Ok(Err(error)) = task.await
-                && let Some(error) = provider_error(&error).filter(|e| is_gap(e))
-            {
-                let _ = gap(&layout.segments[index], &hole, size, error);
+            if let Ok(Err(error)) = task.await {
+                cancelled_failure(&layout.segments[index], &hole, &error, fallback);
             }
         });
     }
@@ -2577,6 +2574,24 @@ const fn is_gap(error: &Error) -> bool {
         error,
         Error::NotFound | Error::CrcMismatch { .. } | Error::Yenc(_) | Error::Placement(_)
     )
+}
+
+/// A failed copy can have served bytes even when another copy is playable.
+/// Marking the segment as a gap would hide that copy on the next read.
+fn cancelled_failure(segment: &Segment, hole: &Hole, error: &io::Error, fallback: bool) {
+    let Some(error) = provider_error(error).filter(|e| is_gap(e)) else {
+        return;
+    };
+    if fallback {
+        tracing::warn!(
+            segment = hole.index,
+            reason = %error,
+            "a streamed copy failed with a valid backup available"
+        );
+    } else {
+        let size = usize::try_from(segment.size).unwrap_or(usize::MAX);
+        let _ = gap(segment, hole, size, error);
+    }
 }
 
 /// Records, warns about and reports segment `hole` as a gap, and returns its filler.
