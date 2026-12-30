@@ -1023,12 +1023,13 @@ impl SegmentReader {
     /// (which is still reported) or the reader already streamed all of it (that one
     /// finishes in the background so a CRC failure is still reported).
     fn cancel(&self, mut fetch: Fetch, index: usize) {
-        if self.take_fallback(&fetch, index).is_some() {
+        let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
+        let streamed = fetch.partial.as_ref().is_some_and(|p| p.received() >= size);
+        // Save the hedge, but its CRC cannot validate bytes from the primary.
+        if self.take_fallback(&fetch, index).is_some() && !streamed {
             fetch.task.abort();
             return;
         }
-        let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
-        let streamed = fetch.partial.is_some_and(|p| p.received() >= size);
         let error = if let Some((error, _)) = fetch.failed {
             error
         } else {
