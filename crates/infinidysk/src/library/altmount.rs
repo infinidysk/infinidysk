@@ -4,8 +4,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
+use std::mem::DropGuard;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use infinidysk_core::ItemId;
 use infinidysk_db::{Db, now_ms};
@@ -231,34 +232,9 @@ impl AltmountMatcher {
     }
 }
 
-/// Clears [`infinidysk_webdav::ALTMOUNT_RETIRED_BIT`] on drop unless [`Self::keep`] ran,
-/// so a failed save or a dropped request future restores hit admission.
-struct RetiredBit<'a> {
-    counter: &'a std::sync::atomic::AtomicU64,
-    keep: bool,
-}
-
-impl<'a> RetiredBit<'a> {
-    const fn new(counter: &'a std::sync::atomic::AtomicU64) -> Self {
-        Self {
-            counter,
-            keep: false,
-        }
-    }
-
-    /// The retirement is saved; the bit stays set.
-    fn keep(mut self) {
-        self.keep = true;
-    }
-}
-
-impl Drop for RetiredBit<'_> {
-    fn drop(&mut self) {
-        if !self.keep {
-            self.counter
-                .fetch_and(!infinidysk_webdav::ALTMOUNT_RETIRED_BIT, Ordering::Release);
-        }
-    }
+/// Admit hits again if saving the retirement fails or the request is cancelled.
+fn clear_retired_bit(counter: &AtomicU64) {
+    counter.fetch_and(!infinidysk_webdav::ALTMOUNT_RETIRED_BIT, Ordering::Release);
 }
 
 /// Extracts the query string from an HTTP(S) URL whose path ends with `/api/files/stream`.
@@ -682,7 +658,7 @@ impl Library {
     }
 
     /// The live hit counter of imported STRM compatibility, while it is accepted.
-    fn altmount_strm_uses(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
+    fn altmount_strm_uses(&self) -> Option<std::sync::Arc<AtomicU64>> {
         self.parts
             .dav
             .access
@@ -723,9 +699,9 @@ impl Library {
 
     async fn finish_retire_altmount_paths(
         &self,
-        counter: &std::sync::atomic::AtomicU64,
+        counter: &AtomicU64,
     ) -> Result<(), infinidysk_db::Error> {
-        let retired = RetiredBit::new(counter);
+        let retired = DropGuard::new(counter, clear_retired_bit);
         if let Err(error) = self
             .parts
             .db
@@ -741,7 +717,7 @@ impl Library {
             warn!(reason = %error, "could not save retired imported symlink state");
             return Err(error);
         }
-        retired.keep();
+        DropGuard::dismiss(retired);
         self.altmount_paths_sweep
             .store(SWEEP_UNVERIFIED, Ordering::Release);
         self.parts.vfs.set_legacy_paths(None);
@@ -779,9 +755,9 @@ impl Library {
 
     async fn finish_retire_altmount_strm(
         &self,
-        counter: &std::sync::atomic::AtomicU64,
+        counter: &AtomicU64,
     ) -> Result<(), infinidysk_db::Error> {
-        let retired = RetiredBit::new(counter);
+        let retired = DropGuard::new(counter, clear_retired_bit);
         if let Err(error) = self
             .parts
             .db
@@ -797,7 +773,7 @@ impl Library {
             warn!(reason = %error, "could not save retired imported STRM state");
             return Err(error);
         }
-        retired.keep();
+        DropGuard::dismiss(retired);
         self.altmount_strm_sweep
             .store(SWEEP_UNVERIFIED, Ordering::Release);
         self.parts
@@ -2372,7 +2348,6 @@ fn sha256_hex(s: &str) -> String {
 mod tests {
     use std::os::unix::fs::symlink;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicU64;
 
     use infinidysk_core::{ItemId, ItemKind};
     use infinidysk_db::{Db, HealthStatus, Item, now_ms};
@@ -3211,6 +3186,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_retirement_restores_hit_admission_and_preserves_the_count() {
+        let uses = Arc::new(AtomicU64::new(3));
+        let h = Harness::new(
+            "http://infinidysk.local:3000",
+            Some(Arc::clone(&uses)),
+            None,
+        )
+        .await;
+        h.db.close().await;
+
+        std::assert_matches!(
+            h.library.retire_altmount_paths().await,
+            Err(infinidysk_db::Error::Sqlx(sqlx::Error::PoolClosed))
+        );
+        assert_eq!(uses.load(Ordering::Acquire), 3);
+        assert!(h.vfs.legacy_paths_enabled());
+    }
+
+    #[tokio::test]
     async fn retirement_requires_seven_quiet_days_and_clears_legacy_paths_once_both_retire() {
         let paths_uses = Arc::new(AtomicU64::new(0));
         let strm_uses = Arc::new(AtomicU64::new(0));
@@ -3295,6 +3289,12 @@ mod tests {
         h.library.retire_altmount_paths().await.unwrap();
         assert!(!h.vfs.legacy_paths_enabled());
         assert!(!h.db.has_legacy_paths().await.unwrap());
+        for uses in [paths_uses, strm_uses] {
+            assert_ne!(
+                uses.load(Ordering::Acquire) & infinidysk_webdav::ALTMOUNT_RETIRED_BIT,
+                0
+            );
+        }
 
         let settings = h.config.read().await.settings().clone();
         let err = rollback_imported(&h.db, &settings, &RollbackOptions::default())

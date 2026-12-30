@@ -200,6 +200,28 @@ async fn the_copy_has_the_ef_sqlite_encoding() {
 }
 
 #[tokio::test]
+async fn a_failed_rename_removes_the_temporary_copy() {
+    let Some((url, name)) = throwaway(true).await else {
+        return;
+    };
+    let dir = temp_dir();
+    let dest = dir.join(STAGED);
+    let result = stage(&dir, &npgsql(&url), &no_env, &|progress| {
+        // Block the final rename after stage has removed any previous copy.
+        if progress.total.is_some() {
+            std::fs::create_dir_all(&dest).unwrap();
+        }
+    })
+    .await;
+    std::assert_matches!(result, Err(Error::Stage(e)) if e.kind() == std::io::ErrorKind::IsADirectory);
+    assert!(dest.is_dir());
+    assert!(!dir.join(format!("{STAGED}.tmp")).try_exists().unwrap());
+
+    std::fs::remove_dir_all(dir).unwrap();
+    drop_database(&name).await;
+}
+
+#[tokio::test]
 async fn a_postgres_install_imports_like_a_sqlite_one() {
     let Some((url, name)) = throwaway(true).await else {
         return;

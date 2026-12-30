@@ -144,6 +144,8 @@ todo = "deny"
 [workspace.lints.cargo]
 # Deny, not warn: CI's `-D warnings` reaches rustc and Clippy but not Cargo's own lints.
 unused_dependencies = "deny"
+unused_workspace_dependencies = "deny"
+unused_workspace_package_fields = "deny"
 
 [profile.release]
 lto = "fat"

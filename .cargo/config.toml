@@ -1,0 +1,4 @@
+[registry]
+# Match Dependabot's cooldown for new resolutions. Locked builds keep their versions.
+# For an urgent fix, set CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow on the targeted update.
+global-min-publish-age = "2 days"

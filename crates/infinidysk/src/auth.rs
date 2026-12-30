@@ -345,10 +345,11 @@ fn reset_password_hash(password: &str, confirmation: &str) -> Result<String, &'s
 pub(crate) async fn prompt_password_hash() -> Result<String, &'static str> {
     use std::fs::File;
     use std::io::{ErrorKind, Read as _, Write as _};
+    use std::mem::DropGuard;
     use std::os::unix::fs::OpenOptionsExt as _;
     use std::time::Duration;
 
-    use nix::sys::termios::{LocalFlags, SetArg, Termios, tcgetattr, tcsetattr};
+    use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
     use nix::unistd::{getpgrp, tcgetpgrp};
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -356,14 +357,6 @@ pub(crate) async fn prompt_password_hash() -> Result<String, &'static str> {
     const HIDE: &str = "cannot turn off terminal echo, password entry stopped";
     const CANCEL: &str = "password entry cancelled";
     const ECHO: LocalFlags = LocalFlags::ECHO.union(LocalFlags::ECHONL);
-
-    struct Restore<'a>(&'a File, Termios);
-
-    impl Drop for Restore<'_> {
-        fn drop(&mut self) {
-            let _ = tcsetattr(self.0, SetArg::TCSAFLUSH, &self.1);
-        }
-    }
 
     async fn read(mut tty: &File, prompt: &[u8]) -> Result<String, &'static str> {
         // tcsetattr can report partial success. Check before inviting input.
@@ -421,7 +414,9 @@ pub(crate) async fn prompt_password_hash() -> Result<String, &'static str> {
     let previous_echo = original.local_flags & ECHO;
     let mut hidden = original.clone();
     hidden.local_flags.remove(ECHO);
-    let restore = Restore(&tty, original);
+    let restore = DropGuard::new(original, |original| {
+        let _ = tcsetattr(&tty, SetArg::TCSAFLUSH, &original);
+    });
     tcsetattr(&tty, SetArg::TCSAFLUSH, &hidden).map_err(|_| HIDE)?;
     let input = tokio::select! {
         biased;
