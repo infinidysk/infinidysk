@@ -25,10 +25,12 @@ import {
   Empty,
   Failure,
   Field,
+  Loading,
   Locked,
   NumberInput,
   Panel,
   RowActions,
+  SettingGroup,
   SettingsPanel,
   SettingsSection,
   Status,
@@ -182,10 +184,17 @@ export function BackupsPanel({
   const upload = useUpload(busy, done);
 
   return (
-    <SettingsSection title={title} description={description} actions={!v?.unavailable_reason && upload.button}>
-      {v?.unavailable_reason && database.data?.backend === "postgres" ? (
+    <SettingsSection title={title} description={description} actions={v && !v.unavailable_reason && upload.button}>
+      {/* Nothing shows as available before the server says so. A failed refresh keeps the page. */}
+      {!v ? (
+        view.isError ? (
+          <Failure error={view.error} />
+        ) : (
+          <Loading />
+        )
+      ) : v.unavailable_reason && database.data?.backend === "postgres" ? (
         <PostgresBackups />
-      ) : v?.unavailable_reason ? (
+      ) : v.unavailable_reason ? (
         <Empty title={t("backups.unavailable")}>
           <span lang="en" className="break-words">
             {v.unavailable_reason}
@@ -360,22 +369,22 @@ export function BackupsPanel({
             />
           )}
 
-          <section aria-labelledby="backup-list" className="space-y-2">
-            <h3 id="backup-list" className="text-muted-foreground text-xs font-medium tracking-wide uppercase">
+          <SettingGroup id="backup-list" aria-describedby="backup-list-hint" className="space-y-2">
+            <h3 id="backup-list-label" className="text-muted-foreground text-xs font-medium tracking-wide uppercase">
               {t("backups.list.title")}
             </h3>
-            <p className="text-muted-foreground text-xs">{t("backups.list.upload_hint")}</p>
+            <p id="backup-list-hint" className="text-muted-foreground text-xs">
+              {t("backups.list.upload_hint")}
+            </p>
             {upload.status}
             {view.isError ? (
               <Failure error={view.error} />
-            ) : !v ? (
-              <p className="text-muted-foreground text-xs">{t("common.loading")}</p>
             ) : v.backups.length > 0 ? (
               <BackupList backups={v.backups} quota={v.repair_quota_bytes} busy={busy} onRestore={restore} onChanged={done} />
             ) : (
               <Empty title={t("backups.list.empty_title")}>{t("backups.list.empty")}</Empty>
             )}
-          </section>
+          </SettingGroup>
 
           <SettingsPanel title={t("backups.storage.title")}>
             <Field

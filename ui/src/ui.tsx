@@ -125,7 +125,7 @@ export function SettingsSection({
     <section className={cn("max-w-3xl", className)}>
       <header className="mb-6 flex flex-wrap items-end justify-between gap-3 border-b pb-5">
         <div className="min-w-0">
-          <h2 data-slot="section-title" tabIndex={-1} className="text-lg font-medium tracking-tight">
+          <h2 data-slot="section-title" tabIndex={-1} className="scroll-mt-16 text-lg font-medium tracking-tight lg:scroll-mt-4">
             {title}
           </h2>
           <p className="text-muted-foreground mt-1 text-pretty">{description}</p>
@@ -138,12 +138,30 @@ export function SettingsSection({
 }
 
 /**
- * A label, its control, and an optional error and hint, both linked to the control.
+ * Several controls under one title, as one place for a link to go (`focusSetting`). Its title has the ID `<id>-label`.
+ * The scroll margin keeps that title clear of the top bar, which is sticky below `lg`.
+ */
+export function SettingGroup({ id, className, ...props }: ComponentProps<"div"> & { id: string }) {
+  return (
+    <div
+      id={id}
+      role="group"
+      aria-labelledby={`${id}-label`}
+      className={cn("scroll-mt-16 focus-visible:rounded-lg lg:scroll-mt-4", className)}
+      {...props}
+    />
+  );
+}
+
+/**
+ * A label, its control, and an optional error and hint, both linked to the control. With `group`, it holds several
+ * controls and `id` names them together.
  * `horizontal` puts the label and hint beside the control from `sm`; `row` puts a short control in a right-hand
  * column from `md`, for settings panels.
  */
 export function Field({
   id,
+  group,
   label,
   aside,
   hint,
@@ -153,6 +171,7 @@ export function Field({
   children,
 }: {
   id?: string;
+  group?: boolean;
   label: ReactNode;
   /** Shown after the label but outside it, so an `InfoTip` button does not become part of the control's name. */
   aside?: ReactNode;
@@ -180,7 +199,16 @@ export function Field({
       {hint}
     </p>
   );
-  const labelText = <FieldLabel id={id} label={label} aside={aside} />;
+  const labelText = <FieldLabel id={id} group={group} label={label} aside={aside} />;
+  if (group && id)
+    return (
+      <SettingGroup id={id} aria-describedby={describedBy} className={cn("space-y-1.5", className)}>
+        {labelText}
+        {control}
+        {errorText}
+        {hintText}
+      </SettingGroup>
+    );
   if (layout)
     return (
       <div
@@ -210,17 +238,25 @@ export function Field({
   );
 }
 
-function FieldLabel({ id, label, aside }: { id?: string; label: ReactNode; aside?: ReactNode }) {
+function FieldLabel({ id, group, label, aside }: { id?: string; group?: boolean; label: ReactNode; aside?: ReactNode }) {
   const { t } = useTranslation();
   const fields = useContext(AdvancedFields);
   const field = id ? fields[id] : undefined;
   const reset = field?.changed && field.reset;
-  if (!aside && !field) return <Label htmlFor={id}>{label}</Label>;
+  // A group is named by its label. A label belongs to one control, so there it points at none.
+  const labelId = id && (reset || group) ? `${id}-label` : undefined;
+  const htmlFor = group ? undefined : id;
+  if (!aside && !field)
+    return (
+      <Label id={labelId} htmlFor={htmlFor}>
+        {label}
+      </Label>
+    );
   return (
     <div className={cn("flex items-center gap-2", field && "min-h-6")}>
       <Label
-        id={reset ? `${id}-label` : undefined}
-        htmlFor={id}
+        id={labelId}
+        htmlFor={htmlFor}
         // Keep a full-width slider's value in place when its reset appears.
         className={cn(field && "min-w-0 has-[>.w-full]:flex-1", field?.reset && !reset && "has-[>.w-full]:pr-8")}
       >
@@ -444,12 +480,50 @@ export function SettingsPanel({ title, children }: { title?: string; children: R
 type AdvancedFieldMap = Record<string, { changed: boolean; reset?: () => void; error?: ReactNode }>;
 const AdvancedFields = createContext<AdvancedFieldMap>({});
 
-/** Returns whether the control took the focus. A locked one does not. */
-function focusSetting(id: string) {
-  const control = document.getElementById(id);
-  control?.scrollIntoView({ block: "center" });
-  (control?.querySelector<HTMLElement>('[role="slider"]') ?? control)?.focus({ preventScroll: true });
-  return !!control?.contains(document.activeElement);
+/**
+ * Moves the focus to a setting and brings it into view. Returns false when nothing there can take the focus, as in a
+ * closed group. A locked or disabled control cannot: then its stand-in does, the control with the ID `<id>-instead`,
+ * or else its label, which says that the environment sets it.
+ */
+export function focusSetting(id: string): boolean {
+  const setting = document.getElementById(id);
+  const group = setting?.role === "group";
+  const places = [
+    group ? setting : (setting?.querySelector<HTMLElement>('[role="slider"]') ?? setting),
+    document.getElementById(`${id}-instead`),
+    document.querySelector<HTMLElement>(`label[for="${CSS.escape(id)}"]`),
+  ];
+  return places.some((place) => {
+    if (!place) return false;
+    // A group or a label takes the focus only for a link. The hint of a control that is off often says why, and its
+    // label has none.
+    const label = place instanceof HTMLLabelElement;
+    const borrowed = place === setting ? group : label;
+    const hint = label && places[0]?.getAttribute("aria-describedby");
+    if (borrowed) place.tabIndex = -1;
+    if (hint) place.setAttribute("aria-describedby", hint);
+    const giveBack = () => {
+      if (borrowed) place.removeAttribute("tabindex");
+      if (hint) place.removeAttribute("aria-describedby");
+    };
+    // The ring shows after a click or a tap too, because the user has to find where the link went.
+    place.focus({ preventScroll: true, focusVisible: true });
+    if (document.activeElement !== place) {
+      giveBack();
+      return false;
+    }
+    place.scrollIntoView({ block: group ? "start" : "center" });
+    if (!borrowed) return true;
+    // A click on the page ends that, because a group would take the focus from every click inside it. A click in a
+    // dialog does not: the focus comes back here when the dialog closes.
+    const end = () => {
+      if (place.closest('[aria-hidden="true"]')) return;
+      giveBack();
+      removeEventListener("mousedown", end, true);
+    };
+    addEventListener("mousedown", end, true);
+    return true;
+  });
 }
 
 export function AdvancedSettings({
@@ -476,17 +550,18 @@ export function AdvancedSettings({
   useEffect(() => {
     if (overrides) setOpen(true);
   }, [overrides]);
+  // A link only opens the group: `useSettingLink` moves the focus. `key` changes when the same link is used again.
+  useEffect(() => {
+    if (target) setOpen(true);
+  }, [target, key]);
   // Focus waits for the render that opens the group: a field in a closed one cannot take it. A new object each time,
-  // so the same link works twice.
+  // so an error that comes back moves it again.
   const [revealed, setRevealed] = useState<{ id: string }>();
-  const reveal = (id?: string) => {
-    if (!id) return;
+  useEffect(() => {
+    if (!error) return;
     setOpen(true);
-    setRevealed({ id });
-  };
-  // Clearing an error while typing must not refocus an earlier link.
-  useEffect(() => reveal(target), [target, key]);
-  useEffect(() => reveal(error), [error]);
+    setRevealed({ id: error });
+  }, [error]);
   const trigger = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (revealed && !focusSetting(revealed.id)) trigger.current?.focus();

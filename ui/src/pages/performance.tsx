@@ -5,7 +5,7 @@ import { useTranslation } from "react-i18next";
 import { api, body, type Schemas } from "../api/client";
 import { bytes, fixed, mbps, pct, setting, typedNumber } from "../format";
 import type { MessageKey } from "../i18n";
-import { AdvancedSettings, Failure, Field, InfoTip, Loading, Locked, NumberInput, OptionCards, SettingsPanel, Toggle } from "../ui";
+import { AdvancedSettings, Failure, Field, InfoTip, Loading, Locked, NumberInput, OptionCards, SettingGroup, SettingsPanel, Toggle } from "../ui";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -122,9 +122,9 @@ export function PerformanceSettings({
     <>
       {view.isError && <Failure error={view.error} />}
       <SinceStart view={data} />
-      <div ref={presets} className="@container space-y-2">
+      <SettingGroup id="performance-preset" ref={presets} className="@container space-y-2">
         <div className="flex min-h-7 flex-wrap items-center justify-between gap-2">
-          <Label>
+          <Label id="performance-preset-label">
             {t("performance.preset.label")}
             <Locked locked={locked("performance.preset")} />
           </Label>
@@ -167,7 +167,7 @@ export function PerformanceSettings({
             }),
           }))}
         />
-      </div>
+      </SettingGroup>
 
       <SettingsPanel title={t("performance.cache.title")}>
         <PowerSlider
@@ -394,8 +394,11 @@ function DownloadLimit({ value, disabled, onChange }: { value: number; disabled:
       id="download-limit-speed"
       layout="row"
       label={
-        <span className="flex w-full justify-between">
-          {t("performance.download.speed")}
+        <span className="flex w-full flex-wrap items-center justify-between gap-2">
+          <span className="flex items-center gap-1.5">
+            {t("performance.download.speed")}
+            <Locked locked={disabled} />
+          </span>
           <span className="font-mono tabular-nums">{mbps(value, 3, true)}</span>
         </span>
       }
