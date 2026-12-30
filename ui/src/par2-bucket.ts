@@ -7,7 +7,7 @@ export type BucketCheck = Schemas["BucketCheck"];
 /** The server sends this in place of stored keys: `MASK` in `settings.ts`, repeated so Node runs this file alone. */
 const MASK = "********";
 
-const EXPERIMENT = "par2-bucket";
+export const BUCKET_EXPERIMENT = "par2-bucket";
 
 /** Everything that decides where requests go and as whom; the server binds a passed test to these. */
 const CONNECTION = ["endpoint", "bucket", "region", "prefix", "path_style", "access_key_id", "secret_access_key"] as const;
@@ -25,8 +25,8 @@ function destination(b: Bucket): string {
 
 /** Saved repairs can still need the bucket when PAR2 repair is off. */
 export function bucketVisibility(view: Pick<Schemas["SettingsView"], "experiments" | "env_experiments" | "settings">) {
-  if (!view.experiments.some((e) => e.name === EXPERIMENT)) return "hidden";
-  return view.settings.experiments.includes(EXPERIMENT) || view.env_experiments.includes(EXPERIMENT) || view.settings.par2_bucket.enabled
+  if (!view.experiments.some((e) => e.name === BUCKET_EXPERIMENT)) return "hidden";
+  return view.settings.experiments.includes(BUCKET_EXPERIMENT) || view.env_experiments.includes(BUCKET_EXPERIMENT) || view.settings.par2_bucket.enabled
     ? "settings"
     : "link";
 }

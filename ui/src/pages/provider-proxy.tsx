@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { Failure, Field, hasInvalidNumber, Locked, NumberInput, SettingsPanel, Status, Toggle, useDiscardGuard } from "../ui";
+import { Failure, Field, hasInvalidNumber, Locked, NumberInput, SettingGroup, SettingsPanel, Status, Toggle, useDiscardGuard } from "../ui";
 
 type Proxy = Schemas["ProviderProxy"];
 type View = Schemas["SettingsView"];
@@ -26,10 +26,13 @@ export function ProviderProxy({ view, locked }: { view: View; locked: (path: str
   const proxy = view.settings.network.provider_proxy;
   return (
     <SettingsPanel title={t("providers.proxy.panel")}>
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <SettingGroup id="provider-proxy" aria-describedby="provider-proxy-hint" className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
-          <p className="font-medium">{t("providers.proxy.name")}</p>
-          <p className="text-muted-foreground mt-1 text-xs break-all">
+          <p id="provider-proxy-label" className="font-medium">
+            {t("providers.proxy.name")}
+            <Locked locked={locked(PATH)} />
+          </p>
+          <p id="provider-proxy-hint" className="text-muted-foreground mt-1 text-xs break-all">
             {proxy.enabled ? (
               <Trans
                 i18nKey="providers.proxy.summary_on"
@@ -45,7 +48,7 @@ export function ProviderProxy({ view, locked }: { view: View; locked: (path: str
           <Pencil />
           {t("providers.proxy.edit")}
         </Button>
-      </div>
+      </SettingGroup>
       {/* Mounted while open, so each edit starts from the saved settings. */}
       {editing && <ProxyDialog view={view} locked={locked} onClose={() => setEditing(false)} />}
     </SettingsPanel>

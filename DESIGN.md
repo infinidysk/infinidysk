@@ -433,6 +433,7 @@ Pick the width by content, not by page type (Supabase).
 
 - Grid `md:grid-cols-[12rem_1fr] md:gap-10`; 24px gap when stacked.
 - Side nav: groups (Platform, Automation, System) with meta-label headings (`px-2 pb-1`) and 20px between groups; items `h-8 rounded-md px-2`, active `bg-accent text-accent-foreground font-medium`, inactive `text-muted-foreground hover:bg-accent/60 hover:text-foreground`. Below `md` it becomes a full-width `Select` with the same groups.
+- Above it, in both layouts, a full-width outline button opens the settings search (`SettingsSearch`). From `md` it shows its shortcut.
 - Each category renders a `Section`: header (`section-title` and description, `border-b pb-5 mb-6`), then its groups (`space-y-6`). A group is a `SettingsPanel`: an optional meta-label title, then a `bg-card` bordered panel with one field per row, rows split by 1px dividers and padded 16px. Selects with long choices such as the unowned file action use the full width and wrap the selected text. Short controls (inputs, selects, sliders) sit beside their label (`Field layout="row"`); long ones (lists, tag inputs, option cards, addresses to copy, paths with previews) sit below it. Forms › Saving covers the save bar.
 - The parent stays compact (Supabase): the page header says "Settings" in one line; each category carries its own descriptive header.
 
@@ -526,6 +527,8 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 | Pagination | `Pagination` | `Pager` (`PAGE` = 50 rows); `pageWithin` moves to the last page when the current one empties |
 | Row selection | Data table row selection | `SelectionBar`, `PageCheckbox` (`ui/src/ui.tsx`), `Checkbox` per row; the page keeps the selected ids in a `Set` (Health › Needs action) |
 | Segmented control | `ToggleGroup` (segmented) | `ToggleGroup type="single"` |
+| Search that jumps to a place | `CommandMenu` | `Command` (`components/ui/command.tsx`, on `cmdk`) in a `Dialog`; `SettingsSearch` (`ui/src/settings-search.tsx`) is the one use |
+| Several controls as one place for a link | — | `SettingGroup`, or `Field group` (`ui/src/ui.tsx`) |
 | Copy and reveal a value | Data Input | `SecretField` (`pages/settings.tsx`) |
 | Repeated values | `SingleValueFieldArray`, `MultiSelect` | `TextList` (`ui.tsx`), `TagInput` (`components/ui/tag-input.tsx`) |
 | Navigation | `Sidebar`, `InnerSideMenu` | `Nav` (`layout.tsx`), `CategoryNav` (`pages/settings.tsx`) |
@@ -638,6 +641,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 - `Dialog`: `bg-popover rounded-xl ring-1 ring-foreground/10 p-4`, close button top right. Header: title and description. Footer: `border-t bg-muted/50`, buttons right-aligned with the primary last; stacked below `sm` with the primary on top.
 - Dialogs, alert dialogs and sheets return focus on close to the element that had it when they opened, or to the menu trigger when that element was a menu item (`useReturnFocus` in the primitives). An action that removes its own trigger moves focus to a stable element instead: the save bar's Discard and Save focus the category heading, and a "Clear saved …" button focuses its input. The save bar's Save uses `aria-disabled`, so a failed save leaves focus on it.
 - Dialog content is one `minmax(0,1fr)` grid column, so long unbroken text wraps instead of widening the dialog.
+- A search dialog sits near the top (`1rem`; `12dvh` from `sm` in a window at least 40rem high) and ends 1rem above the bottom of the visual viewport, so the keyboard of a phone or tablet does not cover its list. It holds a search field, the results and a status line with their number.
 - Widths: `sm:max-w-sm` (default, confirmations); `sm:max-w-md` or `sm:max-w-lg` (short forms); `sm:max-w-2xl` or `sm:max-w-3xl` (previews, reports, lists); `sm:max-w-5xl` (player). The body scrolls within `100dvh - 2rem`.
 - Which dialog to use: UI Patterns › Modality.
 
@@ -725,11 +729,17 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 
 - Keep specialist controls in their own category or sheet. Use the shared `AdvancedSettings` disclosure for costly checks, low-level tuning and compatibility options. Keep everyday choices, credentials and jobs that delete downloads visible. Completed history and unused NZB retention belong together under Imports → Advanced settings. Expiring history leaves the downloads in place. Opening a group changes only what is visible. It never changes a value, limit or permission.
 - Use the meta-label trigger with a rotating chevron and a blue `Glasses` icon (`text-primary`), inside an `h3` like the title of any other group. While the group is closed, a muted line below the trigger names what it holds (`summary`). Keep normal field styling. A neutral count badge shows how many values differ from their defaults even after the user collapses the group. Reserve warning colors for actual consequences.
-- Start collapsed at defaults. Reveal overrides on load or refresh, including values set by the environment. Open for a field error or a link to a control ID and bring the control into view. A collapsed group must never bypass form validation or leave an invalid field out of reach.
+- Start collapsed at defaults. Reveal overrides on load or refresh, including values set by the environment. Open for a field error or a link to a control ID (Navigation) and bring the control into view. A collapsed group must never bypass form validation or leave an invalid field out of reach.
 - Provide a `RotateCcw` reset beside each editable override. Its accessible name includes the field label. Reset edits the draft, so Save and Discard still apply. Use the server default or the current preset. Locked fields keep their environment badge and have no reset.
 - State the cost or compatibility effect in the hint. For a tuning value, say what raising and lowering it does. Put detailed rules under "How it works". Confirm when saving a shorter completed download history period, including a reset from "Never expire". Explain when entries go and when unlinked files could be removed.
 - Keep **Allow deletions** under **WebDAV → Advanced settings**. One switch covers both WebDAV and the FUSE mount. Its hint names who can permanently delete downloads without confirmation, which categories qualify and when a restart is needed. Explain protected files and the history effect under **How it works**. **Mount → Built-in FUSE mount** links to it.
 - A performance preset sets read-ahead, the memory cache and FUSE tuning. It never changes the disk cache, and it skips values set by the environment.
+
+**Settings search**
+
+- A new setting gets a row in `ui/src/settings-index.ts`, in the order of the page; the type check fails without one. The row points at the messages the page shows, so the search follows a wording fix. A field in a sheet has no row: add its label to its category (`categoryMatches`). No check covers those.
+- Add search words (`settings.search.words`) only for what people type and the other text lacks, such as "retention" or "1.x".
+- A result shows the label and, below it, the category and the panel. Choosing it moves to the control. It never changes a value or starts a job.
 
 **Saving**
 
@@ -831,6 +841,8 @@ Modals interrupt, so use them sparingly: to confirm, to collect input an action 
 - The live status block (files open, read rate, connections) links to Overview; the version block links to System, which holds the version card and the support pack. When an update is available it gets a `warning-text` border and an "Update available" line with `CircleArrowUp` in `text-warning-text` (light `warning` is below 3:1 on the sidebar, and an icon needs a label beside it). The link has no `aria-label`: its name is the text it shows, plus an `sr-only` "System".
 - The live status block puts each value beside its label, or under it whole when it does not fit; a value never breaks mid-phrase.
 - Sub-navigation changes the URL (Supabase NavMenu): settings categories are `/settings/:category`; search and filters worth sharing live in the query string (`/explorer?search=`). Segmented controls only switch view state.
+- `/settings/:category#<control ID>` goes to one setting, for every row of the settings index: it opens the closed group and focuses the control, even when the page loads late, unless the user goes on first. `useSettingLink` is the one owner of that focus.
+- ⌘K on a Mac and Ctrl+K elsewhere open the settings search, on the Settings pages only and not over another dialog, sheet or open list.
 - Detail routes start with a back link (Layout › Page anatomy).
 - Browser titles (Supabase page titles): most specific first, separated by ` | `, ending in `infinidysk`: `Queue | infinidysk`, `Providers | Settings | infinidysk`, `<file name> | Trace | System | infinidysk`. Set them in one shared helper, never ad hoc.
 - Skip link: the first focusable element is "Skip to content", hidden until focused, pointing at `<main id="main" tabIndex={-1}>`; the sidebar stays outside `main`. `main` is a focus target, not a control, so it carries `outline-none`.
@@ -982,7 +994,8 @@ English is the source. Its text lives in one catalog, `ui/src/locales/en/transla
 - In a component: `const { t } = useTranslation()`, then `t("area.name")`. The call holds no English text. Outside a component (a toast in a module-level function): `i18n.t()` from `ui/src/i18n.ts`. `format.ts` holds no text and never calls it: a helper returns the parts, and the caller builds the message (`bucketTime()` returns the date, the caller writes "Week of {{date}}").
 - One message is one whole sentence or label, with a placeholder for each part that varies: `"More actions for {{name}}"`. Never join fragments with `+`, `{" "}` or a template literal; other languages order the words differently.
 - Never insert a translated noun or label into another sentence. Write one message per case, the way `TextList` takes "Trusted proxy 2", "Remove trusted proxy 2" and "Add proxy" as three messages.
-- Never change the case of translated text in code (`toLowerCase()`, `toUpperCase()`). The CSS `uppercase` of a meta-label is fine.
+- Never change the case of translated text in code (`toLowerCase()`, `toUpperCase()`). The CSS `uppercase` of a meta-label is fine, and so is lowercase that only compares text and is never shown, as in the settings search.
+- Search words (`settings.search.words`) are what people type in that language, separated by commas, not a translation of the English words. The English ones always work too.
 - A text with a count is a plural message: the forms `_one` and `_other` in English, called with `count` (`t("layout.now.files_open", { count })`). Write both forms even when they read the same, because other languages differ. Never append an "s" and never branch on `=== 1`. The message formats the count: `"files_open_other": "{{count, number}} files open"`, and the call passes the plain number.
 - A message with two counts that each need their own plural form is two plural messages, both named for that sentence: the second count's message holds its own preposition (`"in {{count, number}} folders"`, not a bare noun, because the case after it differs by language), and the code passes its result into the first as a placeholder: `t("explorer.details.contents_files_in_folders", { count: files, in_folders: t("explorer.details.contents_in_folders", { count: folders }) })`. Not i18next nesting (`$t(…)`): the check reports a key used only there as unused.
 - Every plural form shows the count, because `_one` is not "exactly one": some languages use it for 21 too, and others use `_other` for 1. Text for exactly one item that names no count ("Remove this file?", "Remove file", "It was selected again.") is its own message, picked with `n === 1`: `one ? t("…title_single") : t("…title", { count })`.
@@ -1048,6 +1061,7 @@ Before shipping: every interactive element is keyboard-focusable; unavailable ac
 - `:focus-visible`, not `:focus`. Never `outline-none` or `outline-hidden` without a visible replacement.
 - Option cards and slider thumbs keep the base focus outline so selection never masks focus. Destructive buttons also use this outline.
 - Interactive table rows use an inset outline (`focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring`), never `ring-*`: box-shadow doesn't reliably paint on `<tr>`, notably in Safari.
+- A link to a setting marks the place it goes to, also after a click or a tap (`focusSetting`). Several controls under one title, such as a list or a job card, take the focus as a group, named by that title. For a control that is locked or disabled, its label does, which holds the `Set by environment` badge; for one that is hidden, the switch that shows it; for one this install does not have, the title of the category.
 - Don't animate focus indicators; prefer `transition-colors` to `transition-all` on custom focusable elements.
 - Everything the mouse can do, the keyboard can: drag and drop has keyboard sensors; row links honor Ctrl and Cmd-click.
 
@@ -1091,7 +1105,7 @@ Before shipping: every interactive element is keyboard-focusable; unavailable ac
 |---|---|---|
 | App shell (`lg`) | Sticky top bar with an inline menu | 224px sidebar |
 | Page gutter (`lg`) | 16px sides, 24px top | 32px sides and top |
-| Settings nav (`md`) | `Select` with grouped options | Grouped side nav, 192px |
+| Settings nav (`md`) | Search button above a `Select` with grouped options | Search button above a grouped side nav, 192px |
 | Page form rows (`md`) | Label above control | Label left, control right |
 | Dialog footer (`sm`) | Stacked, primary on top | One row, right-aligned |
 | Metric tiles (`sm`, `lg`) | 2 columns | 3–6 columns |

@@ -27,6 +27,7 @@ import {
   PAGE,
   Pager,
   Panel,
+  SettingGroup,
   Status,
   TextConfirmDialog,
   TextList,
@@ -197,8 +198,9 @@ const triggers: Record<Schemas["RunTrigger"], MessageKey> = {
   review: "maintenance.trigger.review",
 };
 
-export function useMaintenance() {
+export function useMaintenance(enabled = true) {
   return useQuery({
+    enabled,
     queryKey: ["maintenance"],
     queryFn: () => body(api.GET("/api/v1/maintenance")),
     refetchInterval: (q) => (q.state.data?.running ? 2000 : 30_000),
@@ -353,6 +355,8 @@ export function MaintenancePanel({
   return (
     <div className="space-y-8">
       <Field
+        id="maintenance-window"
+        group
         label={
           <>
             {t("maintenance.window.label")}
@@ -552,6 +556,8 @@ function UnreadScope({
         />
       </Field>
       <Field
+        id="unread-categories"
+        group
         label={
           <>
             {t("maintenance.unread.categories")}
@@ -743,6 +749,7 @@ export function JobCard({
   const r = job.report;
   const busy = !!running || start.isPending;
   const id = `job-${job.job}`;
+  const card = `card-${job.job}`;
   /** Its commands wait for a reason shown on the card: the server's, or unsaved settings. */
   const waits = !!job.unavailable_reason || !!unsaved;
   const runWait = waits || !!runWaits;
@@ -750,16 +757,18 @@ export function JobCard({
   const other = !!running && !mine;
 
   return (
-    <div className="bg-card rounded-lg border">
+    <SettingGroup id={card} aria-describedby={`${card}-hint`} className="bg-card rounded-lg border">
       {/* Wraps on phones, so a Set by environment badge moves the switch below instead of squeezing the title. */}
       <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 p-4">
         <div className="min-w-0 flex-1 basis-56">
           <div className="flex items-center gap-1.5 font-medium">
             {step != null && <StepNumber step={step} />}
-            {t(jobTitles[job.job])}
+            <span id={`${card}-label`}>{t(jobTitles[job.job])}</span>
             <InfoTip label={t(jobAbout[job.job])}>{t(jobTips[job.job])}</InfoTip>
           </div>
-          <p className="text-muted-foreground mt-0.5 text-xs">{t(jobBlurbs[job.job])}</p>
+          <p id={`${card}-hint`} className="text-muted-foreground mt-0.5 text-xs">
+            {t(jobBlurbs[job.job])}
+          </p>
           <HowItWorks label={t(jobHow[job.job])}>
             {(Object.keys(jobRules) as (keyof typeof jobRules)[])
               .filter((id) => id.startsWith(`${job.job}/`))
@@ -923,7 +932,7 @@ export function JobCard({
           onConfirm={() => start.mutate(false)}
         />
       )}
-    </div>
+    </SettingGroup>
   );
 }
 

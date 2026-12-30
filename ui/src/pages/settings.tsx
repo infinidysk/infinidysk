@@ -37,6 +37,9 @@ import { LibraryPanel, PreviewDialog, type PreviewKind, previewKind, type Previe
 import { BackupsPanel } from "../backups";
 import { MaintenancePanel } from "../maintenance";
 import { DatabasePanel } from "../database";
+import { categories, categoryDescriptions, categoryTitles, experimentId, groupLabels, type Slug } from "../settings-index";
+import { dropRepeats, useSettingLink } from "../settings-link";
+import { SettingsSearch } from "../settings-search";
 import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
 import {
   AlertDialog,
@@ -74,6 +77,7 @@ import {
   NumberInput,
   OptionCards,
   PageHeader,
+  SettingGroup,
   SettingsSection,
   SettingsPanel,
   Status,
@@ -134,76 +138,6 @@ function changed(draft: Record<string, unknown>, base: Record<string, unknown>):
   return out;
 }
 
-type Group = "platform" | "automation" | "system";
-
-/** The shown name of each group. The group ID, not its name, keys and filters the lists. */
-const groupLabels: Record<Group, MessageKey> = {
-  platform: "settings.group.platform",
-  automation: "settings.group.automation",
-  system: "settings.group.system",
-};
-
-const categories = [
-  { group: "platform", slug: "providers" },
-  { group: "platform", slug: "webdav" },
-  { group: "platform", slug: "mount" },
-  { group: "platform", slug: "performance" },
-  { group: "automation", slug: "arr" },
-  { group: "automation", slug: "library" },
-  { group: "automation", slug: "imports" },
-  { group: "automation", slug: "health" },
-  { group: "automation", slug: "download-client" },
-  { group: "automation", slug: "notifications" },
-  { group: "system", slug: "access" },
-  { group: "system", slug: "network" },
-  { group: "system", slug: "database" },
-  { group: "system", slug: "backups" },
-  { group: "system", slug: "maintenance" },
-  { group: "system", slug: "experiments" },
-] as const satisfies readonly { group: Group; slug: string }[];
-
-type Slug = (typeof categories)[number]["slug"];
-
-/** The shown name of each category. */
-const categoryTitles: Record<Slug, MessageKey> = {
-  providers: "settings.category.providers.title",
-  webdav: "settings.category.webdav.title",
-  mount: "settings.category.mount.title",
-  performance: "settings.category.performance.title",
-  arr: "settings.category.arr.title",
-  library: "settings.category.library.title",
-  imports: "settings.category.imports.title",
-  health: "settings.category.health.title",
-  "download-client": "settings.category.download_client.title",
-  notifications: "settings.category.notifications.title",
-  access: "settings.category.access.title",
-  network: "settings.category.network.title",
-  database: "settings.category.database.title",
-  backups: "settings.category.backups.title",
-  maintenance: "settings.category.maintenance.title",
-  experiments: "settings.category.experiments.title",
-};
-
-/** The line under each category name. */
-const categoryDescriptions: Record<Slug, MessageKey> = {
-  providers: "settings.category.providers.description",
-  webdav: "settings.category.webdav.overview",
-  mount: "settings.category.mount.description",
-  performance: "settings.category.performance.description",
-  arr: "settings.category.arr.description",
-  library: "settings.category.library.description",
-  imports: "settings.category.imports.description",
-  health: "settings.category.health.description",
-  "download-client": "settings.category.download_client.overview",
-  notifications: "settings.category.notifications.description",
-  access: "settings.category.access.description",
-  network: "settings.category.network.description",
-  database: "settings.category.database.description",
-  backups: "settings.category.backups.description",
-  maintenance: "settings.category.maintenance.description",
-  experiments: "settings.category.experiments.overview",
-};
-
 /** The discard dialog of each category, one whole message each, because a category name is not inserted into a sentence. */
 const categoryDiscards: Record<Slug, MessageKey> = {
   providers: "settings.category.providers.discard",
@@ -237,11 +171,12 @@ function Section({ category, children }: { category: Category; children: ReactNo
   );
 }
 
-function CategoryNav({ current }: { current: Category }) {
+function CategoryNav({ current, view }: { current: Category; view: Schemas["SettingsView"] }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   return (
-    <div>
+    <div className="space-y-3 md:space-y-5">
+      <SettingsSearch view={view} current={current.slug} />
       <Select value={current.slug} onValueChange={(slug) => void navigate(`/settings/${slug}`)}>
         <SelectTrigger aria-label={t("settings.nav.category")} className="w-full md:hidden">
           <SelectValue />
@@ -694,7 +629,8 @@ const reserveSaveBar = (bar: HTMLDivElement | null) => {
   const reserve = () => {
     const before = height;
     height = innerHeight;
-    page.style.scrollPaddingBottom = `${bar.offsetHeight}px`;
+    // A pixel more than the bar, because both its height and the scroll position are rounded.
+    page.style.scrollPaddingBottom = `${bar.offsetHeight + 1}px`;
     // The bar also appears over a field that is being edited. A control below the window is one the user scrolled away from.
     const focused = document.activeElement;
     if (!focused || bar.contains(focused) || !bar.closest("main")?.contains(focused)) return;
@@ -841,6 +777,7 @@ export function Settings() {
   const { t } = useTranslation();
   const { category: slug } = useParams();
   const category = categories.find((c) => c.slug === slug);
+  useSettingLink(category?.slug);
   const settings = useSettings();
   const save = usePatchSettings();
   const auth = useAuth();
@@ -1075,7 +1012,7 @@ export function Settings() {
       {settings.isError && <Failure error={settings.error} />}
       <RestartBanner required={view.restart_required} />
       <div className="grid gap-6 md:grid-cols-[12rem_1fr] md:gap-10">
-        <CategoryNav current={category} />
+        <CategoryNav current={category} view={view} />
         <div className="min-w-0">
           {category.slug === "providers" && <Providers title={t(categoryTitles[category.slug])} description={t(categoryDescriptions[category.slug])} />}
           {category.slug === "arr" && <ArrInstances title={t(categoryTitles[category.slug])} description={t(categoryDescriptions[category.slug])} />}
@@ -1210,8 +1147,8 @@ export function Settings() {
 
             {category.slug === "library" && (
               <Section category={category}>
-                <div className="space-y-1.5">
-                  <Label>{label(t("settings.library.strategy.label"), "imports.strategy")}</Label>
+                <SettingGroup id="import-strategy" aria-describedby="import-strategy-hint" className="space-y-1.5">
+                  <Label id="import-strategy-label">{label(t("settings.library.strategy.label"), "imports.strategy")}</Label>
                   <div className="grid gap-2 sm:grid-cols-2">
                     {strategies.map(({ value, title, blurb, switchTo }) =>
                       saved.imports.strategy === value ? (
@@ -1240,7 +1177,7 @@ export function Settings() {
                       ),
                     )}
                   </div>
-                  <p className="text-muted-foreground text-xs">
+                  <p id="import-strategy-hint" className="text-muted-foreground text-xs">
                     {saved.imports.strategy === "symlinks" ? (
                       <Trans
                         i18nKey="settings.library.strategy.note_symlinks"
@@ -1250,7 +1187,7 @@ export function Settings() {
                       t("settings.library.strategy.note_strm")
                     )}
                   </p>
-                </div>
+                </SettingGroup>
                 <LibraryPanel onPreview={previewChange} />
                 {saved.imports.strategy === "strm" &&
                   draft.arr_instances.some((a) => a.enabled && (a.profile === "lidarr" || a.profile === "chaptarr")) && (
@@ -1261,6 +1198,8 @@ export function Settings() {
                   )}
                 <SettingsPanel title={t("settings.library.dirs.panel")}>
                   <Field
+                    id="library-dirs"
+                    group
                     label={label(t("settings.library.dirs.label"), "imports.library_dirs")}
                     aside={<InfoTip label={t("settings.library.dirs.about")}>{t("settings.library.dirs.tip")}</InfoTip>}
                     hint={t("settings.library.dirs.hint")}
@@ -1367,6 +1306,8 @@ export function Settings() {
                     />
                   </Field>
                   <Field
+                    id="blocked-files"
+                    group
                     label={label(t("settings.imports.blocklist"), "queue.extra_blocklist")}
                     hint={<Trans i18nKey="settings.imports.blocklist_hint" components={{ code: <code /> }} />}
                   >
@@ -1490,6 +1431,8 @@ export function Settings() {
                         />
                         <Label>
                           <Checkbox
+                            // Takes a link to the days, which are off while this is on (`focusSetting`).
+                            id="queue-history-instead"
                             checked={historyDays == null}
                             disabled={locked("queue.history_retention_days")}
                             onCheckedChange={(never) => setNeverExpire(never === true)}
@@ -1701,7 +1644,7 @@ export function Settings() {
                     return (
                       <Toggle
                         key={e.name}
-                        id={`experiment-${e.name}`}
+                        id={experimentId(e.name)}
                         label={
                           <>
                             {/* Experiment titles and descriptions come from the server. */}
@@ -1965,8 +1908,8 @@ export function Settings() {
             {category.slug === "access" && (
               <Section category={category}>
                 <SettingsPanel title={t("settings.access.sign_in")}>
-                  <div className="@container space-y-3">
-                    <Label>{label(t("settings.access.mode.label"), "auth.mode")}</Label>
+                  <SettingGroup id="sign-in-mode" className="@container space-y-3">
+                    <Label id="sign-in-mode-label">{label(t("settings.access.mode.label"), "auth.mode")}</Label>
                     <OptionCards
                       label={t("settings.access.mode.label")}
                       value={draft.auth.mode}
@@ -1996,7 +1939,7 @@ export function Settings() {
                         <AlertDescription>{t("settings.access.mode.disabled_warning")}</AlertDescription>
                       </Alert>
                     )}
-                  </div>
+                  </SettingGroup>
                   <Password />
                 </SettingsPanel>
                 <SettingsPanel title={t("settings.access.sso.panel")}>
@@ -2188,6 +2131,8 @@ export function Settings() {
                     )}
                   </Field>
                   <Field
+                    id="trusted-proxies"
+                    group
                     label={label(t("settings.network.proxies"), "network.trusted_proxies")}
                     aside={<InfoTip label={t("settings.network.proxies_about")}>{t("settings.network.proxies_tip")}</InfoTip>}
                     hint={<Trans i18nKey="settings.network.proxies_hint" components={{ code: <code /> }} />}
@@ -2246,7 +2191,11 @@ export function Settings() {
       <DiscardDialog
         open={blocker.state === "blocked"}
         description={t(categoryDiscards[category.slug])}
-        onKeep={() => blocker.reset?.()}
+        onKeep={() => {
+          // The focus goes back to the search button, which a held Enter would press.
+          dropRepeats();
+          blocker.reset?.();
+        }}
         onDiscard={() => {
           discard();
           blocker.proceed?.();
@@ -2323,16 +2272,22 @@ function Password() {
   const guard = useDiscardGuard(!!(current || password), close);
   if (!auth.data?.account) {
     return (
-      <p className="text-muted-foreground text-xs">
-        {auth.data?.sso ? t("settings.access.password.no_account_sso") : t("settings.access.password.no_account")}
-      </p>
+      <SettingGroup id="account-password">
+        <p id="account-password-label" className="text-muted-foreground text-xs">
+          {auth.data?.sso ? t("settings.access.password.no_account_sso") : t("settings.access.password.no_account")}
+        </p>
+      </SettingGroup>
     );
   }
   return (
-    <div className="flex items-start justify-between gap-4">
+    <SettingGroup id="account-password" aria-describedby="account-password-hint" className="flex items-start justify-between gap-4">
       <div>
-        <p className="text-sm font-medium">{t("settings.access.password.label")}</p>
-        <p className="text-muted-foreground mt-1 text-xs">{t("settings.access.password.hint")}</p>
+        <p id="account-password-label" className="text-sm font-medium">
+          {t("settings.access.password.label")}
+        </p>
+        <p id="account-password-hint" className="text-muted-foreground mt-1 text-xs">
+          {t("settings.access.password.hint")}
+        </p>
       </div>
       <Button type="button" variant="outline" onClick={() => setOpen(true)}>
         {t("settings.access.password.change")}
@@ -2387,6 +2342,6 @@ function Password() {
         </DialogContent>
       </Dialog>
       {guard.dialog}
-    </div>
+    </SettingGroup>
   );
 }

@@ -4,6 +4,7 @@
 
 import { readFileSync } from "node:fs";
 import { createInstance } from "i18next";
+import type { MessageKey } from "../src/i18n";
 
 const catalog = new URL("../src/locales/en/translation.json", import.meta.url);
 const i18n = createInstance();
@@ -15,7 +16,7 @@ await i18n.init({
 
 export function msg(key: string, values: Record<string, unknown> = {}): string {
   if (!i18n.exists(key, values)) throw new Error(`no message "${key}" in the English catalog`);
-  return i18n.t(key, values);
+  return i18n.t(key as MessageKey, values);
 }
 
 /** A message a component shows through `<Trans>`, without its tags: "Type <code>x</code>" reads "Type x". */
