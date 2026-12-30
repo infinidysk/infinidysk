@@ -20,7 +20,7 @@ use infinidysk_health::CategoryMatch;
 use infinidysk_queue::Queue;
 use serde::Serialize;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
-use tokio::sync::{Notify, OnceCell, RwLock, broadcast, watch};
+use tokio::sync::{Notify, OnceCell, RwLock, RwLockReadGuard, broadcast, watch};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -233,12 +233,21 @@ pub struct CategoryOwners {
 /// the last strong reference, including on the early hold and dry-run exits.
 pub(crate) type LinkScan = std::sync::Weak<Mutex<HashSet<infinidysk_core::ItemId>>>;
 
+/// Hold the settings and discovery identity stable through a claim write.
+/// Take these guards after network and filesystem reads.
+struct ClaimWrite<'a> {
+    _identity: RwLockReadGuard<'a, ()>,
+    store: RwLockReadGuard<'a, ConfigStore>,
+    arrs: Vec<Arr>,
+}
+
 pub struct Discovery {
     http: reqwest::Client,
     config: Arc<RwLock<ConfigStore>>,
     probes: Arc<Probes>,
     queue: Arc<Queue>,
     known: Mutex<HashMap<Uuid, Known>>,
+    identity: RwLock<()>,
     /// Wakes the webhook worker.
     wake: Notify,
     /// Starts a discovery now.
@@ -301,6 +310,7 @@ impl Discovery {
             probes,
             queue,
             known: Mutex::default(),
+            identity: RwLock::default(),
             wake: Notify::new(),
             rediscover: Notify::new(),
             install: OnceCell::new(),
@@ -344,6 +354,27 @@ impl Discovery {
             .lock()
             .get(&arr.id)
             .is_some_and(|k| k.arr == *arr && k.identified)
+    }
+
+    async fn claim_write(
+        &self,
+        arr: &Arr,
+        revision: Option<Uuid>,
+    ) -> Result<ClaimWrite<'_>, String> {
+        let identity = self.identity.read().await;
+        let store = self.config.read().await;
+        let arrs = crate::app::arr_instances(&store.settings().arr_instances);
+        if revision.is_some_and(|r| r != store.revision())
+            || !arrs.contains(arr)
+            || !self.eligible(arr)
+        {
+            return Err("Arr settings or identity changed".into());
+        }
+        Ok(ClaimWrite {
+            _identity: identity,
+            store,
+            arrs,
+        })
     }
 
     pub const fn http(&self) -> &reqwest::Client {
@@ -391,6 +422,7 @@ impl Discovery {
         };
         {
             // Removed instances go at once; changed ones start over.
+            let _identity = self.identity.write().await;
             let mut known = self.lock();
             known.retain(|id, _| arrs.iter().any(|a| a.id == *id));
             for arr in arrs {
@@ -448,7 +480,10 @@ impl Discovery {
                     }
                     changed || k.version.is_none()
                 });
-            self.record(arr, found);
+            {
+                let _identity = self.identity.write().await;
+                self.record(arr, found);
+            }
             self.wake.notify_one();
             if scan {
                 self.request_reconcile(arr.id);
@@ -530,6 +565,7 @@ impl Discovery {
         sab_key: &str,
     ) -> Result<(String, Vec<(SabClient, ArrBinding)>), arr::Error> {
         let status = arr::version(&self.http, arr).await;
+        let identity = self.identity.write().await;
         if let Some(k) = self.lock().get_mut(&arr.id)
             && k.arr == *arr
             && k.sab_key == sab_key
@@ -538,6 +574,7 @@ impl Discovery {
             k.identified = status.is_ok()
                 || (k.identified && status.as_ref().is_err_and(arr::Error::is_transient));
         }
+        drop(identity);
         let version = status?;
         let mut clients = Vec::new();
         for mut client in arr::sab_clients(&self.http, arr).await? {
@@ -1064,6 +1101,23 @@ mod tests {
             url: "http://arr".to_owned(),
             api_key: "arrkey".to_owned(),
         }
+    }
+
+    pub(super) async fn enable_sonarr(discovery: &Discovery, arr: &Arr) {
+        let mut store = discovery.config.write().await;
+        let mut settings = store.settings().clone();
+        settings.arr_instances.push(crate::config::ArrInstance {
+            id: arr.id,
+            name: arr.name.clone(),
+            profile: crate::config::ArrProfile::Sonarr,
+            url: arr.url.clone(),
+            api_key: crate::config::Secret(arr.api_key.clone()),
+            enabled: true,
+        });
+        store.save(settings).await.unwrap();
+        let verified = known(arr, &store.settings().sab.api_key.0, &[]);
+        drop(store);
+        discovery.lock().insert(arr.id, verified);
     }
 
     pub(super) fn known(arr: &Arr, key: &str, clients: &[(&str, ArrBinding)]) -> Known {

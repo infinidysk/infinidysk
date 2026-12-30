@@ -304,11 +304,10 @@ async fn sportarr_imports_follow_links_without_releasing_items() {
     let owner = Arr {
         id: Uuid::now_v7(),
         profile: Profile::Sonarr,
+        api_key: "placeholder-arr".into(),
         ..second.clone()
     };
-    let mut verified = crate::arr::tests::known(&owner, "placeholder-sab", &[]);
-    verified.version = Some("4".into());
-    discovery.lock().insert(owner.id, verified);
+    crate::arr::tests::enable_sonarr(&discovery, &owner).await;
     db.record_owner(owner.id, absent.id, Some(11), "/tv/a.mkv", Some(absent_job))
         .await
         .unwrap();

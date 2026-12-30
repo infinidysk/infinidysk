@@ -387,8 +387,7 @@ impl Discovery {
         let (moves, kept) = follow(moves, &owners, &jobs, &importers);
         // The same UUID can now be a HolyArrs entry. Publish only under
         // the profile that supplied the inventory and import history.
-        let store = self.config.read().await;
-        self.check_scan(arr, revision, &store)?;
+        let writing = self.claim_write(arr, Some(revision)).await?;
         let mut followed = 0;
         for &(i, id) in &moves {
             // A skipped write leaves the owner as stored: changed since it was read,
@@ -420,16 +419,16 @@ impl Discovery {
                 tracing::info!(arr = %arr.name, files = adopted, "recorded the owner of earlier imports");
             }
         }
+        drop(writing);
         if !files.is_empty()
             && !self
-                .adopt_linked(arr, &files, store.settings())
+                .adopt_linked(arr, &files, revision)
                 .await?
                 .complete(arr)
         {
             // The unreadable pointer might lead to an item whose file moved.
             return Ok(false);
         }
-        drop(store);
         // A pending owner still reserves its file and item during adoption.
         // Only the conversion can settle it, even if the rescan lists no file.
         owners.retain(|o| !o.remap_pending);
@@ -517,21 +516,6 @@ impl Discovery {
         Ok(adopted)
     }
 
-    pub(super) fn check_scan(
-        &self,
-        arr: &Arr,
-        revision: Uuid,
-        store: &crate::config::ConfigStore,
-    ) -> Result<(), String> {
-        if store.revision() != revision
-            || !self.eligible(arr)
-            || !crate::app::arr_instances(&store.settings().arr_instances).contains(arr)
-        {
-            return Err("Arr settings or identity changed during the scan".into());
-        }
-        Ok(())
-    }
-
     /// A link proves which item is at a path, including after a rename or upgrade.
     /// For a webhook it must also belong to the reported job.
     pub(super) async fn adopt_pointers(
@@ -586,11 +570,15 @@ impl Discovery {
         let (linked, mut unreadable) = self
             .read_links(&settings, candidates, job.is_none(), revision.is_some())
             .await?;
-        let store = self.config.read().await;
-        if let Some(expected) = revision {
-            self.check_scan(arr, expected, &store)
-                .inspect_err(|_| self.request_reconcile(arr.id))?;
-        }
+        let writing = if revision.is_some() {
+            Some(
+                self.claim_write(arr, revision)
+                    .await
+                    .inspect_err(|_| self.request_reconcile(arr.id))?,
+            )
+        } else {
+            None
+        };
         if let Some(scan) = guard.upgrade() {
             scan.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -660,6 +648,7 @@ impl Discovery {
                 recorded += 1;
             }
         }
+        drop(writing);
         if recorded > 0 && unreadable == 0 {
             // A late upgrade may name a path that has since been reused. The
             // same-path case was settled with the insert. Never delete the item.
@@ -690,8 +679,6 @@ impl Discovery {
                 }
             }
         }
-        // Keep both guards through the last ownership and sighting write.
-        drop(store);
         drop(guard);
         Ok(Adoption {
             recorded,
@@ -765,8 +752,9 @@ impl Discovery {
         &self,
         arr: &Arr,
         files: &[LibraryFile],
-        settings: &crate::config::Settings,
+        revision: Uuid,
     ) -> Result<Adoption, String> {
+        let settings = self.config.read().await.settings().clone();
         if settings.imports.library_dirs.is_empty() {
             return Ok(Adoption::default());
         }
@@ -786,7 +774,8 @@ impl Discovery {
         if candidates.is_empty() {
             return Ok(Adoption::default());
         }
-        let (linked, unreadable) = self.read_links(settings, candidates, true, false).await?;
+        let (linked, unreadable) = self.read_links(&settings, candidates, true, false).await?;
+        let _writing = self.claim_write(arr, Some(revision)).await?;
         let mut adopted = 0;
         for (i, id) in linked {
             if owned_items.contains(&id) {
@@ -952,9 +941,8 @@ async fn forget(
 ) -> Result<usize, String> {
     let mut deleted = 0;
     for owner in gone {
-        let store = discovery.config.read().await;
-        let arrs = crate::app::arr_instances(&store.settings().arr_instances);
-        if !arrs.contains(arr) || !discovery.eligible(arr) || discovery.release_pending(&arrs) {
+        let writing = discovery.claim_write(arr, None).await?;
+        if discovery.release_pending(&writing.arrs) {
             return Err("waiting for Arr identity verification".into());
         }
         if let Some(item) = db
@@ -962,14 +950,14 @@ async fn forget(
             .await
             .map_err(|e| e.to_string())?
             && discovery
-                .remove_released(item, &arrs, &store.settings().sab)
+                .remove_released(item, &writing)
                 .await
                 .map_err(|e| e.to_string())?
         {
             tracing::info!(arr = %arr.name, item = %item, "deleted a file its Arr no longer has");
             deleted += 1;
         }
-        drop(store);
+        drop(writing);
     }
     Ok(deleted)
 }
@@ -1412,7 +1400,7 @@ mod tests {
             name: "Sonarr".to_owned(),
             profile: Profile::Sonarr,
             url: "http://127.0.0.1:8989".to_owned(),
-            api_key: "key".to_owned(),
+            api_key: "placeholder-arr".to_owned(),
         };
         // A regular file as a parent gives ENOTDIR even when tests run as root.
         std::fs::write(lib.join("blocked"), []).unwrap();
@@ -1440,8 +1428,10 @@ mod tests {
             },
         ];
 
+        crate::arr::tests::enable_sonarr(&discovery, &arr).await;
+        let revision = discovery.config.read().await.revision();
         let adopted = discovery
-            .adopt_linked(&arr, &files, discovery.config.read().await.settings())
+            .adopt_linked(&arr, &files, revision)
             .await
             .unwrap();
         assert_eq!((adopted.recorded, adopted.unreadable), (3, 2));

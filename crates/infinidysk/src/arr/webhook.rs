@@ -352,8 +352,7 @@ impl Discovery {
             );
         }
         let _writing = db.write_permit().await;
-        let store = self.config.read().await;
-        self.check_scan(arr, revision, &store)?;
+        let _claims = self.claim_write(arr, Some(revision)).await?;
         let mut followed = 0;
         for &(i, id) in &moves {
             if db
@@ -364,7 +363,6 @@ impl Discovery {
                 followed += 1;
             }
         }
-        drop(store);
         Ok(followed)
     }
 
@@ -436,6 +434,7 @@ impl Discovery {
                 }
             }
             Event::Reassigned { files, within } => {
+                let _claims = self.claim_write(arr, None).await.map_err(Failure::Retry)?;
                 let mut cleared = false;
                 for file in &files {
                     if let Some(id) = file.id {
@@ -460,6 +459,7 @@ impl Discovery {
             Event::Renamed(moves) => {
                 // An owner whose id a reassignment cleared moves without taking the id;
                 // the rebind lookup or daily reconciliation checks the import history first.
+                let _claims = self.claim_write(arr, None).await.map_err(Failure::Retry)?;
                 for (file, previous) in moves {
                     db.rename_owner(arr.id, file.id, &previous, &file.path)
                         .await?;
@@ -511,6 +511,7 @@ impl Discovery {
                 None => item_at(db, &format!("{dir}/{rel}")).await?,
             };
             if let Some(item) = item {
+                let _claims = self.claim_write(arr, None).await.map_err(Failure::Retry)?;
                 db.record_owner(arr.id, item.id, file.id, &file.path, Some(job))
                     .await?;
                 if let Some(media) = media {
@@ -542,25 +543,21 @@ async fn release(
     arr: &Arr,
     which: OwnedFile,
 ) -> Result<(), Failure> {
-    let store = discovery.config.read().await;
-    let arrs = crate::app::arr_instances(&store.settings().arr_instances);
-    if !discovery.eligible(arr) || arrs.iter().any(|a| a.id == arr.id && a != arr) {
-        return Err(Failure::Retry("Arr identity changed".into()));
-    }
-    if discovery.release_pending(&arrs) {
+    let writing = discovery
+        .claim_write(arr, None)
+        .await
+        .map_err(Failure::Retry)?;
+    if discovery.release_pending(&writing.arrs) {
         // Other instances must still get their deliveries.
         discovery.request_reconcile(arr.id);
         return Ok(());
     }
     for item in db.forget_owners(arr.id, &which).await? {
-        if discovery
-            .remove_released(item, &arrs, &store.settings().sab)
-            .await?
-        {
+        if discovery.remove_released(item, &writing).await? {
             tracing::info!(arr = %arr.name, item = %item, "deleted a file its Arr deleted");
         }
     }
-    drop(store);
+    drop(writing);
     Ok(())
 }
 

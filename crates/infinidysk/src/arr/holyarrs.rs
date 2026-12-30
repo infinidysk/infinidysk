@@ -132,8 +132,7 @@ impl Discovery {
     pub(super) async fn remove_released(
         &self,
         id: ItemId,
-        arrs: &[Arr],
-        sab: &crate::config::Sab,
+        writing: &super::ClaimWrite<'_>,
     ) -> Result<bool, infinidysk_db::Error> {
         let db = self.queue.db();
         let Some(item) = db.item(id).await? else {
@@ -144,7 +143,8 @@ impl Discovery {
             .strip_prefix("/content/")
             .and_then(|p| p.split_once('/'))
             .map(|(f, _)| f);
-        for arr in arrs {
+        let sab = &writing.store.settings().sab;
+        for arr in &writing.arrs {
             if (arr.profile == Profile::HolyArrs || !self.eligible(arr))
                 && !self.lock().get(&arr.id).is_some_and(|k| {
                     folder.is_some_and(|f| k.owns_folder(arr, sab, f) == CategoryMatch::Other)
