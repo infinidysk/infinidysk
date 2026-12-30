@@ -57,7 +57,9 @@ impl Discovery {
                 .await
                 .map_err(|e| e.to_string())?
             {
-                if !roots.iter().any(|r| Path::new(&path).starts_with(r)) {
+                if mapped(&settings.imports.library_dirs, &path)?.is_none()
+                    || !roots.iter().any(|r| Path::new(&path).starts_with(r))
+                {
                     return Err(format!(
                         "{} no longer lists a previously used library folder",
                         arr.name
@@ -110,6 +112,18 @@ impl Discovery {
         Ok(files)
     }
 
+    /// Keep the releasing claim until an offline compatibility endpoint
+    /// can be identified. Reconciliation can then retry a missed deletion.
+    pub(super) fn release_pending(&self) -> bool {
+        self.lock().values().any(|k| {
+            matches!(k.arr.profile, Profile::Sonarr | Profile::Radarr)
+                && !k.identified
+                && k.error
+                    .as_deref()
+                    .is_none_or(infinidysk_arr::Error::is_transient)
+        })
+    }
+
     /// Between placement and the first scan, a shared category may be
     /// the only evidence that another Arr must not remove this item.
     pub(super) async fn remove_released(&self, id: ItemId) -> Result<bool, infinidysk_db::Error> {
@@ -125,10 +139,7 @@ impl Discovery {
             .and_then(|p| p.split_once('/'))
             .map(|(f, _)| f);
         for arr in app::arr_instances(&settings.arr_instances) {
-            if !self.eligible(&arr) {
-                return Ok(false);
-            }
-            if arr.profile == Profile::HolyArrs
+            if (arr.profile == Profile::HolyArrs || !self.eligible(&arr))
                 && !self.lock().get(&arr.id).is_some_and(|k| {
                     folder.is_some_and(|f| {
                         k.owns_folder(&arr, &settings.sab, f) == CategoryMatch::Other

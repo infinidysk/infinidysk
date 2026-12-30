@@ -1769,7 +1769,7 @@ impl Library {
         Ok(())
     }
 
-    /// Keeps a symlink Lidarr or Chaptarr owns, enabled or not: they import symlinks only.
+    /// Preserve symlink-only claims and holds, even for disabled instances.
     async fn hold(
         &self,
         arrs: &[config::ArrInstance],
@@ -1783,12 +1783,12 @@ impl Library {
         let owners = self
             .parts
             .db
-            .item_owners(f.item)
+            .item_claims(f.item)
             .await
             .map_err(|e| Stop::Wait(e.to_string()))?;
-        let stays = owners.iter().any(|(instance, _)| {
+        let stays = owners.iter().any(|claim| {
             arrs.iter().any(|a| {
-                a.id == *instance
+                a.id == claim.instance
                     && matches!(
                         a.profile,
                         config::ArrProfile::Lidarr
@@ -4386,7 +4386,17 @@ fn warnings(before: &Settings, after: &Settings) -> Vec<String> {
         );
     }
     if before.mount.dir != after.mount.dir {
-        w.push("Library symlinks are rewritten after the restart that moves the mount.".to_owned());
+        if after
+            .arr_instances
+            .iter()
+            .any(|a| a.enabled && a.profile == config::ArrProfile::HolyArrs)
+        {
+            w.push("HolyArrs links keep the previous mount path. Keep that path mounted or update those links before moving the mount.".to_owned());
+        } else {
+            w.push(
+                "Library symlinks are rewritten after the restart that moves the mount.".to_owned(),
+            );
+        }
     }
     if after.imports.library_dirs.is_empty() {
         w.push("No library folders are set, so only new imports change form.".to_owned());

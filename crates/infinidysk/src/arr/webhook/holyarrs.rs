@@ -1,6 +1,6 @@
 //! Only the mapped permanent link can establish a `HolyArrs` owner.
 
-use axum::{Json, Router, http::Uri};
+use axum::{Json, Router, http::Uri, response::IntoResponse};
 use infinidysk_core::{ItemId, ItemKind};
 use infinidysk_db::{Db, HealthStatus, Item};
 use infinidysk_nntp::Client;
@@ -37,16 +37,20 @@ async fn compatibility_sides_require_live_links_and_keep_hidden_files() {
             "movie" if !shows => json!([{"id":1},{"id":2}]),
             "episodefile" if shows => {
                 assert_eq!(uri.query(), Some("seriesId=1"));
-                json!([file, file])
+                json!([{"id":6,"path":"/data/stale.mkv"},file, file])
             }
             "moviefile" if !shows => {
                 assert_eq!(uri.query(), Some("movieId=1&movieId=2"));
                 json!([file])
             }
+            "episodefile/6" if shows => {
+                return (axum::http::StatusCode::NOT_FOUND, Json(json!({}))).into_response();
+            }
             "episodefile/7" if shows => file,
             "moviefile/7" if !shows => file,
             _ => panic!("unexpected endpoint {endpoint}"),
         })
+        .into_response()
     });
     let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
@@ -119,7 +123,14 @@ async fn compatibility_sides_require_live_links_and_keep_hidden_files() {
         assert!(db.owners(arr.id).await.unwrap().is_empty());
         let scan = || discovery.reconcile(vec![arr.clone()]);
         symlink(format!("/mnt/test/{}", item.id.ids_path()), &path).unwrap();
-        assert!(scan().await.is_empty());
+        if arr.name == "sonarr" {
+            let stale = lib.join("stale.mkv");
+            symlink(format!("/mnt/test/{}", ItemId::new().ids_path()), &stale).unwrap();
+            assert_eq!(scan().await, [arr.id]);
+            fs::remove_file(stale).unwrap();
+        } else {
+            assert!(scan().await.is_empty());
+        }
         assert_eq!(db.owner_file(arr.id, item.id).await.unwrap(), Some(7));
         db.note_unlinked(&[item.id], &[item.id], 1, 0)
             .await

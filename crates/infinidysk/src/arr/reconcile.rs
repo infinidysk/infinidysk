@@ -321,6 +321,9 @@ impl Discovery {
 
     /// False when some pointers need a retry. Never mark a partial backfill complete.
     async fn reconcile_one(&self, arr: &Arr) -> Result<bool, String> {
+        if !self.eligible(arr) {
+            return Err("waiting for Arr identity verification".into());
+        }
         let discovery = self.lock().get(&arr.id).and_then(|k| k.error.clone());
         if let Some(error) = discovery {
             return Err(format!("its discovery failed: {error}"));
@@ -336,9 +339,6 @@ impl Discovery {
             }
             let holy = arr.profile == Profile::HolyArrs;
             let files = if holy {
-                if !self.eligible(arr) {
-                    return Err("waiting for HolyArrs identity".into());
-                }
                 self.holy_inventory(arr, &settings).await?
             } else {
                 inventory::link_candidates(&self.http, arr)
@@ -430,9 +430,7 @@ impl Discovery {
         }
         match judge(&owners, &files) {
             Verdict::Delete(gone) => {
-                forget(self, db, arr, &gone)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                forget(self, db, arr, &gone).await?;
                 self.set_held(arr.id, None).await
             }
             Verdict::Hold(gone) => {
@@ -550,17 +548,10 @@ impl Discovery {
                     .get(&id)
                     .is_some_and(|o| o.file_id == file.id && o.path == file.path)
                     && let Some(file_id) = file.id
-                {
-                    if !inventory::holy_current(&self.http, arr, file_id, &file.path)
+                    && inventory::holy_current(&self.http, arr, file_id, &file.path)
                         .await
                         .map_err(|e| e.to_string())?
-                    {
-                        self.request_reconcile(arr.id);
-                        return Ok(Adoption {
-                            recorded: 0,
-                            unreadable: 1,
-                        });
-                    }
+                {
                     verified.insert(i, id);
                 }
             }
@@ -872,9 +863,7 @@ impl Discovery {
         };
         let reviewed: Vec<ArrOwner> = held.files.iter().map(ArrOwner::from).collect();
         let gone = missing(&reviewed, &files);
-        let deleted = forget(self, self.queue.db(), &arr, &gone)
-            .await
-            .map_err(|e| e.to_string())?;
+        let deleted = forget(self, self.queue.db(), &arr, &gone).await?;
         self.drop_held(instance, at_ms).await?;
         Ok(Some(deleted))
     }
@@ -934,14 +923,20 @@ async fn forget(
     db: &Db,
     arr: &Arr,
     gone: &[ArrOwner],
-) -> Result<usize, infinidysk_db::Error> {
+) -> Result<usize, String> {
     let mut deleted = 0;
     for owner in gone {
-        if !discovery.eligible(arr) {
-            break;
+        if !discovery.eligible(arr) || discovery.release_pending() {
+            return Err("waiting for Arr identity verification".into());
         }
-        if let Some(item) = db.forget_owner(arr.id, owner).await?
-            && discovery.remove_released(item).await?
+        if let Some(item) = db
+            .forget_owner(arr.id, owner)
+            .await
+            .map_err(|e| e.to_string())?
+            && discovery
+                .remove_released(item)
+                .await
+                .map_err(|e| e.to_string())?
         {
             tracing::info!(arr = %arr.name, item = %item, "deleted a file its Arr no longer has");
             deleted += 1;

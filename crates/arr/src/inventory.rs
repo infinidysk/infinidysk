@@ -246,7 +246,12 @@ pub async fn holy_current(
 ) -> Result<bool, Error> {
     let (_, _, endpoint, _) = holy_endpoints(arr)?;
     let session = Session::open(http, arr).await?;
-    let current: LibraryFile =
-        listing(session.call(Method::GET, &format!("{endpoint}/{id}"))).await?;
-    Ok(current.id == id && current.path == path)
+    match listing::<LibraryFile>(session.call(Method::GET, &format!("{endpoint}/{id}"))).await {
+        Ok(current) => Ok(current.id == id && current.path == path),
+        Err(Error::Rejected {
+            status: reqwest::StatusCode::NOT_FOUND,
+            ..
+        }) => Ok(false),
+        Err(error) => Err(error),
+    }
 }

@@ -166,6 +166,7 @@ struct Known {
     checking: bool,
     /// Successful status check, independent of access to download clients.
     identified: bool,
+    mapping: Vec<crate::config::LibraryDir>,
     version: Option<String>,
     error: Option<Arc<arr::Error>>,
     clients: Vec<DiscoveredClient>,
@@ -245,7 +246,6 @@ pub struct Discovery {
     install: OnceCell<String>,
     /// Keep a link scan and a webhook from publishing the same path out of order.
     pub(crate) link_lock: tokio::sync::Mutex<LinkScan>,
-    last_mapping: Mutex<Vec<crate::config::LibraryDir>>,
     /// Serializes updates of the held reconciliations.
     held_lock: tokio::sync::Mutex<()>,
     /// Whether a discovery pass has finished since start.
@@ -305,7 +305,6 @@ impl Discovery {
             rediscover: Notify::new(),
             install: OnceCell::new(),
             link_lock: tokio::sync::Mutex::default(),
-            last_mapping: Mutex::default(),
             held_lock: tokio::sync::Mutex::default(),
             discovered: watch::channel(false).0,
             reconcile_requests: Mutex::default(),
@@ -383,17 +382,12 @@ impl Discovery {
 
     /// One pass over `arrs`; `true` when every Arr answered and took our webhook.
     async fn discover(&self, arrs: &[Arr]) -> bool {
-        let (sab_key, mapping_changed) = {
+        let (sab_key, mapping) = {
             let store = self.config.read().await;
-            let dirs = &store.settings().imports.library_dirs;
-            let mut previous = self
-                .last_mapping
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let changed = &*previous != dirs;
-            previous.clone_from(dirs);
-            drop(previous);
-            (store.settings().sab.api_key.0.clone(), changed)
+            let key = store.settings().sab.api_key.0.clone();
+            let dirs = store.settings().imports.library_dirs.clone();
+            drop(store);
+            (key, dirs)
         };
         {
             // Removed instances go at once; changed ones start over.
@@ -412,6 +406,7 @@ impl Discovery {
                             checked_at_ms: None,
                             checking: false,
                             identified: false,
+                            mapping: Vec::new(),
                             version: None,
                             error: None,
                             clients: Vec::new(),
@@ -444,15 +439,18 @@ impl Discovery {
             ok &= check_ok && !matches!(hook, Some(Err(_)));
             // Populate existing libraries on the first successful discovery,
             // even when today's cleanup ran before the upgrade.
-            let first = check_ok
+            let scan = check_ok
                 && arr.profile.link_only()
-                && self
-                    .lock()
-                    .get(&arr.id)
-                    .is_some_and(|k| k.version.is_none());
+                && self.lock().get_mut(&arr.id).is_some_and(|k| {
+                    let changed = arr.profile == Profile::HolyArrs && k.mapping != mapping;
+                    if changed {
+                        k.mapping.clone_from(&mapping);
+                    }
+                    changed || k.version.is_none()
+                });
             self.record(arr, found);
             self.wake.notify_one();
-            if first || (mapping_changed && arr.profile == Profile::HolyArrs && check_ok) {
+            if scan {
                 self.request_reconcile(arr.id);
             }
             if let (Some(hook), Some(k)) = (hook, self.lock().get_mut(&arr.id)) {
@@ -513,7 +511,7 @@ impl Discovery {
             k.checked_at_ms = Some(now_ms());
             k.checking = false;
             if matches!(error.as_deref(), Some(arr::Error::Emulated)) {
-                k.warnings = vec![arr::Error::Emulated.to_string()];
+                k.warnings.clear();
                 k.webhook_url = None;
                 k.webhook_error = None;
                 k.queue_issues.clear();
@@ -536,7 +534,9 @@ impl Discovery {
             && k.arr == *arr
             && k.sab_key == sab_key
         {
-            k.identified = status.is_ok();
+            // An outage is not evidence that the same endpoint changed identity.
+            k.identified = status.is_ok()
+                || (k.identified && status.as_ref().is_err_and(arr::Error::is_transient));
         }
         let version = status?;
         let mut clients = Vec::new();
@@ -1073,6 +1073,7 @@ mod tests {
             checked_at_ms: Some(1),
             checking: false,
             identified: true,
+            mapping: Vec::new(),
             version: None,
             error: None,
             clients: clients

@@ -320,7 +320,7 @@ pub async fn sab_clients(http: &reqwest::Client, arr: &Arr) -> Result<Vec<SabCli
             let implementation = client["implementation"]
                 .as_str()
                 .ok_or(Error::Unexpected("missing download client type"))?;
-            if !implementation.eq_ignore_ascii_case("sabnzbd") {
+            if client["enable"] == false || !implementation.eq_ignore_ascii_case("sabnzbd") {
                 continue;
             }
             let mut sab =

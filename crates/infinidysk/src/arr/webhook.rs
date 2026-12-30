@@ -288,7 +288,7 @@ impl Discovery {
                 .find(|a| a.id == instance)
                 .cloned();
             let Some(arr) = arr else { continue };
-            if !self.eligible(&arr) || !arr_library::converts(&arr) {
+            if !self.eligible(&arr) || arr.profile.link_only() {
                 continue;
             }
             match self.rebind(db, &arr, &media).await {
@@ -540,6 +540,11 @@ async fn release(
 ) -> Result<(), Failure> {
     if !discovery.eligible(arr) {
         return Err(Failure::Retry("Arr identity changed".into()));
+    }
+    if discovery.release_pending() {
+        // Other instances must still get their deliveries.
+        discovery.request_reconcile(arr.id);
+        return Ok(());
     }
     for item in db.forget_owners(arr.id, &which).await? {
         if discovery.remove_released(item).await? {

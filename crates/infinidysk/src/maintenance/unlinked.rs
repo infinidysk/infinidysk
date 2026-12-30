@@ -256,11 +256,12 @@ impl Maintenance {
                 .contains(&id)
                 || expected.iter().any(|c| {
                     c.pending
-                        || !settings.arr_instances.iter().any(|a| {
-                            a.id == c.instance
-                                && a.enabled
-                                && discovery.eligible(&crate::app::to_arr(a))
-                        })
+                        || match settings.arr_instances.iter().find(|a| a.id == c.instance) {
+                            Some(a) => !a.enabled || !discovery.eligible(&crate::app::to_arr(a)),
+                            // A removed UUID cannot report again. Retire it only
+                            // when both walks covered its last known path.
+                            None => crate::library::local(dirs, &c.path).is_none(),
+                        }
                 })
             {
                 continue;
