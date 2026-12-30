@@ -523,7 +523,7 @@ struct Bodies {
     misplaced: HashMap<String, HashSet<u64>>,
     /// NZB files to measure on every subsequent pass.
     remeasure: HashSet<usize>,
-    /// Exact first ranges to try once per file after a gap at the header.
+    /// Exact first ranges to try once per file after a gap or overlap at the header.
     header_lengths: HashMap<usize, u32>,
     /// A fresh random spot check must not hide a separate BODY failure.
     other_failure: bool,

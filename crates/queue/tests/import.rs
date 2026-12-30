@@ -3089,21 +3089,21 @@ async fn check_split(primary: Vec<Article>, backup: Vec<Article>, sizes: [usize;
 }
 
 #[tokio::test]
-async fn a_short_header_is_reclassified_using_the_copy_that_reaches_the_next_part() {
-    for matching_backup in [false, true] {
+async fn a_header_is_reclassified_using_the_copy_that_ends_at_the_next_part() {
+    for (len, matching_backup) in [(100, false), (100, true), (250, false), (250, true)] {
         let mut primary = split(&[200, 200]);
         let id = &primary[0].message_id;
-        let mut bytes = mkv(100, 1);
+        let mut bytes = mkv(len, 2);
         if matching_backup {
             // Keeping this header's classification would try to open a RAR.
             bytes[..7].copy_from_slice(b"Rar!\x1a\x07\x00");
         }
-        let short = placed(id, 1, 2, 400, 0, &bytes);
+        let wrong = placed(id, 1, 2, 400, 0, &bytes);
         let backup = if matching_backup {
             primary[0] = placed(id, 2, 2, 400, 0, &mkv(200, 1));
-            short
+            wrong
         } else {
-            std::mem::replace(&mut primary[0], short)
+            std::mem::replace(&mut primary[0], wrong)
         };
         check_split(primary, vec![backup], [200, 200]).await;
     }
@@ -3111,7 +3111,12 @@ async fn a_short_header_is_reclassified_using_the_copy_that_reaches_the_next_par
 
 #[tokio::test]
 async fn a_matching_number_cannot_shorten_overlap_or_extend_the_tail() {
-    for (head, offset, len) in [(100, 100, 100), (200, 100, 200), (200, 200, 250)] {
+    for (head, offset, len) in [
+        (100, 100, 100),
+        (100, 100, 250),
+        (200, 100, 200),
+        (200, 200, 250),
+    ] {
         let mut primary = split(&[head, 200]);
         let id = &primary[1].message_id;
         let backup = placed(id, 2, 2, head + 200, offset, &vec![2; len]);

@@ -302,7 +302,8 @@ pub(super) async fn layout(
     // Measure uneven splits in decoded order. A numbered backup can hide
     // a swap, so observe the original placements first on suspect listings.
     // ponytail: this can cost a full file. Probe yEnc headers alone if common.
-    let measure = async |known: &[(usize, Option<Placed>)], missing_tail: Option<u64>| {
+    let mut exact_tail = false;
+    let mut measure = async |known: &[(usize, Option<Placed>)], missing_tail: Option<u64>| {
         let ids = if missing_tail.is_some() {
             &ids[..tail]
         } else {
@@ -326,7 +327,7 @@ pub(super) async fn layout(
             && ordered(&bodies)
             && let Some(Some(next)) = bodies.get(1)
         {
-            if next.offset > part && next.offset <= infinidysk_nntp::MAX_DECODED_LEN as u64 {
+            if next.offset != part && next.offset <= infinidysk_nntp::MAX_DECODED_LEN as u64 {
                 // Only a new header read can change the first range. All
                 // classification must use the exact copy chosen on retry.
                 let len = u32::try_from(next.offset).expect("MAX_DECODED_LEN fits in u32");
@@ -337,14 +338,16 @@ pub(super) async fn layout(
             } else if missing_tail.is_none()
                 && let Some(last) = bodies[tail]
                 && let Some(len) = file_size.checked_sub(last.offset)
-                && len > last.len
-                && len <= infinidysk_nntp::MAX_DECODED_LEN as u64
+                && len != last.len
+                && (1..=infinidysk_nntp::MAX_DECODED_LEN as u64).contains(&len)
             {
                 // Uneven splits can have a tail wider than the first part.
                 let len = u32::try_from(len).expect("MAX_DECODED_LEN fits in u32");
                 let expect = Expect::exact(last.offset, len).with_number(listing.numbers[tail]);
                 if let Some(copy) = position(job, &ids[tail], Some(expect), scan).await? {
                     bodies[tail] = Some(copy);
+                    // Playback must not accept a longer copy at this offset.
+                    exact_tail = true;
                     placed = place(job, &name, listing, &bodies, fits, copies).await;
                 }
             }
@@ -381,7 +384,7 @@ pub(super) async fn layout(
                 known.push((tail, last_copy));
             }
         }
-        let fallback = async || measure(&known, last_copy.is_none().then_some(last)).await;
+        let mut fallback = async || measure(&known, last_copy.is_none().then_some(last)).await;
         if unordered || (verify && last_copy.is_none()) {
             let sizes = fallback().await?;
             prefix_verified = verify;
@@ -515,7 +518,8 @@ pub(super) async fn layout(
     }
     // After measurement require the decoded offsets. Otherwise a read
     // could fall back to a copy posted elsewhere.
-    let trusted = trusted || unordered || job.verify_article_offsets || prefix_verified;
+    let trusted =
+        trusted || unordered || job.verify_article_offsets || prefix_verified || exact_tail;
     Ok(volume(
         name,
         listing,
