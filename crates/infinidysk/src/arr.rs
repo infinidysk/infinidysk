@@ -3,7 +3,7 @@
 //! finished jobs (§10.2), get stuck imports cleared (§10.3) and tell us about theirs
 //! through webhooks (§10.4).
 
-mod holyarrs;
+pub(crate) mod holyarrs;
 mod queue;
 mod reconcile;
 mod webhook;

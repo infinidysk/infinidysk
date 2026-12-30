@@ -15,7 +15,7 @@ use crate::{
 
 /// A path must have exactly one mapping. Ignore an unmapped local-only
 /// library during adoption, but never use it to authorize cleanup.
-pub(super) fn mapped(dirs: &[LibraryDir], path: &str) -> Result<Option<PathBuf>, String> {
+pub(crate) fn mapped(dirs: &[LibraryDir], path: &str) -> Result<Option<PathBuf>, String> {
     let mut matches = dirs
         .iter()
         .filter(|dir| Path::new(path).starts_with(dir.arr_path()));
@@ -112,45 +112,47 @@ impl Discovery {
         Ok(files)
     }
 
-    /// Keep the releasing claim until an offline compatibility endpoint
-    /// can be identified. Reconciliation can then retry a missed deletion.
-    pub(super) fn release_pending(&self) -> bool {
-        self.lock().values().any(|k| {
-            matches!(k.arr.profile, Profile::Sonarr | Profile::Radarr)
-                && !k.identified
-                && k.error
-                    .as_deref()
-                    .is_none_or(infinidysk_arr::Error::is_transient)
+    /// Keep a claim for reconciliation while a peer's identity is unknown,
+    /// even when its credentials need fixing. A confirmed legacy `HolyArrs`
+    /// endpoint instead protects the item through category checks below.
+    pub(super) fn release_pending(&self, arrs: &[Arr]) -> bool {
+        let known = self.lock();
+        arrs.iter().any(|arr| {
+            matches!(arr.profile, Profile::Sonarr | Profile::Radarr)
+                && known.get(&arr.id).is_none_or(|k| {
+                    k.arr != *arr
+                        || (!k.identified
+                            && !matches!(k.error.as_deref(), Some(infinidysk_arr::Error::Emulated)))
+                })
         })
     }
 
     /// Between placement and the first scan, a shared category may be
     /// the only evidence that another Arr must not remove this item.
-    pub(super) async fn remove_released(&self, id: ItemId) -> Result<bool, infinidysk_db::Error> {
+    pub(super) async fn remove_released(
+        &self,
+        id: ItemId,
+        arrs: &[Arr],
+        sab: &crate::config::Sab,
+    ) -> Result<bool, infinidysk_db::Error> {
         let db = self.queue.db();
         let Some(item) = db.item(id).await? else {
             return Ok(false);
         };
-        let store = self.config.read().await;
-        let settings = store.settings();
         let folder = item
             .path
             .strip_prefix("/content/")
             .and_then(|p| p.split_once('/'))
             .map(|(f, _)| f);
-        for arr in app::arr_instances(&settings.arr_instances) {
-            if (arr.profile == Profile::HolyArrs || !self.eligible(&arr))
+        for arr in arrs {
+            if (arr.profile == Profile::HolyArrs || !self.eligible(arr))
                 && !self.lock().get(&arr.id).is_some_and(|k| {
-                    folder.is_some_and(|f| {
-                        k.owns_folder(&arr, &settings.sab, f) == CategoryMatch::Other
-                    })
+                    folder.is_some_and(|f| k.owns_folder(arr, sab, f) == CategoryMatch::Other)
                 })
             {
                 return Ok(false);
             }
         }
-        let removed = db.delete_unowned(id).await;
-        drop(store);
-        removed
+        db.delete_unowned(id).await
     }
 }

@@ -358,6 +358,7 @@ impl Discovery {
                 .await?;
             return Ok(adoption.complete(arr));
         }
+        let revision = self.config.read().await.revision();
         // Read before the library, so files imported meanwhile are not taken for gone.
         let mut owners = db.owners(arr.id).await.map_err(|e| e.to_string())?;
         let categories = self.verified_categories(arr.id);
@@ -384,6 +385,10 @@ impl Discovery {
             .await
             .map_err(|e| e.to_string())?;
         let (moves, kept) = follow(moves, &owners, &jobs, &importers);
+        // The same UUID can now be a HolyArrs entry. Publish only under
+        // the profile that supplied the inventory and import history.
+        let store = self.config.read().await;
+        self.check_scan(arr, revision, &store)?;
         let mut followed = 0;
         for &(i, id) in &moves {
             // A skipped write leaves the owner as stored: changed since it was read,
@@ -415,10 +420,16 @@ impl Discovery {
                 tracing::info!(arr = %arr.name, files = adopted, "recorded the owner of earlier imports");
             }
         }
-        if !files.is_empty() && !self.adopt_linked(arr, &files).await?.complete(arr) {
+        if !files.is_empty()
+            && !self
+                .adopt_linked(arr, &files, store.settings())
+                .await?
+                .complete(arr)
+        {
             // The unreadable pointer might lead to an item whose file moved.
             return Ok(false);
         }
+        drop(store);
         // A pending owner still reserves its file and item during adoption.
         // Only the conversion can settle it, even if the rescan lists no file.
         owners.retain(|o| !o.remap_pending);
@@ -506,6 +517,21 @@ impl Discovery {
         Ok(adopted)
     }
 
+    pub(super) fn check_scan(
+        &self,
+        arr: &Arr,
+        revision: Uuid,
+        store: &crate::config::ConfigStore,
+    ) -> Result<(), String> {
+        if store.revision() != revision
+            || !self.eligible(arr)
+            || !crate::app::arr_instances(&store.settings().arr_instances).contains(arr)
+        {
+            return Err("Arr settings or identity changed during the scan".into());
+        }
+        Ok(())
+    }
+
     /// A link proves which item is at a path, including after a rename or upgrade.
     /// For a webhook it must also belong to the reported job.
     pub(super) async fn adopt_pointers(
@@ -561,13 +587,9 @@ impl Discovery {
             .read_links(&settings, candidates, job.is_none(), revision.is_some())
             .await?;
         let store = self.config.read().await;
-        if let Some(expected) = revision
-            && (store.revision() != expected
-                || !self.eligible(arr)
-                || !crate::app::arr_instances(&store.settings().arr_instances).contains(arr))
-        {
-            self.request_reconcile(arr.id);
-            return Err("HolyArrs settings changed during the scan".into());
+        if let Some(expected) = revision {
+            self.check_scan(arr, expected, &store)
+                .inspect_err(|_| self.request_reconcile(arr.id))?;
         }
         if let Some(scan) = guard.upgrade() {
             scan.lock()
@@ -597,21 +619,21 @@ impl Discovery {
         let mut recorded = 0;
         for (i, id) in linked {
             let file = &files[i];
+            let unchanged = current
+                .get(&id)
+                .is_some_and(|o| o.file_id == file.id && o.path == file.path);
+            // A stale listing must not mask a second, valid link to this item.
+            if revision.is_some() && !unchanged && verified.get(&i) != Some(&id) {
+                unreadable += 1;
+                continue;
+            }
             if !seen.insert(id) {
                 continue;
             }
-            if current
-                .get(&id)
-                .is_some_and(|o| o.file_id == file.id && o.path == file.path)
-            {
+            if unchanged {
                 if sightings.contains(&id) {
                     db.confirm_link(id).await.map_err(|e| e.to_string())?;
                 }
-                continue;
-            }
-            if revision.is_some() && verified.get(&i) != Some(&id) {
-                unreadable += 1;
-                self.request_reconcile(arr.id);
                 continue;
             }
             let Some(item) = db.item(id).await.map_err(|e| e.to_string())? else {
@@ -739,8 +761,12 @@ impl Discovery {
     /// STRM it lists points at, such as files carried over from another install; reports
     /// the recorded and unreadable counts. An unreadable or empty library folder
     /// keeps the scan incomplete while the other folders can still contribute.
-    async fn adopt_linked(&self, arr: &Arr, files: &[LibraryFile]) -> Result<Adoption, String> {
-        let settings = self.config.read().await.settings().clone();
+    async fn adopt_linked(
+        &self,
+        arr: &Arr,
+        files: &[LibraryFile],
+        settings: &crate::config::Settings,
+    ) -> Result<Adoption, String> {
         if settings.imports.library_dirs.is_empty() {
             return Ok(Adoption::default());
         }
@@ -760,7 +786,7 @@ impl Discovery {
         if candidates.is_empty() {
             return Ok(Adoption::default());
         }
-        let (linked, unreadable) = self.read_links(&settings, candidates, true, false).await?;
+        let (linked, unreadable) = self.read_links(settings, candidates, true, false).await?;
         let mut adopted = 0;
         for (i, id) in linked {
             if owned_items.contains(&id) {
@@ -926,7 +952,9 @@ async fn forget(
 ) -> Result<usize, String> {
     let mut deleted = 0;
     for owner in gone {
-        if !discovery.eligible(arr) || discovery.release_pending() {
+        let store = discovery.config.read().await;
+        let arrs = crate::app::arr_instances(&store.settings().arr_instances);
+        if !arrs.contains(arr) || !discovery.eligible(arr) || discovery.release_pending(&arrs) {
             return Err("waiting for Arr identity verification".into());
         }
         if let Some(item) = db
@@ -934,13 +962,14 @@ async fn forget(
             .await
             .map_err(|e| e.to_string())?
             && discovery
-                .remove_released(item)
+                .remove_released(item, &arrs, &store.settings().sab)
                 .await
                 .map_err(|e| e.to_string())?
         {
             tracing::info!(arr = %arr.name, item = %item, "deleted a file its Arr no longer has");
             deleted += 1;
         }
+        drop(store);
     }
     Ok(deleted)
 }
@@ -1411,7 +1440,10 @@ mod tests {
             },
         ];
 
-        let adopted = discovery.adopt_linked(&arr, &files).await.unwrap();
+        let adopted = discovery
+            .adopt_linked(&arr, &files, discovery.config.read().await.settings())
+            .await
+            .unwrap();
         assert_eq!((adopted.recorded, adopted.unreadable), (3, 2));
         let owners = db.owners(arr.id).await.unwrap();
         assert_eq!(owners.len(), 3);

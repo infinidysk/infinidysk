@@ -131,10 +131,34 @@ impl Maintenance {
                 .map(|r| (r.id, r.first_seen_at))
                 .collect()
         };
+        // For a removed instance each walk must still reach the parent of
+        // its last claim. A mapping alone can hide a skipped directory link.
+        let keep = |walk: &super::pointers::Pointers, id, path: &str| {
+            if walk.keep(id, path) {
+                return true;
+            }
+            for claim in claims.get(&id).into_iter().flatten() {
+                if settings
+                    .arr_instances
+                    .iter()
+                    .any(|a| a.id == claim.instance)
+                {
+                    continue;
+                }
+                let Ok(Some(local)) = crate::arr::holyarrs::mapped(dirs, &claim.path) else {
+                    return true;
+                };
+                if local.parent().is_none_or(|p| !walk.populated.contains(p)) {
+                    return true;
+                }
+            }
+            false
+        };
         let mut unlinked: Vec<_> = files
             .into_iter()
-            .filter(|f| !pointers.keep(f.id, &f.path))
+            .filter(|f| !keep(&pointers, f.id, &f.path))
             .collect();
+        drop(pointers);
         let new = unlinked
             .iter()
             .filter(|f| !sightings.contains_key(&f.id))
@@ -185,8 +209,10 @@ impl Maintenance {
         if report.files.iter().any(due) {
             live.step("Reading library folders again", None);
             let again = self.read_library(&settings, true, cancel).await?;
-            unlinked.retain(|f| !again.keep(f.id, &f.path));
-            report.files.retain(|f| !again.keep(ItemId(f.id), &f.path));
+            unlinked.retain(|f| !keep(&again, f.id, &f.path));
+            report
+                .files
+                .retain(|f| !keep(&again, ItemId(f.id), &f.path));
             count(report);
             self.library_settled().await?;
         }
@@ -256,12 +282,13 @@ impl Maintenance {
                 .contains(&id)
                 || expected.iter().any(|c| {
                     c.pending
-                        || match settings.arr_instances.iter().find(|a| a.id == c.instance) {
-                            Some(a) => !a.enabled || !discovery.eligible(&crate::app::to_arr(a)),
-                            // A removed UUID cannot report again. Retire it only
-                            // when both walks covered its last known path.
-                            None => crate::library::local(dirs, &c.path).is_none(),
-                        }
+                        || settings
+                            .arr_instances
+                            .iter()
+                            .find(|a| a.id == c.instance)
+                            .is_some_and(|a| {
+                                !a.enabled || !discovery.eligible(&crate::app::to_arr(a))
+                            })
                 })
             {
                 continue;

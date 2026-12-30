@@ -37,7 +37,7 @@ async fn compatibility_sides_require_live_links_and_keep_hidden_files() {
             "movie" if !shows => json!([{"id":1},{"id":2}]),
             "episodefile" if shows => {
                 assert_eq!(uri.query(), Some("seriesId=1"));
-                json!([{"id":6,"path":"/data/stale.mkv"},file, file])
+                json!([{"id":6,"path":"/data/0.mkv"},file, file])
             }
             "moviefile" if !shows => {
                 assert_eq!(uri.query(), Some("movieId=1&movieId=2"));
@@ -124,9 +124,16 @@ async fn compatibility_sides_require_live_links_and_keep_hidden_files() {
         let scan = || discovery.reconcile(vec![arr.clone()]);
         symlink(format!("/mnt/test/{}", item.id.ids_path()), &path).unwrap();
         if arr.name == "sonarr" {
-            let stale = lib.join("stale.mkv");
-            symlink(format!("/mnt/test/{}", ItemId::new().ids_path()), &stale).unwrap();
+            let stale = lib.join("0.mkv");
+            symlink(format!("/mnt/test/{}", item.id.ids_path()), &stale).unwrap();
             assert_eq!(scan().await, [arr.id]);
+            assert!(
+                !discovery
+                    .reconcile_requests
+                    .lock()
+                    .unwrap()
+                    .contains(&arr.id)
+            );
             fs::remove_file(stale).unwrap();
         } else {
             assert!(scan().await.is_empty());

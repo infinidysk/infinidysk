@@ -313,6 +313,7 @@ impl Discovery {
         arr: &Arr,
         media: &[arr_library::Media],
     ) -> Result<usize, String> {
+        let revision = self.config.read().await.revision();
         let owners = db.owners(arr.id).await.map_err(|e| e.to_string())?;
         if owners.iter().all(|o| o.file_id.is_some()) {
             return Ok(0);
@@ -351,6 +352,8 @@ impl Discovery {
             );
         }
         let _writing = db.write_permit().await;
+        let store = self.config.read().await;
+        self.check_scan(arr, revision, &store)?;
         let mut followed = 0;
         for &(i, id) in &moves {
             if db
@@ -361,6 +364,7 @@ impl Discovery {
                 followed += 1;
             }
         }
+        drop(store);
         Ok(followed)
     }
 
@@ -538,19 +542,25 @@ async fn release(
     arr: &Arr,
     which: OwnedFile,
 ) -> Result<(), Failure> {
-    if !discovery.eligible(arr) {
+    let store = discovery.config.read().await;
+    let arrs = crate::app::arr_instances(&store.settings().arr_instances);
+    if !discovery.eligible(arr) || arrs.iter().any(|a| a.id == arr.id && a != arr) {
         return Err(Failure::Retry("Arr identity changed".into()));
     }
-    if discovery.release_pending() {
+    if discovery.release_pending(&arrs) {
         // Other instances must still get their deliveries.
         discovery.request_reconcile(arr.id);
         return Ok(());
     }
     for item in db.forget_owners(arr.id, &which).await? {
-        if discovery.remove_released(item).await? {
+        if discovery
+            .remove_released(item, &arrs, &store.settings().sab)
+            .await?
+        {
             tracing::info!(arr = %arr.name, item = %item, "deleted a file its Arr deleted");
         }
     }
+    drop(store);
     Ok(())
 }
 

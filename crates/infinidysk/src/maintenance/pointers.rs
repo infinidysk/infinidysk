@@ -72,6 +72,8 @@ impl Maintenance {
 /// What the library's symlinks and STRM files lead to.
 #[derive(Default)]
 pub struct Pointers {
+    /// Nonempty folders the walk actually entered, in their configured spelling.
+    pub(super) populated: HashSet<PathBuf>,
     /// Ids a pointer names; `true` when one pointer file named only this entry.
     ids: HashMap<ItemId, bool>,
     /// `/content` paths; a file under one is kept. `true` as for `ids`.
@@ -223,7 +225,6 @@ fn read_folders(
         .collect();
     let mut walk = Walk {
         required,
-        missing: required.iter().cloned().collect(),
         skip: mount_paths
             .iter()
             .filter_map(|(m, _)| fs::metadata(m).ok())
@@ -254,7 +255,10 @@ fn read_folders(
         // Walk the configured spelling, so relative links resolve as the sweep does.
         walk.dir(root)?;
     }
-    if let Some(root) = walk.missing.iter().next() {
+    if let Some(root) = required
+        .iter()
+        .find(|root| !walk.pointers.populated.contains(*root))
+    {
         return Err(Stop::Reason(format!(
             "HolyArrs library folder {} is empty or was skipped",
             root.display()
@@ -268,7 +272,6 @@ fn read_folders(
 
 struct Walk<'a> {
     required: &'a [PathBuf],
-    missing: HashSet<PathBuf>,
     /// `(device, inode)` of folders not to enter.
     skip: Vec<(u64, u64)>,
     pointers: Pointers,
@@ -286,9 +289,9 @@ impl Walk<'_> {
         let failed = |e: io::Error, path: &Path| {
             Stop::Reason(format!("could not read {}: {e}", path.display()))
         };
+        let before = self.seen;
         for entry in fs::read_dir(dir).map_err(|e| failed(e, dir))? {
             let path = entry.map_err(|e| failed(e, dir))?.path();
-            self.missing.remove(dir);
             let meta = fs::symlink_metadata(&path).map_err(|e| failed(e, &path))?;
             self.seen += 1;
             if self.seen.is_multiple_of(1000) {
@@ -343,6 +346,9 @@ impl Walk<'_> {
                 self.pointers
                     .add_strm(self.resolver.altmount_strm(&url), url.trim());
             }
+        }
+        if self.seen > before {
+            self.pointers.populated.insert(dir.to_owned());
         }
         Ok(())
     }
@@ -498,7 +504,6 @@ mod tests {
         fs::remove_dir(&nested).unwrap();
         symlink(library.join("show"), &nested).unwrap();
         assert!(!covered(&nested));
-        fs::remove_file(nested).unwrap();
         let read = |roots: &[PathBuf]| {
             read_folders(
                 roots,
@@ -513,6 +518,9 @@ mod tests {
         let Ok(found) = read(std::slice::from_ref(&library)) else {
             panic!("walk stopped")
         };
+        assert!(!found.populated.contains(&nested));
+        assert!(found.populated.contains(&library.join("show")));
+        fs::remove_file(nested).unwrap();
         assert!(found.keep(linked, "/content/a/x.mkv"));
         assert!(found.keep(streamed, "/content/b/x.mkv"));
         assert!(found.keep(ItemId(Uuid::nil()), "/content/tv/job/x.mkv"));
