@@ -111,12 +111,13 @@ fn parse_rss_bytes(status: &str) -> io::Result<u64> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing or invalid VmRSS"))
 }
 
+/// Routine, so `debug`: a trim runs every few minutes on an idle server, and support packs keep the recent ones.
 fn log_trim(released: bool, elapsed_ms: u64, before: io::Result<u64>, after: io::Result<u64>) {
     #[allow(clippy::cast_precision_loss)]
     // A process's RSS is below the exact integer limit of f64.
     let mb = |bytes: u64| bytes as f64 / 1_000_000.0;
     match (before, after) {
-        (Ok(before), Ok(after)) => tracing::info!(
+        (Ok(before), Ok(after)) => tracing::debug!(
             released,
             rss_drop_mb = mb(before.saturating_sub(after)),
             rss_before_mb = mb(before),
@@ -125,7 +126,7 @@ fn log_trim(released: bool, elapsed_ms: u64, before: io::Result<u64>, after: io:
             "idle memory trim"
         ),
         (Err(error), _) | (_, Err(error)) => {
-            tracing::info!(released, elapsed_ms, rss_error = %error, "idle memory trim");
+            tracing::debug!(released, elapsed_ms, rss_error = %error, "idle memory trim");
         }
     }
 }
@@ -209,7 +210,9 @@ mod tests {
                 Err(io::Error::other("unavailable")),
             );
         });
-        let entries = LOGS.snapshot(Level::Info, Some("trim-rss-test"));
+        // The Logs page shows `info` by default, where these rows would crowd out the rest.
+        assert!(LOGS.snapshot(Level::Info, Some("trim-rss-test")).is_empty());
+        let entries = LOGS.snapshot(Level::Debug, Some("trim-rss-test"));
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].message, "idle memory trim");
         assert_eq!(
