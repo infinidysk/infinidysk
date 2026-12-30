@@ -25,7 +25,9 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::arr::{Probe, Probes};
-use crate::config::{ConfigStore, ImportStrategy, Provider, Sab as SabSettings, Settings};
+use crate::config::{
+    ConfigStore, ImportStrategy, NzbUserAgent, Provider, Sab as SabSettings, Settings,
+};
 use crate::fetch::Fetcher;
 use crate::metrics::{Metrics, ProviderServerStats};
 
@@ -251,6 +253,7 @@ impl Params {
 
 struct Ctx {
     sab: SabSettings,
+    nzb_user_agent: NzbUserAgent,
     /// Where the current import strategy hands jobs off.
     completed_dir: String,
     /// `/completed-symlinks` in the mount, where jobs without a stored path were handed off.
@@ -265,6 +268,7 @@ impl Ctx {
         );
         Self {
             sab: settings.sab.clone(),
+            nzb_user_agent: settings.queue.nzb_user_agent,
             completed_dir: match settings.imports.strategy {
                 ImportStrategy::Symlinks => links_dir.clone(),
                 ImportStrategy::Strm => settings.imports.strm_dir.trim_end_matches('/').to_owned(),
@@ -485,7 +489,7 @@ async fn add_url(state: &Sab, ctx: &Ctx, p: &Params, unread_client: bool) -> Res
     let (priority, post_processing, category) = options(ctx, p)?;
     let given = p.get("nzbname").filter(|n| !n.trim().is_empty());
     let given = given.map(nzb_file_name).transpose().map_err(bad)?;
-    let fetched = state.fetcher.fetch(url).await;
+    let fetched = state.fetcher.fetch(url, ctx.nzb_user_agent).await;
     // An explicit `nzbname` wins; then the first name the response suggests that is
     // valid. An invalid suggestion is skipped, never an error. SABnzbd falls back to the
     // URL's file name; we name the job by time instead (see `fetch::names`).

@@ -366,6 +366,7 @@ impl From<Refusal> for Fail {
 /// A start request that passed [`admit`], with what the runner needs to recheck it.
 pub(crate) struct Admission {
     pub(crate) provider: config::Provider,
+    pub(crate) nzb_user_agent: config::NzbUserAgent,
     pub(crate) route: Route,
     /// The requested budget, held to the remaining quota when admitted. Never raised.
     pub(crate) budget_bytes: u64,
@@ -413,6 +414,7 @@ pub(crate) fn admit(
     };
     Ok(Admission {
         provider: provider.clone(),
+        nzb_user_agent: settings.queue.nzb_user_agent,
         route,
         budget_bytes,
         limit_mb_per_s: settings
@@ -835,6 +837,7 @@ mod tests {
         let usage = counters(&providers);
         let mut settings = settings(providers);
         settings.network.download_limit_mb_per_s = Some(40);
+        settings.queue.nzb_user_agent = config::NzbUserAgent::Infinidysk;
         let revision = Uuid::from_u128(77);
         let start = |json: String| {
             admit(
@@ -865,6 +868,7 @@ mod tests {
             .expect("consent and quota are present");
         assert_eq!(admitted.budget_bytes, GB);
         assert_eq!(admitted.limit_mb_per_s, Some(40));
+        assert_eq!(admitted.nzb_user_agent, config::NzbUserAgent::Infinidysk);
         assert_eq!(admitted.route, Route::Socks5);
         assert_eq!(admitted.provider.id, Uuid::from_u128(1));
         assert!(!admitted.provider.enabled, "a disabled entry can be tested");

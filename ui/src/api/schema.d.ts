@@ -1795,8 +1795,8 @@ export interface paths {
         get: operations["get_settings"];
         /**
          * Replaces settings. Older documents that omit `notification_destinations`,
-         *     `webdav.client_delete` or `queue.history_retention_days` keep the saved values. Send `[]` to clear
-         *     destinations or `null` for indefinite completed download history.
+         *     `webdav.client_delete`, `queue.history_retention_days` or `queue.nzb_user_agent` keep the
+         *     saved values. Send `[]` to clear destinations or `null` for indefinite completed download history.
          */
         put: operations["put_settings"];
         post?: never;
@@ -2240,6 +2240,7 @@ export interface components {
             import_check_percent: number;
             /** Format: int32 */
             nzb_retention_days: number;
+            nzb_user_agent: components["schemas"]["NzbUserAgent"];
             par2_repair: boolean;
             scopes: string;
             username_claim: string;
@@ -4326,6 +4327,11 @@ export interface components {
              */
             manifest_complete: boolean;
         };
+        /**
+         * @description Client identity for NZB downloads and provider speed tests.
+         * @enum {string}
+         */
+        NzbUserAgent: "sabnzbd" | "infinidysk";
         /** @description SSO through one OIDC provider; on while `issuer` is set. */
         Oidc: {
             /** @default  */
@@ -5154,6 +5160,8 @@ export interface components {
              * @default 30
              */
             nzb_retention_days: number;
+            /** @default sabnzbd */
+            nzb_user_agent: components["schemas"]["NzbUserAgent"];
             /**
              * @description Read whole files during import to verify each article's decoded offset.
              * @default false
@@ -6022,6 +6030,7 @@ export interface components {
              *       "extra_blocklist": [],
              *       "history_retention_days": 30,
              *       "nzb_retention_days": 30,
+             *       "nzb_user_agent": "sabnzbd",
              *       "verify_article_offsets": false
              *     }
              */

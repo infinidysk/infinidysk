@@ -1710,22 +1710,21 @@ async fn settings_patch_preserves_omissions_and_rejects_stale_writes() {
         json!({
             "providers": [provider(P1, Some("placeholder-provider"))],
             "webdav": {"client_delete": true},
-            "queue": {"history_retention_days": null}
+            "queue": {"history_retention_days": null, "nzb_user_agent": "infinidysk"}
         }),
     )
     .await;
     assert_eq!(code, ok, "{body}");
     let (revision, masked) = (body["revision"].clone(), body["settings"].clone());
     let mut settings = masked.clone();
-    // An older client knows neither the file manager switch nor the history period.
+    // An older client omits settings it doesn't know.
     settings["webdav"]
         .as_object_mut()
         .unwrap()
         .remove("client_delete");
-    settings["queue"]
-        .as_object_mut()
-        .unwrap()
-        .remove("history_retention_days");
+    let queue = settings["queue"].as_object_mut().unwrap();
+    queue.remove("history_retention_days");
+    queue.remove("nzb_user_agent");
     settings["providers"][0]["password"] = "pw-put".into();
     let (code, body) = send(
         addr,
@@ -1737,7 +1736,7 @@ async fn settings_patch_preserves_omissions_and_rejects_stale_writes() {
     assert_eq!(get().await["settings"], masked, "the mask hides the change");
     let (code, _) = patch(&revision, json!({"queue": {"concurrency": 5}})).await;
     assert_eq!(code, conflict);
-    // Omitting the whole queue keeps retention but resets ordinary fields to their defaults.
+    // Omitting the whole queue keeps retention and the user agent, but resets concurrency.
     let mut settings = get().await["settings"].clone();
     let sections = settings.as_object_mut().unwrap();
     sections.remove("queue");
@@ -1750,6 +1749,7 @@ async fn settings_patch_preserves_omissions_and_rejects_stale_writes() {
     assert_eq!(code, ok, "{body}");
     let body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["settings"]["queue"]["concurrency"], 2);
+    assert_eq!(body["settings"]["queue"]["nzb_user_agent"], "infinidysk");
     assert_eq!(
         body["settings"]["queue"]["history_retention_days"],
         Value::Null
