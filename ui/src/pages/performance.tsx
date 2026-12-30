@@ -1,15 +1,16 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import type { ReactNode } from "react";
+import { type ReactNode, useRef } from "react";
 import { RotateCcw } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { api, body, type Schemas } from "../api/client";
 import { bytes, fixed, mbps, pct, setting, typedNumber } from "../format";
 import type { MessageKey } from "../i18n";
-import { AdvancedSettings, Failure, Field, InfoTip, Loading, Locked, OptionCards, SettingsPanel, Toggle } from "../ui";
+import { AdvancedSettings, Failure, Field, InfoTip, Loading, Locked, NumberInput, OptionCards, SettingsPanel, Toggle } from "../ui";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { focusSectionTitle } from "@/components/ui/return-focus";
 import { Slider } from "@/components/ui/slider";
 
 type Perf = Schemas["Performance"];
@@ -34,25 +35,22 @@ const presetResets: Record<Schemas["Preset"], MessageKey> = {
   low_resources: "performance.reset_to.low_resources",
 };
 
-const keys: Key[] = [
+/** What a preset sets. Not the disk cache: every preset has the same one, and only its own switch may turn it off. */
+const presetKeys: Key[] = [
   "read_ahead_mb",
   "memory_cache_enabled",
   "memory_cache_mb",
-  "disk_cache_enabled",
-  "disk_cache_dir",
-  "disk_cache_gb",
-  "disk_cache_max_age_hours",
   "read_ahead_memory_mb",
   "fuse_max_readahead_kb",
   "fuse_max_background",
 ];
-const cleared = Object.fromEntries(keys.map((k) => [k, null])) as Omit<Perf, "preset">;
 
 /** Seconds of video `mb` holds at a typical 4K bitrate of 5 MB/s, as "200 s". */
 const seconds = (mb: number) => `${fixed(Math.max(1, Math.round(mb / 5)))} s`;
 
 export function PerformanceSettings({
   value,
+  saved,
   locked,
   invalid,
   onChange,
@@ -60,6 +58,7 @@ export function PerformanceSettings({
   onLimit,
 }: {
   value: Perf;
+  saved: Perf;
   locked: (path: string) => boolean;
   /** The save error about the setting at a dotted path. */
   invalid: (path: string) => string | undefined;
@@ -69,6 +68,7 @@ export function PerformanceSettings({
   onLimit: (value: number | null) => void;
 }) {
   const { t } = useTranslation();
+  const presets = useRef<HTMLDivElement>(null);
   const dir = value.disk_cache_dir;
   const view = useQuery({
     queryKey: ["performance", dir],
@@ -84,11 +84,15 @@ export function PerformanceSettings({
   // An override equal to the preset's value is stored as none, so the preset stays in charge of it.
   const set = <K extends Key>(k: K, v: Tuning[K]) => onChange({ ...value, [k]: v === base[k] ? null : v });
   const off = (k: Key) => locked(`performance.${k}`);
-  const custom = keys.some((k) => value[k] != null);
+  const custom = presetKeys.some((k) => value[k] != null);
+  // A value set by the environment stays: the server refuses a save that changes it.
+  const resettable = presetKeys.filter((k) => value[k] != null && !off(k));
+  const cleared = Object.fromEntries(resettable.map((k) => [k, null])) as Partial<Perf>;
   const free = view.data.free_bytes;
   const cache = view.data.cache;
   const memoryTime = seconds(get("memory_cache_mb"));
-  const days = fixed(get("disk_cache_max_age_hours") / 24, 1, true);
+  const hours = get("disk_cache_max_age_hours");
+  const days = fixed(hours / 24, 1, true);
   // The server's message about a setting, in English.
   const serverError = (path: string) => {
     const message = invalid(path);
@@ -103,20 +107,25 @@ export function PerformanceSettings({
   return (
     <>
       <SinceStart view={view.data} />
-      <div className="@container space-y-2">
+      <div ref={presets} className="@container space-y-2">
         <div className="flex min-h-7 flex-wrap items-center justify-between gap-2">
           <Label>
             {t("performance.preset.label")}
             <Locked locked={locked("performance.preset")} />
           </Label>
-          {custom && (
+          {resettable.length > 0 && (
             <Button
               type="button"
               variant="link"
               size="sm"
               className="px-0"
-              disabled={locked("performance")}
-              onClick={() => onChange({ ...value, ...cleared })}
+              onClick={() => {
+                onChange({ ...value, ...cleared });
+                // This button goes away with the overrides.
+                const card = presets.current?.querySelector<HTMLElement>('[role="radio"][aria-checked="true"]:enabled');
+                if (card) card.focus();
+                else focusSectionTitle();
+              }}
             >
               <RotateCcw />
               {t(presetResets[value.preset])}
@@ -203,7 +212,15 @@ export function PerformanceSettings({
           hint={t("performance.disk_cache.hint")}
           checked={get("disk_cache_enabled")}
           disabled={off("disk_cache_enabled")}
-          onChange={(v) => set("disk_cache_enabled", v)}
+          onChange={(v) =>
+            onChange({
+              ...value,
+              disk_cache_enabled: v === base.disk_cache_enabled ? null : v,
+              // Turning the cache off hides its numbers. An empty one would be saved as null, so it goes back.
+              ...(Number.isNaN(value.disk_cache_gb) && { disk_cache_gb: saved.disk_cache_gb }),
+              ...(Number.isNaN(value.disk_cache_max_age_hours) && { disk_cache_max_age_hours: saved.disk_cache_max_age_hours }),
+            })
+          }
         />
         {get("disk_cache_enabled") && (
           <>
@@ -251,15 +268,19 @@ export function PerformanceSettings({
               id="disk-cache-age"
               label={t("performance.disk_cache.age")}
               unit={t("performance.disk_cache.age_unit")}
-              value={get("disk_cache_max_age_hours")}
+              value={hours}
               min={1}
               max={8760}
               disabled={off("disk_cache_max_age_hours")}
-              hint={t("performance.disk_cache.age_hint", {
-                // The rounded value `days` shows, so 23 hours reads "1 day", not "1 days".
-                count: typedNumber(days),
-                days,
-              })}
+              hint={
+                Number.isNaN(hours)
+                  ? undefined
+                  : t("performance.disk_cache.age_hint", {
+                      // The rounded value `days` shows, so 23 hours reads "1 day", not "1 days".
+                      count: typedNumber(days),
+                      days,
+                    })
+              }
               error={serverError("performance.disk_cache_max_age_hours")}
               onChange={(v) => set("disk_cache_max_age_hours", v)}
             />
@@ -287,6 +308,7 @@ export function PerformanceSettings({
       </SettingsPanel>
 
       <AdvancedSettings
+        summary={t("performance.advanced.summary")}
         fields={{
           "read-ahead-memory": advanced("read_ahead_memory_mb"),
           "fuse-readahead": advanced("fuse_max_readahead_kb"),
@@ -302,7 +324,7 @@ export function PerformanceSettings({
             max={65536}
             unit="MB"
             disabled={off("read_ahead_memory_mb")}
-            hint={t("performance.advanced.read_ahead_memory_hint")}
+            hint={t("performance.advanced.read_ahead_memory_effect")}
             onChange={(v) => set("read_ahead_memory_mb", v)}
           />
           <PowerSlider
@@ -313,7 +335,7 @@ export function PerformanceSettings({
             max={65536}
             unit="KB"
             disabled={off("fuse_max_readahead_kb")}
-            hint={t("performance.advanced.fuse_readahead_hint")}
+            hint={t("performance.advanced.fuse_readahead_effect")}
             onChange={(v) => set("fuse_max_readahead_kb", v)}
           />
           <PowerSlider
@@ -323,7 +345,7 @@ export function PerformanceSettings({
             min={1}
             max={1024}
             disabled={off("fuse_max_background")}
-            hint={t("performance.advanced.fuse_background_hint")}
+            hint={t("performance.advanced.fuse_background_effect")}
             onChange={(v) => set("fuse_max_background", v)}
           />
         </SettingsPanel>
@@ -455,7 +477,7 @@ function NumberField({
   value: number;
   min: number;
   max: number;
-  hint: string;
+  hint?: string;
   error?: ReactNode;
   disabled: boolean;
   onChange: (value: number) => void;
@@ -474,16 +496,14 @@ function NumberField({
       error={error}
     >
       <div className="relative">
-        <Input
+        <NumberInput
           id={id}
-          type="number"
           className="pr-16 tabular-nums"
-          required
           min={min}
           max={max}
           disabled={disabled}
           value={value}
-          onChange={(e) => e.target.value !== "" && onChange(Math.trunc(e.target.valueAsNumber))}
+          onChange={onChange}
         />
         <span className="text-muted-foreground pointer-events-none absolute inset-y-0 right-8 flex items-center text-xs">{unit}</span>
       </div>

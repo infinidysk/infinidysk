@@ -1,9 +1,14 @@
 import * as React from "react"
 
+/** Focuses the open settings category's title: the place to go on from when the focused control goes away. */
+export const focusSectionTitle = (options?: FocusOptions) =>
+  document.querySelector<HTMLElement>('main [data-slot="section-title"]')?.focus(options)
+
 /**
  * Returns focus to the element that had it when a dialog or sheet opened. Radix only returns focus to a `Trigger`,
  * and most dialogs here open from state, so without this focus falls to `<body>` on close. When that element is gone,
- * focus goes to the dropdown trigger it came from (a menu item unmounts with its menu). A call site's own handler
+ * focus goes to the dropdown trigger it came from (a menu item unmounts with its menu), or else to the title of the
+ * settings category: a quick save removes the save bar before its confirmation has closed. A call site's own handler
  * runs first and wins when it calls `preventDefault()`.
  */
 export function useReturnFocus(
@@ -30,6 +35,8 @@ export function useReturnFocus(
           return
         }
       }
+      // Only when nothing has focus, so a page opened from the dialog keeps the field it focused.
+      if (document.activeElement === document.body) focusSectionTitle({ preventScroll: true })
     },
   }
 }

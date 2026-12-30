@@ -450,8 +450,18 @@ function focusSetting(id: string) {
   (control?.querySelector<HTMLElement>('[role="slider"]') ?? control)?.focus({ preventScroll: true });
 }
 
-export function AdvancedSettings({ fields, children }: { fields: AdvancedFieldMap; children: ReactNode }) {
+export function AdvancedSettings({
+  fields,
+  summary,
+  children,
+}: {
+  fields: AdvancedFieldMap;
+  /** Names what the closed group holds, so people find a setting without opening every group. */
+  summary: string;
+  children: ReactNode;
+}) {
   const { t } = useTranslation();
+  const summaryId = useId();
   const { hash, key } = useLocation();
   const target = Object.hasOwn(fields, hash.slice(1)) ? hash.slice(1) : undefined;
   const ids = Object.keys(fields);
@@ -464,15 +474,20 @@ export function AdvancedSettings({ fields, children }: { fields: AdvancedFieldMa
   useEffect(() => {
     if (overrides) setOpen(true);
   }, [overrides]);
+  // Focus waits for the render that opens the group: a field in a closed one cannot take it. A new object each time,
+  // so the same link works twice.
+  const [revealed, setRevealed] = useState<{ id: string }>();
   const reveal = (id?: string) => {
     if (!id) return;
     setOpen(true);
-    const frame = requestAnimationFrame(() => focusSetting(id));
-    return () => cancelAnimationFrame(frame);
+    setRevealed({ id });
   };
   // Clearing an error while typing must not refocus an earlier link.
   useEffect(() => reveal(target), [target, key]);
   useEffect(() => reveal(error), [error]);
+  useEffect(() => {
+    if (revealed) focusSetting(revealed.id);
+  }, [revealed]);
   return (
     <Collapsible
       className="group/advanced space-y-4"
@@ -484,16 +499,28 @@ export function AdvancedSettings({ fields, children }: { fields: AdvancedFieldMa
         setOpen(next);
       }}
     >
-      <CollapsibleTrigger className="text-muted-foreground hover:text-foreground relative flex flex-wrap items-center gap-1.5 rounded-sm text-xs font-medium tracking-wide uppercase after:absolute after:-inset-x-2 after:-inset-y-3">
-        <ChevronRight className="size-3.5 transition-transform group-data-[state=open]/advanced:rotate-90" />
-        <Glasses className="text-primary size-4" />
-        {t("common.advanced_settings")}
-        {changed.length > 0 && (
-          <Badge variant="secondary" className="tracking-normal normal-case">
-            {t("common.advanced_changed", { count: changed.length })}
-          </Badge>
+      <div className="space-y-1">
+        <h3>
+          <CollapsibleTrigger
+            aria-describedby={open ? undefined : summaryId}
+            className="text-muted-foreground hover:text-foreground relative flex flex-wrap items-center gap-1.5 rounded-sm text-xs font-medium tracking-wide uppercase after:absolute after:-inset-x-2 after:-inset-y-3"
+          >
+            <ChevronRight className="size-3.5 transition-transform group-data-[state=open]/advanced:rotate-90" />
+            <Glasses className="text-primary size-4" />
+            {t("common.advanced_settings")}
+            {changed.length > 0 && (
+              <Badge variant="secondary" className="tracking-normal normal-case">
+                {t("common.advanced_changed", { count: changed.length })}
+              </Badge>
+            )}
+          </CollapsibleTrigger>
+        </h3>
+        {!open && (
+          <p id={summaryId} className="text-muted-foreground pl-10.5 text-xs">
+            {summary}
+          </p>
         )}
-      </CollapsibleTrigger>
+      </div>
       <CollapsibleContent ref={content} forceMount className="space-y-4 data-[state=closed]:hidden">
         <AdvancedFields value={fields}>{children}</AdvancedFields>
       </CollapsibleContent>
@@ -1137,6 +1164,16 @@ export function NumberInput({
       {...props}
     />
   );
+}
+
+/**
+ * Points at the first empty or out-of-range number of a form. A button that sends a draft without submitting the form
+ * asks this first, because an empty number would reach the server as null.
+ */
+export function hasInvalidNumber(form: HTMLFormElement | null) {
+  const input = form?.querySelector<HTMLInputElement>('input[type="number"]:invalid');
+  input?.reportValidity();
+  return !!input;
 }
 
 /**

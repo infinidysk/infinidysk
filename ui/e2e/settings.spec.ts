@@ -471,7 +471,7 @@ test("completed history survives reload and a shorter reset needs confirmation",
   await advanced.click();
   await expect(days).toHaveValue("30");
   await never.check();
-  await expect(page.getByText(msg("settings.imports.history_unlimited"))).toBeVisible();
+  await expect(page.getByText(msgText("settings.imports.history_unlimited"))).toBeVisible();
   await save.click();
   await expect(save).toBeHidden();
   expect((await savedSettings(page)).queue.history_retention_days).toBeNull();
@@ -501,7 +501,97 @@ test("completed history survives reload and a shorter reset needs confirmation",
   await expect(confirm).toContainText(msg("settings.imports.shorten_message", { count: 90 }));
   await confirm.getByRole("button", { name: msg("settings.imports.shorten_confirm") }).click();
   await expect(save).toBeHidden();
+  // The save can end before the dialog has closed, and Save is gone by then.
+  await expect(page.getByRole("heading", { name: msg("settings.category.imports.title"), exact: true, level: 2 })).toBeFocused();
   expect((await savedSettings(page)).queue.history_retention_days).toBe(90);
+});
+
+test("a refused save opens Advanced settings and moves to the field", async ({ signedIn: page }) => {
+  const path = "queue.history_retention_days";
+  await page.route("/api/v1/settings", (route) =>
+    route.request().method() === "PATCH" ? route.fulfill({ status: 400, json: { error: "refused by the test", path } }) : route.fallback(),
+  );
+  await page.goto("/settings/imports");
+  const advanced = page.getByRole("button", { name: msg("common.advanced_settings") });
+  await expect(advanced).toHaveAccessibleDescription(msg("settings.imports.advanced"));
+  await page.getByRole("switch", { name: msg("settings.imports.clear_stuck"), exact: true }).click();
+  await page.getByRole("button", { name: msg("settings.save.save") }).click();
+  await expect(advanced).toHaveAttribute("aria-expanded", "true");
+  await expect(page.getByRole("spinbutton", { name: msg("settings.imports.history"), exact: true })).toBeFocused();
+});
+
+test("the save bar never covers the focused control", async ({ signedIn: page }) => {
+  await page.goto("/settings/imports");
+  await page.getByRole("button", { name: msg("common.advanced_settings") }).click();
+  const first = page.getByRole("switch", { name: msg("settings.imports.clear_stuck"), exact: true });
+  await first.click();
+  await page.evaluate(() => scrollTo(0, 0));
+  await first.focus();
+  const last = page.getByRole("spinbutton", { name: msg("settings.imports.retention"), exact: true });
+  const discard = page.getByRole("button", { name: msg("settings.save.discard") });
+  while (!(await last.evaluate((el) => el === document.activeElement))) {
+    await page.keyboard.press("Tab");
+    const focused = await page.evaluate(() => document.activeElement!.getBoundingClientRect().bottom);
+    expect(focused).toBeLessThanOrEqual((await discard.boundingBox())!.y);
+  }
+});
+
+test("a preset keeps the disk cache and values set by the environment", async ({ signedIn: page }) => {
+  // A spec cannot give the server a variable, so the answer says this value is locked.
+  await page.route("/api/v1/settings", async (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    const view = (await api(page).get("/api/v1/settings")).json<Schemas["SettingsView"]>();
+    view.settings.performance.read_ahead_mb = 100;
+    return route.fulfill({ json: { ...view, locked: ["performance.read_ahead_mb"] } });
+  });
+  await page.goto("/settings/performance");
+  const cache = page.getByRole("switch", { name: msg("performance.disk_cache.label"), exact: true });
+  const size = page.getByRole("spinbutton", { name: msg("performance.disk_cache.size"), exact: true });
+  const preset = page.getByRole("radio", { name: msg("performance.preset.max_playback") });
+  const reset = page.getByRole("button", { name: msg("performance.reset_to.max_playback") });
+  await cache.click();
+  await size.press("End");
+  for (let i = 0; i < 2; i++) await size.press("Backspace");
+  await expect(size).toHaveValue("");
+  await size.pressSequentially("50");
+  await preset.click();
+  await expect(cache).toBeChecked();
+  await expect(size).toHaveValue("50");
+  await expect(page.getByRole("slider", { name: msg("performance.read_ahead.label") })).toHaveAttribute("aria-valuetext", "100 MB");
+
+  // Only a value the user can change offers the reset.
+  await expect(reset).toBeHidden();
+  await page.getByRole("switch", { name: msg("performance.memory_cache.label"), exact: true }).click();
+  await reset.click();
+  await expect(preset).toBeFocused();
+  await expect(cache).toBeChecked();
+});
+
+test("a swipe on a slider scrolls the page and leaves the value", async ({ signedIn: page, hasTouch }) => {
+  test.skip(!hasTouch, "needs a touch screen");
+  await page.goto("/settings/performance");
+  const slider = page.getByRole("slider", { name: msg("performance.memory_cache.size") });
+  const before = await slider.getAttribute("aria-valuenow");
+  await slider.scrollIntoViewIfNeeded();
+  const devtools = await page.context().newCDPSession(page);
+  const swipe = async (dx: number, dy: number) => {
+    const box = (await slider.boundingBox())!;
+    // Right of the thumb, on the track, where a touch would move the value.
+    const [x, y] = [box.x + 60, box.y + box.height / 2];
+    await devtools.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+    for (let i = 1; i <= 10; i++) {
+      await devtools.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: x + dx * i, y: y + dy * i }] });
+    }
+    await devtools.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  };
+  const top = await page.evaluate(() => scrollY);
+  await swipe(1, 12);
+  await expect.poll(() => page.evaluate(() => scrollY)).toBeLessThan(top);
+  await expect(slider).toHaveAttribute("aria-valuenow", before!);
+  await expect(page.getByText(msg("settings.save.unsaved"))).toBeHidden();
+
+  await swipe(4, 0);
+  await expect(slider).not.toHaveAttribute("aria-valuenow", before!);
 });
 
 test("a PAR2 link opens Advanced settings without enabling repair", async ({ signedIn: page }) => {

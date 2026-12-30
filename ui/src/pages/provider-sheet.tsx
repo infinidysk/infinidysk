@@ -8,7 +8,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { AdvancedSettings, EditorSheet, Field, FieldGroup, Status, Toggle } from "../ui";
+import { AdvancedSettings, EditorSheet, Field, FieldGroup, hasInvalidNumber, NumberInput, Status, Toggle } from "../ui";
 
 type Provider = Schemas["Provider"];
 type Catalog = Schemas["Catalog"];
@@ -166,7 +166,14 @@ export function ProviderSheet({
                     components={{ server: <span lang="en" /> }}
                   />
                 </p>
-                <Button type="button" variant="outline" size="sm" className="mt-2" disabled={saving} onClick={() => draft && onSave(draft)}>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="mt-2"
+                  disabled={saving}
+                  onClick={(e) => draft && !hasInvalidNumber(e.currentTarget.form) && onSave(draft)}
+                >
                   {isNew ? t("providers.sheet.add_anyway") : t("providers.sheet.save_anyway")}
                 </Button>
               </AlertDescription>
@@ -265,16 +272,7 @@ export function ProviderSheet({
                   />
                 </Field>
                 <Field id="port" label={t("providers.sheet.port")} layout="horizontal">
-                  <Input
-                    id="port"
-                    type="number"
-                    className="w-28"
-                    min={1}
-                    max={65535}
-                    required
-                    value={draft.port}
-                    onChange={(e) => set({ port: Number(e.target.value) })}
-                  />
+                  <NumberInput id="port" className="w-28" min={1} max={65535} value={draft.port} onChange={(port) => set({ port })} />
                 </Field>
                 <Toggle id="tls" label={t("providers.sheet.tls")} disabled={frozen} checked={draft.tls} onChange={(tls) => set({ tls })} />
                 <Field
@@ -331,7 +329,8 @@ export function ProviderSheet({
                 variant="outline"
                 disabled={check.isPending || !draft.hostname || !revision}
                 aria-describedby={!draft.hostname ? "provider-test-needs" : undefined}
-                onClick={() => {
+                onClick={(e) => {
+                  if (hasInvalidNumber(e.currentTarget.form)) return;
                   setBlocked(null);
                   if (revision) check.mutate({ provider: draft, revision });
                 }}
@@ -362,15 +361,13 @@ export function ProviderSheet({
 
           <FieldGroup title={t("providers.sheet.group.connections")}>
             <Field id="connections" label={t("providers.sheet.connections")} layout="horizontal" hint={t("providers.sheet.connections_hint")}>
-              <Input
+              <NumberInput
                 id="connections"
-                type="number"
                 className="w-28"
                 min={1}
                 max={1000}
-                required
                 value={draft.max_connections}
-                onChange={(e) => set({ max_connections: Number(e.target.value) })}
+                onChange={(max_connections) => set({ max_connections })}
               />
             </Field>
             <Toggle id="enabled" label={t("common.enabled")} disabled={frozen} checked={draft.enabled} onChange={(enabled) => set({ enabled })} />
@@ -394,20 +391,21 @@ export function ProviderSheet({
             {draft.quota && (
               <>
                 <Field id="quota-gb" label={t("providers.sheet.quota_gb")} layout="horizontal">
-                  <Input
+                  <NumberInput
                     id="quota-gb"
-                    type="number"
                     className="w-28"
                     min={1}
-                    required
                     value={draft.quota.gb}
-                    onChange={(e) => draft.quota && set({ quota: { ...draft.quota, gb: Number(e.target.value) } })}
+                    onChange={(gb) => draft.quota && set({ quota: { ...draft.quota, gb } })}
                   />
                 </Field>
                 <Field id="quota-period" label={t("providers.sheet.quota_period")} layout="horizontal">
                   <Select
                     value={draft.quota.period}
-                    onValueChange={(period) => draft.quota && set({ quota: { ...draft.quota, period: period as Quota["period"] } })}
+                    // Another period hides the reset day, so an empty one goes back to the first.
+                    onValueChange={(period) =>
+                      draft.quota && set({ quota: { ...draft.quota, period: period as Quota["period"], reset_day: draft.quota.reset_day || 1 } })
+                    }
                   >
                     <SelectTrigger id="quota-period" className="w-36">
                       <SelectValue />
@@ -420,15 +418,13 @@ export function ProviderSheet({
                 </Field>
                 {draft.quota.period === "monthly" && (
                   <Field id="quota-day" label={t("providers.sheet.reset_day")} layout="horizontal">
-                    <Input
+                    <NumberInput
                       id="quota-day"
-                      type="number"
                       className="w-28"
                       min={1}
                       max={31}
-                      required
                       value={draft.quota.reset_day ?? 1}
-                      onChange={(e) => draft.quota && set({ quota: { ...draft.quota, reset_day: Number(e.target.value) } })}
+                      onChange={(reset_day) => draft.quota && set({ quota: { ...draft.quota, reset_day } })}
                     />
                   </Field>
                 )}
@@ -437,18 +433,17 @@ export function ProviderSheet({
           </FieldGroup>
 
           <AdvancedSettings
+            summary={t("providers.sheet.advanced")}
             fields={{ pipeline: { changed: draft.pipeline_depth !== PIPELINE_DEPTH, reset: () => set({ pipeline_depth: PIPELINE_DEPTH }) } }}
           >
-            <Field id="pipeline" label={t("providers.sheet.pipeline")} layout="horizontal" hint={t("providers.sheet.pipeline_per_connection")}>
-              <Input
+            <Field id="pipeline" label={t("providers.sheet.pipeline")} layout="horizontal" hint={t("providers.sheet.pipeline_effect")}>
+              <NumberInput
                 id="pipeline"
-                type="number"
                 className="w-28"
                 min={1}
                 max={16}
-                required
                 value={draft.pipeline_depth}
-                onChange={(e) => set({ pipeline_depth: Number(e.target.value) })}
+                onChange={(pipeline_depth) => set({ pipeline_depth })}
               />
             </Field>
           </AdvancedSettings>

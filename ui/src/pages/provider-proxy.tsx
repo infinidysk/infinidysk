@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { Failure, Field, Locked, SettingsPanel, Status, Toggle, useDiscardGuard } from "../ui";
+import { Failure, Field, hasInvalidNumber, Locked, NumberInput, SettingsPanel, Status, Toggle, useDiscardGuard } from "../ui";
 
 type Proxy = Schemas["ProviderProxy"];
 type View = Schemas["SettingsView"];
@@ -202,16 +202,14 @@ function ProxyDialog({
                 />
               </Field>
               <Field id="proxy-port" label={label(t("providers.proxy.port"), "port")} error={fieldError("port")}>
-                <Input
+                <NumberInput
                   id="proxy-port"
-                  type="number"
                   className="font-mono"
                   min={1}
                   max={65535}
-                  required
                   disabled={frozen("port")}
                   value={draft.port}
-                  onChange={(e) => set({ port: Number(e.target.value) })}
+                  onChange={(port) => set({ port })}
                 />
               </Field>
             </div>
@@ -273,7 +271,10 @@ function ProxyDialog({
                   variant="outline"
                   disabled={check.isPending || !draft.host.trim() || moved}
                   aria-describedby={blockedBy ? "proxy-test-blocked" : undefined}
-                  onClick={() => check.mutate({ proxy: draft, providerId: target?.id, revision: view.revision })}
+                  onClick={(e) => {
+                    if (hasInvalidNumber(e.currentTarget.form)) return;
+                    check.mutate({ proxy: draft, providerId: target?.id, revision: view.revision });
+                  }}
                 >
                   {check.isPending ? <Loader2 className="animate-spin" /> : <PlugZap />}
                   {t("providers.proxy.test")}
