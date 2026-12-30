@@ -459,7 +459,7 @@ export const rows: Record<RowKey, Row | Slug | RowKey | null> = {
     id: "queue-management",
     label: "settings.imports.clear_stuck",
     panel: "settings.imports.arr_queue",
-    match: ["settings.imports.clear_stuck_hint", "settings.imports.clear_stuck_tip"],
+    match: ["settings.imports.clear_stuck_effect", "settings.imports.clear_stuck_tip"],
   },
   "health.import_check_percent": {
     category: "imports",
@@ -1022,7 +1022,10 @@ export function entries(view: View, languages: [shown: ReadMessage, english: Rea
       labels: [fold(e.title)],
       words: [fold(e.name)],
       rest: [fold(e.description), ...read([categoryTitles.experiments])],
-      sentences: sentencesOf(e.description).map((text) => ({ text, folded: fold(text), lang: "en" })),
+      sentences: [
+        ...sentencesOf(e.description).map((text): Sentence => ({ text, folded: fold(text), lang: "en" })),
+        ...sentences([categoryTitles.experiments]),
+      ],
     }),
   );
   const experiment = experiments.find((e) => e.id === experimentId(BUCKET_EXPERIMENT));
@@ -1053,7 +1056,8 @@ export function entries(view: View, languages: [shown: ReadMessage, english: Rea
     // Its control does not exist until the experiment runs, so the link goes to the switch of the experiment.
     const { id, label, labels } = experiment;
     const rest = [...entry.rest, ...read([categoryTitles.experiments]), ...labels];
-    return [{ ...entry, category: "experiments", id, place: [...experiment.place, label], rest }];
+    const said = [...entry.sentences, ...sentences([categoryTitles.experiments])];
+    return [{ ...entry, category: "experiments", id, place: [...experiment.place, label], rest, sentences: said }];
   };
   const settings = all.flatMap(([key, row]) => (isRow(row) ? toEntry(key, row) : []));
 
@@ -1125,9 +1129,12 @@ export function search(all: Entry[], typed: string): Entry[] {
  * The sentence that says why `entry` was found, for the typed words that its label and place do not show. None when
  * they show all of them, or when only a search word or the path of the setting has the rest.
  */
-export function reason({ label, place, sentences }: Entry, typed: string): Sentence | undefined {
+export function reason({ label, labels, place, sentences }: Entry, typed: string): Sentence | undefined {
   const shown = [label, ...place].map(({ text }) => fold(text));
-  const lacking = [...new Set(wordsIn(typed))].filter((word) => !shown.some((text) => text.includes(word)));
+  const absent = [...new Set(wordsIn(typed))].filter((word) => !shown.some((text) => text.includes(word)));
+  // "provider port" on a translated page is about the port: the English label has the other word.
+  const others = absent.filter((word) => !labels.some((text) => text.includes(word)));
+  const lacking = others.length > 0 ? others : absent;
   let best: Sentence | undefined;
   let most = 0;
   for (const sentence of sentences) {

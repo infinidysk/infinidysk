@@ -1322,7 +1322,7 @@ export function Settings() {
                     id="queue-management"
                     label={label(t("settings.imports.clear_stuck"), "arr.queue_management")}
                     aside={<InfoTip label={t("settings.imports.clear_stuck_about")}>{t("settings.imports.clear_stuck_tip")}</InfoTip>}
-                    hint={t("settings.imports.clear_stuck_hint")}
+                    hint={t("settings.imports.clear_stuck_effect")}
                     disabled={locked("arr.queue_management")}
                     checked={draft.arr.queue_management}
                     onChange={(queue_management) => patch("arr", { queue_management })}

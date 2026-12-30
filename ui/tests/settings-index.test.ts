@@ -107,6 +107,10 @@ test("a result says why it was found, unless its label and place show it", () =>
   // An English word on a translated page.
   const english = index.reason(all({}, "de").find((entry) => entry.key === "webdav.password")!, "password");
   assert.deepEqual([english?.text, english?.lang], ["Password", "en"]);
+  const port = index.reason(all({}, "de").find((entry) => entry.key === "providers")!, "provider port");
+  assert.equal(port?.text, "Port");
+  assert.equal(why("experiment-par2-bucket", "experiments", "de")?.[1], "Experiments");
+  assert.equal(why("par2_bucket.endpoint", "experiments", "de")?.[1], "Experiments");
   // The page it belongs to, when the result leads to an experiment instead.
   assert.deepEqual(why("par2_bucket.endpoint", "health"), [undefined, "Health monitoring"]);
 });
