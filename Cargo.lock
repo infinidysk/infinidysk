@@ -1782,9 +1782,9 @@ dependencies = [
 
 [[package]]
 name = "infinidysk-fuse"
-version = "0.15.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b613528f734f4eb4c45f46777facf0c7a84912f768081a51135ac70e5ea7cab"
+checksum = "af4be19f8c177e2632a9c8886a49b9795c09a4733046c446d5163ca5fcc63ace"
 dependencies = [
  "async-notify",
  "bytes",
