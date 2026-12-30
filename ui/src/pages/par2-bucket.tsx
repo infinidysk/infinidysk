@@ -8,7 +8,7 @@ import { toast } from "sonner";
 import { api, body, HttpError, type Schemas } from "../api/client";
 import { bytes, millis } from "../format";
 import type { MessageKey } from "../i18n";
-import { par2Jobs, useBucketStatus } from "../par2";
+import { BucketExperimentHint, par2Jobs, useBucketStatus } from "../par2";
 import { type BucketGate, keyProblem, sameConnection } from "../par2-bucket";
 import { type BucketStatus, bound, bucketKey, detachShown, detachSpace } from "../repair-bucket";
 import { MASK, notAPassword, type Settings, usePatchSettings } from "../settings";
@@ -145,8 +145,8 @@ function KeyInput({
 }
 
 /**
- * Settings › Health › PAR2 bucket: the two storage choices, the connection and its test. The page's save sends them
- * with the rest of the category; `gate` tells it when a test must pass first.
+ * Settings › Health monitoring › PAR2 storage. The page saves both storage choices and the connection
+ * with the rest of the category. `gate` tells it when a connection test must pass first.
  */
 export function BucketSettings({
   view,
@@ -262,18 +262,16 @@ export function BucketSettings({
 
   return (
     <>
-      {!running && (
-        <Alert>
-          <Info />
-          <AlertDescription>
-            <p>
-              <Trans i18nKey="settings.par2_bucket.not_running" components={{ link: <Link className="underline" to="/settings/experiments" /> }} />
-            </p>
-          </AlertDescription>
-        </Alert>
-      )}
-      <SettingsPanel title={t("settings.par2_bucket.title")}>
+      <SettingsPanel title={t("settings.par2_bucket.storage_experimental")}>
         <div className="space-y-3">
+          {!running && (
+            <Alert>
+              <Info />
+              <AlertDescription>
+                <BucketExperimentHint />
+              </AlertDescription>
+            </Alert>
+          )}
           <Toggle
             id="bucket-enabled"
             label={label(t("settings.par2_bucket.store"), "enabled")}
@@ -339,7 +337,7 @@ export function BucketSettings({
                   <span className="mt-1 block">
                     <Trans
                       i18nKey="settings.par2_bucket.recovery_enable_par2"
-                      components={{ link: <Link className={inlineLink} to="#health-par2" /> }}
+                      components={{ settings_link: <Link className={inlineLink} to="#health-par2" /> }}
                     />
                   </span>
                 )

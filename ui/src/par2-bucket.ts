@@ -23,12 +23,12 @@ function destination(b: Bucket): string {
   return JSON.stringify([endpoint, b.bucket.trim(), b.region.trim(), folders && `${folders}/`, b.path_style]);
 }
 
-/** Whether Settings › Health shows the bucket: the experiment is on, or saved settings still use a bucket. */
-export function bucketShown(view: Pick<Schemas["SettingsView"], "experiments" | "env_experiments" | "settings">): boolean {
-  return (
-    view.experiments.some((e) => e.name === EXPERIMENT) &&
-    (view.settings.experiments.includes(EXPERIMENT) || view.env_experiments.includes(EXPERIMENT) || view.settings.par2_bucket.enabled)
-  );
+/** Saved repairs can still need the bucket when PAR2 repair is off. */
+export function bucketVisibility(view: Pick<Schemas["SettingsView"], "experiments" | "env_experiments" | "settings">) {
+  if (!view.experiments.some((e) => e.name === EXPERIMENT)) return "hidden";
+  return view.settings.experiments.includes(EXPERIMENT) || view.env_experiments.includes(EXPERIMENT) || view.settings.par2_bucket.enabled
+    ? "settings"
+    : "link";
 }
 
 /**

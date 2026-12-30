@@ -1898,7 +1898,7 @@
       "bucket_only_articles_other": "{{count, number}} repaired articles {{from_sources}}",
       "detail": {
         "detaching": "A detach is bringing repairs back to disk. Uploads stay paused until it ends.",
-        "experiment_off": "Reading this bucket needs its experiment in <link>Settings → Experiments</link> and a restart.",
+        "experiment_required": "Bucket access needs the S3-compatible storage experiment in <settings_link>Settings → Experiments</settings_link> and a restart.",
         "mismatch": "The saved settings point to another bucket than the one this server is bound to. Nothing is read or written until they point back.",
         "needs_write_test": "Reads work. Test the connection and save the bucket settings to resume uploads.",
         "off": "Bucket access is off in the settings. The saved references stay for when it is turned on again.",
@@ -2013,7 +2013,7 @@
       "without_set_one": "{{count, number}} posted files this file reads name no PAR2 set",
       "without_set_other": "{{count, number}} posted files this file reads name no PAR2 set"
     },
-    "enable_advanced": "Turn on PAR2 repair in <link>Settings → Health monitoring → Advanced settings</link> and restart first.",
+    "enable_advanced": "Turn on PAR2 repair in <settings_link>Settings → Health monitoring → Advanced settings</settings_link> and restart first.",
     "jobs": {
       "cancel": "Cancel job",
       "current": "Current job",
@@ -2903,6 +2903,7 @@
       "par2_library": "For automatic library repairs, also turn on Replace broken files automatically. You can start a check or repair in the Explorer either way.",
       "par2_limits": "Limits are 16 GB per release, 8 missing slices per PAR2 set, one hour per attempt and 4 GB of saved repairs.",
       "par2_saved": "Turning this off keeps saved repairs. Health monitoring still keeps unowned files that had a repair job for the current NZB.",
+      "par2_storage": "To store repairs in an S3-compatible bucket, start in <settings_link>Settings → Experiments</settings_link>.",
       "repair": "Repair",
       "routine": "Routine checks",
       "routine_hint": "Checks every file on a schedule that slows as it ages. Re-checks you start and problems found during playback are handled either way.",
@@ -3079,7 +3080,6 @@
         "rekeyed": "A new access key ID needs its secret access key entered again."
       },
       "keys_hint": "The key needs to read and write objects below the prefix. It needs no permission to list, delete or create buckets.",
-      "not_running": "Bucket access needs the <link>S3-compatible storage experiment</link> and a restart.",
       "off": {
         "bucket_only_one": "{{count, number}} repaired article is kept only in the bucket. infinidysk cannot read it while bucket storage is off. Nothing in the bucket is deleted.",
         "bucket_only_other": "{{count, number}} repaired articles are kept only in the bucket. infinidysk cannot read them while bucket storage is off. Nothing in the bucket is deleted.",
@@ -3108,7 +3108,7 @@
         "hint": "The test passed. Reconnect to use the saved settings again."
       },
       "recovery": "Save recovery data",
-      "recovery_enable_par2": "Saves nothing until you turn on <link>PAR2 repair</link> and restart.",
+      "recovery_enable_par2": "Saves nothing until you turn on <settings_link>PAR2 repair</settings_link> and restart.",
       "recovery_hint": "Keeps PAR2 recovery data that a repair already read, for damage found after the volumes expire. Downloads nothing extra from Usenet.",
       "recovery_needs_store": "Turn on Store repairs in my bucket first.",
       "region": "Region",
@@ -3137,6 +3137,7 @@
         "read_back": "Read back",
         "repeat_create": "Repeat create-only write"
       },
+      "storage_experimental": "PAR2 storage · Experimental",
       "store": "Store repairs in my bucket",
       "store_hint": "Copies verified repairs to your S3-compatible bucket, so they outlive the PAR2 volumes. Imports never wait for an upload.",
       "test": {
@@ -3150,8 +3151,7 @@
         "passed": "Connection works · {{time}}",
         "rejected": "The service refuses create-only writes. infinidysk reads each object before writing it, which is safe only while this prefix has one writer.",
         "stale": "Settings were saved since this test. Test again."
-      },
-      "title": "PAR2 bucket"
+      }
     },
     "preview_change": "Preview change",
     "restart": {
