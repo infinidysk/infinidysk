@@ -81,7 +81,7 @@ import {
   useDiscardGuard,
 } from "../ui";
 import { ArrInstances } from "./arr";
-import { bucketGate, bucketShown } from "../par2-bucket";
+import { bucketGate, bucketVisibility } from "../par2-bucket";
 import { BucketSettings, bucketOffMessage, tested, useBucketCheck, useBucketEstimate } from "./par2-bucket";
 import { Notifications } from "./notifications";
 import { PerformanceSettings } from "./performance";
@@ -834,7 +834,8 @@ export function Settings() {
   // Keep the typed period while "Never expire" temporarily replaces it in the draft.
   const previousHistoryDays = useRef<number | null>(null);
   const [bucketOff, setBucketOff] = useState(false);
-  const bucketEstimate = useBucketEstimate(slug === "health" && !!settings.data && bucketShown(settings.data));
+  const bucketView = slug === "health" && settings.data ? bucketVisibility(settings.data) : "hidden";
+  const bucketEstimate = useBucketEstimate(bucketView === "settings");
   const [preview, setPreview] = useState<PreviewRequest | null>(null);
   const [refused, setRefused] = useState<PreviewRequest | null>(null);
   // Remounts the category input, whose unfinished text is not in the draft.
@@ -1527,19 +1528,6 @@ export function Settings() {
                     onChange={(degraded_tolerance) => patch("health", { degraded_tolerance })}
                   />
                 </SettingsPanel>
-                {bucketShown(view) && (
-                  <BucketSettings
-                    view={view}
-                    draft={draft.par2_bucket}
-                    gate={bucket}
-                    check={bucketCheck}
-                    locked={locked}
-                    dirty={dirty}
-                    saveError={(path) => fieldError(path)}
-                    testRef={bucketTest}
-                    onChange={(value) => patch("par2_bucket", value)}
-                  />
-                )}
                 <AdvancedSettings
                   fields={{
                     "health-percent": advanced("health", "check_percent"),
@@ -1576,7 +1564,19 @@ export function Settings() {
                       <Toggle
                         id="health-par2"
                         label={label(t("settings.health.par2"), "health.par2_repair")}
-                        hint={t("settings.health.par2_cost")}
+                        hint={
+                          <>
+                            {t("settings.health.par2_cost")}
+                            {bucketView === "link" && (
+                              <span className="my-1 block">
+                                <Trans
+                                  i18nKey="settings.health.par2_storage"
+                                  components={{ settings_link: <Link className={inlineLink} to="/settings/experiments" /> }}
+                                />
+                              </span>
+                            )}
+                          </>
+                        }
                         disabled={locked("health.par2_repair")}
                         checked={draft.health.par2_repair}
                         onChange={(par2_repair) => patch("health", { par2_repair })}
@@ -1590,6 +1590,19 @@ export function Settings() {
                     </div>
                   </SettingsPanel>
                 </AdvancedSettings>
+                {bucketView === "settings" && (
+                  <BucketSettings
+                    view={view}
+                    draft={draft.par2_bucket}
+                    gate={bucket}
+                    check={bucketCheck}
+                    locked={locked}
+                    dirty={dirty}
+                    saveError={(path) => fieldError(path)}
+                    testRef={bucketTest}
+                    onChange={(value) => patch("par2_bucket", value)}
+                  />
+                )}
               </Section>
             )}
 

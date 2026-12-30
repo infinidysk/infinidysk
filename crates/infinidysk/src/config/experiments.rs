@@ -18,7 +18,7 @@ pub const EXPERIMENTS: [Experiment; 4] = [
     Experiment {
         name: "par2-bucket",
         title: "Keep PAR2 repairs in S3-compatible storage",
-        description: "Lets you connect your own S3-compatible bucket under Health → PAR2 and test it. Every bucket option stays off until you turn it on, and infinidysk never deletes objects in the bucket. Storage, requests and downloads may cost money with your provider.",
+        description: "After a restart, connect and test your S3-compatible bucket under Settings → Health monitoring → PAR2 storage. Every bucket option stays off until you turn it on, and infinidysk never deletes objects in the bucket. Storage, requests and downloads may cost money with your provider.",
     },
     Experiment {
         name: "win-floor",

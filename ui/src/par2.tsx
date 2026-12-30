@@ -469,6 +469,17 @@ const problems = {
 const cachedPendingUploads = (client: QueryClient) =>
   client.getQueryData<Schemas["Par2Jobs"]>(["par2-jobs"])?.bucket?.pending_uploads ?? 0;
 
+export function BucketExperimentHint() {
+  return (
+    <p>
+      <Trans
+        i18nKey="par2.bucket.detail.experiment_required"
+        components={{ settings_link: <Link className={inlineLink} to="/settings/experiments" /> }}
+      />
+    </p>
+  );
+}
+
 /** Read access and counters from one shared cache entry. This requests no objects. */
 export function useBucketStatus({ enabled = true }: { enabled?: boolean } = {}) {
   const client = useQueryClient();
@@ -542,14 +553,7 @@ function BucketAccess({ status }: { status: UseQueryResult<BucketStatus> }) {
               )}
             </p>
           )}
-          {a === "experiment_off" && (
-            <p>
-              <Trans
-                i18nKey="par2.bucket.detail.experiment_off"
-                components={{ link: <Link className="underline" to="/settings/experiments" /> }}
-              />
-            </p>
-          )}
+          {a === "experiment_off" && <BucketExperimentHint />}
           {data?.connection.state === "off" && data.connection.bound && <p>{t("par2.bucket.detail.off")}</p>}
           {detaching ? <p>{t("par2.bucket.detail.detaching")}</p> : detail && <p>{t(accessDetails[detail])}</p>}
         </div>
@@ -646,7 +650,7 @@ function BucketSummary({ bucket, status }: { bucket: Schemas["BucketStorage"]; s
 function EnableHint({ className }: { className: string }) {
   return (
     <p className={className}>
-      <Trans i18nKey="par2.enable_advanced" components={{ link: <Link className={inlineLink} to="/settings/health#health-par2" /> }} />
+      <Trans i18nKey="par2.enable_advanced" components={{ settings_link: <Link className={inlineLink} to="/settings/health#health-par2" /> }} />
     </p>
   );
 }

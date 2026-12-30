@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { api, expect, openNavigation, savedSettings, type Schemas, test } from "./fixtures";
-import { msg } from "./messages";
+import { msg, msgText } from "./messages";
 import { arrived, MAIN } from "./routes";
 
 // The WebDAV user name a fresh install has. The server sets it, so it is not in the catalog.
@@ -481,6 +481,35 @@ test("a PAR2 link opens Advanced settings without enabling repair", async ({ sig
   const repair = page.getByRole("switch", { name: msg("settings.health.par2"), exact: true });
   await expect(repair).toBeFocused();
   await expect(repair).not.toBeChecked();
+});
+
+test("the storage experiment reveals bucket settings even with PAR2 repair off", async ({ signedIn: page }) => {
+  await page.goto("/settings/health#health-par2");
+  const link = page.getByText(msgText("settings.health.par2_storage")).getByRole("link");
+  const store = page.getByRole("switch", { name: msg("settings.par2_bucket.store") });
+  await expect(link).toBeVisible();
+  await expect(store).toBeHidden();
+  await link.click();
+  // The server supplies the experiment title.
+  await page.getByRole("switch", { name: "Keep PAR2 repairs in S3-compatible storage" }).click();
+  await page.getByRole("button", { name: msg("settings.save.save") }).click();
+  await expect(page.getByRole("alertdialog", { name: msg("settings.restart.title") })).toBeVisible();
+
+  await page.goto("/settings/health");
+  const advanced = page.getByRole("button", { name: msg("common.advanced_settings") });
+  await expect(advanced).toHaveAttribute("aria-expanded", "false");
+  // Until restart, the experiment reminder is the first focusable item in PAR2 storage.
+  const reminder = page.getByText(msgText("par2.bucket.detail.experiment_required")).getByRole("link");
+  await expect(reminder).toBeVisible();
+  await advanced.press("Tab");
+  await expect(reminder).toBeFocused();
+  await expect(store).toBeEnabled();
+  await expect(store).not.toBeChecked();
+  await expect(page.getByLabel(msg("settings.par2_bucket.endpoint"), { exact: true })).toBeVisible();
+  await advanced.click();
+  await expect(page.getByRole("switch", { name: msg("settings.health.par2"), exact: true })).toBeVisible();
+  await expect(link).toBeHidden();
+  expect((await savedSettings(page)).health.par2_repair).toBe(false);
 });
 
 test("the keyboard removes a category, except when the environment sets them", async ({ signedIn: page }) => {

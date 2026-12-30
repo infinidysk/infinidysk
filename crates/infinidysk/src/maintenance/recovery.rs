@@ -78,7 +78,7 @@ pub(super) fn ready(settings: &Settings, session: Option<&Session>) -> Result<u6
         || !settings.par2_bucket.save_recovery
     {
         return Err(
-            "Under Health monitoring, enable PAR2 repair in Advanced settings and Save recovery data in PAR2 bucket. Restart to apply PAR2 repair.",
+            "Under Health monitoring, enable PAR2 repair in Advanced settings and Save recovery data in PAR2 storage. Restart to apply PAR2 repair.",
         );
     }
     let budget = u64::from(settings.maintenance.recovery_download_mb) * MB;
