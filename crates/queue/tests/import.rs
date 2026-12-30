@@ -3052,14 +3052,16 @@ async fn a_numbered_backup_header_keeps_its_posting_during_layout() {
     }
 }
 
-#[tokio::test]
-async fn a_matching_number_cannot_extend_the_tail_past_the_selected_file() {
-    let mut primary = split(&[200, 200]);
-    primary[1] = placed(&primary[1].message_id, 1, 2, 400, 200, &[1; 200]);
-    let xml = nzb(&[("media.mkv", &primary, 400, 200)]);
+/// Even a matching number cannot displace a copy that fits the decoded range.
+async fn check_split(primary: Vec<Article>, backup: Vec<Article>, sizes: [usize; 2]) {
+    let xml = nzb_segments([(
+        "media.mkv",
+        primary.iter().zip(sizes.map(|n| n + n / 50 + 1)),
+    )]);
     let first = LoopbackServer::start(primary).await.unwrap();
-    let second = LoopbackServer::start(split(&[200, 250])).await.unwrap();
-    let queue = queue_on(&[&first, &second]).await;
+    let second = LoopbackServer::start(backup).await.unwrap();
+    let servers = [&first, &second];
+    let queue = queue_on(&servers).await;
     let history = run(&queue, queue.db(), &xml).await;
     assert_eq!(
         history.status,
@@ -3070,7 +3072,52 @@ async fn a_matching_number_cannot_extend_the_tail_past_the_selected_file() {
     let Some(FileMeta::Nzb(file)) = meta(queue.db(), "/content/tv/job/job.mkv").await else {
         panic!("expected an imported file");
     };
-    assert_eq!(file.segments.size(), 400);
+    assert!(
+        file.segments
+            .items
+            .iter()
+            .map(|s| s.size as usize)
+            .eq(sizes)
+    );
+    let vfs = vfs_over(&servers, queue.db());
+    let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
+    let mut data = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut data)
+        .await
+        .unwrap();
+    assert_eq!(data, mkv(sizes.iter().sum(), 1));
+}
+
+#[tokio::test]
+async fn a_short_header_is_reclassified_using_the_copy_that_reaches_the_next_part() {
+    for matching_backup in [false, true] {
+        let mut primary = split(&[200, 200]);
+        let id = &primary[0].message_id;
+        let mut bytes = mkv(100, 1);
+        if matching_backup {
+            // Keeping this header's classification would try to open a RAR.
+            bytes[..7].copy_from_slice(b"Rar!\x1a\x07\x00");
+        }
+        let short = placed(id, 1, 2, 400, 0, &bytes);
+        let backup = if matching_backup {
+            primary[0] = placed(id, 2, 2, 400, 0, &mkv(200, 1));
+            short
+        } else {
+            std::mem::replace(&mut primary[0], short)
+        };
+        check_split(primary, vec![backup], [200, 200]).await;
+    }
+}
+
+#[tokio::test]
+async fn a_matching_number_cannot_shorten_overlap_or_extend_the_tail() {
+    for (head, offset, len) in [(100, 100, 100), (200, 100, 200), (200, 200, 250)] {
+        let mut primary = split(&[head, 200]);
+        let id = &primary[1].message_id;
+        let backup = placed(id, 2, 2, head + 200, offset, &vec![2; len]);
+        primary[1] = placed(id, 1, 2, head + 200, head, &[1; 200]);
+        check_split(primary, vec![backup], [head, 200]).await;
+    }
 }
 
 #[tokio::test]

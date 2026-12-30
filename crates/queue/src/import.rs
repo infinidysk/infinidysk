@@ -523,6 +523,8 @@ struct Bodies {
     misplaced: HashMap<String, HashSet<u64>>,
     /// NZB files to measure on every subsequent pass.
     remeasure: HashSet<usize>,
+    /// Exact first ranges to try once per file after a gap at the header.
+    header_lengths: HashMap<usize, u32>,
     /// A fresh random spot check must not hide a separate BODY failure.
     other_failure: bool,
     next_sweep: usize,
@@ -535,6 +537,7 @@ impl Default for Bodies {
             unavailable_tails: HashSet::new(),
             misplaced: HashMap::new(),
             remeasure: HashSet::new(),
+            header_lengths: HashMap::new(),
             other_failure: false,
             next_sweep: SWEEP_EVERY,
         }
@@ -544,7 +547,7 @@ impl Default for Bodies {
 impl Bodies {
     /// A shared ID can be correct at another offset in a different file.
     /// Only a newly implicated file warrants another pass.
-    fn replan(&mut self, nzb: &Nzb) -> bool {
+    fn replan(&mut self, nzb: &Nzb, new_header: bool) -> bool {
         let before = self.remeasure.len();
         for (i, file) in nzb.files.iter().enumerate() {
             let Some(first) = self.entries.get(&file.segments[0].id) else {
@@ -558,7 +561,7 @@ impl Bodies {
                 self.remeasure.insert(i);
             }
         }
-        if self.remeasure.len() == before {
+        if !new_header && self.remeasure.len() == before {
             return false;
         }
         self.misplaced.clear();
@@ -941,9 +944,11 @@ async fn plan(
         })
         .collect();
     let headers = Arc::new(Headers::default());
-    let results = join_all(listings.iter().map(|listing| {
+    let lengths = job.bodies().header_lengths.clone();
+    let results = join_all(listings.iter().enumerate().map(|(i, listing)| {
         let (job, listing, headers) = (Arc::clone(job), Arc::clone(listing), Arc::clone(&headers));
-        async move { articles::header(&job, &listing, &headers).await }
+        let length = lengths.get(&i).copied();
+        async move { articles::header(&job, &listing, &headers, length).await }
     }))
     .await;
     drop(headers);
@@ -1265,6 +1270,7 @@ async fn plan(
         let (name, first, proof) = (input.name.clone(), input.first.clone(), input.proof.clone());
         let gap = nzb.files[i].gap;
         let probes = layout::Probes {
+            file: i,
             pairs: if job.verify_article_offsets {
                 Vec::new()
             } else {
@@ -1318,6 +1324,9 @@ async fn plan(
     }))
     .await;
     let layouts_at = started.elapsed();
+    // A replacement header can change the format, PAR2 identity and archive set.
+    // Reclassify before dropping a sidecar or publishing any of the old layout.
+    let retry_header = job.bodies().header_lengths.len() > lengths.len();
     let mut volumes: BTreeMap<usize, Volume> = BTreeMap::new();
     let mut dropped_missing = None;
     for (&i, layout) in wanted.iter().zip(layouts) {
@@ -1338,7 +1347,9 @@ async fn plan(
             }
             // A sidecar may go missing; media files and archive volumes fail the release.
             Err(error @ Error::Missing(_))
-                if inputs[i].kind == Kind::Plain && media::kind(&inputs[i].name).is_none() =>
+                if !retry_header
+                    && inputs[i].kind == Kind::Plain
+                    && media::kind(&inputs[i].name).is_none() =>
             {
                 tracing::warn!(file = %inputs[i].name, reason = %error, "dropping file");
                 // Keep the cause for repair and for an inner NZB whose
@@ -1479,13 +1490,17 @@ pub async fn import(
     let job = &job(client, rules, password, progress, None, source, repair);
     // A read after layout can disprove the listed order even with unique
     // IDs and consecutive numbers. Rebuild any archive members cut from
-    // the old layout. Each NZB file can trigger at most one more pass.
+    // the old layout. Each file can trigger one measurement and one
+    // exact header retry, even when several files share a message ID.
     // ponytail: finding one reordered file per pass can make traffic quadratic.
     // Cache measured layouts across passes if such jobs become common.
+    let mut corrected = 0;
     loop {
         let result = attempt(job, nzb, release, category, rules, verifier, committed).await;
         let mut bodies = job.bodies();
-        if bodies.misplaced.is_empty() {
+        let new_header = bodies.header_lengths.len() > corrected;
+        corrected = bodies.header_lengths.len();
+        if !new_header && bodies.misplaced.is_empty() {
             return result;
         }
         if let Err(error) = &result
@@ -1493,7 +1508,7 @@ pub async fn import(
         {
             return result;
         }
-        if !bodies.replan(nzb) {
+        if !bodies.replan(nzb, new_header) {
             return result.and_then(|_| Err(misplaced(release)));
         }
     }

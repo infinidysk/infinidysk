@@ -111,14 +111,18 @@ pub(super) async fn header(
     job: &Job,
     listing: &Listing,
     headers: &Headers,
+    length: Option<u32>,
 ) -> Result<(Option<First>, bool), Error> {
     let id = &listing.ids[0];
-    let at_start = Some(Expect::at(0).with_number(listing.numbers[0]));
-    match request(job, id, at_start, false).await? {
+    let start = length.map_or_else(|| Expect::at(0), |len| Expect::exact(0, len));
+    let expect = start.with_number(listing.numbers[0]);
+    match request(job, id, Some(expect), false).await? {
         Reply::Found(body, searched) => Ok((
             Some(First::keep(job, listing, 0, body, searched, headers)),
             false,
         )),
+        // The next ID already supplied the boundary of this exact range.
+        Reply::Misplaced(_) | Reply::Missing(_) if length.is_some() => Ok((None, true)),
         Reply::Misplaced(_) => {
             // Inspection stops at the first ID. Recovering a later header
             // can require placing every article of a source file.

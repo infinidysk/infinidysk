@@ -30,6 +30,7 @@ impl Listing {
 }
 
 pub(super) struct Probes {
+    pub(super) file: usize,
     pub(super) pairs: Vec<[usize; 2]>,
     pub(super) disputed: Vec<usize>,
 }
@@ -315,11 +316,40 @@ pub(super) async fn layout(
                 listing.as_posted(i)
             }
         };
-        let bodies = positions(job, ids, &first, known, scan, prefer).await?;
+        let mut bodies = positions(job, ids, &first, known, scan, prefer).await?;
         // Infer only the unavailable tail. Prove every preceding byte.
         let fits =
             |c: Coverage| missing_tail.map_or_else(|| complete(c), |last| c.end == total - last);
-        let mut sizes = place(job, &name, listing, &bodies, fits, copies).await?;
+        let mut placed = place(job, &name, listing, &bodies, fits, copies).await;
+        if matches!(placed, Err(Error::Missing(_)))
+            && !job.inspected()
+            && ordered(&bodies)
+            && let Some(Some(next)) = bodies.get(1)
+        {
+            if next.offset > part && next.offset <= infinidysk_nntp::MAX_DECODED_LEN as u64 {
+                // Only a new header read can change the first range. All
+                // classification must use the exact copy chosen on retry.
+                let len = u32::try_from(next.offset).expect("MAX_DECODED_LEN fits in u32");
+                job.bodies()
+                    .header_lengths
+                    .entry(probes.file)
+                    .or_insert(len);
+            } else if missing_tail.is_none()
+                && let Some(last) = bodies[tail]
+                && let Some(len) = file_size.checked_sub(last.offset)
+                && len > last.len
+                && len <= infinidysk_nntp::MAX_DECODED_LEN as u64
+            {
+                // Uneven splits can have a tail wider than the first part.
+                let len = u32::try_from(len).expect("MAX_DECODED_LEN fits in u32");
+                let expect = Expect::exact(last.offset, len).with_number(listing.numbers[tail]);
+                if let Some(copy) = position(job, &ids[tail], Some(expect), scan).await? {
+                    bodies[tail] = Some(copy);
+                    placed = place(job, &name, listing, &bodies, fits, copies).await;
+                }
+            }
+        }
+        let mut sizes = placed?;
         if let Some(last) = missing_tail {
             sizes.push((Some(tail), last));
         }
@@ -1064,6 +1094,12 @@ enum Copies {
     Scan,
 }
 
+fn ordered(bodies: &[Option<Placed>]) -> bool {
+    bodies
+        .windows(2)
+        .all(|w| matches!(w, [Some(a), Some(b)] if a.offset < b.offset))
+}
+
 /// [`arrange`], refusing a file whose surplus copies differ from the ones it uses:
 /// the listing order does not say which posting is right.
 async fn place(
@@ -1108,11 +1144,7 @@ async fn arrange(
     let (length, repairs) = proved.unwrap_or((u64::MAX, &[]));
     // Only use neighboring offsets to resolve gaps or overlaps in a post
     // whose decoded order matches the listing and has no omitted repairs.
-    let ordered = probe_copies != Copies::Skip
-        && repairs.is_empty()
-        && bodies
-            .windows(2)
-            .all(|w| matches!(w, [Some(a), Some(b)] if a.offset < b.offset));
+    let ordered = probe_copies != Copies::Skip && repairs.is_empty() && ordered(bodies);
     // The unused entries by decoded offset.
     let mut unused: HashMap<u64, BTreeSet<usize>> = HashMap::new();
     for (i, body) in bodies.iter().enumerate() {
