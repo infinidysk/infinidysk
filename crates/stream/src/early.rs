@@ -38,7 +38,13 @@ pub(super) struct Early {
 #[derive(Default)]
 pub(super) struct Search {
     pub(super) expect: Option<Expect>,
-    pub(super) fallback: Option<Box<(Body, Option<Held>)>>,
+    pub(super) fallback: Option<Box<Backup>>,
+}
+
+pub(super) struct Backup {
+    pub(super) copy: (Body, Option<Held>),
+    // A demand reply can enter the cache before the reader polls it.
+    pub(super) published: bool,
 }
 
 struct Race {
@@ -407,7 +413,10 @@ impl SegmentReader {
                 if expect.is_some_and(|e| e.number.is_some()) {
                     let mut active = search.lock().unwrap_or_else(PoisonError::into_inner);
                     if active.expect == expect {
-                        active.fallback = Some(Box::new((body, Some(held))));
+                        active.fallback = Some(Box::new(Backup {
+                            copy: (body, Some(held)),
+                            published: false,
+                        }));
                         drop(active);
                         return Ok(None);
                     }
@@ -431,15 +440,13 @@ impl SegmentReader {
         if !fetch.checked && !fetch.waited {
             return None;
         }
-        let (expect, copy) = {
+        let (expect, backup) = {
             let mut search = fetch.search.lock().unwrap_or_else(PoisonError::into_inner);
             (search.expect, search.fallback.take()?)
         };
-        let (body, held) = *copy;
-        // A matching demand hedge publishes immediately. Read-ahead copies
-        // and conflicting replies wait for the reader to accept them.
-        if let Some(cache) = &self.cache
-            && (held.is_some() || expect.is_some_and(|e| e.conflicts(body.part)))
+        let (body, held) = backup.copy;
+        if !backup.published
+            && let Some(cache) = &self.cache
         {
             cache.hedge_winner(&self.layout.segments[index].message_id, &body, expect);
         }
@@ -502,16 +509,16 @@ impl SegmentReader {
                     (body, Some(held))
                 } else {
                     // A conflicting copy stays in reserve during failover.
-                    let Some(copy) = primary
+                    let Some(backup) = primary
                         .search
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .fallback
-                        .take_if(|copy| !expect.is_some_and(|e| e.conflicts(copy.0.part)))
+                        .take_if(|backup| !expect.is_some_and(|e| e.conflicts(backup.copy.0.part)))
                     else {
                         return;
                     };
-                    *copy
+                    backup.copy
                 };
                 if let Some(cache) = &self.cache {
                     cache.hedge_winner(&self.layout.segments[target].message_id, &body, expect);

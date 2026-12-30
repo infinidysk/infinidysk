@@ -1039,7 +1039,13 @@ impl SegmentReader {
                 None => {
                     if let FetchTask::Running(task) = fetch.task {
                         if fetch.partial.is_some_and(|p| p.received() >= size) {
-                            self.detach_for_crc(task, index, fetch.gap_epoch, fallback);
+                            self.detach_for_crc(
+                                task,
+                                index,
+                                fetch.gap_epoch,
+                                fallback,
+                                fetch.search,
+                            );
                         } else {
                             task.abort();
                         }
@@ -1062,6 +1068,7 @@ impl SegmentReader {
         index: usize,
         gap_epoch: u64,
         fallback: bool,
+        search: Arc<Mutex<early::Search>>,
     ) {
         if self.strict {
             return;
@@ -1074,6 +1081,13 @@ impl SegmentReader {
         };
         runtime.spawn(async move {
             if let Ok(Err(error)) = task.await {
+                // The hedge may have completed between cancellation and abort.
+                let fallback = fallback
+                    || search
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .fallback
+                        .is_some();
                 cancelled_failure(&layout.segments[index], &hole, &error, fallback);
             }
         });
@@ -2668,27 +2682,34 @@ async fn request(
                 .map_err(Arc::new)?;
             let wait = {
                 let mut active = search.lock().unwrap_or_else(PoisonError::into_inner);
-                if active.expect != expect {
-                    // The primary has already started its as-posted retry.
-                    false
-                } else if expect.is_some_and(|e| e.conflicts(body.part)) {
-                    body = active
-                        .fallback
-                        .get_or_insert_with(|| Box::new((body, None)))
-                        .0
-                        .clone();
-                    true
+                // A copy within the original bounds can win immediately after
+                // an as-posted retry starts. Keep it even if the retry has
+                // streamed bytes and must finish before we can use the backup.
+                let wait =
+                    active.expect == expect && expect.is_some_and(|e| e.conflicts(body.part));
+                if wait && let Some(backup) = &active.fallback {
+                    body = backup.copy.0.clone();
                 } else {
-                    // A seek can drop the hedge before the reader polls its
-                    // success. Keep the same bytes available to cancel or settle.
-                    active.fallback = Some(Box::new((body.clone(), None)));
-                    false
+                    active.fallback = Some(Box::new(early::Backup {
+                        copy: (body.clone(), None),
+                        published: !wait,
+                    }));
                 }
+                drop(active);
+                wait
             };
-            if wait {
+            let publish = if wait {
                 primary_failed.notified().await;
-            }
-            if let Some(cache) = cache {
+                let mut active = search.lock().unwrap_or_else(PoisonError::into_inner);
+                // Cancellation or settlement may already own publication.
+                active
+                    .fallback
+                    .as_mut()
+                    .is_some_and(|backup| !std::mem::replace(&mut backup.published, true))
+            } else {
+                true
+            };
+            if publish && let Some(cache) = cache {
                 cache.hedge_winner(id, &body, expect);
             }
             Ok((body.data, true, None))
