@@ -3233,6 +3233,13 @@
       "unsaved": "You have unsaved changes."
     },
     "search": {
+      "button": "Search settings",
+      "description": "Choosing a result opens the setting. It changes nothing.",
+      "none": "No settings match",
+      "results_one": "{{count, number}} result",
+      "results_other": "{{count, number}} results",
+      "results_label": "Settings found",
+      "shortcut_ctrl": "Ctrl K",
       "words": {
         "access": "login, authentication, security, users, Swagger",
         "arr": "Sonarr, Radarr, Lidarr, Chaptarr, Sportarr, Whisparr",

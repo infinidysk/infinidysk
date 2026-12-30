@@ -74,6 +74,11 @@ for (const scheme of SCHEMES) {
       await expect(page.getByRole("main").getByRole("alert")).toHaveCount(0);
       await check(route.path);
     }
+    // The last page is a settings page.
+    await page.getByRole("button", { name: msg("settings.search.button") }).click();
+    await expect(page.getByRole("option").first()).toBeVisible();
+    await check("the open settings search");
+    await page.keyboard.press("Escape");
     // On a narrow window the navigation, the version link and the account button are in the top bar's menu.
     await openAccountMenu(page);
     await expect(page.getByRole("menu")).toBeVisible();

@@ -38,7 +38,8 @@ import { BackupsPanel } from "../backups";
 import { MaintenancePanel } from "../maintenance";
 import { DatabasePanel } from "../database";
 import { categories, categoryDescriptions, categoryTitles, experimentId, groupLabels, type Slug } from "../settings-index";
-import { useSettingLink } from "../settings-link";
+import { dropRepeats, useSettingLink } from "../settings-link";
+import { SettingsSearch } from "../settings-search";
 import { Alert, AlertAction, AlertDescription } from "@/components/ui/alert";
 import {
   AlertDialog,
@@ -170,11 +171,12 @@ function Section({ category, children }: { category: Category; children: ReactNo
   );
 }
 
-function CategoryNav({ current }: { current: Category }) {
+function CategoryNav({ current, view }: { current: Category; view: Schemas["SettingsView"] }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   return (
-    <div>
+    <div className="space-y-3 md:space-y-5">
+      <SettingsSearch view={view} current={current.slug} />
       <Select value={current.slug} onValueChange={(slug) => void navigate(`/settings/${slug}`)}>
         <SelectTrigger aria-label={t("settings.nav.category")} className="w-full md:hidden">
           <SelectValue />
@@ -1010,7 +1012,7 @@ export function Settings() {
       {settings.isError && <Failure error={settings.error} />}
       <RestartBanner required={view.restart_required} />
       <div className="grid gap-6 md:grid-cols-[12rem_1fr] md:gap-10">
-        <CategoryNav current={category} />
+        <CategoryNav current={category} view={view} />
         <div className="min-w-0">
           {category.slug === "providers" && <Providers title={t(categoryTitles[category.slug])} description={t(categoryDescriptions[category.slug])} />}
           {category.slug === "arr" && <ArrInstances title={t(categoryTitles[category.slug])} description={t(categoryDescriptions[category.slug])} />}
@@ -2189,7 +2191,11 @@ export function Settings() {
       <DiscardDialog
         open={blocker.state === "blocked"}
         description={t(categoryDiscards[category.slug])}
-        onKeep={() => blocker.reset?.()}
+        onKeep={() => {
+          // The focus goes back to the search button, which a held Enter would press.
+          dropRepeats();
+          blocker.reset?.();
+        }}
         onDiscard={() => {
           discard();
           blocker.proceed?.();
