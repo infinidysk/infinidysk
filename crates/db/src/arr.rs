@@ -39,14 +39,26 @@ impl From<ClaimRow> for ArrClaim {
 
 macro_rules! claims {
     ($where:literal) => {
-        concat!("SELECT item_id, instance_id, path, FALSE, remap_pending, file_id, job_id FROM arr_owners ",$where,
-            " UNION ALL SELECT item_id, instance_id, path, TRUE, FALSE, NULL, NULL FROM arr_link_holds ",$where,
-            " ORDER BY 2,4,3")
-    }
+        concat!(
+            "WITH owned AS (SELECT * FROM arr_owners ", $where,
+            "), held AS (SELECT * FROM arr_link_holds ", $where,
+            ") SELECT item_id, instance_id, path, FALSE, remap_pending, file_id, job_id FROM owned",
+            " UNION ALL SELECT item_id, instance_id, path, TRUE, FALSE, NULL, NULL FROM held ORDER BY 2,4,3"
+        )
+    };
 }
-pub(crate) const ITEM_CLAIMS: &str = claims!("WHERE item_id = $1");
+const ITEM_CLAIMS: &str = claims!("WHERE item_id = $1");
 
 impl Db {
+    /// The parent lock excludes inserts. Lock existing claims too, since a
+    /// rename can update them without touching the parent row.
+    pub(crate) fn locked_claims(&self) -> &'static str {
+        match self.pool {
+            Pool::Postgres(_) => claims!("WHERE item_id = $1 FOR UPDATE"),
+            Pool::Sqlite(_) => ITEM_CLAIMS,
+        }
+    }
+
     pub async fn item_claims(&self, id: ItemId) -> Result<Vec<ArrClaim>, Error> {
         let rows: Vec<ClaimRow> =
             on!(self,pool => sqlx::query_as(ITEM_CLAIMS).bind(id.0).fetch_all(pool).await?);

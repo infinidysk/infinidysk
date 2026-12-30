@@ -237,7 +237,7 @@ impl Db {
                     let mut hold = defer();
                     if hold.is_none() {
                         if let Some((_, check, stale)) = request {
-                            let rows: Vec<crate::arr::ClaimRow> = sqlx::query_as(crate::arr::ITEM_CLAIMS).bind(id.0).fetch_all(&mut *tx).await?;
+                            let rows: Vec<crate::arr::ClaimRow> = sqlx::query_as(self.locked_claims()).bind(id.0).fetch_all(&mut *tx).await?;
                             if stale.iter().any(|c| c.hold || c.pending)
                                 || !rows.into_iter().map(crate::ArrClaim::from).eq(stale.iter().cloned()) {
                                 tx.rollback().await?;

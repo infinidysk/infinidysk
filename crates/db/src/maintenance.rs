@@ -303,7 +303,7 @@ impl Db {
                 .bind(before)
                 .fetch_optional(&mut *tx)
                 .await?;
-            let rows: Vec<crate::arr::ClaimRow> = sqlx::query_as(crate::arr::ITEM_CLAIMS)
+            let rows: Vec<crate::arr::ClaimRow> = sqlx::query_as(self.locked_claims())
                 .bind(id.0).fetch_all(&mut *tx).await?;
             let same = rows.into_iter().map(crate::ArrClaim::from).eq(expected.iter().cloned());
             let removed = if same && still.is_some() && seen.is_some() {
