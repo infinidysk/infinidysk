@@ -1222,7 +1222,7 @@ impl Health {
         // A recorded owner that cannot repair still owns it, so it is never unowned.
         let unrepairable = unrepairable
             .iter()
-            .find(|a| recorded.contains(&a.id))
+            .filter(|a| recorded.contains(&a.id))
             .map(|a| {
                 if a.profile.repairs()
                     && !matches!(
@@ -1239,7 +1239,8 @@ impl Health {
                     "{} owns it but cannot be asked for a replacement",
                     a.name
                 ))
-            });
+            })
+            .max_by_key(|owner| matches!(owner, Lookup::Failed { .. }));
         let dir_name = job_dir.rsplit('/').next().unwrap_or_default();
         // Instances whose webhook told us they own it go first.
         instances.sort_by_key(|a| !recorded.contains(&a.id));
