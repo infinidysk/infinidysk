@@ -26,6 +26,8 @@ export function useReturnFocus(
       const targets = saved.current
       saved.current = []
       if (event.defaultPrevented) return
+      // Something took the focus while the dialog closed: the field a refused save names, or a page it linked to.
+      if (document.activeElement && document.activeElement !== document.body) return event.preventDefault()
       for (const target of targets) {
         if (!target.isConnected) continue
         target.focus()
@@ -35,8 +37,7 @@ export function useReturnFocus(
           return
         }
       }
-      // Only when nothing has focus, so a page opened from the dialog keeps the field it focused.
-      if (document.activeElement === document.body) focusSectionTitle({ preventScroll: true })
+      focusSectionTitle({ preventScroll: true })
     },
   }
 }

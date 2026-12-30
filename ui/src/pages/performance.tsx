@@ -1,5 +1,5 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { type ReactNode, useRef } from "react";
+import { type ReactNode, useRef, useState } from "react";
 import { RotateCcw } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { api, body, type Schemas } from "../api/client";
@@ -76,10 +76,14 @@ export function PerformanceSettings({
     placeholderData: keepPreviousData,
     refetchInterval: 5000,
   });
-  // A failed refresh keeps the form: it may hold edits, and only a field on the page stops a save of an empty number.
-  if (!view.data) return view.isError ? <Failure error={view.error} /> : <Loading />;
+  // A new folder is a new query. When that or a refresh fails, the form keeps the last answer: it may hold edits, and
+  // only a field on the page stops a save of an empty number.
+  const [answer, setAnswer] = useState(view.data);
+  if (view.data && view.data !== answer) setAnswer(view.data);
+  const data = view.data ?? answer;
+  if (!data) return view.isError ? <Failure error={view.error} /> : <Loading />;
 
-  const base = view.data.presets.find((p) => p.preset === value.preset)?.tuning ?? view.data.effective;
+  const base = data.presets.find((p) => p.preset === value.preset)?.tuning ?? data.effective;
   const get = <K extends Key>(k: K) => (value[k] ?? base[k]) as Tuning[K];
   // An override equal to the preset's value is stored as none, so the preset stays in charge of it.
   const set = <K extends Key>(k: K, v: Tuning[K]) => onChange({ ...value, [k]: v === base[k] ? null : v });
@@ -88,8 +92,8 @@ export function PerformanceSettings({
   // A value set by the environment stays: the server refuses a save that changes it.
   const resettable = presetKeys.filter((k) => value[k] != null && !off(k));
   const cleared = Object.fromEntries(resettable.map((k) => [k, null])) as Partial<Perf>;
-  const free = view.data.free_bytes;
-  const cache = view.data.cache;
+  const free = view.data?.free_bytes;
+  const cache = data.cache;
   const memoryTime = seconds(get("memory_cache_mb"));
   const hours = get("disk_cache_max_age_hours");
   const days = fixed(hours / 24, 1, true);
@@ -107,7 +111,7 @@ export function PerformanceSettings({
   return (
     <>
       {view.isError && <Failure error={view.error} />}
-      <SinceStart view={view.data} />
+      <SinceStart view={data} />
       <div ref={presets} className="@container space-y-2">
         <div className="flex min-h-7 flex-wrap items-center justify-between gap-2">
           <Label>
@@ -138,7 +142,7 @@ export function PerformanceSettings({
           value={value.preset}
           disabled={locked("performance.preset")}
           onChange={(preset) => onChange({ ...value, ...cleared, preset })}
-          options={view.data.presets.map(({ preset, tuning }) => ({
+          options={data.presets.map(({ preset, tuning }) => ({
             value: preset,
             title: (
               <>
@@ -217,7 +221,8 @@ export function PerformanceSettings({
             onChange({
               ...value,
               disk_cache_enabled: v === base.disk_cache_enabled ? null : v,
-              // Turning the cache off hides its numbers, so one that cannot be saved goes back.
+              // Turning the cache off hides its fields, so a value that cannot be saved goes back.
+              ...(isInvalidField("disk-cache-dir") && { disk_cache_dir: saved.disk_cache_dir }),
               ...(isInvalidField("disk-cache-size") && { disk_cache_gb: saved.disk_cache_gb }),
               ...(isInvalidField("disk-cache-age") && { disk_cache_max_age_hours: saved.disk_cache_max_age_hours }),
             })

@@ -489,7 +489,7 @@ export function AdvancedSettings({
   useEffect(() => reveal(error), [error]);
   const trigger = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    if (revealed && !focusSetting(revealed.id)) trigger.current?.focus({ preventScroll: true });
+    if (revealed && !focusSetting(revealed.id)) trigger.current?.focus();
   }, [revealed]);
   return (
     <Collapsible

@@ -7,8 +7,9 @@ function Slider({ className, "aria-label": label, "aria-valuetext": valueText, o
   const thumbs = props.value ?? props.defaultValue ?? [0]
   const field = useField()
   // A finger or pen that lands on the slider may only want to scroll the page. The value it points at waits until it
-  // moves sideways or lifts, and is dropped when it moves up or down.
-  const touch = React.useRef<{ x: number; y: number; scrolls?: boolean; value?: number[] }>(null)
+  // moves sideways or lifts, and is dropped when it moves up or down. When the browser scrolls after a move that began
+  // sideways, it cancels the pointer and the value from before goes back.
+  const touch = React.useRef<{ x: number; y: number; state: "waits" | "drags" | "scrolls"; before?: number[]; value?: number[] }>(null)
   return (
     <SliderPrimitive.Root
       data-slot="slider"
@@ -19,18 +20,18 @@ function Slider({ className, "aria-label": label, "aria-valuetext": valueText, o
       // A style, because Radix sets `touch-action: none` as one.
       style={{ touchAction: "pan-y" }}
       onPointerDownCapture={(event) => {
-        touch.current = event.pointerType === "mouse" ? null : { x: event.clientX, y: event.clientY }
+        // Radix ignores the other buttons, so nothing would end what starts here.
+        const held = event.pointerType !== "mouse" && event.button === 0
+        touch.current = held ? { x: event.clientX, y: event.clientY, state: "waits", before: props.value } : null
       }}
       onPointerMoveCapture={(event) => {
-        const start = touch.current
-        if (!start) return
+        const held = touch.current
+        if (held?.state !== "waits") return
         // Radix handles this move next. It reports a value again only when that differs from the current one.
-        start.value = undefined
-        const sideways = Math.abs(event.clientX - start.x)
-        const along = Math.abs(event.clientY - start.y)
-        if (start.scrolls || Math.max(sideways, along) <= 8) return
-        if (sideways > along) touch.current = null
-        else start.scrolls = true
+        held.value = undefined
+        const sideways = Math.abs(event.clientX - held.x)
+        const along = Math.abs(event.clientY - held.y)
+        if (Math.max(sideways, along) > 8) held.state = sideways > along ? "drags" : "scrolls"
       }}
       onPointerUpCapture={() => {
         const value = touch.current?.value
@@ -38,11 +39,14 @@ function Slider({ className, "aria-label": label, "aria-valuetext": valueText, o
         if (value) onValueChange?.(value)
       }}
       onPointerCancelCapture={() => {
+        const held = touch.current
         touch.current = null
+        if (held?.state === "drags" && held.before) onValueChange?.(held.before)
       }}
       onValueChange={(value) => {
-        if (!touch.current) onValueChange?.(value)
-        else if (!touch.current.scrolls) touch.current.value = value
+        const held = touch.current
+        if (!held || held.state === "drags") onValueChange?.(value)
+        else if (held.state === "waits") held.value = value
       }}
       {...props}
     >

@@ -690,17 +690,20 @@ function LibraryDirs({ value, locked, onChange }: { value: LibraryDir[]; locked:
 const reserveSaveBar = (bar: HTMLDivElement | null) => {
   if (!bar) return;
   const page = document.documentElement;
-  // Its height changes with the message in it and with the width of the page.
-  const observer = new ResizeObserver(() => {
+  const reserve = () => {
     page.style.scrollPaddingBottom = `${bar.offsetHeight}px`;
     // The bar also appears over a field that is being edited.
     const focused = document.activeElement;
     if (!focused || bar.contains(focused) || !bar.closest("main")?.contains(focused)) return;
     if (focused.getBoundingClientRect().bottom > bar.getBoundingClientRect().top) focused.scrollIntoView({ block: "nearest" });
-  });
+  };
+  // Its height changes with the message in it and with the width of the page.
+  const observer = new ResizeObserver(reserve);
   observer.observe(bar);
+  addEventListener("resize", reserve);
   return () => {
     observer.disconnect();
+    removeEventListener("resize", reserve);
     page.style.scrollPaddingBottom = "";
   };
 };
