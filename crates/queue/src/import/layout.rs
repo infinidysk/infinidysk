@@ -205,8 +205,12 @@ pub(super) async fn repaired(
     repairs: &[Omitted],
 ) -> Result<(Volume, Vec<u8>), Error> {
     let proof = proof.ok_or_else(|| lacks(&name))?;
-    let (sizes, head) = verified(job, &name, listing, &proof, repairs, Vec::new(), None).await?;
-    Ok((volume(name, listing, sizes, true, Some(proof)), head))
+    let (sizes, head, conflicts) =
+        verified(job, &name, listing, &proof, repairs, Vec::new(), None).await?;
+    Ok((
+        volume(name, listing, sizes, true, Some(proof), &conflicts),
+        head,
+    ))
 }
 
 /// Decoded segment sizes. Posters split files into equal parts, so the first part's size
@@ -290,7 +294,7 @@ pub(super) async fn layout(
     // file and check every other entry, including the displaced one.
     if first.index != 0 {
         let sizes = fit_positions(job, &name, listing, &first, &[], file_size, complete).await?;
-        return Ok(volume(name, listing, sizes, true, proof));
+        return Ok(volume(name, listing, sizes, true, proof, &HashSet::new()));
     }
     let verify = job.verify_article_offsets && n > 2;
     let scan = verify || !probes.disputed.is_empty();
@@ -482,7 +486,14 @@ pub(super) async fn layout(
     // After measurement require the decoded offsets. Otherwise a read
     // could fall back to a copy posted elsewhere.
     let trusted = trusted || unordered || job.verify_article_offsets || prefix_verified;
-    Ok(volume(name, listing, sizes, trusted, proof))
+    Ok(volume(
+        name,
+        listing,
+        sizes,
+        trusted,
+        proof,
+        &HashSet::new(),
+    ))
 }
 
 /// Without a posted size a listing that lost its tail looks whole. If PAR2 describes sources
@@ -510,6 +521,7 @@ fn volume(
     sizes: Sizes,
     trusted: bool,
     proof: Option<Par2Proof>,
+    conflicts: &HashSet<usize>,
 ) -> Volume {
     let end = sizes.iter().map(|&(_, size)| size).sum();
     // Dropping a surplus repost can shift the numbering of the whole listing.
@@ -528,7 +540,9 @@ fn volume(
         .map(|(index, size)| Segment {
             id: index.map_or_else(String::new, |i| listing.ids[i].clone()),
             size: u32::try_from(size).unwrap_or(u32::MAX),
-            number: index.filter(|_| complete).and_then(|i| listing.numbers[i]),
+            number: index
+                .filter(|i| complete && !conflicts.contains(i))
+                .and_then(|i| listing.numbers[i]),
             fallbacks: Vec::new(),
         })
         .collect();
@@ -621,9 +635,17 @@ pub(super) async fn recovered(
     };
     let proof = proof(Some(*set), *size, file).ok_or_else(|| refuse(lacks(name)))?;
     read.push((Some(first), hidden));
-    let (sizes, head) = verified(job, name, &input.listing, &proof, omitted, read, header).await?;
+    let (sizes, head, conflicts) =
+        verified(job, name, &input.listing, &proof, omitted, read, header).await?;
     Ok((
-        volume(file.name.clone(), &input.listing, sizes, true, Some(proof)),
+        volume(
+            file.name.clone(),
+            &input.listing,
+            sizes,
+            true,
+            Some(proof),
+            &conflicts,
+        ),
         head,
     ))
 }
@@ -641,7 +663,7 @@ async fn verified(
     omitted: &[Omitted],
     read: Vec<(Option<Body>, Option<Error>)>,
     header: Option<Bytes>,
-) -> Result<(Sizes, Vec<u8>), Error> {
+) -> Result<(Sizes, Vec<u8>, HashSet<usize>), Error> {
     let mut unread = None;
     let result = prove(
         job,
@@ -673,7 +695,7 @@ async fn prove(
     mut read: Vec<(Option<Body>, Option<Error>)>,
     header: Option<Bytes>,
     unread: &mut Option<Error>,
-) -> Result<(Sizes, Vec<u8>), Error> {
+) -> Result<(Sizes, Vec<u8>, HashSet<usize>), Error> {
     let ids = &listing.ids;
     // An outage can pass, so it outranks a lost patch.
     let mut defer = |error: Option<Error>| {
@@ -716,6 +738,14 @@ async fn prove(
         at += data.len() as u64;
         head.extend_from_slice(&data[..data.len().min(HEAD - head.len())]);
         verifier.push(data, || false).map_err(|_| lacks(name))
+    };
+    // A numbered alternative may have a valid yEnc CRC but different bytes.
+    // Never steer playback away from a copy that passed the whole-file proof.
+    let mut conflicts = HashSet::new();
+    let mut record = |i: usize, body: &Body| {
+        if listing.as_posted(i).is_some_and(|e| e.conflicts(body.part)) {
+            conflicts.insert(i);
+        }
     };
     let mut checked = Vec::new();
     let begin = header.as_ref().map_or(0, |h| h.len() as u64);
@@ -790,8 +820,10 @@ async fn prove(
         }
         // A later ID may now supply the exact header we already verified.
         if body.offset == 0 && Some(&body.data) == header.as_ref() {
+            record(bodies.len(), &body);
             checked[0].0 = Some(bodies.len());
         } else if hashing && body.offset == end && end + len <= length {
+            record(bodies.len(), &body);
             verify(id, &body.data)?;
             checked.push((Some(bodies.len()), len));
             end += len;
@@ -820,14 +852,8 @@ async fn prove(
     }
     // Only a displaced suffix or an omission not yet bounded is read here.
     for (index, len) in &sizes[checked.len()..] {
-        let id = index.map_or("", |i| &ids[i]);
-        let data = if id.is_empty() {
-            let key = repairs
-                .iter()
-                .find(|k| k.range.start == end)
-                .ok_or_else(|| lacks(name))?;
-            patch(job, name, key).await?
-        } else {
+        let (id, data) = if let Some(i) = *index {
+            let id = &ids[i];
             let size = u32::try_from(*len).map_err(|_| lacks(name))?;
             let (body, hidden) = prove_body(job, id, Some(Expect::exact(end, size)), false).await?;
             defer(hidden);
@@ -835,7 +861,14 @@ async fn prove(
             if body.data.len() as u64 != *len {
                 return Err(lacks(name));
             }
-            body.data
+            record(i, &body);
+            (id.as_str(), body.data)
+        } else {
+            let key = repairs
+                .iter()
+                .find(|k| k.range.start == end)
+                .ok_or_else(|| lacks(name))?;
+            ("", patch(job, name, key).await?)
         };
         verify(id, &data)?;
         end += len;
@@ -844,7 +877,7 @@ async fn prove(
     if infinidysk_par2::hash_16k(&head) != proof.md5_16k {
         return Err(lacks(name));
     }
-    Ok((sizes, head))
+    Ok((sizes, head, conflicts))
 }
 
 pub(super) async fn patch(job: &Job, name: &str, key: &Omitted) -> Result<Bytes, Error> {

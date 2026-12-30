@@ -5952,20 +5952,30 @@ async fn a_repaired_listed_article_never_publishes_a_changed_neighbour() {
     }
     let missing = &listing[2].message_id;
     // Every other article of the file as a provider serves it, with one byte changed.
-    let serve = |change: Option<usize>| {
+    let serve = |change: Option<usize>, conflict: bool| {
         let mut now = bytes.clone();
         if let Some(at) = change {
             now[at] ^= 1;
         }
-        let articles = post("a", "clip.mkv", &now, 20_000).into_iter();
-        let left = articles.filter(|a| a.message_id != *missing);
+        let mut articles = post("a", "clip.mkv", &now, 20_000);
+        if conflict {
+            replace_wire(&mut articles[3], b"part=4 total=", b"part=5 total=");
+        }
+        let left = articles.into_iter().filter(|a| a.message_id != *missing);
         LoopbackServer::start(left.chain(index.clone()).chain(rows.clone()))
     };
     // The first article hides the file from PAR2. No sample reads the one after the gap.
-    for change in [None, Some(100), Some(60_143)] {
+    for (change, conflict) in [
+        (None, false),
+        (Some(100), false),
+        (Some(60_143), false),
+        (None, true),
+    ] {
         for (offsets, still_on) in [(false, true), (true, true), (false, false)] {
-            let case = format!("change {change:?}, offsets {offsets}, PAR2 {still_on}");
-            let server = serve(None).await.unwrap();
+            let case = format!(
+                "change {change:?}, conflict {conflict}, offsets {offsets}, PAR2 {still_on}"
+            );
+            let server = serve(None, false).await.unwrap();
             let root = tempfile::tempdir().unwrap();
             let url = format!("sqlite:{}", root.path().join("data.sqlite").display());
             let db = Db::connect(&url).await.unwrap();
@@ -6015,7 +6025,7 @@ async fn a_repaired_listed_article_never_publishes_a_changed_neighbour() {
                 .await
                 .unwrap();
 
-            let server = serve(change).await.unwrap();
+            let server = serve(change, conflict).await.unwrap();
             // Nothing is read again while the storage of the repair is out of reach.
             let pool = client(&server);
             pool.set_repairs(Box::new(|_| {
@@ -6029,7 +6039,16 @@ async fn a_repaired_listed_article_never_publishes_a_changed_neighbour() {
             assert_eq!(server.body_commands(), 0, "{case}");
             db.requeue_stuck(id, "due now").await.unwrap();
 
-            let pool = client(&server);
+            // Only the primary passes the file proof. The backup claims the NZB
+            // number and has a valid yEnc CRC for different bytes after the gap.
+            let backup = if conflict {
+                Some(serve(Some(60_143), false).await.unwrap())
+            } else {
+                None
+            };
+            let pool = backup
+                .as_ref()
+                .map_or_else(|| client(&server), |b| two_providers(&server, b));
             let patches = db.clone();
             pool.set_repairs(Box::new(move |key| {
                 let RepairKey::Article(id) = key else {
@@ -6061,6 +6080,9 @@ async fn a_repaired_listed_article_never_publishes_a_changed_neighbour() {
             } else {
                 assert_eq!(history.status, JobStatus::Completed, "{case}: {history:?}");
                 check_read(&db, pool, &bytes, 39_999).await;
+                if let Some(backup) = backup {
+                    assert!(!backup.body_counts().contains_key(&listing[3].message_id));
+                }
             }
             db.close().await;
         }
