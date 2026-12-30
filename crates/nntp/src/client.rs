@@ -1081,7 +1081,7 @@ impl Client {
     }
 
     /// Scan queue articles without filling the playback cache. The initial read
-    /// includes committed repairs. A subsequent placement probe (`expect` set)
+    /// includes committed repairs. A subsequent probe with a required offset
     /// asks providers alone, since the local copy's range is already known.
     pub async fn scan_body(
         &self,
@@ -1096,7 +1096,7 @@ impl Client {
             cache: CachePolicy::SkipBody,
             ..Tag::UNTRACKED
         };
-        if expect.is_some() {
+        if expect.is_some_and(|e| e.offset.is_some()) {
             self.provider_body_tagged(message_id, tag).await
         } else {
             self.body_tagged(message_id, tag).await

@@ -3004,6 +3004,76 @@ async fn a_metadata_read_can_disprove_a_uniform_layout() {
 }
 
 #[tokio::test]
+async fn a_numbered_backup_header_keeps_its_posting_during_layout() {
+    // The same IDs name a shorter posting with rotated part numbers on the
+    // primary. The uneven split also forces measurement of the interior.
+    for (sizes, verify) in [
+        (&[200, 200][..], false),
+        (&[100, 120, 130], false),
+        (&[100, 120, 130], true),
+    ] {
+        let backup = split(sizes);
+        let n = sizes.len();
+        let primary = backup.iter().enumerate().map(|(i, article)| {
+            placed(
+                &article.message_id,
+                (i + 1) % n + 1,
+                n,
+                100 * n,
+                100 * i,
+                &[0; 100],
+            )
+        });
+        let first = LoopbackServer::start(primary).await.unwrap();
+        let second = LoopbackServer::start(backup.clone()).await.unwrap();
+        let queue = queue_on(&[&first, &second]).await;
+        queue.update_rules(|rules| rules.verify_article_offsets = verify);
+        let xml = nzb(&[("media.mkv", &backup, sizes.iter().sum(), 100)]);
+        let history = run(&queue, queue.db(), &xml).await;
+        assert_eq!(
+            history.status,
+            JobStatus::Completed,
+            "{:?}",
+            history.fail_message
+        );
+        let Some(FileMeta::Nzb(file)) = meta(queue.db(), "/content/tv/job/job.mkv").await else {
+            panic!("expected an imported file");
+        };
+        assert!(
+            file.segments
+                .items
+                .iter()
+                .map(|s| s.size as usize)
+                .eq(sizes.iter().copied())
+        );
+        for server in [&first, &second] {
+            assert_eq!(server.body_counts()[&backup[0].message_id], 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_matching_number_cannot_extend_the_tail_past_the_selected_file() {
+    let mut primary = split(&[200, 200]);
+    primary[1] = placed(&primary[1].message_id, 1, 2, 400, 200, &[1; 200]);
+    let xml = nzb(&[("media.mkv", &primary, 400, 200)]);
+    let first = LoopbackServer::start(primary).await.unwrap();
+    let second = LoopbackServer::start(split(&[200, 250])).await.unwrap();
+    let queue = queue_on(&[&first, &second]).await;
+    let history = run(&queue, queue.db(), &xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    let Some(FileMeta::Nzb(file)) = meta(queue.db(), "/content/tv/job/job.mkv").await else {
+        panic!("expected an imported file");
+    };
+    assert_eq!(file.segments.size(), 400);
+}
+
+#[tokio::test]
 async fn stored_numbers_come_from_the_nzb_even_when_the_post_disagrees() {
     let (data, parts) = distinct_parts(1025, 2);
     let xml = String::from_utf8(nzb(&[("Clip.mkv", &parts, data.len(), 1000)])).unwrap();
