@@ -37,9 +37,9 @@ struct Hit {
 // A playback miss can hide a skipped provider. Keep the search result with
 // the error so a reader with its own cached fallback can tell the difference.
 type Landed = Result<Hit, (Arc<Error>, bool)>;
-// The leader may replace the disk copy before a joined reader gets to check it.
-// Keep its shared bytes only for the lifetime of this fetch.
-type Fetch = BoxFuture<'static, (Landed, Option<Entry>)>;
+// A reader can join after memory eviction or a disk replacement. Keep
+// the leader's candidates in lookup order for the lifetime of the fetch.
+type Fetch = BoxFuture<'static, (Landed, [Option<Entry>; 2])>;
 type Flight = Shared<Fetch>;
 
 /// Each reader keeps the first playable copy for its own expectation.
@@ -333,8 +333,12 @@ impl Cache {
                 .get(&article.id)
                 .and_then(|f| f.future.upgrade());
             if let Some(flight) = flight {
-                let (result, disk) = flight.await;
-                for entry in disk.into_iter().chain(result.map(|hit| hit.entry)) {
+                let (result, candidates) = flight.await;
+                for entry in candidates
+                    .into_iter()
+                    .flatten()
+                    .chain(result.map(|hit| hit.entry))
+                {
                     if fits(&entry) {
                         local = Some(entry);
                         break;
@@ -695,7 +699,7 @@ impl Cache {
             probe,
             progress.clone(),
         );
-        let (landed, disk) = flight.await;
+        let (landed, candidates) = flight.await;
         let result = if let Some(Joined {
             expect: theirs,
             follow,
@@ -703,19 +707,19 @@ impl Cache {
         }) = joined
         {
             drop(follow);
-            if theirs != expect
-                && let Some(entry) = disk
-            {
-                if entry.fits(expect) {
-                    let hit = Hit {
-                        entry,
-                        tier: Some(Tier::Shared),
-                        exhausted_part: None,
-                    };
-                    return self.serve(lookup.select(Ok(hit)), probe);
-                }
-                if entry.placed(expect) {
-                    lookup.retain(entry, Tier::Shared);
+            if theirs != expect {
+                for entry in candidates.into_iter().flatten() {
+                    if entry.fits(expect) {
+                        let hit = Hit {
+                            entry,
+                            tier: Some(Tier::Shared),
+                            exhausted_part: None,
+                        };
+                        return self.serve(lookup.select(Ok(hit)), probe);
+                    }
+                    if entry.placed(expect) {
+                        lookup.retain(entry, Tier::Shared);
+                    }
                 }
             }
             // Only an identical request can reuse the leader's exhaustive search.
@@ -883,11 +887,10 @@ impl Cache {
             probe.cloned(),
             priority.clone(),
         );
-        // The leader's eligible copy belongs to the flight even if RAM
-        // evicts it before another reader joins.
         let expect = lookup.expect;
         let flight = async move {
-            let mut bypassed = None;
+            let memory = lookup.fallback.as_ref().map(|(entry, _)| entry.clone());
+            let mut bypassed = [memory, None];
             if let Some(disk) = cache.disk()
                 && let Some((data, posted)) = disk.get(&landing.key, probe.as_ref()).await
             {
@@ -905,11 +908,11 @@ impl Cache {
                             tier: Some(Tier::Disk),
                             exhausted_part: None,
                         }),
-                        None,
+                        bypassed,
                     );
                 }
                 cache.bypass(&landing.key, &entry, expect, Tier::Disk);
-                bypassed = Some(entry.clone());
+                bypassed[1] = Some(entry.clone());
                 lookup.retain(entry, Tier::Disk);
             }
             // A cached fallback also requires validation before any new bytes escape.

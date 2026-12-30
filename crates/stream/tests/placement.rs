@@ -702,6 +702,20 @@ async fn readers_sharing_a_fetch_keep_their_own_part_numbers() {
     }
 }
 
+#[tokio::test]
+async fn a_joining_reader_keeps_the_leaders_evicted_memory_copy() {
+    let cache = Arc::new(Cache::new(true, 1 << 20));
+    let mut body = kept(2000, Bytes::from_static(&[3; SIZE]));
+    body.part = Some(3);
+    cache.insert(&id(0), &body);
+    let server = copy(4, 4).await;
+    let online = client(&[&server]);
+    let (leader, follower) = shared_reads(&server, &online, &cache, 4, 3, true).await;
+    assert_eq!(leader, [4; SIZE]);
+    assert_eq!(follower, [3; SIZE]);
+    assert_eq!(server.body_commands(), 1);
+}
+
 async fn disk_cache(dir: &std::path::Path) -> Arc<Cache> {
     let config = CacheConfig {
         memory_enabled: false,
