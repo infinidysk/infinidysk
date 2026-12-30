@@ -35,6 +35,11 @@ fn get(query: &str) -> Request<Body> {
 
 /// A SAB API over a fresh database whose queue worker never runs.
 async fn setup() -> (Router, Db) {
+    let (sab, db) = setup_sab().await;
+    (router(Arc::new(sab)), db)
+}
+
+async fn setup_sab() -> (Sab, Db) {
     let path = std::env::temp_dir().join(format!("infinidysk-sab-{}.sqlite", ItemId::new()));
     let db = Db::connect(&format!("sqlite:{}", path.display()))
         .await
@@ -67,7 +72,7 @@ async fn setup() -> (Router, Db) {
     }]);
     let queue = Arc::new(Queue::new(db.clone(), Arc::new(client)));
     let sab = Sab::new(queue, Arc::new(RwLock::new(config))).unwrap();
-    (router(Arc::new(sab)), db)
+    (sab, db)
 }
 
 #[tokio::test]
@@ -473,6 +478,41 @@ async fn addurl_follows_redirects_and_records_failures() {
             (JobStatus::Failed, Some(reason))
         );
     }
+}
+
+#[tokio::test]
+async fn addurl_uses_the_saved_user_agent_on_every_hop() {
+    use axum::middleware::{Next, from_fn};
+    use axum::response::Redirect;
+    use axum::routing::get as route;
+    use infinidysk::config::NzbUserAgent;
+
+    let (sab, db) = setup_sab().await;
+    let mut settings = sab.config.read().await.settings().clone();
+    let key = settings.sab.api_key.0.clone();
+    settings.queue.nzb_user_agent = NzbUserAgent::Infinidysk;
+    sab.config.write().await.save(settings).await.unwrap();
+    let app = router(Arc::new(sab));
+
+    let indexer = Router::new()
+        .route("/start", route(|| async { Redirect::to("/job.nzb") }))
+        .route("/job.nzb", route(|| async { NZB }))
+        .layer(from_fn(|req: Request<Body>, next: Next| async move {
+            let expected = format!("infinidysk/{}", infinidysk::update::running());
+            let values = req.headers().get_all(header::USER_AGENT);
+            if !values.iter().eq([expected.as_str()]) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            Ok(next.run(req).await)
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, indexer).await });
+
+    let query = format!("mode=addurl&name=http://{addr}/start&apikey={key}");
+    let (code, _) = send(&app, get(&query)).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(db.queue().await.unwrap().len(), 1);
 }
 
 #[tokio::test]

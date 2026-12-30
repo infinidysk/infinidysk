@@ -45,6 +45,7 @@ struct AdvancedDefaults {
     client_delete: bool,
     history_retention_days: u32,
     nzb_retention_days: u32,
+    nzb_user_agent: config::NzbUserAgent,
     verify_article_offsets: bool,
     import_check_percent: u8,
     check_percent: u8,
@@ -63,6 +64,7 @@ impl Default for AdvancedDefaults {
             client_delete: config::WebDav::default().client_delete,
             history_retention_days: config::Queue::HISTORY_DAYS,
             nzb_retention_days: queue.nzb_retention_days,
+            nzb_user_agent: queue.nzb_user_agent,
             verify_article_offsets: queue.verify_article_offsets,
             import_check_percent: health.import_check_percent,
             check_percent: health.check_percent,
@@ -99,8 +101,8 @@ pub(super) async fn get_settings(State(admin): State<Arc<Admin>>) -> Json<Settin
 }
 
 /// Replaces settings. Older documents that omit `notification_destinations`,
-/// `webdav.client_delete` or `queue.history_retention_days` keep the saved values. Send `[]` to clear
-/// destinations or `null` for indefinite completed download history.
+/// `webdav.client_delete`, `queue.history_retention_days` or `queue.nzb_user_agent` keep the
+/// saved values. Send `[]` to clear destinations or `null` for indefinite completed download history.
 #[utoipa::path(put, path = "/api/v1/settings", tag = "settings", request_body = Settings,
     responses(
         (status = 200, body = SettingsView),
@@ -121,9 +123,12 @@ pub(super) async fn put_settings(
     let keep_history = tree
         .get("queue")
         .is_none_or(|queue| queue.get("history_retention_days").is_none());
+    let keep_user_agent = tree
+        .get("queue")
+        .is_none_or(|queue| queue.get("nzb_user_agent").is_none());
     let mut settings = config::decode_settings(serde_json::Value::Object(tree))?;
     let mut expected = None;
-    if keep_destinations || keep_history || keep_client_delete {
+    if keep_destinations || keep_history || keep_user_agent || keep_client_delete {
         let store = admin.config.read().await;
         if keep_destinations {
             // Masked secrets are restored on save for entries that keep their IDs.
@@ -132,6 +137,9 @@ pub(super) async fn put_settings(
         }
         if keep_history {
             settings.queue.history_retention_days = store.settings().queue.history_retention_days;
+        }
+        if keep_user_agent {
+            settings.queue.nzb_user_agent = store.settings().queue.nzb_user_agent;
         }
         if keep_client_delete {
             settings.webdav.client_delete = store.settings().webdav.client_delete;

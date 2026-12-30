@@ -461,6 +461,29 @@ test("a cleared number blocks the save, and a typed 0 is saved", async ({ signed
   expect((await savedSettings(page)).queue.nzb_retention_days).toBe(0);
 });
 
+test("the NZB user agent can be saved and reset", async ({ signedIn: page }) => {
+  await page.goto("/settings/imports");
+  const advanced = page.getByRole("button", { name: msg("common.advanced_settings") });
+  const agent = page.getByRole("combobox", { name: msg("settings.imports.user_agent") });
+  const save = page.getByRole("button", { name: msg("settings.save.save") });
+  await advanced.click();
+  await expect(agent).toHaveAccessibleDescription(msg("settings.imports.user_agent_hint"));
+  expect((await savedSettings(page)).queue.nzb_user_agent).toBe("sabnzbd");
+  await agent.click();
+  // Product names stay the same in every language.
+  await page.getByRole("option", { name: "infinidysk", exact: true }).click();
+  await save.click();
+  await expect(save).toBeHidden();
+  expect((await savedSettings(page)).queue.nzb_user_agent).toBe("infinidysk");
+
+  await page.reload();
+  await expect(agent).toHaveText("infinidysk");
+  await page.getByRole("button", { name: msg("common.reset_default") }).click();
+  await save.click();
+  await expect(save).toBeHidden();
+  expect((await savedSettings(page)).queue.nzb_user_agent).toBe("sabnzbd");
+});
+
 test("completed history survives reload and a shorter reset needs confirmation", async ({ signedIn: page }) => {
   await page.goto("/settings/imports");
   const advanced = page.getByRole("button", { name: msg("common.advanced_settings") });

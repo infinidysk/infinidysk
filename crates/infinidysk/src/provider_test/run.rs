@@ -348,7 +348,9 @@ async fn provider(
     let corpus = tokio::select! {
         biased;
         () = stops.token.cancelled() => return Err(stops.problem()),
-        corpus = admin.tests.manifest() => corpus.map_err(|e| Problem::new(Reason::TestNzb, e))?,
+        corpus = admin.tests.manifest(admission.nzb_user_agent) => {
+            corpus.map_err(|e| Problem::new(Reason::TestNzb, e))?
+        }
     };
     let (workload_len, median_bytes) = (corpus.len(), corpus.median_bytes());
     let min_body = corpus

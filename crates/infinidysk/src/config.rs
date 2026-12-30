@@ -57,7 +57,7 @@ use self::par2_bucket::{
 pub use self::performance::{Performance, Preset, Tuning};
 use self::providers::first_day;
 pub use self::providers::{Provider, Quota, QuotaPeriod};
-pub use self::queue::Queue;
+pub use self::queue::{NzbUserAgent, Queue};
 pub use self::rclone_rc::RcloneRc;
 pub use self::sab::Sab;
 pub use self::update::UpdateSettings;

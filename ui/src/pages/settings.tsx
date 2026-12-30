@@ -1399,6 +1399,7 @@ export function Settings() {
                   fields={{
                     "health-import-percent": advanced("health", "import_check_percent"),
                     "queue-verify-article-offsets": advanced("queue", "verify_article_offsets"),
+                    "queue-nzb-user-agent": advanced("queue", "nzb_user_agent"),
                     "queue-history": advanced("queue", "history_retention_days"),
                     "queue-retention": advanced("queue", "nzb_retention_days"),
                   }}
@@ -1437,6 +1438,28 @@ export function Settings() {
                       checked={draft.queue.verify_article_offsets}
                       onChange={(verify_article_offsets) => patch("queue", { verify_article_offsets })}
                     />
+                    <Field
+                      id="queue-nzb-user-agent"
+                      layout="row"
+                      label={label(t("settings.imports.user_agent"), "queue.nzb_user_agent")}
+                      hint={t("settings.imports.user_agent_hint")}
+                    >
+                      <Select
+                        disabled={locked("queue.nzb_user_agent")}
+                        value={draft.queue.nzb_user_agent}
+                        onValueChange={(v) => patch("queue", { nzb_user_agent: v as Doc["queue"]["nzb_user_agent"] })}
+                      >
+                        <SelectTrigger id="queue-nzb-user-agent" className="w-full">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {/* Product names stay the same in every language. i18next-instrument-ignore-next-line */}
+                          <SelectItem value="sabnzbd">SABnzbd</SelectItem>
+                          {/* Product names stay the same in every language. i18next-instrument-ignore-next-line */}
+                          <SelectItem value="infinidysk">infinidysk</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </Field>
                     <Field
                       id="queue-history"
                       layout="row"

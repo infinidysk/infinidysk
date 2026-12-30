@@ -25,6 +25,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::admin::{Admin, ApiError, Fail};
+use crate::config::NzbUserAgent;
 use crate::metrics::unix_ms;
 
 mod budget;
@@ -381,7 +382,6 @@ impl Tests {
         let http = reqwest::Client::builder()
             // The S3 client turns on reqwest's HTTP/2; this one stays on HTTP/1.1.
             .http1_only()
-            .user_agent(crate::fetch::USER_AGENT)
             .timeout(Duration::from_secs(30))
             .https_only(true)
             .redirect(reqwest::redirect::Policy::limited(3))
@@ -396,7 +396,7 @@ impl Tests {
         })
     }
 
-    async fn manifest(&self) -> Result<Arc<Corpus>, String> {
+    async fn manifest(&self, agent: NzbUserAgent) -> Result<Arc<Corpus>, String> {
         #[cfg(test)]
         if let Some(corpus) = tests::SEEDED.get() {
             return Ok(Arc::clone(corpus));
@@ -406,9 +406,7 @@ impl Tests {
             return Ok(Arc::clone(ids));
         }
         let failed = |e: reqwest::Error| format!("could not download the test NZB: {e}");
-        let mut response = self
-            .http
-            .get(MANIFEST)
+        let mut response = crate::fetch::nzb_get(&self.http, MANIFEST, agent)
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)

@@ -7,18 +7,33 @@ use std::time::Duration;
 
 use infinidysk_queue::{names::has_password_marker, nzb::MAX_NZB, service::SubmissionName};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::header::{CONTENT_DISPOSITION, HeaderMap, HeaderValue, LOCATION};
+use reqwest::header::{CONTENT_DISPOSITION, HeaderMap, HeaderValue, LOCATION, USER_AGENT};
 use reqwest::{Client, Url, redirect};
+
+use crate::config::NzbUserAgent;
 
 /// Covers DNS, every redirect and the whole body.
 const TOTAL: Duration = Duration::from_mins(1);
 const MAX_REDIRECTS: usize = 10;
 /// Instance metadata on some clouds.
 const METADATA_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
-/// Many indexers only hand NZBs to clients that look like SABnzbd.
-pub(crate) const USER_AGENT: &str = "SABnzbd/5.2.0";
 /// The job name newznab indexers send.
 const DNZB_NAME: &str = "x-dnzb-name";
+
+pub(crate) fn nzb_get(
+    http: &Client,
+    url: impl reqwest::IntoUrl,
+    agent: NzbUserAgent,
+) -> reqwest::RequestBuilder {
+    let request = http.get(url);
+    match agent {
+        NzbUserAgent::Sabnzbd => request.header(USER_AGENT, "SABnzbd/5.2.0"),
+        NzbUserAgent::Infinidysk => request.header(
+            USER_AGENT,
+            format!("infinidysk/{}", crate::update::running()),
+        ),
+    }
+}
 
 pub struct Fetched {
     /// Job names the response suggests, best first; see [`names`].
@@ -37,7 +52,6 @@ impl Fetcher {
         let http = Client::builder()
             // The S3 client turns on reqwest's HTTP/2; this one stays on HTTP/1.1.
             .http1_only()
-            .user_agent(USER_AGENT)
             .redirect(redirect::Policy::none())
             .no_proxy()
             .dns_resolver(Guard)
@@ -47,21 +61,19 @@ impl Fetcher {
 
     /// Downloads `url`. The error is a reason fit for history: it never contains the URL,
     /// which may carry an indexer API key.
-    pub async fn fetch(&self, url: &str) -> Result<Fetched, String> {
-        tokio::time::timeout(TOTAL, self.follow(url))
+    pub async fn fetch(&self, url: &str, agent: NzbUserAgent) -> Result<Fetched, String> {
+        tokio::time::timeout(TOTAL, self.follow(url, agent))
             .await
             .unwrap_or_else(|_| Err("Fetching the NZB timed out after 60 seconds.".to_owned()))
     }
 
-    async fn follow(&self, requested: &str) -> Result<Fetched, String> {
+    async fn follow(&self, requested: &str, agent: NzbUserAgent) -> Result<Fetched, String> {
         let mut name_source = url_name_source(requested);
         let asked = Url::parse(requested).map_err(|_| "The URL is not valid.".to_owned())?;
         let mut url = asked.clone();
         for _ in 0..=MAX_REDIRECTS {
             allowed(&url)?;
-            let mut response = self
-                .http
-                .get(url.clone())
+            let mut response = nzb_get(&self.http, url.clone(), agent)
                 .send()
                 .await
                 .map_err(|e| reason(&e))?;
@@ -355,7 +367,10 @@ mod tests {
             ),
             ("/start", SubmissionName::Unverified),
         ] {
-            let fetched = fetcher.fetch(&format!("{base}{path}")).await.unwrap();
+            let fetched = fetcher
+                .fetch(&format!("{base}{path}"), NzbUserAgent::default())
+                .await
+                .unwrap();
             assert_eq!(fetched.names[0], "header");
             assert_eq!(fetched.name_source, source, "{path}");
         }

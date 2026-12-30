@@ -2954,6 +2954,8 @@
       "shorten_message_one": "The next daily cleanup will permanently remove completed entries older than one day. Downloads stay, but the Remove unlinked files job can later delete files without library links.",
       "shorten_message_other": "The next daily cleanup will permanently remove completed entries older than {{count, number}} days. Downloads stay, but the Remove unlinked files job can later delete files without library links.",
       "shorten_title": "Keep less download history?",
+      "user_agent": "NZB user agent",
+      "user_agent_hint": "Applies to NZB downloads and provider speed tests. Some indexers may refuse downloads from clients they do not recognize.",
       "verify_offsets": "Verify article offsets",
       "verify_offsets_hint": "Reads whole files before import completes to find missing parts hidden by duplicates. This slows imports and can use substantial provider quota."
     },
