@@ -518,20 +518,32 @@ impl Cache {
         self.remember(message_id, entry, None);
     }
 
-    /// A preferred copy replaces any entry. A fallback may only fix placement.
     fn remember(&self, message_id: &str, entry: Entry, checked: Option<Expect>) {
+        self.store_memory(message_id, entry, checked, None);
+    }
+
+    /// A backup may improve placement or part number, but the primary can
+    /// already have cached a preferred copy when a seek abandons the race.
+    fn store_memory(
+        &self,
+        message_id: &str,
+        entry: Entry,
+        checked: Option<Expect>,
+        replacement: Option<Replacement>,
+    ) {
         let _toggle = self.toggle.read().unwrap_or_else(PoisonError::into_inner);
         if self.enabled.load(Ordering::Relaxed) {
             #[cfg(test)]
             self.paused();
-            if checked.is_some() && entry.posted.preferred(checked) {
+            let preferred = checked.is_some() && entry.posted.preferred(checked);
+            if preferred && !matches!(replacement, Some(Replacement::Backup)) {
                 self.memory.insert(message_id.into(), entry);
             } else {
                 let key: Arc<str> = message_id.into();
                 // Check and replace under the same shard lock. An unchecked
                 // insert has no bounds, so it never displaces an existing copy.
                 if let EntryResult::Vacant(slot) = self.memory.entry(&key, None, |_, old| {
-                    if !old.placed(checked) {
+                    if !old.placed(checked) || (preferred && !old.posted.preferred(checked)) {
                         *old = entry.clone();
                     }
                     EntryAction::Retain(())
@@ -542,20 +554,19 @@ impl Cache {
         }
     }
 
-    /// Keeps a body a provider served. One that fit the caller's layout replaces what
-    /// is held, on disk too when the caller found that copy there and passed it over.
+    /// Keep a provider copy in memory and replace a bypassed disk entry too.
     fn keep(
         &self,
         message_id: &str,
         entry: &Entry,
         checked: Option<Expect>,
-        replace_disk: Option<Replacement>,
+        replacement: Option<Replacement>,
     ) {
         if let Some(disk) = self.disk() {
             // A bypassed RAM entry may still be waiting in the disk writer's
             // queue. Order its replacement behind it even before it is indexed.
             if let Some(expect) = checked
-                && let Some(reason) = replace_disk.or_else(|| {
+                && let Some(reason) = replacement.or_else(|| {
                     self.memory.peek(message_id).and_then(|old| {
                         if old.placed(checked) {
                             (old.posted != entry.posted || old.data.len() != entry.data.len())
@@ -576,7 +587,7 @@ impl Cache {
                 disk.offer(message_id, entry.posted, entry.data.clone());
             }
         }
-        self.remember(message_id, entry.clone(), checked);
+        self.store_memory(message_id, entry.clone(), checked, replacement);
     }
 
     /// Counts and traces a held body a reader passed over.
@@ -731,16 +742,16 @@ impl Cache {
         Ok((hit.entry.data, hit.tier.is_none(), hit.exhausted_part))
     }
 
-    /// Publish a hedge only after the reader accepts its result.
-    pub(super) fn hedge_winner(&self, message_id: &str, body: &Body, expect: Option<Expect>) {
+    pub(super) fn keep_hedge(
+        &self,
+        message_id: &str,
+        body: &Body,
+        expect: Option<Expect>,
+        replacement: Replacement,
+    ) {
         self.misses.fetch_add(1, Ordering::Relaxed);
         let checked = expect.filter(|e| e.offset.is_some());
-        self.keep(
-            message_id,
-            &Entry::new(body),
-            checked,
-            Some(Replacement::Upgrade),
-        );
+        self.keep(message_id, &Entry::new(body), checked, Some(replacement));
     }
 
     /// Select the winner before publishing it to either cache tier.

@@ -2666,6 +2666,7 @@ async fn request(
                 .provider_hedge_with(id, probe, None, expect, hint)
                 .await
                 .map_err(Arc::new)?;
+            let mut bounds = expect;
             let wait = {
                 let mut active = search.lock().unwrap_or_else(PoisonError::into_inner);
                 if active.closed {
@@ -2679,6 +2680,7 @@ async fn request(
                     active.expect == expect && expect.is_some_and(|e| e.conflicts(body.part));
                 if wait && let Some(backup) = &active.fallback {
                     body = backup.copy.0.clone();
+                    bounds = backup.expect;
                 } else {
                     active.fallback = Some(Box::new(early::Backup {
                         copy: (body.clone(), None),
@@ -2701,7 +2703,7 @@ async fn request(
                 true
             };
             if publish && let Some(cache) = cache {
-                cache.hedge_winner(id, &body, expect);
+                cache.keep_hedge(id, &body, bounds, disk::Replacement::Upgrade);
             }
             Ok((body.data, true, None))
         }

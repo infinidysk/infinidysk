@@ -60,6 +60,7 @@ const QUEUED_WRITE_BYTES: usize = 64_000_000;
 pub(super) enum Replacement {
     Misplaced,
     Upgrade,
+    Backup,
 }
 
 /// Eviction frees down to this share of the size limit, so it runs in batches.
@@ -404,6 +405,7 @@ impl Disk {
             posted,
             data,
             expect: replacement.map(|(expect, _)| expect),
+            backup: matches!(replacement, Some((_, Replacement::Backup))),
             done: None,
             _queued: queued,
         };
@@ -831,6 +833,7 @@ struct Write {
     data: Bytes,
     /// Only a checked replacement or a pin can overwrite a cached copy.
     expect: Option<Expect>,
+    backup: bool,
     done: Option<tokio::sync::oneshot::Sender<Result<(), PinError>>>,
     _queued: QueuedBytes,
 }
@@ -860,13 +863,18 @@ impl Disk {
         if self.restoring.load(Ordering::Acquire) {
             return Err(PinError::Indexing);
         }
-        // A fallback may fix a misplaced copy, but a concurrent writer
-        // could have fixed it already. Recheck only this rare replacement.
-        if !pin && let Some(expect) = write.expect.filter(|e| e.conflicts(write.posted.part)) {
+        // An earlier write can land while a backup is queued. Keep the
+        // first placed copy unless this one improves its part number.
+        if !pin
+            && let Some(expect) = write
+                .expect
+                .filter(|e| write.backup || e.conflicts(write.posted.part))
+        {
             match tokio::fs::read(self.path(key)).await {
                 Ok(file) => {
                     if let Ok((data, posted)) = decode(file, &write.message_id)
                         && expect.admits(posted.offset, data.len() as u64)
+                        && (posted.preferred(Some(expect)) || !write.posted.preferred(Some(expect)))
                     {
                         return Ok(());
                     }

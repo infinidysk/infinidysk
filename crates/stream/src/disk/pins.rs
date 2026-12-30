@@ -451,6 +451,7 @@ impl Disk {
                 posted,
                 data,
                 expect: Some(article.expect),
+                backup: false,
                 done: Some(done),
                 _queued: queued,
             })
