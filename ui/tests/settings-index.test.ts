@@ -83,6 +83,10 @@ test("the start of a label comes first, then its later words, search words and h
   const part = find("load");
   assert.ok(part.includes("remove-unread-downloads") && part.includes("webdav.client_delete"), part.join(", "));
   assert.ok(part.indexOf("remove-unread-downloads") < part.indexOf("webdav.client_delete"), "downLOADs in a label, then in a hint");
+  // Part of a word in a label comes before a whole word in a hint: "Arbeitsspeicher-Cache", then what mentions "Speicher".
+  const german = find("speicher", {}, "de");
+  includes(german, "performance.memory_cache_enabled", "providers", "database");
+  assert.ok(german.indexOf("performance.memory_cache_enabled") < german.indexOf("providers"), german.join(", "));
   // Not the many "imPORT"s first, but what has a port. Of equal matches the category comes first.
   assert.deepEqual(find("port").slice(0, 3), ["providers", "webdav", "download-client"]);
   assert.equal(find("sabnzbd")[0], "download-client");

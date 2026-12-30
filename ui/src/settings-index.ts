@@ -1097,7 +1097,8 @@ const NO_MATCH = 6;
 
 /**
  * How well a typed word fits; lower is better. A match inside a word comes late, or "port" would find every import
- * first, but it counts: it is how a part of a German compound finds the whole.
+ * first, but it counts: it is how a part of a German compound finds the whole. In a label it comes before a hint, or
+ * "Speicher" would find what mentions storage before the "Arbeitsspeicher-Cache".
  */
 function rank({ labels, words, rest }: Entry, word: string): number {
   if (labels.some((label) => label.startsWith(word))) return 0;
