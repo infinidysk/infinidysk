@@ -2934,7 +2934,7 @@
       "blocklist_remove": "Remove blocked pattern {{index, number}}",
       "clear_stuck": "Clear stuck imports",
       "clear_stuck_about": "About clear stuck imports",
-      "clear_stuck_effect": "Clears a finished download from the Arr’s queue when the Arr names a known reason for not importing it.",
+      "clear_stuck_effect": "When the Arr names a known reason for not importing a finished download, clears it from the Arr’s queue and from infinidysk’s history. The files stay.",
       "clear_stuck_tip": "Such as samples or files the Arr already has. Bad releases are blocklisted so the Arr searches again; anything else stays for you to settle.",
       "concurrency": "Imports at once",
       "concurrency_about": "About imports at once",
