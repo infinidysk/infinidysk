@@ -1039,13 +1039,7 @@ impl SegmentReader {
                 None => {
                     if let FetchTask::Running(task) = fetch.task {
                         if fetch.partial.is_some_and(|p| p.received() >= size) {
-                            self.detach_for_crc(
-                                task,
-                                index,
-                                fetch.gap_epoch,
-                                fallback,
-                                fetch.search,
-                            );
+                            self.detach_for_crc(task, index, fetch.gap_epoch, fallback);
                         } else {
                             task.abort();
                         }
@@ -1068,7 +1062,6 @@ impl SegmentReader {
         index: usize,
         gap_epoch: u64,
         fallback: bool,
-        search: Arc<Mutex<early::Search>>,
     ) {
         if self.strict {
             return;
@@ -1081,13 +1074,6 @@ impl SegmentReader {
         };
         runtime.spawn(async move {
             if let Ok(Err(error)) = task.await {
-                // The hedge may have completed between cancellation and abort.
-                let fallback = fallback
-                    || search
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .fallback
-                        .is_some();
                 cancelled_failure(&layout.segments[index], &hole, &error, fallback);
             }
         });
@@ -2682,6 +2668,10 @@ async fn request(
                 .map_err(Arc::new)?;
             let wait = {
                 let mut active = search.lock().unwrap_or_else(PoisonError::into_inner);
+                if active.closed {
+                    // Cancellation or settlement already decided whether to report a gap.
+                    return Err(Arc::new(Error::Closed));
+                }
                 // A copy within the original bounds can win immediately after
                 // an as-posted retry starts. Keep it even if the retry has
                 // streamed bytes and must finish before we can use the backup.
@@ -2692,6 +2682,7 @@ async fn request(
                 } else {
                     active.fallback = Some(Box::new(early::Backup {
                         copy: (body.clone(), None),
+                        expect,
                         published: !wait,
                     }));
                 }

@@ -39,10 +39,14 @@ pub(super) struct Early {
 pub(super) struct Search {
     pub(super) expect: Option<Expect>,
     pub(super) fallback: Option<Box<Backup>>,
+    // Settlement and cancellation take the last backup under this same lock.
+    pub(super) closed: bool,
 }
 
 pub(super) struct Backup {
     pub(super) copy: (Body, Option<Held>),
+    // The primary may have relaxed its bounds since the hedge started.
+    pub(super) expect: Option<Expect>,
     // A demand reply can enter the cache before the reader polls it.
     pub(super) published: bool,
 }
@@ -52,7 +56,7 @@ struct Race {
     // Each fetch owns a distinct Wait, even after seeking back to the same index.
     generation: Arc<Wait>,
     expect: Option<Expect>,
-    task: JoinHandle<Result<Option<(Body, Held)>, Rescue>>,
+    task: JoinHandle<Result<(), Rescue>>,
 }
 
 impl Drop for Race {
@@ -407,21 +411,19 @@ impl SegmentReader {
                 {
                     return Err(Rescue::Failed);
                 }
-                // Publish a numbered copy before the primary can drop its
-                // bounds, even if the reader is idle. If it already did,
-                // an answer within the original bounds wins outright.
-                if expect.is_some_and(|e| e.number.is_some()) {
-                    let mut active = search.lock().unwrap_or_else(PoisonError::into_inner);
-                    if active.expect == expect {
-                        active.fallback = Some(Box::new(Backup {
-                            copy: (body, Some(held)),
-                            published: false,
-                        }));
-                        drop(active);
-                        return Ok(None);
-                    }
+                // A seek can cancel the race before the reader polls this
+                // task. Keep the validated copy with its original bounds.
+                let mut active = search.lock().unwrap_or_else(PoisonError::into_inner);
+                if active.closed || active.fallback.is_some() {
+                    return Err(Rescue::Cancelled);
                 }
-                Ok(Some((body, held)))
+                active.fallback = Some(Box::new(Backup {
+                    copy: (body, Some(held)),
+                    expect,
+                    published: false,
+                }));
+                drop(active);
+                Ok(())
             }),
         });
         Rescue::Sent
@@ -440,15 +442,20 @@ impl SegmentReader {
         if !fetch.checked && !fetch.waited {
             return None;
         }
-        let (expect, backup) = {
+        let backup = {
             let mut search = fetch.search.lock().unwrap_or_else(PoisonError::into_inner);
-            (search.expect, search.fallback.take()?)
+            search.closed = true;
+            search.fallback.take()?
         };
         let (body, held) = backup.copy;
         if !backup.published
             && let Some(cache) = &self.cache
         {
-            cache.hedge_winner(&self.layout.segments[index].message_id, &body, expect);
+            cache.hedge_winner(
+                &self.layout.segments[index].message_id,
+                &body,
+                backup.expect,
+            );
         }
         Some((body.data, held))
     }
@@ -480,7 +487,6 @@ impl SegmentReader {
             .wait
             .as_ref()
             .is_none_or(|w| !Arc::ptr_eq(w, &race.generation))
-            || !primary.accepts_hedge(race.expect)
             || ((!numbered || !race.task.is_finished())
                 && primary.task.completed().is_some_and(Result::is_ok))
         {
@@ -504,20 +510,26 @@ impl SegmentReader {
         let expect = race.expect;
         self.early.active = None;
         match result.unwrap_or(Err(Rescue::Failed)) {
-            Ok(winner) => {
-                let (body, held) = if let Some((body, held)) = winner {
-                    (body, Some(held))
-                } else {
-                    // A conflicting copy stays in reserve during failover.
-                    let Some(backup) = primary
+            Ok(()) => {
+                // A retry that served bytes gets to finish. Its failure can
+                // still use this copy after comparing the delivered bytes.
+                if !primary.accepts_hedge(expect) {
+                    return;
+                }
+                let (body, held) = {
+                    let mut search = primary
                         .search
                         .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .fallback
-                        .take_if(|backup| !expect.is_some_and(|e| e.conflicts(backup.copy.0.part)))
-                    else {
+                        .unwrap_or_else(PoisonError::into_inner);
+                    // Original placement wins over a relaxed retry. Otherwise
+                    // keep a conflicting number in reserve during failover.
+                    let relaxed = search.expect != expect;
+                    let Some(backup) = search.fallback.take_if(|b| {
+                        relaxed || !expect.is_some_and(|e| e.conflicts(b.copy.0.part))
+                    }) else {
                         return;
                     };
+                    drop(search);
                     backup.copy
                 };
                 if let Some(cache) = &self.cache {
