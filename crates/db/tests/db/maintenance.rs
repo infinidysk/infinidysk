@@ -387,10 +387,28 @@ pub(super) async fn unlinked(db: &Db) {
             .expect("delete"),
         "files added after the run started stay"
     );
+    // A claim made after the walks invalidates deletion. Even a path
+    // change under the same instance and file ID is new evidence.
+    let instance = uuid::Uuid::now_v7();
+    let id = loose_file.id;
+    db.record_owner(instance, id, Some(7), "/data/a.mkv", None)
+        .await
+        .unwrap();
+    let snapshot = db.item_claims(id).await.unwrap();
+    assert!(!db.delete_unlinked(id, before, 300).await.unwrap());
+    db.record_owner(instance, id, Some(7), "/data/b.mkv", None)
+        .await
+        .unwrap();
     assert!(
-        db.delete_unlinked(loose_file.id, before, 300)
+        !db.delete_unlinked_exact(id, before, 300, &snapshot)
             .await
-            .expect("delete")
+            .unwrap()
+    );
+    let current = db.library_claims().await.unwrap();
+    assert!(
+        db.delete_unlinked_exact(id, before, 300, &current[&id])
+            .await
+            .unwrap()
     );
     assert!(
         !db.delete_unlinked(loose_file.id, before, 300)

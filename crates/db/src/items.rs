@@ -22,6 +22,13 @@ const HOLDS_FILES: &str = "WITH RECURSIVE sub (id) AS ( \
         UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
     SELECT 1 FROM items WHERE id IN (SELECT id FROM sub) AND kind <> 1 LIMIT 1";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckedDelete {
+    Deleted,
+    Protected,
+    Changed,
+}
+
 impl Db {
     pub async fn item(&self, id: ItemId) -> Result<Option<Item>, Error> {
         let sql = select_items!("WHERE id = $1");
@@ -147,7 +154,10 @@ impl Db {
         id: ItemId,
         state: HealthState,
     ) -> Result<Guarded, Error> {
-        self.delete_in_state(id, state, None, || None).await
+        Ok(self
+            .delete_in_state(id, state, None, || None)
+            .await?
+            .unwrap_or(Guarded::LeftState))
     }
 
     /// Automatic deletion after an unowned verdict. A new repair request,
@@ -162,20 +172,41 @@ impl Db {
             .delete_in_state(
                 check.item_id,
                 HealthState::Repairing,
-                Some((request, check)),
+                Some((request, check, &[])),
                 defer,
             )
             .await?
-            == Guarded::Applied)
+            == Some(Guarded::Applied))
+    }
+
+    /// A repair may retire only the claims that its owner lookup disproved.
+    pub async fn delete_checked(
+        &self,
+        check: &HealthCheck,
+        state: HealthState,
+        request: i64,
+        stale: &[crate::ArrClaim],
+        defer: impl Fn() -> Option<i64>,
+    ) -> Result<CheckedDelete, Error> {
+        Ok(
+            match self
+                .delete_in_state(check.item_id, state, Some((request, check, stale)), defer)
+                .await?
+            {
+                None => CheckedDelete::Protected,
+                Some(Guarded::Applied) => CheckedDelete::Deleted,
+                Some(_) => CheckedDelete::Changed,
+            },
+        )
     }
 
     async fn delete_in_state(
         &self,
         id: ItemId,
         state: HealthState,
-        request: Option<(i64, &HealthCheck)>,
+        request: Option<(i64, &HealthCheck, &[crate::ArrClaim])>,
         defer: impl Fn() -> Option<i64>,
-    ) -> Result<Guarded, Error> {
+    ) -> Result<Option<Guarded>, Error> {
         // The files `files_in_state!` lists; a folder has no metadata blob.
         const LOCK: &str = "SELECT health_state, repair_request FROM items \
                             WHERE id = $1 AND kind <> $2 AND meta_blob IS NOT NULL FOR UPDATE";
@@ -198,14 +229,20 @@ impl Db {
                     tx.rollback().await?;
                     Guarded::NotFound
                 }
-                Some((stored, revision)) if stored != state as i16 || request.is_some_and(|(r,_)| r != revision) => {
+                Some((stored, revision)) if stored != state as i16 || request.is_some_and(|(r, ..)| r != revision) => {
                     tx.rollback().await?;
                     Guarded::LeftState
                 }
                 Some((_, revision)) => {
                     let mut hold = defer();
                     if hold.is_none() {
-                        if let Some((_, check)) = request {
+                        if let Some((_, check, stale)) = request {
+                            let rows: Vec<crate::arr::ClaimRow> = sqlx::query_as(crate::arr::ITEM_CLAIMS).bind(id.0).fetch_all(&mut *tx).await?;
+                            if stale.iter().any(|c| c.hold || c.pending)
+                                || !rows.into_iter().map(crate::ArrClaim::from).eq(stale.iter().cloned()) {
+                                tx.rollback().await?;
+                                return Ok(None);
+                            }
                             bind_health_check!(sqlx::query(INSERT_HEALTH_CHECK), check)
                                 .execute(&mut *tx).await?;
                         }
@@ -215,7 +252,7 @@ impl Db {
                     if let Some(until) = hold {
                         tx.rollback().await?;
                         self.postpone_health(id, until, revision).await?;
-                        return Ok(Guarded::LeftState);
+                        return Ok(Some(Guarded::LeftState));
                     }
                     tx.commit().await?;
                     Guarded::Applied
@@ -230,7 +267,7 @@ impl Db {
             self.notify(Change::History);
             self.notify(Change::Health);
         }
-        Ok(done)
+        Ok(Some(done))
     }
 
     /// Deletes folder `id` like [`Db::delete_item`] if no file is below it, checked in the

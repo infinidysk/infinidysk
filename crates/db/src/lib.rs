@@ -31,6 +31,7 @@ mod history;
 mod import;
 pub use import::LegacyPathItem;
 mod items;
+pub use items::CheckedDelete;
 mod pins;
 pub use pins::CachePin;
 pub mod legacy_repairs;
@@ -45,7 +46,7 @@ pub mod repair_jobs;
 pub mod replacements;
 pub mod transfer;
 
-pub use arr::{ArrOwner, OwnedFile, UnownedDelete};
+pub use arr::{ArrClaim, ArrOwner, OwnedFile, UnownedDelete};
 pub use backup::{FileCheck, check_file, latest_postgres_schema, latest_sqlite_schema};
 pub use connect::ConnectFailure;
 pub use files::{Catalogue, FileQuery, FileRow, FileSort, SubtreeStats};

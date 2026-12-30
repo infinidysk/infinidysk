@@ -11,6 +11,84 @@ use crate::{
     RELEASE_NZB, SUBTREE_BLOBS, delete_subtree, now_ms, on, release_nzb,
 };
 
+/// Snapshot of a claim or link hold. A changed path, file, job or pending
+/// rescan invalidates a prior decision to retire the claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArrClaim {
+    pub instance: Uuid,
+    pub path: String,
+    pub hold: bool,
+    pub pending: bool,
+    file: Option<i64>,
+    job: Option<Uuid>,
+}
+
+pub(crate) type ClaimRow = (Uuid, Uuid, String, bool, bool, Option<i64>, Option<Uuid>);
+impl From<ClaimRow> for ArrClaim {
+    fn from((_, instance, path, hold, pending, file, job): ClaimRow) -> Self {
+        Self {
+            instance,
+            path,
+            hold,
+            pending,
+            file,
+            job,
+        }
+    }
+}
+
+macro_rules! claims {
+    ($where:literal) => {
+        concat!("SELECT item_id, instance_id, path, FALSE, remap_pending, file_id, job_id FROM arr_owners ",$where,
+            " UNION ALL SELECT item_id, instance_id, path, TRUE, FALSE, NULL, NULL FROM arr_link_holds ",$where,
+            " ORDER BY 2,4,3")
+    }
+}
+pub(crate) const ITEM_CLAIMS: &str = claims!("WHERE item_id = $1");
+
+impl Db {
+    pub async fn item_claims(&self, id: ItemId) -> Result<Vec<ArrClaim>, Error> {
+        let rows: Vec<ClaimRow> =
+            on!(self,pool => sqlx::query_as(ITEM_CLAIMS).bind(id.0).fetch_all(pool).await?);
+        Ok(rows.into_iter().map(ArrClaim::from).collect())
+    }
+
+    /// Include holds when checking the coverage of a library mapping.
+    pub async fn claim_paths(&self, instance: Uuid) -> Result<Vec<String>, Error> {
+        const PATHS: &str = "SELECT path FROM arr_owners WHERE instance_id = $1 \
+            UNION ALL SELECT path FROM arr_link_holds WHERE instance_id = $1";
+        Ok(on!(self, pool => sqlx::query_scalar(PATHS).bind(instance).fetch_all(pool).await?))
+    }
+
+    pub async fn library_claims(
+        &self,
+    ) -> Result<std::collections::HashMap<ItemId, Vec<ArrClaim>>, Error> {
+        let rows: Vec<ClaimRow> =
+            on!(self,pool => sqlx::query_as(claims!("")).fetch_all(pool).await?);
+        let mut claims = std::collections::HashMap::new();
+        for row in rows {
+            claims
+                .entry(ItemId(row.0))
+                .or_insert_with(Vec::new)
+                .push(ArrClaim::from(row));
+        }
+        Ok(claims)
+    }
+
+    /// A positive scan also invalidates sightings for otherwise unchanged rows.
+    pub async fn confirm_link(&self, id: ItemId) -> Result<(), Error> {
+        on!(self,pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            if matches!(self.pool, Pool::Postgres(_)) {
+                sqlx::query("SELECT id FROM items WHERE id = $1 FOR UPDATE").bind(id.0).execute(&mut *tx).await?;
+            }
+            sqlx::query("DELETE FROM unlinked_files WHERE item_id = $1").bind(id.0).execute(&mut *tx).await?;
+            tx.commit().await?;
+        });
+        Ok(())
+    }
+}
+
 /// What [`Db::delete_unowned_exact`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnownedDelete {
@@ -298,6 +376,8 @@ impl Db {
                 tx.rollback().await?;
                 return Ok(false);
             };
+            sqlx::query("DELETE FROM unlinked_files WHERE item_id = $1")
+                .bind(item.id.0).execute(&mut *tx).await?;
             if claimed {
                 sqlx::query(hold).bind(instance).bind(path).bind(item.id.0)
                     .execute(&mut *tx).await?;
@@ -632,8 +712,20 @@ impl Db {
 
     /// The oldest stored delivery as `(id, instance, body)`.
     pub async fn next_arr_event(&self) -> Result<Option<(Uuid, Uuid, Vec<u8>)>, Error> {
-        let sql = "SELECT id, instance_id, body FROM arr_events ORDER BY id LIMIT 1";
-        Ok(on!(self, pool => sqlx::query_as(sql).fetch_optional(pool).await?))
+        self.next_ready_event(&[]).await
+    }
+
+    /// Leave paused deliveries intact without blocking a different instance.
+    pub async fn next_ready_event(
+        &self,
+        paused: &[Uuid],
+    ) -> Result<Option<(Uuid, Uuid, Vec<u8>)>, Error> {
+        Ok(on!(self, pool => {
+            let mut query = sqlx::QueryBuilder::new("SELECT id, instance_id, body FROM arr_events WHERE TRUE");
+            for id in paused { query.push(" AND instance_id <> ").push_bind(*id); }
+            query.push(" ORDER BY id LIMIT 1");
+            query.build_query_as().fetch_optional(pool).await?
+        }))
     }
 
     pub async fn drop_arr_event(&self, id: Uuid) -> Result<(), Error> {

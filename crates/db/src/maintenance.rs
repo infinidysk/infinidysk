@@ -128,7 +128,7 @@ const UNREAD_MEMBERS: &str = "WITH RECURSIVE sub (id) AS ( \
         SELECT id FROM items WHERE id = $1 \
         UNION ALL SELECT child.id FROM items child JOIN sub ON child.parent_id = sub.id) \
     SELECT i.id, i.path, i.kind, i.size, i.last_read_at, \
-        EXISTS (SELECT 1 FROM arr_owners a WHERE a.item_id = i.id) AS owned, \
+        (EXISTS (SELECT 1 FROM arr_owners a WHERE a.item_id = i.id) OR EXISTS (SELECT 1 FROM arr_link_holds h WHERE h.item_id = i.id)) AS owned, \
         EXISTS (SELECT 1 FROM history other \
             WHERE other.download_dir = i.id AND other.id <> $2) AS other_history \
     FROM items i JOIN sub ON sub.id = i.id ORDER BY i.id";
@@ -249,6 +249,17 @@ impl Db {
         before: i64,
         seen_by: i64,
     ) -> Result<bool, Error> {
+        self.delete_unlinked_exact(id, before, seen_by, &[]).await
+    }
+
+    /// Retire only the exact claims covered by both library walks.
+    pub async fn delete_unlinked_exact(
+        &self,
+        id: ItemId,
+        before: i64,
+        seen_by: i64,
+        expected: &[crate::ArrClaim],
+    ) -> Result<bool, Error> {
         // History keeps a file through its download folder, any folder above it. A history
         // insert's foreign-key check share-locks that folder's row; SQLite has one writer.
         // The lock skips busy rows instead of waiting: other deletes lock a file before its
@@ -292,7 +303,10 @@ impl Db {
                 .bind(before)
                 .fetch_optional(&mut *tx)
                 .await?;
-            let removed = if still.is_some() && seen.is_some() {
+            let rows: Vec<crate::arr::ClaimRow> = sqlx::query_as(crate::arr::ITEM_CLAIMS)
+                .bind(id.0).fetch_all(&mut *tx).await?;
+            let same = rows.into_iter().map(crate::ArrClaim::from).eq(expected.iter().cloned());
+            let removed = if same && still.is_some() && seen.is_some() {
                 let removed = delete_subtree!(self, tx, id.0);
                 tx.commit().await?;
                 removed
