@@ -1146,8 +1146,15 @@ impl Health {
         replaced: Option<&Arr>,
     ) -> Result<bool, Error> {
         use infinidysk_db::CheckedDelete;
+        let Some(guard) = (self.guard_deletion)(instances) else {
+            self.db
+                .postpone_health(item.id, now_ms() + ARR_RETRY_MS, status.repair_request)
+                .await?;
+            return Ok(false);
+        };
         // A check in flight must not end an otherwise successful repair.
         if let Some(Lookup::Failed { message, transient }) = self.category_fallback(item) {
+            drop(guard);
             if !transient && status.repair_attempts >= REPAIR_BUDGET {
                 self.budget_spent(item, status).await?;
             } else {
@@ -1177,6 +1184,7 @@ impl Health {
         } else {
             CheckedDelete::Protected
         };
+        drop(guard);
         if result == CheckedDelete::Protected {
             self.give_up(item, status, "an Arr may still use this file")
                 .await?;

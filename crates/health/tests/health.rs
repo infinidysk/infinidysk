@@ -4954,7 +4954,14 @@ async fn a_recheck_of_a_broken_unowned_file_that_needs_action_can_delete_it() {
     let empty = LoopbackServer::start(Vec::new()).await.unwrap();
     let (_arr_tx, arr) = watch::channel(Vec::new());
     let (_settings_tx, settings) = watch::channel(Settings::default());
-    let health = Health::new(db.clone(), client(&empty), arr, settings).unwrap();
+    let config = Arc::new(tokio::sync::RwLock::new(()));
+    let guard = Arc::clone(&config);
+    let health = Health::new(db.clone(), client(&empty), arr, settings)
+        .unwrap()
+        .with_arr_identity(
+            |_| true,
+            move |_| Some(Box::new(Arc::clone(&guard).try_read_owned().ok()?)),
+        );
 
     assert_eq!(
         health.recheck_action_needed(item.id).await.unwrap(),
@@ -4974,6 +4981,18 @@ async fn a_recheck_of_a_broken_unowned_file_that_needs_action_can_delete_it() {
         db.health(item.id).await.unwrap().unwrap().1.state,
         HealthState::Repairing
     );
+    // A settings save at deletion time postpones the repair without
+    // spending an attempt. The next lookup can still delete the file.
+    let saving = config.write().await;
+    assert!(health.step().await.unwrap());
+    drop(saving);
+    let (_, held) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(
+        (held.state, held.repair_attempts),
+        (HealthState::Repairing, 0)
+    );
+    assert!(held.next_check.unwrap() > infinidysk_db::now_ms());
+    due(&db, &item).await;
     assert!(health.step().await.unwrap());
 
     assert!(db.item(item.id).await.unwrap().is_none());

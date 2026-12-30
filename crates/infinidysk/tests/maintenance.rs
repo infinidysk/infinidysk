@@ -781,6 +781,74 @@ async fn removes_dead_links_and_has_the_arr_search_again() {
     let _ = fs::remove_dir_all(root);
 }
 
+#[tokio::test]
+async fn dead_link_cleanup_stops_when_a_peer_is_added_during_the_lookup() {
+    let root = tempfile::tempdir().unwrap();
+    let lib = root.path().join("lib");
+    let mount = root.path().join("mnt");
+    fs::create_dir_all(lib.join("Show")).unwrap();
+    fs::create_dir_all(mount.join(".ids")).unwrap();
+    let link = lib.join("Show/b.mkv");
+    std::os::unix::fs::symlink(mount.join(ItemId::new().ids_path()), &link).unwrap();
+    let (addr, server, cancel) = start(root.path(), &[]).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (_, view) = admin(addr, "GET", "/api/v1/settings", "").await;
+    let mut settings = view["settings"].clone();
+    settings["imports"]["library_dirs"] = json!([{ "path": lib, "arr_path": "/tv" }]);
+    settings["arr_instances"] = json!([{
+        "id": ItemId::new().0, "name": "series", "profile": "sonarr",
+        "url": url, "api_key": "placeholder-sonarr"
+    }]);
+    let mut changed = settings.clone();
+    changed["arr_instances"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id": ItemId::new().0, "name": "shows", "profile": "holyarrs",
+            "url": format!("{url}/sonarr"), "api_key": "placeholder-shows"
+        }));
+    // Save after the candidate was selected and before the lookup returns.
+    let fake = axum::Router::new().fallback(move |req: Request| {
+        let changed = changed.clone();
+        async move {
+            if req.uri().path() == "/api/v3/episode" {
+                let (code, _) = admin(addr, "PUT", "/api/v1/settings", &changed.to_string()).await;
+                assert_eq!(code, "HTTP/1.1 200 OK");
+            }
+            fake_sonarr(req).await
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, fake).await.unwrap() });
+    let (code, _) = admin(addr, "PUT", "/api/v1/settings", &settings.to_string()).await;
+    assert_eq!(code, "HTTP/1.1 200 OK");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, status) = admin(addr, "GET", "/api/v1/arr/status", "").await;
+        if status["instances"][0]["checked_at_ms"].is_i64() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "discovery did not finish");
+    }
+    let dry = run(addr, &format!("{DEAD}/run"), json!({"dry_run": true})).await;
+    assert_eq!(dry["outcome"], "held", "{dry}");
+    let report = run(
+        addr,
+        &format!("{DEAD}/report/confirm"),
+        json!({"at_ms": dry["at_ms"]}),
+    )
+    .await;
+    assert_eq!(report["outcome"], "stopped", "{report}");
+    assert_eq!(
+        report["reason"],
+        "library settings or Arr identities changed during cleanup"
+    );
+    assert_eq!(report["removed"], 0);
+    assert!(link.is_symlink());
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+}
+
 /// An install whose import from 1.x never finished bringing back the files it skipped
 /// keeps its library links to them: after the upgrade, remove dead links holds them for
 /// review, even below the usual hold share, until the admin confirms one run.

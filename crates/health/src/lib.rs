@@ -121,12 +121,16 @@ pub enum CategoryMatch {
 }
 
 type CategoryOwner = Box<dyn Fn(&Arr, &str) -> CategoryMatch + Send + Sync>;
+/// The application owns the settings and identity locks. Health only needs
+/// to hold their guards until the delete transaction finishes.
+type GuardDeletion = Box<dyn Fn(&[Arr]) -> Option<Box<dyn Send>> + Send + Sync>;
 /// Told when a file starts or stops needing action; see [`Health::with_action_observer`].
 type ActionObserver = Box<dyn Fn(&Item, bool) + Send + Sync>;
 
 pub struct Health {
     category_owner: CategoryOwner,
     eligible: Box<dyn Fn(&Arr) -> bool + Send + Sync>,
+    guard_deletion: GuardDeletion,
     db: Db,
     client: Arc<Client>,
     arr: watch::Receiver<Vec<Arr>>,
@@ -182,6 +186,7 @@ impl Health {
             arr,
             settings,
             eligible: Box::new(|_| true),
+            guard_deletion: Box::new(|_| Some(Box::new(()))),
             category_owner: Box::new(|_, _| CategoryMatch::Other),
             importing: Box::new(|| false),
             streaming: Arc::new(|| false),
@@ -198,12 +203,15 @@ impl Health {
     }
 
     /// Discovery keeps a paused instance visible without allowing it to repair.
+    /// Return no guard to retry when the lookup's settings cannot be held stable.
     #[must_use]
     pub fn with_arr_identity(
         mut self,
         eligible: impl Fn(&Arr) -> bool + Send + Sync + 'static,
+        guard_deletion: impl Fn(&[Arr]) -> Option<Box<dyn Send>> + Send + Sync + 'static,
     ) -> Self {
         self.eligible = Box::new(eligible);
+        self.guard_deletion = Box::new(guard_deletion);
         self
     }
 

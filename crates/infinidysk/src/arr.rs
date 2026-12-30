@@ -20,7 +20,9 @@ use infinidysk_health::CategoryMatch;
 use infinidysk_queue::Queue;
 use serde::Serialize;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
-use tokio::sync::{Notify, OnceCell, RwLock, RwLockReadGuard, broadcast, watch};
+use tokio::sync::{
+    Notify, OnceCell, OwnedRwLockReadGuard, RwLock, RwLockReadGuard, broadcast, watch,
+};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -249,7 +251,7 @@ pub struct Discovery {
     known: Mutex<HashMap<Uuid, Known>>,
     /// Readers keep identity and category checks stable through deletion.
     /// Acquire after `link_lock` and before reading settings.
-    pub(crate) identity: RwLock<()>,
+    pub(crate) identity: Arc<RwLock<()>>,
     /// Wakes the webhook worker.
     wake: Notify,
     /// Starts a discovery now.
@@ -312,7 +314,7 @@ impl Discovery {
             probes,
             queue,
             known: Mutex::default(),
-            identity: RwLock::default(),
+            identity: Arc::default(),
             wake: Notify::new(),
             rediscover: Notify::new(),
             install: OnceCell::new(),
@@ -364,6 +366,16 @@ impl Discovery {
         self.config
             .try_read()
             .map_err(|_| "settings are being saved".to_owned())
+    }
+
+    /// Keep both checks stable through a database commit or blocking unlink.
+    /// A worker with a database permit cannot wait behind a settings save.
+    pub(crate) fn deletion_guard(
+        &self,
+    ) -> Option<(OwnedRwLockReadGuard<()>, OwnedRwLockReadGuard<ConfigStore>)> {
+        let identity = Arc::clone(&self.identity).try_read_owned().ok()?;
+        let store = Arc::clone(&self.config).try_read_owned().ok()?;
+        Some((identity, store))
     }
 
     async fn claim_write(

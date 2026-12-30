@@ -158,8 +158,8 @@ impl Maintenance {
         let wanted: HashSet<&Path> = dead.iter().map(|l| l.path.as_path()).collect();
         let mut listed: HashMap<PathBuf, Vec<(Arr, MediaFile)>> = HashMap::new();
         let arrs = crate::app::arr_instances(&settings.arr_instances);
-        for arr in arrs.into_iter().filter(arr_library::converts) {
-            let files = arr_library::media_files(http, &arr)
+        for arr in arrs.iter().filter(|arr| arr_library::converts(arr)) {
+            let files = arr_library::media_files(http, arr)
                 .await
                 .map_err(|e| Stop::Reason(format!("{} did not answer: {e}", arr.name)))?;
             for file in files {
@@ -206,11 +206,6 @@ impl Maintenance {
             if cancel.is_cancelled() {
                 return Err(Stop::Cancelled);
             }
-            if self.parts.config.read().await.revision() != revision {
-                return Err(Stop::Reason(
-                    "library settings changed during cleanup".into(),
-                ));
-            }
             live.done(n);
             // Searches are reserved before anything changes; without one the link waits.
             let mut replace = Vec::new();
@@ -230,6 +225,20 @@ impl Maintenance {
                     .filter(|(_, f)| *f == arr_file.id)
                     .map(|(id, _)| *id)
                     .collect();
+                replace.push((arr, arr_file, ids));
+            }
+            // Finish network reads before taking the guards. A settings save
+            // during a lookup must not spend a search or remove a link.
+            let discovery = &self.parts.discovery;
+            let (identity, store) = discovery.deletion_guard().ok_or_else(|| {
+                Stop::Reason("settings or Arr identities are being updated".into())
+            })?;
+            if store.revision() != revision || arrs.iter().any(|arr| !discovery.eligible(arr)) {
+                return Err(Stop::Reason(
+                    "library settings or Arr identities changed during cleanup".into(),
+                ));
+            }
+            for (arr, arr_file, ids) in &replace {
                 let kind = match arr_file.media {
                     Media::Series(_) => "episode",
                     Media::Movie(_) => "movie",
@@ -237,17 +246,20 @@ impl Maintenance {
                 if !self
                     .parts
                     .db
-                    .reserve_searches(arr.id, kind, &ids, now_ms())
+                    .reserve_searches(arr.id, kind, ids, now_ms())
                     .await?
                 {
                     report.skipped_open += 1;
                     continue 'links;
                 }
-                replace.push((arr, arr_file, ids));
             }
             let removed = tokio::task::spawn_blocking({
-                let (link, folders) = (link.clone(), library::folders(&settings));
-                move || library::unlink(&link, &folders)
+                let folders = library::folders(&settings);
+                move || {
+                    // The blocking task can outlive the caller.
+                    let _guards = (identity, store);
+                    library::unlink(&link, &folders)
+                }
             })
             .await
             .map_err(|e| Stop::Reason(format!("removing a library link failed: {e}")))?;
