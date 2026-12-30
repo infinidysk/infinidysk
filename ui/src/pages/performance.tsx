@@ -51,6 +51,7 @@ const seconds = (mb: number) => `${fixed(Math.max(1, Math.round(mb / 5)))} s`;
 export function PerformanceSettings({
   value,
   saved,
+  unsure,
   locked,
   invalid,
   onChange,
@@ -59,6 +60,8 @@ export function PerformanceSettings({
 }: {
   value: Perf;
   saved: Perf;
+  /** A save runs, or failed without an answer, so the server may hold newer values than `saved`. */
+  unsure: boolean;
   locked: (path: string) => boolean;
   /** The save error about the setting at a dotted path. */
   invalid: (path: string) => string | undefined;
@@ -223,7 +226,8 @@ export function PerformanceSettings({
           }
           hint={t("performance.disk_cache.hint")}
           checked={get("disk_cache_enabled")}
-          disabled={off("disk_cache_enabled")}
+          // Turning it off goes back to `saved`, which would undo what a running save stores.
+          disabled={off("disk_cache_enabled") || (unsure && get("disk_cache_enabled"))}
           onChange={(v) =>
             onChange({
               ...value,
@@ -382,7 +386,6 @@ function DownloadLimit({ value, disabled, onChange }: { value: number; disabled:
   // The saved limit is a stop too, so going back to it is exact.
   const [first] = useState(value);
   const stops = [...new Set([...DOWNLOAD_LIMIT_STOPS, first])].sort((a, b) => a - b);
-  const at = stops.findIndex((v) => v >= value);
   return (
     <Field
       id="download-limit-speed"
@@ -399,12 +402,10 @@ function DownloadLimit({ value, disabled, onChange }: { value: number; disabled:
         id="download-limit-speed"
         aria-label={t("performance.download.slider")}
         aria-valuetext={mbps(value, 3, true)}
-        min={0}
-        max={stops.length - 1}
-        step={1}
+        stops={stops}
         disabled={disabled}
-        value={[at === -1 ? stops.length - 1 : at]}
-        onValueChange={([i]) => onChange(stops[i!]!)}
+        value={[value]}
+        onValueChange={([v]) => onChange(v!)}
       />
     </Field>
   );
@@ -452,7 +453,6 @@ function PowerSlider({
   onChange: (value: number) => void;
 }) {
   const stops = ladder(min, max, starts);
-  const at = stops.findIndex((v) => v >= value);
   return (
     <Field
       id={id}
@@ -473,12 +473,10 @@ function PowerSlider({
         id={id}
         aria-label={label}
         aria-valuetext={setting(value, unit)}
-        min={0}
-        max={stops.length - 1}
-        step={1}
+        stops={stops}
         disabled={disabled}
-        value={[at === -1 ? stops.length - 1 : at]}
-        onValueChange={([i]) => onChange(stops[i!]!)}
+        value={[value]}
+        onValueChange={([v]) => onChange(v!)}
       />
     </Field>
   );

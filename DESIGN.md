@@ -582,7 +582,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 | One of 2–3 options that need a sentence each | `OptionCards` (Radix `RadioGroup`) |
 | A choice that runs a preview or conversion | Action cards, not a radio: the current option is a static card marked `Current`, each other is a button card ("Switch to …") |
 | One of many, or long labels | `Select` |
-| A value on a stepped scale | `Slider` with the value shown in the label row. For units or nonlinear steps, give the thumb the same formatted `aria-valuetext` |
+| A value on a stepped scale | `Slider` with the value shown in the label row. For units or nonlinear steps, give the thumb the same formatted `aria-valuetext`. Pass uneven steps as `stops`; never keep a place in that list, because the list can change during a drag |
 | A few free-form tokens | `TagInput` chips |
 
 - Segmented control (Supabase Toggle Group › Segmented): never empty (ignore deselection), filters get an explicit "All", `aria-label` names the axis. One look app-wide: `variant="outline"`, selected item `bg-primary/15 text-primary`. Swapping whole panels is navigation or tabs; persisted settings use a switch or option cards.
@@ -735,7 +735,7 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 
 - Save stays disabled until something changed; Discard appears only when there is something to discard.
 - A settings category is one `<form id="settings">`. Its actions live in a sticky save bar at the bottom of the page that submits through `form="settings"` (Supabase: use a form ID when the submit button is outside the form). This replaces Supabase's per-card footer because a category saves as a whole. While it shows, the page reserves its height as `scroll-padding-bottom`, so it never covers the focused control. The bar shows while the form is dirty or the last save failed: the state on the left ("You have unsaved changes." or the save error, which also shows under the field it names through the error's `path`), then `Discard` (outline) and `Save changes` (primary).
-- Pending: the submit button disables and shows a spinner; slow saves read "Saving changes…".
+- Pending: the submit button disables and shows a spinner; slow saves read "Saving changes…". A control that puts saved values back into the form, such as turning the disk cache off, is disabled until the page knows how the save ended.
 - Success: a short toast ("Settings saved"); the bar goes away, unless the user edited the form while the save ran. Those edits stay unsaved, and the toast shows at the top right so it does not cover the bar.
 - Failure: shown beside the actions with `role="alert"`, edits kept; never only a toast. Field errors stay on their fields. The server may have stored the change before it failed, so the page reads the settings again and compares the edits with those. While it cannot tell, Save and Discard stay enabled. When nothing is left to save, Discard still dismisses the error. Maintenance jobs that use the settings wait until a read succeeds, also after Discard or after leaving the page and coming back.
 - Leaving a dirty form asks first: in-app navigation through a blocker dialog, closing the tab through `beforeunload`. Use the discard copy below.

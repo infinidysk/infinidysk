@@ -1710,7 +1710,7 @@
         "nzbs": "NZBs",
         "queued": "Queued jobs"
       },
-      "file_dates": "If your old rclone mount used <code>--no-modtime</code>, turn on <settings_link>Mount → Disable file timestamps</settings_link> and restart infinidysk before your media server scans, so it does not re-read every file.",
+      "file_dates": "If the built-in mount replaces an rclone mount that used <code>--no-modtime</code>, turn on <settings_link>Mount → Disable file timestamps</settings_link> and restart infinidysk before your media server scans, so it does not re-read every file. The setting does not affect an rclone mount you keep.",
       "full_report": "Full report",
       "not_carried_over": "Not carried over",
       "notes": "Notes",

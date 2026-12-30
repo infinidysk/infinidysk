@@ -572,6 +572,83 @@ test("a preset keeps the disk cache and values set by the environment", async ({
   await expect(cache).toBeChecked();
 });
 
+test("turning the disk cache off keeps the size a running save stores", async ({ signedIn: page }) => {
+  const release = await holdSaves(page);
+  await page.goto("/settings/performance");
+  const cache = page.getByRole("switch", { name: msg("performance.disk_cache.label"), exact: true });
+  const save = page.getByRole("button", { name: msg("settings.save.save") });
+  await cache.click();
+  await page.getByRole("spinbutton", { name: msg("performance.disk_cache.size"), exact: true }).fill("50");
+  await save.click();
+  await expect(page.getByRole("button", { name: msg("settings.save.saving") })).toBeVisible();
+  // It would put back the size from before the save.
+  await expect(cache).toBeDisabled();
+  release();
+  await expect(save).toBeHidden();
+  await cache.click();
+  await save.click();
+  await expect(save).toBeHidden();
+  expect((await savedSettings(page)).performance).toMatchObject({ disk_cache_enabled: null, disk_cache_gb: 50 });
+});
+
+/** Fingers on a touch screen, each given as its position. A finger left out of `move` lifts. */
+async function fingers(page: Page) {
+  const devtools = await page.context().newCDPSession(page);
+  const send = (type: "touchStart" | "touchMove" | "touchEnd" | "touchCancel") => (...points: [number, number][]) =>
+    devtools.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(([x, y], id) => ({ x, y, id })) });
+  return { down: send("touchStart"), move: send("touchMove"), up: send("touchEnd"), cancel: send("touchCancel") };
+}
+
+test("a second finger on a slider changes nothing", async ({ signedIn: page, hasTouch }) => {
+  test.skip(!hasTouch, "needs a touch screen");
+  await page.goto("/settings/performance");
+  await page.getByRole("button", { name: msg("common.advanced_settings") }).click();
+  const slider = page.getByRole("slider", { name: msg("performance.advanced.fuse_background") });
+  await slider.scrollIntoViewIfNeeded();
+  const box = (await slider.boundingBox())!;
+  const y = box.y + box.height / 2;
+  const [first, second] = [box.x - 60, box.x - 120];
+  const touch = await fingers(page);
+  await touch.down([first, y]);
+  await touch.down([first, y], [second, y]);
+  await touch.move([first, y], [second - 40, y]);
+  // The second finger lifts. The first one still only scrolls.
+  await touch.move([first, y]);
+  for (let i = 1; i <= 10; i++) await touch.move([first + i, y + i * 12]);
+  await touch.up();
+  await expect(slider).toHaveAttribute("aria-valuetext", "256");
+  await expect(page.getByText(msg("settings.save.unsaved"))).toBeHidden();
+});
+
+test("a slider drag the browser cancels goes back to its value after a save", async ({ signedIn: page, hasTouch }) => {
+  test.skip(!hasTouch, "needs a touch screen");
+  // Not a round size, so it is a stop only while it is the saved value.
+  const { revision } = (await api(page).get("/api/v1/settings")).json<Schemas["SettingsView"]>();
+  const changes = { performance: { fuse_max_background: 384 } };
+  expect((await api(page).patch("/api/v1/settings", { data: { revision, changes } })).status).toBe(200);
+  const release = await holdSaves(page);
+  await page.goto("/settings/performance");
+  const slider = page.getByRole("slider", { name: msg("performance.advanced.fuse_background") });
+  await expect(slider).toHaveAttribute("aria-valuetext", "384");
+  await slider.press("ArrowRight");
+  await expect(slider).toHaveAttribute("aria-valuetext", "400");
+  await page.getByRole("button", { name: msg("settings.save.save") }).click();
+  await expect(page.getByRole("button", { name: msg("settings.save.saving") })).toBeVisible();
+  const stops = (await slider.getAttribute("aria-valuemax"))!;
+
+  await slider.scrollIntoViewIfNeeded();
+  const box = (await slider.boundingBox())!;
+  const [x, y] = [box.x - 60, box.y + box.height / 2];
+  const touch = await fingers(page);
+  await touch.down([x, y]);
+  for (let i = 1; i <= 4; i++) await touch.move([x - i * 10, y]);
+  await expect(slider).not.toHaveAttribute("aria-valuetext", "400");
+  release();
+  await expect(slider).not.toHaveAttribute("aria-valuemax", stops);
+  await touch.cancel();
+  await expect(slider).toHaveAttribute("aria-valuetext", "400");
+});
+
 test("a swipe on a slider scrolls the page and leaves the value", async ({ signedIn: page, hasTouch }) => {
   test.skip(!hasTouch, "needs a touch screen");
   await page.goto("/settings/performance");
@@ -579,22 +656,22 @@ test("a swipe on a slider scrolls the page and leaves the value", async ({ signe
   // Its default, 256, is not one of the round sizes the slider stops at.
   const slider = page.getByRole("slider", { name: msg("performance.advanced.fuse_background") });
   await expect(slider).toHaveAttribute("aria-valuetext", "256");
-  const devtools = await page.context().newCDPSession(page);
+  const touch = await fingers(page);
   /** Moves a finger to each of these offsets in turn, ten steps each. */
   const swipe = async (...offsets: [number, number][]) => {
     const box = (await slider.boundingBox())!;
     // Left of the thumb, on the track, where a touch would move the value.
     const [x, y] = [box.x - 60, box.y + box.height / 2];
-    await devtools.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+    await touch.down([x, y]);
     let from: [number, number] = [0, 0];
     for (const to of offsets) {
       for (let i = 1; i <= 10; i++) {
         const [dx, dy] = [0, 1].map((axis) => from[axis]! + ((to[axis]! - from[axis]!) * i) / 10) as [number, number];
-        await devtools.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: x + dx, y: y + dy }] });
+        await touch.move([x + dx, y + dy]);
       }
       from = to;
     }
-    await devtools.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await touch.up();
   };
   // A sideways drag sets where it ends, not where it starts.
   await slider.scrollIntoViewIfNeeded();
