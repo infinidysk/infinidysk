@@ -744,6 +744,62 @@ fn binary() -> tokio::process::Command {
     command
 }
 
+#[tokio::test]
+async fn reset_password_refuses_unsafe_starts_without_printing_secrets() {
+    use infinidysk::instance::{Attempt, InstanceLock};
+
+    let dir = ShutdownTempDir::new("reset");
+    let run = async |args: &[&str], url: Option<&str>| {
+        let mut cmd = binary();
+        cmd.arg("reset-password")
+            .args(args)
+            .env("INFINIDYSK_CONFIG_DIR", &dir.0)
+            .env("RUST_BACKTRACE", "1")
+            .stdin(Stdio::null());
+        if let Some(url) = url {
+            cmd.env("INFINIDYSK_DATABASE_URL", url);
+        }
+        tokio::time::timeout(Duration::from_secs(10), cmd.output())
+            .await
+            .expect("command must not wait or serve")
+            .expect("run binary")
+    };
+    let failed = |out: std::process::Output, reason: &str| {
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(out.stdout, b"");
+        let line = String::from_utf8(out.stderr).expect("UTF-8 warning");
+        assert_eq!(line.lines().count(), 1);
+        assert!(line.contains("WARN") && line.contains("reason=") && line.contains(reason));
+        assert!(!line.contains("backtrace") && !line.contains("placeholder-"));
+    };
+    let usage = run(&["placeholder-argument"], None).await;
+    assert_eq!(usage.status.code(), Some(2));
+    assert_eq!(usage.stdout, b"");
+    assert_eq!(usage.stderr, b"usage: infinidysk reset-password\n");
+
+    let bad_url = "postgres://user:placeholder-db-password@localhost/db?unknown=placeholder-value";
+    failed(run(&[], Some(bad_url)).await, "service environment");
+    let Attempt::Acquired(lock) = InstanceLock::try_acquire(&dir.0).expect("lock") else {
+        panic!("test folder must be free");
+    };
+    failed(run(&[], None).await, "stop infinidysk");
+    drop(lock);
+    failed(run(&[], None).await, "interactive terminal");
+
+    let intent = dir.0.join("infinidysk.sqlite.restore.json");
+    std::fs::write(&intent, b"placeholder-intent").expect("stage intent");
+    failed(run(&[], None).await, "pending restore");
+    let postgres = "postgres://user:placeholder-db-password@localhost/db";
+    failed(run(&[], Some(postgres)).await, "pending restore");
+    assert_eq!(
+        std::fs::read(intent).expect("untouched intent"),
+        b"placeholder-intent"
+    );
+    for name in ["infinidysk.sqlite", "metrics.sqlite", "logs"] {
+        assert!(!dir.0.join(name).try_exists().expect("stat"));
+    }
+}
+
 /// An update asks the new binary what it is before it replaces the old one.
 #[tokio::test]
 async fn the_binary_says_which_version_it_is() {

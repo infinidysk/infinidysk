@@ -124,6 +124,68 @@ impl Boot {
     }
 }
 
+/// Replaces the local admin's password from a terminal while the server is stopped.
+/// The returned reason is safe to display even if a setting or driver error holds a secret.
+pub async fn reset_password() -> Result<(), String> {
+    use std::io::IsTerminal as _;
+
+    use infinidysk_db::Error as DbError;
+
+    use crate::instance::{Attempt, Error as LockError, InstanceLock};
+
+    // Resolve the same home as startup, without creating an empty config folder.
+    let setting = config_dir_var()
+        .and_then(|value| config_dir_setting(value.as_deref()))
+        .map_err(|_| "check INFINIDYSK_CONFIG_DIR")?;
+    let _instance = match InstanceLock::try_acquire(&home(setting.as_deref())) {
+        Ok(Attempt::Acquired(lock)) => lock,
+        Ok(Attempt::Busy(_)) => {
+            return Err("stop infinidysk before resetting the password".into());
+        }
+        Err(LockError::Open { .. }) => {
+            return Err("cannot open the config lock, check the folder and permissions".into());
+        }
+        Err(LockError::Lock { .. }) => {
+            return Err("password recovery requires file locking on the config folder".into());
+        }
+    };
+    let boot = Boot::from_env(setting.as_deref())
+        .map_err(|_| "check the service environment and database.toml")?;
+    // Startup could replace the database we are about to edit, or refuse to open it.
+    let (paths, _) = crate::backup::boot::Paths::of(&boot);
+    if paths
+        .intent()
+        .try_exists()
+        .map_err(|_| "cannot check for a pending restore")?
+    {
+        return Err("finish the pending restore or undo before resetting the password".into());
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err("run reset-password in an interactive terminal".into());
+    }
+
+    let hash = auth::prompt_password_hash().await?;
+    let update = infinidysk_db::reset_admin_password(&boot.database_url, &hash);
+    let result = if boot.database_url.starts_with("sqlite:") {
+        // The SQLite worker must finish and close before we release the lock.
+        update.await
+    } else {
+        tokio::time::timeout(Duration::from_secs(30), update)
+            .await
+            .map_err(|_| "PostgreSQL timed out, the password update is unconfirmed")?
+    };
+    let changed = result.map_err(|error| match error {
+        DbError::PostgresConnect(_)
+        | DbError::UnsupportedUrl
+        | DbError::UnsupportedUrlParameter => error.to_string(),
+        _ => "could not confirm the update, check the selected database and permissions".to_owned(),
+    })?;
+    if !changed {
+        return Err("no local admin account exists in this database".into());
+    }
+    Ok(())
+}
+
 /// Checks what this environment means for a fresh installation, as `infinidysk config
 /// validate`: the variables startup reads, the settings they give and each enabled
 /// provider's endpoint. Creates no folder, database, log or socket and connects nowhere;
