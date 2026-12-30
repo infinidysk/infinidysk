@@ -732,7 +732,7 @@ async fn deleted_completed_links_go_while_content_stays() {
     assert_eq!(status("PROPFIND", job).await, StatusCode::NOT_FOUND);
     assert!(!listing("/completed-symlinks/tv").await.contains("my%20job"));
 
-    // Without the `client-delete` remover, content stays read-only.
+    // With file manager deletes off, content stays read-only.
     for uri in ["/content/tv/my%20job/a.mkv", "/content/tv/my%20job"] {
         assert_eq!(status("DELETE", uri).await, StatusCode::FORBIDDEN, "{uri}");
     }

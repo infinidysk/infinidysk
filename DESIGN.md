@@ -728,6 +728,7 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 - Start collapsed at defaults. Reveal overrides on load or refresh, including values set by the environment. Open for a field error or a link to a control ID and bring the control into view. A collapsed group must never bypass form validation or leave an invalid field out of reach.
 - Provide a `RotateCcw` reset beside each editable override. Its accessible name includes the field label. Reset edits the draft, so Save and Discard still apply. Use the server default or the current preset. Locked fields keep their environment badge and have no reset.
 - State the cost or compatibility effect in the hint. Put detailed rules under "How it works". Confirm when saving a shorter completed download history period, including a reset from "Never expire". Explain when entries go and when unlinked files could be removed.
+- Keep **Allow deletions** under **WebDAV → Advanced settings**. One switch covers both WebDAV and the FUSE mount. Its hint names who can permanently delete downloads without confirmation, which categories qualify and when a restart is needed. Explain protected files and the history effect under **How it works**.
 
 **Saving**
 

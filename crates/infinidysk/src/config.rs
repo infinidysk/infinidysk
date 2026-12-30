@@ -36,8 +36,9 @@ mod webdav;
 
 pub use self::arr::{ArrInstance, ArrOptions, ArrProfile};
 pub use self::auth::{Auth, AuthMode, Oidc};
+pub(crate) use self::experiments::promoted_experiment;
 pub use self::experiments::{EXPERIMENTS, Experiment};
-use self::experiments::{PAR2_REPAIR, known_experiments};
+use self::experiments::{known_experiments, move_opt_ins};
 pub use self::health::{Health, UnownedAction};
 pub use self::imports::{ImportStrategy, Imports, LibraryDir};
 pub use self::maintenance::{
@@ -824,10 +825,11 @@ pub(crate) fn parse_overrides(
 ) -> Result<Vec<Override>, Error> {
     let defaults = serde_json::to_value(Settings::default())?;
     let mut named = Vec::new();
-    let mut old_par2 = None;
+    let mut extra_experiments = String::new();
     for (name, raw) in vars {
-        if name == "INFINIDYSK_EXPERIMENTS" && raw.split(',').any(|e| e.trim() == PAR2_REPAIR) {
-            old_par2 = Some("INFINIDYSK_EXPERIMENTS");
+        if name == "INFINIDYSK_EXPERIMENTS" {
+            extra_experiments = raw;
+            continue;
         }
         let Some(rest) = name.strip_prefix(ENV_PREFIX) else {
             continue;
@@ -895,14 +897,10 @@ pub(crate) fn parse_overrides(
     if let Some(o) = env.iter().find(|o| o.path == ["experiments"]) {
         // Counted, not named: the entries are free text and could hold a secret.
         let names = o.value.as_array().into_iter().flatten();
-        let names: Vec<_> = names.filter_map(Value::as_str).collect();
-        if names.contains(&PAR2_REPAIR) {
-            old_par2 = Some("INFINIDYSK__EXPERIMENTS");
-        }
         let dropped = names
-            .iter()
-            .filter(|name| **name != PAR2_REPAIR)
-            .filter(|name| !EXPERIMENTS.iter().any(|e| e.name == **name))
+            .filter_map(Value::as_str)
+            .filter(|name| !promoted_experiment(name))
+            .filter(|name| !EXPERIMENTS.iter().any(|e| e.name == *name))
             .count();
         if dropped > 0 {
             tracing::warn!(
@@ -935,22 +933,7 @@ pub(crate) fn parse_overrides(
         };
         return Err(input(path.join("."), reason));
     }
-    // An old variable that names the former experiment still turns PAR2 repair on.
-    if let Some(variable) = old_par2 {
-        tracing::warn!(
-            variable,
-            "PAR2 repair is no longer an experiment; set INFINIDYSK__HEALTH__PAR2_REPAIR=true instead"
-        );
-        // One variable may set the whole section; a second override inside it could not save.
-        if let Some(health) = env.iter_mut().find(|o| o.path == ["health"]) {
-            set(&mut health.value, &par2_repair_path()[1..], true.into());
-        } else {
-            let path = par2_repair_path();
-            env.retain(|o| o.path != path);
-            let value = true.into();
-            env.push(Override { path, value });
-        }
-    }
+    experiments::apply_promoted(&mut env, &extra_experiments);
     Ok(env)
 }
 
@@ -1458,7 +1441,7 @@ impl ConfigStore {
         }
         let mut tree = serde_json::to_value(&new)?;
         let current = serde_json::to_value(&self.settings)?;
-        let stored = par2_opt_in_moved(&self.stored, &self.env);
+        let stored = move_opt_ins(&self.stored, &self.env);
         for o in &self.env {
             if lookup(&tree, &o.path) != lookup(&current, &o.path) {
                 return Err(Error::Locked(o.path.join(".")));
@@ -1641,27 +1624,6 @@ pub(crate) async fn check_mixed_mount(old: &str, destination: &str) -> Result<()
     Ok(())
 }
 
-fn par2_repair_path() -> Vec<String> {
-    ["health", "par2_repair"].map(str::to_owned).to_vec()
-}
-
-/// `stored` with an opt-in to the former PAR2 experiment as the setting it became. The
-/// next save writes it that way. While a variable sets `experiments`, the saved list is
-/// not in effect, so a switch that no variable locks decides instead.
-fn par2_opt_in_moved(stored: &Map<String, Value>, env: &[Override]) -> Value {
-    let mut tree = Value::Object(stored.clone());
-    if let Some(Value::Array(names)) = tree.get_mut("experiments") {
-        let saved = names.len();
-        names.retain(|name| name != PAR2_REPAIR);
-        let in_effect =
-            !env_sets(env, ["experiments"]) || overrides_path(env, &["health", "par2_repair"]);
-        if names.len() < saved && in_effect {
-            set(&mut tree, &par2_repair_path(), true.into());
-        }
-    }
-    tree
-}
-
 fn effective(
     stored: &Map<String, Value>,
     env: &[Override],
@@ -1669,7 +1631,7 @@ fn effective(
 ) -> Result<Settings, Error> {
     let defaults = serde_json::to_value(Settings::default())?;
     let mut tree = defaults.clone();
-    merge(&mut tree, par2_opt_in_moved(stored, env));
+    merge(&mut tree, move_opt_ins(stored, env));
     // A stored value that a variable replaces is not in effect.
     for o in env {
         if let Some(value) = lookup(&defaults, &o.path) {

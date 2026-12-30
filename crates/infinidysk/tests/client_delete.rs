@@ -1,6 +1,5 @@
-//! The `client-delete` experiment: `WebDAV` clients delete downloads in categories no Arr
-//! uses, never what an Arr imported, and only what they name. Its own test binary,
-//! because experiments are switched on once per process.
+//! Optional `WebDAV` deletes in categories no Arr uses. Clients can delete only what
+//! they name, and never what an Arr imported.
 #![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
 
 use std::net::SocketAddr;
@@ -163,7 +162,6 @@ async fn start(
         ("INFINIDYSK__AUTH__API_KEY", "adminkey".to_owned()),
         ("INFINIDYSK__SAB__API_KEY", "sabkey".to_owned()),
         ("INFINIDYSK__WEBDAV__PASSWORD", "pw".to_owned()),
-        ("INFINIDYSK__EXPERIMENTS", r#"["client-delete"]"#.to_owned()),
         (
             "INFINIDYSK__MOUNT__DIR",
             root.join("mnt").display().to_string(),
@@ -202,6 +200,33 @@ async fn deletes_only_downloads_no_arr_uses_and_only_what_is_named() {
     let (_, wildcard_dir, _) = download(&db, "old_manual", "wildcard", &["a.mkv"]).await;
 
     let (addr, server, cancel) = start(&root).await;
+    let (_, view) = admin(addr, "GET", "/api/v1/settings", "").await;
+    assert_eq!(view["settings"]["webdav"]["client_delete"], false);
+    assert_eq!(view["advanced_defaults"]["client_delete"], false);
+    assert!(
+        !view["experiments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "client-delete")
+    );
+    // Saving the switch does not change the permissions of the running mount.
+    let patch =
+        json!({"revision": view["revision"], "changes": {"webdav": {"client_delete": true}}});
+    let (code, saved) = admin(addr, "PATCH", "/api/v1/settings", &patch.to_string()).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{saved}");
+    assert_eq!(saved["restart_required"], true);
+    assert_eq!(
+        delete(addr, "/content/backlog/whole").await.0,
+        "HTTP/1.1 403 Forbidden"
+    );
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+
+    let (addr, server, cancel) = start(&root).await;
+    let (_, view) = admin(addr, "GET", "/api/v1/settings", "").await;
+    assert_eq!(view["settings"]["webdav"]["client_delete"], true);
+    assert_eq!(view["restart_required"], false);
 
     // While an Arr has not answered, which categories it uses is unknown.
     let closed = TcpListener::bind("127.0.0.1:0")
@@ -315,6 +340,27 @@ async fn deletes_only_downloads_no_arr_uses_and_only_what_is_named() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    assert!(exists(&wildcard_dir).await);
+
+    // With no Arr left to block this delete, turning off the setting must protect it.
+    let (_, view) = admin(addr, "GET", "/api/v1/settings", "").await;
+    let patch = json!({
+        "revision": view["revision"],
+        "changes": {"arr_instances": [], "webdav": {"client_delete": false}}
+    });
+    let (code, saved) = admin(addr, "PATCH", "/api/v1/settings", &patch.to_string()).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{saved}");
+    assert_eq!(saved["restart_required"], true);
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+
+    let (addr, server, cancel) = start(&root).await;
+    let (_, view) = admin(addr, "GET", "/api/v1/settings", "").await;
+    assert_eq!(view["settings"]["arr_instances"], json!([]));
+    assert_eq!(view["settings"]["webdav"]["client_delete"], false);
+    assert_eq!(view["restart_required"], false);
+    let (code, _) = delete(addr, "/content/old_manual/wildcard").await;
+    assert_eq!(code, "HTTP/1.1 403 Forbidden");
     assert!(exists(&wildcard_dir).await);
 
     db.close().await;

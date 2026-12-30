@@ -1,7 +1,7 @@
 //! FUSE mount of the virtual tree. Linux only.
 //!
-//! Read-write only so apps can delete their links after an import (accepted, nothing
-//! changes); every other write fails with `EROFS`.
+//! Apps can hide completed links after import. File managers can also delete eligible
+//! downloads when enabled. Other writes fail with `EROFS`.
 //!
 //! Inodes map to tree paths in a short-held table, so a slow lookup never blocks reads;
 //! each open file owns one engine [`File`].
@@ -310,7 +310,7 @@ async fn mount(
         () = stopping.cancelled() => return Err(std::io::ErrorKind::Interrupted.into()),
         result = recovery.clear(&config.mount_dir) => result?,
     };
-    // Every opt-in INIT capability stays off. The mount is read-only, so atomic O_TRUNC,
+    // Every opt-in INIT capability stays off. Files are read-only, so atomic O_TRUNC,
     // POSIX ACLs and NFS export have nothing to serve. Symlink caching would be wrong:
     // a `/completed-symlinks` target comes from the item id, so a replaced item changes
     // it while the kernel still holds the path's inode, and link inodes are not invalidated.
@@ -1451,7 +1451,7 @@ impl Fs {
         let (kind, perm, nlink) = match node.kind() {
             // Owner- and group-writable so the kernel lets apps delete links in it.
             Kind::Dir if matches!(node, Node::Links(Some(_))) => (FileType::Directory, 0o775, 2),
-            // With `client-delete` on, categories and download folders under `/content` are
+            // With file manager deletes on, categories and download folders under `/content` are
             // writable so the kernel forwards `unlink` and `rmdir`; `/content` stays `0o555`
             // so categories cannot be removed.
             Kind::Dir
@@ -2730,7 +2730,7 @@ mod tests {
         };
         let errno = |r: Result<()>| r.err().map(libc::c_int::from);
 
-        // Without the experiment: every directory under `/content` stays `0o555`, and deletes answer `EROFS`.
+        // With deletes off, every directory under `/content` stays `0o555` and deletes answer `EROFS`.
         assert_eq!(
             fs.attr(content_ino, &Node::Item(content.clone())).perm,
             0o555
@@ -2779,7 +2779,7 @@ mod tests {
                 })
             }));
 
-        // With the experiment on: `/content` stays `0o555`; categories and folders below become `0o775`.
+        // With deletes on, `/content` stays `0o555` and categories and folders below become `0o775`.
         assert_eq!(fs.attr(content_ino, &Node::Item(content)).perm, 0o555);
         assert_eq!(fs.attr(cat_ino, &Node::Item(cat)).perm, 0o775);
         assert_eq!(fs.attr(job_ino, &Node::Item(job)).perm, 0o775);

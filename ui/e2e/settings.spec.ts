@@ -8,6 +8,32 @@ const DEFAULT_USER = "admin";
 
 const webdavUser = (page: Page) => page.getByLabel(msg("settings.webdav.user"), { exact: true });
 
+test("file manager deletes need an advanced opt-in and a restart", async ({ signedIn: page }) => {
+  await page.goto("/settings/webdav");
+  const advanced = page.getByRole("button", { name: msg("common.advanced_settings") });
+  const allow = page.getByRole("switch", { name: msg("settings.webdav.client_delete") });
+  const save = page.getByRole("button", { name: msg("settings.save.save") });
+  await expect(advanced).toHaveAttribute("aria-expanded", "false");
+  await expect(allow).toBeHidden();
+  await advanced.click();
+  await expect(allow).not.toBeChecked();
+  await expect(allow).toHaveAccessibleDescription(msg("settings.webdav.client_delete_hint"));
+  await allow.click();
+  await save.click();
+  const restart = page.getByRole("alertdialog", { name: msg("settings.restart.title") });
+  await restart.getByRole("button", { name: msg("common.cancel") }).click();
+  expect((await savedSettings(page)).webdav.client_delete).toBe(true);
+
+  await page.reload();
+  await expect(allow).toBeChecked();
+  await page.getByRole("button", { name: msg("common.reset_default") }).click();
+  await expect(allow).not.toBeChecked();
+  await save.click();
+  await expect(save).toBeHidden();
+  await expect(page.getByText(msg("settings.restart.banner"))).toBeHidden();
+  expect((await savedSettings(page)).webdav.client_delete).toBe(false);
+});
+
 test("a saved setting survives a reload and is what the server holds", async ({ signedIn: page }) => {
   await page.goto("/settings/webdav");
   await expect(webdavUser(page)).toHaveValue(DEFAULT_USER);

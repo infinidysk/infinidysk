@@ -252,7 +252,7 @@ pub struct Vfs {
     /// fetching and decoding it.
     metas: Metas,
     deleted: Arc<hide::Deleted>,
-    /// Deletes a download for a client; set only while the `client-delete` experiment is on.
+    /// Installed at startup when file manager deletes are enabled.
     remover: OnceLock<Remover>,
     /// Flagged `lookup`-only fallback for imported `legacy_paths`, cleared once retired.
     legacy_paths: RwLock<Option<Arc<LegacyPaths>>>,
@@ -447,7 +447,7 @@ impl Vfs {
         let _ = self.remover.set(remover);
     }
 
-    /// Whether a remover is installed (`client-delete` experiment is on).
+    /// Whether file managers can request download deletes.
     pub fn can_remove(&self) -> bool {
         self.remover.get().is_some()
     }

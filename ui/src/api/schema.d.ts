@@ -1794,8 +1794,8 @@ export interface paths {
          */
         get: operations["get_settings"];
         /**
-         * Replaces settings. Older documents that omit `notification_destinations` or
-         *     `queue.history_retention_days` keep the respective saved values. Send `[]` to clear
+         * Replaces settings. Older documents that omit `notification_destinations`,
+         *     `webdav.client_delete` or `queue.history_retention_days` keep the saved values. Send `[]` to clear
          *     destinations or `null` for indefinite completed download history.
          */
         put: operations["put_settings"];
@@ -2232,6 +2232,7 @@ export interface components {
         AdvancedDefaults: {
             /** Format: int32 */
             check_percent: number;
+            client_delete: boolean;
             epoch_times: boolean;
             /** Format: int32 */
             history_retention_days: number;
@@ -6057,6 +6058,7 @@ export interface components {
             update: components["schemas"]["UpdateSettings"];
             /**
              * @default {
+             *       "client_delete": false,
              *       "download_key": "",
              *       "password": "",
              *       "user": "admin"
@@ -6089,8 +6091,8 @@ export interface components {
             locked: string[];
             /**
              * @description Saved changes that apply only after a restart (mount directory, built-in FUSE
-             *     mount on or off, read-ahead memory, FUSE tuning, PAR2 repair, experiments, remote
-             *     rclone mount).
+             *     mount on or off, file manager deletes, read-ahead memory, FUSE tuning, PAR2 repair,
+             *     experiments, remote rclone mount).
              */
             restart_required: boolean;
             /**
@@ -6664,8 +6666,13 @@ export interface components {
              */
             at: number;
         };
-        /** @description `WebDAV` login, separate from the UI login. */
+        /** @description `WebDAV` login, separate from the UI login, and file manager permissions. */
         WebDav: {
+            /**
+             * @description Allow permanent deletes over `WebDAV` and FUSE in categories no Arr uses. Requires a restart.
+             * @default false
+             */
+            client_delete: boolean;
             /**
              * @description `downloadKey` that `/view` links must carry.
              * @default

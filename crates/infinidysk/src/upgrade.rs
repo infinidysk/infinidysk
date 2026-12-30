@@ -274,9 +274,10 @@ pub fn settings(cs: &Config, default_cache_dir: &str) -> anyhow::Result<Upgrade>
     }
     if flag(cs, "webdav.enforce-readonly") == Some(false) {
         notes.push(
-            "WebDAV is read-only now: deleting under /content or a completed folder under \
-             /completed-symlinks no longer removes files or history. Delete files on the \
-             Explorer page; Arr deletes, health checks and maintenance still remove them"
+            "The 1.x read-only switch does not grant delete access. To permit permanent deletes \
+             under /content in categories no Arr uses, turn on “Allow deletions” in Settings → \
+             WebDAV → Advanced settings and restart. Deleting a link under /completed-symlinks \
+             only hides it temporarily."
                 .to_owned(),
         );
     }

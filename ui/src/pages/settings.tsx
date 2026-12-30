@@ -186,7 +186,7 @@ const categoryTitles: Record<Slug, MessageKey> = {
 /** The line under each category name. */
 const categoryDescriptions: Record<Slug, MessageKey> = {
   providers: "settings.category.providers.description",
-  webdav: "settings.category.webdav.description",
+  webdav: "settings.category.webdav.overview",
   mount: "settings.category.mount.description",
   performance: "settings.category.performance.description",
   arr: "settings.category.arr.description",
@@ -731,7 +731,7 @@ function RestartBanner({ required }: { required: boolean }) {
             <AlertDialogDescription>
               {/* Whole sentences, each its own message, shown one after another. */}
               {[
-                t("settings.restart.applies"),
+                t("settings.restart.changes"),
                 reads + imports === 0 && t("settings.restart.idle"),
                 reads > 0 && t("settings.restart.streams", { count: reads }),
                 imports > 0 && t("settings.restart.imports", { count: imports }),
@@ -1022,7 +1022,7 @@ export function Settings() {
     const message = invalid(path, ...also);
     return message && <span lang="en">{message}</span>;
   };
-  type Groups = Pick<Doc, "health" | "queue" | "mount"> & { "auth.oidc": Schemas["Oidc"] };
+  type Groups = Pick<Doc, "health" | "queue" | "mount" | "webdav"> & { "auth.oidc": Schemas["Oidc"] };
   const advanced = <S extends keyof Groups>(section: S, key: keyof Groups[S] & keyof typeof defaults) => {
     const path = `${section}.${key}`;
     const reset = () => {
@@ -1776,6 +1776,31 @@ export function Settings() {
                     </>
                   )}
                 </SettingsPanel>
+                <AdvancedSettings fields={{ "dav-client-delete": advanced("webdav", "client_delete") }}>
+                  <SettingsPanel>
+                    <div>
+                      <Toggle
+                        id="dav-client-delete"
+                        label={
+                          <span className="flex flex-wrap items-center gap-y-1 leading-snug">
+                            {label(t("settings.webdav.client_delete"), "webdav.client_delete")}
+                          </span>
+                        }
+                        hint={t("settings.webdav.client_delete_hint")}
+                        disabled={locked("webdav.client_delete")}
+                        checked={draft.webdav.client_delete}
+                        onChange={(client_delete) => patch("webdav", { client_delete })}
+                      />
+                      <HowItWorks label={t("settings.webdav.client_delete_how")}>
+                        <li>
+                          <Trans i18nKey="settings.webdav.client_delete_scope" components={{ code: <code /> }} />
+                        </li>
+                        <li>{t("settings.webdav.client_delete_protection")}</li>
+                        <li>{t("settings.webdav.client_delete_history")}</li>
+                      </HowItWorks>
+                    </div>
+                  </SettingsPanel>
+                </AdvancedSettings>
               </Section>
             )}
 
