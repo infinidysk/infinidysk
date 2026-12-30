@@ -19,8 +19,8 @@ impl PinArticle {
     // Reserve at least the required span, or the entire known copy.
     fn bytes(&self, entry: Option<&Entry>) -> u64 {
         let payload = self.id.len() as u64 + u64::from(self.expect.min_len);
-        // A v2 file can already cover the span at the old capacity limit.
-        // The writer checks any extra space before replacing the file.
+        // A smaller v2 file may cover the span. Confirm its header before
+        // reserving less than a new write would need.
         entry
             .filter(|e| e.bytes >= super::V2_HEADER as u64 + payload)
             .map_or(HEADER as u64 + payload, |e| e.bytes)
@@ -253,9 +253,9 @@ impl Disk {
             {
                 return Err(PinError::Conflict);
             }
-            let a = distinct
+            let (a, _) = distinct
                 .entry(key(&article.id))
-                .or_insert_with(|| article.clone());
+                .or_insert_with(|| (article.clone(), 0));
             if a.id != article.id {
                 return Err(PinError::Conflict);
             }
@@ -264,10 +264,27 @@ impl Disk {
         // A writer may already have checked this key and be renaming a
         // larger ordinary copy. Charge its final size before promoting it.
         let _changes = self.changes.lock().await;
-        if mode == PinMode::CachedOnly {
+        let mut check_headers = mode == PinMode::CachedOnly;
+        {
+            let index = self.lock();
+            for (&k, (a, bytes)) in &mut distinct {
+                *bytes = a.bytes(index.entry(k));
+                check_headers |= *bytes < a.bytes(None);
+            }
+            drop(index);
+        }
+        if check_headers {
             let disk = Arc::clone(self);
             distinct = tokio::task::spawn_blocking(move || {
-                distinct.retain(|&k, a| disk.matches_cached(k, a));
+                distinct.retain(|&k, (a, bytes)| {
+                    if mode == PinMode::CachedOnly {
+                        return disk.matches_cached(k, a);
+                    }
+                    if *bytes < a.bytes(None) && !disk.matches_cached(k, a) {
+                        *bytes = a.bytes(None);
+                    }
+                    true
+                });
                 distinct
             })
             .await
@@ -277,7 +294,11 @@ impl Disk {
         let mut index = self.lock();
         let mut additional = 0_u64;
         let mut missing = 0_u64;
-        for (&k, a) in &distinct {
+        for (&k, (a, bytes)) in &mut distinct {
+            // The startup scan can discover a larger entry during restore.
+            if let Some(entry) = index.entry(k) {
+                *bytes = (*bytes).max(entry.bytes);
+            }
             if let Some(p) = index.pins.get(&k) {
                 let required = overlap(p.required(), a.expect)?;
                 if let Some(posted) = p.verified
@@ -289,15 +310,14 @@ impl Disk {
                 {
                     return Err(PinError::Conflict);
                 }
-                let extra = a.bytes(p.entry.as_ref()).saturating_sub(p.bytes);
+                let extra = bytes.saturating_sub(p.bytes);
                 additional = additional.checked_add(extra).ok_or(PinError::Conflict)?;
                 missing += extra;
                 continue;
             }
-            let bytes = a.bytes(index.entries.get(&k));
-            additional = additional.checked_add(bytes).ok_or(PinError::Conflict)?;
-            if index.entries.get(&k).is_none_or(|e| e.bytes != bytes) {
-                missing = missing.saturating_add(bytes);
+            additional = additional.checked_add(*bytes).ok_or(PinError::Conflict)?;
+            if index.entries.get(&k).is_none_or(|e| e.bytes != *bytes) {
+                missing = missing.saturating_add(*bytes);
             }
         }
         if mode != PinMode::Restore {
@@ -313,12 +333,12 @@ impl Disk {
             .checked_add(additional)
             .ok_or(PinError::Conflict)?;
         let mut keys = Vec::with_capacity(distinct.len());
-        for (k, a) in distinct {
+        for (k, (a, bytes)) in distinct {
             keys.push((k, a.expect));
             if let Some(p) = index.pins.get_mut(&k) {
                 p.shared.push(a.expect);
                 p.restored &= mode != PinMode::New;
-                p.bytes = p.bytes.max(a.bytes(p.entry.as_ref()));
+                p.bytes = p.bytes.max(bytes);
             } else {
                 let entry = index.entries.remove(&k);
                 index.protected += entry.map_or(0, |e| e.bytes);
@@ -329,7 +349,7 @@ impl Disk {
                         first: a.expect,
                         restored: mode == PinMode::Restore,
                         shared: Vec::new(),
-                        bytes: a.bytes(entry.as_ref()),
+                        bytes,
                         verified: None,
                     },
                 );
@@ -502,6 +522,15 @@ mod tests {
         .unwrap();
         let k = key(&a.id);
         disk.lock().entries.get_mut(&k).unwrap().used = 1;
+        // The short v3 copy occupies the same space as a longer v2 copy.
+        let mut longer = a.clone();
+        longer.expect = Expect::exact(0, 5);
+        disk.set_limits(a.bytes(None), 3600);
+        assert!(matches!(
+            disk.reserve(&[longer], PinMode::New).await,
+            Err(PinError::Capacity { disk: false, .. })
+        ));
+        disk.set_limits(1 << 20, 3600);
         let mut lease = disk
             .reserve(&[a.clone(), b.clone()], PinMode::New)
             .await
