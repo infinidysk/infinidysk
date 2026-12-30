@@ -6077,7 +6077,7 @@ async fn a_par2_index_continues_where_the_selected_header_ends() {
     let indexed = set_fixture_a_bin();
     let index = fixture("par2/tests/fixtures/set.par2");
     // The two splits cut through the file description and slice hashes respectively.
-    for boundary in [180, 600] {
+    for (boundary, displaced) in [(180, false), (600, false), (180, true), (600, true)] {
         let source = post("a", "0123abcdef", &indexed, 20_000);
         let parts = |at: usize, [a, b]: [usize; 2]| {
             [
@@ -6085,8 +6085,11 @@ async fn a_par2_index_continues_where_the_selected_header_ends() {
                 placed("right@test", b, 2, index.len(), at, &index[at..]),
             ]
         };
-        let primary = parts(boundary, [2, 1]);
-        let backup = parts(boundary + 20, [1, 2]);
+        let primary = parts(boundary, if displaced { [1, 2] } else { [2, 1] });
+        let mut backup = parts(boundary + 20, if displaced { [2, 1] } else { [1, 2] });
+        if displaced {
+            backup.swap(0, 1);
+        }
         let xml = nzb_segments(
             [("0123abcdef", source.as_slice()), ("set.par2", &backup[..])]
                 .into_iter()
@@ -6114,7 +6117,7 @@ async fn a_par2_index_continues_where_the_selected_header_ends() {
 }
 
 #[tokio::test]
-async fn a_displaced_par2_header_keeps_earlier_entries_in_decoded_order() {
+async fn reordered_par2_articles_are_read_in_decoded_order() {
     let indexed = set_fixture_a_bin();
     let index = fixture("par2/tests/fixtures/set.par2");
     let expected = infinidysk_par2::read(&index).set_id.unwrap();
@@ -6129,6 +6132,7 @@ async fn a_displaced_par2_header_keeps_earlier_entries_in_decoded_order() {
         ("set.par2", &two, &[1, 0]),
         ("opaque", &several, &[2, 0, 1, 3, 4, 5]),
         ("set.par2", &several, &[1, 0, 2, 3, 4, 5]),
+        ("set.par2", &several, &[0, 2, 1, 3, 4, 5]),
     ] {
         let listed = listing(parts, order);
         let xml = nzb(&[

@@ -89,12 +89,11 @@ pub(super) async fn read_par2(
         let listing = &listings[i];
         let posting = &listing.ids;
         // Header discovery has already tried every entry through `start`.
-        let mut remaining = (0..start)
-            .chain(start + 1..posting.len())
-            .take(PAR2_MAX_ARTICLES.saturating_sub(start + 1));
+        let mut remaining = (0..start).chain(start + 1..posting.len());
+        let mut requests = start + 1;
         let mut pending: HashMap<u64, Body> = HashMap::new();
         let mut admitted = data.len();
-        loop {
+        'packets: loop {
             let described = || {
                 let index = reader.index();
                 let whole = |id| {
@@ -108,34 +107,37 @@ pub(super) async fn read_par2(
             {
                 break;
             }
-            // The entry before a displaced header can be the next part,
-            // a later part or a repost. Feed only contiguous bytes to the
-            // packet reader. Waiting articles share its byte limit.
+            // Even with the header first, later entries can be reordered.
+            // Feed only contiguous bytes. Waiting articles share the limit.
             let at = reader.buffered() as u64;
             let body = if let Some(body) = pending.remove(&at) {
                 body
             } else {
-                if articles >= PAR2_TOTAL_ARTICLES || admitted >= limit {
+                if admitted >= limit {
                     break;
                 }
                 let Some(index) = remaining.next() else {
                     break;
                 };
-                articles += 1;
-                // Providers can split the same index at different offsets.
-                // A displaced header still needs out-of-order reads below.
-                let expect =
-                    (start == 0).then(|| Expect::at(at).with_number(listing.numbers[index]));
-                let body = match request(job, &posting[index], expect, false).await? {
-                    Reply::Found(body, _) => body,
-                    Reply::Misplaced(_) => {
-                        // A source file can start with PAR2 magic. This read
-                        // rules out inferring its layout from just the ends.
-                        nonuniform.insert(i);
-                        break;
+                // Prefer the continuation of the selected split. If no provider
+                // fits, keep the observed range for later in decoded order.
+                let mut expect = Some(Expect::at(at).with_number(listing.numbers[index]));
+                let body = loop {
+                    if requests >= PAR2_MAX_ARTICLES || articles >= PAR2_TOTAL_ARTICLES {
+                        break 'packets;
                     }
-                    Reply::Missing(_) if start != 0 => continue,
-                    Reply::Missing(_) => break,
+                    requests += 1;
+                    articles += 1;
+                    match request(job, &posting[index], expect, false).await? {
+                        Reply::Found(body, _) => break body,
+                        Reply::Misplaced(_) if expect.is_some() => {
+                            // This can also be a source file beginning with PAR2 magic.
+                            nonuniform.insert(i);
+                            expect = None;
+                        }
+                        Reply::Missing(_) if start == 0 && expect.is_some() => break 'packets,
+                        Reply::Missing(_) | Reply::Misplaced(_) => continue 'packets,
+                    }
                 };
                 if body.data.len() > limit - admitted {
                     break;
