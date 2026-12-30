@@ -535,15 +535,21 @@ impl Cache {
         if self.enabled.load(Ordering::Relaxed) {
             #[cfg(test)]
             self.paused();
-            let preferred = checked.is_some() && entry.posted.preferred(checked);
-            if preferred && !matches!(replacement, Some(Replacement::Backup)) {
+            if checked.is_some_and(|e| e.offset.is_some())
+                && entry.posted.preferred(checked)
+                && !matches!(replacement, Some(Replacement::Backup))
+            {
                 self.memory.insert(message_id.into(), entry);
             } else {
                 let key: Arc<str> = message_id.into();
                 // Check and replace under the same shard lock. An unchecked
                 // insert has no bounds, so it never displaces an existing copy.
                 if let EntryResult::Vacant(slot) = self.memory.entry(&key, None, |_, old| {
-                    if !old.placed(checked) || (preferred && !old.posted.preferred(checked)) {
+                    if checked.is_some_and(|e| {
+                        entry
+                            .posted
+                            .improves(entry.data.len(), old.posted, old.data.len(), e)
+                    }) {
                         *old = entry.clone();
                     }
                     EntryAction::Retain(())
@@ -745,11 +751,10 @@ impl Cache {
     /// A hedge can finish after the primary, even before the reader polls either.
     pub(super) fn keep_hedge(&self, message_id: &str, body: &Body, expect: Option<Expect>) {
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let checked = expect.filter(|e| e.offset.is_some());
         self.keep(
             message_id,
             &Entry::new(body),
-            checked,
+            expect,
             Some(Replacement::Backup),
         );
     }
@@ -769,11 +774,6 @@ impl Cache {
             Err(error) => return lookup.select(Err((Arc::new(error), exhausted))),
         };
         let entry = Entry::new(&body);
-        // An as-posted retry can improve the number for the same byte
-        // range, but cannot certify a change in placement.
-        let same_range = lookup.fallback.as_ref().is_some_and(|(old, _)| {
-            old.posted.offset == body.offset && old.data.len() == body.data.len()
-        });
         let replace_disk = lookup.replace;
         let hit = lookup.select(Ok(Hit {
             entry,
@@ -781,8 +781,7 @@ impl Cache {
             exhausted_part: body.part.filter(|_| exhausted),
         }))?;
         if hit.tier.is_none() {
-            let checked = expect.filter(|e| e.offset.is_some() || same_range);
-            self.keep(message_id, &hit.entry, checked, replace_disk);
+            self.keep(message_id, &hit.entry, expect, replace_disk);
         }
         Ok(hit)
     }

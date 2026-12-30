@@ -42,6 +42,16 @@ impl Posted {
             .is_none_or(|e| e.number.is_none() || (self.part.is_some() && !e.conflicts(self.part)))
     }
 
+    /// An as-posted retry can improve the number only for the same decoded
+    /// range. Compare with the copy present when each tier commits the write.
+    pub(super) fn improves(self, len: usize, old: Self, old_len: usize, expect: Expect) -> bool {
+        if expect.offset.is_none() && (self.offset, len) != (old.offset, old_len) {
+            return false;
+        }
+        !expect.admits(old.offset, old_len as u64)
+            || (self.preferred(Some(expect)) && !old.preferred(Some(expect)))
+    }
+
     fn header_len(self) -> usize {
         if self.part.is_some() {
             HEADER
@@ -868,7 +878,7 @@ impl Disk {
         if !pin
             && let Some(expect) = write
                 .expect
-                .filter(|e| write.backup || e.conflicts(write.posted.part))
+                .filter(|e| write.backup || e.offset.is_none() || e.conflicts(write.posted.part))
             // During the scan an absent index entry tells us nothing.
             // Afterwards, recheck can forget an unreadable file for replacement.
             && (self.indexing.load(Ordering::Acquire) || self.lock().entry(key).is_some())
@@ -876,8 +886,9 @@ impl Disk {
             match tokio::fs::read(self.path(key)).await {
                 Ok(file) => {
                     if let Ok((data, posted)) = decode(file, &write.message_id)
-                        && expect.admits(posted.offset, data.len() as u64)
-                        && (posted.preferred(Some(expect)) || !write.posted.preferred(Some(expect)))
+                        && !write
+                            .posted
+                            .improves(write.data.len(), posted, data.len(), expect)
                     {
                         return Ok(());
                     }
@@ -1116,6 +1127,53 @@ mod tests {
         assert_eq!(warned.due(start + WARN_EVERY * 9 / 10), None);
         assert_eq!(warned.due(start + WARN_EVERY), Some(2));
         assert_eq!(warned.due(start + WARN_EVERY * 2), Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_relaxed_hedge_only_upgrades_the_same_range_in_both_caches() {
+        use crate::{Cache, CacheConfig, DiskConfig};
+        use infinidysk_nntp::Body;
+
+        let dir = std::env::temp_dir().join(format!("infinidysk-hedge-{}", std::process::id()));
+        let cache = Cache::new(true, 1 << 20);
+        cache
+            .configure(&CacheConfig {
+                memory_enabled: true,
+                memory_bytes: 1 << 20,
+                disk: Some(DiskConfig {
+                    dir: dir.clone(),
+                    max_bytes: 1 << 30,
+                    max_age: Duration::from_secs(3600),
+                }),
+            })
+            .await;
+        let disk = Disk::open(dir.clone(), 1 << 30, 3600).await.unwrap();
+        until(|| !disk.stats().indexing).await;
+        let body = |part, offset, data: &'static str| Body {
+            data: data.into(),
+            offset,
+            part: Some(part),
+            total: Some(5),
+            file_size: 20,
+            announced: data.len() as u64,
+        };
+        let relaxed = Expect::exact(8, 4)
+            .with_number(std::num::NonZeroU32::new(3))
+            .as_posted();
+        for (id, part, offset, data, wanted, expected) in [
+            ("upgrade", 4, 4, "good", 3, "good"),
+            ("equal", 3, 4, "late", 3, "held"),
+            ("moved", 4, 0, "late", 4, "held"),
+            ("short", 4, 4, "bad", 4, "held"),
+        ] {
+            cache.insert(id, &body(part, 4, "held"));
+            cache.keep_hedge(id, &body(3, offset, data), relaxed);
+            until(|| disk.queued_bytes.load(Ordering::Relaxed) == 0).await;
+            let exact = Expect::exact(4, 4).with_number(std::num::NonZeroU32::new(wanted));
+            assert!(cache.has_memory_hit(id, Some(exact)), "{id}");
+            assert_eq!(disk.get(id, None).await.unwrap().0, expected, "{id}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
