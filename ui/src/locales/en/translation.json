@@ -3237,11 +3237,17 @@
       "description": "Choosing a result opens the setting. It changes nothing.",
       "none": "No settings match",
       "results_one": "{{count, number}} result",
+      "elsewhere": "Theme and language are at the bottom of the main menu. Logs are on the System page.",
       "results_other": "{{count, number}} results",
       "results_label": "Settings found",
       "shortcut_ctrl": "Ctrl K",
       "words": {
         "access": "login, authentication, security, users, Swagger",
+      "within": {
+        "arr": "In each instance",
+        "notification": "In each service",
+        "provider": "In each provider"
+      },
         "arr": "Sonarr, Radarr, Lidarr, Chaptarr, Sportarr, Whisparr",
         "auto_repair": "search again, redownload, missing articles",
         "backup_database": "schedule, restore, export, dump",

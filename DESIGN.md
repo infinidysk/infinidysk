@@ -737,9 +737,10 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 
 **Settings search**
 
-- A new setting gets a row in `ui/src/settings-index.ts`, in the order of the page; the type check fails without one. The row points at the messages the page shows, so the search follows a wording fix. A field in a sheet has no row: add its label to its category (`categoryMatches`). No check covers those.
+- A new setting gets a row in `ui/src/settings-index.ts`, in the order of the page; the type check fails without one. The row points at the messages the page shows, so the search follows a wording fix. A field in a sheet has no row: add its label to `sheetMatches`. A button or an address that is only copied goes into `pageMatches`. No check covers those.
 - Add search words (`settings.search.words`) only for what people type and the other text lacks, such as "retention" or "1.x".
-- A result shows the label and, below it, the category and the panel. Choosing it moves to the control. It never changes a value or starts a job.
+- Whole words come before a match inside a word, and a category before the settings that match as well. While nothing is typed, the list holds everything, one block for each category.
+- A result shows the label and, below it, the category and the panel. A category is `font-medium`. When those lack a typed word, a third line shows the sentence that has it, and for a field in a sheet where that is ("In each provider · Port"). Search words are never shown. When nothing matches, the dialog says where theme, language and logs are. Choosing a result moves to the control. It never changes a value or starts a job.
 
 **Saving**
 

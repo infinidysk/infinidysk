@@ -71,7 +71,7 @@ test("a setting path finds its setting, or what holds it when it has no place of
   assert.deepEqual(paths.filter(([path]) => find(path, { on: true }).length === 0), [], "every path finds something");
 });
 
-test("the start of a label comes first, then its later words, a part of a word, search words and hints", () => {
+test("the start of a label comes first, then its later words, search words and hints, and a part of a word late", () => {
   const found = find("read");
   const ranked = [
     "performance.read_ahead_mb", // Read-ahead per file
@@ -83,6 +83,27 @@ test("the start of a label comes first, then its later words, a part of a word, 
   const part = find("load");
   assert.ok(part.includes("remove-unread-downloads") && part.includes("webdav.client_delete"), part.join(", "));
   assert.ok(part.indexOf("remove-unread-downloads") < part.indexOf("webdav.client_delete"), "downLOADs in a label, then in a hint");
+  // Not the many "imPORT"s first, but what has a port. Of equal matches the category comes first.
+  assert.deepEqual(find("port").slice(0, 3), ["providers", "webdav", "download-client"]);
+  assert.equal(find("sabnzbd")[0], "download-client");
+});
+
+test("a result says why it was found, unless its label and place show it", () => {
+  const why = (key: string, typed: string, language?: string) => {
+    const found = index.reason(all({}, language).find((entry) => entry.key === key)!, typed);
+    return found && [found.within?.text, found.text];
+  };
+  assert.deepEqual(why("providers", "max connections"), ["In each provider", "Connections"]);
+  assert.deepEqual(why("download-client", "port"), [undefined, "Port"]);
+  assert.match(why("performance.fuse_max_readahead_kb", "docker")![1]!, /Docker/);
+  assert.equal(why("webdav.password", "webdav password"), undefined);
+  // Only a search word has it, and no page shows those.
+  assert.equal(why("performance.disk_cache_enabled", "ssd"), undefined);
+  // A sentence with a placeholder does not read well without its value.
+  assert.ok(!all().some((entry) => entry.sentences.some((sentence) => /[{}<>]/.test(sentence.text))));
+  // An English word on a translated page.
+  const english = index.reason(all({}, "de").find((entry) => entry.key === "webdav.password")!, "password");
+  assert.deepEqual([english?.text, english?.lang], ["Password", "en"]);
 });
 
 test("a very long text does not fail", () => {
