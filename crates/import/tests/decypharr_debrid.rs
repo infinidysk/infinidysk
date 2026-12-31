@@ -513,6 +513,15 @@ async fn only_what_decypharr_still_serves_keeps_its_mount() {
     assert_eq!(install.survey.debrid.skipped.len(), 3);
     assert!(!install.survey.needs_source());
 
+    // An account that we do not support serves nothing by itself.
+    let account = |config: &mut serde_json::Value| {
+        let account = serde_json::json!({"name": "alldebrid", "api_key": "placeholder-three"});
+        config["debrids"].as_array_mut().unwrap().push(account);
+    };
+    let survey = installed(&store, account).await.survey;
+    assert_eq!(survey.debrid.accounts[&Home::AllDebrid], 1);
+    assert!(!survey.needs_source());
+
     // Symlinks through a folder that is named like one of ours are not carried over.
     let note = "Rename it there, or point those symlinks through __all__, and import again";
     assert!(!install.survey.to_string().contains(note));

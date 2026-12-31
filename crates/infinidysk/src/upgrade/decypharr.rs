@@ -735,15 +735,14 @@ mod tests {
         std::fs::create_dir_all(&config).unwrap();
         // The default saved mount would hide config. The runtime override is temporary.
         let cache = "/mnt/infinidysk/config/cache".to_owned();
-        // An account that only Decypharr supports makes the library a mixed one.
+        // A folder named like one of ours makes the library a mixed one.
         for version in ["v25", "v272"] {
             let copy = config.join(version);
             copy_dir(&fixtures().join(version), &copy);
             let file = copy.join("config.json");
             let mut settings: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-            let other = serde_json::json!({"name": "alldebrid", "api_key": "placeholder-other"});
-            settings["debrids"].as_array_mut().unwrap().push(other);
+            settings["virtual_folders"] = serde_json::json!([{"name": "README"}]);
             std::fs::write(file, settings.to_string()).unwrap();
         }
         let source = |version: &str| format!("decypharr:{}", config.join(version).display());

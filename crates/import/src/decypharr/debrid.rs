@@ -143,14 +143,10 @@ impl DebridSurvey {
         total(&self.shown)
     }
 
-    /// Whether Decypharr still serves something that this import leaves behind, or has an
-    /// account of a service we do not support.
+    /// Whether Decypharr still serves something that this import leaves behind.
     #[must_use]
     pub fn needs_source(&self) -> bool {
-        self.inconsistent > 0
-            || self.linked > 0
-            || self.skipped.keys().any(|skip| skip.is_served())
-            || self.accounts.keys().any(|home| home.service().is_none())
+        self.inconsistent > 0 || self.linked > 0 || self.skipped.keys().any(|skip| skip.is_served())
     }
 }
 
