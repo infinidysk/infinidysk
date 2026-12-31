@@ -466,6 +466,11 @@ impl Discovery {
                 let Some(item) = item_at(db, &path).await.map_err(|e| e.to_string())? else {
                     continue;
                 };
+                // Equal names do not make a SAB download the source of a torrent file. Its
+                // link decides, or the history of a torrent client.
+                if item.kind == ItemKind::TorrentFile {
+                    continue;
+                }
                 let made_by = db.job_at(&dir).await.map_err(|e| e.to_string())?;
                 if owned_items.contains(&item.id) || made_by.is_some_and(|(id, _)| Some(id) != job)
                 {
@@ -1117,7 +1122,7 @@ mod tests {
         check_imported_pointers(true).await;
     }
 
-    /// A Sonarr with two files. Its history knows one, as the download of the old app.
+    /// A Sonarr with three files. Its history knows two, as downloads of the old app.
     async fn sonarr() -> Arr {
         use axum::Json;
         use serde_json::json;
@@ -1128,18 +1133,24 @@ mod tests {
                 "/api/v3/series" => json!([{"id": 5}]),
                 "/api/v3/episodefile" => json!([
                     {"id": 91, "seriesId": 5, "path": "/tv/1.mkv"},
-                    {"id": 92, "seriesId": 5, "path": "/tv/2.mkv"}
+                    {"id": 92, "seriesId": 5, "path": "/tv/2.mkv"},
+                    {"id": 93, "seriesId": 5, "path": "/tv/3.mkv"}
                 ]),
-                "/api/v3/history" => json!({"totalRecords": 1, "records": [{
-                    "id": 7,
-                    "eventType": "downloadFolderImported",
-                    "downloadId": format!("{:040X}", 2),
-                    "data": {
-                        "droppedPath": "/data/links/tv-1/202/1.mkv",
-                        "importedPath": "/tv/1.mkv",
-                        "fileId": "91"
-                    }
-                }]}),
+                "/api/v3/history" => {
+                    let records = [(91, "202/1.mkv"), (93, "201/201.mkv")].map(|(id, dropped)| {
+                        json!({
+                            "id": id,
+                            "eventType": "downloadFolderImported",
+                            "downloadId": format!("{id:040X}"),
+                            "data": {
+                                "droppedPath": format!("/data/links/tv-1/{dropped}"),
+                                "importedPath": format!("/tv/{}.mkv", id - 90),
+                                "fileId": id.to_string()
+                            }
+                        })
+                    });
+                    json!({"totalRecords": records.len(), "records": records})
+                }
                 _ => json!([]),
             })
         };
@@ -1158,6 +1169,28 @@ mod tests {
 
     #[tokio::test]
     async fn the_daily_run_finds_the_owner_of_imported_debrid_files() {
+        check_debrid_owners(Db::connect("sqlite::memory:").await.unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn the_daily_run_finds_the_owner_of_imported_debrid_files_on_postgres() {
+        let Ok(base) = std::env::var("INFINIDYSK_TEST_POSTGRES_URL") else {
+            eprintln!("skipped: INFINIDYSK_TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let name = format!("infinidysk_test_{}", Uuid::new_v4().simple());
+        let admin = sqlx::PgPool::connect(&base).await.unwrap();
+        let run = async |sql: String| {
+            let sql = sqlx::AssertSqlSafe(sql);
+            sqlx::query(sql).execute(&admin).await.unwrap();
+        };
+        run(format!("CREATE DATABASE {name}")).await;
+        let url = crate::database::test_postgres_url(&base, &name);
+        check_debrid_owners(Db::connect(&url).await.unwrap()).await;
+        run(format!("DROP DATABASE {name} WITH (FORCE)")).await;
+    }
+
+    async fn check_debrid_owners(db: Db) {
         use std::path::Path;
         use std::sync::Arc;
 
@@ -1176,7 +1209,8 @@ mod tests {
             let target = Path::new("/mnt/decypharr").join(target);
             std::os::unix::fs::symlink(target, lib.path().join(name)).unwrap();
         }
-        let db = Db::connect("sqlite::memory:").await.unwrap();
+        // The history knows this one as a download too, but no link leads to it from here.
+        std::fs::write(lib.path().join("3.mkv"), "x").unwrap();
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../import/tests/fixtures/decypharr/debrid-v272");
         let install = infinidysk_import::decypharr::prepare(&source, |_| {})
@@ -1227,6 +1261,8 @@ mod tests {
             let hosted = db.torrent_file(item).await.unwrap().unwrap();
             assert_eq!(hosted.handoff, HandoffState::Imported, "{name}");
         }
+        let item = db.item_by_path("/content/tv-1/201/201.mkv").await.unwrap();
+        assert_eq!(item.unwrap().kind, ItemKind::TorrentFile);
         assert_eq!(owners.len(), 2);
     }
 
