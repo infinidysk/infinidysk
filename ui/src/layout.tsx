@@ -1,5 +1,5 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Component, type ReactNode, Suspense, useEffect, useRef, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Component, type ReactNode, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, Outlet, useLocation } from "react-router";
 import { toast } from "sonner";
@@ -41,15 +41,18 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { api, body } from "./api/client";
+import { api, body, HttpError } from "./api/client";
 import { authKey, useAuth, Wordmark } from "./auth";
+import { connection, PROBE_REQUEST_MS, TICK_MS, useConnection, whenBack } from "./connection";
+import { ConnectionNotice, Reconnecting, SlowRefresh } from "./connection-notice";
 import { troubledFiles } from "./debrid";
 import { useActiveTorrents, useDebridAccounts, useDebridOnly } from "./debrid-accounts";
 import { buildChannel, num, rate } from "./format";
 import { browserLanguage, languages, type MessageKey, setLanguage, storedLanguage } from "./i18n";
 import { LibraryBanner } from "./library";
+import { type Live, showAnswer, showStreamed, useLive } from "./live-sample";
 import { WhatsNew } from "./whats-new";
-import { liveRefresh } from "./live";
+import { liveRefresh, reloadFailed } from "./live";
 import { MaintenanceNow } from "./maintenance";
 import { setTheme, type Theme, useTheme } from "./theme";
 import { Loading } from "./ui";
@@ -64,9 +67,10 @@ const pages: { to: string; label: MessageKey; icon: LucideIcon }[] = [
   { to: "/settings", label: "layout.nav.settings", icon: Settings },
 ];
 
-/** Refetches whatever the server says changed. */
+/** Refetches whatever the server says changed, and knows when it stops saying anything. Returns "try now". */
 function useLiveUpdates() {
   const client = useQueryClient();
+  const again = useRef(async () => {});
   useEffect(() => {
     let source: EventSource;
     let retry: number | undefined;
@@ -79,7 +83,9 @@ function useLiveUpdates() {
       for (const name of ["queue", "history", "health", "torrents", "resync"]) {
         source.addEventListener(name, () => refresh.change(name));
       }
-      source.addEventListener("live", (e) => client.setQueryData(["live"], JSON.parse((e as MessageEvent<string>).data)));
+      source.addEventListener("live", (e) => {
+        if (showStreamed(client, JSON.parse((e as MessageEvent<string>).data) as Live)) connection.heard();
+      });
       source.onopen = () => {
         // Reconnecting usually means the server restarted, perhaps on a new version.
         void client.invalidateQueries({ queryKey: ["status"] });
@@ -88,6 +94,7 @@ function useLiveUpdates() {
         if (dropped) {
           void client.invalidateQueries({ queryKey: ["whats-new"] });
           void client.invalidateQueries({ queryKey: ["release-notes"] });
+          reloadFailed(client);
         }
         dropped = false;
         refresh.opened();
@@ -100,13 +107,42 @@ function useLiveUpdates() {
         retry = window.setTimeout(connect, 5000);
       };
     };
+    // Without samples only a request can tell a server that is gone from a proxy that holds the stream back. The
+    // stream also says which lists changed, so while it is silent each answer refreshes them.
+    const probe = async () => {
+      try {
+        const sample = await body(api.GET("/api/v1/live", { signal: AbortSignal.timeout(PROBE_REQUEST_MS) }));
+        return () => {
+          showAnswer(client, sample);
+          refresh.change("reconnect");
+          reloadFailed(client);
+        };
+      } catch (error) {
+        if (error instanceof HttpError && error.status === 401) void client.invalidateQueries({ queryKey: authKey });
+        throw error;
+      }
+    };
     connect();
+    // The clock starts here, not when the tab opened: nothing was sent before the sign-in.
+    connection.heard();
+    // The stream can be back before a request is, and it may never have broken.
+    const stop = whenBack(connection, () => reloadFailed(client));
+    const ticker = window.setInterval(() => connection.tick(probe), TICK_MS);
+    again.current = () => {
+      source.close();
+      window.clearTimeout(retry);
+      connect();
+      return connection.ask(probe);
+    };
     return () => {
+      stop();
+      window.clearInterval(ticker);
       source.close();
       window.clearTimeout(retry);
       refresh.dispose();
     };
   }, [client]);
+  return useCallback(() => again.current(), []);
 }
 
 /** The fingerprinted entry script this tab loaded; it changes with every UI build. */
@@ -230,13 +266,11 @@ function Version() {
 function Now() {
   const { t } = useTranslation();
   // Kept fresh by the `live` server-sent event.
-  const query = useQuery({
-    queryKey: ["live"],
-    queryFn: () => body(api.GET("/api/v1/live")),
-    staleTime: Infinity,
-  });
+  const query = useLive();
   const live = query.data;
   const debridOnly = useDebridOnly();
+  const { state, at } = useConnection();
+  if (state === "stale" || state === "lost") return <Reconnecting at={at} />;
   if (query.isPending) return <div className="h-11.5" />;
   if (!live) return null;
   const busy = live.providers.reduce((n, p) => n + p.active, 0);
@@ -267,8 +301,15 @@ function Now() {
           </span>
         )}
       </Link>
+      {state === "polling" && <SlowRefresh />}
     </>
   );
+}
+
+/** In the top bar, where the live status is behind the menu button. */
+function TopBarConnection() {
+  const { state, at } = useConnection();
+  return state === "stale" || state === "lost" ? <Reconnecting at={at} compact /> : null;
 }
 
 function Account() {
@@ -281,7 +322,7 @@ function Account() {
   const mode = useQuery({
     queryKey: ["settings"],
     queryFn: () => body(api.GET("/api/v1/settings")),
-    enabled: auth.isSuccess && user == null,
+    enabled: auth.data !== undefined && user == null,
   }).data?.settings.auth.mode;
   const name =
     user ??
@@ -302,10 +343,15 @@ function Account() {
   const browserTag = storedLanguage() ? browserLanguage() : (i18n.resolvedLanguage ?? "en");
   const browserLanguageName = languages.find((l) => l.tag === browserTag)?.name ?? "English";
   const theme = useTheme();
-  const logout = async () => {
-    await api.POST("/api/v1/auth/logout");
-    await client.invalidateQueries();
-  };
+  const logout = useMutation({
+    mutationFn: () => body(api.POST("/api/v1/auth/logout")),
+    onSuccess: async () => {
+      // Not a refresh: that keeps the old answer when it fails, and with it the app on screen.
+      await client.resetQueries({ queryKey: authKey });
+      client.removeQueries({ type: "inactive" });
+    },
+    onError: (error) => toast.error(t("layout.account.sign_out_failed"), { description: error.message }),
+  });
   return (
     // Not modal: a modal menu marks the rest of the page `aria-hidden` while its links stay focusable (axe
     // `aria-hidden-focus`). Escape and a click outside still close it, and focus returns to the button.
@@ -367,7 +413,7 @@ function Account() {
         {user && (
           <>
             <DropdownMenuSeparator />
-            <DropdownMenuItem onSelect={() => void logout()}>
+            <DropdownMenuItem onSelect={() => logout.mutate()}>
               <LogOut /> {t("layout.account.sign_out")}
             </DropdownMenuItem>
           </>
@@ -498,7 +544,7 @@ export function Layout() {
   const open = openAt === location.key;
   const menuLabel = open ? t("layout.menu.close") : t("layout.menu.open");
   const menuButton = useRef<HTMLButtonElement>(null);
-  useLiveUpdates();
+  const reconnect = useLiveUpdates();
   // Escape closes the menu and returns focus to its button. A menu or tooltip open inside it closes first: Radix
   // marks the Escape it handled as default-prevented.
   useEffect(() => {
@@ -535,6 +581,9 @@ export function Layout() {
         <header className="bg-sidebar sticky top-0 z-30 border-b lg:hidden">
           <div className="flex h-12 items-center justify-between px-3">
             <Brand />
+            <span className="mr-2 ml-auto">
+              <TopBarConnection />
+            </span>
             <Tooltip>
               <TooltipTrigger asChild>
                 {/* 36px, with a 44px hit area for touch. */}
@@ -564,6 +613,7 @@ export function Layout() {
           )}
         </header>
         <main id="main" tabIndex={-1} className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 outline-none lg:px-8 lg:py-8">
+          <ConnectionNotice onRetry={reconnect} />
           <NewBuild>
             <WhatsNew />
           </NewBuild>

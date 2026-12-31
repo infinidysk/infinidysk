@@ -32,6 +32,9 @@ const BETWEEN_ADDS: Duration = Duration::from_secs(20);
 /// How long a service may fail to verify the token before the token counts as wrong.
 const DOUBT: Duration = Duration::from_mins(10);
 
+/// A limit that counts by the minute starts over within this, with a second for the clocks.
+pub(crate) const MINUTE: Duration = Duration::from_secs(61);
+
 /// What a service allows one account.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Rates {
@@ -65,6 +68,8 @@ struct Notes {
     /// An add runs, or the next one has to wait until then.
     adding: bool,
     next_add: Option<Instant>,
+    /// New links were shut out for longer than a minute.
+    shut_out: bool,
 }
 
 /// Never shows the token.
@@ -87,7 +92,7 @@ pub(crate) struct Answer {
     pub(crate) status: StatusCode,
     pub(crate) headers: HeaderMap,
     body: Vec<u8>,
-    path: &'static str,
+    pub(crate) path: &'static str,
 }
 
 impl Answer {
@@ -135,7 +140,7 @@ impl Line {
         self.requests.load(Ordering::Relaxed)
     }
 
-    fn gate(&self, path: &'static str) -> Arc<Gate> {
+    pub(crate) fn gate(&self, path: &'static str) -> Arc<Gate> {
         let (links, limits) = self.rates.links;
         let limits = if path == links {
             limits
@@ -144,6 +149,22 @@ impl Line {
         };
         let mut paths = self.paths.lock().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(paths.entry(path).or_insert_with(|| Gate::new(limits)))
+    }
+
+    /// Gives new links the limits of every other path, unless they were shut out before.
+    pub(crate) fn trust_links(&self) {
+        if !self.notes().shut_out {
+            self.limit_links(self.rates.path);
+        }
+    }
+
+    /// Whoever waits at the gate before goes on there.
+    fn limit_links(&self, limits: Limits) {
+        let gate = self.gate(self.rates.links.0);
+        if gate.limits.every != limits.every {
+            let mut paths = self.paths.lock().unwrap_or_else(PoisonError::into_inner);
+            paths.insert(self.rates.links.0, gate.relimited(limits));
+        }
     }
 
     fn notes(&self) -> MutexGuard<'_, Notes> {
@@ -240,12 +261,12 @@ impl Api<'_> {
         request: RequestBuilder,
     ) -> Result<Answer, Error> {
         let late = |after| Error::Throttled { after };
-        let gate = self.line.gate(path);
         let _turn = loop {
+            let gate = self.line.gate(path);
             drop(gate.enter(self.urgency).await.map_err(late)?);
             let turn = self.line.total.enter(self.urgency).await.map_err(late)?;
             // The path may have closed while this waited for its place among all calls.
-            if !gate.is_paused() {
+            if !self.line.gate(path).is_paused() {
                 break turn;
             }
         };
@@ -277,6 +298,11 @@ impl Api<'_> {
     /// Holds the path of `answer` back for every caller, because it gets too many calls.
     pub(crate) fn throttled(&self, answer: &Answer) -> Error {
         let after = retry_after(&answer.headers).unwrap_or(PAUSE);
+        let (links, careful) = self.line.rates.links;
+        if answer.path == links && after > MINUTE {
+            self.line.notes().shut_out = true;
+            self.line.limit_links(careful);
+        }
         self.line.gate(answer.path).pause(after);
         Error::Throttled { after }
     }
@@ -303,22 +329,28 @@ pub(crate) fn unix(date: Option<&str>) -> Option<i64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn line() -> Line {
+    impl Answer {
+        pub(crate) fn recorded(status: u16, path: &'static str, body: &str) -> Self {
+            Self {
+                status: StatusCode::from_u16(status).unwrap(),
+                headers: HeaderMap::new(),
+                body: body.into(),
+                path,
+            }
+        }
+    }
+
+    pub(crate) fn line() -> Line {
         let base = "http://127.0.0.1:1/".parse().unwrap();
-        let rates = Rates {
-            total: Limits::rate(Duration::ZERO, 1),
-            path: Limits::rate(Duration::ZERO, 1),
-            links: ("links", Limits::rate(Duration::ZERO, 1)),
-        };
         let http = crate::net::api_client().unwrap();
         Line::new(
             http,
             base,
             "placeholder-token".into(),
-            rates,
+            crate::torbox::RATES,
             Arc::default(),
         )
     }

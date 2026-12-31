@@ -4,13 +4,14 @@ import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } fro
 import { Trans, useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
+import { useOutdated } from "../connection";
 import { bytes, fixed, num, rate, seconds, time, timecode } from "../format";
 import i18n, { type MessageKey } from "../i18n";
 import { copyText, uuid } from "../settings";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Failure, Loading } from "../ui";
+import { Failure, Loading, NotRefreshed } from "../ui";
 import { parse, TraceBody } from "./traces";
 
 const AUDIO = /\.(mp3|m4a|aac|flac|ogg|oga|opus|wav)$/i;
@@ -518,6 +519,8 @@ function Diagnostics({
     samples.current = [...samples.current.filter((s) => at - s.at < 5000), { at, served }];
   const [first, last] = [samples.current[0], samples.current.at(-1)];
   const throughput = first && last && last.at > first.at ? ((last.served - first.served) * 1000) / (last.at - first.at) : 0;
+  // While nothing renews them, the bytes stand still and a speed would be made up.
+  const old = useOutdated() || reads.isError;
   const stalls = all.reduce((sum, r) => sum + r.stalls, 0);
   const stallMs = all.reduce((sum, r) => sum + r.stall_ms, 0);
 
@@ -561,6 +564,7 @@ function Diagnostics({
   const network = NETWORK[s.networkState];
   return (
     <div className="space-y-3">
+      <NotRefreshed query={reads} modal />
       <div className="grid gap-3 md:grid-cols-2">
         <Section title={t("player.section.player")}>
           <Row label={t("player.row.status")}>
@@ -626,7 +630,7 @@ function Diagnostics({
             </Button>
           }
         >
-          {reads.isError ? (
+          {!reads.data && reads.error ? (
             <Row label={t("player.row.error")}>
               <span lang="en">{reads.error.message}</span>
             </Row>
@@ -641,7 +645,7 @@ function Diagnostics({
                 {bytes(current.position)} / {bytes(current.size)}
               </Row>
               <Row label={t("player.row.served")}>{bytes(served)}</Row>
-              <Row label={t("player.row.rate")}>{rate(throughput)}</Row>
+              <Row label={t("player.row.rate")}>{old ? "–" : rate(throughput)}</Row>
               <Row label={t("player.row.first_byte")}>{current.first_byte_ms == null ? "–" : `${fixed(current.first_byte_ms)} ms`}</Row>
               <Row label={t("player.row.stalls")}>
                 {num(stalls)} · {seconds(stallMs)}
@@ -690,7 +694,8 @@ function Diagnostics({
       </div>
       {traced && (
         <div className={cn("rounded-md border p-3", trace.isFetching && "opacity-90")}>
-          {trace.isPending ? <Loading /> : trace.isError ? <Failure error={trace.error} /> : <TraceBody {...trace.data} />}
+          <NotRefreshed query={trace} className="mb-3" />
+          {trace.isPending ? <Loading /> : !trace.data ? <Failure error={trace.error} /> : <TraceBody {...trace.data} />}
         </div>
       )}
     </div>

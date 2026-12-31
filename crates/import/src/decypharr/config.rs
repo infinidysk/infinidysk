@@ -3,6 +3,8 @@
 //! Credential-bearing structs intentionally omit `Debug` so provider passwords, Arr API
 //! keys, debrid keys, and STRM secrets are never logged.
 
+use std::path::Path;
+
 use infinidysk_nntp::catalog;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -12,6 +14,10 @@ use crate::model::{ArrInstance, ArrKind, Provider, ProviderKind};
 /// Decypharr's defaults applied by `internal/config/usenet.go:updateUsenetProvider`.
 const DEFAULT_NNTP_PORT: i64 = 119;
 const DEFAULT_MAX_CONNECTIONS: i64 = 20;
+
+/// Names at the root of our own mount. A folder of Decypharr's with one of them cannot be
+/// told apart from ours.
+pub const OWN_NAMES: [&str; 4] = ["content", "completed-symlinks", ".ids", "README"];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FolderNaming {
@@ -59,16 +65,18 @@ impl FolderNaming {
     }
 }
 
-/// Recognized media extensions stripped by Decypharr's `internal/utils/regex.go:RemoveExtension`.
-const MEDIA_EXTENSIONS: &[&str] = &[
-    // Video
+/// Decypharr's `internal/utils/regex.go:videoExtensions`.
+const VIDEO_EXTENSIONS: &[&str] = &[
     "webm", "m4v", "3gp", "nsv", "ty", "rm", "rmvb", "ifo", "mov", "qt", "divx", "xvid", "bivx",
     "nrg", "pva", "wmv", "asf", "asx", "ogm", "ogv", "m2v", "avi", "bin", "dat", "dvr-ms", "mpg",
     "mpeg", "mp4", "avc", "vp3", "svq3", "nuv", "viv", "dv", "fli", "flv", "wpl", "vob", "mkv",
-    "mk3d", "ts", "wtv", "m2ts", // Playlist / stream
-    "strm", "m3u", // Audio
-    "mp2", "mp3", "m4a", "m4b", "m4p", "ogg", "oga", "opus", "wma", "wav", "wv", "flac", "ape",
-    "aif", "aiff", "aifc",
+    "mk3d", "ts", "wtv", "m2ts",
+];
+
+/// The rest of the media extensions that its `RemoveExtension` strips.
+const OTHER_MEDIA_EXTENSIONS: &[&str] = &[
+    "strm", "m3u", "mp2", "mp3", "m4a", "m4b", "m4p", "ogg", "oga", "opus", "wma", "wav", "wv",
+    "flac", "ape", "aif", "aiff", "aifc",
 ];
 
 /// Mirrors Decypharr's `utils.RemoveExtension`: strips the final `.ext` only when `ext`
@@ -80,8 +88,9 @@ fn remove_extension(value: &str) -> &str {
         return value;
     };
     let ext = &tail[dot + 1..];
-    if MEDIA_EXTENSIONS
+    if VIDEO_EXTENSIONS
         .iter()
+        .chain(OTHER_MEDIA_EXTENSIONS)
         .any(|known| ext.eq_ignore_ascii_case(known))
     {
         let stripped = &value[..base_start + dot];
@@ -132,13 +141,32 @@ pub struct Config {
     /// Deprecated top-level rclone block kept for older configs.
     pub rclone: Rclone,
     pub strm: Strm,
+    /// Filtered views, each a folder at the top of the mount.
+    pub virtual_folders: Vec<VirtualFolder>,
+    /// Their form in older settings, by name.
+    pub custom_folders: serde_json::Map<String, serde_json::Value>,
 }
 
-/// No `Debug`: may hold debrid credentials in JSON (ignored on deserialize).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct VirtualFolder {
+    pub name: String,
+}
+
+/// No `Debug`: holds the account's token.
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Debrid {
+    /// The service; Decypharr falls back to `name`.
+    pub provider: String,
+    /// What entries call the account.
     pub name: String,
+    pub(super) api_key: String,
+    /// More tokens, only for delivery links. Decypharr adds `api_key` itself.
+    pub(super) download_api_keys: Vec<String>,
+    pub proxy: String,
+    /// Deprecated `<mount>/<name>/__all__`, the mount path of older settings.
+    pub folder: String,
     /// Deprecated per-debrid folder naming fallback.
     pub folder_naming: String,
 }
@@ -151,6 +179,10 @@ pub struct Arr {
     pub host: String,
     pub token: String,
     pub source: String,
+    /// Debrid only: the account its torrents went to.
+    pub selected_debrid: String,
+    /// Debrid only: whether that account could download for it.
+    pub download_uncached: Option<bool>,
 }
 
 /// No `Debug`: holds provider passwords.
@@ -267,14 +299,53 @@ impl Config {
         serde_json::from_str(json).map_err(|_| super::Error::Config)
     }
 
-    /// The mount path Decypharr served (`mount.mount_path`, falling back to
-    /// `mount.rclone.mount_path`, then deprecated top-level `rclone.mount_path`).
+    /// The mount path Decypharr served: `mount.mount_path`, else as in older settings the
+    /// folder above the first account's `folder`, else `mount.rclone.mount_path` and the
+    /// deprecated top-level `rclone.mount_path`.
     #[must_use]
     pub fn mount_dir(&self) -> &str {
-        non_empty(&self.mount.path)
-            .or_else(|| non_empty(&self.mount.rclone.mount_path))
-            .or_else(|| non_empty(&self.rclone.mount_path))
+        // Decypharr saves `.` when it has accounts but neither a mount nor such a folder.
+        let set = |path| non_empty(path).filter(|path| *path != ".");
+        let above = || {
+            let folder = Path::new(non_empty(&self.debrids.first()?.folder)?);
+            folder.parent().filter(|dir| dir.is_absolute())?.to_str()
+        };
+        set(&self.mount.path)
+            .or_else(above)
+            .or_else(|| set(&self.mount.rclone.mount_path))
+            .or_else(|| set(&self.rclone.mount_path))
             .unwrap_or("")
+    }
+
+    /// The folders at the top of Decypharr's mount that showed entries again, by the same
+    /// names as `__all__`, without those that have one of [`OWN_NAMES`]. `nzbs` is not among
+    /// them either: it is a folder of our own.
+    #[must_use]
+    pub fn mount_groups(&self) -> Vec<String> {
+        let mut groups: Vec<String> = ["torrents", "__bad__"]
+            .into_iter()
+            .chain(self.named_groups())
+            .filter(|name| super::is_safe_component(name) && !matches!(*name, "__all__" | "nzbs"))
+            .filter(|name| !OWN_NAMES.contains(name))
+            .map(str::to_owned)
+            .collect();
+        groups.sort();
+        groups.dedup();
+        groups
+    }
+
+    /// Whether an account or a filtered view has one of [`OWN_NAMES`].
+    #[must_use]
+    pub fn has_own_names(&self) -> bool {
+        self.named_groups().any(|name| OWN_NAMES.contains(&name))
+    }
+
+    /// The accounts and filtered views, whose names a person chose.
+    fn named_groups(&self) -> impl Iterator<Item = &str> {
+        let accounts = self.debrids.iter().map(|d| d.name.as_str());
+        let views = self.virtual_folders.iter().map(|f| f.name.trim());
+        let old_views = self.custom_folders.keys().map(|name| name.trim());
+        accounts.chain(views).chain(old_views)
     }
 
     /// Effective `folder_naming`, honoring Decypharr's fallback to `debrids[0].folder_naming`.
@@ -302,16 +373,18 @@ impl Config {
         custom_url_base_of(&self.url_base)
     }
 
-    /// Whether any debrid service is configured alongside Usenet.
-    #[must_use]
-    pub fn has_debrids(&self) -> bool {
-        !self.debrids.is_empty()
-    }
-
     /// Whether Decypharr's `.strm` export is active (`strm.enabled && strm.path != ""`).
     #[must_use]
     pub fn strm_active(&self) -> bool {
         self.strm.enabled && non_empty(&self.strm.path).is_some()
+    }
+
+    /// Whether that export names a file. It takes every video with an id, also from an entry
+    /// that was downloaded to the local disk.
+    pub(super) fn exports(&self, name: &str, file_id: &str) -> bool {
+        let video = |ext: &str| VIDEO_EXTENSIONS.iter().any(|v| ext.eq_ignore_ascii_case(v));
+        let named = name.rsplit_once('.').is_some_and(|(_, ext)| video(ext));
+        named && !file_id.is_empty() && self.strm_active()
     }
 
     /// Maps configured Usenet providers into the neutral [`Provider`] model, applying
@@ -526,9 +599,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.mount_dir(), "/mnt/old");
+        assert_eq!(cfg.mount_groups(), ["__bad__", "d1", "torrents"]);
+        assert!(!cfg.has_own_names());
         assert_eq!(cfg.folder_naming(), FolderNaming::FilenameNoExt);
         assert_eq!(cfg.custom_url_base(), Some("decypharr"));
-        assert!(cfg.has_debrids());
         let (arrs, summary) = cfg.infer_arrs();
         assert_eq!(arrs.len(), 1);
         assert_eq!(arrs[0].0, ArrKind::Sonarr);
@@ -542,6 +616,32 @@ mod tests {
                 incomplete: 3,
             }
         );
+    }
+
+    #[test]
+    fn older_settings_name_the_mount_and_its_views_elsewhere() {
+        let cfg = |mount: &str, folder: &str| {
+            Config::parse(&format!(
+                r#"{{"mount": {{"mount_path": "{mount}"}}, "rclone": {{"mount_path": "/mnt/unused"}},
+                    "debrids": [{{"name": "torbox", "folder": "{folder}"}}],
+                    "virtual_folders": [{{"name": " new "}}, {{"name": "a/b"}}, {{"name": "nzbs"}},
+                        {{"name": "content"}}],
+                    "custom_folders": {{"old": {{"filters": {{"include": "x"}}}}}}}}"#
+            ))
+            .unwrap()
+        };
+        let old = "/mnt/remote/torbox/__all__/";
+        assert_eq!(cfg("", old).mount_dir(), "/mnt/remote/torbox");
+        assert_eq!(cfg("/mnt/new", old).mount_dir(), "/mnt/new");
+        assert_eq!(cfg(".", old).mount_dir(), "/mnt/remote/torbox");
+        for unusable in ["", "/", "relative/__all__"] {
+            assert_eq!(cfg("", unusable).mount_dir(), "/mnt/unused", "{unusable}");
+        }
+        assert_eq!(
+            cfg("", old).mount_groups(),
+            ["__bad__", "new", "old", "torbox", "torrents"]
+        );
+        assert!(cfg("", old).has_own_names());
     }
 
     #[test]

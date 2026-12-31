@@ -4,7 +4,8 @@ import { ArrowDown, ArrowUp, Settings } from "lucide-react";
 import { memo, useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
-import { api, body, type Schemas } from "../api/client";
+import type { Schemas } from "../api/client";
+import { useOutdated } from "../connection";
 import { accountStates, accountTones, serviceNames } from "../debrid";
 import { useDebridAccounts, useDebridOnly } from "../debrid-accounts";
 import { ago, bucketTime, bytes, date, fixed, longDuration, millis, num, pct, rate, seconds, share, stamp } from "../format";
@@ -13,14 +14,14 @@ import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Failure, InfoTip, Loading, PageHeader, ReleaseName, Status } from "../ui";
+import { type Live, useLive } from "../live-sample";
+import { Failure, InfoTip, Loading, NotRefreshed, PageHeader, ReadFailure, ReleaseName, Status, useReadFailed } from "../ui";
 import { useSettings } from "../settings";
 import { BucketState, BucketUnreadable, par2Jobs, useBucketStatus } from "../par2";
 import { type BucketStatus, JOBS_UPLOADS_POLL_MS, access, bucketKey, uploading } from "../repair-bucket";
 import {
   Card,
   type History,
-  type Live,
   Spark,
   Tiles,
   type Window,
@@ -95,6 +96,13 @@ const appsDescription: Record<Window, MessageKey> = {
   "30d": "stats.apps.description.month",
   all: "stats.apps.description.all",
 };
+const debridDescription: Record<Window, MessageKey> = {
+  "1h": "stats.debrid.description.hour",
+  "24h": "stats.debrid.description.day",
+  "7d": "stats.debrid.description.week",
+  "30d": "stats.debrid.description.month",
+  all: "stats.debrid.description.all",
+};
 const rescuesDescription: Record<Window, MessageKey> = {
   "1h": "stats.rescues.description.hour",
   "24h": "stats.rescues.description.day",
@@ -107,11 +115,7 @@ export function Stats() {
   const { t } = useTranslation();
   const [span, setSpan] = useState<Window>("24h");
   // Kept fresh by the `live` server-sent event; only the provider table reads it.
-  const live = useQuery({
-    queryKey: ["live"],
-    queryFn: () => body(api.GET("/api/v1/live")),
-    staleTime: Infinity,
-  });
+  const live = useLive();
   const history = useHistory(span);
   const error = live.data?.writer_error ?? history.data?.writer_error;
   const h = history.data;
@@ -127,10 +131,11 @@ export function Stats() {
       <WriterError error={error} />
       {history.isPending ? (
         <Loading />
-      ) : history.isError ? (
+      ) : !history.data ? (
         <Failure error={history.error} />
       ) : (
         <div className="space-y-6">
+          <NotRefreshed query={history} />
           {quiet ? (
             <p className="text-muted-foreground rounded-lg border border-dashed px-6 py-8 text-center">
               {debridOnly ? t(quietReads[span]) : t(quietText[span])}
@@ -144,7 +149,7 @@ export function Stats() {
               <Apps history={history.data} span={span} />
             </>
           )}
-          <Debrid />
+          <Debrid history={history.data} span={span} />
           <Catalogue history={history.data} />
           <Lifetime history={history.data} debridOnly={debridOnly} />
           <RepairBucket />
@@ -181,6 +186,7 @@ const SETTINGS_RELOAD_MS = 60_000;
 
 function Providers({ history: h, live, span }: { history: History; live?: Live; span: Window }) {
   const { t } = useTranslation();
+  const outdated = useOutdated();
   // Settings are not pushed live, so a provider level changed in another browser reloads them; otherwise a removed
   // level stays in the cached settings and shifts the fallback numbers. Live data leaves out disabled providers, so a
   // change to those alone only shows up on the periodic reload.
@@ -259,7 +265,7 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
                 <TableCell className="w-full max-w-0">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                     <Status
-                      tone={!n ? "muted" : n.open_for_ms != null ? "destructive" : n.live > 0 ? "success" : "muted"}
+                      tone={!n || outdated ? "muted" : n.open_for_ms != null ? "destructive" : n.live > 0 ? "success" : "muted"}
                       className="max-w-full min-w-0"
                     >
                       <span className={cn("font-medium whitespace-normal wrap-anywhere sm:truncate", !n && "text-muted-foreground")} title={name}>
@@ -270,7 +276,7 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
                       <Badge variant="secondary">{t("stats.providers.fallback", { level: levels.indexOf(n.priority) })}</Badge>
                     )}
                     {!n && <Badge variant="outline">{t("stats.providers.removed")}</Badge>}
-                    {n?.open_for_ms != null && (
+                    {n?.open_for_ms != null && !outdated && (
                       <span className="text-destructive text-xs">{t("stats.providers.paused", { seconds: fixed(Math.ceil(n.open_for_ms / 1000)) })}</span>
                     )}
                   </div>
@@ -713,15 +719,22 @@ const Lifetime = memo(function Lifetime({ history: h, debridOnly }: { history: H
 });
 
 /** Traffic of the debrid accounts. Never added to that of the providers: the two are paid and limited apart. */
-function Debrid() {
+function Debrid({ history: h, span }: { history: History; span: Window }) {
   const { t } = useTranslation();
-  const accounts = useDebridAccounts(10_000);
-  const list = accounts.data?.filter((a) => a.state !== "removed") ?? [];
-  if (list.length === 0) return null;
+  const settings = useSettings().data?.settings;
+  const read = useDebridAccounts(10_000);
+  const accounts = read.data;
+  const old = useOutdated() || read.isError;
+  if (!settings) return null;
+  const known = settings.debrid.accounts;
+  const traffic = new Map(h.debrid.map((d) => [d.account, d]));
+  // An account that left the settings keeps its history, but nobody knows its name.
+  const ids = [...new Set([...known.flatMap((a) => a.id ?? []), ...traffic.keys()])];
+  if (ids.length === 0) return null;
   return (
     <Card
       title={t("stats.debrid.title")}
-      description={t("stats.debrid.description")}
+      description={t(debridDescription[span])}
       action={
         <Button variant="ghost" size="sm" asChild>
           <Link to="/settings/debrid">
@@ -731,6 +744,7 @@ function Debrid() {
         </Button>
       }
     >
+      <ReadFailure query={read} />
       <Table>
         <TableHeader>
           <TableRow>
@@ -754,38 +768,44 @@ function Debrid() {
           </TableRow>
         </TableHeader>
         <TableBody>
-          {list.map((a) => (
-            <TableRow key={a.id}>
-              <TableCell className="w-full max-w-0">
-                <Status tone={accountTones[a.state]} className="max-w-full min-w-0">
-                  <span className="truncate font-medium" title={a.name ?? undefined}>
-                    {a.name}
-                  </span>
-                  <span className="sr-only">{t(accountStates[a.state])}</span>
-                </Status>
-                {a.name !== serviceNames[a.service] && <div className="text-muted-foreground pl-4 text-xs">{serviceNames[a.service]}</div>}
-                {/* The columns a phone has no room for. */}
-                <div className="text-muted-foreground pl-4 text-xs whitespace-normal tabular-nums sm:hidden">
-                  {t("stats.debrid.sent_line", { size: bytes(a.usage.served_bytes), time: seconds(a.usage.waited_ms) })}
-                </div>
-              </TableCell>
-              <TableCell className="text-right tabular-nums">{bytes(a.usage.fetched_bytes)}</TableCell>
-              <TableCell className="hidden text-right tabular-nums sm:table-cell">{bytes(a.usage.served_bytes)}</TableCell>
-              <TableCell className="hidden text-right tabular-nums md:table-cell">
-                {bytes(a.usage.abandoned_bytes)}
-                {a.usage.fetched_bytes > 0 && <div className="text-muted-foreground text-xs">{share(a.usage.abandoned_bytes, a.usage.fetched_bytes)}</div>}
-              </TableCell>
-              <TableCell className="hidden text-right tabular-nums md:table-cell">
-                {num(a.usage.api_requests + a.usage.file_requests)}
-                <div className="text-muted-foreground text-xs">{t("stats.debrid.file_requests", { count: a.usage.file_requests })}</div>
-              </TableCell>
-              <TableCell className="hidden text-right tabular-nums lg:table-cell">
-                {seconds(a.usage.waited_ms)}
-                <div className="text-muted-foreground text-xs">{t("stats.debrid.wait_count", { count: a.usage.waits })}</div>
-              </TableCell>
-              <TableCell className="text-right tabular-nums">{num(a.usage.open_reads)}</TableCell>
-            </TableRow>
-          ))}
+          {ids.map((id) => {
+            const a = known.find((account) => account.id === id);
+            const now = a && accounts?.find((account) => account.id === id);
+            const { fetched_bytes = 0, served_bytes = 0, abandoned_bytes = 0, api_requests = 0, file_requests = 0, waits = 0, waited_ms = 0 } =
+              traffic.get(id) ?? {};
+            return (
+              <TableRow key={id}>
+                <TableCell className="w-full max-w-0">
+                  <Status tone={now && !old ? accountTones[now.state] : "muted"} className="max-w-full min-w-0">
+                    <span className={cn("truncate font-medium", !a && "text-muted-foreground")} title={a?.name}>
+                      {a ? a.name : t("stats.debrid.removed")}
+                    </span>
+                    {now && <span className="sr-only">{t(accountStates[now.state])}</span>}
+                  </Status>
+                  {a && a.name !== serviceNames[a.service] && <div className="text-muted-foreground pl-4 text-xs">{serviceNames[a.service]}</div>}
+                  {/* The columns a phone has no room for. */}
+                  <div className="text-muted-foreground pl-4 text-xs whitespace-normal tabular-nums sm:hidden">
+                    {t("stats.debrid.sent_line", { size: bytes(served_bytes), time: seconds(waited_ms) })}
+                  </div>
+                </TableCell>
+                <TableCell className="text-right tabular-nums">{bytes(fetched_bytes)}</TableCell>
+                <TableCell className="hidden text-right tabular-nums sm:table-cell">{bytes(served_bytes)}</TableCell>
+                <TableCell className="hidden text-right tabular-nums md:table-cell">
+                  {bytes(abandoned_bytes)}
+                  {fetched_bytes > 0 && <div className="text-muted-foreground text-xs">{share(abandoned_bytes, fetched_bytes)}</div>}
+                </TableCell>
+                <TableCell className="hidden text-right tabular-nums md:table-cell">
+                  {num(api_requests + file_requests)}
+                  <div className="text-muted-foreground text-xs">{t("stats.debrid.file_requests", { count: file_requests })}</div>
+                </TableCell>
+                <TableCell className="hidden text-right tabular-nums lg:table-cell">
+                  {seconds(waited_ms)}
+                  <div className="text-muted-foreground text-xs">{t("stats.debrid.wait_count", { count: waits })}</div>
+                </TableCell>
+                <TableCell className="text-right tabular-nums">{now && !old ? num(now.usage.open_reads) : "–"}</TableCell>
+              </TableRow>
+            );
+          })}
         </TableBody>
       </Table>
     </Card>
@@ -812,8 +832,8 @@ function RepairBucket() {
   });
   const bucket = on ? jobs.data?.bucket : undefined;
   const transfers = status.data?.transfers;
-  const failure = status.isError ? status.error : jobs.isError ? jobs.error : null;
-  if (!failure && bucket == null && transfers == null) return null;
+  const failed = useReadFailed([status, jobs]);
+  if (!failed && bucket == null && transfers == null) return null;
   const stored = (objects: Schemas["StoredObjects"]) => t("stats.bucket.objects", { count: objects.objects });
   return (
     <Card
@@ -826,7 +846,7 @@ function RepairBucket() {
       }
     >
       <div className="space-y-4">
-        {failure && <Failure error={failure} />}
+        <ReadFailure query={[status, jobs]} />
         {bucket && <BucketUnreadable bucket={bucket} status={status.data} />}
         <Tiles
           flush

@@ -961,7 +961,9 @@ impl Torrents {
             E::Throttled { after } => Stop::Wait(*after, reason),
             E::Quota { until } => Stop::Wait(self.until(*until), reason),
             E::Busy => Stop::Wait(self.timing.full, reason),
-            E::Changed | E::Unavailable(_) | E::Timeout | E::Malformed(_) => Stop::Backoff(reason),
+            E::Changed | E::Unavailable(_) | E::Timeout | E::Malformed(_) | E::NoLink => {
+                Stop::Backoff(reason)
+            }
         }
     }
 

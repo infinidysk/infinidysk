@@ -30,7 +30,7 @@ pub enum DebridState {
     Unauthorized,
     /// The plan or the account's state does not allow access.
     Plan,
-    /// Its allowance or its slots are used up. Files still play, new torrents wait.
+    /// Its allowance or its slots are used up. Files may still play, new torrents wait.
     Quota,
     /// Switched off in the settings.
     Disabled,
@@ -160,9 +160,10 @@ impl Debrid {
         let quota = row.filter(|r| {
             r.state == AccountState::Quota && r.retry_at.is_none_or(|at| at > now_ms())
         });
+        let used_up = account.as_ref().and_then(Account::used_up_until);
         let state = if entry.config.enabled {
             match account.as_ref().and_then(Account::suspension) {
-                None if quota.is_some() => DebridState::Quota,
+                None if quota.is_some() || used_up.is_some() => DebridState::Quota,
                 None => DebridState::Ready,
                 Some(Suspension::Unauthorized) => DebridState::Unauthorized,
                 Some(Suspension::Plan) => DebridState::Plan,
@@ -180,9 +181,9 @@ impl Debrid {
             DebridState::Unauthorized => (told(AccountState::Unauthorized), look),
             DebridState::Plan => (told(AccountState::Plan), look),
             DebridState::Checking => (Some(super::UNCONFIRMED.to_owned()), look),
-            DebridState::Quota => (
-                quota.and_then(|r| r.state_reason.clone()),
-                quota.and_then(|r| r.retry_at),
+            DebridState::Quota => quota.map_or_else(
+                || (Some(super::USED_UP.to_owned()), used_up.map(unix_ms)),
+                |r| (r.state_reason.clone(), r.retry_at),
             ),
             DebridState::Disabled => (Some(super::DISABLED.to_owned()), None),
             DebridState::Removed => (Some(super::REMOVED.to_owned()), None),

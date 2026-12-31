@@ -214,8 +214,9 @@ test("a job lands on its card and does not start", async ({ signedIn: page }) =>
   await page.keyboard.press("Escape");
   await expectLanded(card);
   const view = (await api(page).get("/api/v1/maintenance")).json<Schemas["MaintenanceView"]>();
-  expect(view.running ?? null).toBeNull();
-  expect(view.runs).toEqual([]);
+  // The server starts jobs by itself while its nightly window is open.
+  const started = [view.running, ...view.runs].filter((run) => run && run.trigger !== "window");
+  expect(started).toEqual([]);
 });
 
 test("an address leads to its setting, also when it is edited by hand", async ({ signedIn: page }) => {

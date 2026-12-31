@@ -64,6 +64,8 @@ const DISABLED: &str = "The account is disabled. Enable it in the settings.";
 const REMOVED: &str = "The account is no longer in the settings. Add the same account again to \
                        restore its files.";
 const UNCONFIRMED: &str = "Waiting for the service to confirm this account.";
+const USED_UP: &str = "The account has used up its allowance at the service. Files that did not \
+                       play lately have to wait.";
 const UNPAID: &str = "The account has no plan that allows access. Renew the plan at the service, \
                       then reconnect.";
 
@@ -81,6 +83,8 @@ pub struct Debrid {
     versions: AtomicU64,
     /// Looks for accounts that are due sooner than the loop planned.
     wake: Notify,
+    /// Accounts whose refusal an earlier run stored.
+    refused_before: Vec<Uuid>,
 }
 
 /// An account of the settings and what is known about it.
@@ -269,13 +273,14 @@ impl Debrid {
         let preset = settings.performance.preset;
         let accounts = Arc::new(Accounts::new(read_limits(preset), endpoints)?);
         let rows = db.debrid_accounts().await?;
-        let debrid = Self {
+        let mut debrid = Self {
             db,
             accounts,
             locked,
             entries: Mutex::default(),
             versions: AtomicU64::new(0),
             wake: Notify::new(),
+            refused_before: Vec::new(),
         };
         let mut entries: Vec<Entry> = Vec::new();
         for account in &settings.debrid.accounts {
@@ -303,6 +308,8 @@ impl Debrid {
             }
             entries.push(entry);
         }
+        let refused = entries.iter().filter(|e| e.outage.is_some());
+        debrid.refused_before = refused.map(|e| e.config.id).collect();
         debrid.set_up(&entries, |_| true);
         for row in &rows {
             let entry = entries.iter().find(|e| e.config.id == row.id);

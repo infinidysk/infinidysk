@@ -232,8 +232,26 @@ struct Opening {
 
 struct LegacyPaths {
     uses: Arc<AtomicU64>,
+    aliases: LegacyAliases,
     dirs: Mutex<Option<(u64, Arc<HashSet<String>>)>>,
     refresh: tokio::sync::Mutex<()>,
+}
+
+/// Folders at the root of an imported app that showed what another one held, by the same
+/// names. `legacy_paths` holds only the paths below `folder`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LegacyAliases {
+    pub folder: String,
+    pub names: Vec<String>,
+}
+
+impl LegacyAliases {
+    /// `parts` below the folder that `legacy_paths` knows, when they begin with an alias.
+    fn resolve(&self, parts: &[&str]) -> Option<String> {
+        let (top, rest) = parts.split_first()?;
+        let known = self.names.iter().any(|name| name == top);
+        known.then(|| [&[self.folder.as_str()], rest].concat().join("/"))
+    }
 }
 
 pub struct Vfs {
@@ -464,9 +482,16 @@ impl Vfs {
     /// Enables or disables the `lookup`-only fallback for imported `legacy_paths`.
     /// When `Some(uses)`, each resolved legacy file increments `uses`.
     pub fn set_legacy_paths(&self, uses: Option<Arc<AtomicU64>>) {
+        self.set_aliased_legacy_paths(uses, LegacyAliases::default());
+    }
+
+    /// Like [`set_legacy_paths`](Self::set_legacy_paths), and resolves the folders in
+    /// `aliases` too. A file found through one counts as a use like any other.
+    pub fn set_aliased_legacy_paths(&self, uses: Option<Arc<AtomicU64>>, aliases: LegacyAliases) {
         let state = uses.map(|uses| {
             Arc::new(LegacyPaths {
                 uses,
+                aliases,
                 dirs: Mutex::new(None),
                 refresh: tokio::sync::Mutex::new(()),
             })
@@ -726,18 +751,15 @@ impl Vfs {
         let Some(&name) = parts.last() else {
             return Ok(None);
         };
-        let vpath = parts.join("/");
-        if let Some(item) = self.legacy_file_item(&vpath).await? {
-            if !admit_legacy_use(&legacy.uses) {
-                return Ok(None);
+        for vpath in std::iter::once(parts.join("/")).chain(legacy.aliases.resolve(parts)) {
+            if let Some(item) = self.legacy_file_item(&vpath).await? {
+                let admitted = admit_legacy_use(&legacy.uses);
+                return Ok(admitted.then_some(Node::LegacyFile(item)));
             }
-            return Ok(Some(Node::LegacyFile(item)));
-        }
-        if self.legacy_dir_exists(&legacy, &vpath).await? {
-            if legacy.uses.load(Ordering::Acquire) & RETIRED_BIT != 0 {
-                return Ok(None);
+            if self.legacy_dir_exists(&legacy, &vpath).await? {
+                let retired = legacy.uses.load(Ordering::Acquire) & RETIRED_BIT != 0;
+                return Ok((!retired).then(|| Node::LegacyDir(name.to_owned())));
             }
-            return Ok(Some(Node::LegacyDir(name.to_owned())));
         }
         Ok(None)
     }

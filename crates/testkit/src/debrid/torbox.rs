@@ -171,9 +171,10 @@ fn success(detail: &str, data: Value) -> Reply {
     Reply::json(200, envelope(true, None, detail, data))
 }
 
-/// Documented: a missing item is a 404 that calls itself a success.
+/// Documented: a missing item is a 404 that calls itself a success. Measured: its data is an
+/// empty object.
 fn nothing(detail: &str) -> Reply {
-    let body = envelope(true, Some("ITEM_NOT_FOUND"), detail, Value::Null);
+    let body = envelope(true, Some("ITEM_NOT_FOUND"), detail, json!({}));
     Reply::json(404, body)
 }
 
@@ -233,8 +234,12 @@ pub(super) fn answer(api: &Api, ask: &Ask) -> Reply {
 }
 
 /// Adds the headers about a limit. Documented: the names. Measured: the reset is the end of
-/// the window, with a fraction. MODEL: they come with every reply.
+/// the window, with a fraction, and they came first in November 2026. MODEL: they come with
+/// every reply.
 fn with_limit(reply: Reply, api: &Api, limit: usize, left: usize, end: Duration) -> Reply {
+    if !api.options.limit_headers {
+        return reply;
+    }
     let reset = format!("{}.{:03}", api.clock.unix(end), end.subsec_millis());
     reply
         .with("x-ratelimit-limit", &limit)
@@ -608,11 +613,22 @@ fn ratio(done: u64, total: u64) -> f64 {
     f64::from(u32::try_from(percent).unwrap_or(100)) / 100.0
 }
 
+/// Measured: an `&` in a file name is listed as `and`, and the folder keeps its own.
+fn listed(path: &str) -> String {
+    let (folders, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let name = name.replace('&', "and");
+    if folders.is_empty() {
+        name
+    } else {
+        format!("{folders}/{name}")
+    }
+}
+
 fn file(hash: &str, file: &RemoteFile, top: Option<&str>) -> Value {
     // MODEL: an archive has no folder.
     let name = match top {
-        Some(top) if !file.zipped => format!("{top}/{}", file.path),
-        _ => file.path.clone(),
+        Some(top) if !file.zipped => format!("{top}/{}", listed(&file.path)),
+        _ => listed(&file.path),
     };
     json!({
         "id": file.id,
@@ -625,7 +641,7 @@ fn file(hash: &str, file: &RemoteFile, top: Option<&str>) -> Value {
         "s3_path": format!("{hash}/{name}"),
         "infected": false,
         "mimetype": media_type(file.name()),
-        "short_name": file.name(),
+        "short_name": listed(file.name()),
         "absolute_path": format!("/downloads/{name}"),
         "opensubtitles_hash": null,
     })
@@ -753,10 +769,10 @@ fn cached(account: &mut Account, ask: &Ask, now: Duration) -> Result<Reply, Repl
                         let name = file.path.last().map_or("", String::as_str);
                         json!({
                             "id": id,
-                            "name": file.joined(),
+                            "name": listed(&file.joined()),
                             "size": file.size,
                             "opensubtitles_hash": null,
-                            "short_name": name,
+                            "short_name": listed(name),
                             "mimetype": media_type(name),
                         })
                     })

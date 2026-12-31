@@ -154,6 +154,10 @@ impl Vfs {
                 Some(hosted),
             )
             .ok_or(Error::ShuttingDown)?;
+        let reader = match session.trace() {
+            Some(trace) => reader.with_trace(trace),
+            None => reader,
+        };
         let reader = Reader::Hosted(Box::new(reader));
         Ok(Handle::new(reader, Some(session)))
     }
@@ -274,6 +278,7 @@ pub const fn fault_kind(error: &debrid::Error, others_served: bool) -> Option<Fa
         E::Unavailable(_) | E::Timeout if others_served => Some(FaultKind::Unavailable),
         E::Unavailable(_)
         | E::Timeout
+        | E::NoLink
         | E::Unauthorized
         | E::Plan(_)
         | E::Quota { .. }

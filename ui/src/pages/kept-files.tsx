@@ -9,7 +9,7 @@ import { useUsesTorrents } from "../debrid-accounts";
 import { ago, stamp } from "../format";
 import type { MessageKey } from "../i18n";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { ConfirmButton, Failure, Panel, ReleaseName } from "../ui";
+import { ConfirmButton, Failure, Panel, ReadFailure, ReleaseName } from "../ui";
 
 type Kept = Schemas["KeptFile"];
 
@@ -52,7 +52,7 @@ export function KeptFile({ id, torrent }: { id: string; torrent: boolean }) {
   });
   return (
     <>
-      {kept.isError && (uses || !!kept.data?.total) && <Failure error={kept.error} />}
+      {(uses || !!kept.data?.total) && <ReadFailure query={kept} />}
       {kept.data?.files.map((file) => (
         <Alert key={file.id}>
           <Info />
@@ -90,8 +90,8 @@ export function KeptFiles() {
     queryKey: [...KEPT, "overdue"],
     queryFn: () => body(api.GET("/api/v1/health/kept", { params: { query } })),
   });
-  const failure = kept.isError && (uses || !!kept.data?.total) && <Failure error={kept.error} className="mb-6" />;
-  if (!kept.data?.total) return failure || null;
+  const failure = <ReadFailure query={kept} className="mb-6" />;
+  if (!kept.data?.total) return uses ? failure : null;
   const { files, total } = kept.data;
   // The same for every file it is about, so it is said once.
   const notes = new Set(files.flatMap((file) => file.note ?? []));

@@ -48,6 +48,11 @@ pub(super) struct Links<'a> {
 }
 
 impl Links<'_> {
+    /// Whether any library folder is set.
+    pub(super) fn has_folders(&self) -> bool {
+        !self.settings.imports.library_dirs.is_empty()
+    }
+
     /// What `path`, as an Arr names it, holds.
     pub(super) async fn at(&self, path: &str) -> Result<Pointer, Failure> {
         let Some(local) = library::local(&self.settings.imports.library_dirs, path) else {

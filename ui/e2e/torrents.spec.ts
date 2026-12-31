@@ -171,11 +171,24 @@ test("what was added leaves the form, and Real-Debrid waits for a choice", async
   // The line that was pasted twice counts once.
   await expect(dialog.getByRole("listitem")).toHaveCount(2);
   await dialog.getByRole("button", { name: msg("torrents.add.back") }).click();
-  await expect(dialog.getByLabel(msg("torrents.add.links"), { exact: true })).toHaveValue("magnet:?xt=urn:btih:broken");
-  // The choice belonged to that visit of the dialog.
+  const links = dialog.getByLabel(msg("torrents.add.links"), { exact: true });
+  await expect(links).toHaveValue("magnet:?xt=urn:btih:broken");
+  // Nothing typed goes without a question, whichever way the dialog is closed.
+  const question = page.getByRole("alertdialog", { name: msg("common.discard.title") });
+  await page.keyboard.press("Escape");
+  await question.getByRole("button", { name: msg("common.discard.keep") }).click();
+  await expect(question).toHaveCount(0);
+  await expect(links).toHaveValue("magnet:?xt=urn:btih:broken");
   await dialog.getByRole("button", { name: msg("common.cancel") }).click();
+  await question.getByRole("button", { name: msg("common.discard.confirm") }).click();
+  await expect(dialog).toHaveCount(0);
+  // The choice belonged to that visit of the dialog, and so did the link.
   await page.getByRole("button", { name: msg("torrents.add.button") }).first().click();
   for (const choice of await dialog.getByRole("radio").all()) await expect(choice).not.toBeChecked();
+  await expect(links).toHaveValue("");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(question).toHaveCount(0);
 });
 
 test("the tab stays with its jobs when the account is gone, and one switched off is named", async ({ signedIn: page, simulator }) => {
@@ -216,7 +229,7 @@ test("a failed poll keeps the list, and a failed search keeps the box", async ({
     return route.fulfill({ status: 500, json: { error: "placeholder-failure" } });
   });
   await expect.poll(() => failed, { timeout: 10_000 }).toBeGreaterThan(0);
-  await expect(page.getByRole("alert")).toContainText("placeholder-failure");
+  await expect(page.getByText("placeholder-failure")).toBeVisible();
   await expect(row(page, "slow")).toBeVisible();
   // The details keep what they showed too.
   const { id } = (await jobs(page, "active"))[0]!;
@@ -225,7 +238,7 @@ test("a failed poll keeps the list, and a failed search keeps the box", async ({
   const sheet = page.getByRole("dialog", { name: "slow" });
   await expect(sheet.getByText(id)).toBeVisible();
   await page.route(`/api/v1/torrents/${id}`, (route) => route.fulfill({ status: 500, json: { error: "placeholder-details" } }));
-  await expect(sheet.getByRole("alert")).toContainText("placeholder-details", { timeout: 10_000 });
+  await expect(sheet.getByText("placeholder-details")).toBeVisible({ timeout: 10_000 });
   await expect(sheet.getByText(id)).toBeVisible();
   await page.keyboard.press("Escape");
   // The error of an action goes when the next one starts.
@@ -433,14 +446,27 @@ test("an install without Usenet counts what comes from debrid, apart from provid
   await expect(page).toHaveURL(`${PATH}#arr-issues`);
   await expect(page.getByRole("button", { name: msg("queue.issues.downloads") })).toHaveAttribute("aria-expanded", "true");
 
+  // At least the whole file came from the service. The history takes a sample every 2 s.
+  const history = async () => (await api(page).get("/api/v1/overview?window=1h")).json<Schemas["Overview"]>();
+  await expect.poll(async () => (await history()).debrid[0]?.served_bytes ?? 0, { timeout: 10_000 }).toBeGreaterThanOrEqual(4_000_000);
+  const { debrid, totals } = await history();
+  expect(debrid[0]!.fetched_bytes).toBeGreaterThanOrEqual(4_000_000);
+  expect(totals.fetched).toBe(0);
   await page.goto(MAIN.stats.path);
   await settled(page);
-  const account = main.getByRole("table").filter({ hasText: msg("stats.debrid.received") }).getByRole("row", { name: /Main account/ });
+  const accounts = main.getByRole("table").filter({ hasText: msg("stats.debrid.received") });
+  const account = accounts.getByRole("row", { name: /Main account/ });
   await expect(account).toContainText("TorBox");
-  // At least the whole file came from the service.
-  const { usage } = (await api(page).get("/api/v1/debrid/accounts")).json<Schemas["DebridAccountView"][]>()[0]!;
-  expect(usage.fetched_bytes).toBeGreaterThanOrEqual(4_000_000);
-  expect(usage.served_bytes).toBeGreaterThanOrEqual(4_000_000);
+  await expect(account).toContainText(/[1-9][\d.]* MB/);
+  await expect(main.getByText(msg("stats.debrid.description.day"))).toBeVisible();
+  await main.getByRole("radio", { name: "1 h" }).click();
+  await expect(main.getByText(msg("stats.debrid.description.hour"))).toBeVisible();
+
+  // Gone from the settings, it keeps its numbers and has no name.
+  const { revision } = (await api(page).get("/api/v1/settings")).json<Schemas["SettingsView"]>();
+  expect((await api(page).patch("/api/v1/settings", { data: { revision, changes: { debrid: { accounts: [] } } } })).status).toBe(200);
+  await page.goto(MAIN.stats.path);
+  await expect(accounts.getByRole("row", { name: msg("stats.debrid.removed") })).toContainText(/[1-9][\d.]* MB/);
 });
 
 test("running and finished torrents page as one list, which stays in view when it gets shorter", async ({ signedIn: page }) => {

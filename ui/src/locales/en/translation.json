@@ -139,7 +139,6 @@
       "setup": "Welcome to <wordmark />",
       "sign_in": "Sign in to <wordmark />"
     },
-    "unreachable": "Cannot reach the server: <server>{{error}}</server>",
     "upgrade": {
       "counting": "Counting…",
       "done": {
@@ -358,6 +357,9 @@
     "loading": "Loading…",
     "more_actions": "More actions for {{name}}",
     "no_results": "No results found",
+    "not_refreshed": "<since>Not updated since {{time}}.</since> <reason>{{error}}</reason>",
+    "not_refreshed_away": "<since>Not updated since {{time}}.</since> <reason>infinidysk is not answering.</reason>",
+    "not_refreshed_offline": "<since>Not updated since {{time}}.</since> <reason>This browser is offline.</reason>",
     "pager": {
       "next": "Next",
       "page": "Page {{page, number}}",
@@ -378,7 +380,29 @@
     "show_fewer": "Show fewer",
     "show_more": "Show more",
     "test_connection": "Test connection",
+    "try_again": "Try again",
     "type_to_confirm": "Type <code>{{expected}}</code> to confirm"
+  },
+  "connection": {
+    "last_known": "Last known <time>{{time}}</time>",
+    "last_update": "Last update {{time}}",
+    "lost": {
+      "description": "This page shows the last values, from {{time}}. It reconnects by itself. If that takes more than a minute, check that infinidysk is still running.",
+      "retry": "Try now",
+      "title": "infinidysk is not answering"
+    },
+    "offline": {
+      "description": "This page shows the last values, from {{time}}. It reconnects by itself.",
+      "title": "This browser is offline"
+    },
+    "polling": "Refreshes every {{seconds}} s",
+    "polling_about": "About the slower refresh",
+    "polling_tip": "Live updates do not reach this browser. A reverse proxy in between may hold back event streams.",
+    "reconnecting": "Reconnecting…",
+    "unreachable": {
+      "description": "This page opens by itself once it does. If that takes more than a minute, check that infinidysk is still running.",
+      "tab": "Not answering"
+    }
   },
   "database": {
     "cancel": {
@@ -441,8 +465,8 @@
     "add": "Add account",
     "advice": {
       "disabled": "These files cannot be played until the account is enabled again.",
-      "quota": "Files may still play. New torrents wait.",
-      "quota_until": "Files may still play. New torrents resume {{time}}."
+      "quota": "Files may still play. New torrents may have to wait.",
+      "quota_until": "Files may still play. infinidysk tries again {{time}}."
     },
     "edit": "Edit {{name}}",
     "empty": {
@@ -456,7 +480,7 @@
       "open": "Open now",
       "received": "Received from the service",
       "requests": "Requests",
-      "served": "Sent to players",
+      "served": "Used",
       "since": "Traffic and requests count from the last start or token change.",
       "title": "Usage"
     },
@@ -1031,7 +1055,8 @@
       "menu_local_no_sign_in": "No sign-in on LAN, theme and language",
       "menu_no_sign_in": "No sign-in needed, theme and language",
       "no_sign_in": "No sign-in needed",
-      "sign_out": "Sign out"
+      "sign_out": "Sign out",
+      "sign_out_failed": "Could not sign out. You are still signed in."
     },
     "count": {
       "action_needed_one": "{{count, number}} need action",
@@ -1898,7 +1923,15 @@
       "title": "Needs attention",
       "torrent_files_one": "{{count, number}} torrent file has problems",
       "torrent_files_other": "{{count, number}} torrent files have problems",
-      "torrents_paused": "Torrents are paused"
+      "torrents_paused": "Torrents are paused",
+      "unknown": {
+        "arrs": "Could not check your Arrs",
+        "debrid": "Could not check your debrid accounts",
+        "health": "Could not check file health",
+        "mount": "Could not check the mount",
+        "queue": "Could not check whether the queue is paused",
+        "torrents": "Could not check whether torrents are paused"
+      }
     },
     "bucket": {
       "week_of": "Week of {{date}}"
@@ -3625,12 +3658,19 @@
       "waiting": "Waiting to upload"
     },
     "debrid": {
-      "description": "Traffic since the last start or token change. The time window does not change it.",
+      "description": {
+        "all": "Traffic of each account, all time. Open now does not depend on the time window",
+        "day": "Traffic of each account, last 24 h. Open now does not depend on the time window",
+        "hour": "Traffic of each account, last hour. Open now does not depend on the time window",
+        "month": "Traffic of each account, last 30 days. Open now does not depend on the time window",
+        "week": "Traffic of each account, last 7 days. Open now does not depend on the time window"
+      },
       "file_requests_one": "{{count, number}} for files",
       "file_requests_other": "{{count, number}} for files",
       "received": "Received",
-      "sent_line": "{{size}} sent to players, waited {{time}}",
-      "served": "Sent to players",
+      "removed": "Removed account",
+      "sent_line": "{{size}} used, waited {{time}}",
+      "served": "Used",
       "settings": "Debrid settings",
       "title": "Debrid accounts",
       "unused": "Unused",
@@ -4134,6 +4174,8 @@
       "disk_hint": "Reading the segment from the disk cache",
       "latency": "Latency",
       "latency_hint": "Waiting for the provider to answer",
+      "link": "Link",
+      "link_hint": "Waiting for the debrid service to make a link",
       "other": "Other",
       "other_hint": "Before the segment was scheduled",
       "permit": "Permit",
@@ -4147,6 +4189,16 @@
     },
     "dropped_one": "{{count, number}} event from the middle of the read was dropped; totals cover only what was kept.",
     "dropped_other": "{{count, number}} events from the middle of the read were dropped; totals cover only what was kept.",
+    "hosted": {
+      "column": "Request",
+      "description": "A bar also holds the time its request paused because enough was read ahead.",
+      "not_sent": "Not sent",
+      "reader_hint": "Requests in the stream reader, including waits for the debrid service.",
+      "row": "Request {{request}} timings",
+      "seeks": "Seeks",
+      "split": "Reads waited {{total}}: {{link}} for a link from the debrid service, {{latency}} for the first byte of a file (latency), {{transfer}} for the transfer and {{other}} for anything else, such as a pause before another try.",
+      "title": "Requests for the file"
+    },
     "legend": {
       "served": "Served",
       "stall": "Stall"
@@ -4156,6 +4208,7 @@
       "failed": "failed ({{reason}})",
       "failed_server": "failed (<server>{{reason}}</server>)",
       "not_found": "not found",
+      "parked": "stopped early",
       "retrieved": "retrieved",
       "unfinished": "unfinished"
     },
@@ -4263,6 +4316,8 @@
         "decode": "decode {{time}}",
         "disk": "disk {{time}}",
         "latency": "latency {{time}}",
+        "link": "link {{time}}",
+        "link_renewed": "renewed link {{time}}",
         "other": "other {{time}}",
         "permit": "permit {{time}}",
         "pipeline": "pipeline {{time}}",

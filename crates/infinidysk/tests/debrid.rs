@@ -424,6 +424,20 @@ impl Server {
         self.get("debrid/accounts").await
     }
 
+    /// The Prometheus lines about debrid accounts and torrents, without their help.
+    async fn metrics(&self) -> Vec<String> {
+        let request = self.http.get(format!("http://{}/metrics", self.addr));
+        let response = request.bearer_auth("adminkey").send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let text = response.text().await.unwrap();
+        assert!(text.contains("infinidysk_open_reads 0"), "{text}");
+        let lines = text.lines().filter(|l| !l.starts_with('#'));
+        lines
+            .filter(|l| l.contains("debrid") || l.contains("torrent"))
+            .map(str::to_owned)
+            .collect()
+    }
+
     async fn stop(self) {
         self.cancel.cancel();
         self.task.await.unwrap().unwrap();
@@ -590,6 +604,7 @@ async fn an_account_is_added_tested_reconnected_and_removed_over_the_api() {
     }
     assert!(all.contains("\"plan\"") && zip.by_name("status/debrid.json").is_ok());
     assert!(zip.by_name("status/torrents.json").is_ok());
+    assert!(zip.by_name("status/hosted-health.json").is_ok());
     for secret in [torbox.token().as_str(), &password, "tv-login"] {
         assert!(!all.contains(secret), "{secret} is in the support pack");
     }
@@ -762,6 +777,19 @@ async fn a_hosted_file_plays_only_while_its_account_serves() {
     assert_eq!(got.len() as u64, SIZE);
     assert!(library.is_right(0, 0, &got));
 
+    // Without an allowance there are no new links for a while, and the account says so.
+    torbox.set_quota_spent(true);
+    torbox.host().expire_links();
+    let mut refused = server.play().await;
+    let begins = refused.status() == 200;
+    assert!(!begins || read(&mut refused, &mut Vec::new()).await.is_err());
+    let view = server.accounts().await[0].clone();
+    assert_eq!(view["state"], "quota", "{view}");
+    assert!(view["reason"].as_str().unwrap().contains("allowance"));
+    let left = view["retry_at"].as_i64().unwrap() - infinidysk_db::now_ms();
+    assert!((840_000..=900_000).contains(&left), "{left} ms");
+    torbox.set_quota_spent(false);
+
     // A stored suspension holds from the first request after a restart.
     torbox.revoke_token();
     let (status, _) = server.call("POST", &reconnect, Value::Null).await;
@@ -791,6 +819,91 @@ async fn a_hosted_file_plays_only_while_its_account_serves() {
     let body = json!({"service": "torbox", "token": token});
     let (_, test) = server.call("POST", "debrid/test", body).await;
     assert_eq!((&test["known"], &test["files"]), (&json!(true), &json!(2)));
+    server.stop().await;
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// The numbers outlive a token, the account and a restart, and never count as Usenet's.
+#[tokio::test]
+async fn the_history_keeps_the_traffic_of_an_account_apart() {
+    const SIZE: u64 = 3 * hosted::MB;
+    let library = hosted::Library::torbox(&[SIZE]).await;
+    let torbox = &library.fake;
+    library.db.close().await;
+    let home = home();
+    let start = async || {
+        // Nothing listens on the discard port.
+        let dead = "http://127.0.0.1:9";
+        Server::start_on(&home, library.url.clone(), &torbox.url(), dead).await
+    };
+    let account = || {
+        json!({"debrid": {"accounts": [{
+            "id": hosted::ACCOUNT, "name": "main", "service": "torbox", "token": torbox.token(),
+        }]}})
+    };
+    // Plays the file and returns what the account counted since its token is in use.
+    let play = async |server: &Server| {
+        let mut playing = server.play().await;
+        assert_eq!(playing.status(), 200);
+        let mut got = Vec::new();
+        read(&mut playing, &mut got).await.unwrap();
+        assert_eq!(got.len() as u64, SIZE);
+        let usage = server.accounts().await[0]["usage"].clone();
+        usage["served_bytes"].as_u64().unwrap()
+    };
+    // The overview once its history has `served` bytes. A sample comes every 2 s.
+    let history = async |server: &Server, served: u64| {
+        let begun = Instant::now();
+        loop {
+            let overview = server.get("overview?window=1h").await;
+            if overview["debrid"][0]["served_bytes"] == served {
+                return overview;
+            }
+            let told = &overview["debrid"];
+            assert!(
+                begun.elapsed() < Duration::from_secs(10),
+                "{served}: {told}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+
+    let server = start().await;
+    assert_eq!(server.get("overview").await["debrid"], json!([]));
+    assert_eq!(server.patch(account()).await.0, 200);
+    play(&server).await;
+    let first = play(&server).await;
+    assert!(first >= 2 * SIZE, "{first}");
+    history(&server, first).await;
+
+    // The new counters are below the old ones at the next sample, so they count in full.
+    torbox.log_in("placeholder-next", 1);
+    assert_eq!(server.patch(account()).await.0, 200);
+    let fresh = server.accounts().await[0]["usage"]["served_bytes"].clone();
+    assert_eq!(fresh, 0, "the client counts from the new token");
+    let both = first + play(&server).await;
+    let overview = history(&server, both).await;
+    let told = &overview["debrid"][0];
+    assert_eq!(told["account"], json!(hosted::ACCOUNT));
+    assert!(told["fetched_bytes"].as_u64().unwrap() >= SIZE, "{told}");
+    assert!(told["api_requests"].as_u64().unwrap() > 0, "{told}");
+    assert!(told["file_requests"].as_u64().unwrap() > 0, "{told}");
+
+    assert_eq!(
+        server.patch(json!({"debrid": {"accounts": []}})).await.0,
+        200
+    );
+    server.stop().await;
+    let server = start().await;
+    let overview = history(&server, both).await;
+    for usenet in ["totals", "lifetime"] {
+        let numbers = &overview[usenet];
+        assert_eq!(numbers["fetched"], 0, "{numbers}");
+        assert_eq!(numbers["requests"], 0, "{numbers}");
+    }
+    assert_eq!(overview["providers"], json!([]));
+    assert_eq!(overview["records"]["busiest_hour"], Value::Null);
+    assert_eq!(overview["records"]["busiest_day"], Value::Null);
     server.stop().await;
     let _ = std::fs::remove_dir_all(home);
 }
@@ -1391,6 +1504,9 @@ async fn the_health_of_hosted_files_is_told_over_the_api() {
     // Without its account a file is not lost, but it cannot be read.
     let health = server.get("health/hosted").await;
     assert_eq!(health["accounts"], json!([]), "nobody added one yet");
+    let on = json!({"metrics": {"prometheus": true}});
+    assert_eq!(server.patch(on).await.0, 200);
+    assert_eq!(server.metrics().await, Vec::<String>::new());
     let one = server.get(&format!("{file}/hosted")).await;
     assert_eq!(
         (&one["state"], &one["action"]),
@@ -1454,6 +1570,37 @@ async fn the_health_of_hosted_files_is_told_over_the_api() {
     let main = server.get("health/hosted").await["accounts"][0].clone();
     assert_eq!(main["files"]["suspected"], 1, "{main}");
     assert_eq!(main["action"], "wait");
+    let metrics = server.metrics().await;
+    for line in [
+        "infinidysk_debrid_account_ready{account=\"main\",service=\"torbox\"} 1".to_owned(),
+        format!(
+            "infinidysk_debrid_requests_total{{account=\"main\",service=\"torbox\",\
+             kind=\"file\"}} {sent}"
+        ),
+        "infinidysk_debrid_files{account=\"main\",service=\"torbox\",state=\"suspected\"} 1"
+            .to_owned(),
+        "infinidysk_torrent_jobs{state=\"failed\"} 0".to_owned(),
+    ] {
+        assert!(metrics.contains(&line), "{line} in {metrics:#?}");
+    }
+
+    let pack = json!({"include_traces": false});
+    let pack = server.send("POST", "support-pack", pack).await;
+    let pack = std::io::Cursor::new(pack.bytes().await.unwrap());
+    let mut zip = zip::ZipArchive::new(pack).unwrap();
+    let mut text = String::new();
+    let mut entry = zip.by_name("status/hosted-health.json").unwrap();
+    entry.read_to_string(&mut text).unwrap();
+    let told: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(told["overview"]["accounts"][0]["files"]["suspected"], 1);
+    let trouble = &told["in_trouble"];
+    assert_eq!(trouble["total"], 1, "{text}");
+    let told = &trouble["files"][0]["health"];
+    assert_eq!(told["state"], "suspected", "{text}");
+    assert!(
+        told["missed_at"].is_i64() && !text.contains(&torbox.token()),
+        "{text}"
+    );
 
     // While the account serves nothing, that is told once. The list keeps what it knows of
     // each file.
@@ -1493,6 +1640,10 @@ async fn the_health_of_hosted_files_is_told_over_the_api() {
         assert_eq!(status, 400, "{action}");
     }
     assert_eq!(server.get("health/action-needed").await["total"], 0);
+    let (status, _) = server.patch(json!({"debrid": {"accounts": []}})).await;
+    assert_eq!(status, 200);
+    let left = server.metrics().await;
+    assert_eq!(left, Vec::<String>::new(), "it left the settings");
     server.stop().await;
     let _ = std::fs::remove_dir_all(home);
 }

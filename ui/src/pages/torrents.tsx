@@ -5,6 +5,7 @@ import { Trans, useTranslation } from "react-i18next";
 import { Link, useSearchParams } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
+import { useOutdated } from "../connection";
 import { addBlurbs, type Policy, policyId, policyTitles, serviceNames, suggestedPolicy } from "../debrid";
 import { ago, bytes, duration, pct, rate, stamp } from "../format";
 import type { MessageKey } from "../i18n";
@@ -27,15 +28,18 @@ import {
   IconButton,
   inlineLink,
   Loading,
+  NotRefreshed,
   OptionCards,
   PAGE,
   PageHeader,
   Pager,
   pageWithin,
   Panel,
+  ReadFailure,
   ReleaseName,
   RowActions,
   Status,
+  useDiscardGuard,
 } from "../ui";
 import { ArrIssues, Name, QueueTabs, Ring } from "./queue";
 
@@ -68,7 +72,8 @@ const listOf = (query: { list: "active" | "finished"; state?: State; refused?: b
 export function Torrents() {
   const { t } = useTranslation();
   const client = useQueryClient();
-  const settings = useSettings().data?.settings;
+  const settingsRead = useSettings();
+  const settings = settingsRead.data?.settings;
   const [offset, setOffset] = useState(0);
   const [search, setSearch] = useState("");
   // The Download client page links to what was refused.
@@ -113,10 +118,11 @@ export function Torrents() {
   const rows = [...jobs.filter((job) => !ended.some((other) => other.id === job.id)), ...ended];
   const total = before + (filter === "active" ? 0 : (finished.data?.total ?? 0));
   // A list that got shorter shows its last page, not an empty one.
-  const settled = (!withRunning || (active.isSuccess && !active.isPlaceholderData)) && (filter === "active" || (finished.isSuccess && !finished.isPlaceholderData));
+  const settled = (!withRunning || (!!active.data && !active.isPlaceholderData)) && (filter === "active" || (!!finished.data && !finished.isPlaceholderData));
   useEffect(() => {
     if (settled) setOffset((current) => pageWithin(current, total));
   }, [settled, total]);
+  const arrs = useQuery({ queryKey: ["arr-status"], queryFn: () => body(api.GET("/api/v1/arr/status")), refetchInterval: 10_000 });
   const paused = useQuery({ queryKey: [...TORRENTS, "paused"], queryFn: () => body(api.GET("/api/v1/torrents/paused")) });
 
   // Both share the place of their error, so the one that starts takes away what is left of the other.
@@ -145,7 +151,8 @@ export function Torrents() {
   const failure = act.error ?? setPaused.error;
   // A failed poll keeps what is there, below its failure. Only a list that never came gives way to it.
   const error = (withRunning && !active.data ? active.error : null) ?? (filter !== "active" && !finished.data ? finished.error : null);
-  const late = error ? null : ((withRunning ? active.error : null) ?? (filter !== "active" ? finished.error : null));
+  const lists = [...(withRunning ? [active] : []), ...(filter !== "active" ? [finished] : [])];
+  const old = useOutdated() || active.isError;
   const loading = !error && ((withRunning && active.isPending) || (filter !== "active" && finished.isPending));
   const nothing = jobs.length === 0 && ended.length === 0;
   const accounts = settings?.debrid.accounts;
@@ -197,7 +204,10 @@ export function Torrents() {
         </Alert>
       )}
       {failure && <Failure error={failure} className="mb-6" />}
-      <ArrIssues />
+      {/* The table shows the error of its own reads. Without the others nobody knows whether something is held up. */}
+      <ReadFailure query={[arrs, paused, settingsRead].filter((read) => !read.data)} className="mb-6" />
+      <ArrIssues instances={arrs.data?.instances ?? []} />
+      <NotRefreshed query={[...lists, arrs, paused, settingsRead]} className="mb-3" />
       {loading && !filtered ? (
         <Loading />
       ) : !error && nothing && !filtered && offset === 0 ? (
@@ -239,7 +249,6 @@ export function Torrents() {
               </SelectContent>
             </Select>
           </div>
-          {late && <Failure error={late} className="mb-3" />}
           {error ? (
             <Failure error={error} />
           ) : loading ? (
@@ -272,6 +281,7 @@ export function Torrents() {
                     <Row
                       key={job.id}
                       job={job}
+                      old={old}
                       busy={act.isPending}
                       onAct={(action) => act.mutate({ id: job.id, action })}
                       onDetails={() => setShown(job.id)}
@@ -306,7 +316,7 @@ function Origin({ job }: { job: Job }) {
   );
 }
 
-function Row({ job, busy, onAct, onDetails }: { job: Job; busy: boolean; onAct: (action: "pause" | "resume" | "retry" | "remove") => void; onDetails: () => void }) {
+function Row({ job, old, busy, onAct, onDetails }: { job: Job; old: boolean; busy: boolean; onAct: (action: "pause" | "resume" | "retry" | "remove") => void; onDetails: () => void }) {
   const { t } = useTranslation();
   const at = job.finished_at ?? job.created_at;
   const time = stamp(at);
@@ -322,7 +332,7 @@ function Row({ job, busy, onAct, onDetails }: { job: Job; busy: boolean; onAct: 
         // Under a running job only while it waits: an old reason says nothing about what it does now.
         reason={job.state === "failed" || job.waiting ? (job.reason ?? undefined) : undefined}
         onReason={onDetails}
-        status={<JobStatus job={job} />}
+        status={<JobStatus job={job} old={old} />}
         meta={
           <>
             {job.total_bytes > 0 && `${bytes(job.total_bytes)} · `}
@@ -334,7 +344,7 @@ function Row({ job, busy, onAct, onDetails }: { job: Job; busy: boolean; onAct: 
       <TableCell className="text-muted-foreground hidden md:table-cell">{job.category}</TableCell>
       <TableCell className="hidden text-right tabular-nums sm:table-cell">{size}</TableCell>
       <TableCell className="hidden sm:table-cell">
-        <JobStatus job={job} />
+        <JobStatus job={job} old={old} />
       </TableCell>
       <TableCell className="text-muted-foreground hidden sm:table-cell" title={live ? t("queue.added_at", { time }) : t("queue.finished_at", { time })}>
         {ago(at)}
@@ -383,7 +393,8 @@ function Row({ job, busy, onAct, onDetails }: { job: Job; busy: boolean; onAct: 
   );
 }
 
-function JobStatus({ job }: { job: Job }) {
+/** `old`: the server may be further by now, so nothing moves and there is no speed. */
+function JobStatus({ job, old }: { job: Job; old: boolean }) {
   const { t } = useTranslation();
   if (job.state === "completed") return <Status tone="success" compact>{t("torrents.state.completed")}</Status>;
   if (job.state === "cancelled") return <Status tone="muted" compact>{t("torrents.state.cancelled")}</Status>;
@@ -401,21 +412,26 @@ function JobStatus({ job }: { job: Job }) {
     const share = Math.floor((job.done_bytes / job.total_bytes) * 100);
     const left = job.speed_bps > 0 ? (job.total_bytes - job.done_bytes) / job.speed_bps : null;
     return (
-      <span className="text-primary inline-flex flex-wrap items-center gap-x-2 tabular-nums">
+      <span className={cn("inline-flex flex-wrap items-center gap-x-2 tabular-nums", old ? "text-muted-foreground" : "text-primary")}>
         <Ring percent={share} label={t("torrents.progress")} />
         {pct(share)}
-        <span className="text-muted-foreground text-xs">
-          {left == null ? t("torrents.no_speed") : `${rate(job.speed_bps)} · ${t("queue.importing.time_left", { time: duration(Math.max(1, Math.round(left))) })}`}
-        </span>
+        {!old && (
+          <span className="text-muted-foreground text-xs">
+            {left == null ? t("torrents.no_speed") : `${rate(job.speed_bps)} · ${t("queue.importing.time_left", { time: duration(Math.max(1, Math.round(left))) })}`}
+          </span>
+        )}
       </span>
     );
   }
+  const step =
+    job.state === "verifying" && job.files_to_check > 0
+      ? t("torrents.checking", { done: job.checked_files, count: job.files_to_check })
+      : t(running[job.state]);
+  if (old) return <Status tone="muted" compact>{step}</Status>;
   return (
     <span className="text-primary inline-flex items-center gap-2 text-xs sm:text-sm">
       <Loader2 className="size-3.5 shrink-0 animate-spin" />
-      {job.state === "verifying" && job.files_to_check > 0
-        ? t("torrents.checking", { done: job.checked_files, count: job.files_to_check })
-        : t(running[job.state])}
+      {step}
     </span>
   );
 }
@@ -429,6 +445,7 @@ function Details({ id, onClose }: { id: string; onClose: () => void }) {
     refetchInterval: (query) => (query.state.data && isRunning(query.state.data.state) ? PROGRESS_MS : false),
   });
   const job = details.data;
+  const old = useOutdated() || details.isError;
   return (
     <Sheet open onOpenChange={(open) => !open && onClose()}>
       <SheetContent className="gap-0 data-[side=right]:w-full data-[side=right]:sm:max-w-xl">
@@ -437,10 +454,9 @@ function Details({ id, onClose }: { id: string; onClose: () => void }) {
           <SheetDescription>{job ? <Origin job={job} /> : "\u00a0"}</SheetDescription>
         </SheetHeader>
         <div className="min-h-0 flex-1 space-y-6 overflow-y-auto p-4">
-          {/* A failed poll keeps what is there, below its failure. */}
-          {details.isError && <Failure error={details.error} />}
+          <ReadFailure query={details} modal />
           {!job ? (
-            !details.isError && <Loading />
+            !details.error && <Loading />
           ) : (
             <>
               {job.reason && (
@@ -470,10 +486,10 @@ function Details({ id, onClose }: { id: string; onClose: () => void }) {
               ))}
               <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5">
                 <Fact label={t("queue.column.status")}>
-                  <JobStatus job={job} />
+                  <JobStatus job={job} old={old} />
                 </Fact>
                 <Fact label={t("queue.column.size")}>{job.total_bytes > 0 ? bytes(job.total_bytes) : "–"}</Fact>
-                {job.state === "downloading" && <Fact label={t("torrents.details.seeds")}>{job.seeds}</Fact>}
+                {job.state === "downloading" && <Fact label={t("torrents.details.seeds")}>{old ? "–" : job.seeds}</Fact>}
                 {job.service && (
                   <Fact label={t("torrents.details.policy")}>{t(policyTitles[policyId(job.service, job.downloads ? "downloads" : "strict")])}</Fact>
                 )}
@@ -546,6 +562,7 @@ const inView = "sticky -bottom-4 z-10 bg-[color-mix(in_oklch,var(--popover),var(
 /** Adds magnet links and torrent files to one account, and shows what became of each. */
 function AddTorrents({ open, settings, onClose, onAdded }: { open: boolean; settings: Settings; onClose: () => void; onAdded: () => void }) {
   const { t } = useTranslation();
+  const settingsRead = useSettings();
   const accounts = settings.debrid.accounts.filter((a) => a.enabled !== false);
   const categories = [...new Set([settings.sab.manual_category, ...settings.sab.categories].map((c) => c.trim()).filter(Boolean))];
   const [links, setLinks] = useState("");
@@ -590,6 +607,7 @@ function AddTorrents({ open, settings, onClose, onAdded }: { open: boolean; sett
     reset();
   };
   const results = add.data;
+  const guard = useDiscardGuard(count > 0 && !results, close);
   const ready = !!chosen && !!policy && count > 0 && count <= MAX_ADDED && !add.isPending;
   /** Back to the form with what is not in the list yet. The results come in the order of the request. */
   const back = () => {
@@ -603,12 +621,13 @@ function AddTorrents({ open, settings, onClose, onAdded }: { open: boolean; sett
   };
 
   return (
-    <Dialog open={open} onOpenChange={(next) => !next && !add.isPending && close()}>
+    <Dialog open={open} onOpenChange={(next) => !next && !add.isPending && guard.requestClose()}>
       <DialogContent className="scroll-pb-32 sm:max-w-lg sm:scroll-pb-20">
         <DialogHeader>
           <DialogTitle>{t("torrents.add.title")}</DialogTitle>
           <DialogDescription>{results ? t("torrents.add.results") : t("torrents.add.description")}</DialogDescription>
         </DialogHeader>
+        <NotRefreshed query={settingsRead} modal />
         {results ? (
           <>
             <ul className="divide-y rounded-md border">
@@ -754,7 +773,7 @@ function AddTorrents({ open, settings, onClose, onAdded }: { open: boolean; sett
             )}
             {add.isError && <Failure error={add.error} />}
             <DialogFooter className={inView}>
-              <Button type="button" variant="outline" disabled={add.isPending} onClick={close}>
+              <Button type="button" variant="outline" disabled={add.isPending} onClick={guard.requestClose}>
                 {t("common.cancel")}
               </Button>
               <Button disabled={!ready}>
@@ -765,6 +784,7 @@ function AddTorrents({ open, settings, onClose, onAdded }: { open: boolean; sett
           </form>
         )}
       </DialogContent>
+      {guard.dialog}
     </Dialog>
   );
 }

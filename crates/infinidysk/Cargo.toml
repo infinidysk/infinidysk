@@ -73,9 +73,11 @@ infinidysk-mount.workspace = true
 [dev-dependencies]
 blake2.workspace = true
 bzip2.workspace = true
+crc.workspace = true
 ed25519-dalek.workspace = true
 infinidysk-testkit.workspace = true
 proptest.workspace = true
+prost.workspace = true
 rcgen.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true

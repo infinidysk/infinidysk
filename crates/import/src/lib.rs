@@ -13,7 +13,9 @@ pub use crate::csharp::{
     Config, Error, Source, Survey, apply, apply_with_progress, fill_handoff_jobs, is_legacy,
     legacy_hash, legacy_repairs, postgres, source, survey, survey_with_progress, verify_legacy,
 };
-pub use crate::model::{ArrInstance, ArrKind, Provider, ProviderKind};
+pub use crate::model::{
+    ArrInstance, ArrKind, DebridAccount, DebridService, Provider, ProviderKind, TorrentClient,
+};
 pub use crate::writer::{Imported, Progress, Stage};
 
 /// Which external app an import reads from.

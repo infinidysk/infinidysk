@@ -2311,7 +2311,7 @@ async fn support_pack_holds_diagnostics_without_secrets() {
         serde_json::from_str(&text).unwrap()
     };
     let manifest = json(&mut zip, "manifest.json");
-    assert_eq!(manifest["pack_version"], 6);
+    assert_eq!(manifest["pack_version"], 7);
     // Unfinished torrent jobs, then finished ones.
     let torrents = json(&mut zip, "status/torrents.json");
     let none = serde_json::json!({ "torrents": [], "total": 0 });
@@ -4134,6 +4134,7 @@ async fn altmount_flagged_read_paths_and_strm_play_and_persist_usage_at_shutdown
         mount_dir: "/mnt/altmount".to_owned(),
         uses: 0,
         last_used_ms: None,
+        ..AltmountPaths::default()
     })
     .unwrap();
     let strm_flag = serde_json::to_string(&AltmountStrm {

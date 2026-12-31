@@ -11,7 +11,7 @@ const ACCOUNTS: &str = "debrid.accounts";
 const CLIENTS: &str = "torrents.clients";
 
 const MAX_ACCOUNTS: usize = 16;
-const MAX_CLIENTS: usize = 64;
+pub(crate) const MAX_CLIENTS: usize = 64;
 /// Characters in a name, a username or a password.
 const MAX_TEXT: usize = 100;
 const MAX_TOKEN: usize = 1000;

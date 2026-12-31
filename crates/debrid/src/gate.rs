@@ -157,7 +157,7 @@ impl Limits {
 
 #[derive(Debug)]
 pub(crate) struct Gate {
-    limits: Limits,
+    pub(crate) limits: Limits,
     state: Mutex<State>,
     changed: Notify,
 }
@@ -356,6 +356,15 @@ impl Gate {
         })
     }
 
+    /// A new gate with other `limits`. What just went through this one counts for its burst.
+    pub(crate) fn relimited(&self, limits: Limits) -> Arc<Self> {
+        let ahead = self.lock().due.saturating_duration_since(Instant::now());
+        let used = ahead.div_duration_f64(self.limits.every);
+        let gate = Self::new(limits);
+        gate.lock().due += limits.every.mul_f64(used);
+        gate
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -440,7 +449,12 @@ impl Gate {
             return Try::Wait(paused);
         }
         let due = state.due.max(now) + self.limits.every;
-        let ahead = self.limits.every * self.limits.burst;
+        // The last quarter of a burst is kept for players, or they wait behind an import.
+        let burst = match place.0 {
+            Class::Player => self.limits.burst,
+            _ => self.limits.burst - self.limits.burst / 4,
+        };
+        let ahead = self.limits.every * burst;
         if due > now + ahead {
             let at = due - ahead;
             return if patience.ends_before(at) {
@@ -536,9 +550,46 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_change_of_limits_gives_no_second_burst() {
+        for (before, in_first_minute) in [(1, 28 + 60), (40, 28 + 60)] {
+            let gate = Gate::new(Limits::rate(Duration::from_secs(5), 40));
+            for _ in 0..before {
+                gate.enter(&player(600)).await.unwrap();
+            }
+            let gate = gate.relimited(Limits::rate(Duration::from_secs(1), 28));
+            let begun = Instant::now();
+            let mut sent = before;
+            while begun.elapsed() < Duration::from_mins(1) {
+                gate.enter(&player(600)).await.unwrap();
+                sent += 1;
+            }
+            assert!(sent <= in_first_minute + 1, "{before}: {sent}");
+            assert!(sent >= in_first_minute - 1, "{before}: {sent}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn background_work_leaves_a_part_of_the_burst_for_players() {
+        let gate = Gate::new(Limits::rate(Duration::from_secs(5), 40));
+        let import = Urgency::call(Class::Acquisition);
+        let begun = Instant::now();
+        let mut at_once = 0;
+        while begun.elapsed() < Duration::from_secs(1) {
+            at_once += 1;
+            gate.enter(&import).await.unwrap();
+        }
+        assert_eq!(at_once, 31, "the last one had to wait");
+        let begun = Instant::now();
+        for _ in 0..10 {
+            gate.enter(&player(60)).await.unwrap();
+        }
+        assert_eq!(begun.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn starts_stay_below_the_rate_after_a_burst() {
         let gate = Gate::new(Limits::rate(Duration::from_millis(300), 40));
-        let urgency = Urgency::call(Class::Acquisition);
+        let urgency = player(600);
         let begun = Instant::now();
         let mut in_first_minute = 0;
         while begun.elapsed() < Duration::from_mins(2) {

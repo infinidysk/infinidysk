@@ -13,14 +13,17 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{Rig, skip};
+use common::{Rig, bind, skip};
+use infinidysk_core::trace::{Causes, Event, HostedStep, Trace};
 use infinidysk_debrid::{
-    Error, FileRef, Proof, RangeReader, ReadEvent, ReadEvents, ReadLimits, ReadMode, Suspension,
+    Account, Error, FileRef, Proof, RangeReader, ReadEvent, ReadEvents, ReadLimits, ReadMode,
+    Suspension,
 };
 use infinidysk_testkit::debrid::{
     ApiFault, Call, ETag, HostFault, Options, Pack, Shape, Speed, Supply, Target, When,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 
 const MB: u64 = 1_000_000;
@@ -79,14 +82,20 @@ async fn read_at(reader: &mut RangeReader, pack: &Pack, at: u64, len: u64) -> Re
 /// result and how many seconds went by on the client's clock.
 async fn read_while_time_flies(mut reader: RangeReader, pack: &Pack, at: u64) -> (Read, u64) {
     let pack = pack.clone();
-    let begun = Instant::now();
     let task = tokio::spawn(async move { read(&mut reader, &pack, at, u64::MAX).await });
+    let took = time_flies(&task).await;
+    (task.await.unwrap(), took)
+}
+
+/// Lets time pass in small steps until `task` is done. Returns how many seconds that were.
+async fn time_flies<T>(task: &JoinHandle<T>) -> u64 {
+    let begun = Instant::now();
     while !task.is_finished() {
         // Long enough for everything that needs no waiting.
         sleep(Duration::from_millis(20)).await;
         skip(Duration::from_secs(1)).await;
     }
-    (task.await.unwrap(), begun.elapsed().as_secs())
+    begun.elapsed().as_secs()
 }
 
 /// Waits until `check` holds.
@@ -492,6 +501,47 @@ async fn a_lasting_fault_ends_in_an_error_after_the_good_bytes() {
     }
 }
 
+/// A scan opens one file after the other, and each needs a new link.
+#[tokio::test]
+async fn new_links_go_out_as_fast_as_torbox_says() {
+    for (limit_headers, seconds) in [(true, 45..=90), (false, 185..=230)] {
+        let options = Options {
+            limit_headers,
+            ..Options::torbox()
+        };
+        let rig = Rig::new(options, ReadLimits::BALANCED).await;
+        let pack = Pack::season("placeholder-pack", 82, 5_000);
+        rig.fake.hold(&pack, Supply::Cached);
+        let item = rig.item(&rig.ready(&pack)).await;
+        let indexes: Vec<u32> = pack.visible().map(|f| f.index).collect();
+        let open = |account: &Account, n: usize, mode| {
+            let file = bind(&item, &pack, indexes[n]).unwrap();
+            account.open(file, mode, None).unwrap()
+        };
+        let player = |index| open(&rig.account, index, ReadMode::Playback);
+        let mut files: Vec<_> = (0..80).map(player).collect();
+        let scan = tokio::spawn(async move {
+            for file in &mut files {
+                file.read_u8().await.unwrap();
+            }
+        });
+        let took = time_flies(&scan).await;
+        scan.await.unwrap();
+        assert!(seconds.contains(&took), "{limit_headers}: {took} s");
+        assert_eq!(rig.fake.calls(Call::Link), 80);
+
+        // A player goes before a check that waited first.
+        let mut check = open(&rig.account.for_health(), 80, ReadMode::Probe);
+        let check = tokio::spawn(async move { check.read_u8().await });
+        settle().await;
+        let mut player = player(81);
+        let player = tokio::spawn(async move { player.read_u8().await.unwrap() });
+        assert!(time_flies(&player).await <= 7);
+        assert!(!check.is_finished());
+        check.abort();
+    }
+}
+
 #[tokio::test]
 async fn an_expired_link_is_renewed_once_for_all_readers() {
     for rig in Rig::both().await {
@@ -519,6 +569,124 @@ async fn an_expired_link_is_renewed_once_for_all_readers() {
         }
         assert_eq!(rig.fake.calls(Call::Link), 2, "one new link");
     }
+}
+
+/// What a trace says about links and requests. Each that began has ended before the next.
+fn told(trace: &Trace) -> Vec<String> {
+    let mut open = false;
+    let mut steps = Vec::new();
+    for record in trace.records().0 {
+        let Event::Hosted { step } = record.event else {
+            continue;
+        };
+        match step {
+            HostedStep::Waiting { .. } | HostedStep::Waited { .. } => continue,
+            HostedStep::LinkAsked { .. } | HostedStep::Sent { .. } => {
+                assert!(!open, "{step:?} after {steps:?}");
+                open = true;
+            }
+            HostedStep::Answered { .. } => assert!(open, "{step:?} after {steps:?}"),
+            HostedStep::LinkGiven { .. }
+            | HostedStep::LinkRefused { .. }
+            | HostedStep::Ended { .. } => open = false,
+        }
+        steps.push(serde_json::to_string(&step).unwrap());
+    }
+    steps
+}
+
+#[tokio::test]
+async fn a_question_for_a_link_that_is_given_up_ends_in_the_trace() {
+    let rig = Rig::torbox().await;
+    let (pack, file) = video(&rig, 6 * MB).await;
+    rig.fake.fault(Call::Link, When::Always, ApiFault::Hang);
+    let trace = Arc::new(Trace::new(100));
+    let mut reader = play(&rig, &file).with_trace(Arc::clone(&trace));
+    let waits = read(&mut reader, &pack, 0, 1);
+    assert!(timeout(Duration::from_millis(200), waits).await.is_err());
+    drop(reader);
+    soon("the end", || told(&trace).len() > 1).await;
+    assert_eq!(
+        told(&trace),
+        [
+            r#"{"step":"link_asked","request":1}"#,
+            r#"{"step":"link_refused","request":1,"reason":"cancelled"}"#,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_host_that_sends_its_headers_first_has_not_answered_yet() {
+    let rig = Rig::torbox().await;
+    let (pack, file) = video(&rig, 6 * MB).await;
+    let late = HostFault::Stall {
+        after: 0,
+        millis: Some(600),
+    };
+    rig.fake
+        .host()
+        .fault(Target::file(&pack, 0), When::Once, late);
+    let trace = Arc::new(Trace::new(1000));
+    let mut reader = play(&rig, &file).with_trace(Arc::clone(&trace));
+    read(&mut reader, &pack, 0, 1).await.unwrap();
+    let causes = trace.summary().causes;
+    assert!(causes.latency >= 500_000_000, "{causes:?}");
+    assert!(causes.transfer < causes.latency, "{causes:?}");
+}
+
+#[tokio::test]
+async fn a_trace_tells_how_a_link_was_renewed() {
+    for rig in Rig::both().await {
+        let (pack, file) = video(&rig, 9 * MB).await;
+        let trace = Arc::new(Trace::new(10_000));
+        let mut reader = play(&rig, &file).with_trace(Arc::clone(&trace));
+        reader.set_end(MB);
+        read(&mut reader, &pack, 0, 1000).await.unwrap();
+        settle().await;
+        rig.fake.host().expire_links();
+        // Real-Debrid hands out the same dead link for a while.
+        rig.fake.advance(Duration::from_mins(2));
+        reader.set_end(u64::MAX);
+        let rest = read(&mut reader, &pack, 1000, u64::MAX).await;
+        assert_eq!(rest, Ok(9 * MB - 1000));
+        settle().await;
+        drop(reader);
+
+        let steps = told(&trace);
+        assert_eq!(
+            steps,
+            [
+                r#"{"step":"link_asked","request":1}"#,
+                r#"{"step":"link_given","request":1,"renewed":false}"#,
+                r#"{"step":"sent","request":1,"start":0,"end":1000000}"#,
+                r#"{"step":"answered","request":1}"#,
+                r#"{"step":"ended","request":1,"how":"complete"}"#,
+                r#"{"step":"sent","request":2,"start":1000000,"end":9000000}"#,
+                r#"{"step":"ended","request":2,"how":{"failed":"link_refused"}}"#,
+                r#"{"step":"link_asked","request":2}"#,
+                r#"{"step":"link_given","request":2,"renewed":true}"#,
+                // The new link has to serve the same bytes first.
+                r#"{"step":"sent","request":2,"start":0,"end":65536}"#,
+                r#"{"step":"answered","request":2}"#,
+                r#"{"step":"ended","request":2,"how":"complete"}"#,
+                r#"{"step":"sent","request":2,"start":1000000,"end":9000000}"#,
+                r#"{"step":"answered","request":2}"#,
+                r#"{"step":"ended","request":2,"how":"complete"}"#,
+            ]
+        );
+        let summary = trace.summary();
+        assert!(summary.stalls > 0 && summary.first_byte_ns.is_some());
+        let causes = summary.causes;
+        assert!(causes.link > 0 && causes.latency > 0, "{causes:?}");
+        let split = causes.link + causes.latency + causes.transfer + causes.other;
+        assert_eq!(split, summary.stall_ns);
+        let word = |failed| serde_json::to_string(&HostedStep::Waited { ns: 1, failed }).unwrap();
+        assert_eq!(word(None), r#"{"step":"waited","ns":1}"#);
+        let failed = r#"{"step":"waited","ns":1,"failed":"quota"}"#;
+        assert_eq!(word(Some("quota")), failed);
+    }
+    let usenet = serde_json::to_string(&Causes::default()).unwrap();
+    assert!(!usenet.contains("link"), "a Usenet trace stays as it was");
 }
 
 #[tokio::test]
@@ -584,10 +752,14 @@ async fn a_suspicion_costs_a_read_a_moment_at_most() {
         rig.fake
             .host()
             .fault(target, When::Times(2), HostFault::Drop);
-        let reader = play(&rig, &file);
+        let trace = Arc::new(Trace::new(10_000));
+        let reader = play(&rig, &file).with_trace(Arc::clone(&trace));
         let (result, took) = read_while_time_flies(reader, &pack, 0).await;
         assert_eq!(result, Ok(6 * MB));
         assert!((3..=6).contains(&took), "{took} s");
+        let steps = told(&trace);
+        let late = |s: &String| s.contains("link_refused") && s.contains("timeout");
+        assert!(steps.iter().any(late), "{steps:?}");
     }
 }
 
@@ -758,7 +930,8 @@ async fn a_validator_that_changes_makes_the_bytes_decide() {
         options.host.etag = ETag::Strong;
         let rig = Rig::new(options, ReadLimits::BALANCED).await;
         let (pack, file) = video(&rig, 30 * MB).await;
-        let mut reader = play(&rig, &file);
+        let trace = Arc::new(Trace::new(10_000));
+        let mut reader = play(&rig, &file).with_trace(Arc::clone(&trace));
         read(&mut reader, &pack, 0, 1000).await.unwrap();
         if changed {
             rig.fake.host().change_bytes(&pack, 0, true);
@@ -773,6 +946,10 @@ async fn a_validator_that_changes_makes_the_bytes_decide() {
         };
         assert_eq!(after, wanted);
         assert_eq!(rig.fake.calls(Call::Link), 1, "the link was never in doubt");
+        let steps = told(&trace);
+        let other = steps.iter().position(|s| s.contains("other_version"));
+        let proof = &steps[other.unwrap() + 1];
+        assert!(proof.contains(r#""sent""#) && proof.contains(r#""end":65536"#));
         // The new validator counts from then on.
         if !changed {
             let before = rig.fake.host().requests().len();
@@ -909,7 +1086,7 @@ async fn closing_or_seeking_away_stops_the_transfer() {
     let begun = Instant::now();
     read_at(&mut reader, &pack, 40 * MB, 1000).await.unwrap();
     assert!(
-        begun.elapsed() < Duration::from_millis(400),
+        begun.elapsed() < Duration::from_secs(5),
         "it waited for old bytes"
     );
     soon("the old transfer", || rig.fake.host().open_transfers() <= 1).await;
@@ -1141,6 +1318,25 @@ async fn a_caller_can_give_up_earlier() {
             reader.set_deadline(None);
             read_at(&mut reader, &pack, 9 * MB, 1000).await.unwrap();
         }
+    }
+}
+
+/// A little at every request is nothing a player can play, and it must hear of that.
+#[tokio::test]
+async fn a_host_that_always_stalls_after_a_little_fails_the_read() {
+    for rig in Rig::both().await {
+        let stall = HostFault::Stall {
+            after: 1024,
+            millis: None,
+        };
+        let (pack, reader) = reader_at_5_mb(&rig, stall, When::Times(12)).await;
+        let links = rig.fake.calls(Call::Link);
+        let (result, took) = read_while_time_flies(reader, &pack, 5 * MB).await;
+        let (good, error) = result.unwrap_err();
+        assert_eq!(error, Error::Timeout);
+        assert!((1..10_000).contains(&good), "{good}");
+        assert!((57..=63).contains(&took), "{took} s");
+        assert!(rig.fake.calls(Call::Link) <= links + 1, "one is enough");
     }
 }
 

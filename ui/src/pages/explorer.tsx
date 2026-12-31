@@ -48,8 +48,8 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import {
-  CheckStatus,
   checkRepairs,
+  CheckStatus,
   ConfirmButton,
   Empty,
   Fact,
@@ -60,6 +60,7 @@ import {
   InfoTip,
   inlineLink,
   Loading,
+  NotRefreshed,
   PAGE,
   PageHeader,
   Pager,
@@ -67,6 +68,7 @@ import {
   ReleaseName,
   RowActions,
   Status,
+  useReadFailed,
 } from "../ui";
 import { copyStreamLink, download, playable, Player } from "./player";
 import { FilePin, PinBadge } from "../pins";
@@ -266,19 +268,16 @@ function TreeRows({
     refetchInterval: (q) => q.state.data?.entries.some((e) => e.pin_state === "pinning" || e.pin_state === "queued") ? 5000 : 30000,
   });
   const depthVar = { "--depth": depth } as CSSProperties;
-  // A failed poll keeps the cached rows mounted, so expanded folders stay open.
-  const failure = page.isError && (
-    <MessageRow depth={depth} className={cn(indent, "text-destructive break-words")}>
-      <span lang="en">{page.error.message}</span>
-    </MessageRow>
-  );
+  const failed = useReadFailed(page);
   if (!page.data)
-    return (
-      failure || (
-        <MessageRow depth={depth} className={cn(indent, "text-muted-foreground")}>
-          {t("explorer.loading")}
-        </MessageRow>
-      )
+    return page.error ? (
+      <MessageRow depth={depth} className={cn(inset, "text-destructive break-words")}>
+        <span lang="en">{page.error.message}</span>
+      </MessageRow>
+    ) : (
+      <MessageRow depth={depth} className={cn(inset, "text-muted-foreground")}>
+        {t("explorer.loading")}
+      </MessageRow>
     );
   const toggle = (p: string) =>
     setOpen((o) => {
@@ -289,7 +288,12 @@ function TreeRows({
   const entries = system ? page.data.entries : page.data.entries.filter((e) => e.path === "/content");
   return (
     <>
-      {failure}
+      {/* A failed poll keeps the cached rows mounted, so expanded folders stay open. */}
+      {failed && (
+        <MessageRow depth={depth} className={inset}>
+          <NotRefreshed query={page} />
+        </MessageRow>
+      )}
       {entries.map((entry) => {
         const dir = entry.kind === "directory";
         const expanded = open.has(entry.path);
@@ -489,9 +493,10 @@ function ReadHistory({ id }: { id: string }) {
   return (
     <div>
       <h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">{t("explorer.reads.title")}</h3>
+      <NotRefreshed query={reads} className="mb-1" />
       {reads.isPending ? (
         <p className="text-muted-foreground">{t("explorer.loading")}</p>
-      ) : reads.isError ? (
+      ) : !reads.data ? (
         <p lang="en" className="text-destructive">
           {reads.error.message}
         </p>
@@ -839,7 +844,7 @@ function Details({
         <div className="min-h-0 flex-1 overflow-y-auto p-4">
           {details.isPending ? (
             <Loading />
-          ) : details.isError ? (
+          ) : !details.data ? (
             <Failure error={details.error} />
           ) : (
             (() => {
@@ -848,6 +853,7 @@ function Details({
               const usenet = file && !isTorrent(entry);
               return (
                 <div className="space-y-6">
+                  <NotRefreshed query={details} modal />
                   <div className="flex flex-wrap gap-2">
                     {file && playable(entry.name) && (
                       // The player is a dialog of its own; close these details first so modals never stack.
@@ -1376,12 +1382,16 @@ export function Explorer() {
       {flat ? (
         list.isPending ? (
           <Loading />
-        ) : list.isError ? (
+        ) : !list.data ? (
           <Failure error={list.error} />
         ) : list.data.total === 0 && !filtered ? (
-          <Empty title={t("explorer.empty.title")}>{t("explorer.empty.description")}</Empty>
+          <>
+            <NotRefreshed query={list} className="mb-3" />
+            <Empty title={t("explorer.empty.title")}>{t("explorer.empty.description")}</Empty>
+          </>
         ) : (
           <>
+            <NotRefreshed query={list} className="mb-3" />
             {list.data.total > 0 && (
               <p className="text-muted-foreground mb-2 tabular-nums">
                 {offset === 0 && list.data.entries.length >= list.data.total

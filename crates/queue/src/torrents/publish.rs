@@ -465,7 +465,7 @@ impl Queue {
     /// Removes the handoff files of torrent jobs that no Arr can import any more, where they
     /// still hold what was written.
     pub async fn sweep_torrent_handoffs(&self) -> Result<(), infinidysk_db::Error> {
-        let stale = self.db().stale_torrent_handoffs().await?;
+        let stale = self.db().stale_torrent_handoffs(None).await?;
         let jobs: BTreeSet<JobId> = stale.iter().filter_map(|h| h.job).collect();
         for job in jobs {
             // For each job by itself, so an import waits for one of them at most.
@@ -473,8 +473,7 @@ impl Queue {
             let _hold = self.hold_publishing().await;
             // Read again: another job may have taken a path over since. None can under the
             // lock.
-            let mut handoffs = self.db().stale_torrent_handoffs().await?;
-            handoffs.retain(|h| h.job == Some(job));
+            let handoffs = self.db().stale_torrent_handoffs(Some(job)).await?;
             let stored = self.db().torrent_reservation(job).await?;
             let Some(reservation) = stored.and_then(|data| Reservation::decode(&data).ok()) else {
                 continue;

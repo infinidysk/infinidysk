@@ -254,6 +254,13 @@ macro_rules! resume_published {
     };
 }
 
+/// Whether a job is one whose submission was refused; see [`TorrentJob::is_refused`].
+macro_rules! refused {
+    () => {
+        "(state = 7 AND NOT client_visible AND download_dir IS NULL AND finished_at = updated_at)"
+    };
+}
+
 /// Whether PostgreSQL refused a write because another job took the claim meanwhile.
 fn claim_taken(error: &sqlx::Error) -> bool {
     matches!(error, sqlx::Error::Database(e) if e.constraint() == Some("torrent_jobs_claim"))
@@ -1193,8 +1200,9 @@ impl Db {
                     " AND ($1 IS NULL OR state = $1) AND ($2 IS NULL OR client_id = $2) \
                      AND ($3 IS NULL OR account_id = $3) AND ($4 IS NULL OR category = $4) \
                      AND ($5 IS NULL OR name_folded LIKE $5 ESCAPE '\\') \
-                     AND ($6 IS NULL OR (state = 7 AND NOT client_visible \
-                         AND download_dir IS NULL AND finished_at = updated_at) = $6)"
+                     AND ($6 IS NULL OR ",
+                    refused!(),
+                    " = $6)"
                 )
             };
         }
@@ -1242,6 +1250,20 @@ impl Db {
             (rows, total)
         });
         Ok((jobs(rows)?, total.cast_unsigned()))
+    }
+
+    /// How many jobs people are shown as unfinished or failed, by state, without refused ones.
+    pub async fn torrent_counts(&self) -> Result<Vec<(TorrentState, u64)>, Error> {
+        const SQL: &str = concat!(
+            "SELECT state, COUNT(*) FROM torrent_jobs WHERE history_visible \
+             AND (state < 6 OR (state = 7 AND NOT ",
+            refused!(),
+            ")) GROUP BY state ORDER BY state"
+        );
+        let rows: Vec<(i16, i64)> = on!(self, pool => sqlx::query_as(SQL).fetch_all(pool).await?);
+        rows.into_iter()
+            .map(|(state, jobs)| Ok((state.try_into()?, jobs.cast_unsigned())))
+            .collect()
     }
 
     /// Whether `job` is a torrent whose handoff is still offered: what keeps a completed

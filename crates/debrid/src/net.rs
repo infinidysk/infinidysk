@@ -76,11 +76,16 @@ fn builder() -> ClientBuilder {
 }
 
 pub(crate) fn api_client() -> Result<Client, Error> {
-    builder().build().map_err(|_| no_client())
+    builder().build().map_err(|error| no_client(&error))
 }
 
-fn no_client() -> Error {
-    Error::unavailable("the HTTP client could not start")
+/// Says the innermost cause, such as missing CA certificates.
+fn no_client(error: &reqwest::Error) -> Error {
+    let mut cause: &dyn std::error::Error = error;
+    while let Some(inner) = cause.source() {
+        cause = inner;
+    }
+    Error::unavailable(format!("the HTTP client could not start: {cause}"))
 }
 
 /// Why no byte came, and what may help.
@@ -98,6 +103,19 @@ pub(crate) enum Fault {
     /// Neither another link nor another try within the same read is any use.
     Final(Error),
     Other(Error),
+}
+
+impl Fault {
+    /// [`Error::word`], and what only a file host does.
+    pub(crate) const fn word(&self) -> &'static str {
+        match self {
+            Self::Link(Error::Unavailable(_)) | Self::Fresh(_) | Self::Gap(..) => "link_refused",
+            Self::Host(Error::Throttled { .. }) => "host_closed",
+            Self::Link(error) | Self::Host(error) | Self::Final(error) | Self::Other(error) => {
+                error.word()
+            }
+        }
+    }
 }
 
 impl fmt::Display for Fault {
@@ -229,7 +247,7 @@ impl Hosts {
             })
             .pool_idle_timeout(IDLE)
             .build()
-            .map_err(|_| no_client())?;
+            .map_err(|error| no_client(&error))?;
         *http = Some(client.clone());
         drop(http);
         Ok(client)
@@ -751,6 +769,14 @@ mod tests {
         ] {
             assert_eq!(content_range(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_client_that_cannot_start_says_why() {
+        let error = Client::builder().user_agent("a\nb").build().unwrap_err();
+        let inner = std::error::Error::source(&error).unwrap().to_string();
+        let said = no_client(&error).to_string();
+        assert!(said.ends_with(&inner) && said.contains("start: "), "{said}");
     }
 
     #[test]

@@ -556,6 +556,36 @@ async fn lists_page_search_and_forget() {
     }
 }
 
+#[tokio::test]
+async fn jobs_are_counted_as_the_lists_show_them() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let (client, account) = (Uuid::now_v7(), Uuid::now_v7());
+        assert_eq!(db.torrent_counts().await.expect("counts"), []);
+        for n in 1..=4_u8 {
+            let new = torrent(Some(client), account, n, i64::from(n) * 100);
+            let stamp = created(db, &new).await.stamp();
+            // Two stay open, one fails and one is refused.
+            if n > 2 {
+                let ended = db.fail_torrent(&stamp, "no", n == 4, 1000).await;
+                assert!(ended.expect("fail"));
+            }
+        }
+        let counts = db.torrent_counts().await.expect("counts");
+        assert_eq!(
+            counts,
+            [(TorrentState::Submitted, 2), (TorrentState::Failed, 1)]
+        );
+        let failed = TorrentQuery {
+            list: TorrentList::Finished,
+            refused: Some(false),
+            ..TorrentQuery::default()
+        };
+        assert_eq!(db.torrent_page(&failed).await.expect("page").1, 1);
+        f.close().await;
+    }
+}
+
 /// Nobody can remove what was offered to a login that is gone from the settings.
 #[tokio::test]
 async fn offers_end_with_their_login() {

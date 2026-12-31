@@ -5,7 +5,9 @@
 //! and says that it waits. The task sends the request the state asks for next. It takes the
 //! next bytes off the connection only while the state has room for them, so the length of a
 //! request does not depend on memory. That matters: one service counts requests and closes
-//! its hosts for an hour, the other needs more than a second to start each one.
+//! its hosts for an hour, the other needs more than a second to start each one. The length
+//! depends on how far the reader went in sequence: 64 MB at first, then four times what came
+//! since the last jump, up to 1 GB.
 //!
 //! Everything the caller can see changes under the state's lock, so a seek, a suspension or
 //! a drop takes effect at once and a late answer finds that its request no longer counts.
@@ -21,6 +23,7 @@ use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
 use bytes::Bytes;
+use infinidysk_core::trace::{Event, HostedEnd, HostedStep, Trace};
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
@@ -36,8 +39,9 @@ use crate::memory::{Lease, Memory};
 use crate::net::{Body, Fault, STALL};
 use crate::remote::{FileRef, Proof};
 
-/// The longest request of a player.
+/// The first request of a player at a position, and the longest one later.
 const REQUEST: u64 = 64_000_000;
+const LONG_REQUEST: u64 = 1_000_000_000;
 /// The longest request of a probe, and the most one open holds outside the read-ahead limit.
 const PIECE: u64 = 1_000_000;
 /// Read-ahead memory is taken in steps of this size.
@@ -197,8 +201,9 @@ struct State {
     fetches: u64,
     task: Option<AbortHandle>,
 
-    /// Bytes the caller asked for, while it waits, and until when.
+    /// Bytes the caller asked for, while it waits, since when and until when.
     want: Option<u64>,
+    since: Instant,
     deadline: Instant,
     reader: Option<Waker>,
     /// When the caller last asked for bytes.
@@ -221,7 +226,8 @@ struct State {
     stuck: u32,
     /// The last request gave its connection up before it was complete.
     parked: bool,
-    /// One failure episode, which ends with a delivered byte or a failed read.
+    /// One failure episode. It ends with a full [`PIECE`], a complete request, a jump of the
+    /// reader or a failed read. A few bytes at every try are no progress.
     episode: Episode,
     /// The waiting read failed.
     failure: Option<Failure>,
@@ -278,6 +284,9 @@ struct Episode {
     failures: u32,
     /// There was a new link, so it is no use to suspect it too.
     renewed: bool,
+    /// Bytes that came, and how long reads waited for them together.
+    got: u64,
+    waited: Duration,
     retry_at: Option<Instant>,
     last: Option<Failure>,
 }
@@ -364,11 +373,12 @@ impl State {
         }
         let now = Instant::now();
         let blocked = self.is_blocked();
+        if blocked && self.pos != self.end {
+            // The request that was to cover the skipped bytes is gone.
+            self.jump();
+        }
+        let longest = (4 * self.received).clamp(REQUEST, LONG_REQUEST);
         let (limit, most) = if blocked {
-            if self.pos != self.end {
-                // The request that was to cover the skipped bytes is gone.
-                self.jump();
-            }
             if let Some(at) = self.episode.retry_at.filter(|at| *at > now) {
                 return Plan::At(at);
             }
@@ -380,7 +390,7 @@ impl State {
                 (None, _) => asked,
             };
             let most = match self.mode {
-                ReadMode::Playback => REQUEST,
+                ReadMode::Playback => longest,
                 ReadMode::Probe => PIECE,
             };
             (limit, most)
@@ -405,7 +415,7 @@ impl State {
                 let holds = self.lease.bytes() > 0;
                 return if holds { Plan::Hold } else { Plan::Idle };
             }
-            (limit, REQUEST)
+            (limit, longest)
         };
         let end = limit.min(self.size).min(self.end.saturating_add(most));
         self.fetches += 1;
@@ -599,6 +609,7 @@ impl State {
             return;
         }
         self.learn(self.end, &bytes);
+        let blocked = self.is_blocked();
         let len = bytes.len() as u64;
         self.end += len;
         self.received += len;
@@ -612,6 +623,14 @@ impl State {
         if self.want.is_some() && self.pos < self.end {
             self.wake_reader();
         }
+        // Up to now, as the player may pause before it takes them.
+        if blocked && self.pos < self.end {
+            self.episode.waited += self.since.elapsed();
+        }
+        self.episode.got += len;
+        if self.episode.got >= PIECE {
+            self.episode = Episode::default();
+        }
     }
 
     /// Settles a request that ended.
@@ -624,6 +643,7 @@ impl State {
         let fault = match outcome {
             Outcome::Complete => {
                 self.parked = false;
+                self.episode = Episode::default();
                 return;
             }
             Outcome::Parked => {
@@ -716,7 +736,7 @@ impl State {
         self.run += self.pos.saturating_sub(from);
         self.furthest = self.furthest.max(self.pos);
         self.want = None;
-        self.episode = Episode::default();
+        self.episode.last = None;
         self.trim();
         Some(taken)
     }
@@ -785,6 +805,7 @@ impl State {
             .is_some_and(|f| pos < f.end && pos.saturating_sub(self.end) <= SKIP);
         if pos < self.start || (pos > self.end && !coming) {
             self.jump();
+            self.episode = Episode::default();
         }
     }
 
@@ -888,6 +909,7 @@ impl Open {
             fetches: 0,
             task: None,
             want: None,
+            since: now,
             deadline: now,
             reader: None,
             read_at: now,
@@ -954,9 +976,34 @@ struct Task {
     account: Arc<Inner>,
     open: Arc<Open>,
     file: Arc<FileRef>,
+    trace: Option<Arc<Trace>>,
+}
+
+fn note(trace: Option<&Arc<Trace>>, step: HostedStep) {
+    if let Some(trace) = trace {
+        trace.record(Event::Hosted { step });
+    }
+}
+
+/// Tells the trace how a question for a link or a request ends, also when it is dropped.
+struct Ending<'a> {
+    task: &'a Task,
+    step: Option<HostedStep>,
+}
+
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        if let Some(step) = self.step {
+            self.task.note(step);
+        }
+    }
 }
 
 impl Task {
+    fn note(&self, step: HostedStep) {
+        note(self.trace.as_ref(), step);
+    }
+
     fn memory(&self) -> &Arc<Memory> {
         &self.account.shared.memory
     }
@@ -1029,7 +1076,20 @@ impl Task {
         };
         let mut waited = false;
         loop {
-            let fault = match self.request(job, &link).await {
+            let request = job.id;
+            let ended = |how| Some(HostedStep::Ended { request, how });
+            let mut ending = Ending {
+                task: self,
+                step: ended(HostedEnd::Cancelled),
+            };
+            let result = self.request(job, &link).await;
+            ending.step = ended(match &result {
+                Ok(Outcome::Complete) => HostedEnd::Complete,
+                Ok(_) => HostedEnd::Parked,
+                Err(fault) => HostedEnd::Failed(fault.word()),
+            });
+            drop(ending);
+            let fault = match result {
                 Ok(outcome) => return outcome,
                 Err(fault) => fault,
             };
@@ -1059,8 +1119,31 @@ impl Task {
         }
     }
 
+    /// The link of the file. One in place of a link that is only suspected has to come soon.
     async fn link(&self, job: &Job, instead: Option<Instead<'_>>) -> Result<Arc<Link>, Fault> {
-        self.account.link(&self.file, instead, &job.urgency).await
+        let (request, renewed) = (job.id, instead.is_some());
+        let refused = |reason| Some(HostedStep::LinkRefused { request, reason });
+        let mut ending = Ending {
+            task: self,
+            step: None,
+        };
+        let ask = || {
+            self.note(HostedStep::LinkAsked { request });
+            ending.step = refused("cancelled");
+        };
+        let link = self.account.link(&self.file, instead, &job.urgency, ask);
+        let link = if instead.is_some_and(|i| !i.refused) {
+            let late = |_| Err(Error::Timeout.into());
+            timeout(SUSPICION, link).await.unwrap_or_else(late)
+        } else {
+            link.await
+        };
+        match &link {
+            Ok(_) if ending.step.is_none() => {}
+            Ok(_) => ending.step = Some(HostedStep::LinkGiven { request, renewed }),
+            Err(fault) => ending.step = refused(fault.word()),
+        }
+        link
     }
 
     /// The link to start with. A suspected one is replaced if that works, and used again if
@@ -1073,15 +1156,14 @@ impl Task {
             link: suspect,
             refused: false,
         };
-        let another = self.link(job, Some(instead));
-        match timeout(SUSPICION, another).await {
-            Ok(Err(Fault::Other(error)))
+        match self.link(job, Some(instead)).await {
+            Err(Fault::Other(error))
                 if !error.is_transient() && !matches!(error, Error::Quota { .. }) =>
             {
                 Err(error.into())
             }
-            Ok(Ok(link)) => Ok(link),
-            Ok(Err(_)) | Err(_) => Ok(Arc::clone(suspect)),
+            Ok(link) => Ok(link),
+            Err(_) => Ok(Arc::clone(suspect)),
         }
     }
 
@@ -1120,6 +1202,10 @@ impl Task {
         let body = loop {
             if let Some(sample) = sample.take() {
                 proven = Some(self.prove(job, link, &sample).await?);
+                self.note(HostedStep::Ended {
+                    request: job.id,
+                    how: HostedEnd::Complete,
+                });
             }
             let body = self.get(job, link, &job.range).await?;
             let mut state = self.open.lock();
@@ -1132,6 +1218,11 @@ impl Task {
             }
             // Another version, says the host. The bytes decide.
             sample = Some(state.sample.clone());
+            drop(state);
+            self.note(HostedStep::Ended {
+                request: job.id,
+                how: HostedEnd::Failed("other_version"),
+            });
         };
         link.works();
         self.receive(job, body).await
@@ -1142,6 +1233,11 @@ impl Task {
         let sent = || {
             let requests = &account.counters.file_requests;
             requests.fetch_add(1, Ordering::Relaxed);
+            self.note(HostedStep::Sent {
+                request: job.id,
+                start: range.start,
+                end: range.end,
+            });
         };
         let body = account
             .hosts
@@ -1169,6 +1265,9 @@ impl Task {
         let mut body = self.get(job, link, &range).await?;
         let mut left = sample.bytes.as_slice();
         while let Some(chunk) = body.chunk(STALL).await? {
+            if left.len() == sample.bytes.len() {
+                self.note(HostedStep::Answered { request: job.id });
+            }
             {
                 let mut state = self.open.lock();
                 self.count(&mut state, chunk.len());
@@ -1189,6 +1288,7 @@ impl Task {
     /// Takes the bytes off the connection as there is room for them.
     async fn receive(&self, job: &Job, mut body: Body) -> Result<Outcome, Fault> {
         let (mut waited, mut got) = (Duration::ZERO, 0);
+        let mut answered = false;
         while !body.is_complete() {
             if !self.wait_for_room(job, &mut body).await {
                 return Ok(Outcome::Parked);
@@ -1199,6 +1299,9 @@ impl Task {
                 break;
             };
             waited += begun.elapsed();
+            if !std::mem::replace(&mut answered, true) {
+                self.note(HostedStep::Answered { request: job.id });
+            }
             got += chunk.len() as u64;
             {
                 let mut state = self.open.lock();
@@ -1252,14 +1355,16 @@ impl Task {
 ///
 /// A read ends with the bytes of the file or with an error that carries an [`Error`]; see
 /// [`Error::of`]. It waits at most 60 seconds, counted from its first poll and only while
-/// it is polled, or less with [`RangeReader::set_deadline`]. After most errors a later read
-/// tries again. [`Error::Changed`] and [`Error::Suspended`] are final.
+/// it is polled, or less with [`RangeReader::set_deadline`]. Reads that wait again and again
+/// for a few bytes share the 60 seconds. After most errors a later read tries again.
+/// [`Error::Changed`] and [`Error::Suspended`] are final.
 pub struct RangeReader {
     account: Arc<Inner>,
     id: u64,
     open: Arc<Open>,
     file: Arc<FileRef>,
     events: Option<ReadEvents>,
+    trace: Option<Arc<Trace>>,
     /// Bytes given out that no event has told of yet, and when the first was requested.
     verified: Range<u64>,
     requested_at: i64,
@@ -1302,12 +1407,20 @@ impl RangeReader {
             open,
             file: Arc::new(file),
             events,
+            trace: None,
             verified: 0..0,
             requested_at: 0,
             waiting: None,
             until: None,
             _place: place,
         }
+    }
+
+    /// Records in `trace` what this reader asks for and waits for.
+    #[must_use]
+    pub fn with_trace(mut self, trace: Arc<Trace>) -> Self {
+        self.trace = Some(trace);
+        self
     }
 
     /// The size of the file.
@@ -1349,7 +1462,7 @@ impl RangeReader {
             Life::Suspended(why) => {
                 let error = Error::Suspended(*why);
                 drop(state);
-                self.waited();
+                self.waited(Some(error.word()));
                 self.report();
                 return Poll::Ready(Err(error));
             }
@@ -1374,7 +1487,7 @@ impl RangeReader {
             drop(state);
             // There may be room again.
             self.open.wake.notify_one();
-            self.waited();
+            self.waited(None);
             self.delivered(from..to, requested_at, last);
             return Poll::Ready(Ok(Some(bytes)));
         }
@@ -1383,7 +1496,8 @@ impl RangeReader {
             drop(state);
             return Poll::Ready(Err(self.fail(failure)));
         }
-        let limit = self.waiting.as_ref().map_or(now, |wait| wait.since) + DEADLINE;
+        state.since = self.waiting.as_ref().map_or(now, |wait| wait.since);
+        let limit = state.since + DEADLINE.saturating_sub(state.episode.waited);
         let deadline = self.until.map_or(limit, |until| until.min(limit));
         if deadline <= now {
             let failure = state.expire(max);
@@ -1418,6 +1532,7 @@ impl RangeReader {
                 account: Arc::clone(&self.account),
                 open: Arc::clone(&self.open),
                 file: Arc::clone(&self.file),
+                trace: self.trace.clone(),
             };
             state.task = Some(tokio::spawn(task.run()).abort_handle());
         }
@@ -1425,6 +1540,7 @@ impl RangeReader {
         if first {
             let waits = &self.account.counters.waits;
             waits.fetch_add(1, Ordering::Relaxed);
+            note(self.trace.as_ref(), HostedStep::Waiting { offset: from });
             self.open.wake.notify_one();
         }
         ready!(wait.end.as_mut().poll(cx));
@@ -1432,12 +1548,15 @@ impl RangeReader {
         self.poll_next(cx, max)
     }
 
-    /// Ends the wait of a read, if it had to wait.
-    fn waited(&mut self) {
+    /// Ends the wait of a read, if it had to wait. `failed` says why it got nothing.
+    fn waited(&mut self, failed: Option<&'static str>) {
         if let Some(Wait { since, .. }) = self.waiting.take() {
-            let ms = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let took = since.elapsed();
+            let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
             let waited = &self.account.counters.waited_ms;
             waited.fetch_add(ms, Ordering::Relaxed);
+            let ns = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+            note(self.trace.as_ref(), HostedStep::Waited { ns, failed });
         }
     }
 
@@ -1481,7 +1600,7 @@ impl RangeReader {
             .waiting
             .as_ref()
             .is_some_and(|wait| self.account.fetched_for_others(&self.open.lock()) > wait.others);
-        self.waited();
+        self.waited(Some(failure.error.word()));
         self.report();
         if let Some(events) = &self.events {
             // A request is long to save requests. Its far end is no part of the failure.
@@ -1545,7 +1664,7 @@ impl AsyncSeek for RangeReader {
             state.seek(pos);
             this.account.wasted(&mut state.wasted);
             drop(state);
-            this.waited();
+            this.waited(Some("cancelled"));
             this.open.wake.notify_one();
         }
         Ok(())
@@ -1558,7 +1677,7 @@ impl AsyncSeek for RangeReader {
 
 impl Drop for RangeReader {
     fn drop(&mut self) {
-        self.waited();
+        self.waited(Some("cancelled"));
         self.open.end(&self.account, Life::Closed);
         self.account.closed(self.id);
         // Last, as the callback is not ours and may panic.
@@ -1688,6 +1807,23 @@ mod tests {
             rig.play(100_000_000);
             assert_eq!(rig.requests.len(), 2, "the length depends on nothing");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requests_get_longer_while_the_reader_goes_on_in_sequence() {
+        let mut rig = Rig::new(ReadMode::Playback, WINDOW, TOTAL);
+        rig.play(290_000_000);
+        assert_eq!(rig.requests, [0..REQUEST, REQUEST..5 * REQUEST]);
+        rig.play(400_000_000);
+        assert_eq!(rig.requests[2], 5 * REQUEST..1_000_000_000);
+        // It gives its connection up, and the next one goes on at the next byte.
+        rig.park();
+        let next = rig.state().end;
+        rig.play(450_000_000);
+        assert_eq!(rig.requests[3], next..1_000_000_000);
+        rig.state().seek(700_000_000);
+        rig.play(700_000_000 + READ);
+        assert_eq!(rig.requests[4], 700_000_000..700_000_000 + REQUEST);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1854,6 +1990,37 @@ mod tests {
         }
         tokio::time::advance(DEADLINE).await;
         assert!(!rig.state().is_idle(&rig.memory));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_episode_adds_up_waits_but_no_pauses_until_a_piece_came() {
+        let rig = Rig::new(ReadMode::Playback, WINDOW, TOTAL);
+        let step = |state: &mut State, job: &Job, len| {
+            state.push(job, Bytes::from(vec![0; len]), 0);
+            state.episode.waited.as_secs()
+        };
+        let wait = |state: &mut State| (state.want, state.since) = (Some(READ), Instant::now());
+        let job = {
+            let mut state = rig.state();
+            wait(&mut state);
+            let Plan::Fetch(job) = state.plan(WINDOW, &rig.memory) else {
+                panic!("a read waits")
+            };
+            state.episode.failures = 1;
+            job
+        };
+        for waited in [20, 40] {
+            tokio::time::advance(Duration::from_secs(20)).await;
+            assert_eq!(step(&mut rig.state(), &job, 1000), waited);
+            // The player takes its time, and more comes meanwhile.
+            tokio::time::advance(Duration::from_secs(100)).await;
+            assert_eq!(step(&mut rig.state(), &job, 1000), waited);
+            while rig.state().take(READ).is_some() {}
+            assert_eq!(rig.state().episode.failures, 1);
+            wait(&mut rig.state());
+        }
+        assert_eq!(step(&mut rig.state(), &job, to_usize(PIECE)), 0);
+        assert_eq!(rig.state().episode.failures, 0);
     }
 
     #[test]

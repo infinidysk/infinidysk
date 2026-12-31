@@ -12,6 +12,7 @@ use infinidysk_core::torrent::Source;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::api::{Api, Line, Rates};
@@ -229,6 +230,13 @@ impl Accounts {
     pub fn get(&self, id: Uuid) -> Option<Account> {
         let accounts = self.accounts.read().unwrap_or_else(PoisonError::into_inner);
         accounts.get(&id).cloned()
+    }
+
+    /// Every account of the settings, in no order.
+    #[must_use]
+    pub fn all(&self) -> Vec<Account> {
+        let accounts = self.accounts.read().unwrap_or_else(PoisonError::into_inner);
+        accounts.values().cloned().collect()
     }
 
     /// Makes the accounts those of the settings. An unchanged one keeps running. One that
@@ -498,6 +506,12 @@ impl Account {
     #[must_use]
     pub fn service(&self) -> Service {
         self.inner.service
+    }
+
+    /// Until when it gets no new links to files, if its allowance is used up.
+    #[must_use]
+    pub fn used_up_until(&self) -> Option<Instant> {
+        self.inner.links.used_up_until()
     }
 
     /// The same account for routine checks, which wait for everything else.

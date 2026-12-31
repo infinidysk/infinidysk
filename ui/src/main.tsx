@@ -36,7 +36,12 @@ const client: QueryClient = new QueryClient({
       }
     },
   }),
-  defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } },
+  defaultOptions: {
+    // `always`: only a request tells whether the server is there, which may run on this very device. Otherwise a change
+    // made offline would wait without a word and run later, when nobody expects it any more.
+    queries: { retry: false, refetchOnWindowFocus: false, networkMode: "always", refetchOnReconnect: true },
+    mutations: { networkMode: "always" },
+  },
 });
 
 const router = createBrowserRouter(

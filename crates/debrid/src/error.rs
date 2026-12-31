@@ -47,6 +47,10 @@ pub enum Error {
     /// An answer that does not follow the service's documentation. Proves nothing.
     #[error("the debrid service sent an unexpected answer: {0}")]
     Malformed(&'static str),
+    /// The same while a reader asked for a link. It says nothing about the file, whoever else
+    /// is served.
+    #[error("the debrid service sent an unexpected answer")]
+    NoLink,
     /// The account is suspended, so nothing is requested or served.
     #[error("{0}")]
     Suspended(Suspension),
@@ -63,12 +67,35 @@ impl Error {
         error.get_ref()?.downcast_ref()
     }
 
+    /// The kind of failure in a word, for a trace. The texts can repeat a service's own.
+    pub(crate) const fn word(&self) -> &'static str {
+        match self {
+            Self::NotCached => "not_cached",
+            Self::Unauthorized => "unauthorized",
+            Self::Plan(_) => "plan",
+            Self::Quota { .. } => "quota",
+            Self::Throttled { .. } => "throttled",
+            Self::Busy => "busy",
+            Self::Refused(_) => "refused",
+            Self::Gone => "gone",
+            Self::Changed => "changed",
+            Self::Unavailable(_) => "unavailable",
+            Self::Timeout => "timeout",
+            Self::Malformed(_) | Self::NoLink => "malformed",
+            Self::Suspended(_) => "suspended",
+        }
+    }
+
     /// The same request may succeed soon.
     #[must_use]
     pub const fn is_transient(&self) -> bool {
         matches!(
             self,
-            Self::Throttled { .. } | Self::Busy | Self::Unavailable(_) | Self::Timeout
+            Self::Throttled { .. }
+                | Self::Busy
+                | Self::Unavailable(_)
+                | Self::Timeout
+                | Self::NoLink
         )
     }
 }

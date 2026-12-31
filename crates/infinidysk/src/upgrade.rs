@@ -19,6 +19,7 @@ use base64::engine::general_purpose::STANDARD;
 use infinidysk_db::Db;
 use infinidysk_import::{ArrKind, Config, ProviderKind, Source, SourceKind};
 use infinidysk_nntp::{Bandwidth, Client, catalog};
+use infinidysk_vfs::LegacyAliases;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::net::TcpListener;
@@ -1262,6 +1263,9 @@ pub struct AltmountPaths {
     pub mount_dir: String,
     pub uses: u64,
     pub last_used_ms: Option<i64>,
+    /// Decypharr only: the folders beside `__all__` that showed the same files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
 }
 
 /// Schema version for [`AltmountStrm`]:
@@ -1336,6 +1340,15 @@ pub async fn legacy_strm(db: &Db) -> Option<(Arc<AtomicU64>, LegacyStrmSaver)> {
     Some(spawn_use_saver(db, "C# STRM key", |db, counter| {
         Box::pin(async move { save_legacy_strm(&db, &counter).await })
     }))
+}
+
+/// The folders of an imported app's root that showed the same files as another one.
+pub(crate) async fn imported_aliases(db: &Db) -> Result<LegacyAliases, infinidysk_db::Error> {
+    let state = stored_imported_paths(db.config().await?);
+    Ok(LegacyAliases {
+        folder: "__all__".to_owned(),
+        names: state.map_or_else(Vec::new, |state| state.groups),
+    })
 }
 
 /// The counter `Vfs::lookup` bumps for each file resolved through `legacy_paths`,
@@ -2247,6 +2260,7 @@ async fn import_altmount_with_progress(
                 mount_dir,
                 uses: 0,
                 last_used_ms: None,
+                ..AltmountPaths::default()
             })?,
         ));
     }
@@ -3203,6 +3217,7 @@ mod tests {
             mount_dir: "/mnt/altmount".to_owned(),
             uses: 2,
             last_used_ms: None,
+            ..AltmountPaths::default()
         };
         let initial_strm = AltmountStrm {
             version: ALTMOUNT_STRM_VERSION,

@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { CircleAlert, Loader2, RotateCcw } from "lucide-react";
 import { Trans, useTranslation } from "react-i18next";
@@ -9,6 +9,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Unreachable } from "./connection-notice";
 import { Failure, useTitle } from "./ui";
 import { duration, num, pct } from "./format";
 import { switching, useSwitching } from "./database";
@@ -18,7 +19,12 @@ import type { TFunction } from "i18next";
 export const authKey = ["auth"];
 
 export function useAuth() {
-  return useQuery({ queryKey: authKey, queryFn: () => body(api.GET("/api/v1/auth")) });
+  return useQuery({
+    queryKey: authKey,
+    queryFn: () => body(api.GET("/api/v1/auth")),
+    // A server that restarts answers again by itself, so a page that waits for its first answer asks again too.
+    refetchInterval: ({ state }) => (state.status === "error" && state.data === undefined ? 2000 : false),
+  });
 }
 
 export function Wordmark() {
@@ -36,6 +42,16 @@ export function Spinner() {
       <Loader2 className="text-muted-foreground size-6 animate-spin" />
     </main>
   );
+}
+
+/**
+ * Why a first answer is missing. A query without data drops its error when it tries again, and is as pending as on the
+ * first try, so the reason is kept here until an answer comes. Null before the first try has ended, also after a reset.
+ */
+function useMissing({ error, isFetched }: UseQueryResult<unknown>) {
+  const [last, setLast] = useState<Error | null>(null);
+  if (error && error !== last) setLast(error);
+  return isFetched ? last : null;
 }
 
 /** Renders `children` once signed in; otherwise the setup or login form, or why the
@@ -62,6 +78,7 @@ export function Gate({ children }: { children: ReactNode }) {
     },
     refetchIntervalInBackground: true,
   });
+  const missing = useMissing(upgrade);
   const cut = cutover.isError ? undefined : cutover.data;
   // The new process answers: the switch is over, on PostgreSQL or back on SQLite with the reason.
   const switched = since != null && cut?.state === "none" && cut.started_ms !== since;
@@ -72,11 +89,11 @@ export function Gate({ children }: { children: ReactNode }) {
   }, [switched, client]);
   if (cut?.state === "running") return <CutoverProgress progress={cut.progress ?? null} />;
   if (since != null && !switched) return <CutoverProgress progress={null} />;
-  if (cutover.isPending) return <Spinner />;
-  if (upgrade.isPending) return <Spinner />;
-  if (upgrade.data?.state === "importing") return <UpgradeProgress status={upgrade.data} reconnecting={upgrade.isError} />;
-  if (upgrade.data?.state === "failed") return <UpgradeFailed status={upgrade.data} />;
-  if (upgrade.isError && !upgrade.data) return <main className="grid min-h-screen place-items-center p-4"><Failure error={upgrade.error} /></main>;
+  // Only its first try: a failed one does not hold up what follows.
+  if (!cutover.isFetched) return <Spinner />;
+  if (!upgrade.data) return missing ? <Unreachable error={missing} /> : <Spinner />;
+  if (upgrade.data.state === "importing") return <UpgradeProgress status={upgrade.data} reconnecting={upgrade.isError} />;
+  if (upgrade.data.state === "failed") return <UpgradeFailed status={upgrade.data} />;
   return <Signed>{children}</Signed>;
 }
 
@@ -239,20 +256,9 @@ function CutoverProgress({ progress }: { progress: Schemas["CutoverProgress"] | 
 
 function Signed({ children }: { children: ReactNode }) {
   const auth = useAuth();
-  if (auth.isPending) return <Spinner />;
-  if (auth.isError) {
-    return (
-      <main className="grid min-h-screen place-items-center p-4">
-        <Alert variant="destructive">
-          <CircleAlert />
-          <AlertDescription>
-            {/* The server's own message, in English, so it is marked as English on a translated page. */}
-            <Trans i18nKey="auth.unreachable" values={{ error: auth.error.message }} components={{ server: <span lang="en" /> }} />
-          </AlertDescription>
-        </Alert>
-      </main>
-    );
-  }
+  const missing = useMissing(auth);
+  // Only before the first answer. Later the app stays, with the edits on it, and `ConnectionNotice` says what is wrong.
+  if (!auth.data) return missing ? <Unreachable error={missing} /> : <Spinner />;
   if (!auth.data.required) return children;
   if (auth.data.setup_required) return <Credentials setup />;
   if (!auth.data.user) return <Credentials setup={false} status={auth.data} />;

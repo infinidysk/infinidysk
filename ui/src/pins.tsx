@@ -11,7 +11,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { api, body, type Schemas } from "./api/client";
 import { bytes, fixed, stamp } from "./format";
 import type { MessageKey } from "./i18n";
-import { Failure, Loading, PAGE, Pager, Panel, Status, pageWithin } from "./ui";
+import { Failure, Loading, PAGE, Pager, Panel, ReadFailure, Status, pageWithin } from "./ui";
 
 const labels: Record<Schemas["PinState"], MessageKey> = {
   unpinned: "pins.unpinned",
@@ -70,7 +70,7 @@ export function FilePin({ id }: { id: string }) {
         )}
       </div>
       {query.isPending && <Loading />}
-      {query.isError && <div lang="en"><Failure error={query.error} /></div>}
+      <ReadFailure query={query} />
       {value && (
         <>
           <p className="text-muted-foreground">{t("pins.hint")}</p>
@@ -173,7 +173,7 @@ export function PinList({ cache }: { cache: Schemas["DiskCacheStatus"] }) {
             <DialogDescription>{t("pins.list_hint")}</DialogDescription>
           </DialogHeader>
           {page.isPending && <Loading />}
-          {page.isError && <div lang="en"><Failure error={page.error} /></div>}
+          <ReadFailure query={page} modal />
           {data && (
             <>
               {!data.entries.length && <p className="text-muted-foreground">{t("pins.empty")}</p>}

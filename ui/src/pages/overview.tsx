@@ -6,11 +6,13 @@ import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
+import { useConnection, useOutdated } from "../connection";
 import { serviceNames, troubledFiles } from "../debrid";
 import { useDebridAccounts, useDebridOnly, useTorrentsPaused } from "../debrid-accounts";
-import { ago, bucketTime, bytes, clock, duration, fixed, longDuration, millis, num, pct, rate, seconds, share, stamp } from "../format";
+import { ago, bucketTime, bytes, clock, duration, fixed, lastTime, longDuration, millis, num, pct, rate, seconds, share, stamp } from "../format";
 import type { MessageKey } from "../i18n";
 import { parseImportReport } from "../import-report";
+import { type Live, useLive } from "../live-sample";
 import { copyText, TO_TITLE, useSettings } from "../settings";
 import { cn } from "@/lib/utils";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -20,10 +22,9 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { Empty, Failure, InfoTip, inlineLink, PageHeader, Panel, ReleaseName, Status, type Tone } from "../ui";
+import { Empty, Failure, InfoTip, inlineLink, NotRefreshed, PageHeader, Panel, ReleaseName, Status, type Tone, TryAgain } from "../ui";
 
 export type Window = Schemas["Window"];
-export type Live = Schemas["LiveView"];
 export type History = Schemas["Overview"];
 
 const windows: Window[] = ["1h", "24h", "7d", "30d", "all"];
@@ -162,11 +163,7 @@ export function Overview() {
     () => localStorage.getItem("infinidysk.dismissed-github-star-notice") === "true",
   );
   // Kept fresh by the `live` server-sent event; the request only fills the first paint.
-  const live = useQuery({
-    queryKey: ["live"],
-    queryFn: () => body(api.GET("/api/v1/live")),
-    staleTime: Infinity,
-  });
+  const live = useLive();
   const history = useHistory(span);
   const debridOnly = useDebridOnly();
   const statsLink = <Link to="/stats" className="text-foreground relative underline underline-offset-2 after:absolute after:-inset-y-1 after:inset-x-0" />;
@@ -210,7 +207,7 @@ export function Overview() {
           <Card title={t("overview.now.title")}>
             <TilesSkeleton n={5} flush />
           </Card>
-        ) : live.isError ? (
+        ) : !live.data ? (
           <Failure error={live.error} />
         ) : (
           <Now live={live.data} />
@@ -236,10 +233,13 @@ export function Overview() {
               </Card>
               <TilesSkeleton n={6} tall />
             </>
-          ) : history.isError ? (
+          ) : !history.data ? (
             <Failure error={history.error} />
           ) : (
-            <Windowed history={history.data} span={span} />
+            <>
+              <NotRefreshed query={history} />
+              <Windowed history={history.data} span={span} />
+            </>
           )}
         </section>
         {history.data && <Reads reads={history.data.reads} />}
@@ -253,23 +253,47 @@ function FirstByteTip() {
   return <InfoTip label={t("overview.first_byte.about")}>{t("overview.first_byte.tip")}</InfoTip>;
 }
 
+const unknownChecks = {
+  health: "overview.attention.unknown.health",
+  queue: "overview.attention.unknown.queue",
+  mount: "overview.attention.unknown.mount",
+  arrs: "overview.attention.unknown.arrs",
+  debrid: "overview.attention.unknown.debrid",
+  torrents: "overview.attention.unknown.torrents",
+} as const satisfies Record<string, MessageKey>;
+
 /** What needs a decision now; each row links to where it is fixed. Renders nothing when all is well. */
 function Attention({ live }: { live?: Live }) {
   const { t } = useTranslation();
-  const summary = useQuery({ queryKey: ["health", "summary"], queryFn: () => body(api.GET("/api/v1/health/summary")) }).data;
-  const paused = useQuery({ queryKey: ["queue", "paused"], queryFn: () => body(api.GET("/api/v1/queue/paused")) }).data?.paused;
-  const status = useQuery({ queryKey: ["status"], queryFn: () => body(api.GET("/api/v1/status")) }).data;
-  const arr = useQuery({ queryKey: ["arr-status"], queryFn: () => body(api.GET("/api/v1/arr/status")), refetchInterval: 30_000 }).data;
+  const { state } = useConnection();
+  const outdated = useOutdated();
+  const checks = {
+    health: useQuery({ queryKey: ["health", "summary"], queryFn: () => body(api.GET("/api/v1/health/summary")) }),
+    queue: useQuery({ queryKey: ["queue", "paused"], queryFn: () => body(api.GET("/api/v1/queue/paused")) }),
+    mount: useQuery({ queryKey: ["status"], queryFn: () => body(api.GET("/api/v1/status")) }),
+    arrs: useQuery({ queryKey: ["arr-status"], queryFn: () => body(api.GET("/api/v1/arr/status")), refetchInterval: 30_000 }),
+    // Neither runs on an install that uses no torrents.
+    debrid: useDebridAccounts(),
+    torrents: useTorrentsPaused(),
+  };
+  const summary = checks.health.data;
+  const paused = checks.queue.data?.paused;
+  const status = checks.mount.data;
+  const arr = checks.arrs.data;
   const settings = useSettings().data?.settings;
-  const accounts = useDebridAccounts();
-  const torrentsPaused = useTorrentsPaused();
+  const accounts = checks.debrid;
+  const torrentsPaused = checks.torrents.data?.paused;
   // The notices about the Arrs are on both tabs. Without Usenet, the first one has nothing else to show.
   const queuePage = useDebridOnly() ? "/queue/torrents" : "/queue";
   const actionNeeded = summary?.find((s) => s.state === "action_needed")?.files ?? 0;
   const arrIssues = arr?.instances.reduce((n, i) => n + i.queue_issues.filter((issue) => issue.kind === "download").length, 0) ?? 0;
   const partialQueues =
     arr?.instances.flatMap((i) => i.queue_issues.flatMap((issue) => (issue.kind === "partial_queue" ? [{ name: i.name, total: issue.total }] : []))) ?? [];
-  const down = live?.providers.filter((p) => p.open_for_ms != null) ?? [];
+  // The countdown of a pause is only true while samples arrive.
+  const down = outdated ? [] : (live?.providers.filter((p) => p.open_for_ms != null) ?? []);
+  // Without an answer nobody knows whether all is well, so the list says what it could not check. An earlier answer is no
+  // proof either, but while the whole server is away the page notice speaks for those.
+  const unknown = (Object.keys(checks) as (keyof typeof checks)[]).filter((id) => checks[id].isError && (!checks[id].data || state !== "lost"));
   const items: { id: string; to: string; tone: Tone; text: ReactNode }[] = [];
   // One row for an account, however many files it holds.
   const troubled = troubledFiles(accounts.data);
@@ -334,7 +358,7 @@ function Attention({ live }: { live?: Live }) {
   }
   // Only once the settings say so: a failed read is no reason to send anyone there.
   const empty = !!settings && settings.providers.length === 0 && settings.debrid.accounts.length === 0;
-  if (items.length === 0) return empty ? <Start /> : null;
+  if (items.length === 0 && unknown.length === 0) return empty ? <Start /> : null;
   return (
     <>
       {empty && <Start />}
@@ -355,6 +379,22 @@ function Attention({ live }: { live?: Live }) {
                 </Status>
                 <ChevronRight className="text-muted-foreground size-4 shrink-0" aria-hidden />
               </Link>
+            </li>
+          ))}
+          {unknown.map((id) => (
+            <li key={id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2">
+              <Status tone="muted" className="min-w-0 flex-1 whitespace-normal">
+                <span>
+                  {t(unknownChecks[id])}
+                  {checks[id].data && (
+                    <>
+                      {" "}
+                      <span className="text-muted-foreground text-xs tabular-nums">{t("connection.last_update", { time: lastTime(checks[id].dataUpdatedAt) })}</span>
+                    </>
+                  )}
+                </span>
+              </Status>
+              <TryAgain query={checks[id]} size="sm" />
             </li>
           ))}
         </ul>
@@ -648,14 +688,14 @@ function TilesSkeleton({ n, tall, flush }: { n: number; tall?: boolean; flush?: 
 /** A label, its value, and an optional hint and sparkline. */
 type Tile = [ReactNode, ReactNode, ReactNode?, ReactNode?];
 
-/** `flush` drops the outer border for tiles inside a card, which is already raised. */
-export function Tiles({ tiles, flush }: { tiles: Tile[]; flush?: boolean }) {
+/** `flush` drops the outer border for tiles inside a card, which is already raised. `old` mutes values that were true a while ago. */
+export function Tiles({ tiles, flush, old }: { tiles: Tile[]; flush?: boolean; old?: boolean }) {
   return (
     <dl className={cn("bg-border grid gap-px overflow-hidden", !flush && "rounded-lg border", grids[tiles.length])}>
       {tiles.map(([label, value, hint, spark], i) => (
         <div key={i} className="bg-card flex min-w-0 flex-col p-3">
           <dt className="text-muted-foreground text-xs">{label}</dt>
-          <dd className="mt-0.5 font-mono text-lg font-medium tabular-nums">{value}</dd>
+          <dd className={cn("mt-0.5 font-mono text-lg font-medium tabular-nums", old && "text-muted-foreground")}>{value}</dd>
           {hint && <dd className="text-muted-foreground text-xs">{hint}</dd>}
           {spark && <dd className="mt-auto pt-2">{spark}</dd>}
         </div>
@@ -666,7 +706,10 @@ export function Tiles({ tiles, flush }: { tiles: Tile[]; flush?: boolean }) {
 
 function Now({ live }: { live: Live }) {
   const { t } = useTranslation();
-  const accounts = useDebridAccounts().data ?? [];
+  const { at } = useConnection();
+  const old = useOutdated();
+  const debrid = useDebridAccounts().data;
+  const accounts = debrid ?? [];
   const debridOnly = useDebridOnly();
   const received = accounts.reduce((n, a) => n + a.usage.fetched_bytes, 0);
   const waited = accounts.reduce((n, a) => n + a.usage.waited_ms, 0);
@@ -678,19 +721,30 @@ function Now({ live }: { live: Live }) {
   return (
     <Card
       title={
-        <Status tone={live.reads.length > 0 ? "success" : "muted"}>
-          <span>{t("overview.now.title")}</span>
+        <Status tone={live.reads.length > 0 && !old ? "success" : "muted"}>
+          {old ? (
+            <span>
+              <Trans
+                i18nKey="connection.last_known"
+                values={{ time: lastTime(at) }}
+                components={{ time: <span className="text-muted-foreground font-normal tabular-nums" /> }}
+              />
+            </span>
+          ) : (
+            <span>{t("overview.now.title")}</span>
+          )}
         </Status>
       }
     >
       <Tiles
         flush
+        old={old}
         // Connections, articles and provider errors stay at zero without Usenet, so they say nothing there.
         tiles={debridOnly ? [
           [t("overview.now.open_files"), num(live.reads.length)],
-          [t("overview.now.throughput"), rate(live.read_bps), `${bytes(live.read_minute)} / min`],
-          [t("overview.now.from_debrid"), bytes(received), t("overview.now.since_start")],
-          [t("overview.now.waited"), seconds(waited), t("overview.now.waited_hint")],
+          [t("overview.now.throughput"), old ? "–" : rate(live.read_bps), !old && `${bytes(live.read_minute)} / min`],
+          [t("overview.now.from_debrid"), debrid ? bytes(received) : "–", t("overview.now.since_start")],
+          [t("overview.now.waited"), debrid ? seconds(waited) : "–", t("overview.now.waited_hint")],
         ] : [
           [
             // It counts open files: a paused player keeps one open at 0 B/s.
@@ -707,8 +761,8 @@ function Now({ live }: { live: Live }) {
             </>,
           ],
           // A count or a size per minute: "/ min" is a unit symbol.
-          [t("overview.now.requests"), fixed(live.requests_minute / 60, 1), `${num(live.requests_minute)} / min`],
-          [t("overview.now.throughput"), rate(live.read_bps), `${bytes(live.read_minute)} / min`],
+          [t("overview.now.requests"), old ? "–" : fixed(live.requests_minute / 60, 1), !old && `${num(live.requests_minute)} / min`],
+          [t("overview.now.throughput"), old ? "–" : rate(live.read_bps), !old && `${bytes(live.read_minute)} / min`],
           [
             t("overview.now.article_memory"),
             <span className={cn(nearCap && "text-warning-text")}>{bytes(live.article_bytes)}</span>,
@@ -716,7 +770,7 @@ function Now({ live }: { live: Live }) {
           ],
           [
             t("overview.now.fetch_errors"),
-            <span className={cn(live.failures_minute > 0 && "text-destructive")}>{num(live.failures_minute)}</span>,
+            old ? "–" : <span className={cn(live.failures_minute > 0 && "text-destructive")}>{num(live.failures_minute)}</span>,
             t("overview.now.fetch_errors_hint"),
           ],
         ]}
@@ -746,7 +800,7 @@ function Now({ live }: { live: Live }) {
                   <div className="text-muted-foreground text-xs whitespace-normal wrap-anywhere">
                     {r.delivery === "fuse" ? "FUSE" : "WebDAV"} · <Client client={r.client} /> · {t("overview.now.opened", { ago: ago(r.opened_at) })}
                   </div>
-                  {r.hosted ? <HostedSource hosted={r.hosted} accounts={accounts} /> : <Sources sources={r.sources} />}
+                  {r.hosted ? <HostedSource hosted={r.hosted} accounts={accounts} /> : <Sources sources={r.sources} old={old} />}
                 </TableCell>
                 <TableCell className="hidden md:table-cell">
                   <div className="flex items-center gap-2">
@@ -758,7 +812,7 @@ function Now({ live }: { live: Live }) {
                     </span>
                   </div>
                 </TableCell>
-                <TableCell className="text-right tabular-nums">{rate(r.bps)}</TableCell>
+                <TableCell className="text-right tabular-nums">{old ? "–" : rate(r.bps)}</TableCell>
                 <TableCell className="hidden text-right tabular-nums sm:table-cell">{r.first_byte_ms == null ? "–" : millis(r.first_byte_ms)}</TableCell>
                 <TableCell className={cn("hidden text-right tabular-nums sm:table-cell", r.stalls > 0 && "text-warning-text")}>
                   {stallText(r.stalls, r.stall_ms)}
@@ -780,7 +834,7 @@ function HostedSource({ hosted, accounts }: { hosted: Schemas["LiveHosted"]; acc
 }
 
 /** Which providers fetched a read's articles: share of articles and their current rate. */
-function Sources({ sources }: { sources: Schemas["LiveSource"][] }) {
+function Sources({ sources, old }: { sources: Schemas["LiveSource"][]; old: boolean }) {
   const { t } = useTranslation();
   const total = sources.reduce((n, s) => n + s.articles, 0);
   if (total === 0) return null;
@@ -791,7 +845,7 @@ function Sources({ sources }: { sources: Schemas["LiveSource"][] }) {
           {s.name || t("overview.now.unknown_provider")}{" "}
           <span className="text-muted-foreground tabular-nums">
             {s.articles < total && s.articles / total > 0.99 ? `>${pct(99)}` : share(s.articles, total)}
-            {s.bps > 0 && ` · ${rate(s.bps)}`}
+            {s.bps > 0 && !old && ` · ${rate(s.bps)}`}
           </span>
         </span>
       ))}
