@@ -213,7 +213,8 @@ struct State {
     reader: Option<Waker>,
     /// When the caller last asked for bytes.
     read_at: Instant,
-    /// Nobody read for a while. Nothing is read ahead before the next read.
+    /// Nobody read for a while, or the reader is at its other position. Nothing is read ahead
+    /// before the next read here.
     resting: bool,
 
     /// The link the last bytes came from, and what its host said about the file's version.
@@ -522,6 +523,9 @@ impl State {
         if self.stop.is_some_and(|stop| self.end >= stop) {
             return Room::Enough;
         }
+        if self.resting {
+            return Room::Full;
+        }
         // Skipped bytes are read through and dropped.
         let skipped = self.pos > self.end && full > 0;
         let window = self.window(full);
@@ -818,11 +822,12 @@ impl State {
         self.life == Life::Open && pos >= self.start && (pos <= self.end || coming)
     }
 
-    /// The reader jumps elsewhere. Returns whether it is of use to come back: there are
-    /// bytes, and it did not wait for more in vain.
+    /// The reader jumps elsewhere. The running request waits until it is back. Returns whether
+    /// that is of use: there are bytes, and it did not wait for more in vain.
     fn leave(&mut self) -> bool {
         let waited = self.is_blocked();
         self.want = None;
+        self.resting = true;
         self.life == Life::Open && self.start < self.end && !waited
     }
 

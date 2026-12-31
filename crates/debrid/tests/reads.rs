@@ -1239,35 +1239,42 @@ async fn a_position_that_is_kept_makes_room_for_who_waits_for_memory() {
 }
 
 #[tokio::test]
-async fn a_position_that_fails_while_it_is_kept_is_no_failure() {
+async fn a_connection_that_closes_while_it_waits_is_no_failure() {
     for rig in Rig::both().await {
         let host = rig.fake.host();
-        let (pack, file) = video(&rig, 60 * MB).await;
-        let speed = Speed {
-            per_connection: Some(4 * MB),
-            ..Speed::default()
-        };
-        host.set_speed(speed);
-        // It breaks after the player left, and so does every try to go on there.
-        let first = Target::file(&pack, 0).starting(0..1);
-        host.fault(first, When::Once, HostFault::Truncate(2 * MB));
-        let later = Target::file(&pack, 0).starting(MB..40 * MB);
-        host.fault(later, When::Always, HostFault::Drop);
         let events = Events::default();
-        let (mode, told) = (ReadMode::Playback, Some(events.callback()));
-        let mut reader = rig.account.open(file, mode, told).unwrap();
-        read(&mut reader, &pack, 0, MB).await.unwrap();
-        read_at(&mut reader, &pack, 59 * MB, MB).await.unwrap();
-        soon("a failure", || host.requests().len() > 2).await;
+        let (pack, mut reader) = jumped(&rig, &events).await;
+        host.drop_connections();
         settle().await;
-        host.clear_faults();
-        host.set_speed(Speed::default());
-        let back = read_at(&mut reader, &pack, 0, 10 * MB).await;
-        assert_eq!(back, Ok(10 * MB));
+        let back = read_at(&mut reader, &pack, 0, 40 * MB).await;
+        assert_eq!(back, Ok(40 * MB));
+        let ranges = host.ranges(&pack, 0);
+        let again = ranges.last().unwrap();
+        assert!((MB..40 * MB).contains(&again.start), "{ranges:?}");
         drop(reader);
         // It panics at a failure.
-        assert_eq!(events.verified().0, [0..MB, 59 * MB..60 * MB, 0..10 * MB]);
+        let read = [0..MB, 50 * MB..50 * MB + 1000, 0..40 * MB];
+        assert_eq!(events.verified().0, read);
     }
+}
+
+#[tokio::test]
+async fn a_position_that_is_kept_takes_no_more_bytes() {
+    let rig = Rig::real_debrid().await;
+    let (pack, file) = video(&rig, 500 * MB).await;
+    // A player that reads this fast has nothing ahead when it jumps.
+    rig.fake.host().set_speed(Speed {
+        per_connection: Some(40 * MB),
+        ..Speed::default()
+    });
+    let mut reader = play(&rig, &file);
+    for n in 0..6 {
+        read_at(&mut reader, &pack, n * 80 * MB, 8 * MB)
+            .await
+            .unwrap();
+    }
+    let more = rig.account.usage().fetched_bytes - 48 * MB;
+    assert!(more <= 6 * CHUNK, "{more} bytes that nobody read");
 }
 
 #[tokio::test]
@@ -1289,7 +1296,8 @@ async fn bytes_for_the_position_that_is_kept_do_not_count_as_those_of_others() {
     reader.set_deadline(Some(Instant::now() + Duration::from_secs(1)));
     let failed = read_at(&mut reader, &pack, 50 * MB, 1).await;
     assert_eq!(failed, Err((0, Error::Timeout)));
-    assert!(rig.account.usage().fetched_bytes > before, "it went on");
+    let fetched = rig.account.usage().fetched_bytes;
+    assert!(fetched > before, "bytes were on their way at the jump");
     let Some(ReadEvent::Failed { others_served, .. }) = events.take().pop() else {
         panic!("a failed read is told")
     };

@@ -1,7 +1,7 @@
 //! The two positions of one open file. A player reads the beginning of a file, then the
 //! index at its end, and then plays from the beginning. So the position it leaves is kept
 //! for a while, with its bytes and its running request: at one service every new request
-//! costs more than a second.
+//! costs more than a second. It takes nothing meanwhile, as most jumps lead nowhere back.
 
 use std::sync::Arc;
 use std::time::Duration;
