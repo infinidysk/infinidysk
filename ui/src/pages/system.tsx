@@ -1,6 +1,6 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Archive, ArrowUp, Cpu, Database, Download, ExternalLink, HardDrive, Info, Loader2, MemoryStick, Pause, Play, Search, Tag, type LucideIcon } from "lucide-react";
-import { type CSSProperties, Fragment, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { type CSSProperties, Fragment, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { Link, useSearchParams } from "react-router";
 import { api, body, HttpError, type Schemas } from "../api/client";
@@ -574,29 +574,24 @@ function withIds(entries: Schemas["Entry"][]): LogRow[] {
   });
 }
 
-/**
- * Whether someone reads inside `list`: its first child, a marker, is scrolled out of sight, or some of its text is
- * selected. `list` is the element and not a ref, because a filter without matches removes it and the next one is another.
- */
-function useReading(list: HTMLElement | null) {
+/** Whether someone reads inside `list`: its first child, a marker, is scrolled out of sight, or some of its text is selected. */
+function useReading(list: RefObject<HTMLElement | null>) {
   const [scrolled, setScrolled] = useState(false);
   const [selecting, setSelecting] = useState(false);
   useEffect(() => {
-    if (!list) return;
+    const element = list.current!;
     // Everything below the top bar counts as in sight, however far down. A fling can carry the list's top from below the
     // window to above it at once, and an observer of the window alone sees no change then.
     const watch = new IntersectionObserver(([entry]) => setScrolled(!entry!.isIntersecting), { rootMargin: "-48px 0px 1000000px" });
-    watch.observe(list.firstElementChild!);
+    watch.observe(element.firstElementChild!);
     const select = () => {
       const selection = getSelection();
-      setSelecting(!!selection && !selection.isCollapsed && list.contains(selection.anchorNode));
+      setSelecting(!!selection && !selection.isCollapsed && element.contains(selection.anchorNode));
     };
     document.addEventListener("selectionchange", select);
     return () => {
       watch.disconnect();
       document.removeEventListener("selectionchange", select);
-      setScrolled(false);
-      setSelecting(false);
     };
   }, [list]);
   return scrolled || selecting;
@@ -605,8 +600,8 @@ function useReading(list: HTMLElement | null) {
 function Logs() {
   const { t } = useTranslation();
   const [paused, setPaused] = useState(false);
-  const section = useRef<HTMLElement>(null);
-  const [list, setList] = useState<HTMLElement | null>(null);
+  const title = useRef<HTMLHeadingElement>(null);
+  const list = useRef<HTMLDivElement>(null);
   const [level, setLevel] = useState<Level>("info");
   const [filter, setFilter] = useState("");
   const [limit, setLimit] = useState(LOG_ROWS);
@@ -621,7 +616,8 @@ function Logs() {
   });
   const entries = useMemo(() => withIds(logs.data ?? []), [logs.data]);
   const matches = (e: LogRow) => !search || `${e.message} ${e.fields} ${e.target}`.toLowerCase().includes(search);
-  const hold = useReading(list) || paused;
+  const reading = useReading(list);
+  const hold = (reading || paused) && logs.data !== undefined;
   // The entries from when the reading began. The server sends only the newest ones, so it cannot give them again.
   const [held, setHeld] = useState<{ view: string; entries: LogRow[] }>();
   const view = `${level} ${task ?? ""}`;
@@ -631,10 +627,10 @@ function Logs() {
   }, [hold, view, entries, logs.isPlaceholderData]);
   const still = hold && held?.view === view ? held.entries : undefined;
   const waiting = useMemo(() => {
-    const last = still?.at(-1);
-    if (!still || !last) return [];
+    if (!still) return [];
+    const last = still.at(-1)?.time ?? 0;
     const known = new Set(still.map((e) => e.id));
-    return entries.filter((e) => e.time >= last.time && !known.has(e.id));
+    return entries.filter((e) => e.time >= last && !known.has(e.id));
   }, [still, entries]).filter(matches).length;
   const shown = (still ?? entries).filter(matches).reverse();
   const rows = shown.slice(0, limit);
@@ -643,9 +639,11 @@ function Logs() {
   const stampWidth = `${Math.max(0, ...rows.map((e) => stamp(e.time).length))}ch`;
 
   return (
-    <section ref={section} tabIndex={-1} className="scroll-mt-16 outline-none lg:scroll-mt-4">
+    <section>
       <div className="mb-3 flex flex-wrap items-center gap-2">
-        <h2 className="mr-auto font-medium">{t("system.logs.title")}</h2>
+        <h2 ref={title} tabIndex={-1} className="mr-auto scroll-mt-16 font-medium lg:scroll-mt-4">
+          {t("system.logs.title")}
+        </h2>
         <IconButton
           size="icon"
           variant={paused ? "secondary" : "outline"}
@@ -706,14 +704,8 @@ function Logs() {
         </ToggleGroup>
       </div>
       <NotRefreshed query={logs} className="mb-3" />
-      {logs.isPending ? (
-        <Loading />
-      ) : !logs.data ? (
-        <Failure error={logs.error} />
-      ) : shown.length === 0 ? (
-        <Empty title={t("system.logs.empty_title")}>{search ? t("system.logs.no_match") : t("system.logs.empty")}</Empty>
-      ) : (
-        <div ref={setList}>
+      {/* The bar also shows when no held entry matches the filter, because one that came later may. */}
+      <div ref={list}>
         <div aria-hidden className="h-px" />
         {/* It takes no height, so nothing moves when it shows, and it sits where rows are mostly empty. */}
         <div className="sticky top-14 z-10 flex h-0 justify-end pr-2 lg:top-2">
@@ -731,8 +723,8 @@ function Logs() {
                 onClick={() => {
                   setPaused(false);
                   getSelection()?.removeAllRanges();
-                  section.current?.scrollIntoView({ block: "start" });
-                  section.current?.focus({ preventScroll: true });
+                  title.current?.scrollIntoView({ block: "start" });
+                  title.current?.focus({ preventScroll: true });
                 }}
               >
                 <ArrowUp />
@@ -741,64 +733,73 @@ function Logs() {
             </div>
           )}
         </div>
-        <ul className="bg-card divide-y rounded-lg border font-mono text-xs">
-          {rows.map((e, i) => (
-            <Fragment key={e.id}>
-              <li className="hover:bg-muted/40 flex flex-wrap gap-x-3 px-3 py-1.5 sm:flex-nowrap">
-                <time
-                  className="text-muted-foreground shrink-0 tabular-nums sm:min-w-(--stamp)"
-                  style={{ "--stamp": stampWidth } as CSSProperties}
-                  title={stamp(e.time)}
-                >
-                  <span className="sm:hidden">{clock(e.time)}</span>
-                  <span className="hidden sm:inline">{stamp(e.time)}</span>
-                </time>
-                <span className={cn("w-10 shrink-0 uppercase", tone[e.level])}>{e.level}</span>
-                <div className="min-w-0 flex-1 basis-full break-words sm:basis-auto">
-                  <span lang="en">{e.message}</span>
-                  {e.task && !task && (
-                    <Badge variant="outline" className="ml-1.5 max-w-full align-middle font-sans">
-                      {Object.hasOwn(jobTitles, e.task) ? t(jobTitles[e.task as keyof typeof jobTitles]) : e.task}
-                    </Badge>
+        {logs.isPending ? (
+          <Loading />
+        ) : !logs.data ? (
+          <Failure error={logs.error} />
+        ) : shown.length === 0 ? (
+          <Empty title={t("system.logs.empty_title")}>{search ? t("system.logs.no_match") : t("system.logs.empty")}</Empty>
+        ) : (
+          <>
+            <ul className="bg-card divide-y rounded-lg border font-mono text-xs">
+              {rows.map((e, i) => (
+                <Fragment key={e.id}>
+                  <li className="hover:bg-muted/40 flex flex-wrap gap-x-3 px-3 py-1.5 sm:flex-nowrap">
+                    <time
+                      className="text-muted-foreground shrink-0 tabular-nums sm:min-w-(--stamp)"
+                      style={{ "--stamp": stampWidth } as CSSProperties}
+                      title={stamp(e.time)}
+                    >
+                      <span className="sm:hidden">{clock(e.time)}</span>
+                      <span className="hidden sm:inline">{stamp(e.time)}</span>
+                    </time>
+                    <span className={cn("w-10 shrink-0 uppercase", tone[e.level])}>{e.level}</span>
+                    <div className="min-w-0 flex-1 basis-full break-words sm:basis-auto">
+                      <span lang="en">{e.message}</span>
+                      {e.task && !task && (
+                        <Badge variant="outline" className="ml-1.5 max-w-full align-middle font-sans">
+                          {Object.hasOwn(jobTitles, e.task) ? t(jobTitles[e.task as keyof typeof jobTitles]) : e.task}
+                        </Badge>
+                      )}
+                      {e.fields && (
+                        <span lang="en" className="text-muted-foreground">
+                          {" "}
+                          {e.fields}
+                        </span>
+                      )}
+                      <span className="text-muted-foreground"> · {e.target}</span>
+                    </div>
+                  </li>
+                  {i + 1 < Math.min(limit, shown.length) && shown[i + 1]?.run !== e.run && (
+                    <li className="bg-muted/40 text-muted-foreground flex items-center gap-2 px-3 py-1.5 font-sans">
+                      <span data-slot="status-dot" className="bg-primary size-1.5 rounded-full" />
+                      <span className="text-foreground font-medium">{t("system.logs.restarted")}</span>
+                      {e.run && <time className="tabular-nums">{stamp(e.run)}</time>}
+                    </li>
                   )}
-                  {e.fields && (
-                    <span lang="en" className="text-muted-foreground">
-                      {" "}
-                      {e.fields}
-                    </span>
-                  )}
-                  <span className="text-muted-foreground"> · {e.target}</span>
-                </div>
-              </li>
-              {i + 1 < Math.min(limit, shown.length) && shown[i + 1]?.run !== e.run && (
-                <li className="bg-muted/40 text-muted-foreground flex items-center gap-2 px-3 py-1.5 font-sans">
-                  <span data-slot="status-dot" className="bg-primary size-1.5 rounded-full" />
-                  <span className="text-foreground font-medium">{t("system.logs.restarted")}</span>
-                  {e.run && <time className="tabular-nums">{stamp(e.run)}</time>}
-                </li>
-              )}
-            </Fragment>
-          ))}
-        </ul>
-        {shown.length > LOG_ROWS && (
-          <div className="text-muted-foreground mt-3 flex items-center justify-end gap-2 text-xs">
-            <span className="tabular-nums">
-              {t("system.logs.shown", { shown: Math.min(limit, shown.length), total: shown.length })}
-            </span>
-            {limit > LOG_ROWS && (
-              <Button variant="ghost" size="sm" onClick={() => setLimit(LOG_ROWS)}>
-                {t("system.logs.fewer")}
-              </Button>
+                </Fragment>
+              ))}
+            </ul>
+            {shown.length > LOG_ROWS && (
+              <div className="text-muted-foreground mt-3 flex items-center justify-end gap-2 text-xs">
+                <span className="tabular-nums">
+                  {t("system.logs.shown", { shown: Math.min(limit, shown.length), total: shown.length })}
+                </span>
+                {limit > LOG_ROWS && (
+                  <Button variant="ghost" size="sm" onClick={() => setLimit(LOG_ROWS)}>
+                    {t("system.logs.fewer")}
+                  </Button>
+                )}
+                {limit < shown.length && (
+                  <Button variant="outline" size="sm" onClick={() => setLimit((n) => n + LOG_ROWS)}>
+                    {t("system.logs.more")}
+                  </Button>
+                )}
+              </div>
             )}
-            {limit < shown.length && (
-              <Button variant="outline" size="sm" onClick={() => setLimit((n) => n + LOG_ROWS)}>
-                {t("system.logs.more")}
-              </Button>
-            )}
-          </div>
+          </>
         )}
-        </div>
-      )}
+      </div>
     </section>
   );
 }
