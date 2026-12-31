@@ -372,3 +372,60 @@ fn stored_selection(indexes: &[u32]) -> String {
     let sorted: Vec<String> = sorted.iter().map(u32::to_string).collect();
     sorted.join(",")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Db, Pool};
+
+    /// Lists an Arr or a player asks for again and again stay on an index, however many
+    /// jobs ended.
+    #[tokio::test]
+    async fn frequent_queries_do_not_scan_every_job() {
+        let path = std::env::temp_dir().join(format!("infinidysk-db-{}.sqlite", ItemId::new()));
+        let db = Db::connect(&format!("sqlite:{}", path.display()))
+            .await
+            .expect("connect");
+        let Pool::Sqlite(pool) = &db.pool else {
+            unreachable!("the test opens SQLite")
+        };
+        for (sql, index) in [
+            (jobs::CLIENT, "torrent_jobs_client (client_id=?)"),
+            (
+                jobs::OFFERED,
+                "torrent_jobs_hash (info_hash=? AND client_id=?)",
+            ),
+            (jobs::DUE, "torrent_jobs_active"),
+            (files::DUE, "torrent_files_due (next_check_at"),
+            (
+                crate::items::COMPLETED_DIR,
+                "torrent_jobs_download_dir (download_dir=?)",
+            ),
+            // Reference checks when an item goes.
+            (
+                "SELECT 1 FROM torrent_jobs WHERE reserved_parent = $1",
+                "torrent_jobs_reserved (reserved_parent=?)",
+            ),
+        ] {
+            let explain = sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}"));
+            let plan: Vec<(i64, i64, i64, String)> =
+                sqlx::query_as(explain).fetch_all(pool).await.expect("plan");
+            assert!(
+                plan.iter().any(|step| step.3.contains(index)),
+                "{index}: {plan:?}"
+            );
+        }
+        db.close().await;
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn a_selection_is_stored_in_one_form() {
+        assert_eq!(stored_selection(&[9, 1, 9, 10]), "1,9,10");
+        assert_eq!(selection("1,9,10").expect("valid"), [1, 9, 10]);
+        assert!(selection("").expect("valid").is_empty());
+        assert!(selection("1,x").is_err());
+    }
+}

@@ -93,6 +93,7 @@ WHERE intent IS NOT NULL;
 CREATE UNIQUE INDEX torrent_jobs_reserved ON torrent_jobs (reserved_parent, reserved_name_folded)
 WHERE reserved_parent IS NOT NULL;
 CREATE INDEX torrent_jobs_hash ON torrent_jobs (info_hash, client_id, generation);
+CREATE INDEX torrent_jobs_client ON torrent_jobs (client_id, created_at) WHERE client_visible;
 CREATE INDEX torrent_jobs_active ON torrent_jobs (created_at) WHERE state < 6;
 CREATE INDEX torrent_jobs_finished ON torrent_jobs (finished_at) WHERE history_visible;
 CREATE INDEX torrent_jobs_account ON torrent_jobs (account_id);

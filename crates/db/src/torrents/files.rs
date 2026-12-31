@@ -430,6 +430,14 @@ const FILE: &str = select_files!("WHERE f.item_id = $1");
 /// [`FILE`], keeping other writers of it out until the transaction ends (PostgreSQL).
 const FILE_LOCKED: &str = select_files!("WHERE f.item_id = $1 FOR UPDATE");
 
+/// Up to `$2` files whose own lookup is due at `$1`.
+pub(super) const DUE: &str = select_files!(
+    "WHERE f.next_check_at IS NOT NULL AND f.next_check_at <= $1 \
+             AND NOT EXISTS (SELECT 1 FROM debrid_accounts a WHERE a.id = f.account_id \
+                 AND a.state NOT IN (0, 3) AND (a.retry_at IS NULL OR a.retry_at > $1)) \
+             ORDER BY f.next_check_at, f.item_id LIMIT $2"
+);
+
 const SET_ACCESS: &str = "UPDATE torrent_files SET presence = $2, presence_at = $3, \
      missed_at = $4, checked_at = $5, check_reason = $6, next_check_at = $7 WHERE item_id = $1";
 
@@ -565,13 +573,7 @@ impl Db {
         now: i64,
         limit: i64,
     ) -> Result<Vec<TorrentFile>, Error> {
-        let sql = select_files!(
-            "WHERE f.next_check_at IS NOT NULL AND f.next_check_at <= $1 \
-             AND NOT EXISTS (SELECT 1 FROM debrid_accounts a WHERE a.id = f.account_id \
-                 AND a.state NOT IN (0, 3) AND (a.retry_at IS NULL OR a.retry_at > $1)) \
-             ORDER BY f.next_check_at, f.item_id LIMIT $2"
-        );
-        files(on!(self, pool => sqlx::query_as(sql)
+        files(on!(self, pool => sqlx::query_as(DUE)
             .bind(now)
             .bind(limit)
             .fetch_all(pool)
