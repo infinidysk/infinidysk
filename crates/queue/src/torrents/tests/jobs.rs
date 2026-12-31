@@ -890,7 +890,7 @@ async fn a_job_waits_for_its_turn_without_asking() {
             let (id, now) = (torrents.store(grab(&first)).await.id, now_ms());
             torrents.drive(rig.job(id).await, None, None).await;
             assert!(rig.job(id).await.retry_at.unwrap() > now + 50_000);
-            assert_eq!(rig.fake.log().len(), 0, "nothing was asked");
+            assert!(rig.fake.log().is_empty(), "nothing was asked");
             torrents.detach(SONARR, &[id]).await.unwrap();
         }
         torrents.running_for_long();
