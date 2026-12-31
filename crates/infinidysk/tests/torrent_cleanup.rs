@@ -48,9 +48,14 @@ async fn answer(State(sonarr): State<Shared>, req: Request) -> axum::response::R
     if sonarr.down {
         return axum::http::StatusCode::BAD_GATEWAY.into_response();
     }
-    let body = match req.uri().path() {
+    let path = req.uri().path();
+    // HolyArrs answers the same below a path of its own, and says who it is.
+    let holy = path.strip_prefix("/sonarr");
+    let body = match holy.unwrap_or(path) {
+        "/api/v3/system/status" if holy.is_some() => json!({ "appName": "Sonarr",
+            "instanceName": "HolyArrs", "packageAuthor": "HolyArrs", "version": "4.0.0" }),
         "/api/v3/system/status" => json!({ "appName": "Sonarr", "version": "4.0.0" }),
-        "/api/v3/rootfolder" => json!([{ "path": "/tv" }]),
+        "/api/v3/rootfolder" => json!([{ "path": "/tv", "accessible": true }]),
         "/api/v3/queue" => {
             let records: Vec<Value> = sonarr
                 .queued
@@ -704,6 +709,54 @@ async fn an_import_is_given_up_only_when_the_arr_knows_nothing_of_it() {
         // A late import takes a file back that was given up.
         install.owned(arr, late, true).await;
         assert_eq!(install.handoff(late).await, HandoffState::Imported);
+        install.stop().await;
+    }
+}
+
+/// `HolyArrs` never says which torrent a file came from. So its queue, the files it lists and
+/// the links in its library each keep a file, and only with its whole library in view.
+#[tokio::test]
+async fn an_arr_known_by_its_links_keeps_what_it_may_still_import() {
+    for install in Install::all().await {
+        let (state, holy) = sonarr().await;
+        let names = ["linked.mkv", "listed.mkv", "skipped.mkv"];
+        let pack = install.torrent(1, "pack", &names, true).await;
+        let queued = install.torrent(2, "queued", &["a.mkv"], true).await;
+        let lib = install.root.path().join("lib");
+        for n in 0..5 {
+            install.link(&format!("other-{n}.mkv"), ItemId::new());
+        }
+        install.link("linked.mkv", pack.files[0]);
+        {
+            let mut state = state.lock().unwrap();
+            state.queued = vec![queued.hash.clone()];
+            state.files = vec!["/tv/Show/linked.mkv".into(), "/tv/Show/Listed.mkv".into()];
+        }
+        let run = async |arr_path: &str| {
+            install
+                .settings(|s| {
+                    s["imports"]["library_dirs"] = json!([{ "path": lib, "arr_path": arr_path }]);
+                    s["arr_instances"] = json!([{ "id": Uuid::from_u128(9), "name": "shows",
+                        "profile": "holyarrs", "url": format!("http://{holy}/sonarr"),
+                        "api_key": "k" }]);
+                })
+                .await;
+            install.run("run", json!({})).await
+        };
+        // Its own look at the library can take the linked one at any time.
+        let given_up = async || {
+            let mut given_up = Vec::new();
+            for id in pack.files.iter().chain(&queued.files) {
+                given_up.push(install.handoff(*id).await == HandoffState::Unowned);
+            }
+            given_up
+        };
+        let report = run("/elsewhere").await;
+        assert!(warnings(&report).contains("root folder /tv"), "{report}");
+        assert_eq!(given_up().await, [false; 4]);
+        let report = run("/tv").await;
+        assert_eq!(warnings(&report), "[]", "{report}");
+        assert_eq!(given_up().await, [false, false, true, false]);
         install.stop().await;
     }
 }
