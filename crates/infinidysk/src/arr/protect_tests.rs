@@ -383,9 +383,8 @@ impl Rig {
         for look in self.discovery.unproved.lock().unwrap().values_mut() {
             look.due_now();
         }
-        self.discovery
-            .step(&self.db, arr.arr.id, Some(&arr.arr))
-            .await
+        let step = self.discovery.step(&self.db, arr.arr.id, Some(&arr.arr));
+        step.await != webhook::Step::Failed
     }
 
     /// The Arr's library file `name` leads to file `n` of `job`, in the folder `library`.
@@ -395,12 +394,28 @@ impl Rig {
         std::os::unix::fs::symlink(to, library.join(name)).unwrap();
     }
 
-    async fn unmap_library(&self) {
+    async fn save(&self, change: impl FnOnce(&mut crate::config::Settings)) {
         let mut store = self.discovery.config.write().await;
         let mut settings = store.settings().clone();
-        settings.imports.library_dirs.clear();
+        change(&mut settings);
         store.save(settings).await.unwrap();
         drop(store);
+    }
+
+    async fn unmap_library(&self) {
+        self.save(|settings| settings.imports.library_dirs.clear())
+            .await;
+    }
+
+    /// A folder for the Arr's library, with plain files where [`filler`] put its files, so that
+    /// nothing in it is unreadable.
+    async fn full_library(&self, arr: &FakeArr) -> PathBuf {
+        filler(self, arr).await;
+        let library = self.map_library().await;
+        for id in 1001..=1040 {
+            std::fs::write(library.join(format!("{id}.mkv")), "").unwrap();
+        }
+        library
     }
 
     /// Makes the Arr's `/tv` a folder here.
@@ -1178,6 +1193,13 @@ async fn an_arr_that_is_down_holds_up_its_own_events_alone() {
             }
         }
         down.lib().down = true;
+        rig.save(|settings| {
+            settings.torrents.clients = vec![crate::config::TorrentClient {
+                account: None,
+                ..crate::qbit::tests::client(1, None)
+            }];
+        })
+        .await;
         let (_instances, arrs) = watch::channel(vec![down.arr.clone(), up.arr.clone()]);
         let waiting = async || rig.db.arr_event_instances().await.unwrap();
         let done = async {

@@ -42,6 +42,8 @@ const REASSIGN_SETTLE: Duration = Duration::from_secs(30);
 /// and in the end. A library folder can show the new link late, or not be mounted.
 const PROVE_MIN: Duration = Duration::from_mins(1);
 const PROVE_MAX: Duration = Duration::from_hours(6);
+/// Deliveries of one instance applied before the others are looked at again.
+const TURN: usize = 100;
 
 pub fn router(discovery: Arc<Discovery>) -> Router {
     Router::new()
@@ -233,9 +235,12 @@ impl Discovery {
     /// delivery could not be applied is tried again with backoff, by itself: one that is
     /// offline holds up no other. Deliveries from instances no longer enabled are dropped.
     pub async fn apply_events(&self, instances: watch::Receiver<Vec<Arr>>) {
-        // What an event means depends on the clients of its Arr. Cannot fail: `self` holds
-        // the sender.
-        let _ = self.discovered.subscribe().wait_for(|d| *d).await;
+        let logins = self.config.read().await.settings().torrents.clients.len();
+        if logins > 0 {
+            // What an event means depends on the torrent clients of its Arr. Cannot fail:
+            // `self` holds the sender.
+            let _ = self.discovered.subscribe().wait_for(|d| *d).await;
+        }
         let db = self.queue.db();
         let mut busy = BTreeSet::new();
         // Until when an instance waits after a failure, and how long that was.
@@ -264,15 +269,8 @@ impl Discovery {
                     continue;
                 }
                 busy.insert(instance);
-                let arr = instances
-                    .borrow()
-                    .iter()
-                    .find(|a| a.id == instance)
-                    .cloned();
-                steps.push(async move {
-                    let applied = self.step(db, instance, arr.as_ref()).await;
-                    (instance, applied)
-                });
+                let instances = &instances;
+                steps.push(async move { (instance, self.turn(db, instances, instance).await) });
             }
             tokio::select! {
                 Some((instance, applied)) = steps.next() => {
@@ -290,17 +288,32 @@ impl Discovery {
         }
     }
 
+    /// Applies up to [`TURN`] deliveries of `instance`: finding out which instances have some
+    /// reads all that are stored. `false` when one has to be tried again.
+    async fn turn(&self, db: &Db, instances: &watch::Receiver<Vec<Arr>>, instance: Uuid) -> bool {
+        for _ in 0..TURN {
+            // As the settings are now.
+            let arrs = instances.borrow().clone();
+            let arr = arrs.iter().find(|a| a.id == instance);
+            match self.step(db, instance, arr).await {
+                Step::Applied => {}
+                Step::Idle => break,
+                Step::Failed => return false,
+            }
+        }
+        true
+    }
+
     /// Does the lookups that are due for `instance`, then applies its oldest delivery.
-    /// `false` when that has to be tried again.
-    pub(super) async fn step(&self, db: &Db, instance: Uuid, arr: Option<&Arr>) -> bool {
+    pub(super) async fn step(&self, db: &Db, instance: Uuid, arr: Option<&Arr>) -> Step {
         self.rebind_due(db, instance, arr).await;
         self.prove_due(db, instance, arr).await;
         let (id, body) = match db.next_arr_event(instance).await {
             Ok(Some(next)) => next,
-            Ok(None) => return true,
+            Ok(None) => return Step::Idle,
             Err(error) => {
                 tracing::warn!(reason = %error, "reading Arr webhook deliveries failed");
-                return false;
+                return Step::Failed;
             }
         };
         let result = match arr {
@@ -312,7 +325,7 @@ impl Discovery {
             Err(Failure::Retry(reason)) => {
                 tracing::warn!(reason, "applying an Arr webhook delivery failed; retrying");
                 self.delivered(instance, Some(reason));
-                return false;
+                return Step::Failed;
             }
             Err(Failure::Drop(reason)) => {
                 tracing::warn!(reason, "dropping an Arr webhook delivery");
@@ -323,9 +336,9 @@ impl Discovery {
         let _writing = db.write_permit().await;
         if let Err(error) = db.drop_arr_event(id).await {
             tracing::warn!(reason = %error, "removing an applied Arr webhook delivery failed");
-            return false;
+            return Step::Failed;
         }
-        true
+        Step::Applied
     }
 
     /// When the next lookup of each instance is due: the new ids of reassigned files, and
@@ -789,6 +802,16 @@ impl Discovery {
             Pointer::Unreadable => Proof::Later("the library file cannot be read"),
         })
     }
+}
+
+/// What one step for an instance did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Step {
+    Applied,
+    /// No delivery is left.
+    Idle,
+    /// Its oldest delivery has to be tried again.
+    Failed,
 }
 
 /// Whether an Arr really holds a hosted file it says it imported.
