@@ -130,6 +130,7 @@ pub struct Torrent<'a> {
     pub files: &'a [(String, String, u64)],
 }
 
+#[derive(Clone)]
 pub struct Store {
     version: Version,
     entries: BTreeMap<String, Entry>,

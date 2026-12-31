@@ -500,20 +500,46 @@ async fn only_what_decypharr_still_serves_keeps_its_mount() {
     let local = add(&mut store, 1, "a", "1.mkv");
     store.entry(&local).action = "download".to_owned();
     let unfinished = add(&mut store, 2, "b", "1.mkv");
-    let held = store.entry(&unfinished).providers.get_mut("torbox");
-    held.unwrap().status = "downloading".to_owned();
     let unknown = add(&mut store, 3, "c", "1.mkv");
+    // Two downloads that still run, so their service gave no links yet.
+    for hash in [&unfinished, &unknown] {
+        let held = store.entry(hash).providers.get_mut("torbox").unwrap();
+        held.status = "downloading".to_owned();
+        held.files.get_mut("1.mkv").unwrap().link = String::new();
+    }
     let held = store.entry(&unknown).providers.get_mut("torbox");
     held.unwrap().id = String::new();
     let install = installed(&store, |_| {}).await;
     assert_eq!(install.survey.debrid.skipped.len(), 3);
     assert!(!install.survey.needs_source());
-    let note = "named content, completed-symlinks, .ids or README";
+
+    // Symlinks through a folder that is named like one of ours are not carried over.
+    let note = "Rename it there, or point those symlinks through __all__, and import again";
     assert!(!install.survey.to_string().contains(note));
-    let install = installed(&store, |config| {
+    let own_name = |config: &mut serde_json::Value| {
         config["virtual_folders"] = serde_json::json!([{"name": "README"}]);
-    });
-    assert!(install.await.survey.to_string().contains(note));
+    };
+    let survey = installed(&store, own_name).await.survey;
+    assert!(survey.needs_source_mount());
+    assert!(survey.to_string().contains(note));
+    let export = |config: &mut serde_json::Value| {
+        own_name(config);
+        config["mount"]["type"] = "none".into();
+    };
+    let survey = installed(&store, export).await.survey;
+    assert!(!survey.needs_source());
+    assert!(!survey.to_string().contains(note));
+
+    // A stored link serves a file whatever the record says about its download.
+    for hash in [&unfinished, &unknown] {
+        let mut linked = store.clone();
+        let held = linked.entry(hash).providers.get_mut("torbox").unwrap();
+        let link = "https://files.example/placeholder-link";
+        link.clone_into(&mut held.files.get_mut("1.mkv").unwrap().link);
+        let survey = installed(&linked, |_| {}).await.survey;
+        assert_eq!(survey.debrid.linked, 1);
+        assert!(survey.needs_source_mount());
+    }
 
     // An account from its environment, and a file with a stored link but no id.
     for (n, change) in [(8, "account"), (9, "file")] {
@@ -535,11 +561,19 @@ async fn only_what_decypharr_still_serves_keeps_its_mount() {
     let install = installed(&store, |_| {}).await;
     assert!(install.survey.needs_source_mount());
     // Without a mount there is nothing that could stay in its place.
-    for (field, value) in [("type", "none"), ("mount_path", "")] {
+    for (field, value) in [("type", "none"), ("mount_path", ""), ("mount_path", ".")] {
         let install = installed(&store, |config| config["mount"][field] = value.into()).await;
         assert!(install.survey.needs_source(), "{field}");
         assert!(!install.survey.needs_source_mount(), "{field}");
+        let advice = "set an absolute Decypharr mount path";
+        assert!(!install.survey.to_string().contains(advice), "{field}");
     }
+    // Its type alone proves nothing: another program can mount the path.
+    let survey = installed(&store, |config| {
+        config["mount"]["type"] = "none".into();
+        config["strm"]["enabled"] = false.into();
+    });
+    assert!(survey.await.survey.needs_source_mount());
 }
 
 #[tokio::test]
@@ -554,7 +588,7 @@ async fn an_action_without_links_keeps_the_mount_or_stops_the_import() {
     assert_eq!(survey.direct_mount_problem(), None);
     assert_eq!(survey.debrid.importable().files, 1);
     assert!(survey.needs_source_mount());
-    // Nobody can have read it from a mount that was not there.
+    // Signed links explain why there is no mount, so nobody read it from one.
     let survey = installed(&store, unmounted).await.survey;
     assert!(!survey.needs_source());
 
@@ -583,6 +617,12 @@ async fn an_action_without_links_keeps_the_mount_or_stops_the_import() {
     };
     let survey = installed(&store, export).await.survey;
     assert_eq!(survey.direct_mount_problem(), None);
+    let other_program = |config: &mut serde_json::Value| {
+        export(config);
+        config["strm"]["enabled"] = false.into();
+    };
+    let survey = installed(&store, other_program).await.survey;
+    assert!(survey.direct_mount_problem().is_some());
 }
 
 #[tokio::test]

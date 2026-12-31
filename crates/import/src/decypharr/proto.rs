@@ -80,12 +80,15 @@ pub struct FileProto {
     pub id: String,
 }
 
-/// A file as one account holds it. Its delivery link (field 2) is a secret and never read.
+/// A file as one account holds it.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct ProviderFileProto {
     /// The service's id of the file.
     #[prost(string, tag = "1")]
     pub id: String,
+    /// A delivery link is a secret, so [`decode_entry`] keeps only whether there is one.
+    #[prost(string, tag = "2")]
+    pub link: String,
     /// Often only the file name, without the folders the service lists.
     #[prost(string, tag = "3")]
     pub path: String,
@@ -171,7 +174,23 @@ pub struct EntryItemProto {
 
 pub fn decode_entry(buf: &[u8]) -> Result<EntryProto, &'static str> {
     check_proto_budget(buf, &ENTRY)?;
-    EntryProto::decode(buf).map_err(|_| "corrupt entry protobuf")
+    let mut entry = EntryProto::decode(buf).map_err(|_| "corrupt entry protobuf")?;
+    let files = entry
+        .providers
+        .values_mut()
+        .flat_map(|p| p.files.values_mut());
+    for file in files.filter(|file| !file.link.is_empty()) {
+        "x".clone_into(&mut file.link);
+    }
+    Ok(entry)
+}
+
+impl EntryProto {
+    /// Whether an account stored a link that still serves the file `name`.
+    pub fn has_link(&self, name: &str) -> bool {
+        let mut held = self.providers.values().filter_map(|p| p.files.get(name));
+        held.any(|file| !file.link.is_empty())
+    }
 }
 
 pub fn decode_entry_item(buf: &[u8]) -> Result<EntryItemProto, &'static str> {
@@ -182,6 +201,26 @@ pub fn decode_entry_item(buf: &[u8]) -> Result<EntryItemProto, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delivery_link_is_known_but_not_kept() {
+        let file = |link: &str| ProviderFileProto {
+            link: link.to_owned(),
+            ..ProviderFileProto::default()
+        };
+        let files = [("1", file("https://placeholder-link")), ("2", file(""))];
+        let account = ProviderEntryProto {
+            files: files.map(|(name, file)| (name.to_owned(), file)).into(),
+            ..ProviderEntryProto::default()
+        };
+        let entry = EntryProto {
+            providers: HashMap::from([("a".to_owned(), account)]),
+            ..EntryProto::default()
+        };
+        let entry = decode_entry(&entry.encode_to_vec()).unwrap();
+        assert!(entry.has_link("1") && !entry.has_link("2") && !entry.has_link("3"));
+        assert!(!format!("{entry:?}").contains("placeholder"));
+    }
 
     #[test]
     fn the_field_limit_counts_the_files_of_every_account() {

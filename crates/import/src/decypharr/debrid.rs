@@ -109,6 +109,9 @@ pub struct DebridSurvey {
     /// Files that Decypharr serves although its records contradict each other, or share a
     /// key that differs only in case.
     pub inconsistent: u64,
+    /// Left out files that Decypharr serves from a stored link, although it has no id for
+    /// them or their download did not finish.
+    pub linked: u64,
     /// Jobs that made no links, so a library may read their files straight from the old
     /// mount.
     pub direct: u64,
@@ -145,6 +148,7 @@ impl DebridSurvey {
     #[must_use]
     pub fn needs_source(&self) -> bool {
         self.inconsistent > 0
+            || self.linked > 0
             || self.skipped.keys().any(|skip| skip.is_served())
             || self.accounts.keys().any(|home| home.service().is_none())
     }
@@ -773,6 +777,7 @@ mod tests {
                 ProviderFileProto {
                     id: "0".to_owned(),
                     path: "1.mkv".to_owned(),
+                    ..ProviderFileProto::default()
                 },
             )]),
             ..ProviderEntryProto::default()

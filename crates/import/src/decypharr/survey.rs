@@ -65,7 +65,6 @@ pub struct Survey {
     pub strm_enabled: bool,
     pub strm_ready: bool,
     pub strm_delivery_mode: String,
-    pub debrid_accounts: u64,
     pub providers: ProviderCatalogSummary,
     pub arrs: ArrSummary,
 
@@ -118,17 +117,28 @@ impl Survey {
         self.offline_untrusted_tail_bytes + self.needs_probe_bytes + self.debrid.importable().bytes
     }
 
-    /// Whether Decypharr had a mount. Without one, a path in its settings is a leftover.
+    /// Whether an export of signed links explains that Decypharr has no mount. The type
+    /// `none` alone does not: symlinks lead to the path whatever the type is, and another
+    /// program can mount it.
     #[must_use]
-    pub fn has_mount(&self) -> bool {
-        !self.mount_type.eq_ignore_ascii_case("none") && !self.mount_dir.is_empty()
+    pub fn is_export_only(&self) -> bool {
+        self.strm_ready
+            && (self.mount_dir.is_empty() || self.mount_type.eq_ignore_ascii_case("none"))
     }
 
-    /// Whether Decypharr has to go on: for debrid files that the import leaves behind, or for
-    /// a library that may read debrid files straight from its mount.
+    /// Whether files of Decypharr are read below a path that the settings name.
+    #[must_use]
+    pub fn has_mount(&self) -> bool {
+        !self.mount_dir.is_empty() && !self.is_export_only()
+    }
+
+    /// Whether Decypharr has to go on: for debrid files that the import leaves behind, or
+    /// because something of ours cannot stand in for its mount. A library may read debrid
+    /// files straight from it, or through a folder that is named like one of ours.
     #[must_use]
     pub fn needs_source(&self) -> bool {
-        self.debrid.needs_source() || (self.has_mount() && self.debrid.direct > 0)
+        self.debrid.needs_source()
+            || (self.has_mount() && (self.debrid.direct > 0 || self.debrid.own_names))
     }
 
     /// Whether its mount has to stay where it is for that.
@@ -142,7 +152,7 @@ impl Survey {
     /// [`needs_source_mount`](Self::needs_source_mount) keeps the mount for it.
     #[must_use]
     pub fn direct_mount_problem(&self) -> Option<String> {
-        if !self.has_mount() {
+        if self.is_export_only() {
             return None;
         }
         if self.default_download_action.eq_ignore_ascii_case("none") {
@@ -358,7 +368,6 @@ pub(super) fn survey_blocking(
         strm_enabled: config.strm.enabled,
         strm_ready: config.strm_active() && config.can_sign_streams(),
         strm_delivery_mode: config.strm.delivery_mode.clone(),
-        debrid_accounts: u64::try_from(config.debrids.len()).unwrap_or(u64::MAX),
         providers: config.provider_catalog_summary(),
         arrs: config.infer_arrs().1,
         ..Survey::default()
@@ -715,6 +724,8 @@ impl DebridEntries<'_> {
             s.several_accounts += u64::from(plan.several_accounts);
             for (file, skip) in &plan.skipped {
                 *s.skipped.entry(*skip).or_default() += 1;
+                let unbound = matches!(skip, Skip::NoRemoteItem | Skip::NotFinished);
+                s.linked += u64::from(unbound && rec.entry.has_link(&file.name));
                 if let (Some(m), Some(path)) = (&mut manifest, file.legacy.first()) {
                     m.skip_path(path.clone(), skip.reason());
                 }
@@ -1414,6 +1425,8 @@ impl fmt::Display for Survey {
                 links.matched_files,
                 links.other_mount_links
             )?;
+        } else if self.mount_dir.is_empty() && self.is_export_only() {
+            writeln!(f, "  library links: none expected, Decypharr has no mount")?;
         } else if !Path::new(&self.mount_dir).is_absolute() {
             writeln!(
                 f,
@@ -1440,9 +1453,9 @@ impl fmt::Display for Survey {
                 "debrid downloads with the action none made no links. They are imported too, but a library that reads them straight from Decypharr's mount still needs it: keep that mount until the library uses the new one",
             );
         }
-        if self.debrid.own_names {
+        if self.has_mount() && self.debrid.own_names {
             notes.push(
-                "an account or filtered folder of Decypharr is named content, completed-symlinks, .ids or README, like a folder of infinidysk: links through it are not carried over",
+                "an account or filtered folder of Decypharr is named content, completed-symlinks, .ids or README, like a folder of infinidysk, so symlinks through it are not carried over. Rename it there, or point those symlinks through __all__, and import again",
             );
         }
         if self.debrid.importable().files > 0 {

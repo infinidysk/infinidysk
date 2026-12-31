@@ -301,14 +301,16 @@ impl Config {
     /// deprecated top-level `rclone.mount_path`.
     #[must_use]
     pub fn mount_dir(&self) -> &str {
+        // Decypharr saves `.` when it has accounts but neither a mount nor such a folder.
+        let set = |path| non_empty(path).filter(|path| *path != ".");
         let above = || {
             let folder = Path::new(non_empty(&self.debrids.first()?.folder)?);
             folder.parent().filter(|dir| dir.is_absolute())?.to_str()
         };
-        non_empty(&self.mount.path)
+        set(&self.mount.path)
             .or_else(above)
-            .or_else(|| non_empty(&self.mount.rclone.mount_path))
-            .or_else(|| non_empty(&self.rclone.mount_path))
+            .or_else(|| set(&self.mount.rclone.mount_path))
+            .or_else(|| set(&self.rclone.mount_path))
             .unwrap_or("")
     }
 
@@ -366,12 +368,6 @@ impl Config {
     #[must_use]
     pub fn custom_url_base(&self) -> Option<&str> {
         custom_url_base_of(&self.url_base)
-    }
-
-    /// Whether any debrid service is configured alongside Usenet.
-    #[must_use]
-    pub fn has_debrids(&self) -> bool {
-        !self.debrids.is_empty()
     }
 
     /// Whether Decypharr's `.strm` export is active (`strm.enabled && strm.path != ""`).
@@ -596,7 +592,6 @@ mod tests {
         assert!(!cfg.has_own_names());
         assert_eq!(cfg.folder_naming(), FolderNaming::FilenameNoExt);
         assert_eq!(cfg.custom_url_base(), Some("decypharr"));
-        assert!(cfg.has_debrids());
         let (arrs, summary) = cfg.infer_arrs();
         assert_eq!(arrs.len(), 1);
         assert_eq!(arrs[0].0, ArrKind::Sonarr);
@@ -627,6 +622,7 @@ mod tests {
         let old = "/mnt/remote/torbox/__all__/";
         assert_eq!(cfg("", old).mount_dir(), "/mnt/remote/torbox");
         assert_eq!(cfg("/mnt/new", old).mount_dir(), "/mnt/new");
+        assert_eq!(cfg(".", old).mount_dir(), "/mnt/remote/torbox");
         for unusable in ["", "/", "relative/__all__"] {
             assert_eq!(cfg("", unusable).mount_dir(), "/mnt/unused", "{unusable}");
         }

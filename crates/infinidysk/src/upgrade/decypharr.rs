@@ -222,7 +222,7 @@ pub(super) async fn import(
     let effective = config::check_saved_with(&saved, &overrides, default_cache_dir)?;
     if survey.needs_source_mount() {
         config::check_mixed_mount(old, &effective.mount.dir).await?;
-    } else if old.is_empty() {
+    } else if old.is_empty() && !survey.is_export_only() {
         notes.push("Missing Decypharr mount path. Old nzbs links cannot be identified and symlink rollback is unavailable.".into());
     }
     anyhow::ensure!(
@@ -316,7 +316,9 @@ pub(super) async fn import(
     if survey.needs_source_mount() {
         set.push((config::DECYPHARR_MIXED_MOUNT, serde_json::to_string(old)?));
     }
-    if db.has_legacy_paths().await? {
+    // Without a path an export of signed links left no symlinks to find or to report.
+    let no_links = old.is_empty() && survey.is_export_only();
+    if !no_links && db.has_legacy_paths().await? {
         set.push((
             DECYPHARR_PATHS_KEY,
             serde_json::to_string(&AltmountPaths {
@@ -378,8 +380,13 @@ mod tests {
         let mut saved = settings(&install, &mut notes);
         // Nothing stays with Decypharr, so its mount is carried over.
         assert_eq!(saved.mount.dir, install.survey.mount_dir);
+        // Another program can mount the path, unless an export of signed links explains why
+        // there is no mount.
         let mut unmounted = install;
         unmounted.survey.mount_type = "none".to_owned();
+        let taken = settings(&unmounted, &mut Vec::new()).mount.dir;
+        assert_eq!(taken, unmounted.survey.mount_dir);
+        unmounted.survey.strm_ready = true;
         let default = Settings::default().mount.dir;
         assert_eq!(settings(&unmounted, &mut Vec::new()).mount.dir, default);
         let cache = "/mnt/decypharr/new-config/cache";
@@ -612,9 +619,9 @@ mod tests {
         let config = std::fs::read(fixture.join("config.json")).unwrap();
         let config: serde_json::Value = serde_json::from_slice(&config).unwrap();
         let default = Settings::default().mount.dir;
-        // Some files stay with Decypharr in each case.
+        // Some files stay with Decypharr in each case. It saves the path `.` when it has none.
         for (mount, folder, known, stays) in [
-            (serde_json::json!({}), "", "", false),
+            (serde_json::json!({"mount_path": "."}), "", "", false),
             (
                 serde_json::json!({"type": "none", "mount_path": "/mnt/old"}),
                 "",
@@ -644,12 +651,23 @@ mod tests {
                 stays,
                 "{known}"
             );
-            let paths: AltmountPaths = serde_json::from_str(&cfg[DECYPHARR_PATHS_KEY]).unwrap();
-            assert_eq!(paths.mount_dir, known);
-            assert_eq!(
-                paths.groups,
-                ["__bad__", "alldebrid", "realdebrid", "tb-main", "torrents"]
-            );
+            let report: String = serde_json::from_str(&cfg[REPORT_KEY]).unwrap();
+            for advice in [
+                "Missing Decypharr mount path",
+                "set an absolute Decypharr mount path",
+            ] {
+                assert!(!report.contains(advice), "{report}");
+            }
+            // Its export of signed links explains why there is no path.
+            assert_eq!(cfg.contains_key(DECYPHARR_PATHS_KEY), !known.is_empty());
+            if let Some(paths) = cfg.get(DECYPHARR_PATHS_KEY) {
+                let paths: AltmountPaths = serde_json::from_str(paths).unwrap();
+                assert_eq!(paths.mount_dir, known);
+                assert_eq!(
+                    paths.groups,
+                    ["__bad__", "alldebrid", "realdebrid", "tb-main", "torrents"]
+                );
+            }
             let store = ConfigStore::load_in(db, std::iter::empty(), "/config/cache".into())
                 .await
                 .unwrap();
