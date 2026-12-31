@@ -996,6 +996,33 @@ async fn missing_article_is_replaced_through_sonarr() {
         ]
     );
 
+    // Held for a replacement that is not proved, the file waits and nothing is recorded.
+    let hold = infinidysk_db::ReplacementHold {
+        id: uuid::Uuid::now_v7(),
+        instance: uuid::Uuid::now_v7(),
+        item: item.id,
+        file_id: None,
+        path: String::new(),
+        job: None,
+        kind: "episode".to_owned(),
+        media: vec![5],
+        reason: "test".to_owned(),
+        created_at: 0,
+    };
+    assert!(db.hold_for_replacement(&hold).await.unwrap());
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    assert!(health.step().await.unwrap());
+    assert_eq!(state(db.clone()).await, Some(HealthState::Hidden));
+    assert!(
+        !health.step().await.unwrap(),
+        "not due before the next hour"
+    );
+    assert!(db.release_hold(hold.id).await.unwrap());
+
     // Hourly reconciliation sees the replacement and drops the broken file.
     let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
     status.next_check = Some(0);

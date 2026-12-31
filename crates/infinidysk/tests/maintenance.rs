@@ -627,8 +627,8 @@ async fn links_into_the_upgraded_installs_mount_folder_stay_ours() {
     let _ = fs::remove_dir_all(root);
 }
 
-/// A Sonarr listing `a.mkv` (file 9) and `b.mkv` (file 10) under `/tv/Show`, whose record
-/// of file 10 has moved on to another path since.
+/// A Sonarr listing `a.mkv` (file 9), `b.mkv` (file 10) and `hosted.mkv` (file 11) under
+/// `/tv/Show`, whose record of file 10 has moved on to another path since.
 async fn fake_sonarr(req: Request) -> Json<Value> {
     let path = req.uri().path().to_owned();
     let method = req.method().to_string();
@@ -642,12 +642,16 @@ async fn fake_sonarr(req: Request) -> Json<Value> {
     Json(match (method.as_str(), path.as_str()) {
         ("GET", "/api/v3/system/status") => json!({ "appName": "Sonarr", "version": "4.0.0" }),
         ("GET", "/api/v3/series") => json!([{ "id": 5 }]),
-        ("GET", "/api/v3/episodefile") => json!([file(9, "a.mkv"), file(10, "b.mkv")]),
+        ("GET", "/api/v3/episodefile") => {
+            json!([file(9, "a.mkv"), file(10, "b.mkv"), file(11, "hosted.mkv"),])
+        }
         ("GET", "/api/v3/episodefile/9") => file(9, "a.mkv"),
         ("GET", "/api/v3/episodefile/10") => file(10, "b2.mkv"),
+        ("GET", "/api/v3/episodefile/11") => file(11, "hosted.mkv"),
         ("GET", "/api/v3/episode") => json!([
             { "id": 101, "episodeFileId": 9, "monitored": true },
             { "id": 102, "episodeFileId": 10, "monitored": true },
+            { "id": 103, "episodeFileId": 11, "monitored": true },
         ]),
         ("GET", "/api/v3/rootfolder") => json!([{ "path": "/tv" }]),
         ("DELETE", _) | ("POST", "/api/v3/command") => {
@@ -694,8 +698,8 @@ async fn removes_dead_links_and_has_the_arr_search_again() {
     let (code, _) = admin(addr, "PUT", "/api/v1/settings", &settings.to_string()).await;
     assert_eq!(code, "HTTP/1.1 200 OK");
 
-    // One live link; links and a STRM file to deleted items; a link into someone else's
-    // mount and a real file, which are not ours.
+    // One live link; links and a STRM file to deleted items; a link to a torrent file that
+    // is gone; a link into someone else's mount and a real file, which are not ours.
     let db = Db::connect(&format!(
         "sqlite:{}",
         root.join("infinidysk.sqlite").display()
@@ -710,6 +714,11 @@ async fn removes_dead_links_and_has_the_arr_search_again() {
     link("live.mkv", &pointer(live[0].id));
     link("a.mkv", &pointer(ItemId::new()));
     link("b.mkv", &pointer(ItemId::new()));
+    let content = db.item_by_path("/content").await.unwrap().unwrap();
+    let hosted = Item::child(&content, "hosted.mkv", ItemKind::TorrentFile).unwrap();
+    db.insert(std::slice::from_ref(&hosted), &[]).await.unwrap();
+    db.delete_item(hosted.id).await.unwrap();
+    link("hosted.mkv", &pointer(hosted.id));
     link(
         "foreign.mkv",
         &format!("/elsewhere/{}", ItemId::new().ids_path()),
@@ -724,13 +733,17 @@ async fn removes_dead_links_and_has_the_arr_search_again() {
     fs::write(show.join("real.mkv"), "x").unwrap();
     let present = |name: &str| fs::symlink_metadata(show.join(name)).is_ok();
 
-    // Three of four links are dead: far more than a usual run, so it holds for review.
+    // Three of five links are dead: far more than a usual run, so it holds for review. The
+    // torrent file's link is named and nothing else.
     let report = run(addr, &format!("{DEAD}/run"), json!({ "dry_run": true })).await;
     assert_eq!(report["outcome"], "held", "{report}");
     assert_eq!(
         (report["checked"].as_u64(), report["unlinked"].as_u64()),
-        (Some(4), Some(3))
+        (Some(5), Some(3))
     );
+    let warning = report["warnings"][0].as_str().unwrap();
+    assert!(warning.starts_with("1 library link(s) lead to torrent files"));
+    assert!(warning.ends_with("/Show/hosted.mkv"), "{warning}");
     let (_, page) = admin(addr, "GET", &format!("{DEAD}/report"), "").await;
     let mut listed: Vec<(String, Value)> = page["files"]
         .as_array()
@@ -760,7 +773,7 @@ async fn removes_dead_links_and_has_the_arr_search_again() {
     for name in ["a.mkv", "b.mkv", "c.strm"] {
         assert!(!present(name), "{name} is still there");
     }
-    for name in ["live.mkv", "foreign.mkv", "real.mkv"] {
+    for name in ["live.mkv", "foreign.mkv", "real.mkv", "hosted.mkv"] {
         assert!(present(name), "{name} was removed");
     }
     // File 10's record moved to another path, so Sonarr keeps it.

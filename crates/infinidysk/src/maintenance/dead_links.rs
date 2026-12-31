@@ -124,8 +124,13 @@ impl Maintenance {
         let items: HashSet<ItemId> = self.parts.db.item_ids().await?.into_iter().collect();
         // A link to a torrent file that is gone is not a dead Usenet link: its media can
         // still come back the way it came. It is only named, before anything is chosen.
-        let retired: HashSet<ItemId> =
-            self.parts.db.retired_hosted_items().await?.into_iter().collect();
+        let retired: HashSet<ItemId> = self
+            .parts
+            .db
+            .retired_hosted_items()
+            .await?
+            .into_iter()
+            .collect();
         let (hosted, links): (Vec<library::Found>, Vec<library::Found>) = links
             .into_iter()
             .partition(|l| !items.contains(&l.item) && retired.contains(&l.item));

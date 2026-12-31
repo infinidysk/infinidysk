@@ -1732,6 +1732,72 @@ async fn handed_off_files_stay_unless_the_failed_commit_rolled_back() {
     }
 }
 
+/// A torrent job writes its outputs before its folder exists in the tree, so an import of
+/// the same name has to see the reservation.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_leaves_a_folder_a_torrent_reserved_alone() {
+    use infinidysk_db::torrents::{
+        NewTorrentJob, Reserved, TorrentOrigin, TorrentStep, TorrentSubmission, TorrentWork,
+    };
+    let c = post("c", "Clip.mkv", &mkv(4000, 1), 1000);
+    let xml = nzb(&[("Clip.mkv", &c, 4000, 1000)]);
+    let (_server, queue) = setup(c).await;
+    let db = queue.db().clone();
+    queue.add_categories(&["tv"]).await.unwrap();
+    let tv = db.item_by_path("/content/tv").await.unwrap().unwrap();
+    let submitted = db
+        .submit_torrent(&NewTorrentJob {
+            id: infinidysk_core::JobId::new(),
+            created_at: 1,
+            origin: TorrentOrigin::Manual,
+            client: None,
+            arr_instance: None,
+            info_hash: infinidysk_core::InfoHash([1; 20]),
+            account: uuid::Uuid::nil(),
+            downloads: false,
+            category: "tv",
+            name: "JOB",
+            selection: None,
+            total_bytes: 0,
+            source: b"",
+            change: None,
+        })
+        .await
+        .unwrap();
+    let TorrentSubmission::Created(torrent) = submitted else {
+        panic!("{submitted:?}")
+    };
+    let step = TorrentStep::to(TorrentWork::Verifying);
+    let stamp = db
+        .advance_torrent(&torrent.stamp(), &step, 2)
+        .await
+        .unwrap();
+    let folder =
+        infinidysk_db::Item::child(&tv, "JOB", infinidysk_core::ItemKind::Directory).unwrap();
+    let reserved = db
+        .reserve_torrent_folder(&stamp.unwrap(), &folder, b"", 3)
+        .await
+        .unwrap();
+    assert!(matches!(reserved, Reserved::Done(_)));
+
+    let job = Submission {
+        file_name: "job.nzb",
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    queue.enqueue(&job, &xml).await.unwrap();
+    assert!(queue.process_next().await);
+    let folders: Vec<String> = db
+        .children(tv.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|i| i.name)
+        .collect();
+    assert_eq!(folders, ["job (2)"]);
+}
+
 /// Panics on its first write.
 struct PanicsOnce(AtomicBool);
 

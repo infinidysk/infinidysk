@@ -431,6 +431,88 @@ mod tests {
         assert!(!deleted.hides(path, Instant::now()));
     }
 
+    /// A torrent job has no history row: its hide holds until its client removes it.
+    #[tokio::test]
+    async fn a_torrent_stays_hidden_until_its_client_removes_it() {
+        use infinidysk_core::{InfoHash, ItemId, ItemKind};
+        use infinidysk_db::Item;
+        use infinidysk_db::torrents::{
+            NewTorrentJob, Reserved, TorrentOrigin, TorrentOutput, TorrentStep, TorrentSubmission,
+            TorrentWork,
+        };
+
+        let file = std::env::temp_dir().join(format!("infinidysk-vfs-{}.sqlite", ItemId::new()));
+        let db = Db::connect(&format!("sqlite:{}", file.display()))
+            .await
+            .unwrap();
+        let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let tv = Item::child(&content, "tv", ItemKind::Directory).unwrap();
+        let folder = Item::child(&tv, "job", ItemKind::Directory).unwrap();
+        db.insert(std::slice::from_ref(&tv), &[]).await.unwrap();
+        let client = uuid::Uuid::now_v7();
+        let submitted = db
+            .submit_torrent(&NewTorrentJob {
+                id: JobId::new(),
+                created_at: 1,
+                origin: TorrentOrigin::Client,
+                client: Some(client),
+                arr_instance: None,
+                info_hash: InfoHash([1; 20]),
+                account: uuid::Uuid::nil(),
+                downloads: false,
+                category: "tv",
+                name: "job",
+                selection: None,
+                total_bytes: 0,
+                source: b"",
+                change: None,
+            })
+            .await
+            .unwrap();
+        let TorrentSubmission::Created(torrent) = submitted else {
+            panic!("{submitted:?}")
+        };
+        let step = TorrentStep {
+            manifest: Some(b"layout"),
+            ..TorrentStep::to(TorrentWork::Verifying)
+        };
+        let stamp = db
+            .advance_torrent(&torrent.stamp(), &step, 2)
+            .await
+            .unwrap();
+        let Reserved::Done(stamp) = db
+            .reserve_torrent_folder(&stamp.unwrap(), &folder, b"", 3)
+            .await
+            .unwrap()
+        else {
+            panic!("reserved")
+        };
+        let output = TorrentOutput {
+            items: std::slice::from_ref(&folder),
+            files: &[],
+            handoffs: &[],
+            storage: "/mnt/tv/job",
+        };
+        assert!(db.publish_torrent(&stamp, &output, 4).await.unwrap());
+
+        let path = "/content/tv/job/a.mkv";
+        let deleted = Arc::new(Deleted::default());
+        hide(&deleted, &db, path, Some(torrent.id));
+        assert!(held(&db, torrent.id, "/content/tv/job").await.unwrap());
+        assert!(db.finish_torrent(&stamp, 5).await.unwrap());
+        assert!(deleted.hides(path, Instant::now()));
+        let mut listings = db.subscribe_listings();
+        db.detach_torrents(client, &[torrent.id], 6).await.unwrap();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), listings.recv()).await {
+                Ok(Ok(ListingChange::Link(link))) if link == path => break,
+                Ok(Ok(_)) => {}
+                other => panic!("the hide was not lifted: {other:?}"),
+            }
+        }
+        assert!(!deleted.hides(path, Instant::now()));
+    }
+
     #[test]
     fn job_dirs_are_three_levels_deep() {
         assert_eq!(job_dir("/content/tv/job"), "/content/tv/job");
