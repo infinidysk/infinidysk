@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use infinidysk_core::{BlobId, ItemId, ItemKind, JobId, name::fold};
+use infinidysk_core::{BlobId, InfoHash, ItemId, ItemKind, JobId, name::fold};
 use uuid::Uuid;
 
 use super::{TorrentStamp, TorrentState, stamped};
@@ -32,9 +32,11 @@ pub struct PublishedFile {
     pub index: Option<u32>,
     /// Its full path in the torrent, `/`-separated.
     pub path: String,
+    /// The hash the account shows for the remote item, which can differ from the job's.
+    pub info_hash: InfoHash,
     pub remote_id: String,
     pub remote_file_id: String,
-    /// The validator its verification reads carried.
+    /// What its verification reads were proved by.
     pub proof: String,
 }
 
@@ -245,7 +247,7 @@ impl Db {
             stamped!(),
             " AND state = 5 AND download_dir IS NULL \
              AND reserved_parent = $6 AND reserved_name_folded = $7 \
-             RETURNING account_id, info_hash, manifest_id, name"
+             RETURNING account_id, manifest_id, name"
         );
         const FILE: &str = "INSERT INTO torrent_files (item_id, job_id, manifest_id, account_id, \
              info_hash, file_index, path, size, remote_id, remote_file_id, generation, presence, \
@@ -254,7 +256,7 @@ impl Db {
         let (folder, parent, sizes) = output.checked(stamp.id)?;
         let published = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            let job: Option<(Uuid, String, Option<Uuid>, String)> = sqlx::query_as(CLAIM)
+            let job: Option<(Uuid, Option<Uuid>, String)> = sqlx::query_as(CLAIM)
                 .bind(stamp.id.0)
                 .bind(stamp.state as i16)
                 .bind(stamp.generation)
@@ -264,7 +266,7 @@ impl Db {
                 .bind(fold(&folder.name))
                 .fetch_optional(&mut *tx)
                 .await?;
-            let Some((account, hash, manifest, name)) = job else {
+            let Some((account, manifest, name)) = job else {
                 tx.rollback().await?;
                 return Ok(false);
             };
@@ -290,7 +292,7 @@ impl Db {
                     .bind(stamp.id.0)
                     .bind(manifest)
                     .bind(account)
-                    .bind(&hash)
+                    .bind(file.info_hash.to_string())
                     .bind(file.index.and_then(|i| i32::try_from(i).ok()))
                     .bind(&file.path)
                     .bind(sizes[&file.item].cast_signed())

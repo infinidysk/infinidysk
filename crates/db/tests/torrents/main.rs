@@ -214,6 +214,7 @@ impl Publication {
                 item: item.id,
                 index: u32::try_from(n).ok(),
                 path: format!("Pack/{path}"),
+                info_hash: hash(0xee),
                 remote_id: "remote".to_owned(),
                 remote_file_id: n.to_string(),
                 proof: "etag".to_owned(),

@@ -1,7 +1,8 @@
 //! Reserving a folder, committing it and completing the job, with what each step shows.
 
 use super::{
-    Publication, category, completed, created, exists, fixtures, job, published, reserved, torrent,
+    Publication, category, completed, created, exists, fixtures, hash, job, published, reserved,
+    torrent,
 };
 use infinidysk_core::{ItemId, ItemKind, JobId};
 use infinidysk_db::torrents::{HandoffState, Presence, Reserved, TorrentState};
@@ -68,12 +69,13 @@ async fn a_publication_shows_its_folder_before_it_completes_and_refreshes_the_ar
         let mut both = db.torrent_files_of(&out.hosted()).await.expect("query");
         both.sort_by(|a, b| a.path.cmp(&b.path));
         assert_eq!(both, files);
-        let (hash, layout) = db
+        assert_eq!(file.info_hash, hash(0xee), "as the account files it");
+        let (stored, layout) = db
             .torrent_manifest(file.manifest)
             .await
             .expect("query")
             .expect("stored");
-        assert_eq!((hash, layout.as_slice()), (file.info_hash, &b"layout"[..]));
+        assert_eq!((stored, layout.as_slice()), (hash(1), &b"layout"[..]));
 
         // Committing the same stamp again writes nothing.
         assert!(
@@ -246,7 +248,7 @@ async fn a_cancelled_publication_keeps_its_reservation_until_it_is_cleaned() {
             .await
             .expect("clear")
             .expect("reserved");
-        assert!(db.unsettled_torrents().await.expect("query").is_empty());
+        assert_eq!(db.unsettled_torrents().await.expect("query"), []);
         db.prune_torrents(Some(i64::MAX), i64::MAX)
             .await
             .expect("prune");

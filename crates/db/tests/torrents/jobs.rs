@@ -68,11 +68,9 @@ async fn a_client_is_offered_a_torrent_once_until_it_removes_it() {
             TorrentSubmission::Existing(gone[0].clone())
         );
         assert_eq!(gone[0].finished_at, Some(300));
-        assert!(
-            db.detach_torrents(client, &ids, 301)
-                .await
-                .expect("detach")
-                .is_empty()
+        assert_eq!(
+            db.detach_torrents(client, &ids, 301).await.expect("detach"),
+            []
         );
         assert!(job(db, other.id).await.client_visible);
         assert_eq!(
@@ -527,7 +525,7 @@ async fn lists_page_search_and_forget() {
             .await
             .expect("detach");
         assert_eq!(changes.try_recv(), Ok(Change::Torrents));
-        assert!(db.client_torrents(client).await.expect("query").is_empty());
+        assert_eq!(db.client_torrents(client).await.expect("query"), []);
         db.prune_torrents(None, 1002).await.expect("prune");
         assert_eq!(db.torrent_job(ids[0]).await.expect("query"), None);
         assert!(db.torrent_job(ids[2]).await.expect("query").is_some());
