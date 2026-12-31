@@ -1790,6 +1790,7 @@ dependencies = [
  "futures-util",
  "httpdate",
  "infinidysk-core",
+ "infinidysk-testkit",
  "jiff 1.1.1",
  "reqwest",
  "serde",
@@ -1798,6 +1799,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "unicode-normalization",
  "uuid",
 ]

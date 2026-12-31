@@ -25,7 +25,9 @@ unicode-normalization.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+infinidysk-testkit.workspace = true
 tokio = { workspace = true, features = ["io-util", "rt-multi-thread", "test-util"] }
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
