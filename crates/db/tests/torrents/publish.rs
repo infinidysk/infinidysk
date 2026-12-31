@@ -4,8 +4,10 @@ use super::{
     Publication, category, completed, created, exists, fixtures, hash, job, published, reserved,
     torrent,
 };
-use infinidysk_core::{ItemId, ItemKind, JobId};
-use infinidysk_db::torrents::{AccountState, HandoffState, Presence, Reserved, TorrentState};
+use infinidysk_core::{ByteRange, ItemId, ItemKind, JobId};
+use infinidysk_db::torrents::{
+    AccountState, HandoffState, Presence, Reserved, TorrentState, VerifiedRead,
+};
 use infinidysk_db::{Error, Item, ListingChange};
 use uuid::Uuid;
 
@@ -546,6 +548,56 @@ async fn a_committed_job_ends_whatever_happened_before_it_was_removed() {
         let (stamp, _) = published(db, &new, "Pack 4", &["a.mkv"]).await;
         let removed = db.remove_torrents(&[stamp.id], 500).await.expect("remove");
         assert_eq!(removed[0].state, TorrentState::Failed);
+        f.close().await;
+    }
+}
+
+/// Only some files of a large pack are read before it is published. The others are listed,
+/// and nothing says that their bytes ever arrived.
+#[tokio::test]
+async fn a_file_that_was_not_read_is_published_as_such() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let tv = category(db, "tv").await;
+        let new = created(db, &torrent(None, Uuid::now_v7(), 1, 100)).await;
+        let mut out = Publication::new(&tv, "Pack", new.id, &["a.mkv", "b.mkv"]);
+        out.files[1].proof = None;
+        let stamp = reserved(db, &new, out.dir(), 110).await;
+        assert!(
+            db.publish_torrent(&stamp, &out.output(), 120)
+                .await
+                .expect("publish")
+        );
+        let files = db.torrent_job_files(new.id).await.expect("query");
+        let seen: Vec<_> = files
+            .iter()
+            .map(|f| {
+                (
+                    f.access.presence,
+                    f.access.read_ok_at,
+                    f.access.proof.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (Presence::Present, Some(120), Some("etag")),
+                (Presence::Present, None, None),
+            ]
+        );
+        // Its first read is noted, also right after the publication.
+        let read = VerifiedRead {
+            generation: stamp.generation,
+            range: ByteRange { start: 0, end: 10 },
+            proof: "etag",
+            started_at: 121,
+            at: 122,
+        };
+        let id = out.hosted()[1];
+        db.record_torrent_read(id, &read).await.expect("read");
+        let file = db.torrent_file(id).await.expect("query").expect("stored");
+        assert_eq!(file.access.read_ok_at, Some(122));
         f.close().await;
     }
 }

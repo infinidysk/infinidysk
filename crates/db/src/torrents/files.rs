@@ -90,7 +90,7 @@ pub struct Access {
     pub check_reason: Option<String>,
     /// When the next lookup is due. A confirmed loss and a file closed as unowned have none.
     pub next_check_at: Option<i64>,
-    /// When verified bytes were last read, to the hour.
+    /// When verified bytes were last read, to the hour; `None` when they never were.
     pub read_ok_at: Option<i64>,
     /// What that read was proved by.
     pub proof: Option<String>,

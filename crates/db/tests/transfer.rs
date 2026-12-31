@@ -232,7 +232,7 @@ async fn publish_torrent(db: &Db, stamp: &TorrentStamp, folder: Item) -> ItemId 
             info_hash: InfoHash([7; 20]),
             remote_id: "remote".to_owned(),
             remote_file_id: name.to_owned(),
-            proof: "etag".to_owned(),
+            proof: Some("etag".to_owned()),
         });
         items.push(item);
     }
