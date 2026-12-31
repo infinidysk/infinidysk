@@ -520,6 +520,26 @@ async fn trouble_with_the_account_is_not_a_fault_of_the_file() {
 }
 
 #[tokio::test]
+async fn a_broken_answer_about_a_link_is_not_a_fault_of_the_file() {
+    let library = Library::torbox(&[12 * MB]).await;
+    let vfs = library.vfs("/mnt");
+    library
+        .fake
+        .fault(Call::Link, When::Always, ApiFault::Malformed);
+    let mut file = open(&library, &vfs, 0).await.unwrap();
+    file.set_deadline(tokio::time::Instant::now() + Duration::from_millis(300));
+    let error = read(&mut file, &library, 0, 0..MB).await.unwrap_err();
+    assert!(
+        matches!(hosted(&error), Debrid::Unavailable(_)),
+        "{error:?}"
+    );
+    assert_eq!(saved(&library, &vfs, 0).await.fault, None);
+    library.fake.clear_faults();
+    let mut file = open(&library, &vfs, 0).await.unwrap();
+    read(&mut file, &library, 0, 0..MB).await.unwrap();
+}
+
+#[tokio::test]
 async fn a_file_that_the_service_dropped_is_looked_up_soon() {
     // One service no longer has the item, the other one not this file of it.
     let [item_gone, file_gone] = Library::both(&[12 * MB]).await;
