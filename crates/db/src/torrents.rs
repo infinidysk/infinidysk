@@ -3,7 +3,8 @@
 //! Submodules hold the queries: `jobs` from submission to pruning, `publish` the folder
 //! reservation and the two commits that publish a job, `files` the hosted items with what
 //! is known about access to them, `health` what its checks and the cleanup ask about those,
-//! and `accounts` the debrid logins.
+//! `accounts` the debrid logins, and `clients` what the apps that submit torrents need beside
+//! their jobs.
 //!
 //! A worker holds a [`TorrentStamp`] of the job it read. Every write it makes names that
 //! stamp and changes nothing once the job moved on, so a late reply cannot undo a pause, a
@@ -15,12 +16,14 @@ use uuid::Uuid;
 use crate::Error;
 
 mod accounts;
+mod clients;
 mod files;
 mod health;
 mod jobs;
 mod publish;
 
 pub use accounts::{AccountBinding, AccountFiles, AccountState, DebridAccount};
+pub use clients::RefusedTorrents;
 pub use files::{
     Access, AccessCheck, CheckResult, FailedRead, Fault, FaultKind, HOSTED_MISS_GAP_MS,
     HOSTED_RETRY_MS, HOSTED_UNAVAILABLE_MS, HandoffState, ListedMember, Presence, TorrentFile,

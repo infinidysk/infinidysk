@@ -27,6 +27,7 @@ mod pins;
 mod probe;
 mod provider_status;
 mod provider_test;
+pub mod qbit;
 mod quota;
 mod rclone_rc;
 mod release_notes;

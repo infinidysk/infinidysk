@@ -65,6 +65,7 @@ pub struct Admin {
     pub queue: Arc<Queue>,
     pub client: Arc<Client>,
     pub debrid: Arc<crate::debrid::Debrid>,
+    pub qbit: Arc<crate::qbit::Qbit>,
     pub(crate) checks: Arc<crate::debrid::checks::Checks>,
     pub torrents: Arc<infinidysk_queue::torrents::Torrents>,
     pub vfs: Arc<Vfs>,
@@ -117,7 +118,7 @@ pub struct Admin {
         (name = "notifications", description = "Outbound notification tests and delivery status"),
         (name = "queue", description = "Adding, inspecting, pausing and removing NZB import jobs"),
         (name = "settings", description = "Settings, providers, provider tests and quotas"),
-        (name = "torrents", description = "Torrent jobs: adding, inspecting, pausing, retrying and removing them"),
+        (name = "torrents", description = "Torrent jobs: adding, inspecting, pausing, retrying and removing them, and the apps that add some"),
         (name = "status", description = "Version, mount and cache state, logs, restart and support packs"),
         (name = "tracing", description = "Open reads and read traces for bug reports"),
         (name = "upgrade", description = "The one-time import from 1.x and the 1.x data it left behind"),
@@ -203,6 +204,7 @@ pub struct Admin {
         crate::debrid::api::get_debrid_accounts,
         crate::debrid::api::post_debrid_test,
         crate::debrid::api::post_debrid_reconnect,
+        crate::qbit::api::get_torrent_clients,
         torrents::get_torrents,
         torrents::post_torrents,
         torrents::get_torrent,
@@ -519,6 +521,10 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
         .route(
             "/api/v1/debrid/test",
             post(crate::debrid::api::post_debrid_test),
+        )
+        .route(
+            "/api/v1/torrents/clients",
+            get(crate::qbit::api::get_torrent_clients),
         )
         .route(
             "/api/v1/health/hosted",

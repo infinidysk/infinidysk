@@ -5563,3 +5563,317 @@ async fn new_damage_waits_for_the_repair_cooldown_or_a_free_slot() {
         }
     }
 }
+
+/// A Sonarr whose blocklist is answered with a torrent in its queue, and the database it is
+/// asked beside.
+#[derive(Clone)]
+struct TorrentArr {
+    /// Answers 503 while set.
+    down: Arc<AtomicBool>,
+    db: Db,
+    item: ItemId,
+    log: Log,
+    /// The download ids in its queue.
+    queue: Arc<Mutex<Vec<String>>>,
+    /// Whether the file was held each time the Arr was told to change something.
+    held: Arc<Mutex<Vec<bool>>>,
+}
+
+async fn torrent_arr(State(arr): State<TorrentArr>, req: Request) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    if arr.down.load(Ordering::Relaxed) {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if req.method() != "GET" {
+        let held = arr.db.is_held(arr.item).await.unwrap();
+        arr.held.lock().unwrap().push(held);
+    }
+    if req.uri().path() == "/api/v3/queue/details" {
+        let queue = arr.queue.lock().unwrap().clone();
+        return Json(json!(
+            queue
+                .iter()
+                .map(|id| json!({ "downloadId": id }))
+                .collect::<Vec<_>>()
+        ))
+        .into_response();
+    }
+    sonarr(State(arr.log), req).await.into_response()
+}
+
+struct TorrentRepair {
+    db: TestDb,
+    item: Item,
+    health: Health,
+    arr: TorrentArr,
+    _settings: watch::Sender<Settings>,
+    _server: LoopbackServer,
+}
+
+impl TorrentRepair {
+    /// A broken Usenet file whose Arr can get torrents.
+    async fn new() -> Self {
+        let (articles, len) = mkv("torrent");
+        let server = LoopbackServer::start(articles.clone()).await.unwrap();
+        let (db, item, job) = import(&server, &articles, len).await;
+        let path = "/tv/Show/S01E01.strm";
+        db.record_owner(uuid::Uuid::nil(), item.id, Some(7), path, Some(job))
+            .await
+            .unwrap();
+        let arr = TorrentArr {
+            down: Arc::default(),
+            db: db.clone(),
+            item: item.id,
+            log: Arc::default(),
+            queue: Arc::default(),
+            held: Arc::default(),
+        };
+        let instances = serve_arr(
+            axum::Router::new()
+                .fallback(torrent_arr)
+                .with_state(arr.clone()),
+        )
+        .await;
+        let (settings_tx, settings) = watch::channel(Settings::default());
+        let health = Health::new(db.clone(), client(&server), instances, settings)
+            .unwrap()
+            .with_arr_wait(Duration::ZERO)
+            .with_torrent_clients(|arr| arr == uuid::Uuid::nil());
+        Self {
+            db,
+            item,
+            health,
+            arr,
+            _settings: settings_tx,
+            _server: server,
+        }
+    }
+
+    /// A torrent the Arr sent us and has in its queue.
+    async fn torrent(&self, n: u8) -> infinidysk_db::torrents::TorrentJob {
+        use infinidysk_db::torrents::{NewTorrentJob, TorrentOrigin, TorrentSubmission};
+        let hash = infinidysk_core::InfoHash([n; 20]);
+        let new = NewTorrentJob {
+            id: JobId::new(),
+            created_at: infinidysk_db::now_ms(),
+            origin: TorrentOrigin::Client,
+            client: Some(uuid::Uuid::from_u128(1)),
+            arr_instance: Some(uuid::Uuid::nil()),
+            info_hash: hash,
+            account: uuid::Uuid::from_u128(7),
+            downloads: true,
+            category: "tv",
+            name: "pack",
+            selection: None,
+            total_bytes: 1,
+            source: b"source",
+            change: None,
+        };
+        let TorrentSubmission::Created(job) = self.db.submit_torrent(&new).await.unwrap() else {
+            panic!("a new torrent")
+        };
+        *self.arr.queue.lock().unwrap() = vec![hash.to_string().to_uppercase()];
+        job
+    }
+
+    async fn repair(&self) -> infinidysk_db::HealthStatus {
+        repair_once(&self.db, &self.health, self.item.id).await
+    }
+
+    /// The hourly look, `late` when the day is over.
+    async fn look(&self, late: bool) -> infinidysk_db::HealthStatus {
+        let (_, mut status) = self.db.health(self.item.id).await.unwrap().unwrap();
+        status.next_check = Some(0);
+        if late {
+            status.hidden_until = Some(infinidysk_db::now_ms() - 1);
+        }
+        self.db
+            .set_health(self.item.id, &status, Recheck::None)
+            .await
+            .unwrap();
+        assert!(self.health.step().await.unwrap());
+        self.db.health(self.item.id).await.unwrap().unwrap().1
+    }
+
+    /// What was asked of the Arr that changes something.
+    fn changes(&self) -> Vec<String> {
+        let log = self.arr.log.0.lock().unwrap();
+        log.iter()
+            .filter(|c| !c.starts_with("GET "))
+            .cloned()
+            .collect()
+    }
+
+    async fn message(&self) -> String {
+        let check = self
+            .db
+            .item_checks(self.item.id, 1)
+            .await
+            .unwrap()
+            .remove(0);
+        check.message.unwrap()
+    }
+}
+
+/// The file is held before the Arr hears of the repair, so the delete the Arr then reports
+/// cannot take it. While the torrent may still arrive nothing more is asked. After a day the
+/// file is shown again and stays held, and the same torrent cannot hide it once more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repair_waits_a_day_for_a_torrent_and_only_once() {
+    let rig = TorrentRepair::new().await;
+    let status = rig.repair().await;
+    assert_eq!(
+        (status.state, status.repair_attempts),
+        (HealthState::Hidden, 1)
+    );
+    let asked = rig.changes();
+    assert_eq!(asked.len(), 3, "blocklist, delete and search: {asked:?}");
+    assert_eq!(*rig.arr.held.lock().unwrap(), [true, true, true]);
+    let hold = rig.db.replacement_holds(None).await.unwrap().remove(0);
+    assert_eq!((hold.item, hold.media.as_slice()), (rig.item.id, &[5][..]));
+
+    // The Arr holds no other file yet, and has a torrent of ours queued.
+    rig.arr.log.1.store(false, Ordering::Relaxed);
+    let job = rig.torrent(1).await;
+    assert_eq!(rig.look(false).await.state, HealthState::Hidden);
+    let since = infinidysk_db::now_ms() - 60_000;
+    let attempt = rig
+        .db
+        .hiding_replacement(rig.item.id, uuid::Uuid::nil(), since)
+        .await
+        .unwrap();
+    let awaited = rig.db.awaited_torrent(attempt.unwrap()).await.unwrap();
+    assert_eq!(awaited, Some(job.id));
+    // A pause or a wait of the job is no failure.
+    rig.db
+        .pause_torrents(&[job.id], true, infinidysk_db::now_ms())
+        .await
+        .unwrap();
+    assert_eq!(rig.look(false).await.state, HealthState::Hidden);
+
+    let status = rig.look(true).await;
+    assert_eq!(status.state, HealthState::ActionNeeded);
+    assert_eq!((status.hidden_until, status.repair_attempts), (None, 1));
+    assert!(rig.db.is_held(rig.item.id).await.unwrap());
+    // Somebody asks again while the same torrent is still queued.
+    assert!(rig.health.request_repair(rig.item.id).await.unwrap());
+    assert!(rig.health.step().await.unwrap());
+    let (_, status) = rig.db.health(rig.item.id).await.unwrap().unwrap();
+    assert_eq!(
+        (status.state, status.repair_attempts),
+        (HealthState::ActionNeeded, 1)
+    );
+    assert!(rig.message().await.contains("can still arrive"));
+    assert_eq!(rig.changes(), asked, "nothing more was asked of the Arr");
+}
+
+/// A torrent that failed for good ends the wait at once, with its reason. A row the Arr still
+/// shows for it does not start another wait, and a download beside it does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_torrent_ends_the_wait_without_another_request() {
+    let rig = TorrentRepair::new().await;
+    rig.repair().await;
+    rig.arr.log.1.store(false, Ordering::Relaxed);
+    let job = rig.torrent(1).await;
+    assert_eq!(rig.look(false).await.state, HealthState::Hidden);
+    let asked = rig.changes();
+    let now = infinidysk_db::now_ms();
+    let reason = "The service lost it.";
+    assert!(
+        rig.db
+            .fail_torrent(&job.stamp(), reason, false, now)
+            .await
+            .unwrap()
+    );
+    // Something else is on its way as well.
+    let hash = rig.arr.queue.lock().unwrap()[0].clone();
+    *rig.arr.queue.lock().unwrap() = vec![hash.clone(), "another".to_owned()];
+    assert_eq!(rig.look(false).await.state, HealthState::Hidden);
+    *rig.arr.queue.lock().unwrap() = vec![hash];
+
+    let status = rig.look(false).await;
+    assert_eq!(
+        (status.state, status.repair_attempts),
+        (HealthState::ActionNeeded, 1)
+    );
+    assert!(
+        rig.message().await.contains(reason),
+        "{}",
+        rig.message().await
+    );
+    assert!(rig.health.request_repair(rig.item.id).await.unwrap());
+    assert!(rig.health.step().await.unwrap());
+    let (_, status) = rig.db.health(rig.item.id).await.unwrap().unwrap();
+    assert_eq!(status.state, HealthState::ActionNeeded);
+    assert_eq!(rig.changes(), asked, "nothing more was asked of the Arr");
+    assert!(rig.db.is_held(rig.item.id).await.unwrap());
+}
+
+/// Once the Arr has a replacement, the broken file stays until that is proved, at most a day
+/// out of sight. A file its Arr replaced by itself is not repaired at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_file_goes_only_when_nothing_holds_it() {
+    let rig = TorrentRepair::new().await;
+    // The delete made the Arr show file 8.
+    assert_eq!(rig.repair().await.state, HealthState::Hidden);
+    assert_eq!(rig.look(false).await.state, HealthState::Hidden);
+    // An Arr that does not answer keeps it out of sight no longer than the day either.
+    let (_, hidden) = rig.db.health(rig.item.id).await.unwrap().unwrap();
+    rig.arr.down.store(true, Ordering::Relaxed);
+    assert_eq!(rig.look(false).await.state, HealthState::Hidden);
+    assert_eq!(rig.look(true).await.state, HealthState::ActionNeeded);
+    rig.arr.down.store(false, Ordering::Relaxed);
+    let hidden = infinidysk_db::HealthStatus {
+        repair_request: rig
+            .db
+            .health(rig.item.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .repair_request,
+        ..hidden
+    };
+    rig.db
+        .set_health(rig.item.id, &hidden, Recheck::None)
+        .await
+        .unwrap();
+    assert_eq!(rig.look(true).await.state, HealthState::ActionNeeded);
+    let hold = rig.db.replacement_holds(None).await.unwrap().remove(0);
+    assert!(rig.db.release_hold(hold.id).await.unwrap());
+    let (_, mut status) = rig.db.health(rig.item.id).await.unwrap().unwrap();
+    status.state = HealthState::Hidden;
+    status.hidden_until = Some(i64::MAX);
+    rig.db
+        .set_health(rig.item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    status.next_check = Some(0);
+    rig.db
+        .set_health(rig.item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    assert!(rig.health.step().await.unwrap());
+    assert!(rig.db.item(rig.item.id).await.unwrap().is_none());
+
+    let rig = TorrentRepair::new().await;
+    let owners = rig.db.owners(uuid::Uuid::nil()).await.unwrap();
+    let why = infinidysk_db::Superseded {
+        kind: "episode",
+        media: &[5],
+        reason: "upgrade",
+        at: 1,
+    };
+    let held = rig
+        .db
+        .hold_owner(uuid::Uuid::nil(), &owners[0], None, &why)
+        .await
+        .unwrap();
+    assert!(held.is_some());
+    assert_eq!(rig.repair().await.state, HealthState::ActionNeeded);
+    assert_eq!(
+        rig.changes(),
+        [] as [&str; 0],
+        "what the Arr has is not this file"
+    );
+}

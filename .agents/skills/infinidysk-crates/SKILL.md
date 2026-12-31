@@ -18,7 +18,7 @@ Dependencies point downward only. Parsers do no I/O. No traits just for mocking.
 | L1 | `nntp` | provider pool, circuit breaker, download permits, lifecycle guards |
 | | `db` | sqlx, SQLite + PostgreSQL, per-backend migrations; one runtime SQL string per query (`$N` placeholders, portable SQL; PostgreSQL-only row locks such as `FOR UPDATE` run behind a backend check) |
 | | `debrid` | TorBox and Real-Debrid accounts, delivery links, checked range reads and their read-ahead; depends on `core` only |
-| | `arr` | Arr HTTP client: profiles, system status, SAB download-client discovery, repair calls |
+| | `arr` | Arr HTTP client: profiles, system status, SAB and qBittorrent download-client discovery, repair calls |
 | L2 | `stream` | multi-segment seekable stream, prefetch |
 | L3 | `vfs` | tree shared by WebDAV and FUSE: lookup, listing, `/.ids`, `/completed-symlinks`, read handles |
 | | `queue` | NZB → archive/multipart → PAR2 → items; torrent jobs through `debrid`, published beside them |

@@ -13,7 +13,9 @@ use uuid::Uuid;
 
 mod access;
 mod cleanup;
+mod clients;
 mod health;
+mod holds;
 mod jobs;
 mod publish;
 mod races;
