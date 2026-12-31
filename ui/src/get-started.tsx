@@ -66,14 +66,18 @@ export function GetStarted({ empty }: { empty: boolean }) {
     arr: names(arrs),
     mount: mount.mounted && <span className="font-mono break-all">{mount.dir}</span>,
   };
-  // An Arr that did not answer yet may have the client already.
-  const unchecked = names(arrs.filter((arr) => arr.error != null || arr.checked_at_ms == null));
+  // These may have the client already: an Arr that did not answer, and one that hides the client's key and cannot test it.
+  const unconfirmed = names(
+    arrs.filter((arr) => arr.error != null || arr.checked_at_ms == null || arr.clients.some((client) => client.binding === "unverified")),
+  );
   /** Below the reason of an open step: when infinidysk sees that it is done, or why it cannot tell. */
   const notes: Partial<Record<Step, ReactNode>> = {
     client:
       arrs.length === 0
         ? t("get_started.client.later")
-        : unchecked && <Trans i18nKey="get_started.client.unchecked" values={{ names: unchecked }} components={{ arrs: <Link to={links.arr} className={inlineLink} /> }} />,
+        : unconfirmed && (
+            <Trans i18nKey="get_started.client.unconfirmed" values={{ names: unconfirmed }} components={{ arrs: <Link to={links.arr} className={inlineLink} /> }} />
+          ),
   };
   const list = STEPS.filter((id) => id !== "mount" || mount.enabled);
   const next = list.find((id) => !done[id]);

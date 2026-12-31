@@ -40,23 +40,25 @@ test("a new install lists its first steps, ticks one that is done elsewhere, and
 });
 
 test("a download client of an Arr counts only when it is this installation", async ({ signedIn: page }) => {
-  let answer: Partial<Schemas["ArrInstanceStatus"]> = { error: "connection refused" };
+  let answer: Partial<Schemas["ArrInstanceStatus"]> = {};
   const client = (binding: Schemas["ArrBinding"]) => ({ checked_at_ms: Date.now(), clients: [{ name: "SABnzbd", binding, categories: [] }] });
   await page.route("**/api/v1/arr/status", (route) => {
     const arr = { id: "00000000-0000-4000-8000-000000000001", name: "Example Arr", clients: [], queue_issues: [], warnings: [], ...answer };
     return route.fulfill({ json: { categories: [], instances: [arr] } satisfies Schemas["ArrStatus"] });
   });
   const action = list(page).getByRole("link", { name: msg("get_started.client.action") });
-  const unchecked = list(page).getByText(msgText("get_started.client.unchecked", { names: "Example Arr" }));
-  // The Arr is there, but it does not say which clients it has.
-  await page.goto(MAIN.overview.path);
-  await expect(list(page).getByText(msg("get_started.done", { done: 1, total: 4 }))).toBeVisible();
-  await expect(unchecked).toBeVisible();
+  const unconfirmed = list(page).getByText(msgText("get_started.client.unconfirmed", { names: "Example Arr" }));
+  // The Arr is there, but it does not answer, or it hides the key of its client.
+  for (answer of [{ error: "connection refused" }, client("unverified")]) {
+    await page.goto(MAIN.overview.path);
+    await expect(list(page).getByText(msg("get_started.done", { done: 1, total: 4 }))).toBeVisible();
+    await expect(unconfirmed).toBeVisible();
+  }
   // It has a client, but of another installation.
   answer = client("other");
   await page.reload();
   await expect(action).toBeVisible();
-  await expect(unchecked).toHaveCount(0);
+  await expect(unconfirmed).toHaveCount(0);
   answer = client("verified");
   await page.reload();
   await expect(list(page).getByText(msg("get_started.done", { done: 2, total: 4 }))).toBeVisible();
