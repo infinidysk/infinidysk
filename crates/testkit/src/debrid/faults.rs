@@ -26,7 +26,9 @@ pub enum Call {
     Select,
     /// `TorBox` `requestdl`, Real-Debrid `unrestrict/link`.
     Link,
-    /// `TorBox` `controltorrent` (delete, resume, …), Real-Debrid `/torrents/delete/{id}`.
+    /// Real-Debrid `unrestrict/check`.
+    Check,
+    /// `TorBox` `controltorrent`, Real-Debrid `/torrents/delete/{id}`.
     Control,
     /// `TorBox` `getqueued`.
     Queued,
@@ -86,8 +88,8 @@ impl ApiFault {
 }
 
 /// What the file host does wrong. Positions count from the first byte of the response
-/// body, not of the file. A fault of the body waits for a response that carries the file,
-/// so a redirect, an error or a HEAD does not use it up.
+/// body, not of the file. A fault waits for a response in which it can happen: one of the
+/// body is not used up by a redirect, an error, a HEAD or a body that ends before it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostFault {
@@ -125,17 +127,14 @@ pub enum HostFault {
 }
 
 impl HostFault {
-    /// Whether this needs a response that carries the file.
-    pub(super) const fn is_of_body(&self) -> bool {
-        !matches!(
-            self,
-            Self::Status { .. }
-                | Self::Expired
-                | Self::Page
-                | Self::Redirect(_)
-                | Self::Hang
-                | Self::Drop
-        )
+    /// Where in the body it happens, for a fault that waits for a position.
+    pub(super) const fn position(&self) -> Option<u64> {
+        match self {
+            Self::Truncate(after) | Self::ExpireAfter(after) | Self::Stall { after, .. } => {
+                Some(*after)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -173,12 +172,21 @@ impl Target {
         self
     }
 
-    /// Whether this covers a request to `host` for `file` that starts at `start`.
-    pub(super) fn covers(&self, host: &str, file: Option<&(String, u32)>, start: u64) -> bool {
+    /// Whether this covers a request to `host` for `file` that starts at `start`,
+    /// which is `None` when the file has no such byte.
+    pub(super) fn covers(
+        &self,
+        host: &str,
+        file: Option<&(String, u32)>,
+        start: Option<u64>,
+    ) -> bool {
         let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
         self.host.as_ref().is_none_or(|wanted| name == wanted)
             && self.file.as_ref().is_none_or(|wanted| file == Some(wanted))
-            && self.starts.as_ref().is_none_or(|s| s.contains(&start))
+            && self
+                .starts
+                .as_ref()
+                .is_none_or(|s| start.is_some_and(|start| s.contains(&start)))
     }
 }
 
