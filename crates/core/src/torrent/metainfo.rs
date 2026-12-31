@@ -1,6 +1,5 @@
 //! Torrent files.
 
-use std::collections::HashMap;
 use std::fmt;
 
 use sha1::{Digest as _, Sha1};
@@ -12,8 +11,6 @@ use super::{Error, InfoHash, MAX_PATH_BYTES, MAX_PATH_DEPTH, MAX_TORRENT_BYTES};
 use super::{Magnet, Manifest, ManifestFile};
 
 const PIECE_HASH_LEN: usize = 20;
-/// Length of a v2 hash.
-const V2_HASH_LEN: usize = 32;
 
 /// A torrent file with a v1 info hash, reduced to what we keep and forward.
 #[derive(Clone, PartialEq, Eq)]
@@ -25,10 +22,9 @@ pub struct Metainfo {
     pub files: Vec<ManifestFile>,
     /// See [`Magnet::lost_trackers`].
     pub lost_trackers: bool,
-    /// The encoded `info` dictionary exactly as received. Its SHA-1 is `hash`.
-    info: Vec<u8>,
-    /// The encoded `piece layers` of a hybrid torrent, if they fit its file tree.
-    piece_layers: Option<Vec<u8>>,
+    /// The encoded `info` dictionary exactly as received. Its SHA-1 is `hash`. Not kept for
+    /// a torrent with v2 fields, whose file is never forwarded.
+    info: Option<Vec<u8>>,
     trackers: Vec<String>,
 }
 
@@ -53,13 +49,8 @@ impl Metainfo {
     /// Reads a torrent file whose size is already bounded. A sanitized file can be a little
     /// longer than the one it was made from.
     pub(super) fn read(input: &[u8]) -> Result<Self, Error> {
-        let [info, private, announce, tiers, layers] = Raw::parse(input)?.fields([
-            "info",
-            "private",
-            "announce",
-            "announce-list",
-            "piece layers",
-        ])?;
+        let [info, private, announce, tiers] =
+            Raw::parse(input)?.fields(["info", "private", "announce", "announce-list"])?;
         let info = info.ok_or(Error::Malformed("it has no info dictionary"))?;
         let encoded = info.encoded();
         let hash = InfoHash(Sha1::digest(encoded).into());
@@ -79,10 +70,7 @@ impl Metainfo {
             name: clean_name(&name, hash),
             files,
             lost_trackers,
-            info: encoded.to_vec(),
-            piece_layers: layers
-                .filter(|&layers| info.fits(layers).unwrap_or_default())
-                .map(|layers| layers.encoded().to_vec()),
+            info: (!info.v2).then(|| encoded.to_vec()),
             trackers,
         })
     }
@@ -106,9 +94,14 @@ impl Metainfo {
     }
 
     /// A torrent file that is safe to forward: the untouched `info` bytes and the public
-    /// trackers. A hybrid torrent keeps its `piece layers`, as clients refuse it without
-    /// them. Comments, web seeds, creation data and every unknown field are gone.
-    pub fn sanitized(&self) -> Vec<u8> {
+    /// trackers. Comments, web seeds, creation data and every unknown field are gone, so the
+    /// info hash fixes everything in the file except the trackers.
+    ///
+    /// `None` for a torrent with v2 fields, which is forwarded as its magnet link only.
+    /// Clients refuse a hybrid file without its `piece layers`. Those are beside `info`, and
+    /// we forward no bytes from there that nothing here has checked.
+    pub fn sanitized(&self) -> Option<Vec<u8>> {
+        let info = self.info.as_ref()?;
         let mut out = b"d".to_vec();
         if let Some(first) = self.trackers.first() {
             out.extend(b"8:announce");
@@ -122,13 +115,9 @@ impl Metainfo {
             out.push(b'e');
         }
         out.extend(b"4:info");
-        out.extend(&self.info);
-        if let Some(layers) = &self.piece_layers {
-            out.extend(b"12:piece layers");
-            out.extend(layers);
-        }
+        out.extend(info);
         out.push(b'e');
-        out
+        Some(out)
     }
 }
 
@@ -148,7 +137,6 @@ struct Info<'a> {
     attr: Option<Raw<'a>>,
     pieces: Option<Raw<'a>>,
     piece_length: Option<Raw<'a>>,
-    tree: Option<Raw<'a>>,
     v2: bool,
 }
 
@@ -186,7 +174,6 @@ impl<'a> Info<'a> {
             attr,
             pieces,
             piece_length,
-            tree,
             v2: version.is_some() || tree.is_some(),
         })
     }
@@ -240,49 +227,15 @@ impl<'a> Info<'a> {
 
         // The hashes cover every byte, so their count proves that the sizes are complete.
         let piece_length = self
-            .piece_length()
+            .piece_length
+            .and_then(size)
+            .filter(|&length| length > 0)
             .ok_or(Error::Malformed("it has no piece size"))?;
         let (hashes, rest) = pieces.as_chunks::<PIECE_HASH_LEN>();
         if !rest.is_empty() || layout.size.div_ceil(piece_length) != hashes.len() as u64 {
             return Err(Error::Malformed("its file sizes do not match its pieces"));
         }
         Ok((name, layout.files))
-    }
-
-    fn piece_length(&self) -> Option<u64> {
-        self.piece_length.and_then(size).filter(|&n| n > 0)
-    }
-
-    /// Whether `layers` holds only what the v2 file tree calls for: under the root hash of
-    /// a file larger than a piece, one hash for each of its pieces. The hashes themselves
-    /// are not checked.
-    fn fits(&self, layers: Raw) -> Option<bool> {
-        let piece_length = self.piece_length()?;
-        let mut pieces = HashMap::new();
-        let mut folders = vec![self.tree?];
-        while let Some(folder) = folders.pop() {
-            for (name, below) in folder.entries()? {
-                // A file is a folder whose only entry has no name.
-                if !name.is_empty() {
-                    folders.push(below);
-                    continue;
-                }
-                let [length, root] = below.fields(["length", "pieces root"]).ok()?;
-                let length = length.and_then(size)?;
-                if length > piece_length {
-                    pieces.insert(root?.bytes()?, length.div_ceil(piece_length));
-                }
-            }
-        }
-        Some(layers.entries()?.all(|(root, hashes)| {
-            let (hashes, rest) = hashes
-                .bytes()
-                .unwrap_or_default()
-                .as_chunks::<V2_HASH_LEN>();
-            root.len() == V2_HASH_LEN
-                && rest.is_empty()
-                && pieces.remove(root) == Some(hashes.len() as u64)
-        }))
     }
 }
 
@@ -346,6 +299,7 @@ fn any_text(value: Raw) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Source;
     use super::super::testing::*;
     use super::*;
 
@@ -406,74 +360,23 @@ mod tests {
         assert_eq!((manifest.hash, manifest.files), (parsed.hash, parsed.files));
     }
 
-    /// The v2 fields for one file under `big` and one that fits in a piece.
-    fn v2(length: i64) -> [(&'static str, Vec<u8>); 2] {
-        let file = |length, root: u8| {
-            let file = dict([("length", int(length)), ("pieces root", text([root; 32]))]);
-            dict([("", file)])
-        };
-        let tree = dict([
-            ("sub", dict([("big", file(length, 1))])),
-            ("small", file(5, 2)),
-        ]);
-        [("meta version", int(2)), ("file tree", tree)]
-    }
-
     #[test]
-    fn hybrids_use_the_v1_hash_and_v2_only_is_refused() {
-        let mut hybrid = info(5);
-        hybrid.push(("length", int(5)));
-        hybrid.extend(v2(5));
-        let encoded = dict(hybrid.clone());
-        let parsed = Metainfo::parse(&torrent(hybrid)).unwrap();
-        assert_eq!(parsed.hash.0, <[u8; 20]>::from(Sha1::digest(&encoded)));
+    fn hybrids_are_forwarded_as_links_and_v2_only_is_refused() {
+        let v2 = [("meta version", int(2)), ("file tree", dict([]))];
+        for v2 in [&v2[..1], &v2[1..], &v2] {
+            let hybrid = [&info(5)[..], &[("length", int(5))], v2].concat();
+            let hash = InfoHash(Sha1::digest(dict(hybrid.clone())).into());
+            let parsed = Metainfo::parse(&torrent(hybrid)).unwrap();
+            assert_eq!(parsed.hash, hash);
+            assert_eq!(paths(&parsed), [(0, 0, 5, "pack".into())]);
+            assert_eq!(parsed.manifest().files, parsed.files);
+            let source = Source::from(&parsed);
+            assert_eq!(source.magnet(), &parsed.magnet());
+            assert_eq!(source.torrent(), None);
 
-        let mut only = vec![("name", text("pack")), ("piece length", int(16_384))];
-        only.extend(v2(5));
-        assert_eq!(refusal(&torrent(only)), Error::V2Only);
-    }
-
-    #[test]
-    fn only_piece_layers_that_fit_the_file_tree_are_kept() {
-        let layers = |entries: &[(&[u8], usize)]| {
-            let entries = entries
-                .iter()
-                .flat_map(|&(root, len)| [text(root), text(vec![9; len])]);
-            [b"d", &*entries.flatten().collect::<Vec<_>>(), b"e"].concat()
-        };
-        // 40,000 bytes are three pieces of 16 KiB.
-        let kept = |hybrid: bool, layers: &[u8]| {
-            let mut fields = info(40_000);
-            fields.push(("length", int(40_000)));
-            if hybrid {
-                fields.extend(v2(40_000));
-            }
-            let info = dict(fields);
-            let input = dict([("info", info.clone()), ("piece layers", layers.to_vec())]);
-            let parsed = Metainfo::parse(&input).unwrap();
-            let clean = parsed.sanitized();
-            assert_eq!(Metainfo::parse(&clean).unwrap(), parsed);
-            assert!(clean == input || clean == dict([("info", info)]));
-            clean == input
-        };
-        assert!(kept(true, &layers(&[(&[1; 32], 96)])));
-        assert!(kept(true, b"de"));
-        for (hybrid, bad) in [
-            (false, layers(&[(&[1; 32], 96)])),
-            (false, b"de".to_vec()),
-            (true, layers(&[(&[1; 32], 64)])),
-            (true, layers(&[(&[1; 32], 97)])),
-            (true, layers(&[(&[1; 32], 0)])),
-            (true, layers(&[(&[1; 31], 96)])),
-            (true, layers(&[(&[3; 32], 96)])),
-            // A file of one piece has no layer, and no root comes twice.
-            (true, layers(&[(&[2; 32], 32)])),
-            (true, layers(&[(&[1; 32], 96), (&[1; 32], 96)])),
-            (true, layers(&[(&[1; 32], 96), (b"passkey", 32)])),
-            (true, dict([("a", int(1))])),
-            (true, b"le".to_vec()),
-        ] {
-            assert!(!kept(hybrid, &bad), "{}", bad.escape_ascii());
+            let only = [("name", text("pack")), ("piece length", int(16_384))];
+            let only = [&only[..], v2].concat();
+            assert_eq!(refusal(&torrent(only)), Error::V2Only);
         }
     }
 
@@ -700,7 +603,7 @@ mod tests {
             (SECRET, int(1)),
         ]);
         let parsed = Metainfo::parse(&input).unwrap();
-        let clean = parsed.sanitized();
+        let clean = parsed.sanitized().unwrap();
         let expected = [
             b"d8:announce26:https://a.example/announce13:announce-list".as_slice(),
             b"ll26:https://a.example/announceel29:udp://b.example:6969/announceee4:info",
@@ -722,7 +625,7 @@ mod tests {
             let parsed = Metainfo::parse(&input).unwrap();
             assert_eq!(parsed.lost_trackers, lost, "{announce}");
             assert_eq!(parsed.magnet().lost_trackers, lost, "{announce}");
-            assert_eq!(parsed.sanitized(), bare);
+            assert_eq!(parsed.sanitized().as_ref(), Some(&bare));
         }
     }
 }

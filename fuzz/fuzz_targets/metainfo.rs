@@ -54,10 +54,11 @@ fn check_metainfo(metainfo: &Metainfo) {
     }
 
     let clean = metainfo.sanitized();
-    let mut again = Metainfo::parse(&clean).expect("our own torrent file");
-    again.lost_trackers = metainfo.lost_trackers;
-    assert!(again == *metainfo, "sanitizing changed the torrent");
-    assert_eq!(again.sanitized(), clean);
+    if let Some(clean) = &clean {
+        let mut again = Metainfo::parse(clean).expect("our own torrent file");
+        again.lost_trackers = metainfo.lost_trackers;
+        assert!(again == *metainfo, "sanitizing changed the torrent");
+    }
 
     let manifest = metainfo.manifest();
     let stored = manifest.encode().expect("a parsed layout is valid");
@@ -66,7 +67,7 @@ fn check_metainfo(metainfo: &Metainfo) {
     let source = Source::from(metainfo);
     let stored = source.encode().expect("a source");
     assert!(Source::decode(&stored).expect("our own source") == source);
-    assert_eq!(source.torrent(), Some(&*clean));
+    assert_eq!(source.torrent(), clean.as_deref());
     assert_eq!(source.magnet().hash, metainfo.hash);
     check_magnet(source.magnet());
 }
