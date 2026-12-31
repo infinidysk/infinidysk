@@ -45,19 +45,21 @@ pub(super) async fn post_arr_test(
     State(admin): State<Arc<Admin>>,
     Json(mut instance): Json<config::ArrInstance>,
 ) -> Result<Json<ArrTest>, Fail> {
-    if instance.api_key.0 == config::MASK {
-        let saved = admin
-            .config
-            .read()
-            .await
-            .settings()
-            .arr_instances
-            .iter()
-            .find(|a| a.id == instance.id)
-            .map(|a| a.api_key.clone())
-            .ok_or_else(|| Fail::Bad("no saved API key for this instance".to_owned()))?;
-        instance.api_key.restore(&saved);
+    let store = admin.config.read().await;
+    if let Some(saved) = store
+        .settings()
+        .arr_instances
+        .iter()
+        .find(|a| a.id == instance.id)
+    {
+        instance
+            .check_edit(saved)
+            .map_err(|error| Fail::Bad(error.to_string()))?;
+        instance.api_key.restore(&saved.api_key);
+    } else if instance.api_key.0 == config::MASK {
+        return Err(Fail::Bad("no saved API key for this instance".to_owned()));
     }
+    drop(store);
     if instance.name.trim().is_empty() {
         instance.name = format!("{:?}", instance.profile);
     }
@@ -68,7 +70,7 @@ pub(super) async fn post_arr_test(
     Ok(Json(
         match infinidysk_arr::version(admin.arr.http(), &arr).await {
             Ok(version) => ArrTest {
-                version: Some(version),
+                version: (arr.profile != infinidysk_arr::Profile::HolyArrs).then_some(version),
                 error: None,
             },
             Err(error) => {

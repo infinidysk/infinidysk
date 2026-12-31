@@ -90,6 +90,8 @@ pub struct Snapshot {
     pub step: Step,
     /// Time left, once there is enough to go on.
     pub eta: Option<Duration>,
+    /// Provider requests answered so far. While it and `step` stay the same, the import stands still.
+    pub answered: u64,
 }
 
 /// At most one slot acquisition is pending per import.
@@ -160,8 +162,8 @@ impl Progress {
     pub fn snapshot(&self) -> Snapshot {
         let step = Step::ALL[usize::from(self.step.load(Ordering::Relaxed))];
         let expected = self.expected.load(Ordering::Relaxed).max(1);
-        let answered = self.answered().min(expected);
-        let now = u8::try_from(answered * 100 / expected).map_or(99, |p| p.min(99));
+        let answered = self.answered();
+        let now = u8::try_from(answered.min(expected) * 100 / expected).map_or(99, |p| p.min(99));
         let percent = self.shown.fetch_max(now, Ordering::Relaxed).max(now);
         let elapsed = self.started.elapsed();
         let eta = (percent >= ETA_MIN_PERCENT && elapsed >= ETA_MIN_ELAPSED).then(|| {
@@ -169,6 +171,11 @@ impl Progress {
                 .mul_f64(f64::from(100 - percent) / f64::from(percent))
                 .min(ETA_MAX)
         });
-        Snapshot { percent, step, eta }
+        Snapshot {
+            percent,
+            step,
+            eta,
+            answered,
+        }
     }
 }

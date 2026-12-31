@@ -102,7 +102,11 @@ pub(super) const fn kind(arr: &Arr) -> Option<&'static str> {
         Profile::Radarr => Some("movie"),
         Profile::Sonarr => Some("episode"),
         // Series before version 3 and movies from then on.
-        Profile::Whisparr | Profile::Lidarr | Profile::Chaptarr | Profile::Sportarr => None,
+        Profile::Whisparr
+        | Profile::Lidarr
+        | Profile::Chaptarr
+        | Profile::Sportarr
+        | Profile::HolyArrs => None,
     }
 }
 

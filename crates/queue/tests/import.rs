@@ -3591,7 +3591,7 @@ async fn a_job_whose_hung_requests_hold_every_slot_is_requeued() {
     // One download slot: the job's first hung request holds all of them.
     let db_dir = temp_db_dir();
     let path = db_path(&db_dir);
-    let (queue, _) = queue_budgeted(&[&server], &path, 4, 1).await;
+    let (queue, client) = queue_budgeted(&[&server], &path, 4, 1).await;
     let queue = queue.with_stall_timeout(Duration::from_millis(300));
     let job = Submission {
         file_name: "job.nzb",
@@ -3605,7 +3605,20 @@ async fn a_job_whose_hung_requests_hold_every_slot_is_requeued() {
         .unwrap();
 
     let started = std::time::Instant::now();
-    assert!(queue.process_next().await);
+    let looked = async {
+        // Its first request holds the only slot and gets no answer.
+        while client.free_permits() != Some(0) {
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "no request started"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        queue.waiting_for_slot()
+    };
+    let (worked, waiting) = tokio::join!(queue.process_next(), looked);
+    assert!(worked);
+    assert_eq!(waiting, [], "a job that hangs does not wait for its turn");
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "caught before the hung reply came: {:?}",
@@ -3641,7 +3654,24 @@ async fn a_retry_behind_its_previous_attempts_hung_request_is_requeued() {
 
     let started = std::time::Instant::now();
     assert!(queue.process_next().await);
-    assert!(queue.process_next().await);
+    let retry = queue.process_next();
+    tokio::pin!(retry);
+    let mut looks = 0;
+    let worked = loop {
+        tokio::select! {
+            worked = &mut retry => break worked,
+            () = tokio::time::sleep(Duration::from_millis(5)) => {
+                looks += usize::from(!queue.progress().is_empty());
+                assert_eq!(
+                    queue.waiting_for_slot(),
+                    [],
+                    "a job behind its own hung request does not wait for its turn"
+                );
+            }
+        }
+    };
+    assert!(worked);
+    assert!(looks > 5, "looked at the retry while it had no slot");
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "the retry was caught while the hung request still held the slot: {:?}",
@@ -3794,11 +3824,22 @@ async fn a_job_waiting_behind_playback_for_every_slot_is_not_stuck() {
     }
 
     let started = std::time::Instant::now();
-    assert!(queue.process_next().await);
+    let says_it_waits = async {
+        while queue.waiting_for_slot() != [id] {
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "a job behind playback says that it waits"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let (worked, ()) = tokio::join!(queue.process_next(), says_it_waits);
+    assert!(worked);
     assert!(
         started.elapsed() >= Duration::from_secs(1),
         "the job waited for the slot"
     );
+    assert_eq!(queue.waiting_for_slot(), [], "the job ended");
     let done = queue.db().history_entry(id).await.unwrap();
     let done = done.expect("finished, not requeued");
     assert_eq!(done.status, JobStatus::Completed, "{:?}", done.fail_message);

@@ -8,6 +8,7 @@ import { api, body, HttpError, type Schemas } from "./api/client";
 import { ago, bytes, stamp } from "./format";
 import type { MessageKey } from "./i18n";
 import { useLive } from "./live-sample";
+import { JobProgress } from "./progress";
 import { waitForRestart } from "./settings";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -327,24 +328,7 @@ function Progress({ job }: { job: Job }) {
     : job.total_bytes
       ? t("update.progress.downloading_of", { done: bytes(job.done_bytes), total: bytes(job.total_bytes) })
       : t("update.progress.downloading", { done: bytes(job.done_bytes) });
-  return (
-    <div className="space-y-1.5">
-      <p className="tabular-nums">{label}</p>
-      <div
-        className="bg-muted h-1.5 overflow-hidden rounded-full"
-        role="progressbar"
-        aria-label={t(steps[job.step], { version: release(job.version) })}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={percent}
-      >
-        <div
-          className={percent === undefined ? "bg-primary/40 h-full w-1/3 motion-safe:animate-pulse" : "bg-primary h-full transition-[width]"}
-          style={percent === undefined ? undefined : { width: `${percent}%` }}
-        />
-      </div>
-    </div>
-  );
+  return <JobProgress className="text-sm" label={t(steps[job.step], { version: release(job.version) })} step={label} percent={percent} />;
 }
 
 function InstallDialog({

@@ -7,8 +7,9 @@ import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
 import { useOutdated } from "../connection";
 import { useActiveTorrents, useTorrentTab } from "../debrid-accounts";
-import { ago, bytes, duration, num, pct, stamp } from "../format";
+import { ago, bytes, duration, num, stamp } from "../format";
 import { useLive } from "../live-sample";
+import { JobProgress } from "../progress";
 import { useSettings } from "../settings";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -18,10 +19,8 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Empty, Failure, IconButton, InfoTip, Loading, NotRefreshed, PAGE, PageHeader, Pager, Panel, ReadFailure, ReleaseName, RowActions, Status } from "../ui";
 
-const RING = 2 * Math.PI * 6;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SEEN = "infinidysk.queue.seen-through";
 /** Fired on `window` after this tab changes the seen marker, so a mounted Queue reads it again. */
@@ -101,6 +100,8 @@ export function QueueTabs() {
   );
 }
 
+const RING = 2 * Math.PI * 6;
+
 /** How far something got, as a ring beside its percentage. */
 export function Ring({ percent, label }: { percent: number; label: string }) {
   return (
@@ -129,42 +130,29 @@ export function Ring({ percent, label }: { percent: number; label: string }) {
   );
 }
 
-function Importing({ id }: { id: string }) {
+/** What a running import is doing, how far it is and how long it still takes. */
+function ImportProgress({ job }: { job: Schemas["QueueJob"] }) {
   const { t } = useTranslation();
+  // An estimate from before the connection was lost runs out while nobody knows what the import does.
   const outdated = useOutdated();
   // Kept fresh by the `live` server-sent event every 2 s.
   const live = useLive();
-  const progress = live.data?.imports.find((i) => i.id === id);
-  if (!progress) {
-    return (
-      <span className="text-primary inline-flex items-center gap-2">
-        <Loader2 className="size-3.5 animate-spin" />
-        {t("queue.status.importing")}
-      </span>
-    );
-  }
-  const eta = outdated || progress.eta_ms == null ? null : duration(Math.max(1, Math.round(progress.eta_ms / 1000)));
+  const progress = live.data?.imports.find((i) => i.id === job.id);
+  if (!progress) return null;
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <span className="text-primary inline-flex items-center gap-2 tabular-nums">
-          <Ring percent={progress.percent} label={t("queue.importing.progress")} />
-          {pct(progress.percent)}
-          {eta && <span className="text-muted-foreground hidden sm:inline">· {t("queue.importing.time_left", { time: eta })}</span>}
-        </span>
-      </TooltipTrigger>
-      <TooltipContent className="max-w-xs text-pretty">
-        {eta ? (
-          <span lang="en">{progress.step}</span>
-        ) : (
-          <Trans
-            i18nKey="queue.importing.estimating"
-            values={{ step: progress.step }}
-            components={{ step: <span lang="en" /> }}
-          />
-        )}
-      </TooltipContent>
-    </Tooltip>
+    <JobProgress
+      className="mt-1.5 max-w-xl pb-0.5"
+      label={t("queue.importing.bar", { name: job.name })}
+      step={<span lang="en">{progress.step}</span>}
+      percent={progress.percent}
+      aside={
+        !outdated && progress.eta_ms != null
+          ? t("progress.time_left", { time: duration(Math.max(1, Math.round(progress.eta_ms / 1000))) })
+          : undefined
+      }
+      idleMs={outdated ? 0 : progress.idle_ms}
+      waiting={progress.waiting}
+    />
   );
 }
 
@@ -172,7 +160,11 @@ function JobStatus({ job }: { job: Schemas["QueueJob"] }) {
   const { t } = useTranslation();
   switch (job.status) {
     case "importing":
-      return <Importing id={job.id} />;
+      return (
+        <Status tone="primary" compact>
+          {t("queue.status.importing")}
+        </Status>
+      );
     case "waiting":
       return (
         <span title={job.retry_at ? t("queue.status.retrying", { time: stamp(job.retry_at) }) : undefined}>
@@ -262,7 +254,7 @@ function Meta({ bytes: size, at, finished }: { bytes: number; at: number; finish
  * The release name, with an optional reason under it, such as why an import failed.
  * Below `sm` the status, size and time columns are hidden: the name takes the row's width and wraps to two lines,
  * `status` and `meta` show on one line under it, and the reason keeps two lines (the status opens the full text),
- * so jobs that share a long prefix stay distinguishable on a phone.
+ * so jobs that share a long prefix stay distinguishable on a phone. `children` is the progress of a running job.
  */
 export function Name({
   name,
@@ -272,6 +264,7 @@ export function Name({
   meta,
   detail,
   onReason,
+  children,
 }: {
   name: string;
   href?: string;
@@ -282,6 +275,7 @@ export function Name({
   detail?: ReactNode;
   /** Opens the details behind the reason. On a phone everything under the name does. */
   onReason?: () => void;
+  children?: ReactNode;
 }) {
   const nameClass = "line-clamp-2 font-medium whitespace-normal wrap-anywhere sm:line-clamp-1";
   return (
@@ -316,6 +310,7 @@ export function Name({
           </div>
         )}
       </div>
+      {children}
     </TableCell>
   );
 }
@@ -817,7 +812,9 @@ export function Queue() {
                   <TableBody>
                     {active.map((job) => (
                       <TableRow key={job.id}>
-                        <Name name={job.name} status={<ActiveStatus job={job} />} meta={<Meta bytes={job.total_bytes} at={job.created_at} />} />
+                        <Name name={job.name} status={<ActiveStatus job={job} />} meta={<Meta bytes={job.total_bytes} at={job.created_at} />}>
+                          {job.status === "importing" && <ImportProgress job={job} />}
+                        </Name>
                         <TableCell className="text-muted-foreground hidden md:table-cell">{job.category}</TableCell>
                         <TableCell className="hidden text-right tabular-nums sm:table-cell">{bytes(job.total_bytes)}</TableCell>
                         <TableCell className="hidden sm:table-cell">

@@ -83,7 +83,7 @@ async fn shape(http: &reqwest::Client, arr: &Arr) -> Result<Option<Shape>, Error
         } else {
             Shape::Series
         }),
-        Profile::Sportarr => None,
+        Profile::Sportarr | Profile::HolyArrs => None,
     })
 }
 
@@ -522,7 +522,7 @@ pub async fn imports(
     arr: &Arr,
     job: &str,
 ) -> Result<Vec<(String, String)>, Error> {
-    if arr.profile == Profile::Sportarr {
+    if arr.profile.link_only() {
         return Ok(Vec::new());
     }
     let s = Session::open(http, arr).await?;
@@ -608,7 +608,7 @@ pub async fn import_of(
 /// result to count. Sportarr's history does not carry download ids.
 pub async fn all_imports(http: &reqwest::Client, arr: &Arr) -> Result<Vec<Import>, Error> {
     let mut imports = Vec::new();
-    if arr.profile == Profile::Sportarr {
+    if arr.profile.link_only() {
         return Ok(imports);
     }
     let s = Session::open(http, arr).await?;

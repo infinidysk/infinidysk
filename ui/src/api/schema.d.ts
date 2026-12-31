@@ -2759,7 +2759,7 @@ export interface components {
          * @description Arr-specific behavior hangs off this, so new Arr types are additive.
          * @enum {string}
          */
-        ArrProfile: "sonarr" | "radarr" | "lidarr" | "chaptarr" | "whisparr" | "sportarr";
+        ArrProfile: "sonarr" | "radarr" | "lidarr" | "chaptarr" | "whisparr" | "sportarr" | "holyarrs";
         /** @description Something in an Arr's queue only the user can settle. */
         ArrQueueIssue: {
             /** @enum {string} */
@@ -4499,12 +4499,19 @@ export interface components {
             /** Format: uuid */
             id: string;
             /**
+             * Format: int64
+             * @description How long the import has stood still: no provider answered it and its step stayed the same.
+             */
+            idle_ms: number;
+            /**
              * Format: int32
              * @description 0 to 99 while importing.
              */
             percent: number;
             /** @description What the import is doing, for people. */
             step: string;
+            /** @description It only waits for a connection that playback, health checks or other imports use. */
+            waiting: boolean;
         };
         /** @description A maintenance job running now. */
         LiveMaintenance: {

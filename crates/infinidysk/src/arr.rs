@@ -400,6 +400,7 @@ impl Discovery {
     ) -> Result<Self, reqwest::Error> {
         Ok(Self {
             http: reqwest::Client::builder()
+                .redirect(infinidysk_arr::redirects())
                 // The S3 client turns on reqwest's HTTP/2; this one stays on HTTP/1.1.
                 .http1_only()
                 .timeout(Duration::from_secs(30))
@@ -667,6 +668,11 @@ impl Discovery {
         if let Some(k) = self.lock().get_mut(&arr.id) {
             k.checked_at_ms = Some(now_ms());
             k.checking = false;
+            if matches!(error.as_deref(), Some(arr::Error::Emulated)) {
+                k.webhook_url = None;
+                k.webhook_error = None;
+                k.queue_issues.clear();
+            }
             k.error = error;
             if let Some((version, clients, torrents)) = update {
                 k.version = version;
@@ -959,7 +965,9 @@ impl Discovery {
                 id: k.arr.id,
                 name: k.arr.name.clone(),
                 checked_at_ms: k.checked_at_ms,
-                version: k.version.clone(),
+                version: (k.arr.profile != Profile::HolyArrs)
+                    .then(|| k.version.clone())
+                    .flatten(),
                 error: k.error.as_ref().map(ToString::to_string),
                 clients: k
                     .clients

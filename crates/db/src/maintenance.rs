@@ -151,7 +151,8 @@ const UNREAD_MEMBERS: &str = concat!(
         SELECT id FROM items WHERE id = $1 \
         UNION ALL SELECT child.id FROM items child JOIN sub ON child.parent_id = sub.id) \
     SELECT i.id, i.path, i.kind, i.size, i.last_read_at, \
-        EXISTS (SELECT 1 FROM arr_owners a WHERE a.item_id = i.id) AS owned, \
+        (EXISTS (SELECT 1 FROM arr_owners a WHERE a.item_id = i.id) \
+            OR EXISTS (SELECT 1 FROM arr_link_holds h WHERE h.item_id = i.id)) AS owned, \
         EXISTS (SELECT 1 FROM history other \
             WHERE other.download_dir = i.id AND other.id <> $2) AS other_history, \
         (i.kind = 4 OR ",

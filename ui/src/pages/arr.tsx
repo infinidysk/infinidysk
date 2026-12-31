@@ -33,7 +33,7 @@ import {
 type Arr = Schemas["ArrInstance"];
 type ArrStatus = Schemas["ArrInstanceStatus"];
 
-const profiles: Schemas["ArrProfile"][] = ["sonarr", "radarr", "lidarr", "chaptarr", "whisparr", "sportarr"];
+const profiles: Schemas["ArrProfile"][] = ["sonarr", "radarr", "lidarr", "chaptarr", "whisparr", "sportarr", "holyarrs"];
 const ports: Record<Schemas["ArrProfile"], number> = {
   sonarr: 8989,
   radarr: 7878,
@@ -41,9 +41,10 @@ const ports: Record<Schemas["ArrProfile"], number> = {
   chaptarr: 8789,
   whisparr: 6969,
   sportarr: 1867,
+  holyarrs: 6262,
 };
 /** The product name of an Arr type, the same in every language. */
-const typeName = (p: Schemas["ArrProfile"]) => p[0]!.toUpperCase() + p.slice(1);
+const typeName = (p: Schemas["ArrProfile"]) => (p === "holyarrs" ? "HolyArrs" : p[0]!.toUpperCase() + p.slice(1));
 
 /** The Arr list; each change saves at once, like Providers. */
 export function ArrInstances({ title, description }: { title: string; description: string }) {
@@ -243,6 +244,21 @@ function Retry({ size }: { size: "xs" | "sm" }) {
   );
 }
 
+type Side = "radarr" | "sonarr";
+
+function sideOf(url: string): Side | undefined {
+  try {
+    return /\/(sonarr|radarr)\/*$/.exec(new URL(url).pathname)?.[1] as Side | undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function endpoint(url: string, side: Side) {
+  const base = url.replace(/\/+$/, "");
+  return base && !sideOf(base) ? `${base}/${side}` : url;
+}
+
 /** Add, edit or (when locked) view one Arr instance. */
 function ArrSheet({
   arr,
@@ -268,7 +284,14 @@ function ArrSheet({
 }) {
   const { t } = useTranslation();
   const [draft, setDraft] = useState<Arr | null>(arr);
-  useEffect(() => setDraft(arr), [arr]);
+  const [side, setSide] = useState<Side>("radarr");
+  useEffect(() => {
+    setDraft(arr);
+    setSide(sideOf(arr?.url ?? "") ?? "radarr");
+  }, [arr]);
+  const holy = draft?.profile === "holyarrs";
+  const fixedHoly = existing && arr?.profile === "holyarrs";
+  const candidate = draft && holy ? { ...draft, url: endpoint(draft.url, side) } : draft;
   // An open select menu is outside the fieldset, so `frozen` stops it here.
   const set = (patch: Partial<Arr>) => !frozen && setDraft((d) => (d ? { ...d, ...patch } : d));
   const isNew = arr !== null && !existing;
@@ -279,33 +302,69 @@ function ArrSheet({
     <EditorSheet
       open={arr !== null}
       title={isNew ? t("arr.sheet.title_add") : locked ? (arr?.name ?? "") : t("arr.sheet.title_edit", { name: arr?.name })}
-      description={locked ? t("arr.sheet.description_locked") : t("arr.sheet.purpose")}
-      dirty={JSON.stringify(draft) !== JSON.stringify(arr)}
+      description={locked ? t("arr.sheet.description_locked") : holy ? t("arr.sheet.holyarrs") : t("arr.sheet.purpose")}
+      dirty={JSON.stringify(candidate) !== JSON.stringify(arr)}
       saving={saving}
       error={error}
       stale={stale ? (stale === "removed" ? t("arr.sheet.removed") : t("arr.sheet.stale")) : undefined}
       submit={isNew ? t("arr.sheet.submit_add") : t("common.save_changes")}
       readOnly={locked}
-      onSubmit={() => draft && !frozen && onSave(draft)}
+      onSubmit={() => candidate && !frozen && onSave(candidate)}
       onClose={onClose}
     >
       {draft && (
         <>
           <fieldset disabled={frozen} className="space-y-4">
-            <Field id="arr-type" label={t("arr.sheet.type")} layout="horizontal">
-              <Select value={draft.profile} onValueChange={(profile) => set({ profile: profile as Arr["profile"] })}>
+            <Field
+              id="arr-type"
+              label={t("arr.sheet.type")}
+              hint={fixedHoly ? t("arr.sheet.fixed_hint") : undefined}
+              layout="horizontal"
+            >
+              <Select
+                disabled={fixedHoly || frozen}
+                value={draft.profile}
+                onValueChange={(profile) => {
+                  if (profile === "holyarrs") setSide(sideOf(draft.url) ?? "radarr");
+                  set({ profile: profile as Arr["profile"] });
+                }}
+              >
                 <SelectTrigger id="arr-type" className="w-full">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   {profiles.map((p) => (
-                    <SelectItem key={p} value={p}>
+                    <SelectItem key={p} value={p} disabled={existing && arr?.profile !== "holyarrs" && p === "holyarrs"}>
                       {typeName(p)}
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
             </Field>
+            {holy && (
+              <Field id="arr-side" label={t("arr.sheet.library")} layout="horizontal">
+                <Select
+                  disabled={fixedHoly || frozen}
+                  value={side}
+                  onValueChange={(value) => {
+                    if (value !== "radarr" && value !== "sonarr") return;
+                    setSide(value);
+                    set({
+                      url: sideOf(draft.url) ? draft.url.replace(/\/(sonarr|radarr)\/*$/, `/${value}`) : draft.url,
+                      api_key: "",
+                    });
+                  }}
+                >
+                  <SelectTrigger id="arr-side" className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="radarr">{t("arr.sheet.movies")}</SelectItem>
+                    <SelectItem value="sonarr">{t("arr.sheet.shows")}</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Field>
+            )}
             <Field id="arr-name" label={t("arr.sheet.name")} layout="horizontal">
               <Input id="arr-name" required value={draft.name} onChange={(e) => set({ name: e.target.value })} />
             </Field>
@@ -314,12 +373,26 @@ function ArrSheet({
                 id="arr-url"
                 type="url"
                 className="font-mono"
-                placeholder={`http://${draft.profile}:${ports[draft.profile]}`}
+                placeholder={holy ? `http://holyarrs:${ports.holyarrs}/${side}` : `http://${draft.profile}:${ports[draft.profile]}`}
                 required
                 value={draft.url}
-                onChange={(e) => set({ url: e.target.value.trim() })}
+                onChange={(e) => {
+                  const url = e.target.value.trim();
+                  const pasted = sideOf(url);
+                  if (holy && pasted && !fixedHoly && pasted !== side) {
+                    setSide(pasted);
+                    set({ url, api_key: "" });
+                  } else {
+                    set({ url });
+                  }
+                }}
               />
             </Field>
+            {holy && (
+              <p className="text-muted-foreground break-words text-xs">
+                {side === "radarr" ? t("arr.sheet.movies_key") : t("arr.sheet.shows_key")}
+              </p>
+            )}
             <Field id="arr-key" label={t("arr.sheet.api_key")} layout="horizontal">
               <Input
                 id="arr-key"
@@ -341,7 +414,7 @@ function ArrSheet({
               onChange={(enabled) => set({ enabled })}
             />
           </fieldset>
-          {!stale && <ArrTest key={`${draft.profile}|${draft.url}|${draft.api_key}`} arr={draft} />}
+          {!stale && candidate && <ArrTest key={`${candidate.profile}|${candidate.url}|${candidate.api_key}`} arr={candidate} />}
           {existing && draft.enabled !== false && status && (
             <FieldGroup title={t("arr.sheet.discovered")}>
               <Discovered status={status} />
@@ -379,7 +452,7 @@ function ArrTest({ arr }: { arr: Arr }) {
         result && (
           <Status tone="success">
             {t("arr.connected")}
-            <span className="text-muted-foreground font-mono">{`v${result.version}`}</span>
+            {result.version && <span className="text-muted-foreground font-mono">{`v${result.version}`}</span>}
           </Status>
         )
       )}
