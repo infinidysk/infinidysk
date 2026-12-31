@@ -35,7 +35,8 @@
       "no_category": "no category",
       "none": "None. Add this install to the Arr as a SABnzbd download client.",
       "torrent_clients": "Torrent clients",
-      "torrent_none": "None. Add this install to the Arr as a qBittorrent download client."
+      "torrent_none": "None. Add this install to the Arr as a qBittorrent download client.",
+      "torrent_unseen": "infinidysk cannot see which torrent login this Arr uses. It finds the imported files by their library links."
     },
     "edit": "Edit {{name}}",
     "empty": {

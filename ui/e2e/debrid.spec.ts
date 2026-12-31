@@ -249,6 +249,26 @@ test("a long name of a login stays inside the sheet of its Arr", async ({ signed
   expect(await found.evaluate((row) => row.scrollWidth - row.clientWidth)).toBeLessThanOrEqual(0);
 });
 
+test("an Arr that cannot show its torrent login looks fine", async ({ signedIn: page }) => {
+  const arr = { id: account(4, "torbox", "").id, name: "Shows" };
+  await store(page, { debrid: { accounts: [account(1, "torbox", "TorBox")] } });
+  await store(page, {
+    imports: { library_dirs: [{ path: "/placeholder-library", arr_path: "" }] },
+    arr_instances: [{ ...arr, profile: "holyarrs", url: "http://127.0.0.1:9/sonarr", api_key: "placeholder-arr" }],
+  });
+  // The settings of the Arr come back masked and unchanged with those of a login.
+  await store(page, { torrents: { clients: [{ id: account(3, "torbox", "").id, name: "Shows", username: "shows", account: account(1, "torbox", "").id, downloads: false }] } });
+  const status: Schemas["ArrInstanceStatus"] = { ...arr, checked_at_ms: Date.now(), clients: [], torrent_clients: [], warnings: [], queue_issues: [] };
+  await page.route("/api/v1/arr/status", (route) => route.fulfill({ json: { categories: [], instances: [status] } satisfies Schemas["ArrStatus"] }));
+  await page.goto("/settings/arr");
+  await expect(row(page, "Shows").getByText(msg("arr.connected"))).toBeVisible();
+  await expect(row(page, "Shows").getByText(msg("arr.clients.none_here_torrents"))).toHaveCount(0);
+  await page.getByRole("button", { name: msg("arr.edit", { name: "Shows" }) }).click();
+  const sheet = page.getByRole("dialog");
+  await expect(sheet.getByText(msg("arr.discovered.torrent_unseen"))).toBeVisible();
+  await expect(sheet.getByText(msg("arr.discovered.torrent_none"))).toHaveCount(0);
+});
+
 test("the torrent logins come first where nothing uses Usenet", async ({ signedIn: page }) => {
   /** The parts of the page from the top. */
   const order = async () => {

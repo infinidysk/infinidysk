@@ -46,6 +46,9 @@ const ports: Record<Schemas["ArrProfile"], number> = {
 /** The product name of an Arr type, the same in every language. */
 const typeName = (p: Schemas["ArrProfile"]) => (p === "holyarrs" ? "HolyArrs" : p[0]!.toUpperCase() + p.slice(1));
 
+/** Those that cannot be asked to test a torrent client, so nothing shows which login they use. */
+const hidesLogin = (p: Schemas["ArrProfile"]) => p === "sportarr" || p === "holyarrs";
+
 /** The Arr list; each change saves at once, like Providers. */
 export function ArrInstances({ title, description }: { title: string; description: string }) {
   const { t } = useTranslation();
@@ -131,7 +134,7 @@ export function ArrInstances({ title, description }: { title: string; descriptio
                   {a.enabled === false && <Badge variant="outline">{t("common.disabled")}</Badge>}
                 </div>
                 <div className="text-muted-foreground truncate font-mono text-xs">{a.url}</div>
-                {a.enabled !== false && <Summary status={status.data?.instances.find((s) => s.id === a.id)} old={outdated || status.isError} />}
+                {a.enabled !== false && <Summary profile={a.profile} status={status.data?.instances.find((s) => s.id === a.id)} old={outdated || status.isError} />}
               </div>
               <div className="flex shrink-0 gap-2 max-sm:[&_button]:size-9">
                 <IconButton
@@ -182,9 +185,11 @@ export function ArrInstances({ title, description }: { title: string; descriptio
 }
 
 /** One line on what discovery last found: connection, SABnzbd clients pointing here, webhook trouble. `old`: it could not be renewed. */
-function Summary({ status, old }: { status?: ArrStatus; old: boolean }) {
+function Summary({ profile, status, old }: { profile: Arr["profile"]; status?: ArrStatus; old: boolean }) {
   const { t } = useTranslation();
   const debridOnly = useDebridOnly();
+  // Such an Arr may send torrents here all the same.
+  const unseen = debridOnly && hidesLogin(profile);
   if (!status) return null;
   if (status.checked_at_ms == null)
     return (
@@ -209,12 +214,12 @@ function Summary({ status, old }: { status?: ArrStatus; old: boolean }) {
       ? t("arr.issue.delivery_failed")
       : null;
   const issue = webhook ?? (status.warnings.length > 0 ? t("arr.issue.setting") : null);
+  const missing = unseen ? null : debridOnly ? t("arr.clients.none_here_torrents") : t("arr.clients.none_here");
   return (
     <div className="flex min-w-0 items-start gap-2 text-xs">
-      <Status tone={old ? "muted" : issue || here === 0 ? "warning" : "success"}>{t("arr.connected")}</Status>
+      <Status tone={old ? "muted" : issue || (here === 0 && missing) ? "warning" : "success"}>{t("arr.connected")}</Status>
       <span className="text-muted-foreground min-w-0 text-pretty">
-        {here > 0 ? t("arr.clients.here", { count: here }) : debridOnly ? t("arr.clients.none_here_torrents") : t("arr.clients.none_here")}
-        {issue && ` · ${issue}`}
+        {[here > 0 ? t("arr.clients.here", { count: here }) : missing, issue].filter(Boolean).join(" · ")}
       </span>
     </div>
   );
@@ -417,7 +422,7 @@ function ArrSheet({
           {!stale && candidate && <ArrTest key={`${candidate.profile}|${candidate.url}|${candidate.api_key}`} arr={candidate} />}
           {existing && draft.enabled !== false && status && (
             <FieldGroup title={t("arr.sheet.discovered")}>
-              <Discovered status={status} />
+              <Discovered profile={draft.profile} status={status} />
             </FieldGroup>
           )}
         </>
@@ -485,7 +490,7 @@ const bindingHints: Record<Schemas["ArrBinding"], MessageKey> = {
 };
 
 // What discovery last found for one saved Arr: its SABnzbd clients and which point here.
-function Discovered({ status }: { status: ArrStatus }) {
+function Discovered({ profile, status }: { profile: Arr["profile"]; status: ArrStatus }) {
   const { t } = useTranslation();
   const debridOnly = useDebridOnly();
   const torrents = useUsesTorrents() || status.torrent_clients.length > 0;
@@ -536,7 +541,7 @@ function Discovered({ status }: { status: ArrStatus }) {
       {torrents && (status.torrent_clients.length > 0 || !status.error) && (
         <>
           <p className="text-muted-foreground">{t("arr.discovered.torrent_clients")}</p>
-          {status.torrent_clients.length === 0 && <p>{t("arr.discovered.torrent_none")}</p>}
+          {status.torrent_clients.length === 0 && <p>{hidesLogin(profile) ? t("arr.discovered.torrent_unseen") : t("arr.discovered.torrent_none")}</p>}
           {status.torrent_clients.length > 0 && (
             <ul className="divide-y rounded-md border">
               {status.torrent_clients.map((c) => (
