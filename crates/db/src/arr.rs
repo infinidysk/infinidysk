@@ -397,6 +397,15 @@ impl Db {
             if claimed {
                 sqlx::query(hold).bind(instance).bind(path).bind(item.id.0)
                     .execute(&mut *tx).await?;
+                // A co-owner prevents taking over the job. A verified link
+                // can still confirm this instance's exact pre-migration claim.
+                if confirmed && let Some(file) = file_id {
+                    sqlx::query("UPDATE arr_owners SET remap_pending = FALSE
+                                 WHERE instance_id = $1 AND item_id = $2 AND file_id = $3
+                                   AND path = $4 AND remap_pending")
+                        .bind(instance).bind(item.id.0).bind(file).bind(path)
+                        .execute(&mut *tx).await?;
+                }
                 tx.commit().await?;
                 return Ok(false);
             }

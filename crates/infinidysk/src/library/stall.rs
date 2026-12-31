@@ -2506,6 +2506,56 @@ async fn a_migrated_library_waits_only_on_its_own_moves_and_verifies_completed_l
 }
 
 #[tokio::test]
+async fn a_new_holyarrs_instance_does_not_inherit_a_removed_instances_rescan() {
+    let f = Fixture::new().await;
+    f.link(&f.movies.join("other.mkv"));
+    let removed = uuid::Uuid::now_v7();
+    let row = seed_pending_remap(&f, removed).await;
+    let (instance, current) = f.holyarrs().await;
+    current.send("a.mkv").unwrap();
+    let arrs = crate::app::arr_instances(&f.library.settings().await.arr_instances);
+    assert_eq!(
+        f.library.parts.discovery.reconcile(arrs).await,
+        [] as [uuid::Uuid; 0]
+    );
+    f.library.start(Run::default()).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    assert_eq!(f.library.convert(&cancel).await, Next::Again);
+    assert_eq!(f.db.remap_pending().await.unwrap(), 0);
+    assert_eq!(f.db.conversions().await.unwrap(), []);
+    assert_eq!(f.db.owner_file(instance, row.item).await.unwrap(), Some(5));
+    assert!(Path::new(&row.target).is_symlink());
+}
+
+#[tokio::test]
+async fn confirming_a_migrated_link_preserves_the_other_owners_job() {
+    let f = Fixture::new().await;
+    f.link(&f.movies.join("other.mkv"));
+    let (instance, current) = f.holyarrs().await;
+    let row = seed_pending_remap(&f, instance).await;
+    let arrs = crate::app::arr_instances(&f.library.settings().await.arr_instances);
+    let other = uuid::Uuid::now_v7();
+    let job = infinidysk_core::JobId::new();
+    refusing_sonarr(&f, other).await;
+    f.db.record_owner(other, row.item, Some(9), "/other/a.mkv", Some(job))
+        .await
+        .unwrap();
+    current.send("a.mkv").unwrap();
+    assert_eq!(
+        f.library.parts.discovery.reconcile(arrs).await,
+        [] as [uuid::Uuid; 0]
+    );
+    f.library.start(Run::default()).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    assert_eq!(f.library.convert(&cancel).await, Next::Again);
+    assert_eq!(f.db.remap_pending().await.unwrap(), 0);
+    assert_eq!(f.db.conversions().await.unwrap(), []);
+    assert_eq!(f.db.owner_file(instance, row.item).await.unwrap(), Some(5));
+    assert_eq!(f.db.owner_jobs(row.item).await.unwrap(), [(other, job)]);
+    assert_eq!(f.db.owner_file(other, row.item).await.unwrap(), Some(9));
+}
+
+#[tokio::test]
 async fn a_nonconverting_peer_keeps_its_remap_while_sonarr_settles() {
     use crate::config::{ArrInstance, ArrProfile, Secret};
     let f = Fixture::new().await;

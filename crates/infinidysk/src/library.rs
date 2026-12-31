@@ -2460,9 +2460,10 @@ impl Library {
                     continue;
                 };
                 if let Some(media) = o.media {
-                    // HolyArrs cannot rescan a converted file. Reconciliation
-                    // clears the pending flag after verifying the permanent link.
-                    if pass.overlaps_reserved(c) {
+                    // Only the migrated instance can confirm its own link.
+                    // A different instance may have taken over the folder.
+                    let arr = arrs.iter().find(|a| a.id == o.instance);
+                    if arr.is_some_and(|a| a.profile == infinidysk_arr::Profile::HolyArrs) {
                         if owner.remap_pending {
                             wait.get_or_insert_with(|| {
                                 Stop::Wait(
@@ -2478,9 +2479,7 @@ impl Library {
                     // Exclude unmapped files before requesting a rescan. Removed
                     // Arr instances still need their pending flags cleared below.
                     let path = Path::new(&c.target);
-                    if local(&pass.library_dirs, &o.to).as_deref() != Some(path)
-                        && arrs.iter().any(|a| a.id == o.instance)
-                    {
+                    if arr.is_some() && local(&pass.library_dirs, &o.to).as_deref() != Some(path) {
                         let reason = format!("{} no longer maps to {}", o.to, c.target);
                         self.progress(|p| p.problem(path, &reason));
                         c.reason = Some(reason);
