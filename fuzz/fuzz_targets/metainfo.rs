@@ -22,20 +22,30 @@ fn check_magnet(magnet: &Magnet) {
     for tracker in &magnet.trackers {
         let (scheme, rest) = tracker.split_once("://").expect("a scheme");
         assert!(matches!(scheme, "udp" | "http" | "https"));
-        let host = rest.strip_suffix("/announce").expect("the plain path");
+        let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        assert!(path == "/announce" || (scheme == "udp" && matches!(path, "" | "/")));
         assert!(!host.contains(['/', '?', '#', '@', '%', '\\']) && !host.is_empty());
     }
-    let read = Magnet::parse(&uri).expect("our own link");
+    assert!(!magnet.lost_trackers || magnet.trackers.is_empty());
+    let read = Magnet {
+        // The link has no sign of trackers that are not in it.
+        lost_trackers: magnet.lost_trackers,
+        ..Magnet::parse(&uri).expect("our own link")
+    };
     assert!(read == *magnet, "our own link changed the magnet");
 }
 
 fn check_metainfo(metainfo: &Metainfo) {
+    let name = &metainfo.name;
+    assert!(!name.is_empty() && name.len() <= 230 && !name.ends_with(['.', ' ']));
+    assert!(!name.contains(['/', '\\', ':']) && !name.contains(char::is_control));
+
     let mut next = (0, 0);
     assert!(!metainfo.files.is_empty());
     for file in &metainfo.files {
         assert!(file.index >= next.0 && file.offset >= next.1);
         next = (file.index + 1, file.offset + file.size);
-        assert_eq!(file.path[0], metainfo.name);
+        assert_eq!(file.path[0], metainfo.files[0].path[0]);
         for part in &file.path {
             assert!(!matches!(part.as_str(), "" | "." | ".."));
             assert!(!part.contains(['/', '\0']));
@@ -44,7 +54,8 @@ fn check_metainfo(metainfo: &Metainfo) {
     }
 
     let clean = metainfo.sanitized();
-    let again = Metainfo::parse(&clean).expect("our own torrent file");
+    let mut again = Metainfo::parse(&clean).expect("our own torrent file");
+    again.lost_trackers = metainfo.lost_trackers;
     assert!(again == *metainfo, "sanitizing changed the torrent");
     assert_eq!(again.sanitized(), clean);
 
