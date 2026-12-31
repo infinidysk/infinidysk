@@ -59,7 +59,10 @@ pub enum Error {
     TooBig,
     #[error("a file path in this torrent is too long or has too many folders")]
     PathTooLong,
-    #[error("a file path in this torrent is empty, absolute or leads outside its folder")]
+    #[error(
+        "a file path in this torrent is empty, absolute, leads outside its folder or holds a \
+         forbidden character"
+    )]
     UnsafePath,
     #[error("two names in this torrent are the same apart from upper and lower case")]
     NameCollision,
