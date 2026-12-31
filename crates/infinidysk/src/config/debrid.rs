@@ -84,16 +84,38 @@ pub struct TorrentClient {
     pub id: Uuid,
     pub name: String,
     pub username: String,
-    /// Saving an empty password makes a random one.
-    #[serde(default)]
+    /// Left out, a saved password stays. An empty one makes a new random password, and so
+    /// does a new client without one.
+    #[serde(default = "kept")]
     pub password: Secret,
     /// The debrid account its torrents go to. Without one every torrent is refused.
     #[serde(default)]
     pub account: Option<Uuid>,
     /// Whether the service may download what it does not hold ready. `null` until someone
-    /// chooses, and again once `account` changes: every torrent is refused until then.
+    /// chooses: every torrent is refused until then. The choice is about one account, so a
+    /// save that changes `account` has to send `null` here.
     #[serde(default)]
     pub downloads: Option<bool>,
+}
+
+/// What a client without a password says about it: nothing.
+fn kept() -> Secret {
+    Secret(MASK.to_owned())
+}
+
+/// Trims an account's token and checks that a service could have issued it. The one check
+/// for a save and a test.
+pub(crate) fn check_token(token: &mut Secret) -> Result<(), &'static str> {
+    let text = token.0.trim();
+    if text.is_empty() || text == MASK {
+        return Err("Enter the account's API token");
+    }
+    // An HTTP header carries it, so nothing but visible ASCII can be a token.
+    if text.len() > MAX_TOKEN || !text.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("This is not an API token");
+    }
+    *token = Secret(text.to_owned());
+    Ok(())
 }
 
 /// Trims `value` and checks that it is one short line.
@@ -143,19 +165,8 @@ impl Debrid {
         for (i, account) in self.accounts.iter_mut().enumerate() {
             check_id(&mut ids, account.id, Self::path(i, "id"))?;
             check_text(&mut account.name, Self::path(i, "name"), "Account name")?;
-            let token = account.token.0.trim().to_owned();
-            // An HTTP header carries it, so nothing but visible ASCII can be a token.
-            let problem = if token.is_empty() || token == MASK {
-                Some("Enter the account's API token")
-            } else if token.len() > MAX_TOKEN || !token.bytes().all(|b| b.is_ascii_graphic()) {
-                Some("This is not an API token")
-            } else {
-                None
-            };
-            if let Some(problem) = problem {
-                return Err(invalid(Self::path(i, "token"), problem.to_owned()));
-            }
-            account.token = Secret(token);
+            check_token(&mut account.token)
+                .map_err(|problem| invalid(Self::path(i, "token"), problem.to_owned()))?;
         }
         Ok(())
     }
@@ -224,7 +235,7 @@ impl Torrents {
             if client.password.0 == MASK {
                 return Err(invalid(
                     Self::path(i, "password"),
-                    "Enter a password, or leave it empty for a random one".to_owned(),
+                    "Enter a password".to_owned(),
                 ));
             }
             check_length(&client.password.0, Self::path(i, "password"), "Password")?;
@@ -246,7 +257,7 @@ impl Torrents {
         match self.clients.iter().position(missing) {
             Some(i) => Err(invalid(
                 Self::path(i, "account"),
-                "This debrid account does not exist".to_owned(),
+                "This client uses a debrid account that is not in the settings".to_owned(),
             )),
             None => Ok(()),
         }
@@ -259,18 +270,37 @@ impl Torrents {
     }
 
     /// Puts the saved passwords back, then lets the clients follow their accounts: a client
-    /// loses an account that is removed, and one that moves to another account has to
-    /// choose again. A client without a password gets a random one.
-    pub(super) fn follow(&mut self, current: &Self, accounts: &[DebridAccount]) {
-        for client in &mut self.clients {
-            if let Some(saved) = current.clients.iter().find(|c| c.id == client.id) {
-                client.password.restore(&saved.password);
-                if client.account == saved.account
-                    && !accounts.iter().any(|a| Some(a.id) == client.account)
-                {
+    /// loses an account that is removed, and a choice cannot move to another account. A
+    /// client without a password gets a random one. A list a variable defines (`owned`)
+    /// keeps its entries as they are, so that the error of the save names what is wrong in them.
+    pub(super) fn follow(
+        &mut self,
+        current: &Self,
+        accounts: &[DebridAccount],
+        owned: bool,
+    ) -> Result<(), Error> {
+        for (i, client) in self.clients.iter_mut().enumerate() {
+            let saved = current.clients.iter().find(|c| c.id == client.id);
+            match saved {
+                Some(saved) => client.password.restore(&saved.password),
+                None if client.password.0 == MASK => client.password.0.clear(),
+                None => {}
+            }
+            if owned {
+                continue;
+            }
+            if let Some(old) = saved.and_then(|c| c.account) {
+                if client.account != Some(old) {
+                    if client.account.is_some() && client.downloads.is_some() {
+                        return Err(invalid(
+                            Self::path(i, "downloads"),
+                            "Changing the account clears the download choice. Save with it \
+                             empty first, then choose for the new account."
+                                .to_owned(),
+                        ));
+                    }
+                } else if !accounts.iter().any(|a| a.id == old) {
                     client.account = None;
-                }
-                if saved.account.is_some() && client.account != saved.account {
                     client.downloads = None;
                 }
             }
@@ -278,6 +308,7 @@ impl Torrents {
                 client.password = Secret(Uuid::new_v4().simple().to_string());
             }
         }
+        Ok(())
     }
 
     /// On load: a client whose account is no longer there refuses torrents, but does not

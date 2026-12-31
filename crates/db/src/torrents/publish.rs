@@ -36,8 +36,9 @@ pub struct PublishedFile {
     pub info_hash: InfoHash,
     pub remote_id: String,
     pub remote_file_id: String,
-    /// What its verification reads were proved by.
-    pub proof: String,
+    /// What its verification reads were proved by; `None` when it was not read, as most
+    /// files of a large pack.
+    pub proof: Option<String>,
 }
 
 /// What a publication commits.
@@ -233,8 +234,10 @@ impl Db {
     ///
     /// # Errors
     ///
-    /// [`Error::CommitUnconfirmed`] when the COMMIT failed and the outputs may be saved.
-    /// Any other error means they are not, so what was written on disk may be removed.
+    /// [`Error::CommitUnconfirmed`] when the COMMIT failed and the outputs may be saved. From
+    /// then on an error of any kind proves nothing, and only `false` says that they are not.
+    /// Any other error before that means they are not saved, so what was written on disk may
+    /// be removed.
     pub async fn publish_torrent(
         &self,
         stamp: &TorrentStamp,
@@ -255,7 +258,7 @@ impl Db {
         const FILE: &str = "INSERT INTO torrent_files (item_id, job_id, manifest_id, account_id, \
              info_hash, file_index, path, size, remote_id, remote_file_id, generation, presence, \
              presence_at, read_ok_at, proof) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, $12, $13)";
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 1, $12, $13, $14)";
         let (folder, parent, sizes) = output.checked(stamp.id)?;
         let published = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
@@ -313,6 +316,7 @@ impl Db {
                     .bind(&file.remote_file_id)
                     .bind(stamp.generation)
                     .bind(now)
+                    .bind(file.proof.as_ref().map(|_| now))
                     .bind(&file.proof)
                     .execute(&mut *tx)
                     .await?;

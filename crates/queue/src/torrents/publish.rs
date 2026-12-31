@@ -427,7 +427,7 @@ fn published(draft: &Reservation, file: &ReservedFile) -> PublishedFile {
         path: file.source.join("/"),
         remote_id: draft.remote_id.clone(),
         remote_file_id: file.remote_file_id.clone(),
-        proof: file.proof.clone(),
+        proof: (!file.proof.is_empty()).then(|| file.proof.clone()),
     }
 }
 

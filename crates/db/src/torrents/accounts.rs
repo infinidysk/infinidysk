@@ -1,6 +1,8 @@
 //! The debrid logins: which provider user each is, whether it may be used, and how far a
 //! listing of its content got.
 
+use std::fmt;
+
 use uuid::Uuid;
 
 use super::stored;
@@ -27,6 +29,7 @@ struct AccountRow {
     service: String,
     identity: String,
     verified_at: i64,
+    token_digest: Option<String>,
     state: i16,
     state_reason: Option<String>,
     state_at: i64,
@@ -37,7 +40,7 @@ struct AccountRow {
 }
 
 /// One debrid login. It outlives its settings entry, because its files name it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DebridAccount {
     pub id: Uuid,
     pub service: String,
@@ -45,6 +48,9 @@ pub struct DebridAccount {
     pub identity: String,
     /// When the service last confirmed the user.
     pub verified_at: i64,
+    /// Hex SHA-256 of the token it confirmed then. `state` says nothing about any other
+    /// token, such as one the settings got since.
+    pub token_digest: Option<String>,
     pub state: AccountState,
     pub state_reason: Option<String>,
     /// Since when it is in `state`.
@@ -59,6 +65,25 @@ pub struct DebridAccount {
     pub listing_cursor: Option<String>,
 }
 
+/// Without the token's digest.
+impl fmt::Debug for DebridAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DebridAccount")
+            .field("id", &self.id)
+            .field("service", &self.service)
+            .field("identity", &self.identity)
+            .field("verified_at", &self.verified_at)
+            .field("state", &self.state)
+            .field("state_reason", &self.state_reason)
+            .field("state_at", &self.state_at)
+            .field("retry_at", &self.retry_at)
+            .field("listed_at", &self.listed_at)
+            .field("listing_started_at", &self.listing_started_at)
+            .field("listing_cursor", &self.listing_cursor)
+            .finish_non_exhaustive()
+    }
+}
+
 impl TryFrom<AccountRow> for DebridAccount {
     type Error = Error;
 
@@ -68,6 +93,7 @@ impl TryFrom<AccountRow> for DebridAccount {
             service: r.service,
             identity: r.identity,
             verified_at: r.verified_at,
+            token_digest: r.token_digest,
             state: r.state.try_into()?,
             state_reason: r.state_reason,
             state_at: r.state_at,
@@ -86,7 +112,8 @@ pub enum AccountBinding {
     Bound,
     /// This id belongs to another provider user. Nothing changed.
     OtherUser,
-    /// The provider user is already account `0`; use that id. Nothing changed.
+    /// The id is new, and the provider user is already account `0`; use that id. Nothing
+    /// changed.
     Known(Uuid),
 }
 
@@ -103,27 +130,44 @@ pub struct AccountFiles {
 macro_rules! select_accounts {
     ($filter:literal) => {
         concat!(
-            "SELECT id, service, identity, verified_at, state, state_reason, state_at, retry_at, \
+            "SELECT id, service, identity, verified_at, token_digest, state, state_reason, \
+             state_at, retry_at, \
              listed_at, listing_started_at, listing_cursor FROM debrid_accounts ",
             $filter
         )
     };
 }
 
+/// Files of account `$1` that need a lookup after its complete listing begun at `$2`: it did
+/// not name them, or their last lookup left a doubt and none is set, as after an import of a
+/// file that was closed. One closed as unowned (`handoff_state` 3) is not looked after, and a
+/// confirmed loss (`presence` 3) needs a person.
+macro_rules! unanswered {
+    () => {
+        "account_id = $1 AND next_check_at IS NULL AND presence <> 3 AND handoff_state <> 3 \
+         AND (presence = 2 OR unavailable_at IS NOT NULL \
+             OR (COALESCE(listed_at, 0) < $2 AND COALESCE(presence_at, 0) < $2 \
+                 AND COALESCE(checked_at, 0) < $2))"
+    };
+}
+
 impl Db {
-    /// Records that the service just confirmed account `id` as the user behind `identity`.
-    /// A new account starts ready; an existing one keeps its state, which the caller ends
-    /// with [`Db::set_debrid_account_state`]. A token of another user changes nothing.
+    /// Records that the service just confirmed account `id` as the user behind `identity`,
+    /// for the token with hex SHA-256 `token_digest`, which is stored with every
+    /// [`AccountBinding::Bound`] and never otherwise. A new account starts ready; an
+    /// existing one keeps its state, which the caller ends with
+    /// [`Db::set_debrid_account_state`]. A token of another user changes nothing.
     pub async fn verify_debrid_account(
         &self,
         id: Uuid,
         service: &str,
         identity: &str,
+        token_digest: &str,
         now: i64,
     ) -> Result<AccountBinding, Error> {
         const ADD: &str = "INSERT INTO debrid_accounts \
-                 (id, service, identity, verified_at, state, state_at) \
-             VALUES ($1, $2, $3, $4, 0, $4) ON CONFLICT DO NOTHING";
+                 (id, service, identity, token_digest, verified_at, state, state_at) \
+             VALUES ($1, $2, $3, $4, $5, 0, $5) ON CONFLICT DO NOTHING";
         let postgres = self.is_postgres();
         let binding = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
@@ -136,23 +180,38 @@ impl Db {
                 .bind(id)
                 .bind(service)
                 .bind(identity)
+                .bind(token_digest)
                 .bind(now)
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
             if added == 0 {
-                let known: Option<Uuid> =
-                    sqlx::query_scalar("SELECT id FROM debrid_accounts WHERE identity = $1")
-                        .bind(identity)
+                // Whose id this is comes first: the token may be of another known user.
+                let user: Option<String> =
+                    sqlx::query_scalar("SELECT identity FROM debrid_accounts WHERE id = $1")
+                        .bind(id)
                         .fetch_optional(&mut *tx)
                         .await?;
-                if known != Some(id) {
+                if let Some(user) = &user {
+                    if user != identity {
+                        tx.rollback().await?;
+                        return Ok(AccountBinding::OtherUser);
+                    }
+                } else {
+                    let known: Uuid =
+                        sqlx::query_scalar("SELECT id FROM debrid_accounts WHERE identity = $1")
+                            .bind(identity)
+                            .fetch_one(&mut *tx)
+                            .await?;
                     tx.rollback().await?;
-                    return Ok(known.map_or(AccountBinding::OtherUser, AccountBinding::Known));
+                    return Ok(AccountBinding::Known(known));
                 }
-                sqlx::query("UPDATE debrid_accounts SET verified_at = $2 WHERE id = $1")
+                sqlx::query(
+                    "UPDATE debrid_accounts SET verified_at = $2, token_digest = $3 WHERE id = $1",
+                )
                     .bind(id)
                     .bind(now)
+                    .bind(token_digest)
                     .execute(&mut *tx)
                     .await?;
             }
@@ -162,9 +221,10 @@ impl Db {
         Ok(binding)
     }
 
-    /// Moves account `id` to `state`; its jobs wait while it is held, see
-    /// [`Db::due_torrents`]. Returns whether the state changed, so one outage is reported
-    /// once.
+    /// Moves account `id` to `state`, whatever it is in now; its jobs wait while it is held,
+    /// see [`Db::due_torrents`]. For the one place that decides about accounts. A worker that
+    /// runs out of quota uses [`Db::hold_account_for_quota`], which cannot end another hold.
+    /// Returns whether the state changed, so one outage is reported once.
     pub async fn set_debrid_account_state(
         &self,
         id: Uuid,
@@ -201,6 +261,36 @@ impl Db {
             tx.commit().await?;
             changed
         });
+        if changed {
+            self.notify(Change::Torrents);
+        }
+        Ok(changed)
+    }
+
+    /// Notes that account `id` is out of quota or slots until `until`, if it is ready or
+    /// already held for that. An account that is disabled, refused or without a plan stays
+    /// so: only [`Db::set_debrid_account_state`] moves it out of those states. Returns whether
+    /// the state changed.
+    pub async fn hold_account_for_quota(
+        &self,
+        id: Uuid,
+        reason: &str,
+        until: Option<i64>,
+        now: i64,
+    ) -> Result<bool, Error> {
+        // States 0 and 3 are ready and out of quota. Only a change sets `state_at`.
+        const HOLD: &str = "UPDATE debrid_accounts SET \
+             state_at = CASE WHEN state = 3 THEN state_at ELSE $4 END, state = 3, \
+             state_reason = $2, retry_at = $3 \
+             WHERE id = $1 AND state IN (0, 3) RETURNING state_at = $4";
+        let changed: Option<bool> = on!(self, pool => sqlx::query_scalar(HOLD)
+            .bind(id)
+            .bind(reason)
+            .bind(until)
+            .bind(now)
+            .fetch_optional(pool)
+            .await?);
+        let changed = changed.unwrap_or(false);
         if changed {
             self.notify(Change::Torrents);
         }
@@ -271,20 +361,24 @@ impl Db {
     }
 
     /// Ends the complete listing begun at `started`. Files it did not name, and nothing else
-    /// confirmed since, are due for a lookup of their own: a gap in a listing proves
-    /// nothing. Returns how many, or `None` when another listing replaced this one.
+    /// looked at since, are due for a lookup of their own: a gap in a listing proves
+    /// nothing. A lookup that is set for later stays there. Returns how many it asks for, or
+    /// `None` when another listing replaced this one.
     pub async fn finish_account_listing(
         &self,
         id: Uuid,
         started: i64,
         now: i64,
     ) -> Result<Option<u64>, Error> {
-        // A file closed as unowned is not looked after; a confirmed loss needs a person.
-        const UNLISTED: &str = "SELECT item_id FROM torrent_files \
-             WHERE account_id = $1 AND COALESCE(listed_at, 0) < $2 \
-             AND COALESCE(presence_at, 0) < $2 AND presence <> 3 AND handoff_state <> 3 \
-             AND (next_check_at IS NULL OR next_check_at > $3) ORDER BY item_id";
-        const DUE: &str = "UPDATE torrent_files SET next_check_at = $2 WHERE item_id = $1";
+        const UNLISTED: &str = concat!(
+            "SELECT item_id FROM torrent_files WHERE ",
+            unanswered!(),
+            " ORDER BY item_id"
+        );
+        const DUE: &str = concat!(
+            "UPDATE torrent_files SET next_check_at = $3 WHERE item_id = $4 AND ",
+            unanswered!()
+        );
         let unlisted = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             let ended = sqlx::query(
@@ -301,18 +395,20 @@ impl Db {
                 tx.rollback().await?;
                 return Ok(None);
             }
-            // One by one in id order, as every writer of several files.
+            // One by one in id order, as every writer of several files, and only while the
+            // file still asks for it.
             let items: Vec<Uuid> = sqlx::query_scalar(UNLISTED)
                 .bind(id)
                 .bind(started)
-                .bind(now)
                 .fetch_all(&mut *tx)
                 .await?;
             let mut unlisted = 0;
             for item in items {
                 unlisted += sqlx::query(DUE)
-                    .bind(item)
+                    .bind(id)
+                    .bind(started)
                     .bind(now)
+                    .bind(item)
                     .execute(&mut *tx)
                     .await?
                     .rows_affected();

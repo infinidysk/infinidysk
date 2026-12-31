@@ -530,7 +530,7 @@ pub async fn serve_with_primary(
     #[cfg(debug_assertions)]
     crate::update::hooks::start().await?;
     let vars: Vec<(String, String)> = vars.into_iter().collect();
-    debrid::endpoints(&vars)?;
+    let debrid_endpoints = Box::new(debrid::endpoints(&vars)?);
     let Opened {
         overrides,
         initial_admin,
@@ -579,8 +579,8 @@ pub async fn serve_with_primary(
         Box::pin(Debrid::start(
             db.clone(),
             &settings,
-            store.owns_debrid_accounts(),
-            debrid::endpoints(&vars)?,
+            store.locked_debrid_accounts(),
+            *debrid_endpoints,
         ))
         .await
         .context("setting up debrid accounts")?,

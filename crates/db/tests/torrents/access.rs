@@ -51,7 +51,7 @@ async fn a_file_is_missing_after_two_lookups_and_back_after_a_read() {
         assert_eq!(waiting.next_check_at, Some(i64::MAX));
 
         // Neither a listing nor an old link that still reads ends the absence.
-        db.verify_debrid_account(account, "torbox", &"a".repeat(64), 1)
+        db.verify_debrid_account(account, "torbox", &"a".repeat(64), &"f".repeat(64), 1)
             .await
             .expect("account");
         assert!(
@@ -143,7 +143,7 @@ async fn a_listing_only_asks_about_what_it_left_out() {
     for f in fixtures().await {
         let db = &f.db;
         let account = Uuid::now_v7();
-        db.verify_debrid_account(account, "torbox", &"a".repeat(64), 1)
+        db.verify_debrid_account(account, "torbox", &"a".repeat(64), &"f".repeat(64), 1)
             .await
             .expect("account");
         let client = Uuid::now_v7();
@@ -295,6 +295,18 @@ async fn a_fault_ends_when_verified_reads_of_one_version_cover_it() {
         assert!(read(100, 150, "v2", 1300).await);
         assert_eq!(left().await, None);
 
+        // Nothing was asked for, so nothing failed.
+        let empty = FailedRead {
+            generation: job.generation,
+            range: Some(range(5, 5)),
+            proof: None,
+            kind: FaultKind::Invalid,
+            reason: "nothing",
+            at: 1900,
+        };
+        assert!(!db.record_torrent_fault(id, &empty).await.expect("fault"));
+        assert_eq!(left().await, None);
+
         // Without a known range only the publication probes end it.
         fail(None, None, FaultKind::Invalid, 2000).await;
         read(0, u64::MAX, "v2", 2100).await;
@@ -353,6 +365,11 @@ async fn a_file_nobody_can_serve_for_a_day_is_missing() {
         };
         let no = CheckResult::Unavailable {
             reason: "link refused",
+            retry_at: None,
+        };
+        let later = |at| CheckResult::Unavailable {
+            reason: "link refused",
+            retry_at: Some(at),
         };
         let first = check(1000, no).await;
         assert_eq!(
@@ -361,6 +378,13 @@ async fn a_file_nobody_can_serve_for_a_day_is_missing() {
         );
         assert_eq!(first.next_check_at, Some(1000 + HOSTED_RETRY_MS));
         assert_eq!(first.check_reason.as_deref(), Some("link refused"));
+        assert_eq!(
+            check(1001, later(1002)).await.next_check_at,
+            Some(1001 + HOSTED_RETRY_MS),
+            "never sooner"
+        );
+        let spread = 1002 + 4 * HOSTED_RETRY_MS;
+        assert_eq!(check(1002, later(spread)).await.next_check_at, Some(spread));
         let almost = 1000 + HOSTED_UNAVAILABLE_MS - 1;
         assert_eq!(check(almost, no).await.presence, Presence::Present);
         let unclear = CheckResult::Unclear {
@@ -379,6 +403,9 @@ async fn a_file_nobody_can_serve_for_a_day_is_missing() {
             (missing.presence, missing.next_check_at),
             (Presence::Missing, None)
         );
+        let still = check(again + HOSTED_UNAVAILABLE_MS + 1, unclear).await;
+        assert_eq!(still.presence, Presence::Missing);
+        assert_eq!(still.next_check_at, None, "a confirmed loss needs a person");
         let back = check(again + 2 * HOSTED_UNAVAILABLE_MS, CheckResult::Present).await;
         assert_eq!(back.presence, Presence::Returned);
         f.close().await;
@@ -451,6 +478,152 @@ async fn late_reports_never_turn_the_evidence_back() {
         let clear = db.clear_torrent_fault(id, job.generation, 9000);
         assert!(clear.await.expect("clear"));
         assert_eq!(known().await.fault, None);
+        f.close().await;
+    }
+}
+
+/// What a finished listing asks for, beside the files it left out: nothing that is set
+/// already, nothing that was closed, and the doubts nobody looks after.
+#[tokio::test]
+async fn a_listing_keeps_every_wait_and_picks_up_what_was_dropped() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let (client, account, arr) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        db.verify_debrid_account(account, "torbox", &"a".repeat(64), &"f".repeat(64), 1)
+            .await
+            .expect("account");
+        let new = torrent(Some(client), account, 1, 100);
+        let paths = ["a.mkv", "b.mkv", "c.mkv"];
+        let (job, out) = completed(db, &new, "Pack", &paths).await;
+        let [waits, looked_at, closed] = out.hosted()[..] else {
+            panic!("three files")
+        };
+        let check = async |id, at, result| {
+            let check = AccessCheck {
+                generation: job.generation,
+                started_at: at,
+                ended_at: at,
+                result,
+            };
+            let access = db.record_torrent_check(id, &check).await.expect("check");
+            access.expect("applied")
+        };
+        let listing = async |started| {
+            assert!(
+                db.begin_account_listing(account, started)
+                    .await
+                    .expect("begin")
+            );
+            db.finish_account_listing(account, started, started + 10)
+                .await
+                .expect("finish")
+        };
+        let next = async |id| {
+            let file = db.torrent_file(id).await.expect("query").expect("stored");
+            file.access.next_check_at
+        };
+        db.detach_torrents(client, &[job.id], 200)
+            .await
+            .expect("detach");
+
+        // The service asked to be left alone until then.
+        let busy = CheckResult::Unclear {
+            reason: "busy",
+            retry_at: Some(i64::MAX),
+        };
+        check(waits, 1000, busy).await;
+        check(closed, 1000, CheckResult::Absent).await;
+        assert_eq!(
+            db.close_torrent_handoffs(&[closed]).await.expect("close"),
+            1
+        );
+        // A closed file is still looked at when someone asks, and never on its own.
+        let access = check(closed, 1100, busy).await;
+        assert_eq!(
+            (access.presence, access.next_check_at),
+            (Presence::Suspected, None)
+        );
+        assert!(
+            !db.request_torrent_check(closed, 1100)
+                .await
+                .expect("request")
+        );
+        f.exec("UPDATE torrent_files SET next_check_at = 1 WHERE handoff_state = 3")
+            .await;
+        assert_eq!(db.due_torrent_checks(2000, 10).await.expect("due"), []);
+        f.exec("UPDATE torrent_files SET next_check_at = NULL WHERE handoff_state = 3")
+            .await;
+
+        assert_eq!(
+            listing(2000).await,
+            Some(1),
+            "only the one nobody looked at"
+        );
+        assert_eq!(next(waits).await, Some(i64::MAX));
+        assert_eq!(next(looked_at).await, Some(2010));
+        assert_eq!(next(closed).await, None);
+        // A lookup during the listing answered already.
+        db.begin_account_listing(account, 3000)
+            .await
+            .expect("begin");
+        check(looked_at, 3005, CheckResult::Present).await;
+        let finished = db.finish_account_listing(account, 3000, 3010).await;
+        assert_eq!(finished.expect("finish"), Some(0));
+
+        // So did an inconclusive one of a file that was closed then and imported since.
+        let close = db.close_torrent_handoffs(&[looked_at]).await;
+        assert_eq!(close.expect("close"), 1);
+        db.begin_account_listing(account, 3200)
+            .await
+            .expect("begin");
+        assert_eq!(check(looked_at, 3205, busy).await.next_check_at, None);
+        db.record_owner(arr, looked_at, Some(2), "/tv/b.mkv", Some(job.id))
+            .await
+            .expect("owner");
+        let finished = db.finish_account_listing(account, 3200, 3210).await;
+        assert_eq!(finished.expect("finish"), Some(0));
+        assert_eq!(listing(3300).await, Some(1), "the next one asks");
+
+        // Imported after all, the closed file still carries its first miss, and that it is
+        // listed does not end it.
+        db.record_owner(arr, closed, Some(1), "/tv/c.mkv", Some(job.id))
+            .await
+            .expect("owner");
+        db.begin_account_listing(account, 3400)
+            .await
+            .expect("begin");
+        let member = ListedMember {
+            remote_id: "remote",
+            remote_file_id: Some("2"),
+        };
+        let named = db
+            .note_torrents_listed(account, 3400, &[member], 3405)
+            .await;
+        assert_eq!(named.expect("listed"), 1);
+        let finished = db.finish_account_listing(account, 3400, 3410).await;
+        assert_eq!(finished.expect("finish"), Some(1));
+        assert_eq!(next(closed).await, Some(3410));
+
+        // A listing speaks for the time it started, not for lookups that ran meanwhile.
+        f.exec("UPDATE torrent_files SET presence = 0, presence_at = NULL, checked_at = NULL")
+            .await;
+        db.begin_account_listing(account, 5000)
+            .await
+            .expect("begin");
+        let member = ListedMember {
+            remote_id: "remote",
+            remote_file_id: Some("0"),
+        };
+        assert_eq!(
+            db.note_torrents_listed(account, 5000, &[member], 5100)
+                .await
+                .expect("listed"),
+            1
+        );
+        assert_eq!(
+            check(waits, 5050, CheckResult::Absent).await.presence,
+            Presence::Suspected
+        );
         f.close().await;
     }
 }
