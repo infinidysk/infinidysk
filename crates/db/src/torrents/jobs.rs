@@ -258,6 +258,12 @@ fn claim_taken(error: &sqlx::Error) -> bool {
     matches!(error, sqlx::Error::Database(e) if e.constraint() == Some("torrent_jobs_claim"))
 }
 
+/// The folder of `job` as its client names it, without a slash at the end.
+fn folder_of(job: &TorrentJob) -> Option<&str> {
+    let folder = job.storage.as_deref()?.trim_end_matches('/');
+    (!folder.is_empty()).then_some(folder)
+}
+
 fn jobs(rows: Vec<JobRow>) -> Result<Vec<TorrentJob>, Error> {
     rows.into_iter().map(TorrentJob::try_from).collect()
 }
@@ -1068,7 +1074,8 @@ impl Db {
     /// The job an event of Arr `instance` about torrent `hash` means. The Arr names no
     /// generation, so `path`, where it took the file from, decides between them: the job that
     /// handed that path off, then the one whose folder holds it, then the only one with a
-    /// folder. `None` when that leaves no single job; never act on a guess.
+    /// folder. An Arr that sees our files somewhere else names the same category and folder
+    /// below another root. `None` when that leaves no single job; never act on a guess.
     pub async fn torrent_for_arr(
         &self,
         instance: Uuid,
@@ -1092,16 +1099,22 @@ impl Db {
             if let Some(job) = handed.flatten() {
                 return Ok(found.into_iter().find(|j| j.id.0 == job));
             }
-            let holds = |j: &TorrentJob| {
-                j.storage
-                    .as_deref()
-                    .map(|storage| storage.trim_end_matches('/'))
-                    .filter(|storage| !storage.is_empty())
-                    .and_then(|storage| path.strip_prefix(storage))
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            let path = format!("{}/", path.replace('\\', "/").trim_end_matches('/'));
+            let exact = |j: &TorrentJob| {
+                folder_of(j).is_some_and(|folder| path.starts_with(&format!("{folder}/")))
             };
-            if found.iter().any(holds) {
-                found.retain(holds);
+            let mapped = |j: &TorrentJob| {
+                folder_of(j)
+                    .and_then(|folder| {
+                        let (at, _) = folder.rmatch_indices('/').nth(1)?;
+                        Some(format!("{}/", &folder[at..]))
+                    })
+                    .is_some_and(|end| path.contains(&end))
+            };
+            if found.iter().any(exact) {
+                found.retain(exact);
+            } else if found.iter().any(mapped) {
+                found.retain(mapped);
             }
         }
         if found.len() > 1 {
