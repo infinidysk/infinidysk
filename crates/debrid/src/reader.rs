@@ -5,7 +5,9 @@
 //! and says that it waits. The task sends the request the state asks for next. It takes the
 //! next bytes off the connection only while the state has room for them, so the length of a
 //! request does not depend on memory. That matters: one service counts requests and closes
-//! its hosts for an hour, the other needs more than a second to start each one.
+//! its hosts for an hour, the other needs more than a second to start each one. The length
+//! depends on how far the reader went in sequence: 64 MB at first, then four times what came
+//! since the last jump, up to 1 GB.
 //!
 //! Everything the caller can see changes under the state's lock, so a seek, a suspension or
 //! a drop takes effect at once and a late answer finds that its request no longer counts.
@@ -36,8 +38,9 @@ use crate::memory::{Lease, Memory};
 use crate::net::{Body, Fault, STALL};
 use crate::remote::{FileRef, Proof};
 
-/// The longest request of a player.
+/// The first request of a player at a position, and the longest one later.
 const REQUEST: u64 = 64_000_000;
+const LONG_REQUEST: u64 = 1_000_000_000;
 /// The longest request of a probe, and the most one open holds outside the read-ahead limit.
 const PIECE: u64 = 1_000_000;
 /// Read-ahead memory is taken in steps of this size.
@@ -369,11 +372,12 @@ impl State {
         }
         let now = Instant::now();
         let blocked = self.is_blocked();
+        if blocked && self.pos != self.end {
+            // The request that was to cover the skipped bytes is gone.
+            self.jump();
+        }
+        let longest = (4 * self.received).clamp(REQUEST, LONG_REQUEST);
         let (limit, most) = if blocked {
-            if self.pos != self.end {
-                // The request that was to cover the skipped bytes is gone.
-                self.jump();
-            }
             if let Some(at) = self.episode.retry_at.filter(|at| *at > now) {
                 return Plan::At(at);
             }
@@ -385,7 +389,7 @@ impl State {
                 (None, _) => asked,
             };
             let most = match self.mode {
-                ReadMode::Playback => REQUEST,
+                ReadMode::Playback => longest,
                 ReadMode::Probe => PIECE,
             };
             (limit, most)
@@ -410,7 +414,7 @@ impl State {
                 let holds = self.lease.bytes() > 0;
                 return if holds { Plan::Hold } else { Plan::Idle };
             }
-            (limit, REQUEST)
+            (limit, longest)
         };
         let end = limit.min(self.size).min(self.end.saturating_add(most));
         self.fetches += 1;
@@ -1707,6 +1711,23 @@ mod tests {
             rig.play(100_000_000);
             assert_eq!(rig.requests.len(), 2, "the length depends on nothing");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requests_get_longer_while_the_reader_goes_on_in_sequence() {
+        let mut rig = Rig::new(ReadMode::Playback, WINDOW, TOTAL);
+        rig.play(290_000_000);
+        assert_eq!(rig.requests, [0..REQUEST, REQUEST..5 * REQUEST]);
+        rig.play(400_000_000);
+        assert_eq!(rig.requests[2], 5 * REQUEST..1_000_000_000);
+        // It gives its connection up, and the next one goes on at the next byte.
+        rig.park();
+        let next = rig.state().end;
+        rig.play(450_000_000);
+        assert_eq!(rig.requests[3], next..1_000_000_000);
+        rig.state().seek(700_000_000);
+        rig.play(700_000_000 + READ);
+        assert_eq!(rig.requests[4], 700_000_000..700_000_000 + REQUEST);
     }
 
     #[tokio::test(start_paused = true)]
