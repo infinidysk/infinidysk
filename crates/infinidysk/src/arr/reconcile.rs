@@ -808,6 +808,8 @@ impl Discovery {
         })
     }
 
+    /// Reads the library files `candidates`. With `check_dirs`, a library folder that holds one
+    /// of them and is empty or cannot be listed counts as unreadable.
     async fn read_links(
         &self,
         settings: &crate::config::Settings,
@@ -819,7 +821,11 @@ impl Discovery {
         tokio::task::spawn_blocking(move || {
             let mut failed_dirs = Vec::new();
             if check_dirs {
-                for d in &dirs {
+                let used = |d: &&crate::config::LibraryDir| {
+                    let mut paths = candidates.iter().map(|(_, local)| local);
+                    paths.any(|local| local.starts_with(&d.path))
+                };
+                for d in dirs.iter().filter(used) {
                     let reason = match std::fs::read_dir(&d.path)
                         .and_then(|mut entries| entries.next().transpose())
                     {
@@ -861,8 +867,9 @@ impl Discovery {
 
     /// Records `arr` as the owner of files with no download record that a library link or
     /// STRM it lists points at, such as files carried over from another install; reports
-    /// the recorded and unreadable counts. An unreadable or empty library folder
-    /// keeps the scan incomplete while the other folders can still contribute.
+    /// the recorded and unreadable counts. An unreadable or empty library folder that
+    /// holds one of them keeps the scan incomplete while the other folders can still
+    /// contribute.
     async fn adopt_linked(&self, arr: &Arr, files: &[LibraryFile]) -> Result<Adoption, String> {
         let settings = self.config.read().await.settings().clone();
         if settings.imports.library_dirs.is_empty() {
@@ -1591,6 +1598,10 @@ mod tests {
             LibraryFile {
                 id: 13,
                 path: "/tv/100/3.mkv".to_owned(),
+            },
+            LibraryFile {
+                id: 14,
+                path: "/offline/a.mkv".to_owned(),
             },
         ];
 

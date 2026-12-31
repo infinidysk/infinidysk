@@ -1063,6 +1063,48 @@ async fn a_confirmed_loss_spares_what_the_library_links_to() {
     }
 }
 
+/// An empty library folder says nothing about an Arr that has no file in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_library_folder_stops_only_the_arrs_that_use_it() {
+    for torrents in [false, true] {
+        for rig in Rig::all(Profile::Sonarr).await {
+            let arr = &rig.arr;
+            rig.know(arr, true, torrents);
+            let library = rig.full_library(arr).await;
+            let films = rig.dir.path().join("films");
+            std::fs::create_dir(&films).unwrap();
+            rig.save(|settings| {
+                settings.imports.library_dirs.push(LibraryDir {
+                    path: films.display().to_string(),
+                    arr_path: "/films".to_owned(),
+                });
+            })
+            .await;
+            let job = rig.usenet("job", 2).await;
+            for n in [1_u8, 2] {
+                Rig::link(&library, &format!("{n}.mkv"), &job, n.into());
+                rig.import(arr, &job, n.into(), n.into(), &[n.into()], &[])
+                    .await;
+            }
+            assert!(rig.reconcile(arr).await);
+            let remove = |n: i64| {
+                arr.remove(n);
+                std::fs::remove_file(library.join(format!("{n}.mkv"))).unwrap();
+            };
+            remove(1);
+            assert!(rig.reconcile(arr).await, "{torrents}");
+            assert!(!rig.exists(&job, 1).await, "{torrents}");
+            // One of its own files is in there.
+            let path = "/films/1001.mkv".to_owned();
+            arr.lib().files.get_mut(&1001).unwrap().path = path;
+            remove(2);
+            assert!(!rig.reconcile(arr).await, "{torrents}");
+            assert!(rig.exists(&job, 2).await, "{torrents}");
+            rig.close().await;
+        }
+    }
+}
+
 /// Whatever the records say, a held file stays while the library entry of the Arr's current file
 /// leads to it, or cannot be read now.
 #[tokio::test(flavor = "multi_thread")]
