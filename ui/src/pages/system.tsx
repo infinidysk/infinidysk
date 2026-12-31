@@ -574,6 +574,12 @@ function withIds(entries: Schemas["Entry"][]): LogRow[] {
   });
 }
 
+/** Whether some text in `element` is selected, also by a selection that starts above it. */
+function hasSelection(element: HTMLElement) {
+  const selection = getSelection();
+  return !!selection && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(element);
+}
+
 /** Whether someone reads inside `list`: its first child, a marker, is scrolled out of sight, or some of its text is selected. */
 function useReading(list: RefObject<HTMLElement | null>) {
   const [scrolled, setScrolled] = useState(false);
@@ -584,17 +590,15 @@ function useReading(list: RefObject<HTMLElement | null>) {
     // and an observer of the window alone sees no change then.
     const watch = new IntersectionObserver(([entry]) => setScrolled(!entry!.isIntersecting), { rootMargin: "0px 0px 1000000px" });
     watch.observe(element.firstElementChild!);
-    const select = () => {
-      const selection = getSelection();
-      // Also one that starts above the list and ends in it.
-      setSelecting(!!selection && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(element));
-    };
+    const select = () => setSelecting(hasSelection(element));
     document.addEventListener("selectionchange", select);
     return () => {
       watch.disconnect();
       document.removeEventListener("selectionchange", select);
     };
   }, [list]);
+  // When the selected row goes away, such as with another level, no event says so.
+  useEffect(() => setSelecting(hasSelection(list.current!)));
   return scrolled || selecting;
 }
 
@@ -722,7 +726,7 @@ function Logs() {
             {hold && t("system.logs.held")}
           </span>
           {hold && (
-            <div className="bg-popover text-popover-foreground flex min-h-8 max-w-full flex-wrap items-center gap-x-2.5 rounded-lg border py-0.5 pr-1 pl-3 text-xs shadow-md">
+            <div className="bg-popover text-popover-foreground flex min-h-8 max-w-full flex-wrap items-center gap-x-2.5 gap-y-1 rounded-lg border py-0.5 pr-1 pl-3 text-xs shadow-md">
               <Pause className="text-muted-foreground size-3.5" aria-hidden />
               <span className="tabular-nums">{waiting > 0 ? t("system.logs.new", { count: waiting }) : t("system.logs.held")}</span>
               <Button
