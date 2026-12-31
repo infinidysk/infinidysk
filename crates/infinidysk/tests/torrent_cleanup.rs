@@ -33,8 +33,10 @@ const ACCOUNT: Uuid = Uuid::from_u128(7);
 struct Sonarr {
     /// Info hashes in its queue.
     queued: Vec<String>,
-    /// Info hash and dropped path of its imports.
-    imported: Vec<(String, String)>,
+    /// Info hash, dropped path and imported path of its imports.
+    imported: Vec<(String, String, String)>,
+    /// The files it has now.
+    files: Vec<String>,
     down: bool,
 }
 
@@ -67,12 +69,19 @@ async fn answer(State(sonarr): State<Shared>, req: Request) -> axum::response::R
                 .imported
                 .iter()
                 .enumerate()
-                .map(|(n, (hash, path))| {
+                .map(|(n, (hash, dropped, path))| {
                     json!({ "id": n, "downloadId": hash.to_uppercase(), "eventType": "downloadFolderImported",
-                        "data": { "droppedPath": path, "importedPath": "/tv/Show/x.mkv" } })
+                        "data": { "droppedPath": dropped, "importedPath": path } })
                 })
                 .collect();
             json!({ "totalRecords": records.len(), "records": records })
+        }
+        "/api/v3/series" => json!([{ "id": 5 }]),
+        "/api/v3/episodefile" => {
+            let files = sonarr.files.iter().enumerate();
+            files
+                .map(|(n, path)| json!({ "id": n + 100, "path": path, "seriesId": 5 }))
+                .collect()
         }
         _ => json!([]),
     };
@@ -277,7 +286,8 @@ impl Install {
     }
 
     /// A finished torrent `n` of `paths` in `/content/tv/<folder>`, taken off its client's
-    /// list three days ago when `detached`.
+    /// list three days ago when `detached`. A path `a>b` is `a` in the torrent and was
+    /// published as `b`.
     async fn torrent(&self, n: u8, folder: &str, paths: &[&str], detached: bool) -> Torrent {
         let db = &self.db;
         let tv = if let Some(tv) = db.item_by_path("/content/tv").await.unwrap() {
@@ -324,12 +334,13 @@ impl Install {
         };
         let (mut items, mut files) = (vec![dir.clone()], Vec::new());
         for (i, path) in paths.iter().enumerate() {
-            let mut item = Item::child(&dir, path, ItemKind::TorrentFile).unwrap();
+            let (source, name) = path.split_once('>').unwrap_or((path, path));
+            let mut item = Item::child(&dir, name, ItemKind::TorrentFile).unwrap();
             item.size = Some(10);
             files.push(PublishedFile {
                 item: item.id,
                 index: u32::try_from(i).ok(),
-                path: format!("{folder}/{path}"),
+                path: format!("{folder}/{source}"),
                 info_hash: hash,
                 remote_id: n.to_string(),
                 remote_file_id: i.to_string(),
@@ -489,15 +500,35 @@ async fn only_what_nobody_needs_goes_and_only_with_the_whole_library_in_view() {
         fs::remove_file(lib.join("Show/back.mkv")).unwrap();
         assert_eq!(run().await["report"]["removed"], 0);
         install.wait().await;
-        // The last run saw a folder that is not set any more, or nobody knows what it saw.
-        for before in ["[\"/gone\"]", "not json"] {
-            let key = "maintenance.torrent_library_dirs";
+        // Part of the library the last run saw is out of view, or nobody knows what it saw.
+        // Then a person has to look, and the wait starts over.
+        let shown = lib.display();
+        for (before, why) in [
+            (
+                r#"{"kept":1,"links":{"/gone":9}}"#.to_owned(),
+                "/gone was removed",
+            ),
+            (
+                format!(r#"{{"kept":1,"links":{{"{shown}":99}}}}"#),
+                "of the 99 links",
+            ),
+            ("not json".to_owned(), "could not be read"),
+        ] {
+            let key = "maintenance.torrent_baseline";
             install
                 .db
-                .write_config(&[(key, before)], &[])
+                .write_config(&[(key, &before)], &[])
                 .await
                 .unwrap();
-            assert_eq!(run().await["report"]["removed"], 0, "{before}");
+            let report = run().await;
+            assert_eq!(report["report"]["outcome"], "held", "{report}");
+            assert_eq!(report["report"]["deferred"], 1, "{report}");
+            let reason = report["report"]["reason"].as_str().unwrap();
+            assert!(reason.contains(why), "{reason}");
+            let at = report["report"]["at_ms"].clone();
+            let confirm = json!({ "at_ms": at });
+            let report = install.run("report/confirm", confirm).await;
+            assert_eq!(report["report"]["removed"], 0, "{report}");
             install.wait().await;
         }
         let report = run().await;
@@ -528,48 +559,71 @@ async fn an_import_is_given_up_only_when_the_arr_knows_nothing_of_it() {
     for install in Install::all().await {
         let arr = Uuid::now_v7();
         let (state, sonarr) = sonarr().await;
-        let names = ["late.mkv", "linked.mkv", "skipped.mkv"];
+        let names = [
+            "x-late.mkv>Late.mkv",
+            "linked.mkv",
+            "skipped.mkv",
+            "library.mkv",
+        ];
         let pack = install.torrent(1, "pack", &names, true).await;
-        let [late, linked, skipped] = pack.files[..] else {
-            panic!("three files")
+        let [late, linked, skipped, library] = pack.files[..] else {
+            panic!("four files")
         };
         let queued = install.torrent(2, "queued", &["a.mkv"], true).await;
-        let offered = install.torrent(3, "offered", &["a.mkv"], false).await;
+        let offered = install.torrent(3, "offered", &["b.mkv"], false).await;
         let lib = install.root.path().join("lib");
-        install
-            .settings(|s| {
-                s["imports"]["library_dirs"] = json!([{ "path": lib, "arr_path": "/tv" }]);
-                s["arr_instances"] = json!([{ "id": arr, "name": "series",
-                    "profile": "sonarr", "url": format!("http://{sonarr}"), "api_key": "k" }]);
-            })
-            .await;
+        let set = async |arrs: Value| {
+            install
+                .settings(|s| {
+                    s["imports"]["library_dirs"] = json!([{ "path": lib, "arr_path": "/tv" }]);
+                    s["arr_instances"] = arrs;
+                })
+                .await;
+        };
         for n in 0..5 {
             install.link(&format!("other-{n}.mkv"), ItemId::new());
         }
         install.link("linked.mkv", linked);
-        {
-            let mut state = state.lock().unwrap();
-            state.queued = vec![queued.hash.clone()];
-            // Its history names a STRM file for the member.
-            state.imported = vec![(pack.hash.clone(), "/strm/tv/pack/Late.strm".to_owned())];
-            state.down = true;
-        }
         let waiting = async || {
             let mut open = Vec::new();
-            for id in [late, linked, skipped, queued.files[0], offered.files[0]] {
+            for id in [
+                late,
+                linked,
+                skipped,
+                library,
+                queued.files[0],
+                offered.files[0],
+            ] {
                 open.push(install.handoff(id).await == HandoffState::Pending);
             }
             open
         };
         let run = async |body| install.run("run", body).await;
+        set(json!([])).await;
+        let report = run(json!({})).await;
+        assert!(warnings(&report).contains("No enabled Arr"), "{report}");
+        assert_eq!(waiting().await, [true; 6], "there is nobody to ask");
+        {
+            let mut state = state.lock().unwrap();
+            state.queued = vec![queued.hash.clone()];
+            // Its history names the STRM file of the published name.
+            let (dropped, kept) = ("/strm/tv/pack/Late.strm", "/tv/Show/S01E01.strm");
+            state.imported = vec![(pack.hash.clone(), dropped.into(), kept.into())];
+            // This one has no history any more.
+            state.files = vec![kept.into(), "/tv/Show/Library.mkv".into()];
+            state.down = true;
+        }
+        set(json!([{ "id": arr, "name": "series", "profile": "sonarr",
+            "url": format!("http://{sonarr}"), "api_key": "k" }]))
+        .await;
         run(json!({})).await;
-        assert_eq!(waiting().await, [true; 5], "the Arr did not answer");
+        assert_eq!(waiting().await, [true; 6], "the Arr did not answer");
         state.lock().unwrap().down = false;
         let report = run(json!({ "dry_run": true })).await;
-        assert!(warnings(&report).contains("1 files wait"), "{report}");
-        assert_eq!(waiting().await, [true; 5], "a dry run changes nothing");
+        assert!(warnings(&report).contains("1 file waits"), "{report}");
+        assert_eq!(waiting().await, [true; 6], "a dry run changes nothing");
         run(json!({})).await;
-        assert_eq!(waiting().await, [true, true, false, true, true]);
+        assert_eq!(waiting().await, [true, true, false, true, true, true]);
         assert_eq!(install.handoff(skipped).await, HandoffState::Unowned);
 
         // No Arr ever had it, so it goes only when a person says so.
@@ -578,17 +632,36 @@ async fn an_import_is_given_up_only_when_the_arr_knows_nothing_of_it() {
             .prune_torrents(Some(i64::MAX), i64::MAX)
             .await
             .unwrap();
+        let confirm = async |report: &Value| {
+            let at = report["report"]["at_ms"].clone();
+            install.run("report/confirm", json!({ "at_ms": at })).await
+        };
+        let report = run(json!({ "dry_run": true })).await;
+        assert_eq!(paths(&report), ["/content/tv/pack/skipped.mkv"]);
+        assert_eq!(report["report"]["deferred"], 1, "{report}");
+        assert!(
+            warnings(&report).contains("needs another review"),
+            "{report}"
+        );
         run(json!({})).await;
         install.wait().await;
         let report = run(json!({})).await;
         assert_eq!(report["report"]["removed"], 0, "{report}");
+        assert_eq!(report["report"]["deferred"], 1, "a run leaves it alone");
         assert!(warnings(&report).contains("No Arr ever had 1"), "{report}");
+        // What the review deletes at once is what the dry run says it does.
         let report = run(json!({ "dry_run": true })).await;
-        assert_eq!(paths(&report), ["/content/tv/pack/skipped.mkv"]);
-        let at = report["report"]["at_ms"].clone();
-        let report = install.run("report/confirm", json!({ "at_ms": at })).await;
+        assert_eq!(report["report"]["unlinked"], 1);
+        assert_eq!(report["report"]["deferred"], 0, "{report}");
+        let report = confirm(&report).await;
         assert_eq!(report["report"]["removed"], 1, "{report}");
         assert!(!install.exists(skipped).await);
+
+        // An import counts only while the Arr still has the file.
+        state.lock().unwrap().files.clear();
+        run(json!({})).await;
+        assert_eq!(install.handoff(late).await, HandoffState::Unowned);
+        assert_eq!(install.handoff(library).await, HandoffState::Unowned);
 
         // A late import takes a file back that was given up.
         install.owned(arr, late, true).await;
