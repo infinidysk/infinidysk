@@ -687,12 +687,15 @@ impl Queue {
             .collect();
         active
             .into_iter()
-            .filter(|(_, progress)| self.waits_for_slot(progress))
+            .filter(|(id, progress)| self.waits_for_slot(*id, progress))
             .map(|(id, _)| id)
             .collect()
     }
 
-    fn waits_for_slot(&self, progress: &Progress) -> bool {
+    /// Whether no provider that job `id` asks has a slot for it, and none of the slots taken
+    /// there is its own. One that an earlier attempt left hanging is a fault, not a turn to
+    /// wait for.
+    fn waits_for_slot(&self, id: JobId, progress: &Progress) -> bool {
         if progress.only_waiting_for_check() {
             return true;
         }
@@ -700,11 +703,16 @@ impl Queue {
         progress.held() == 0
             && !providers.is_empty()
             && providers.into_iter().all(|provider| {
-                self.client
-                    .provider_background_budget(provider)
-                    .is_some_and(|budget| {
-                        !budget.pool_admits || budget.shared.is_some_and(|(admits, ..)| !admits)
-                    })
+                let Some(budget) = self.client.provider_background_budget(provider) else {
+                    return false;
+                };
+                let pool_full = !budget.pool_admits;
+                let shared_full = budget.shared.filter(|(admits, ..)| !admits);
+                let own =
+                    |providers: &[u16], shared| self.abandoned_on(id, providers, shared).1 > 0;
+                (pool_full || shared_full.is_some())
+                    && !(pool_full && own(&[provider], false))
+                    && !shared_full.is_some_and(|(_, _, peers)| own(&peers, true))
             })
     }
 

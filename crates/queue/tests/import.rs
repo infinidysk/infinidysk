@@ -3568,7 +3568,24 @@ async fn a_retry_behind_its_previous_attempts_hung_request_is_requeued() {
 
     let started = std::time::Instant::now();
     assert!(queue.process_next().await);
-    assert!(queue.process_next().await);
+    let retry = queue.process_next();
+    tokio::pin!(retry);
+    let mut looks = 0;
+    let worked = loop {
+        tokio::select! {
+            worked = &mut retry => break worked,
+            () = tokio::time::sleep(Duration::from_millis(5)) => {
+                looks += usize::from(!queue.progress().is_empty());
+                assert_eq!(
+                    queue.waiting_for_slot(),
+                    [],
+                    "a job behind its own hung request does not wait for its turn"
+                );
+            }
+        }
+    };
+    assert!(worked);
+    assert!(looks > 5, "looked at the retry while it had no slot");
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "the retry was caught while the hung request still held the slot: {:?}",
