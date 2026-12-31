@@ -171,11 +171,24 @@ test("what was added leaves the form, and Real-Debrid waits for a choice", async
   // The line that was pasted twice counts once.
   await expect(dialog.getByRole("listitem")).toHaveCount(2);
   await dialog.getByRole("button", { name: msg("torrents.add.back") }).click();
-  await expect(dialog.getByLabel(msg("torrents.add.links"), { exact: true })).toHaveValue("magnet:?xt=urn:btih:broken");
-  // The choice belonged to that visit of the dialog.
+  const links = dialog.getByLabel(msg("torrents.add.links"), { exact: true });
+  await expect(links).toHaveValue("magnet:?xt=urn:btih:broken");
+  // Nothing typed goes without a question, whichever way the dialog is closed.
+  const question = page.getByRole("alertdialog", { name: msg("common.discard.title") });
+  await page.keyboard.press("Escape");
+  await question.getByRole("button", { name: msg("common.discard.keep") }).click();
+  await expect(question).toHaveCount(0);
+  await expect(links).toHaveValue("magnet:?xt=urn:btih:broken");
   await dialog.getByRole("button", { name: msg("common.cancel") }).click();
+  await question.getByRole("button", { name: msg("common.discard.confirm") }).click();
+  await expect(dialog).toHaveCount(0);
+  // The choice belonged to that visit of the dialog, and so did the link.
   await page.getByRole("button", { name: msg("torrents.add.button") }).first().click();
   for (const choice of await dialog.getByRole("radio").all()) await expect(choice).not.toBeChecked();
+  await expect(links).toHaveValue("");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(question).toHaveCount(0);
 });
 
 test("the tab stays with its jobs when the account is gone, and one switched off is named", async ({ signedIn: page, simulator }) => {

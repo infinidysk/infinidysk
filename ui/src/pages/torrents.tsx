@@ -36,6 +36,7 @@ import {
   ReleaseName,
   RowActions,
   Status,
+  useDiscardGuard,
 } from "../ui";
 import { ArrIssues, Name, QueueTabs, Ring } from "./queue";
 
@@ -590,6 +591,7 @@ function AddTorrents({ open, settings, onClose, onAdded }: { open: boolean; sett
     reset();
   };
   const results = add.data;
+  const guard = useDiscardGuard(count > 0 && !results, close);
   const ready = !!chosen && !!policy && count > 0 && count <= MAX_ADDED && !add.isPending;
   /** Back to the form with what is not in the list yet. The results come in the order of the request. */
   const back = () => {
@@ -603,7 +605,7 @@ function AddTorrents({ open, settings, onClose, onAdded }: { open: boolean; sett
   };
 
   return (
-    <Dialog open={open} onOpenChange={(next) => !next && !add.isPending && close()}>
+    <Dialog open={open} onOpenChange={(next) => !next && !add.isPending && guard.requestClose()}>
       <DialogContent className="scroll-pb-32 sm:max-w-lg sm:scroll-pb-20">
         <DialogHeader>
           <DialogTitle>{t("torrents.add.title")}</DialogTitle>
@@ -754,7 +756,7 @@ function AddTorrents({ open, settings, onClose, onAdded }: { open: boolean; sett
             )}
             {add.isError && <Failure error={add.error} />}
             <DialogFooter className={inView}>
-              <Button type="button" variant="outline" disabled={add.isPending} onClick={close}>
+              <Button type="button" variant="outline" disabled={add.isPending} onClick={guard.requestClose}>
                 {t("common.cancel")}
               </Button>
               <Button disabled={!ready}>
@@ -765,6 +767,7 @@ function AddTorrents({ open, settings, onClose, onAdded }: { open: boolean; sett
           </form>
         )}
       </DialogContent>
+      {guard.dialog}
     </Dialog>
   );
 }
