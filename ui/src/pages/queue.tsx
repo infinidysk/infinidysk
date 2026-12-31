@@ -334,7 +334,8 @@ function AddNzbs() {
     onSuccess: (queued) => {
       if (queued > 0) toast.success(t("queue.add.queued", { count: queued, category: chosen }));
     },
-    onSettled: () => client.invalidateQueries({ queryKey: ["queue"] }),
+    // A refused NZB goes straight to history.
+    onSettled: () => Promise.all(["queue", "history"].map((list) => client.invalidateQueries({ queryKey: [list] }))),
   });
 
   return (

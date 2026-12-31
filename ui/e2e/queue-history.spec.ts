@@ -12,6 +12,8 @@ const more = (page: Page, name: string) => row(page, name).getByRole("button", {
 const action = (page: Page, name: string, label: string) => row(page, name).getByRole("button", { name: label, exact: true });
 
 test("a refused NZB offers no retry or download, says why, and can be removed", async ({ signedIn: page }) => {
+  // No event stream: the page itself reads the history again after an upload.
+  await page.route((url) => url.pathname === "/api/v1/events", (route) => route.abort());
   await page.goto(MAIN.queue.path);
   // A real refusal: the server cannot read the file, so it records a failure and keeps no NZB.
   const answered = page.waitForResponse((answer) => new URL(answer.url()).pathname === "/api/v1/queue" && answer.request().method() === "POST");
