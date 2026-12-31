@@ -5,7 +5,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -74,6 +74,9 @@ impl Drop for Inside {
 pub(super) struct Wire {
     /// Cancelled when the connection is cut.
     pub(super) cut: CancellationToken,
+    /// Every byte the client's side has taken, response heads included.
+    pub(super) written: Arc<AtomicU64>,
+    used: Arc<AtomicBool>,
     flushed: Arc<Notify>,
 }
 
@@ -82,6 +85,11 @@ impl Wire {
     /// drops what it still holds when a body fails, so a body that ends early waits first.
     pub(super) fn flushed(&self) -> Notified<'_> {
         self.flushed.notified()
+    }
+
+    /// Whether this is the first request on the connection. True only once.
+    pub(super) fn is_new(&self) -> bool {
+        !self.used.swap(true, Ordering::SeqCst)
     }
 }
 
@@ -159,41 +167,46 @@ impl axum::serve::Listener for Listener {
     async fn accept(&mut self) -> (Conn, SocketAddr) {
         loop {
             tokio::select! {
-                Some(done) = self.handshakes.join_next() => {
-                    // A failed handshake is the client's business.
-                    if let Ok(Ok(ready)) = done {
-                        return ready;
-                    }
-                }
-                accepted = self.tcp.accept() => {
-                    let Ok((stream, peer)) = accepted else {
-                        // Out of file descriptors, most likely. Some may free up.
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                        continue;
-                    };
-                    let inside = self.connections.enter();
-                    let cut = self
-                        .open
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .child_token();
-                    let tls = self.tls.clone();
-                    self.handshakes.spawn(async move {
-                        stream.set_nodelay(true)?;
-                        let io: Box<dyn Io> = match tls {
-                            None => Box::new(stream),
-                            Some(tls) => Box::new(tls.accept(stream).await?),
-                        };
-                        let conn = Conn {
-                            io,
-                            cancelled: Box::pin(cut.clone().cancelled_owned()),
-                            wire: Wire { cut, flushed: Arc::default() },
-                            _inside: inside,
-                        };
-                        Ok((conn, peer))
-                    });
-                }
-            }
+                            Some(done) = self.handshakes.join_next() => {
+                                // A failed handshake is the client's business.
+                                if let Ok(Ok(ready)) = done {
+                                    return ready;
+                                }
+                            }
+                            accepted = self.tcp.accept() => {
+                                let Ok((stream, peer)) = accepted else {
+                                    // Out of file descriptors, most likely. Some may free up.
+                                    tokio::time::sleep(Duration::from_millis(10)).await;
+                                    continue;
+                                };
+                                let inside = self.connections.enter();
+                                let cut = self
+                                    .open
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .child_token();
+                                let tls = self.tls.clone();
+                                self.handshakes.spawn(async move {
+                                    stream.set_nodelay(true)?;
+                                    let io: Box<dyn Io> = match tls {
+                                        None => Box::new(stream),
+                                        Some(tls) => Box::new(tls.accept(stream).await?),
+                                    };
+                                    let conn = Conn {
+                                        io,
+                                        cancelled: Box::pin(cut.clone().cancelled_owned()),
+                                        wire: Wire {
+            cut,
+            written: Arc::default(),
+            used: Arc::default(),
+            flushed: Arc::default(),
+            },
+                                        _inside: inside,
+                                    };
+                                    Ok((conn, peer))
+                                });
+                            }
+                        }
         }
     }
 
@@ -240,7 +253,11 @@ impl AsyncWrite for Conn {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         self.check(cx)?;
-        Pin::new(&mut self.io).poll_write(cx, buf)
+        let wrote = Pin::new(&mut self.io).poll_write(cx, buf);
+        if let Poll::Ready(Ok(bytes)) = wrote {
+            self.wire.written.fetch_add(bytes as u64, Ordering::SeqCst);
+        }
+        wrote
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
