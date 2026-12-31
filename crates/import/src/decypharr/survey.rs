@@ -683,7 +683,7 @@ impl DebridEntries<'_> {
             let EntrySlot::Debrid(rec) = slot else {
                 continue;
             };
-            if !rec.entry.category.is_empty() {
+            if !rec.entry.category.is_empty() && self.logins.takes(&rec.entry) {
                 categories.insert(rec.entry.category.clone());
             }
             if self.config.strm_active() {
@@ -1452,7 +1452,7 @@ impl fmt::Display for Survey {
         }
         if self.debrid.clients > 0 {
             notes.push(
-                "every Arr and category that used the qBittorrent interface gets a new login, which refuses every torrent until you choose its account and whether it may download",
+                "every Arr and category that used the qBittorrent interface with a supported account gets a new login, which refuses every torrent until you check its account and choose whether it may download",
             );
         }
         if self.debrid.private > 0 {

@@ -103,7 +103,7 @@ fn debrid_settings(install: &Install, settings: &mut Settings, notes: &mut Vec<S
     if !settings.torrents.clients.is_empty() {
         let names = settings.torrents.clients.iter().map(|c| c.name.as_str());
         notes.push(format!(
-            "New torrent client logins: {}. Enter each in its Arr as a qBittorrent client, instead of Decypharr. A login refuses every torrent until you choose its account and whether it may download",
+            "New torrent client logins: {}. Enter each in its Arr as a qBittorrent client, instead of Decypharr. A login refuses every torrent until you check its account and choose whether it may download",
             names.collect::<Vec<_>>().join(", ")
         ));
     }
@@ -271,13 +271,21 @@ pub(super) async fn import(
     if streams {
         notes.push(format!("{signed} signed STRM identities imported. Keep the old URL reachable and configure a public URL. Mount the original export read-only at strm.path and add only a separate writable copy to library folders."));
     }
+    let logins = if saved.torrents.clients.is_empty() {
+        ""
+    } else {
+        " and, for torrents, the new torrent client login"
+    };
     ConfigStore::save_import(db.clone(), saved, default_cache_dir).await?;
     let mut report = survey.to_string();
     for note in notes {
         let _ = writeln!(report, "  - {note}");
     }
     let _ = writeln!(report, "{imported}");
-    report.push_str("Create a new admin account and check the new WebDAV credentials. Set the new SAB key and, for torrents, the new torrent client login in each Arr, and configure the library folders before resuming automation. The pending queue is not migrated.\n");
+    let _ = writeln!(
+        report,
+        "Create a new admin account and check the new WebDAV credentials. Set the new SAB key{logins} in each Arr and configure the library folders before resuming automation. The pending queue is not migrated."
+    );
     let running = serde_json::to_string(crate::update::running())?;
     let mut set = vec![
         (DECYPHARR_STATE_KEY, "\"done\"".to_owned()),

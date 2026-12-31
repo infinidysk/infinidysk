@@ -288,35 +288,53 @@ impl Logins {
             .unwrap_or_else(|| (Home::named(name), Err(Skip::NoAccount)))
     }
 
-    /// A login for everything that used the qBittorrent interface. That interface knew an
-    /// Arr only by its category, so an entry in one proves the use, and so does a debrid
-    /// choice in the settings. Letter case does not count.
+    /// Whether the account that `entry` is served from comes along.
+    pub fn takes(&self, entry: &EntryProto) -> bool {
+        placement(entry).is_ok_and(|(name, _)| self.get(name).1.is_ok())
+    }
+
+    /// A login for everything that used the qBittorrent interface with an account that comes
+    /// along. That interface knew an Arr only by its category, so a job in one of `categories`
+    /// proves the use, and so does a debrid choice in the settings. Letter case does not
+    /// count. An Arr that is bound to any other account gets none: Decypharr still has to do
+    /// its grabs.
     pub fn clients(&self, config: &Config, categories: &BTreeSet<String>) -> Vec<TorrentClient> {
         let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
         let only = match self.accounts.as_slice() {
+            [] => return Vec::new(),
             [only] => Some(only.id),
             _ => None,
         };
-        let arrs = config.arrs.iter().filter_map(|arr| {
-            let name = non_empty(&arr.name)?;
-            let selected = non_empty(&arr.selected_debrid);
-            let used = selected.is_some()
-                || arr.download_uncached.is_some()
-                || categories.iter().any(|category| same(category, name));
-            let account = selected.map_or(only, |selected| self.get(selected).1.ok());
-            used.then_some((name, account))
-        });
-        // An Arr that the settings do not name was still one of these.
-        let others = categories
-            .iter()
-            .filter_map(|c| Some((non_empty(c)?, only)));
         let mut clients: Vec<TorrentClient> = Vec::new();
-        for (name, account) in arrs.chain(others) {
+        let mut stay = Vec::new();
+        let mut add = |name: &str, account| {
             if !clients.iter().any(|c| same(&c.name, name)) {
                 clients.push(TorrentClient {
                     name: name.to_owned(),
                     account,
                 });
+            }
+        };
+        for arr in &config.arrs {
+            let Some(name) = non_empty(&arr.name) else {
+                continue;
+            };
+            let selected = non_empty(&arr.selected_debrid).map(|selected| self.get(selected).1);
+            if matches!(selected, Some(Err(_))) {
+                stay.push(name);
+                continue;
+            }
+            if selected.is_some()
+                || arr.download_uncached.is_some()
+                || categories.iter().any(|category| same(category, name))
+            {
+                add(name, selected.map_or(only, Result::ok));
+            }
+        }
+        // An Arr that the settings do not name was still one of these.
+        for category in categories.iter().filter_map(|c| non_empty(c)) {
+            if !stay.iter().any(|name| same(name, category)) {
+                add(category, only);
             }
         }
         clients
@@ -709,7 +727,7 @@ mod tests {
             ]}"#,
         );
         let logins = Logins::of(&cfg);
-        let categories = ["Tv", "MOVIES", "anime", " "].map(str::to_owned);
+        let categories = ["Tv", "MOVIES", "Music", "anime", " "].map(str::to_owned);
         let clients = logins.clients(&cfg, &BTreeSet::from(categories));
         let found: Vec<_> = clients
             .iter()
@@ -720,11 +738,14 @@ mod tests {
             [
                 ("tv", None),
                 ("movies", Some(logins.accounts[1].id)),
-                ("music", None),
                 // No Arr in the settings has this category.
                 ("anime", None),
             ]
         );
+        // Without an account of ours every login would only refuse.
+        let other = config(r#"{"debrids": [{"name": "alldebrid", "api_key": "placeholder-x"}]}"#);
+        let logins = Logins::of(&other);
+        assert_eq!(logins.clients(&cfg, &BTreeSet::from(["tv".to_owned()])), []);
     }
 
     #[test]
