@@ -358,6 +358,7 @@ async fn a_full_account_holds_new_downloads_for_a_while() {
             rig.hold(&pack, FAST);
             rig.fake
                 .fault(Call::Add, When::Once, ApiFault::error(error));
+            torrents.running_for_long();
             let id = torrents.store(grab(&pack)).await.id;
             torrents.drive(rig.job(id).await, None, None).await;
             let job = rig.job(id).await;
@@ -874,8 +875,8 @@ async fn a_removed_job_adds_nothing_any_more() {
     }
 }
 
-/// Real-Debrid takes an add every 20 seconds. The next job waits without asking anything,
-/// and `TorBox` needs no look before a first add.
+/// Real-Debrid takes an add every 20 seconds, also right after a restart. The next job waits
+/// without asking anything, and `TorBox` needs no look before a first add.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_waits_for_its_turn_without_asking() {
     for rig in Rig::all().await {
@@ -885,6 +886,14 @@ async fn a_job_waits_for_its_turn_without_asking() {
         let (first, second) = (season("Pack"), season("Next Pack"));
         rig.hold(&first, FAST);
         rig.hold(&second, FAST);
+        if !rig.is_torbox() {
+            let (id, now) = (torrents.store(grab(&first)).await.id, now_ms());
+            torrents.drive(rig.job(id).await, None, None).await;
+            assert!(rig.job(id).await.retry_at.unwrap() > now + 50_000);
+            assert_eq!(rig.fake.log().len(), 0, "nothing was asked");
+            torrents.detach(SONARR, &[id]).await.unwrap();
+        }
+        torrents.running_for_long();
         torrents.submit(grab(&first)).await.unwrap();
         torrents.at_rest().await;
         let looks = usize::from(!rig.is_torbox());
@@ -927,6 +936,25 @@ async fn a_magnet_link_is_refused_for_its_files_at_once() {
     }
 }
 
+/// An account can hold a torrent twice, after a crash or when two apps grabbed it in the same
+/// moment. One of the items serves the job.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_of_two_items_is_enough() {
+    for rig in Rig::each(Options::real_debrid).await {
+        let torrents = rig.boot();
+        let pack = season("Pack");
+        rig.hold(&pack, FAST);
+        let items = [(); 2].map(|()| rig.fake.users_item(&pack, Stage::Downloading));
+        let id = torrents.submit(grab(&pack)).await.unwrap().job.id;
+        let job = rig.job(id).await;
+        assert_eq!(job.state, TorrentState::Downloading, "{job:?}");
+        assert!(items.contains(job.remote_id.as_ref().unwrap()));
+        assert_eq!(rig.fake.calls(Call::Add), 0);
+        assert!(rig.fake.touched().is_empty());
+        rig.database.close().await;
+    }
+}
+
 /// A job that ends before it adds anything leaves the turn to the next one.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unused_turn_goes_to_the_next_job() {
@@ -938,6 +966,7 @@ async fn an_unused_turn_goes_to_the_next_job() {
         rig.hold(&first, FAST);
         rig.hold(&second, FAST);
         rig.fake.users_item_with(&first, Stage::Ready, &[0]);
+        torrents.running_for_long();
         refused(&rig, torrents.submit(grab(&first)).await).await;
         torrents.submit(grab(&second)).await.unwrap();
         assert_eq!(rig.fake.calls(Call::Add), 1);

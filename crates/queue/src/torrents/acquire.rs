@@ -109,9 +109,11 @@ impl Torrents {
     /// Takes the account's turn to add at Real-Debrid. Every other job waits without asking.
     fn take_turn(&self, account: Uuid) -> Step<Turn<'_>> {
         let now = now_ms();
-        let after = now.saturating_add(ms(self.timing.between_adds));
+        let between = ms(self.timing.between_adds);
+        let after = now.saturating_add(between);
         let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
-        let next = *turns.get(&account).unwrap_or(&0);
+        let first = self.started.saturating_add(between);
+        let next = *turns.get(&account).unwrap_or(&first);
         if next <= now {
             turns.insert(account, after);
         }
@@ -318,21 +320,11 @@ impl Torrents {
             }
             return Ok(None);
         }
-        // Finished items of one torrent hold the same bytes, so any of them will do.
-        let ready = fit.iter().filter(|(_, ready, ..)| *ready);
-        let best = ready.max_by_key(|(r, _, ours, _)| (*ours, r.added_at, r.id.as_str()));
-        if let Some((remote, ..)) = best {
-            return Ok(Some(remote));
-        }
-        let made: Vec<_> = fit.iter().filter(|(.., new)| *new).collect();
-        match (&fit[..], &made[..]) {
-            ([(remote, ..)], _) | (_, [(remote, ..)]) => Ok(Some(remote)),
-            _ => Err(Stop::End(format!(
-                "This torrent is in the {} account more than once. Remove all but one there, \
-                 then try again.",
-                service.title()
-            ))),
-        }
+        // Items of one torrent end up with the same bytes, so any of them will do.
+        let best = fit
+            .into_iter()
+            .max_by_key(|(r, ready, ours, new)| (*ready, *new, *ours, r.added_at, r.id.as_str()));
+        Ok(best.map(|(remote, ..)| remote))
     }
 
     /// Whether the files selected in `remote` are enough for the job, and deliverable.
