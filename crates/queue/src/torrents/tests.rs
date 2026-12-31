@@ -98,6 +98,8 @@ const QUICK: Timing = Timing {
     held: Duration::from_millis(50),
     full: Duration::from_millis(300),
     between_adds: Duration::from_millis(20),
+    sample: Duration::from_mins(2),
+    copy: Duration::from_mins(5),
 };
 
 const ACCOUNT: Uuid = Uuid::from_u128(7);

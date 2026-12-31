@@ -89,6 +89,10 @@ struct Timing {
     full: Duration,
     /// The time Real-Debrid wants between two adds.
     between_adds: Duration,
+    /// How long one read before or after publishing may take: a sample, or a whole file that a
+    /// handoff copies.
+    sample: Duration,
+    copy: Duration,
 }
 
 impl Default for Timing {
@@ -104,6 +108,8 @@ impl Default for Timing {
             held: Duration::from_mins(1),
             full: Duration::from_mins(5),
             between_adds: Duration::from_secs(20),
+            sample: Duration::from_mins(2),
+            copy: Duration::from_mins(5),
         }
     }
 }
