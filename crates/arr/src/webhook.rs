@@ -224,6 +224,14 @@ pub async fn register(http: &reqwest::Client, arr: &Arr, hook: &Hook<'_>) -> Res
             "onBookFileDelete": true, "onBookFileDeleteForUpgrade": true,
         })
     };
+    if arr.profile == Profile::HolyArrs
+        && let Some(fields) = body.as_object_mut()
+    {
+        fields.retain(|key, _| {
+            !key.starts_with("on")
+                || matches!(key.as_str(), "onDownload" | "onUpgrade" | "onRename")
+        });
+    }
     // forceSave still tests a new enabled webhook, so one the Arr cannot reach would not
     // save: create it with every event off (disabled, untested), then turn them on.
     let id = match (id, arr.profile, s.api) {
