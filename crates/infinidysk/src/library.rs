@@ -883,6 +883,9 @@ impl Library {
     /// Runs previews, conversions, rescans and the C# key sweep, one at a time.
     pub async fn run(self: Arc<Self>) {
         loop {
+            // Subscribe before checking identity so a pass that finishes
+            // between the check and the wait still wakes this conversion.
+            let mut discovery = self.parts.discovery.subscribe_passes();
             self.tick().await;
             let cancel = {
                 let mut job = self.lock();
@@ -913,6 +916,7 @@ impl Library {
             if next != Next::Again || cancel.is_cancelled() {
                 tokio::select! {
                     () = self.wake.notified() => {}
+                    _ = discovery.changed(), if next == Next::Later => {}
                     () = tokio::time::sleep(TICK) => {}
                 }
             }

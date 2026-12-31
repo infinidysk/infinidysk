@@ -428,6 +428,12 @@ impl Discovery {
         }
     }
 
+    /// Each discovery pass publishes when its identity checks finish, even
+    /// when the readiness flag was already true.
+    pub(crate) fn subscribe_passes(&self) -> watch::Receiver<bool> {
+        self.discovered.subscribe()
+    }
+
     /// Asks for a discovery now, such as after an Arr came back online.
     pub fn rediscover(&self) {
         self.rediscover.notify_one();

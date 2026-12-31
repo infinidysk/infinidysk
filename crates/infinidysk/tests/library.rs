@@ -16,6 +16,7 @@ use infinidysk_db::{Conversion, Db, HistoryEntry, Item, JobStatus};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 /// Calls the fake Sonarr received that change something: (path, body).
@@ -117,7 +118,10 @@ async fn convert_leaving(addr: SocketAddr, preview: Value, pending: u64) -> Valu
 
 /// A Sonarr whose one episode file is whichever of `e.mkv` or `e.strm` is in the
 /// library folder (`/tv` on its side), with id 9 or 19.
-async fn fake_sonarr(State(lib): State<PathBuf>, req: Request) -> axum::response::Response {
+async fn fake_sonarr(
+    State((lib, mut ready)): State<(PathBuf, watch::Receiver<bool>)>,
+    req: Request,
+) -> axum::response::Response {
     use axum::response::IntoResponse as _;
 
     let path = req.uri().path().to_owned();
@@ -142,7 +146,13 @@ async fn fake_sonarr(State(lib): State<PathBuf>, req: Request) -> axum::response
     };
     let file_id = file["id"].clone();
     Json(match (method.as_str(), path.as_str()) {
-        ("GET", "/api/v3/system/status") => json!({ "appName": "Sonarr", "version": "4.0.0" }),
+        ("GET", "/api/v3/system/status") => {
+            ready
+                .wait_for(|ok| *ok)
+                .await
+                .expect("the test releases Sonarr's identity response");
+            json!({ "appName": "Sonarr", "version": "4.0.0" })
+        }
         ("GET", "/api/v3/series") => json!([{ "id": 5 }]),
         ("GET", "/api/v3/episodefile") if file_id == 19 && lib.join(".skip-strm").exists() => {
             json!([])
@@ -381,9 +391,10 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
 
     let sonarr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let sonarr = sonarr_listener.local_addr().unwrap();
+    let (ready, status) = watch::channel(false);
     let fake = axum::Router::new()
         .fallback(fake_sonarr)
-        .with_state(lib.clone());
+        .with_state((lib.clone(), status));
     tokio::spawn(async move { axum::serve(sonarr_listener, fake).await });
 
     let db_path = root.join("infinidysk.sqlite");
@@ -407,6 +418,17 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
     settings["health"]["enabled"] = json!(false);
     let (code, _) = admin(addr, "PUT", "/api/v1/settings", &settings.to_string()).await;
     assert_eq!(code, "HTTP/1.1 200 OK");
+
+    // Hold back Sonarr's identity until the conversion waits. Discovery must
+    // resume the same run without another user request or the one-minute tick.
+    check(addr).await;
+    let waiting = until(addr, "identity check", |v| v["state"] == "waiting").await;
+    assert_eq!(
+        waiting["reason"],
+        "waiting for series to confirm its identity"
+    );
+    ready.send_replace(true);
+    until(addr, "identity confirmed", |v| v["state"] == "idle").await;
 
     // Items: an episode Sonarr owns, a video nobody owns, one whose STRM name is taken,
     // one a crash left half converted, and an audiobook Chaptarr owns.
