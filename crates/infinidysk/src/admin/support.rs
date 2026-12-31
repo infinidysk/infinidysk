@@ -29,7 +29,8 @@ use crate::{metrics, quota};
 /// glibc `mallinfo2`, tracked subsystems, THP state, thread names, recent idle trims) and
 /// `status/malloc-info.xml` on Linux glibc. 4: `status/runtime.json` (Tokio runtime load
 /// and scheduler lag). 5: `status/debrid.json`. 6: `status/torrents.json`.
-const PACK_VERSION: u32 = 6;
+/// 7: `status/hosted-health.json`.
+const PACK_VERSION: u32 = 7;
 const MAX_NOTE_CHARS: usize = 10_000;
 const HISTORY: usize = 50;
 const WARNINGS: usize = 1000;
@@ -57,6 +58,10 @@ keeps no copy of it.
                          how many files each serves and when it was last checked.
   status/torrents.json   Torrent jobs, unfinished ones and then the latest finished ones:
                          state, progress and the reason of a wait, failure or refusal.
+  status/hosted-health.json
+                         How the files of each debrid account are doing, and up to 50 files
+                         in trouble, the worst first: state, reason, times and the damaged
+                         byte ranges.
   status/live.json       The latest 2 s sample. reads[].pending lists FUSE requests in the
                          daemon with their stage and age when the pack was built.
   status/resources.json  Memory evidence for the last 10 minutes, one sample per 2 s:
@@ -97,6 +102,11 @@ Timing terms
                  bytes. Not the daemon's request time, not click-to-play.
   first_byte_ms  (reads) Stream wait of the first read that returned bytes. Excludes
                  ordering and lock waits and everything before that read.
+  hosted         (torrent files) link_asked to link_given or link_refused: the service makes
+                 a link. sent to answered: the first byte of its file host. answered to
+                 ended: the transfer. waiting to waited: a read had to wait; summary.causes
+                 splits that time into link, latency (first byte), transfer and other
+                 (a place at the file host, or a pause before the next try).
   no_request_ns  After the first request, time with no read request in the daemon. The
                  kernel, its page cache or the player had it; the pack cannot tell which.
   client_ns      Time between stream reads (Idle events). Includes ordering and lock
@@ -379,6 +389,10 @@ async fn build(
     .await;
     pack.section("status/torrents.json", async {
         super::torrents::recent(admin, i64::try_from(HISTORY).unwrap_or(i64::MAX)).await
+    })
+    .await;
+    pack.section("status/hosted-health.json", async {
+        crate::debrid::health_api::in_trouble(admin).await
     })
     .await;
     let report = crate::upgrade::get_upgrade_report(state());

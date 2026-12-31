@@ -105,6 +105,19 @@ pub(crate) enum Fault {
     Other(Error),
 }
 
+impl Fault {
+    /// [`Error::word`], and what only a file host does.
+    pub(crate) const fn word(&self) -> &'static str {
+        match self {
+            Self::Link(Error::Unavailable(_)) | Self::Fresh(_) | Self::Gap(..) => "link_refused",
+            Self::Host(Error::Throttled { .. }) => "host_closed",
+            Self::Link(error) | Self::Host(error) | Self::Final(error) | Self::Other(error) => {
+                error.word()
+            }
+        }
+    }
+}
+
 impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

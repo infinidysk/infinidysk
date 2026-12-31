@@ -2311,7 +2311,7 @@ async fn support_pack_holds_diagnostics_without_secrets() {
         serde_json::from_str(&text).unwrap()
     };
     let manifest = json(&mut zip, "manifest.json");
-    assert_eq!(manifest["pack_version"], 6);
+    assert_eq!(manifest["pack_version"], 7);
     // Unfinished torrent jobs, then finished ones.
     let torrents = json(&mut zip, "status/torrents.json");
     let none = serde_json::json!({ "torrents": [], "total": 0 });

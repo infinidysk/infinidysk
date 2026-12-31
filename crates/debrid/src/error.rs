@@ -63,6 +63,25 @@ impl Error {
         error.get_ref()?.downcast_ref()
     }
 
+    /// The kind of failure in a word, for a trace. The texts can repeat a service's own.
+    pub(crate) const fn word(&self) -> &'static str {
+        match self {
+            Self::NotCached => "not_cached",
+            Self::Unauthorized => "unauthorized",
+            Self::Plan(_) => "plan",
+            Self::Quota { .. } => "quota",
+            Self::Throttled { .. } => "throttled",
+            Self::Busy => "busy",
+            Self::Refused(_) => "refused",
+            Self::Gone => "gone",
+            Self::Changed => "changed",
+            Self::Unavailable(_) => "unavailable",
+            Self::Timeout => "timeout",
+            Self::Malformed(_) => "malformed",
+            Self::Suspended(_) => "suspended",
+        }
+    }
+
     /// The same request may succeed soon.
     #[must_use]
     pub const fn is_transient(&self) -> bool {
