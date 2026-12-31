@@ -9,7 +9,7 @@ import { api, body, type Schemas } from "../api/client";
 import { ago, bucketTime, bytes, clock, duration, fixed, longDuration, millis, num, pct, rate, seconds, share, stamp } from "../format";
 import type { MessageKey } from "../i18n";
 import { parseImportReport } from "../import-report";
-import { copyText } from "../settings";
+import { copyText, TO_TITLE, useSettings } from "../settings";
 import { cn } from "@/lib/utils";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -251,12 +251,17 @@ function Attention({ live }: { live?: Live }) {
   const paused = useQuery({ queryKey: ["queue", "paused"], queryFn: () => body(api.GET("/api/v1/queue/paused")) }).data?.paused;
   const status = useQuery({ queryKey: ["status"], queryFn: () => body(api.GET("/api/v1/status")) }).data;
   const arr = useQuery({ queryKey: ["arr-status"], queryFn: () => body(api.GET("/api/v1/arr/status")), refetchInterval: 30_000 }).data;
+  const settings = useSettings();
   const actionNeeded = summary?.find((s) => s.state === "action_needed")?.files ?? 0;
   const arrIssues = arr?.instances.reduce((n, i) => n + i.queue_issues.filter((issue) => issue.kind === "download").length, 0) ?? 0;
   const partialQueues =
     arr?.instances.flatMap((i) => i.queue_issues.flatMap((issue) => (issue.kind === "partial_queue" ? [{ name: i.name, total: issue.total }] : []))) ?? [];
   const down = live?.providers.filter((p) => p.open_for_ms != null) ?? [];
   const items: { id: string; to: string; tone: Tone; text: ReactNode }[] = [];
+  // Only once the settings say so: a failed read is no reason to send anyone there.
+  if (settings.isSuccess && settings.data.settings.providers.length === 0) {
+    items.push({ id: "no-provider", to: "/settings/providers", tone: "warning", text: t("overview.attention.no_provider") });
+  }
   if (actionNeeded > 0) items.push({ id: "action-needed", to: "/health", tone: "warning", text: t("overview.attention.action_needed", { count: actionNeeded }) });
   if (arrIssues > 0) items.push({ id: "arr-issues", to: "/queue#arr-issues", tone: "warning", text: t("overview.attention.arr_issues", { count: arrIssues }) });
   for (const q of partialQueues) {
@@ -302,7 +307,11 @@ function Attention({ live }: { live?: Live }) {
       <ul className="bg-card divide-y rounded-lg border">
         {items.map((item) => (
           <li key={item.id}>
-            <Link to={item.to} className="hover:bg-muted/50 flex items-center gap-3 px-4 py-2.5">
+            <Link
+              to={item.to}
+              state={item.to.startsWith("/settings/") ? TO_TITLE : undefined}
+              className="hover:bg-muted/50 flex items-center gap-3 px-4 py-2.5"
+            >
               <Status tone={item.tone} className="min-w-0 flex-1 whitespace-normal">
                 <span>{item.text}</span>
               </Status>

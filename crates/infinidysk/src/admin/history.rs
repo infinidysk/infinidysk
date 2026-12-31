@@ -50,6 +50,8 @@ pub(super) struct HistoryJob {
     created_at: i64,
     /// The job's directory under `/content`, while it exists.
     path: Option<String>,
+    /// The job keeps its NZB, for the NZB download and a retry. A refused submission kept none.
+    has_nzb: bool,
 }
 
 /// Finished jobs, newest first.
@@ -91,6 +93,7 @@ pub(super) async fn get_history(
                 download_seconds: h.download_seconds,
                 created_at: h.created_at,
                 path,
+                has_nzb: h.nzb_blob.is_some(),
             })
             .collect(),
     ))

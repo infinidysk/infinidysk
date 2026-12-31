@@ -3220,6 +3220,8 @@ export interface components {
             download_seconds: number;
             fail_message?: string | null;
             file_name: string;
+            /** @description The job keeps its NZB, for the NZB download and a retry. A refused submission kept none. */
+            has_nzb: boolean;
             /** Format: uuid */
             id: string;
             name: string;

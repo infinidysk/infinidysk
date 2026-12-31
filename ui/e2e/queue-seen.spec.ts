@@ -16,6 +16,7 @@ function finished(n: number): Schemas["HistoryJob"] {
     created_at: Date.UTC(2026, 11, 20) + n,
     total_bytes: 1_000_000,
     download_seconds: 1,
+    has_nzb: true,
   };
 }
 

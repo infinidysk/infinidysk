@@ -1,8 +1,8 @@
 import { type AddressInfo, createServer } from "node:net";
 import { bytes } from "../src/format";
-import { type Schemas, api, expect, savedSettings, test as base } from "./fixtures";
+import { type Schemas, api, expect, openNavigation, savedSettings, test as base } from "./fixtures";
 import { msg, msgText } from "./messages";
-import { SETTINGS, arrived } from "./routes";
+import { MAIN, SETTINGS, arrived } from "./routes";
 
 // No Usenet provider is involved. The "provider" is a loopback port that closes every
 // connection, so the server's own login check fails for a real reason.
@@ -22,12 +22,16 @@ const test = base.extend<object, { port: number }>({
 
 test("a provider that cannot be reached is refused with the reason, and can still be added", async ({ signedIn: page, port }) => {
   const providers = SETTINGS[0]!;
-  await page.goto(providers.path);
+  // The Overview of a new install leads here.
+  await page.goto(MAIN.overview.path);
+  const prompt = page.getByRole("link", { name: msg("overview.attention.no_provider") });
+  await prompt.press("Enter");
   await arrived(page, providers);
   await expect(page.getByText(msg("providers.empty.title"))).toBeVisible();
 
   // An empty list shows the button twice. This is the one beside the section's heading.
   const heading = page.getByRole("heading", { level: 2, name: msg("settings.category.providers.title"), exact: true });
+  await expect(heading).toBeFocused();
   await page.locator("header").filter({ has: heading }).getByRole("button", { name: msg("providers.add") }).click();
   const sheet = page.getByRole("dialog");
   await sheet.getByRole("combobox", { name: msg("providers.sheet.profile") }).click();
@@ -56,6 +60,12 @@ test("a provider that cannot be reached is refused with the reason, and can stil
   expect(saved).toHaveLength(1);
   // The password comes back masked: the server never returns a secret.
   expect(saved[0]).toMatchObject({ name: "Loopback", hostname: "127.0.0.1", port, tls: false, username: "reader", password: "********" });
+
+  // No reload: Overview shows what the save returned.
+  await openNavigation(page);
+  await page.getByRole("navigation", { name: msg("layout.main_nav") }).getByRole("link", { name: msg("layout.nav.overview"), exact: true }).click();
+  await arrived(page, MAIN.overview);
+  await expect(prompt).toHaveCount(0);
 });
 
 test("a speed test needs a budget and consent for the preview it submits", async ({ signedIn: page, port }) => {

@@ -5,6 +5,9 @@ import i18n from "./i18n";
 
 export type Settings = Schemas["Settings"];
 
+/** The history state of a link to a whole category, so its title takes the focus. */
+export const TO_TITLE = { settings: "title" };
+
 /** `refetchInterval` reloads the settings while the page is open, for pages that must notice changes made elsewhere. */
 export function useSettings(refetchInterval?: number) {
   return useQuery({ queryKey: ["settings"], queryFn: () => body(api.GET("/api/v1/settings")), refetchInterval });
