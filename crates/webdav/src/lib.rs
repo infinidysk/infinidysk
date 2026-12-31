@@ -753,7 +753,12 @@ fn failed(error: &infinidysk_vfs::Error) -> Response {
     if matches!(error, infinidysk_vfs::Error::ShuttingDown) {
         return shutting_down_response();
     }
-    tracing::warn!(reason = %error, "webdav request failed");
+    if error.is_account_suspended() {
+        // The account's status says so once, for all of its files.
+        tracing::debug!(reason = %error, "webdav request refused");
+    } else {
+        tracing::warn!(reason = %error, "webdav request failed");
+    }
     if matches!(error, infinidysk_vfs::Error::Hosted(_)) {
         return hosted_unavailable(error);
     }

@@ -901,7 +901,14 @@ impl AsyncRead for Handle {
 #[allow(clippy::significant_drop_tightening)] // False positive: `this` borrows, it drops nothing.
 impl AsyncSeek for Handle {
     fn start_seek(self: Pin<&mut Self>, position: SeekFrom) -> io::Result<()> {
-        Pin::new(&mut self.get_mut().reader).start_seek(position)
+        let this = self.get_mut();
+        // The caller gave up a read that still waited.
+        if this.waiting.take().is_some()
+            && let Some(guard) = &this.session
+        {
+            guard.session.waiting_since.store(0, Ordering::Relaxed);
+        }
+        Pin::new(&mut this.reader).start_seek(position)
     }
 
     fn poll_complete(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
