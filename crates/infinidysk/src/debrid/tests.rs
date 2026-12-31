@@ -183,7 +183,7 @@ impl Running {
 
     /// Opens the first file of a finished pack in the account and reads its first byte.
     async fn open(&self, fake: &FakeDebrid, id: Uuid) -> RangeReader {
-        let pack = Pack::single("placeholder-pack", 3_000_000);
+        let pack = Pack::single("placeholder-pack.mkv", 3_000_000);
         let item = fake.users_item(&pack, Stage::Ready);
         let account = self.account(id);
         let Lookup::Found(remote) = account.remote(&item.into()).await.unwrap() else {
