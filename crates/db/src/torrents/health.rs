@@ -46,6 +46,7 @@ macro_rules! attention {
         "(fault IS NOT NULL OR presence > 1 OR check_reason IS NOT NULL)"
     };
 }
+pub(super) use attention;
 
 /// A hosted item with its record, for [`HostedRow`].
 macro_rules! select_hosted {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::*;
 use infinidysk_db::replacements::{Awaited, Download};
 use infinidysk_db::torrents::{FailedRead, FaultKind, HandoffState};
-use infinidysk_db::{ArrOwner, Superseded, UnownedDelete};
+use infinidysk_db::{ArrOwner, HealthState, HealthStatus, Recheck, Superseded, UnownedDelete};
 
 const fn why(media: &[i64], at: i64) -> Superseded<'_> {
     Superseded {
@@ -76,6 +76,52 @@ async fn an_owner_becomes_one_hold() {
         assert_eq!(db.owner_instances(old).await.expect("owners"), [other]);
         let deleted = db.delete_unowned_exact(old, true, None).await;
         assert_eq!(deleted.expect("delete"), UnownedDelete::Owned);
+        f.close().await;
+    }
+}
+
+/// A person can end a hold, but not while a repair of its file runs. Whoever shows the holds
+/// hears of each change.
+#[tokio::test]
+async fn a_person_ends_a_hold_unless_a_repair_runs() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let tv = category(db, "tv").await;
+        let (entry, items) = nzb_download(db, &tv, "Old").await;
+        let (arr, old) = (Uuid::now_v7(), items[1].id);
+        db.record_owner(arr, old, Some(7), "/tv/old.mkv", Some(entry.id))
+            .await
+            .expect("own");
+        let read = owner(db, arr, old).await;
+        let mut changes = db.subscribe();
+        let mut told = move || std::iter::from_fn(|| changes.try_recv().ok()).count();
+        let hold = db.hold_before(arr, &read, None, &why(&[1], 5)).await;
+        let hold = hold.expect("hold").expect("held");
+        assert_eq!(told(), 1);
+        for state in [HealthState::Repairing, HealthState::Hidden] {
+            let status = HealthStatus {
+                state,
+                ..HealthStatus::default()
+            };
+            db.set_health(old, &status, Recheck::None)
+                .await
+                .expect("health");
+            told();
+            assert!(!db.end_hold(hold.id).await.expect("end"), "{state:?}");
+            assert!(db.is_held(old).await.expect("query"));
+            assert_eq!(told(), 0);
+        }
+        let status = HealthStatus {
+            state: HealthState::ActionNeeded,
+            ..HealthStatus::default()
+        };
+        db.set_health(old, &status, Recheck::None)
+            .await
+            .expect("health");
+        told();
+        assert!(db.end_hold(hold.id).await.expect("end"));
+        assert_eq!(told(), 1);
+        assert!(!db.end_hold(hold.id).await.expect("end"), "once");
         f.close().await;
     }
 }

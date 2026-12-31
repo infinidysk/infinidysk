@@ -695,11 +695,6 @@ async fn added(
 }
 
 async fn hold(admin: &Admin, id: Uuid, paused: bool) -> Result<StatusCode, Fail> {
-    // One that was removed while it was published still finishes, but no list shows it.
-    let job = admin.queue.db().torrent_job(JobId(id)).await?;
-    if !job.is_some_and(|job| job.history_visible) {
-        return Err(Fail::NotFound);
-    }
     match admin.torrents.pause(&[JobId(id)], paused).await? {
         0 => Err(Fail::NotFound),
         _ => Ok(StatusCode::NO_CONTENT),
@@ -732,13 +727,13 @@ pub(super) async fn post_resume(
 
 /// Starts a failed job again from where it can resume, with its account, files and permission.
 ///
-/// A refused submission starts anew. Its app went on to another release already, so it does
-/// not see the job.
+/// One that was added by hand and refused starts anew. One of an app does not: the app went on
+/// to another release and may even have sent this one again.
 #[utoipa::path(post, path = "/api/v1/torrents/{id}/retry", tag = "torrents",
     params(("id" = Uuid, Path)),
     responses((status = 204), (status = 404, body = ApiError),
         (status = 409, body = ApiError,
-            description = "The job did not fail, its account is gone, or the same torrent was added again")))]
+            description = "The job did not fail, it is a refused one of an app, its account is gone, or the same torrent was added again")))]
 pub(super) async fn post_torrent_retry(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<Uuid>,
@@ -747,6 +742,11 @@ pub(super) async fn post_torrent_retry(
     let job = job
         .filter(|job| job.history_visible)
         .ok_or(Fail::NotFound)?;
+    if job.is_refused() && job.origin == TorrentOrigin::Client {
+        return Err(Fail::Conflict(
+            "The app went on to another release. Add the torrent by hand instead.".to_owned(),
+        ));
+    }
     if admin.debrid.accounts().get(job.account).is_none() {
         return Err(Fail::Conflict(
             "The debrid account of this torrent is not in the settings. Add it again, or add \

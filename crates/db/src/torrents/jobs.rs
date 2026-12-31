@@ -742,8 +742,8 @@ impl Db {
     /// folder, its reservation or its remote item. Keeps the account, selection and
     /// permission, and starts a new generation unless its folder is committed: its files
     /// carry the old one. One that was added by hand and refused is offered again, or it could
-    /// be added a second time. `None` when it did not fail, [`Error::TorrentListed`] when the
-    /// same torrent was added again since.
+    /// be added a second time. `None` when it did not fail or was removed,
+    /// [`Error::TorrentListed`] when the same torrent was added again since.
     pub async fn retry_torrent(&self, id: JobId, now: i64) -> Result<Option<TorrentJob>, Error> {
         const RETRY: &str = concat!(
             "UPDATE torrent_jobs SET state = CASE \
@@ -755,7 +755,7 @@ impl Db {
              last_error = NULL, paused = FALSE, \
              client_visible = client_visible OR client_id IS NULL, \
              progress_at = CASE WHEN progress_at IS NULL THEN NULL ELSE $2 END \
-             WHERE id = $1 AND state = 7 RETURNING ",
+             WHERE id = $1 AND state = 7 AND history_visible RETURNING ",
             job_columns!()
         );
         let row: Option<JobRow> = on!(self, pool => sqlx::query_as(RETRY)
@@ -777,7 +777,8 @@ impl Db {
         row.map(TorrentJob::try_from).transpose()
     }
 
-    /// Holds or releases local work on unfinished jobs; returns how many it found.
+    /// Holds or releases local work on unfinished jobs; returns how many it found. One that
+    /// was removed while it is published finishes without a list to resume it from.
     pub async fn pause_torrents(
         &self,
         ids: &[JobId],
@@ -788,7 +789,7 @@ impl Db {
         const PAUSE: &str = "UPDATE torrent_jobs SET updated_at = $3, \
              progress_at = CASE WHEN paused AND NOT $2 AND state IN (2, 3) THEN $3 \
                  ELSE progress_at END, \
-             paused = $2 WHERE id = $1 AND state < 6";
+             paused = $2 WHERE id = $1 AND state < 6 AND history_visible";
         let mut changed = 0;
         on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;

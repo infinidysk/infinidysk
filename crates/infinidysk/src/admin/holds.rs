@@ -7,7 +7,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use infinidysk_core::ItemId;
-use infinidysk_db::{Change, ReplacementHold, now_ms};
+use infinidysk_db::{ReplacementHold, now_ms};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
@@ -126,19 +126,25 @@ fn reason(hold: &ReplacementHold) -> HoldReason {
 }
 
 /// Stops keeping a file for one Arr. The file itself stays: from now on the cleanup jobs
-/// treat it like any other file.
+/// treat it like any other file. Not while a repair of it runs.
 #[utoipa::path(delete, path = "/api/v1/health/kept/{id}", tag = "health",
     params(("id" = Uuid, Path)),
-    responses((status = 204), (status = 404, body = ApiError)))]
+    responses((status = 204), (status = 404, body = ApiError),
+        (status = 409, body = ApiError, description = "A repair of the file runs")))]
 pub(super) async fn delete_kept(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, Fail> {
     let db = admin.vfs.db();
-    if !db.release_hold(id).await? {
+    if db.end_hold(id).await? {
+        tracing::info!(target: "infinidysk::admin", hold = %id, "a person ended the wait for a replacement");
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    if !db.replacement_holds(None).await?.iter().any(|h| h.id == id) {
         return Err(Fail::NotFound);
     }
-    tracing::info!(target: "infinidysk::admin", hold = %id, "a person ended the wait for a replacement");
-    db.notify(Change::Torrents);
-    Ok(StatusCode::NO_CONTENT)
+    Err(Fail::Conflict(
+        "A repair of this file runs now. Wait until it ends, then stop keeping the file."
+            .to_owned(),
+    ))
 }

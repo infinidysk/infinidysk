@@ -952,6 +952,10 @@ async fn a_job_removed_while_it_publishes_leaves_the_list_and_still_finishes() {
         };
         assert_eq!(total(TorrentList::Active).await, 0);
         assert_eq!(total(TorrentList::Unfinished).await, 1);
+        // A pause that comes after it would hold the job where nobody can resume it.
+        let paused = db.pause_torrents(&[stamp.id], true, 950).await;
+        assert_eq!(paused.expect("pause"), 0);
+        assert!(!job(db, stamp.id).await.paused);
 
         // Without an account to read from it ends as failed at once. It was not refused.
         let new = torrent(None, Uuid::now_v7(), 2, 100);
@@ -960,6 +964,8 @@ async fn a_job_removed_while_it_publishes_leaves_the_list_and_still_finishes() {
         let ended = job(db, stamp.id).await;
         assert_eq!(ended.state, TorrentState::Failed);
         assert!(!ended.is_refused());
+        let again = db.retry_torrent(stamp.id, 950).await;
+        assert_eq!(again.expect("retry"), None, "no list shows it");
         f.close().await;
     }
 }

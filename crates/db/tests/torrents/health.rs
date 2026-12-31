@@ -133,6 +133,12 @@ async fn every_state_is_counted_and_listed_as_its_record_says() {
             S::Unknown,
         ];
         assert_eq!(list(None, None).await, worst);
+        // The count beside an account is the length of its list.
+        let files = db.debrid_account_files().await.expect("count");
+        assert_eq!(
+            (files[0].files, files[0].troubled),
+            (9, i64::try_from(worst.len()).expect("few"))
+        );
         assert_eq!(list(Some(account), None).await, worst);
         assert_eq!(list(Some(Uuid::now_v7()), None).await, []);
         assert_eq!(list(None, Some(S::Suspected)).await, [S::Suspected; 2]);
