@@ -7,13 +7,14 @@ import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
 import { type AccountHealth, accountTone, checkTones, fileStates, fileTones, inTrouble, needsSettings, serviceNames } from "../debrid";
 import { ago, bytes, stamp, time } from "../format";
+import { useOutdated } from "../connection";
 import { useUsesTorrents } from "../debrid-accounts";
 import { TO_TITLE } from "../settings";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Fact, Failure, Loading, PAGE, Pager, pageWithin, ReleaseName, Status } from "../ui";
+import { Fact, Failure, Loading, NotRefreshed, PAGE, Pager, pageWithin, ReadFailure, ReleaseName, Status, useReadFailed } from "../ui";
 
 type FileHealth = Schemas["HostedFileHealth"];
 
@@ -37,20 +38,22 @@ export function HostedFiles() {
   const health = useHostedHealth();
   // Files of a removed account show too, but an install that uses no torrents sees neither the wait nor a failure.
   const uses = useUsesTorrents();
+  const failed = useReadFailed(health);
+  const old = useOutdated() || health.isError;
   if (!health.isFetched) return uses ? <Loading /> : null;
-  if (health.data ? health.data.accounts.length === 0 : !uses) return null;
+  if (!health.data?.accounts.length && !(failed && uses)) return null;
   return (
     <section aria-labelledby="hosted-files" className="mb-6">
       <h2 id="hosted-files" className="mb-1 font-medium">
         {t("hosted.title")}
       </h2>
       <p className="text-muted-foreground mb-3 text-pretty">{t("hosted.description")}</p>
-      {health.isError && <Failure error={health.error} className="mb-3" />}
-      {health.data && (
+      <ReadFailure query={health} className="mb-3" />
+      {!!health.data?.accounts.length && (
         <ul className="space-y-3">
           {health.data.accounts.map((account) => (
             <li key={account.account} className="bg-card overflow-hidden rounded-lg border">
-              <Account account={account} />
+              <Account account={account} old={old} />
             </li>
           ))}
         </ul>
@@ -59,7 +62,7 @@ export function HostedFiles() {
   );
 }
 
-function Account({ account: a }: { account: AccountHealth }) {
+function Account({ account: a, old }: { account: AccountHealth; old: boolean }) {
   const { t } = useTranslation();
   const service = serviceNames[a.service];
   return (
@@ -67,7 +70,7 @@ function Account({ account: a }: { account: AccountHealth }) {
       <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2 px-3 py-2.5">
         <div className="min-w-0 flex-1 basis-64 space-y-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <Status tone={accountTone(a)} className="min-w-0">
+            <Status tone={old ? "muted" : accountTone(a)} className="min-w-0">
               <span className="min-w-0 truncate font-medium">{a.name ?? t("explorer.hosted.account_removed")}</span>
             </Status>
             {a.name !== service && <Badge variant="secondary">{service}</Badge>}
@@ -107,6 +110,7 @@ function Files({ account }: { account: string }) {
     refetchInterval: POLL_MS,
     placeholderData: keepPreviousData,
   });
+  const failed = useReadFailed(list);
   const total = list.data?.total ?? 0;
   const settled = !!list.data && !list.isFetching;
   // Files that work again leave the list; once a page empties, show the one before it.
@@ -114,10 +118,10 @@ function Files({ account }: { account: string }) {
     if (settled) setOffset((current) => pageWithin(current, total));
   }, [settled, total]);
   if (!list.data) return list.isError ? <Failure error={list.error} className="mx-3 mb-3" /> : <Loading />;
-  if (total === 0) return null;
+  if (total === 0) return failed ? <NotRefreshed query={list} className="border-t p-3" /> : null;
   return (
     <div className="border-t">
-      {list.isError && <Failure error={list.error} className="m-3 w-auto" />}
+      <NotRefreshed query={list} className="p-3" />
       {/* Its text starts where that of the account above it does. */}
       <Table className={cn("[&_tr>*:first-child]:pl-3 [&_tr>*:last-child]:pr-3", list.isPlaceholderData && "opacity-80")}>
         <TableHeader>
@@ -261,11 +265,11 @@ export function HostedFileHealth({ id, down }: { id: string; down: boolean }) {
   });
   const limits = useHostedHealth(!down).data?.check_access;
   const health = file.data;
-  if (!health) return file.isError ? <Failure error={file.error} /> : null;
+  if (!health) return <ReadFailure query={file} />;
   const seen = Math.max(health.listed_at ?? 0, health.checked_at ?? 0, health.proved_at ?? 0);
   return (
     <section aria-label={t("explorer.details.health")} className="space-y-3 rounded-lg border p-3">
-      {file.isError && <Failure error={file.error} />}
+      <NotRefreshed query={file} />
       {!down && (
         <div className="space-y-1.5">
           <FileState health={health} />

@@ -20,6 +20,7 @@ import {
   type TorrentClient,
   usernameFor,
 } from "../debrid";
+import { useOutdated } from "../connection";
 import { useDebridAccounts } from "../debrid-accounts";
 import { ago, stamp } from "../format";
 import {
@@ -52,6 +53,7 @@ import {
   IconButton,
   inlineLink,
   OptionCards,
+  ReadFailure,
   SettingGroup,
   SettingsPanel,
   Status,
@@ -76,7 +78,9 @@ export function TorrentClients({ first, address, connection }: { /** Nothing is 
   const settings = useSettings();
   const save = usePatchSettings();
   const query = useQueryClient();
-  const accountViews = useDebridAccounts().data;
+  const accountsRead = useDebridAccounts();
+  const accountViews = accountsRead.data;
+  const old = useOutdated() || accountsRead.isError;
   const revision = settings.data?.revision;
   // By revision: a changed login has another status at once.
   const used = useQuery({
@@ -183,6 +187,7 @@ export function TorrentClients({ first, address, connection }: { /** Nothing is 
               </Alert>
             )}
             {save.isError && editing === null && <Failure error={save.error} />}
+            <ReadFailure query={[used, accountsRead]} />
             {clients.length === 0 ? (
               <p className="text-muted-foreground bg-card rounded-lg border p-4">{t("torrent_clients.none")}</p>
             ) : (
@@ -192,13 +197,8 @@ export function TorrentClients({ first, address, connection }: { /** Nothing is 
                     <div className="min-w-0 flex-1 space-y-1.5">
                       <span className="block truncate font-medium">{c.name}</span>
                       <PolicyLine client={c} account={accounts.find((a) => a.id === c.account)} />
-                      <AccountTrouble account={accountViews?.find((a) => a.id === c.account)} />
+                      <AccountTrouble account={accountViews?.find((a) => a.id === c.account)} old={old} />
                       <Use status={used.data?.find((s) => s.id === c.id)} />
-                      {used.isError && (
-                        <p lang="en" className="text-destructive text-xs break-words">
-                          {used.error.message}
-                        </p>
-                      )}
                       <Login client={c} />
                     </div>
                     <div className="flex shrink-0 gap-2 max-sm:[&_button]:size-9">
@@ -277,13 +277,13 @@ function PolicyLine({ client, account }: { client: TorrentClient; account?: Acco
 }
 
 /** An account that serves nothing holds up its app, and is put right on the Debrid page. */
-function AccountTrouble({ account }: { account?: Schemas["DebridAccountView"] }) {
+function AccountTrouble({ account, old }: { account?: Schemas["DebridAccountView"]; old: boolean }) {
   const { t } = useTranslation();
   if (!account || serves(account.state)) return null;
   const tone = accountTones[account.state];
   return (
     <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
-      <Status tone={tone === "muted" ? "warning" : tone}>{t(accountStates[account.state])}</Status>
+      <Status tone={old ? "muted" : tone === "muted" ? "warning" : tone}>{t(accountStates[account.state])}</Status>
       <Link to="/settings/debrid" state={TO_TITLE} className={inlineLink}>
         {t("torrent_clients.account_link")}
       </Link>

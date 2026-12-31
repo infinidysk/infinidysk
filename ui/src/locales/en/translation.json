@@ -1926,9 +1926,11 @@
       "torrents_paused": "Torrents are paused",
       "unknown": {
         "arrs": "Could not check your Arrs",
+        "debrid": "Could not check your debrid accounts",
         "health": "Could not check file health",
         "mount": "Could not check the mount",
-        "queue": "Could not check whether the queue is paused"
+        "queue": "Could not check whether the queue is paused",
+        "torrents": "Could not check whether torrents are paused"
       }
     },
     "bucket": {

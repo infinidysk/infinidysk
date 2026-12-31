@@ -722,7 +722,9 @@ const Lifetime = memo(function Lifetime({ history: h, debridOnly }: { history: H
 function Debrid({ history: h, span }: { history: History; span: Window }) {
   const { t } = useTranslation();
   const settings = useSettings().data?.settings;
-  const accounts = useDebridAccounts(10_000).data;
+  const read = useDebridAccounts(10_000);
+  const accounts = read.data;
+  const old = useOutdated() || read.isError;
   if (!settings) return null;
   const known = settings.debrid.accounts;
   const traffic = new Map(h.debrid.map((d) => [d.account, d]));
@@ -742,6 +744,7 @@ function Debrid({ history: h, span }: { history: History; span: Window }) {
         </Button>
       }
     >
+      <ReadFailure query={read} />
       <Table>
         <TableHeader>
           <TableRow>
@@ -773,7 +776,7 @@ function Debrid({ history: h, span }: { history: History; span: Window }) {
             return (
               <TableRow key={id}>
                 <TableCell className="w-full max-w-0">
-                  <Status tone={now ? accountTones[now.state] : "muted"} className="max-w-full min-w-0">
+                  <Status tone={now && !old ? accountTones[now.state] : "muted"} className="max-w-full min-w-0">
                     <span className={cn("truncate font-medium", !a && "text-muted-foreground")} title={a?.name}>
                       {a ? a.name : t("stats.debrid.removed")}
                     </span>
@@ -799,7 +802,7 @@ function Debrid({ history: h, span }: { history: History; span: Window }) {
                   {seconds(waited_ms)}
                   <div className="text-muted-foreground text-xs">{t("stats.debrid.wait_count", { count: waits })}</div>
                 </TableCell>
-                <TableCell className="text-right tabular-nums">{now ? num(now.usage.open_reads) : "–"}</TableCell>
+                <TableCell className="text-right tabular-nums">{now && !old ? num(now.usage.open_reads) : "–"}</TableCell>
               </TableRow>
             );
           })}

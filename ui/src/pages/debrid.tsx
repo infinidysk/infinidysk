@@ -15,6 +15,7 @@ import {
   services,
   tokenPages,
 } from "../debrid";
+import { useOutdated } from "../connection";
 import { DEBRID_ACCOUNTS, useDebridAccounts } from "../debrid-accounts";
 import { ago, bytes, date, num, stamp } from "../format";
 import { draftRevision, type Editing, MASK, notAPassword, rebased, staleEntry, StaleSettings, usePatchSettings, useSettings, uuid } from "../settings";
@@ -24,7 +25,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { ConfirmButton, EditorSheet, Empty, Fact, Failure, Field, FieldGroup, IconButton, inlineLink, Loading, SettingsSection, Status, Toggle } from "../ui";
+import { ConfirmButton, EditorSheet, Empty, Fact, Failure, Field, FieldGroup, IconButton, inlineLink, Loading, ReadFailure, SettingsSection, Status, Toggle } from "../ui";
 
 type Account = Schemas["DebridAccount"];
 type Plan = Schemas["DebridPlan"];
@@ -38,6 +39,7 @@ export function DebridAccounts({ title, description }: { title: string; descript
   const save = usePatchSettings();
   const client = useQueryClient();
   const status = useDebridAccounts(5000, true);
+  const old = useOutdated() || status.isError;
   const [editing, setEditing] = useState<Editing<Account> | null>(null);
 
   // A failed refresh keeps the cached settings, and with them an open editor. Settings shows the error above.
@@ -92,7 +94,7 @@ export function DebridAccounts({ title, description }: { title: string; descript
         </Alert>
       )}
       {save.isError && editing === null && <Failure error={save.error} />}
-      {status.isError && <Failure error={status.error} />}
+      <ReadFailure query={status} />
       {view.settings.network.provider_proxy.enabled && (
         <Alert>
           <TriangleAlert className="text-warning-text" />
@@ -122,7 +124,7 @@ export function DebridAccounts({ title, description }: { title: string; descript
                     {a.name !== serviceNames[a.service] && <Badge variant="secondary">{serviceNames[a.service]}</Badge>}
                     {a.enabled === false && <Badge variant="outline">{t("common.disabled")}</Badge>}
                   </div>
-                  <Summary account={viewOf(a.id)} onToken={locked ? undefined : edit} />
+                  <Summary account={viewOf(a.id)} old={old} onToken={locked ? undefined : edit} />
                 </div>
                 <div className="flex shrink-0 gap-2 max-sm:[&_button]:size-9">
                   <IconButton
@@ -194,6 +196,8 @@ export function DebridAccounts({ title, description }: { title: string; descript
         stale={stale}
         locked={locked}
         status={editing?.saved ? viewOf(editing.initial.id) : undefined}
+        read={status}
+        old={old}
         error={editing ? save.error : null}
         saving={save.isPending}
         onSave={onSave}
@@ -242,7 +246,8 @@ function Limits({ plan }: { plan: Plan }) {
 }
 
 /** How an account is doing: its state and plan, what depends on it, and what to do when it serves nothing. */
-function Summary({ account: a, onToken }: { account?: AccountView; /** Opens the editor, where a new token goes. */ onToken?: () => void }) {
+/** `old`: it could not be renewed. `onToken` opens the editor, where a new token goes. */
+function Summary({ account: a, old, onToken }: { account?: AccountView; old: boolean; onToken?: () => void }) {
   const { t } = useTranslation();
   if (!a) return null;
   const tone = accountTones[a.state];
@@ -252,7 +257,7 @@ function Summary({ account: a, onToken }: { account?: AccountView; /** Opens the
       {/* The badge beside the name says that it is disabled. */}
       {a.state !== "disabled" && (
         <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-          <Status tone={tone}>{t(accountStates[a.state])}</Status>
+          <Status tone={old ? "muted" : tone}>{t(accountStates[a.state])}</Status>
           {a.plan && (
             <span className="text-muted-foreground">
               <PlanLine plan={a.plan} />
@@ -337,6 +342,8 @@ function AccountSheet({
   stale,
   locked,
   status,
+  read,
+  old,
   error,
   saving,
   onSave,
@@ -348,6 +355,9 @@ function AccountSheet({
   stale: "changed" | "removed" | null;
   locked: boolean;
   status?: AccountView;
+  /** The read that `status` is from, and whether it is `old`. */
+  read: ReturnType<typeof useDebridAccounts>;
+  old: boolean;
   error: Error | null;
   saving: boolean;
   onSave: (account: Account) => void;
@@ -441,7 +451,13 @@ function AccountSheet({
             />
           </fieldset>
           {!stale && <TokenTest key={`${draft.service}|${draft.token}`} account={draft} existing={existing} />}
-          {status && !isNew && <Facts account={status} />}
+          {status && !isNew && (
+            <>
+              {/* The sheet covers the notice of the page. `EditorSheet` speaks while the whole server is away. */}
+              <ReadFailure query={read} />
+              <Facts account={status} old={old} />
+            </>
+          )}
         </>
       )}
     </EditorSheet>
@@ -487,7 +503,7 @@ function TokenTest({ account, existing }: { account: Account; existing: boolean 
 }
 
 /** What the last look and the traffic of this run say about a saved account. */
-function Facts({ account: a }: { account: AccountView }) {
+function Facts({ account: a, old }: { account: AccountView; old: boolean }) {
   const { t } = useTranslation();
   return (
     <FieldGroup title={t("debrid.facts.title")}>
@@ -497,7 +513,7 @@ function Facts({ account: a }: { account: AccountView }) {
           {a.checked_at != null ? ago(a.checked_at) : "–"}
         </Fact>
         <Fact label={t("debrid.facts.files")}>{num(a.files)}</Fact>
-        <Fact label={t("debrid.facts.open")}>{num(a.usage.open_reads)}</Fact>
+        <Fact label={t("debrid.facts.open")}>{old ? "–" : num(a.usage.open_reads)}</Fact>
         <Fact label={t("debrid.facts.received")}>{bytes(a.usage.fetched_bytes)}</Fact>
         <Fact label={t("debrid.facts.served")}>{bytes(a.usage.served_bytes)}</Fact>
         <Fact label={t("debrid.facts.requests")}>{num(a.usage.api_requests + a.usage.file_requests)}</Fact>

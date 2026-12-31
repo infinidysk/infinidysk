@@ -258,6 +258,8 @@ const unknownChecks = {
   queue: "overview.attention.unknown.queue",
   mount: "overview.attention.unknown.mount",
   arrs: "overview.attention.unknown.arrs",
+  debrid: "overview.attention.unknown.debrid",
+  torrents: "overview.attention.unknown.torrents",
 } as const satisfies Record<string, MessageKey>;
 
 /** What needs a decision now; each row links to where it is fixed. Renders nothing when all is well. */
@@ -270,14 +272,17 @@ function Attention({ live }: { live?: Live }) {
     queue: useQuery({ queryKey: ["queue", "paused"], queryFn: () => body(api.GET("/api/v1/queue/paused")) }),
     mount: useQuery({ queryKey: ["status"], queryFn: () => body(api.GET("/api/v1/status")) }),
     arrs: useQuery({ queryKey: ["arr-status"], queryFn: () => body(api.GET("/api/v1/arr/status")), refetchInterval: 30_000 }),
+    // Neither runs on an install that uses no torrents.
+    debrid: useDebridAccounts(),
+    torrents: useTorrentsPaused(),
   };
   const summary = checks.health.data;
   const paused = checks.queue.data?.paused;
   const status = checks.mount.data;
   const arr = checks.arrs.data;
   const settings = useSettings().data?.settings;
-  const accounts = useDebridAccounts();
-  const torrentsPaused = useTorrentsPaused();
+  const accounts = checks.debrid;
+  const torrentsPaused = checks.torrents.data?.paused;
   // The notices about the Arrs are on both tabs. Without Usenet, the first one has nothing else to show.
   const queuePage = useDebridOnly() ? "/queue/torrents" : "/queue";
   const actionNeeded = summary?.find((s) => s.state === "action_needed")?.files ?? 0;
@@ -703,7 +708,8 @@ function Now({ live }: { live: Live }) {
   const { t } = useTranslation();
   const { at } = useConnection();
   const old = useOutdated();
-  const accounts = useDebridAccounts().data ?? [];
+  const debrid = useDebridAccounts().data;
+  const accounts = debrid ?? [];
   const debridOnly = useDebridOnly();
   const received = accounts.reduce((n, a) => n + a.usage.fetched_bytes, 0);
   const waited = accounts.reduce((n, a) => n + a.usage.waited_ms, 0);
@@ -736,9 +742,9 @@ function Now({ live }: { live: Live }) {
         // Connections, articles and provider errors stay at zero without Usenet, so they say nothing there.
         tiles={debridOnly ? [
           [t("overview.now.open_files"), num(live.reads.length)],
-          [t("overview.now.throughput"), rate(live.read_bps), `${bytes(live.read_minute)} / min`],
-          [t("overview.now.from_debrid"), bytes(received), t("overview.now.since_start")],
-          [t("overview.now.waited"), seconds(waited), t("overview.now.waited_hint")],
+          [t("overview.now.throughput"), old ? "–" : rate(live.read_bps), !old && `${bytes(live.read_minute)} / min`],
+          [t("overview.now.from_debrid"), debrid ? bytes(received) : "–", t("overview.now.since_start")],
+          [t("overview.now.waited"), debrid ? seconds(waited) : "–", t("overview.now.waited_hint")],
         ] : [
           [
             // It counts open files: a paused player keeps one open at 0 B/s.

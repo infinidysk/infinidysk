@@ -28,13 +28,12 @@ export function useTorrentTab(): boolean {
 }
 
 /** Whether a person has paused all torrents. */
-export function useTorrentsPaused(): boolean {
-  const paused = useQuery({
+export function useTorrentsPaused() {
+  return useQuery({
     queryKey: ["torrents", "paused"],
     queryFn: () => body(api.GET("/api/v1/torrents/paused")),
     enabled: useUsesTorrents(),
   });
-  return !!paused.data?.paused;
 }
 
 export const DEBRID_ACCOUNTS = ["debrid", "accounts"];
