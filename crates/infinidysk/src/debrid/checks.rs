@@ -15,8 +15,8 @@
 //! `TorBox`. A live Real-Debrid file costs two requests. So 5,000 files need 10,000 in seven
 //! days, or 1,430 a day: one file every two minutes, a sixth of what ten seconds allow. The
 //! gap shrinks only from 20,000 files on, so that a cycle still fits into its seven days. The
-//! rest is for lookups of files in doubt, where one dead link in a pack costs a request for
-//! each of its files. While something plays or imports there is one piece of work a minute,
+//! rest is for lookups of files in doubt, where a dead link costs a request for each file of
+//! its torrent and answers for all of them. While something plays or imports there is one piece of work a minute,
 //! or as many as the cycle needs from 8,000 files on. What was missed while infinidysk was
 //! off is not made up for: the next list is one list, and the links keep their pace.
 //!
@@ -34,7 +34,7 @@ use infinidysk_db::torrents::{
     HostedState, Presence, TorrentFile,
 };
 use infinidysk_debrid::{
-    Account, Error, FileState, Lookup, Page, Remote, RemoteState, Service, Suspension,
+    Account, Error, FileRef, FileState, Page, Remote, RemoteState, Service, Suspension,
 };
 use infinidysk_health::Settings as HealthSettings;
 use infinidysk_vfs::file_ref;
@@ -413,20 +413,22 @@ impl Checks {
 
     /// Does the next piece of work that is due.
     async fn work(&self, id: Uuid, account: &Account, now: i64) -> Result<Work, Stop> {
-        let links = account.service() == Service::RealDebrid;
-        // Only links have a cycle of their own. A list answers for all files at once.
-        let files = if links {
-            i64::try_from(self.db.watched_torrent_files(id).await?).unwrap_or(i64::MAX)
-        } else {
-            i64::from(self.db.has_files_at(id).await?)
-        };
-        let row = if files == 0 {
-            None
-        } else {
+        // Also when all of them are lost: one that plays again asks for a lookup.
+        let row = if self.db.has_files_at(id).await? {
             self.db.debrid_account(id).await?
+        } else {
+            None
         };
         let Some(row) = row else {
             return Ok(Work::Idle(now + millis(TICK)));
+        };
+        let links = account.service() == Service::RealDebrid;
+        // Only links have a cycle of their own. A list answers for all files at once.
+        let files = if links {
+            let watched = self.db.watched_torrent_files(id).await?;
+            i64::try_from(watched).unwrap_or(i64::MAX).max(1)
+        } else {
+            1
         };
         let (list_at, link_at, revived) = self.pace(id, |pace| {
             pace.files = files;
@@ -555,48 +557,21 @@ impl Checks {
             .db
             .remote_torrent_files(account.id(), &[&file.remote_id])
             .await?;
-        group.retain(|f| f.handoff != HandoffState::Unowned || f.item == file.item);
-        let item = file.remote_id.clone().into();
-        let mut started = self.now();
-        let found = if account.service() == Service::TorBox {
-            // The item's own page names every file.
-            match answer(account.remote(&item)).await {
-                Ok(Lookup::Gone) => Ok(group.into_iter().map(|f| (f, Found::Absent)).collect()),
-                Ok(Lookup::Found(remote)) => group
-                    .into_iter()
-                    .map(|f| {
-                        let found = read(file_ref(&f).listed(&remote), account.service())?;
-                        Ok((f, found))
-                    })
-                    .collect(),
-                Err(error) => Err(error),
+        group.retain(|f| f.handoff != HandoffState::Unowned && f.item != file.item);
+        group.insert(0, file.clone());
+        let started = self.now();
+        let asked: Vec<FileRef> = group.iter().map(file_ref).collect();
+        let found = answer(account.check_item(&asked)).await.and_then(|says| {
+            let said = group.into_iter().zip(says);
+            let said = said.filter_map(|(file, says)| Some((file, says?)));
+            said.map(|(file, says)| Ok((file, read(says, account.service())?)))
+                .collect::<Result<Vec<_>, Error>>()
+        });
+        match found {
+            Ok(found) => {
+                self.settle(&found, started).await?;
+                Ok(())
             }
-        } else {
-            match ask(account, file).await {
-                // Either the link is dead or the whole item is gone.
-                Ok(Found::Absent) if group.len() > 1 => {
-                    let asked = self.now();
-                    let gone = match answer(account.remote(&item)).await {
-                        Ok(Lookup::Gone) => true,
-                        Ok(Lookup::Found(remote)) => remote.state == RemoteState::Expired,
-                        Err(error) => {
-                            let found = [(file.clone(), Found::Absent)];
-                            self.settle(&found, started).await?;
-                            return Err(Stop::Service(error));
-                        }
-                    };
-                    if gone {
-                        started = asked;
-                    } else {
-                        group.retain(|f| f.item == file.item);
-                    }
-                    Ok(group.into_iter().map(|f| (f, Found::Absent)).collect())
-                }
-                found => found.map(|found| vec![(file.clone(), found)]),
-            }
-        };
-        let found: Vec<(TorrentFile, Found)> = match found {
-            Ok(found) => found,
             Err(error) => {
                 // A refused account says nothing about the file, and it stays due.
                 if !matches!(
@@ -606,11 +581,9 @@ impl Checks {
                     let found = Found::Unclear(sentence(&error.to_string()));
                     self.settle(&[(file.clone(), found)], started).await?;
                 }
-                return Err(Stop::Service(error));
+                Err(Stop::Service(error))
             }
-        };
-        self.settle(&found, started).await?;
-        Ok(())
+        }
     }
 
     /// Records what a lookup that began at `started` found, and tells of what is lost now.

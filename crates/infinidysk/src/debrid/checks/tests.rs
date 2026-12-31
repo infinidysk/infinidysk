@@ -14,7 +14,7 @@ use infinidysk_db::torrents::{
     TorrentStep, TorrentSubmission, TorrentWork,
 };
 use infinidysk_db::{Item, now_ms};
-use infinidysk_debrid::match_files;
+use infinidysk_debrid::{Lookup, match_files};
 use infinidysk_testkit::debrid::{
     ApiFault, Call, FakeDebrid, HostFault, ListChange, Options, Pack, Service as Fake, Stage,
     Supply, Target, When,
@@ -443,10 +443,11 @@ async fn an_item_that_vanishes_is_missing_after_two_answers_and_told_once() {
             let before = rig.fake.calls(Call::Item);
             rig.settle().await;
             assert_eq!(rig.states(&ids).await, [S::Suspected; 3]);
-            // One answer about the item covers its files. Real-Debrid is asked about the
-            // file first.
-            let asked = if service == Fake::TorBox { 1 } else { 2 };
-            assert_eq!(rig.fake.calls(Call::Item) - before, asked);
+            assert_eq!(
+                rig.fake.calls(Call::Item) - before,
+                1,
+                "one answer covers the whole item"
+            );
             assert_eq!(rig.log.count("no longer serves files"), 0);
             rig.advance(10 * MINUTE);
             rig.settle().await;
@@ -677,11 +678,47 @@ async fn a_dead_link_shows_behind_an_item_that_says_downloaded() {
         assert_eq!(rig.states(&ids).await, [S::Missing; 2]);
         let health = rig.checks.hosted_file(ids[0]).await.unwrap();
         assert!(health.summary.contains("for a day"), "{}", health.summary);
-        assert_eq!(
-            rig.log.count("no longer serves files"),
-            2,
-            "found on two days"
-        );
+        assert_eq!(rig.log.count("no longer serves files"), 1);
+        rig.assert_harmless();
+        rig.close().await;
+    }
+}
+
+/// The links of one torrent die together. One scan of them answers for all of its files, and
+/// one message tells of them.
+#[tokio::test]
+async fn a_dead_pack_costs_one_scan_for_each_try() {
+    for rig in Rig::all(Fake::RealDebrid).await {
+        let hook = rig.webhook().await;
+        let ids = rig.publish(&season(24)).await;
+        rig.settle().await;
+        rig.fake.expire_item(&rig.remote(ids[0]).await);
+        rig.advance(LINK_EVERY);
+        let from = rig.fake.log().len();
+        rig.settle().await;
+        assert_eq!(rig.states(&ids).await, [S::Unavailable; 24]);
+        assert_eq!(rig.fake.calls(Call::Check), 24, "one for each link");
+        // The next try is due within the day. This one comes after it.
+        rig.advance(25 * HOUR);
+        rig.settle().await;
+        assert_eq!(rig.states(&ids).await, [S::Missing; 24]);
+        assert_eq!(rig.fake.calls(Call::Check), 48);
+        let all = rig.fake.log().len() - from;
+        assert!(all <= 2 * 25 + 4, "{all} requests for two tries");
+        let told = told(&hook, 1).await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].1.contains("and 23 more files"), "{told:?}");
+
+        // All that the account has is lost, and still somebody asks when one plays again.
+        rig.advance(HOUR);
+        let looked = rig.fake.calls(Call::Item);
+        rig.fake.remove_item(&rig.remote(ids[0]).await);
+        rig.db
+            .request_torrent_check(ids[3], rig.now())
+            .await
+            .unwrap();
+        rig.settle().await;
+        assert_eq!(rig.fake.calls(Call::Item), looked + 1);
         rig.assert_harmless();
         rig.close().await;
     }
@@ -1097,6 +1134,10 @@ async fn check_access_tells_a_bad_file_from_an_absent_one_and_from_an_outage() {
         let requests = rig.fake.host().requests().len();
         let report = rig.checks.check_access(id).await.unwrap();
         assert_eq!(report.result, AccessResult::Unknown);
+        assert_eq!(
+            report.message,
+            "The service did not answer. Nothing new is known about this file. Try again later."
+        );
         assert_eq!(
             report.health.state,
             S::ReadFailed,
