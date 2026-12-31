@@ -345,6 +345,7 @@ async fn two_permanent_symlinks_to_one_externally_owned_item_both_record_holds()
         queue,
     )
     .unwrap();
+    discovery.discovered.send_replace(true);
     let arr = app::to_arr(&holy);
     assert_eq!(
         discovery.reconcile(vec![arr.clone()]).await,
