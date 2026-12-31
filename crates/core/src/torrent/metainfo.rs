@@ -1,0 +1,606 @@
+//! Torrent files.
+
+use std::fmt;
+
+use sha1::{Digest as _, Sha1};
+
+use super::bencode::Raw;
+use super::magnet::{plain_name, public_trackers};
+use super::manifest::Layout;
+use super::{Error, InfoHash, MAX_PATH_BYTES, MAX_PATH_DEPTH, MAX_TORRENT_BYTES};
+use super::{Magnet, Manifest, ManifestFile};
+
+const PIECE_HASH_LEN: usize = 20;
+
+/// A torrent file with a v1 info hash, reduced to what we keep and forward.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Metainfo {
+    pub hash: InfoHash,
+    pub name: String,
+    /// Without padding files. See [`ManifestFile::index`].
+    pub files: Vec<ManifestFile>,
+    /// The encoded `info` dictionary exactly as received. Its SHA-1 is `hash`.
+    info: Vec<u8>,
+    trackers: Vec<String>,
+}
+
+/// Leaves out names and trackers, which must not reach a log.
+impl fmt::Debug for Metainfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Metainfo")
+            .field("hash", &self.hash)
+            .field("files", &self.files.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Metainfo {
+    pub fn parse(input: &[u8]) -> Result<Self, Error> {
+        if input.len() > MAX_TORRENT_BYTES {
+            return Err(Error::TooLarge);
+        }
+        let [info, private, announce, tiers] =
+            Raw::parse(input)?.fields(["info", "private", "announce", "announce-list"])?;
+        let info = info.ok_or(Error::Malformed("it has no info dictionary"))?;
+        let encoded = info.encoded();
+        let info = Info::read(info)?;
+        // The flag belongs in the info dictionary. Beside it, it still states the intent.
+        if info.private || is_private(private) {
+            return Err(Error::Private);
+        }
+        let (name, files) = info.layout()?;
+
+        let tiers = tiers.and_then(Raw::list).into_iter().flatten();
+        let tiers = tiers.filter_map(Raw::list).flatten();
+        let trackers = announce.into_iter().chain(tiers);
+        Ok(Self {
+            hash: InfoHash(Sha1::digest(encoded).into()),
+            name,
+            files,
+            info: encoded.to_vec(),
+            trackers: public_trackers(
+                trackers.filter_map(|url| std::str::from_utf8(url.bytes()?).ok()),
+            ),
+        })
+    }
+
+    pub fn manifest(&self) -> Manifest {
+        Manifest {
+            hash: self.hash,
+            name: self.name.clone(),
+            files: self.files.clone(),
+            indexed: true,
+        }
+    }
+
+    pub fn magnet(&self) -> Magnet {
+        Magnet {
+            hash: self.hash,
+            name: plain_name(&self.name),
+            trackers: self.trackers.clone(),
+        }
+    }
+
+    /// A torrent file that is safe to forward: the untouched `info` bytes and the public
+    /// trackers. Comments, web seeds, creation data and every unknown field are gone.
+    // ponytail: a hybrid torrent also loses its `piece layers`, which only v2 needs. Copy
+    // them, checked against the file tree, if a service refuses hybrids without them.
+    pub fn sanitized(&self) -> Vec<u8> {
+        let mut out = b"d".to_vec();
+        if let Some(first) = self.trackers.first() {
+            out.extend(b"8:announce");
+            put(&mut out, first);
+            out.extend(b"13:announce-listl");
+            for tracker in &self.trackers {
+                out.push(b'l');
+                put(&mut out, tracker);
+                out.push(b'e');
+            }
+            out.push(b'e');
+        }
+        out.extend(b"4:info");
+        out.extend(&self.info);
+        out.push(b'e');
+        out
+    }
+}
+
+fn put(out: &mut Vec<u8>, text: &str) {
+    out.extend(text.len().to_string().bytes());
+    out.push(b':');
+    out.extend(text.bytes());
+}
+
+/// The fields of an `info` dictionary that decide identity and layout.
+struct Info<'a> {
+    private: bool,
+    name: Option<Raw<'a>>,
+    name_utf8: Option<Raw<'a>>,
+    length: Option<Raw<'a>>,
+    files: Option<Raw<'a>>,
+    attr: Option<Raw<'a>>,
+    pieces: Option<Raw<'a>>,
+    piece_length: Option<Raw<'a>>,
+    v2: bool,
+}
+
+impl<'a> Info<'a> {
+    fn read(info: Raw<'a>) -> Result<Self, Error> {
+        let [
+            private,
+            name,
+            name_utf8,
+            length,
+            files,
+            attr,
+            pieces,
+            piece_length,
+            version,
+            tree,
+        ] = info.fields([
+            "private",
+            "name",
+            "name.utf-8",
+            "length",
+            "files",
+            "attr",
+            "pieces",
+            "piece length",
+            "meta version",
+            "file tree",
+        ])?;
+        Ok(Self {
+            private: is_private(private),
+            name,
+            name_utf8,
+            length,
+            files,
+            attr,
+            pieces,
+            piece_length,
+            v2: version.is_some() || tree.is_some(),
+        })
+    }
+
+    /// The torrent's name and its files, without padding.
+    fn layout(&self) -> Result<(String, Vec<ManifestFile>), Error> {
+        let pieces = self.pieces.and_then(Raw::bytes).ok_or(if self.v2 {
+            Error::V2Only
+        } else {
+            Error::Malformed("it has no piece hashes")
+        })?;
+        let name = [self.name_utf8.and_then(utf8), self.name.and_then(any_text)]
+            .into_iter()
+            .flatten()
+            .find(|name| !name.is_empty())
+            .ok_or(Error::Malformed("it has no name"))?;
+        // Every path repeats the name, so bound it before that.
+        if name.len() > MAX_PATH_BYTES {
+            return Err(Error::PathTooLong);
+        }
+
+        let mut layout = Layout::default();
+        match (self.length, self.files) {
+            (Some(length), None) => {
+                add(&mut layout, || Ok(vec![name.clone()]), length, self.attr)?;
+            }
+            (None, Some(files)) => {
+                let files = files
+                    .list()
+                    .ok_or(Error::Malformed("it has no file list"))?;
+                for file in files {
+                    let [length, path, path_utf8, attr] =
+                        file.fields(["length", "path", "path.utf-8", "attr"])?;
+                    let length = length.ok_or(Error::Malformed("a file has no size"))?;
+                    let path = || {
+                        let below = path_utf8
+                            .and_then(|path| names(path, utf8))
+                            .or_else(|| names(path?, any_text))
+                            .ok_or(Error::Malformed("a file has no path"))?;
+                        Ok([vec![name.clone()], below].concat())
+                    };
+                    add(&mut layout, path, length, attr)?;
+                }
+            }
+            _ => return Err(Error::Malformed("it needs either a size or a file list")),
+        }
+        if layout.files.is_empty() {
+            return Err(Error::NoFiles);
+        }
+
+        // The hashes cover every byte, so their count proves that the sizes are complete.
+        let piece_length = self
+            .piece_length
+            .and_then(size)
+            .filter(|&length| length > 0)
+            .ok_or(Error::Malformed("it has no piece size"))?;
+        let (hashes, rest) = pieces.as_chunks::<PIECE_HASH_LEN>();
+        if !rest.is_empty() || layout.size.div_ceil(piece_length) != hashes.len() as u64 {
+            return Err(Error::Malformed("its file sizes do not match its pieces"));
+        }
+        Ok((name, layout.files))
+    }
+}
+
+/// Adds one file, or counts it if BEP 47 marks it as padding. Padding often repeats one
+/// path, so that path is never looked at.
+fn add(
+    layout: &mut Layout,
+    path: impl FnOnce() -> Result<Vec<String>, Error>,
+    length: Raw,
+    attr: Option<Raw>,
+) -> Result<(), Error> {
+    let length = size(length).ok_or(Error::Malformed("a file has no size"))?;
+    let attr = attr.and_then(Raw::bytes).unwrap_or_default();
+    if attr.contains(&b'l') {
+        Err(Error::Symlink)
+    } else if attr.contains(&b'p') {
+        layout.skip(length)
+    } else {
+        layout.push(path()?, length)
+    }
+}
+
+/// Anything but a plain zero counts as private.
+fn is_private(flag: Option<Raw>) -> bool {
+    flag.is_some_and(|flag| flag.int() != Some(0))
+}
+
+fn size(value: Raw) -> Option<u64> {
+    value.int()?.try_into().ok()
+}
+
+fn names(path: Raw, decode: fn(Raw) -> Option<String>) -> Option<Vec<String>> {
+    // One name over the limit is enough for the layout to refuse the path.
+    path.list()?.take(MAX_PATH_DEPTH + 1).map(decode).collect()
+}
+
+fn utf8(value: Raw) -> Option<String> {
+    std::str::from_utf8(value.bytes()?).ok().map(str::to_owned)
+}
+
+/// A name in UTF-8, or else one character per byte. That keeps different names different,
+/// where replacement characters would not.
+// ponytail: ignores the torrent's `encoding` field, so an old name in another encoding is
+// unreadable. Decode it with `encoding_rs` if such torrents turn up.
+fn any_text(value: Raw) -> Option<String> {
+    utf8(value).or_else(|| Some(value.bytes()?.iter().copied().map(char::from).collect()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing::*;
+    use super::*;
+
+    fn refusal(input: &[u8]) -> Error {
+        Metainfo::parse(input).expect_err("a refusal")
+    }
+
+    fn paths(metainfo: &Metainfo) -> Vec<(u32, u64, u64, String)> {
+        let files = metainfo.files.iter();
+        files
+            .map(|f| (f.index, f.offset, f.size, f.path.join("/")))
+            .collect()
+    }
+
+    #[test]
+    fn hashes_the_exact_info_bytes() {
+        let info = "d6:lengthi5e4:name5:a.bin12:piece lengthi16384e\
+                    6:pieces20:01234567890123456789e";
+        // From another SHA-1 implementation.
+        let hash = "febb81daf2a61311a75f49c17cf723cb54be0ffb";
+        let parsed = Metainfo::parse(format!("d4:info{info}e").as_bytes()).unwrap();
+        assert_eq!(parsed.hash.to_string(), hash);
+        assert_eq!(paths(&parsed), [(0, 0, 5, "a.bin".into())]);
+
+        // Unknown and unsorted fields are part of the identity, and nothing around the
+        // dictionary is.
+        let unsorted = info.replacen('d', "d1:zi1e", 1);
+        let other = Metainfo::parse(format!("d4:info{unsorted}e").as_bytes()).unwrap();
+        assert_ne!(other.hash, parsed.hash);
+        assert_eq!(other.files, parsed.files);
+        let around = format!("d7:comment2:hi4:info{info}1:zle1:adee\r\n");
+        assert_eq!(Metainfo::parse(around.as_bytes()).unwrap(), parsed);
+    }
+
+    #[test]
+    fn a_nested_pack_keeps_indexes_offsets_and_full_paths() {
+        let files = [
+            file("one/a.bin", 10),
+            padding(6),
+            file("two/a.bin", 20),
+            padding(6),
+            padding(6),
+            file("two/sub/empty.bin", 0),
+            file("b.bin", 1),
+        ];
+        let parsed = Metainfo::parse(&pack(49, files)).unwrap();
+        assert_eq!(
+            paths(&parsed),
+            [
+                (0, 0, 10, "pack/one/a.bin".into()),
+                (2, 16, 20, "pack/two/a.bin".into()),
+                (5, 48, 0, "pack/two/sub/empty.bin".into()),
+                (6, 48, 1, "pack/b.bin".into()),
+            ]
+        );
+        let manifest = parsed.manifest();
+        assert!(manifest.indexed);
+        assert_eq!(
+            Manifest::decode(&manifest.encode().unwrap()).unwrap(),
+            manifest
+        );
+    }
+
+    #[test]
+    fn hybrids_use_the_v1_hash_and_v2_only_is_refused() {
+        let v2 = || {
+            let file = dict([(
+                "",
+                dict([("length", int(5)), ("pieces root", text([1; 32]))]),
+            )]);
+            [
+                ("meta version", int(2)),
+                ("file tree", dict([("a.bin", file)])),
+            ]
+        };
+        let mut hybrid = info(5);
+        hybrid.push(("length", int(5)));
+        hybrid.extend(v2());
+        let encoded = dict(hybrid.clone());
+        let parsed = Metainfo::parse(&torrent(hybrid)).unwrap();
+        assert_eq!(parsed.hash.0, <[u8; 20]>::from(Sha1::digest(&encoded)));
+
+        let mut only = vec![("name", text("pack")), ("piece length", int(16_384))];
+        only.extend(v2());
+        assert_eq!(refusal(&torrent(only)), Error::V2Only);
+    }
+
+    #[test]
+    fn private_torrents_are_refused_however_they_say_it() {
+        let with = |flag: Vec<u8>| {
+            let mut info = info(5);
+            info.extend([("length", int(5)), ("private", flag)]);
+            info
+        };
+        assert!(Metainfo::parse(&torrent(with(int(0)))).is_ok());
+        for flag in [int(1), int(2), int(-1), text("1"), text("0"), list([])] {
+            assert_eq!(refusal(&torrent(with(flag.clone()))), Error::Private);
+            let beside = dict([("info", dict(with(int(0)))), ("private", flag)]);
+            assert_eq!(refusal(&beside), Error::Private);
+        }
+        // Another reader could take the first flag, so neither may win.
+        let mut twice = with(int(0));
+        twice.push(("private", int(1)));
+        assert!(matches!(refusal(&torrent(twice)), Error::Malformed(_)));
+    }
+
+    #[test]
+    fn prefers_utf8_names_and_never_fails_on_others() {
+        let mut fields = info(3);
+        fields[0].1 = text(b"p\xe4ck");
+        let old = |extra: Vec<(&'static str, Vec<u8>)>| {
+            let path = list([text(b"\xc4.bin")]);
+            dict(
+                [("length", int(1)), ("path", path)]
+                    .into_iter()
+                    .chain(extra),
+            )
+        };
+        fields.push((
+            "files",
+            list([
+                old(vec![("path.utf-8", path("sub/Ä.bin"))]),
+                // Not UTF-8 after all, so the other field decides.
+                old(vec![("path.utf-8", list([text(b"\xff")]))]),
+                dict([("length", int(1)), ("path", list([text(b"\x95\x5c.bin")]))]),
+            ]),
+        ));
+        let parsed = Metainfo::parse(&torrent(fields.clone())).unwrap();
+        let names: Vec<_> = paths(&parsed).into_iter().map(|f| f.3).collect();
+        assert_eq!(names, ["päck/sub/Ä.bin", "päck/Ä.bin", "päck/\u{95}\\.bin"]);
+        fields.push(("name.utf-8", text("päck two")));
+        let parsed = Metainfo::parse(&torrent(fields)).unwrap();
+        assert_eq!(parsed.name, "päck two");
+        assert_eq!(parsed.files[0].path[0], "päck two");
+    }
+
+    #[test]
+    fn unsafe_and_colliding_names_are_refused() {
+        let one = |path: &str| refusal(&pack(1, [file(path, 1)]));
+        for path in [
+            "../a",
+            "a/../../b",
+            "/etc/a",
+            "a//b",
+            "./a",
+            "a\0b",
+            "..\\a",
+            "C:\\a",
+        ] {
+            assert_eq!(one(path), Error::UnsafePath, "{path}");
+        }
+        let slash = dict([("length", int(1)), ("path", list([text("a/b")]))]);
+        assert_eq!(refusal(&pack(1, [slash])), Error::UnsafePath);
+
+        for name in ["..", "/etc", "a\0", "a/b"] {
+            let mut fields = info(1);
+            fields[0].1 = text(name);
+            fields.push(("length", int(1)));
+            assert_eq!(refusal(&torrent(fields)), Error::UnsafePath, "{name}");
+        }
+
+        let two = |a, b| Metainfo::parse(&pack(2, [file(a, 1), file(b, 1)]));
+        assert!(two("x/a.bin", "y/a.bin").is_ok());
+        assert_eq!(two("a.bin", "A.bin"), Err(Error::NameCollision));
+        assert_eq!(two("x/a.bin", "X/b.bin"), Err(Error::NameCollision));
+    }
+
+    #[test]
+    fn links_and_torrents_without_real_files_are_refused() {
+        let link = dict([
+            ("attr", text("lx")),
+            ("length", int(0)),
+            ("path", path("a")),
+            ("symlink path", path("etc/passwd")),
+        ]);
+        assert_eq!(refusal(&pack(1, [file("b", 1), link])), Error::Symlink);
+        assert_eq!(refusal(&pack(6, [padding(6)])), Error::NoFiles);
+        assert_eq!(refusal(&pack(0, [])), Error::NoFiles);
+    }
+
+    #[test]
+    fn counts_and_sizes_are_bounded_before_they_are_used() {
+        let max = i64::from(super::super::MAX_FILES);
+        let many = |n: i64| pack(n, (0..n).map(|i| file(&i.to_string(), 1)));
+        assert_eq!(Metainfo::parse(&many(max)).unwrap().files.len(), 20_000);
+        assert_eq!(refusal(&many(max + 1)), Error::TooManyFiles);
+        // Padding counts too, or it would be free work.
+        let pads = (0..max).map(|_| padding(0));
+        assert_eq!(
+            refusal(&pack(1, pads.chain([file("a", 1)]))),
+            Error::TooManyFiles
+        );
+
+        assert!(Metainfo::parse(&single(100_000_000_000_000)).is_ok());
+        assert_eq!(refusal(&single(100_000_000_000_001)), Error::TooBig);
+        let huge = [file("a", i64::MAX), padding(i64::MAX), file("b", i64::MAX)];
+        assert_eq!(refusal(&pack(1, huge)), Error::TooBig);
+        for size in [int(-1), text("5"), b"i9223372036854775808e".to_vec()] {
+            let mut fields = info(5);
+            fields.push(("length", size));
+            assert!(matches!(refusal(&torrent(fields)), Error::Malformed(_)));
+        }
+
+        // A small file whose long name every path would repeat.
+        let mut fields = info(max);
+        fields[0].1 = text("n".repeat(4_000));
+        fields.push(("files", list((0..max).map(|i| file(&i.to_string(), 1)))));
+        assert_eq!(refusal(&torrent(fields)), Error::PathTooLong);
+        let deep = vec!["d"; 1_000_000].join("/");
+        assert_eq!(refusal(&pack(1, [file(&deep, 1)])), Error::PathTooLong);
+
+        assert_eq!(refusal(&vec![b'd'; MAX_TORRENT_BYTES + 1]), Error::TooLarge);
+    }
+
+    #[test]
+    fn sizes_must_fit_the_piece_hashes() {
+        for (size, ok) in [(16_384, true), (16_385, false), (1, true), (0, false)] {
+            let mut fields = info(1);
+            fields.push(("length", int(size)));
+            assert_eq!(Metainfo::parse(&torrent(fields)).is_ok(), ok, "{size}");
+        }
+        for (field, value) in [
+            (1, int(0)),
+            (1, int(-1)),
+            (2, text([7; 19])),
+            (2, text([7; 40])),
+        ] {
+            let mut fields = info(1);
+            fields.push(("length", int(1)));
+            fields[field].1 = value;
+            assert!(matches!(refusal(&torrent(fields)), Error::Malformed(_)));
+        }
+    }
+
+    #[test]
+    fn missing_or_contradicting_fields_are_refused() {
+        let mut full = info(1);
+        full.push(("length", int(1)));
+        assert!(Metainfo::parse(&torrent(full.clone())).is_ok());
+        for i in 0..full.len() {
+            let mut fields = full.clone();
+            let (missing, _) = fields.remove(i);
+            assert!(
+                matches!(refusal(&torrent(fields)), Error::Malformed(_)),
+                "{missing}"
+            );
+        }
+        full.push(("files", list([file("a", 1)])));
+        assert!(matches!(refusal(&torrent(full)), Error::Malformed(_)));
+        for file in [
+            dict([("length", int(1))]),
+            dict([("path", path("a"))]),
+            dict([("length", int(1)), ("path", list([int(1)]))]),
+            int(1),
+        ] {
+            assert!(matches!(refusal(&pack(1, [file])), Error::Malformed(_)));
+        }
+        for input in [&b""[..], b"le", b"i1e", b"4:info", b"de", b"d4:infoi1ee"] {
+            assert!(matches!(refusal(input), Error::Malformed(_)));
+        }
+    }
+
+    #[test]
+    fn every_truncated_torrent_is_refused() {
+        let input = pack(7, [file("x/a", 1), padding(3), file("y/a", 3)]);
+        assert!(Metainfo::parse(&input).is_ok());
+        for len in 0..input.len() {
+            assert!(Metainfo::parse(&input[..len]).is_err(), "{len}");
+        }
+    }
+
+    #[test]
+    fn deep_nesting_is_refused_wherever_it_hides() {
+        let deep = [vec![b'l'; 100_000], vec![b'e'; 100_000]].concat();
+        let mut fields = info(1);
+        fields.extend([("length", int(1)), ("x", deep.clone())]);
+        for input in [
+            torrent(fields),
+            dict([("x", deep.clone()), ("info", dict([]))]),
+            pack(1, [deep]),
+        ] {
+            assert!(matches!(refusal(&input), Error::Malformed(_)));
+        }
+    }
+
+    #[test]
+    fn sanitizing_leaves_only_public_trackers_and_the_same_info() {
+        const SECRET: &str = "0123456789abcdef0123456789abcdef";
+        let mut fields = info(5);
+        fields.push(("length", int(5)));
+        let original = dict(fields);
+        let secret = |url: &str| text(url.replace("KEY", SECRET));
+        let input = dict([
+            ("announce", secret("http://t.example/KEY/announce")),
+            (
+                "announce-list",
+                list([
+                    list([
+                        secret("https://a.example/announce"),
+                        secret("https://a.example/announce?passkey=KEY"),
+                    ]),
+                    list([secret("udp://B.example:6969/announce"), int(1)]),
+                    text("not a tier"),
+                    list([secret("HTTPS://A.example/announce")]),
+                ]),
+            ),
+            ("comment", secret("KEY")),
+            ("created by", secret("KEY")),
+            ("httpseeds", list([secret("http://s.example/KEY")])),
+            ("info", original.clone()),
+            ("publisher-url", secret("http://p.example/KEY")),
+            ("url-list", secret("http://s.example/KEY")),
+            (SECRET, int(1)),
+        ]);
+        let parsed = Metainfo::parse(&input).unwrap();
+        let clean = parsed.sanitized();
+        let expected = [
+            b"d8:announce26:https://a.example/announce13:announce-list".as_slice(),
+            b"ll26:https://a.example/announceel29:udp://b.example:6969/announceee4:info",
+            &original,
+            b"e",
+        ]
+        .concat();
+        assert_eq!(
+            String::from_utf8_lossy(&clean),
+            String::from_utf8_lossy(&expected)
+        );
+        assert_eq!(Metainfo::parse(&clean).unwrap(), parsed);
+        assert!(!parsed.magnet().to_uri().contains(SECRET));
+        assert!(!format!("{parsed:?}").contains("example"));
+
+        let bare = Metainfo::parse(&dict([("info", original.clone())])).unwrap();
+        assert_eq!(bare.sanitized(), dict([("info", original)]));
+    }
+}
