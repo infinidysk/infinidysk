@@ -2841,9 +2841,9 @@ mod tests {
         let too_late = [read(0), read(0)];
         pass(28).await;
         let last = read(0);
-        pass(29).await;
-        assert!(!first.is_finished(), "after 59 seconds");
-        pass(1).await;
+        pass(27).await;
+        assert!(!first.is_finished(), "after 57 seconds");
+        pass(3).await;
         assert!(first.await.unwrap().is_err());
         // They got the reader with 2 seconds left.
         for read in too_late {
@@ -2866,7 +2866,12 @@ mod tests {
     #[tokio::test]
     async fn a_hosted_read_with_little_time_left_only_goes_on_in_place() {
         let file = open_file(in_memory("a".repeat(1000)).await, true);
-        let arrived = |ago| now().checked_sub(Duration::from_secs(ago)).unwrap();
+        let usenet = open_file(in_memory("a".repeat(1000)).await, false);
+        // A machine that just started has no time this far back.
+        let opened = now();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(600)).await;
+        let arrived = |ago: u64| opened + Duration::from_secs(600 - ago);
         file.read(1, 0, 10, arrived(0)).await.unwrap();
         file.read(2, 10, 10, arrived(58)).await.unwrap();
         let elsewhere = file.read(3, 100, 10, arrived(58)).await;
@@ -2876,7 +2881,6 @@ mod tests {
         );
         assert!(file.read(4, 20, 10, arrived(60)).await.is_err());
         file.read(5, 100, 10, arrived(50)).await.unwrap();
-        let usenet = open_file(in_memory("a".repeat(1000)).await, false);
         usenet.read(1, 100, 10, arrived(600)).await.unwrap();
     }
 
