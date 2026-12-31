@@ -65,13 +65,12 @@ pub struct DebridAccount {
     pub listing_cursor: Option<String>,
 }
 
-/// Without the token's digest.
+/// Without what the provider user or the token could be found by.
 impl fmt::Debug for DebridAccount {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DebridAccount")
             .field("id", &self.id)
             .field("service", &self.service)
-            .field("identity", &self.identity)
             .field("verified_at", &self.verified_at)
             .field("state", &self.state)
             .field("state_reason", &self.state_reason)

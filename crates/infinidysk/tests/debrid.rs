@@ -202,8 +202,8 @@ async fn a_client_follows_its_account_and_chooses_again() {
     assert_eq!(error.path(), Some("torrents.clients.0.downloads"));
     assert_eq!(
         error.to_string(),
-        "Changing the account clears the download choice. Save with it empty first, then \
-         choose for the new account."
+        "Each account needs its own choice about downloads. Save the new account with this \
+         choice empty first, then choose."
     );
     next.torrents.clients[0].downloads = None;
     // A first account may come with its choice.
@@ -488,6 +488,14 @@ async fn an_account_is_added_tested_reconnected_and_removed_over_the_api() {
         (&view[0]["files"], &view[0]["listed_at"]),
         (&json!(0), &Value::Null)
     );
+
+    // A save that is out of date anyway asks nobody.
+    let asked = torbox.calls(Call::User);
+    let late = json!({"revision": Uuid::new_v4(), "changes": {"debrid": {"accounts": [
+        {"id": first, "name": "main", "service": "torbox", "token": "placeholder-wrong"}
+    ]}}});
+    let (status, _) = server.call("PATCH", "settings", late).await;
+    assert_eq!((status, torbox.calls(Call::User)), (409, asked));
 
     // Nothing about a refused token is saved, and the old one goes on.
     let retoken = json!({"debrid": {"accounts": [

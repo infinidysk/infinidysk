@@ -362,6 +362,10 @@ async fn write_settings(
             store.revision(),
         )
     };
+    // A save that will be refused probes nothing and asks no service.
+    if expected.is_some_and(|expected| expected != revision) {
+        return Err(Fail::Conflict(STALE.to_owned()));
+    }
     let saved_bucket = saved.par2_bucket.clone();
     if let Some(dir) = &probed
         && let Err(reason) = admin.live.probe_strm_dir(dir).await
@@ -375,9 +379,6 @@ async fn write_settings(
     // service here, before any lock, and holds only for the settings just read.
     let confirmed = admin.debrid.confirm(&saved, &mut settings).await?;
     if !confirmed.is_empty() {
-        if expected.is_some_and(|expected| expected != revision) {
-            return Err(Fail::Conflict(STALE.to_owned()));
-        }
         expected = Some(revision);
     }
     // A bucket change does its network I/O here, before any lock, and then commits only

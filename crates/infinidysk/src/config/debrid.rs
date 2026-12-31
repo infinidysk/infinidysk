@@ -294,8 +294,8 @@ impl Torrents {
                     if client.account.is_some() && client.downloads.is_some() {
                         return Err(invalid(
                             Self::path(i, "downloads"),
-                            "Changing the account clears the download choice. Save with it \
-                             empty first, then choose for the new account."
+                            "Each account needs its own choice about downloads. Save the new \
+                             account with this choice empty first, then choose."
                                 .to_owned(),
                         ));
                     }

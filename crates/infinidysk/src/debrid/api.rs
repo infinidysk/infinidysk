@@ -383,7 +383,12 @@ pub async fn post_debrid_reconnect(
     if before.state == DebridState::Disabled {
         return Err(Fail::Conflict(super::SWITCHED_OFF.to_owned()));
     }
-    match debrid.look(id, true).await {
+    // A caller that goes away must not leave the account half resumed.
+    let look = {
+        let debrid = Arc::clone(debrid);
+        tokio::spawn(async move { debrid.look(id, true).await })
+    };
+    match look.await.map_err(|_| Fail::Internal)? {
         Look::Serves => Ok(Json(find(debrid.view().await?)?)),
         Look::Suspended(why) => Err(Fail::Conflict(why)),
         Look::Silent(why) => Err(Fail::Unavailable(why)),
