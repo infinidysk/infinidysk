@@ -14,7 +14,7 @@ use infinidysk_core::torrent::{Manifest, Source};
 use infinidysk_core::{InfoHash, ItemKind};
 use infinidysk_db::torrents::{
     AccessCheck, AccountBinding, Attention, CheckResult, HandoffState, Presence, TorrentFile,
-    TorrentOrigin, TorrentState,
+    TorrentJob, TorrentList, TorrentOrigin, TorrentQuery, TorrentState,
 };
 use infinidysk_db::{Db, HealthState};
 use infinidysk_debrid::{
@@ -52,6 +52,24 @@ fn hash(n: u8) -> InfoHash {
 async fn hosted(db: &Db, path: &str) -> TorrentFile {
     let id = db.legacy_path(path).await.unwrap().expect(path);
     db.torrent_file(id).await.unwrap().expect(path)
+}
+
+/// The imported jobs of torrent `hash`, as the history lists them.
+async fn jobs_of(db: &Db, hash: InfoHash) -> Vec<TorrentJob> {
+    let query = TorrentQuery {
+        list: TorrentList::Finished,
+        state: None,
+        refused: None,
+        client: None,
+        account: None,
+        category: None,
+        search: None,
+        limit: 100,
+        offset: 0,
+    };
+    let (mut jobs, _) = db.torrent_page(&query).await.unwrap();
+    jobs.retain(|job| job.info_hash == hash);
+    jobs
 }
 
 #[tokio::test]
@@ -291,7 +309,7 @@ async fn check_import(version: &str, db: &Db) {
     // The mount showed the newer of two torrents with one name.
     let shown = hosted(db, "__all__/213/213.mkv").await;
     assert_eq!((shown.info_hash, shown.size), (hash(14), 213_002));
-    let hidden = db.torrent_generations(None, hash(13)).await.unwrap();
+    let hidden = jobs_of(db, hash(13)).await;
     assert_eq!(hidden.len() as u64, signed);
 
     let streams = install.install_streams(db).await.unwrap();
@@ -470,8 +488,7 @@ async fn check_names(db: &Db) {
     assert_eq!(install.survey.debrid.skipped[&Skip::InvalidNames], 1);
     let mut folders = HashMap::new();
     for hash in [&empty, &nested, &renamed, &too_long, &longest, &same] {
-        let jobs = db.torrent_generations(None, hash.parse().unwrap()).await;
-        if let [job] = &jobs.unwrap()[..] {
+        if let [job] = &jobs_of(db, hash.parse().unwrap()).await[..] {
             let folder = db.item(job.download_dir.unwrap()).await.unwrap();
             folders.insert(hash, folder.unwrap().name);
         }
