@@ -5,8 +5,7 @@ import { Trans, useTranslation } from "react-i18next";
 import { Link, NavLink, useLocation } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
-import { usesTorrents } from "../debrid";
-import { useActiveTorrents } from "../debrid-accounts";
+import { useActiveTorrents, useTorrentTab } from "../debrid-accounts";
 import { ago, bytes, duration, num, pct, stamp } from "../format";
 import { useSettings } from "../settings";
 import { cn } from "@/lib/utils";
@@ -63,11 +62,10 @@ function readSeenThrough() {
 /** The two lists are two pages with an address each, so neither loads, pages or marks the other as seen. */
 export function QueueTabs() {
   const { t } = useTranslation();
-  const settings = useSettings().data?.settings;
   const queue = useQuery({ queryKey: ["queue"], queryFn: () => body(api.GET("/api/v1/queue")) }).data;
   const torrents = useActiveTorrents();
   // Nobody who only uses Usenet has to know about torrents.
-  if (!settings || !usesTorrents(settings)) return null;
+  if (!useTorrentTab()) return null;
   const tabs = [
     { to: "/queue", label: t("queue.tabs.usenet"), count: queue?.length ?? 0 },
     { to: "/queue/torrents", label: t("queue.tabs.torrents"), count: torrents },
@@ -274,6 +272,7 @@ export function Name({
   status,
   meta,
   detail,
+  onReason,
 }: {
   name: string;
   href?: string;
@@ -282,6 +281,8 @@ export function Name({
   meta?: ReactNode;
   /** A line about the job itself, at every width. */
   detail?: ReactNode;
+  /** Opens the details behind the reason. On a phone everything under the name does. */
+  onReason?: () => void;
 }) {
   const nameClass = "line-clamp-2 font-medium whitespace-normal wrap-anywhere sm:line-clamp-1";
   return (
@@ -295,18 +296,27 @@ export function Name({
           <ReleaseName name={name} />
         </div>
       )}
-      {(status || meta) && (
-        <div className="text-muted-foreground mt-0.5 flex flex-wrap items-center gap-x-3 text-xs tabular-nums sm:hidden">
-          {status && <span className="text-foreground">{status}</span>}
-          {meta && <span>{meta}</span>}
-        </div>
-      )}
-      {detail && <div className="text-muted-foreground text-xs whitespace-normal">{detail}</div>}
-      {reason && (
-        <div lang="en" className="text-muted-foreground line-clamp-2 text-xs whitespace-normal wrap-anywhere sm:line-clamp-none">
-          {reason}
-        </div>
-      )}
+      <div className={onReason && "relative"}>
+        {(status || meta) && (
+          <div className="text-muted-foreground mt-0.5 flex flex-wrap items-center gap-x-3 text-xs tabular-nums sm:hidden">
+            {status && <span className="text-foreground">{status}</span>}
+            {meta && <span>{meta}</span>}
+          </div>
+        )}
+        {detail && <div className="text-muted-foreground text-xs whitespace-normal">{detail}</div>}
+        {reason && (
+          <div lang="en" className="text-muted-foreground line-clamp-2 text-xs whitespace-normal wrap-anywhere sm:line-clamp-none">
+            {onReason ? (
+              // Its touch area covers the status above it too, so a phone needs no menu to read why.
+              <button type="button" aria-haspopup="dialog" className="hover:text-foreground text-left after:absolute hover:underline max-sm:after:inset-0 sm:relative sm:after:-inset-y-1 sm:after:inset-x-0" onClick={onReason}>
+                {reason}
+              </button>
+            ) : (
+              reason
+            )}
+          </div>
+        )}
+      </div>
     </TableCell>
   );
 }

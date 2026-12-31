@@ -192,6 +192,9 @@ pub enum Error {
     /// Nothing was deleted: a torrent job is writing the folder or reading it back.
     #[error("a torrent is being published here; try again when it is done")]
     Publishing,
+    /// Nothing changed: the client, or the person who adds by hand, has this torrent already.
+    #[error("This torrent is in the list already.")]
+    TorrentListed,
 }
 
 impl From<sqlx::Error> for Error {

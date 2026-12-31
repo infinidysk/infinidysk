@@ -892,6 +892,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/health/kept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The files that stay until their replacement is proved. */
+        get: operations["get_kept"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/health/kept/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Stops keeping a file for one Arr. The file itself stays: from now on the cleanup jobs
+         *     treat it like any other file.
+         */
+        delete: operations["delete_kept"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/health/par2": {
         parameters: {
             query?: never;
@@ -2010,7 +2047,7 @@ export interface paths {
         /**
          * Adds magnet links and torrent files, and says for each what became of it.
          * @description Waits up to 20 seconds for the service. A torrent whose result is not known by then is
-         *     `added`, and a later failure shows in its job. Files are listed after links.
+         *     `added`, and a later failure shows in its job.
          */
         post: operations["post_torrents"];
         delete?: never;
@@ -2068,7 +2105,7 @@ export interface paths {
         get: operations["get_torrents_paused"];
         /**
          * Holds or releases all torrent work here. The NZB queue has its own pause, and downloads
-         *     that run at a service go on there.
+         *     that run at a service keep running there.
          */
         put: operations["put_torrents_paused"];
         post?: never;
@@ -2104,7 +2141,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Holds one unfinished job. A download that runs at the service goes on there. */
+        /** Holds one unfinished job. A download that runs at the service keeps running there. */
         post: operations["post_pause"];
         delete?: never;
         options?: never;
@@ -2121,7 +2158,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Lets a held job go on. */
+        /** Resumes a held job. */
         post: operations["post_resume"];
         delete?: never;
         options?: never;
@@ -2139,7 +2176,7 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Starts a failed job again where it can go on, with its account, files and permission.
+         * Starts a failed job again from where it can resume, with its account, files and permission.
          * @description A refused submission starts anew. Its app went on to another release already, so it does
          *     not see the job.
          */
@@ -3750,6 +3787,11 @@ export interface components {
         };
         /** @enum {string} */
         HistoryStatus: "completed" | "failed";
+        /**
+         * @description Why a file is kept although its Arr may not use it any more.
+         * @enum {string}
+         */
+        HoldReason: "upgrade" | "missing" | "repair";
         /** @description How the files of one account are doing. All times are Unix milliseconds. */
         HostedAccountHealth: {
             /** Format: uuid */
@@ -3837,6 +3879,8 @@ export interface components {
              */
             job: string;
             service: components["schemas"]["DebridService"];
+            /** @description How the file is doing, as `GET /api/v1/files/{id}/hosted` explains it. */
+            state: components["schemas"]["HostedFileState"];
         };
         /** @description How many files of an account are in each state. */
         HostedFileCounts: {
@@ -4153,6 +4197,39 @@ export interface components {
          * @enum {string}
          */
         Kept: "root" | "configured" | "not_empty";
+        /** @description A file that stays until the one that replaces it is proved. No cleanup deletes it. */
+        KeptFile: {
+            /**
+             * Format: uuid
+             * @description The Arr whose new file is awaited.
+             */
+            arr: string;
+            /** @description Its name in the settings; absent once it left them. */
+            arr_name?: string | null;
+            /**
+             * Format: uuid
+             * @description Names it in `DELETE /api/v1/health/kept/{id}`. A file has one for each Arr.
+             */
+            id: string;
+            /** Format: uuid */
+            item_id: string;
+            name: string;
+            path: string;
+            reason: components["schemas"]["HoldReason"];
+            /**
+             * Format: int64
+             * @description Unix milliseconds.
+             */
+            since: number;
+        };
+        KeptPage: {
+            /** @description The oldest first. */
+            files: components["schemas"]["KeptFile"][];
+            /** @description How many of them have been kept for more than a day. */
+            overdue: number;
+            /** @description How many there are across all pages. */
+            total: number;
+        };
         KeyView: {
             /** Format: int64 */
             added_ms: number;
@@ -5042,14 +5119,14 @@ export interface components {
              */
             downloads?: boolean | null;
             /** @description A magnet link. May repeat, and one field may hold several, one on each line. */
-            magnet: string[];
+            magnet?: string[] | null;
             /**
              * @description With exactly one torrent file: the places of the wanted files, separated by commas.
              *     Without it, infinidysk takes what the category needs.
              */
             selection?: string | null;
             /** @description A torrent file of at most 10 MB. May repeat. */
-            torrent: string[];
+            torrent?: string[] | null;
         };
         NotificationDestination: {
             /** @description Allow a self-hosted destination on the LAN or loopback, including plain HTTP. Plain HTTP sends tokens unencrypted; use HTTPS on any network you do not fully trust. */
@@ -5700,7 +5777,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a2cb0c-c4c4-75a0-967f-bd4db933e401
+             * @default 01a2cb1f-1e82-777b-9bff-387727a95ae7
              */
             id: string;
             /**
@@ -7226,7 +7303,10 @@ export interface components {
              * @description The library file it was published as, while that exists.
              */
             item_id?: string | null;
-            /** @description Its path in the torrent, without the torrent's own name. */
+            /**
+             * @description Its path in the torrent, without the torrent's own name when that is known to be the
+             *     first folder.
+             */
             path: string;
             /** Format: int64 */
             size_bytes: number;
@@ -7275,7 +7355,7 @@ export interface components {
             name: string;
             /** @description Its folder under `/content`, while it exists. */
             path?: string | null;
-            /** @description Held until resumed. A download that runs at the service goes on there. */
+            /** @description Held until resumed. A download that runs at the service keeps running there. */
             paused: boolean;
             /** @description Why it waits, failed or was refused. */
             reason?: string | null;
@@ -7286,7 +7366,8 @@ export interface components {
             refused: boolean;
             /**
              * Format: int64
-             * @description When it is tried again, Unix milliseconds. Absent when it does not wait for a time.
+             * @description When it is tried again, or its account is, Unix milliseconds. Absent when that has no
+             *     time.
              */
             retry_at?: number | null;
             /**
@@ -7297,7 +7378,8 @@ export interface components {
             service?: components["schemas"]["DebridService"] | null;
             /**
              * Format: int64
-             * @description Of the download at the service, in bytes per second.
+             * @description Of the download at the service, in bytes per second. 0 while the job is paused or
+             *     waits, because nobody asks the service then.
              */
             speed_bps: number;
             state: components["schemas"]["TorrentState"];
@@ -7306,6 +7388,11 @@ export interface components {
              * @description 0 while the size is not known.
              */
             total_bytes: number;
+            /**
+             * @description Nothing is done for it now, for `reason`: its account serves nothing, all torrents
+             *     are paused, or it is tried again at `retry_at`. False while it is `paused` itself.
+             */
+            waiting: boolean;
         };
         TorrentPage: {
             torrents: components["schemas"]["TorrentJobView"][];
@@ -9606,6 +9693,60 @@ export interface operations {
             };
         };
     };
+    get_kept: {
+        parameters: {
+            query?: {
+                /** @description Only what keeps this file. */
+                item?: string;
+                /** @description Only those kept for more than a day. */
+                overdue?: boolean;
+                /** @description Default 50, at most 1000. */
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KeptPage"];
+                };
+            };
+        };
+    };
+    delete_kept: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     get_par2_jobs: {
         parameters: {
             query?: never;
@@ -11463,6 +11604,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
+            /** @description The request is larger than 100 MB */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
         };
     };
     get_torrent_clients: {
@@ -11667,7 +11817,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description The job did not fail, or its account is gone */
+            /** @description The job did not fail, its account is gone, or the same torrent was added again */
             409: {
                 headers: {
                     [name: string]: unknown;

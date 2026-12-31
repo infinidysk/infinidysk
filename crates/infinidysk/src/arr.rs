@@ -33,6 +33,7 @@ use tokio::sync::{Notify, OnceCell, RwLock, broadcast, watch};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+pub(crate) use protect::{MISSING, UPGRADE};
 pub use queue::ArrQueueIssue;
 pub use reconcile::{HeldFile, HeldReconcile};
 pub use webhook::router;

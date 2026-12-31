@@ -43,7 +43,8 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api, body } from "./api/client";
 import { authKey, useAuth, Wordmark } from "./auth";
-import { useActiveTorrents, useDebridOnly } from "./debrid-accounts";
+import { troubledFiles } from "./debrid";
+import { useActiveTorrents, useDebridAccounts, useDebridOnly } from "./debrid-accounts";
 import { buildChannel, num, rate } from "./format";
 import { browserLanguage, languages, type MessageKey, setLanguage, storedLanguage } from "./i18n";
 import { LibraryBanner } from "./library";
@@ -382,6 +383,7 @@ function useNavCounts(): Record<string, NavCount[]> {
   const { t } = useTranslation();
   const queue = useQuery({ queryKey: ["queue"], queryFn: () => body(api.GET("/api/v1/queue")) }).data;
   const torrents = useActiveTorrents();
+  const troubled = troubledFiles(useDebridAccounts().data);
   const summary = useQuery({
     queryKey: ["health", "summary"],
     queryFn: () => body(api.GET("/api/v1/health/summary")),
@@ -399,6 +401,7 @@ function useNavCounts(): Record<string, NavCount[]> {
   if (arrIssues) queueCounts.push({ count: arrIssues, label: t("layout.count.arr_issues", { count: arrIssues }), warning: true });
   const healthCounts: NavCount[] = [];
   if (actionNeeded) healthCounts.push({ count: actionNeeded, label: t("layout.count.action_needed", { count: actionNeeded }), warning: true });
+  if (troubled) healthCounts.push({ count: troubled, label: t("layout.count.torrent_files", { count: troubled }), warning: true });
   return { "/queue": queueCounts, "/health": healthCounts };
 }
 

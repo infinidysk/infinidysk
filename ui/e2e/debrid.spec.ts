@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { TOKENS } from "./debrid";
-import { type Schemas, api, expect, savedSettings, test } from "./fixtures";
+import { type Schemas, addMagnet, api, expect, savedSettings, test } from "./fixtures";
 import { msg } from "./messages";
 import { arrived, MAIN, SETTINGS } from "./routes";
 
@@ -79,7 +79,7 @@ test("an account is tested, added, renamed and removed, and its token never come
   expect((await savedSettings(page)).debrid.accounts).toEqual([]);
 });
 
-test("a rejected token shows its reason, and Reconnect brings the account back", async ({ signedIn: page, simulator }) => {
+test("a rejected token asks for a new one, and Reconnect brings a plan back", async ({ signedIn: page, simulator }) => {
   await store(page, { debrid: { accounts: [account(1, "torbox", "TorBox")] } });
   await page.goto(DEBRID.path);
   await simulator.run("torbox", "revoke_token");
@@ -90,10 +90,26 @@ test("a rejected token shows its reason, and Reconnect brings the account back",
   const { reason } = (await accounts(page))[0]!;
   await expect(row(page, "TorBox").getByText(reason!)).toBeVisible();
 
+  // The same token would only be rejected again.
   const reconnect = row(page, "TorBox").getByRole("button", { name: msg("debrid.reconnect") });
+  await expect(reconnect).toHaveCount(0);
+  await simulator.run("torbox", { log_in: { token: "placeholder-new-token", user_id: 1 } });
+  await row(page, "TorBox").getByRole("button", { name: msg("debrid.enter_token") }).click();
+  const sheet = page.getByRole("dialog", { name: msg("debrid.sheet.title_edit", { name: "TorBox" }) });
+  await expect(sheet.getByLabel(msg("debrid.sheet.token"), { exact: true })).toBeFocused();
+  await sheet.getByLabel(msg("debrid.sheet.token"), { exact: true }).fill("placeholder-new-token");
+  await sheet.getByRole("button", { name: msg("common.save_changes") }).click();
+  await expect(sheet).toBeHidden();
+  await expect(row(page, "TorBox").getByText(msg("debrid.state.ready"))).toBeVisible();
+
+  // Only a request for a torrent tells that the plan gives no access.
+  const pack = await simulator.pack({ name: "placeholder-pack", files: [{ path: "one.mkv", size: 1_000_000 }] });
+  await simulator.run("torbox", { subscribed: false });
+  await addMagnet(page, id!, pack.magnet);
+  await expect(row(page, "TorBox").getByText(msg("debrid.state.plan"))).toBeVisible();
   await reconnect.click();
   await expect(row(page, "TorBox").getByRole("alert")).toBeVisible();
-  await simulator.run("torbox", { log_in: { token: TOKENS.torbox, user_id: 1 } });
+  await simulator.run("torbox", { subscribed: true });
   await reconnect.click();
   await expect(row(page, "TorBox").getByText(msg("debrid.state.ready"))).toBeVisible();
   await expect(reconnect).toHaveCount(0);
@@ -116,6 +132,7 @@ test("a login refuses everything until it has a choice, and its password can be 
   await sheet.getByRole("button", { name: msg("torrent_clients.sheet.submit_add") }).click();
   await expect(sheet).toBeHidden();
   await expect(row(page, "Sonarr").getByText(msg("torrent_clients.refuses.no_choice"))).toBeVisible();
+  await expect(row(page, "Sonarr")).toContainText("TorBox");
   expect(await logins(page)).toMatchObject([{ name: "Sonarr", username: "sonarr", password: "********", downloads: null }]);
 
   await row(page, "Sonarr").getByRole("button", { name: msg("torrent_clients.edit", { name: "Sonarr" }) }).click();
@@ -149,9 +166,9 @@ test("a login that moves to another account asks again and saves the new choice"
   await expect(sheet.getByText(msg("torrent_clients.sheet.choose_again"))).toBeVisible();
   const strict = sheet.getByRole("radio", { name: msg("torrent_clients.policy.real_debrid.strict") });
   await expect(strict).not.toBeChecked();
+  // It refuses nearly everything there, and says so before anyone picks it.
+  await expect(strict).toContainText(msg("torrent_clients.policy.real_debrid.strict_blurb"));
   await strict.click();
-  // It refuses nearly everything there, and says so before anyone saves it.
-  await expect(sheet.getByText(msg("torrent_clients.sheet.real_debrid_strict"))).toBeVisible();
   await sheet.getByRole("radio", { name: msg("torrent_clients.policy.downloads") }).click();
   await sheet.getByRole("button", { name: msg("common.save_changes") }).click();
   await expect(sheet).toBeHidden();
@@ -182,6 +199,42 @@ test("the choice stays in the sheet when only the account could be saved", async
   await sheet.getByRole("button", { name: msg("common.save_changes") }).click();
   await expect(sheet).toBeHidden();
   expect(await logins(page)).toMatchObject([{ account: account(2, "real_debrid", "").id, downloads: true }]);
+});
+
+test("a login shows the app that calls with it, and its warnings", async ({ signedIn: page }) => {
+  await store(page, { debrid: { accounts: [account(1, "torbox", "TorBox")] } });
+  await store(page, {
+    torrents: { clients: [{ id: account(3, "torbox", "").id, name: "Sonarr", username: "sonarr", account: account(1, "torbox", "").id, downloads: false }] },
+  });
+  await page.goto(CLIENTS.path);
+  await expect(row(page, "Sonarr").getByText(msg("torrent_clients.unused"))).toBeVisible();
+  // An app signs in the way it does at qBittorrent.
+  const [login] = await logins(page);
+  const { value } = (await api(page).get(`/api/v1/settings/keys/torrents.clients.${login!.id}.password`)).json<{ value: string }>();
+  const version = await page.evaluate(async (password) => {
+    await fetch("/qbittorrent/api/v2/auth/login", { method: "POST", body: new URLSearchParams({ username: "sonarr", password }) });
+    return (await fetch("/qbittorrent/api/v2/app/webapiVersion")).status;
+  }, value);
+  expect(version).toBe(200);
+  await page.reload();
+  await expect(row(page, "Sonarr").getByText("Last call")).toBeVisible();
+  const [status] = (await api(page).get("/api/v1/torrents/clients")).json<Schemas["TorrentClientStatus"][]>();
+  for (const warning of status!.warnings) await expect(row(page, "Sonarr").getByText(warning)).toBeVisible();
+});
+
+test("the torrent logins come first where nothing uses Usenet", async ({ signedIn: page }) => {
+  const order = async () => {
+    const [torrents, sab] = await Promise.all(["torrent_clients.title", "settings.sab.connection"].map((key) => page.getByText(msg(key), { exact: true }).boundingBox()));
+    return torrents!.y < sab!.y;
+  };
+  await page.goto(CLIENTS.path);
+  await arrived(page, CLIENTS);
+  expect(await order()).toBe(false);
+  await store(page, { debrid: { accounts: [account(1, "torbox", "TorBox")] } });
+  await page.goto(CLIENTS.path);
+  await arrived(page, CLIENTS);
+  await expect(page.getByRole("heading", { name: msg("settings.sab.below_title") })).toBeVisible();
+  expect(await order()).toBe(true);
 });
 
 test("the Overview of a new install offers both sources, and one is enough", async ({ signedIn: page }) => {

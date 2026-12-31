@@ -111,6 +111,7 @@ test("the Overview Arr warning opens Queue with the download issues expanded", a
         id: "00000000-0000-4000-8000-000000000004",
         name: "Arr",
         clients: [],
+        torrent_clients: [],
         warnings: [],
         queue_issues: [{ kind: "download", title: "<release-name>", messages: [reason] }],
       },

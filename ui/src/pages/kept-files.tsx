@@ -1,0 +1,108 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Info } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { Link } from "react-router";
+import { toast } from "sonner";
+import { api, body, type Schemas } from "../api/client";
+import { useUsesTorrents } from "../debrid-accounts";
+import { ago, stamp } from "../format";
+import type { MessageKey } from "../i18n";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { ConfirmButton, Failure, Panel, ReleaseName } from "../ui";
+
+type Kept = Schemas["KeptFile"];
+
+// Below `torrents`: only a torrent can replace a file before it is proved, and its events refresh this too.
+const KEPT = ["torrents", "kept"];
+/** Files the Health page names. The rest are only counted. */
+const SHOWN = 100;
+
+const why: Record<Schemas["HoldReason"], MessageKey> = {
+  upgrade: "kept.why.upgrade",
+  missing: "kept.why.missing",
+  repair: "kept.why.repair",
+};
+
+/** Whether an Arr waits here for a replacement of the file, since when, and the way to end that. */
+export function KeptFile({ id }: { id: string }) {
+  const { t } = useTranslation();
+  const client = useQueryClient();
+  const kept = useQuery({
+    queryKey: [...KEPT, "item", id],
+    queryFn: () => body(api.GET("/api/v1/health/kept", { params: { query: { item: id } } })),
+    enabled: useUsesTorrents(),
+  });
+  const end = useMutation({
+    mutationFn: (hold: string) => body(api.DELETE("/api/v1/health/kept/{id}", { params: { path: { id: hold } } })),
+    onSuccess: () => toast.success(t("kept.ended")),
+    onSettled: () => client.invalidateQueries({ queryKey: KEPT }),
+  });
+  return (
+    <>
+      {kept.isError && <Failure error={kept.error} />}
+      {kept.data?.files.map((file) => (
+        <Alert key={file.id}>
+          <Info />
+          <AlertTitle>{t("kept.title")}</AlertTitle>
+          <AlertDescription>
+            <p title={stamp(file.since)}>{t(why[file.reason], { arr: arrName(file, t("kept.removed_arr")), time: ago(file.since) })}</p>
+            <p>{t("kept.until")}</p>
+            <div className="mt-2">
+              <ConfirmButton
+                variant="outline"
+                disabled={end.isPending}
+                label={t("kept.end")}
+                title={t("kept.end_title")}
+                message={t("kept.end_message")}
+                confirm={t("kept.end")}
+                onConfirm={() => end.mutate(file.id)}
+              />
+            </div>
+          </AlertDescription>
+        </Alert>
+      ))}
+      {end.isError && <Failure error={end.error} />}
+    </>
+  );
+}
+
+const arrName = (file: Kept, removed: string) => file.arr_name ?? removed;
+
+/** The files that have waited for more than a day. Nothing ends that by itself, so a person has to look. */
+export function KeptFiles() {
+  const { t } = useTranslation();
+  const query = { overdue: true, limit: SHOWN };
+  const kept = useQuery({
+    queryKey: [...KEPT, "overdue"],
+    queryFn: () => body(api.GET("/api/v1/health/kept", { params: { query } })),
+    enabled: useUsesTorrents(),
+  });
+  const failure = kept.isError && <Failure error={kept.error} className="mb-6" />;
+  if (!kept.data?.total) return failure || null;
+  const { files, total } = kept.data;
+  return (
+    <>
+      {failure}
+      <Panel className="mb-6">
+        <div className="border-b px-4 py-3">
+          <h2 className="font-medium">{t("kept.overdue", { count: total })}</h2>
+          <p className="text-muted-foreground text-xs text-pretty">{t("kept.overdue_about")}</p>
+        </div>
+        {/* Reachable by keyboard: a list that scrolls needs something in it that takes focus, and each row is a link. */}
+        <ul className="max-h-48 overflow-y-auto px-4 py-2 text-xs">
+          {files.map((file) => (
+            <li key={file.id} className="flex flex-wrap items-baseline gap-x-3">
+              <Link to={`/explorer?${new URLSearchParams({ item: file.item_id, search: file.name })}`} className="min-w-0 truncate py-1 hover:underline" title={file.path}>
+                <ReleaseName name={file.name} />
+              </Link>
+              <span className="text-muted-foreground" title={stamp(file.since)}>
+                {t(why[file.reason], { arr: arrName(file, t("kept.removed_arr")), time: ago(file.since) })}
+              </span>
+            </li>
+          ))}
+          {total > files.length && <li className="text-muted-foreground py-1">{t("kept.more", { count: total - files.length })}</li>}
+        </ul>
+      </Panel>
+    </>
+  );
+}

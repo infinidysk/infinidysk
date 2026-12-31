@@ -38,6 +38,8 @@ pub(crate) mod health_api;
 mod tests;
 mod verdict;
 
+pub(crate) use verdict::HostedFileState;
+
 /// Replaces the addresses of both services with simulated ones, as
 /// `torbox=http://127.0.0.1:4101,real_debrid=http://127.0.0.1:4102`. For tests with
 /// `cargo run -p infinidysk-testkit --example fake-debrid`, never for production: the

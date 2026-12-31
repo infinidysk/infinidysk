@@ -254,6 +254,10 @@ test.describe("on a wide page", () => {
       settings.performance.disk_cache_enabled = true;
       settings.health.auto_repair = true;
       settings.queue.history_retention_days ??= 30;
+      // Both sources: an install with debrid alone has its torrent logins above the SABnzbd fields.
+      settings.providers = [
+        { id: "00000000-0000-4000-8000-000000000002", name: "First", enabled: false, profile: null, backbone: null, quota: null, pipeline_depth: 1, hostname: "127.0.0.1", port: 119, tls: false, username: "reader", password: "********", max_connections: 10, priority: 0 },
+      ];
       settings.debrid.accounts = [
         { id: "00000000-0000-4000-8000-000000000001", name: "TorBox", service: "torbox", token: "********", enabled: true },
       ];

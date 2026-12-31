@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Trans, useTranslation } from "react-i18next";
 import { CircleAlert, Info, Loader2, Pencil, PlugZap, Plus, RefreshCw, Trash2, TriangleAlert } from "lucide-react";
 import { api, body, type Schemas } from "../api/client";
+import { useDebridOnly, useUsesTorrents } from "../debrid-accounts";
 import { ago } from "../format";
 import type { MessageKey } from "../i18n";
 import { draftRevision, type Editing, MASK, notAPassword, rebased, staleEntry, StaleSettings, usePatchSettings, useSettings, uuid } from "../settings";
@@ -176,6 +177,7 @@ export function ArrInstances({ title, description }: { title: string; descriptio
 /** One line on what discovery last found: connection, SABnzbd clients pointing here, webhook trouble. */
 function Summary({ status }: { status?: ArrStatus }) {
   const { t } = useTranslation();
+  const debridOnly = useDebridOnly();
   if (!status) return null;
   if (status.checked_at_ms == null)
     return (
@@ -193,7 +195,7 @@ function Summary({ status }: { status?: ArrStatus }) {
         <Retry size="xs" />
       </div>
     );
-  const here = status.clients.filter((c) => c.binding === "verified").length;
+  const here = status.clients.filter((c) => c.binding === "verified").length + status.torrent_clients.filter((c) => c.login).length;
   const webhook = status.webhook_error
     ? t("arr.issue.webhook_missing")
     : status.delivery_error
@@ -204,7 +206,7 @@ function Summary({ status }: { status?: ArrStatus }) {
     <div className="flex min-w-0 items-start gap-2 text-xs">
       <Status tone={issue || here === 0 ? "warning" : "success"}>{t("arr.connected")}</Status>
       <span className="text-muted-foreground min-w-0 text-pretty">
-        {here === 0 ? t("arr.clients.none_here") : t("arr.clients.here", { count: here })}
+        {here > 0 ? t("arr.clients.here", { count: here }) : debridOnly ? t("arr.clients.none_here_torrents") : t("arr.clients.none_here")}
         {issue && ` · ${issue}`}
       </span>
     </div>
@@ -406,6 +408,9 @@ const bindingHints: Record<Schemas["ArrBinding"], MessageKey> = {
 // What discovery last found for one saved Arr: its SABnzbd clients and which point here.
 function Discovered({ status }: { status: ArrStatus }) {
   const { t } = useTranslation();
+  const debridOnly = useDebridOnly();
+  const torrents = useUsesTorrents() || status.torrent_clients.length > 0;
+  const logins = useSettings().data?.settings.torrents.clients;
   if (status.checked_at_ms == null) {
     return (
       <p className="text-muted-foreground flex items-center gap-2">
@@ -430,8 +435,9 @@ function Discovered({ status }: { status: ArrStatus }) {
           <Retry size="sm" />
         </div>
       )}
-      {(!status.error || status.clients.length > 0) && <p className="text-muted-foreground">{t("arr.discovered.clients")}</p>}
-      {status.clients.length === 0 && !status.error && <p>{t("arr.discovered.none")}</p>}
+      {/* Without Usenet nothing is missing when it has no SABnzbd client. */}
+      {(status.clients.length > 0 || (!status.error && !debridOnly)) && <p className="text-muted-foreground">{t("arr.discovered.clients")}</p>}
+      {status.clients.length === 0 && !status.error && !debridOnly && <p>{t("arr.discovered.none")}</p>}
       {status.clients.length > 0 && (
         <ul className="divide-y rounded-md border">
           {status.clients.map((c) => (
@@ -447,6 +453,32 @@ function Discovered({ status }: { status: ArrStatus }) {
             </li>
           ))}
         </ul>
+      )}
+      {torrents && (status.torrent_clients.length > 0 || !status.error) && (
+        <>
+          <p className="text-muted-foreground">{t("arr.discovered.torrent_clients")}</p>
+          {status.torrent_clients.length === 0 && <p>{t("arr.discovered.torrent_none")}</p>}
+          {status.torrent_clients.length > 0 && (
+            <ul className="divide-y rounded-md border">
+              {status.torrent_clients.map((c) => (
+                <li key={c.name} className="flex items-center justify-between gap-2 px-3 py-2">
+                  <span className="min-w-0 break-words">
+                    {c.name}
+                    <span className="text-muted-foreground ml-2 font-mono break-all">{c.categories.join(", ") || t("arr.discovered.no_category")}</span>
+                  </span>
+                  {c.login ? (
+                    <Badge variant="secondary">{t("arr.discovered.login", { name: logins?.find((l) => l.id === c.login)?.name ?? "–" })}</Badge>
+                  ) : (
+                    <span className="flex shrink-0 items-center gap-1.5">
+                      <Badge variant="outline">{t("arr.discovered.login_unknown")}</Badge>
+                      <InfoTip label={t("arr.discovered.login_about")}>{t("arr.discovered.login_hint")}</InfoTip>
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
       )}
       {status.warnings.map((w) => (
         <p key={w} lang="en" className="flex items-start gap-2 text-warning-text">

@@ -31,7 +31,7 @@ import { Link, useSearchParams } from "react-router";
 import { toast } from "sonner";
 import { api, body, HttpError, type Schemas } from "../api/client";
 import type { operations } from "../api/schema";
-import { canReconnect, serves, serviceNames, usesTorrents } from "../debrid";
+import { canReconnect, fileStates, fileTones, serves, serviceNames, usesTorrents } from "../debrid";
 import { ago, bytes, duration, fixed, millis, num, rate, stamp, typedCount, typedNumber } from "../format";
 import type { MessageKey } from "../i18n";
 import { TO_TITLE, useSettings } from "../settings";
@@ -51,6 +51,7 @@ import {
   checkRepairs,
   ConfirmButton,
   Empty,
+  Fact,
   Failure,
   healthStates,
   healthTones,
@@ -69,6 +70,8 @@ import {
 import { copyStreamLink, download, playable, Player } from "./player";
 import { FilePin, PinBadge } from "../pins";
 import { Reconnect } from "./debrid";
+import { HostedFileHealth } from "./hosted-health";
+import { KeptFile } from "./kept-files";
 import { Par2Actions } from "../par2";
 
 type Entry = Schemas["FileEntry"];
@@ -87,13 +90,15 @@ async function files(query: Filters) {
 
 /** Whether a debrid service holds the file. It has no articles, NZB or PAR2 data, and its health is another one. */
 const isTorrent = (entry: Entry) => entry.source === "torrent";
+/** Whether the account of a torrent file serves nothing, so neither Play nor Download can work. */
+const isDown = (entry: Entry) => !!entry.hosted && !serves(entry.hosted.account_state);
 
 function HealthStatus({ entry, compact }: { entry: Entry; compact?: boolean }) {
   const { t } = useTranslation();
-  if (entry.hosted && !serves(entry.hosted.account_state))
+  if (entry.hosted)
     return (
-      <Status tone="destructive" compact={compact} dot={compact}>
-        {t("explorer.hosted.unavailable")}
+      <Status tone={fileTones[entry.hosted.state]} compact={compact} dot={compact}>
+        {t(fileStates[entry.hosted.state])}
       </Status>
     );
   if (entry.item_id == null || entry.kind === "directory" || !entry.state) return null;
@@ -129,9 +134,9 @@ function EntryActions({ entry, actions }: { entry: Entry; actions: Actions }) {
     <RowActions
       name={entry.name}
       actions={[
-        file && playable(entry.name) && { label: t("explorer.action.play"), icon: <Play />, onSelect: () => actions.play(entry) },
+        file && playable(entry.name) && { label: t("explorer.action.play"), icon: <Play />, disabled: isDown(entry), onSelect: () => actions.play(entry) },
         !!id && entry.path !== "/content" && { label: t("explorer.action.details"), icon: <Info />, onSelect: () => actions.select(entry) },
-        file && { label: t("explorer.action.download"), icon: <Download />, onSelect: () => void download(entry.path, entry.name) },
+        file && { label: t("explorer.action.download"), icon: <Download />, disabled: isDown(entry), onSelect: () => void download(entry.path, entry.name) },
         !!id && file && !isTorrent(entry) && { label: t("explorer.action.recheck_health"), icon: <Stethoscope />, onSelect: () => actions.check(id) },
         // Only library items; the same items under `/.ids` and the symlink folders are views of them.
         !!id &&
@@ -158,7 +163,7 @@ function Cells({ entry, actions, name }: { entry: Entry; actions: Actions; name:
     <>
       <TableCell className="w-full max-w-0">{name}</TableCell>
       <TableCell>
-        {entry.kind === "directory" || (!entry.state && (!entry.hosted || serves(entry.hosted.account_state))) ? (
+        {entry.kind === "directory" || (!entry.state && !entry.hosted) ? (
           <span className="text-muted-foreground hidden sm:inline">–</span>
         ) : (
           <HealthStatus entry={entry} compact />
@@ -346,15 +351,6 @@ function TreeRows({
           {t("explorer.tree.empty")}
         </MessageRow>
       )}
-    </>
-  );
-}
-
-function Fact({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <>
-      <dt className="text-muted-foreground">{label}</dt>
-      <dd className="min-w-0 break-words">{children}</dd>
     </>
   );
 }
@@ -745,6 +741,7 @@ function RemoveDialog({
 function HostedAccess({ hosted }: { hosted: Schemas["HostedFile"] }) {
   const { t } = useTranslation();
   const { account_state: state, account_name: name } = hosted;
+  const service = serviceNames[hosted.service];
   if (serves(state)) return null;
   return (
     <Alert>
@@ -752,20 +749,23 @@ function HostedAccess({ hosted }: { hosted: Schemas["HostedFile"] }) {
       <AlertDescription>
         <p>
           {state === "removed"
-            ? t("explorer.hosted.down_removed", { service: serviceNames[hosted.service] })
+            ? t("explorer.hosted.down_removed", { service })
             : state === "disabled"
               ? t("explorer.hosted.down_disabled", { name })
-              : t("explorer.hosted.down", { name })}
+              : state === "unauthorized"
+                ? t("explorer.hosted.down_token", { service })
+                : state === "plan"
+                  ? t("explorer.hosted.down_plan", { service })
+                  : t("explorer.hosted.down_checking", { service })}
         </p>
-        {canReconnect(state) ? (
-          <Reconnect id={hosted.account} />
-        ) : (
-          <Button variant="outline" size="sm" className="mt-2" asChild>
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          {canReconnect(state) && <Reconnect id={hosted.account} />}
+          <Button variant="outline" size="xs" className="mt-1 no-underline!" asChild>
             <Link to="/settings/debrid" state={TO_TITLE}>
               {t("torrent_clients.account_link")}
             </Link>
           </Button>
-        )}
+        </div>
       </AlertDescription>
     </Alert>
   );
@@ -848,6 +848,7 @@ function Details({
                       // The player is a dialog of its own; close these details first so modals never stack.
                       <Button
                         size="sm"
+                        disabled={isDown(entry)}
                         onClick={() => {
                           onClose();
                           actions.play(entry);
@@ -858,7 +859,7 @@ function Details({
                       </Button>
                     )}
                     {file && (
-                      <Button variant="outline" size="sm" onClick={() => void download(entry.path, entry.name)}>
+                      <Button variant="outline" size="sm" disabled={isDown(entry)} onClick={() => void download(entry.path, entry.name)}>
                         <Download />
                         {t("explorer.action.download")}
                       </Button>
@@ -910,7 +911,9 @@ function Details({
                       {t("explorer.action.remove")}
                     </Button>
                   </div>
+                  {file && <KeptFile id={id} />}
                   {entry.hosted && <HostedAccess hosted={entry.hosted} />}
+                  {entry.hosted && <HostedFileHealth id={id} down={isDown(entry)} />}
                   {usenet && <FilePin key={id} id={id} />}
                   {usenet && <Par2Actions id={id} hasNzb={has_nzb} />}
                   <div className="grid gap-6">

@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use infinidysk_arr::Profile;
 use infinidysk_core::{ItemId, ItemKind, JobId};
 use infinidysk_db::torrents::{
-    FailedRead, FaultKind, HandoffState, NewTorrentJob, PublishedFile, Reserved, TorrentOrigin,
-    TorrentOutput, TorrentState, TorrentStep, TorrentSubmission, TorrentWork,
+    FailedRead, FaultKind, HandoffState, NewTorrentJob, PublishedFile, Reserved, TorrentChange,
+    TorrentClaim, TorrentOrigin, TorrentOutput, TorrentState, TorrentStep, TorrentSubmission,
+    TorrentWork,
 };
 use infinidysk_db::{HistoryEntry, JobStatus};
 use infinidysk_nntp::Client;
@@ -184,10 +185,13 @@ impl Rig {
             source: b"source",
         };
         let stored = self.db.submit_torrent(&new).await.unwrap();
-        assert!(
-            matches!(stored, TorrentSubmission::Created(_)),
-            "{stored:?}"
-        );
+        let TorrentSubmission::Created(job) = stored else {
+            panic!("{stored:?}")
+        };
+        let add = TorrentChange::Add { known: &[] };
+        let stamp = job.stamp();
+        let begun = self.db.begin_torrent_change(&stamp, add, now_ms());
+        assert!(matches!(begun.await, Ok(TorrentClaim::Taken(_))));
         id
     }
 
