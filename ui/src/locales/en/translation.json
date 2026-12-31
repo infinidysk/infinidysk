@@ -35,7 +35,8 @@
       "no_category": "no category",
       "none": "None. Add this install to the Arr as a SABnzbd download client.",
       "torrent_clients": "Torrent clients",
-      "torrent_none": "None. Add this install to the Arr as a qBittorrent download client."
+      "torrent_none": "None. Add this install to the Arr as a qBittorrent download client.",
+      "torrent_unseen": "infinidysk cannot see which torrent login this Arr uses. It finds the imported files by their library links."
     },
     "edit": "Edit {{name}}",
     "empty": {
@@ -59,9 +60,16 @@
       "api_key": "API key",
       "description_locked": "Set by environment variables.",
       "discovered": "Discovered",
+      "fixed_hint": "Add a new entry to change the type or library.",
+      "holyarrs": "Use symlink imports and map your library folders. Add each library separately. HolyArrs handles its queue and replacements.",
+      "library": "HolyArrs library",
+      "movies": "Movies",
+      "movies_key": "Use the Movies key from HolyArrs API Keys. The URL ends in /radarr. Keep a separate category for music and turn off category overrides.",
       "name": "Name",
       "purpose": "Shows infinidysk which files it uses, and replaces broken Usenet files.",
       "removed": "This instance was removed while this editor was open. Close the editor; to use the instance again, add it as a new one.",
+      "shows": "Shows",
+      "shows_key": "Use the Shows key from HolyArrs API Keys. The URL ends in /sonarr. Keep a separate category for music and turn off category overrides.",
       "stale": "Settings changed while this editor was open. Close it and reopen the instance to use the latest settings.",
       "submit_add": "Add Arr instance",
       "title_add": "Add Arr instance",
@@ -2552,6 +2560,12 @@
     "unsupported_format": "The browser cannot play this format ({{message}}).",
     "yes": "yes"
   },
+  "progress": {
+    "elapsed": "{{time}} elapsed",
+    "idle": "No progress for {{time}}",
+    "time_left": "{{time}} left",
+    "waiting": "Waiting for a free connection"
+  },
   "providers": {
     "add": "Add provider",
     "backbones": {
@@ -2926,9 +2940,7 @@
     },
     "finished_at": "Finished {{time}}",
     "importing": {
-      "estimating": "<step>{{step}}</step>. Estimating time left",
-      "progress": "Import progress",
-      "time_left": "{{time}} left"
+      "bar": "Import of {{name}}"
     },
     "issues": {
       "downloads": "Downloads",
@@ -3536,7 +3548,7 @@
       },
       "words": {
         "access": "login, authentication, security, users, Swagger",
-        "arr": "Sonarr, Radarr, Lidarr, Chaptarr, Sportarr, Whisparr",
+        "arr": "Sonarr, Radarr, Lidarr, Chaptarr, Sportarr, Whisparr, HolyArrs",
         "auto_repair": "search again, redownload, missing articles",
         "backup_database": "schedule, restore, export, dump",
         "backup_keep": "retention, how many",
@@ -4091,8 +4103,9 @@
       "too_many_other": "Add at most {{count, number}} torrents at once."
     },
     "all_disabled": "Every debrid account is disabled, so torrents cannot be added and running ones wait. Enable one under <settings_link>Debrid</settings_link>.",
-    "checking_one": "Checking file {{done, number}} of {{count, number}}",
-    "checking_other": "Checking files, {{done, number}} of {{count, number}} done",
+    "amount": "{{done}} of {{total}}",
+    "checking_one": "Checking {{done, number}} of {{count, number}} file",
+    "checking_other": "Checking {{done, number}} of {{count, number}} files",
     "description": "Torrents on their way into the library, then finished and refused ones, newest first",
     "details": {
       "added": "Added",
@@ -4111,6 +4124,7 @@
       "seeds": "Seeds",
       "title": "Torrent"
     },
+    "downloading_at": "Downloading at {{service}}",
     "empty": {
       "description": "Torrents from Sonarr and Radarr show up here, also refused ones with the reason. You can add torrents yourself too.",
       "title": "No torrents yet"
@@ -4125,13 +4139,12 @@
     },
     "no_account": "Torrents need a debrid account, and none is set up. Add one under <settings_link>Debrid</settings_link>.",
     "no_results": "No torrent has this status.",
-    "no_speed": "no data right now",
     "pause_all": "Pause torrents",
     "paused": {
       "description": "New torrents wait here and none is added to the library. Downloads that run at a debrid service keep running there. Usenet imports are not affected.",
       "title": "Torrents are paused"
     },
-    "progress": "Download progress",
+    "progress": "Progress of {{name}}",
     "remove": {
       "finished": "It leaves this list, and the Arr no longer sees it. Files in your library stay.",
       "finished_by_hand": "It leaves this list. Files in your library stay.",
@@ -4152,6 +4165,10 @@
       "resolving": "Waiting for the service",
       "submitted": "Waiting to start",
       "verifying": "Checking files"
+    },
+    "status": {
+      "adding": "Adding",
+      "checking": "Checking"
     },
     "toast": {
       "retried": "Trying the torrent again"

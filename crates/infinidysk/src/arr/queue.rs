@@ -58,6 +58,7 @@ impl Discovery {
             let known: Vec<(Arr, Vec<String>, Vec<String>)> = self
                 .lock()
                 .values_mut()
+                .filter(|k| k.arr.profile != Profile::HolyArrs)
                 .map(|k| {
                     let torrents: Vec<String> = k
                         .torrents
@@ -273,7 +274,7 @@ impl Discovery {
     /// Takes the shared search budget for the download's media; `false` (blocklist only)
     /// when it is spent, unknown, or the Arr cannot search.
     async fn reserve(&self, db: &Db, arr: &Arr, entries: &[Entry]) -> bool {
-        if arr.profile == Profile::Sportarr || entries.iter().any(|e| e.media.is_empty()) {
+        if arr.profile.link_only() || entries.iter().any(|e| e.media.is_empty()) {
             return false;
         }
         let mut media: Vec<(&str, i64)> = entries

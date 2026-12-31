@@ -32,6 +32,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { ProgressBar } from "../progress";
 import { Field, InfoTip, Loading, Status, type Tone } from "../ui";
 
 export const PROVIDER_TESTS = ["provider-tests"];
@@ -579,18 +580,7 @@ function RunView({ job, run, kept }: { job: Job; run: Run; kept: boolean }) {
           </span>
         </div>
       )}
-      {running && s && (
-        <div
-          className="bg-muted h-1.5 overflow-hidden rounded-full"
-          role="progressbar"
-          aria-label={t("providers.test.progress")}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={percent}
-        >
-          <div className="bg-primary h-full transition-[width]" style={{ width: `${percent ?? 0}%` }} />
-        </div>
-      )}
+      {running && s && <ProgressBar label={t("providers.test.progress")} percent={percent} />}
       <p className="text-muted-foreground text-xs tabular-nums">
         {/* Separate details, joined as everywhere else (DESIGN.md › Copywriting). */}
         {[

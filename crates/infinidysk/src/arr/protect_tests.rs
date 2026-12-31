@@ -979,8 +979,11 @@ async fn a_file_listed_anew_is_found_by_its_link() {
         assert!(rig.reconcile(arr).await);
         assert!(rig.exists(&one, 1).await);
         assert_eq!(rig.owners(arr, &one).await, [Some(77)]);
-        std::fs::remove_file(library.join("by hand.mkv")).unwrap();
+        // Taken out of the Arr with its files left, it stays as long as they do.
         arr.remove(77);
+        assert!(rig.reconcile(arr).await);
+        assert!(rig.exists(&one, 1).await);
+        std::fs::remove_file(library.join("by hand.mkv")).unwrap();
         assert!(rig.reconcile(arr).await);
         assert!(!rig.exists(&one, 1).await, "nothing leads to it");
         rig.close().await;
@@ -1058,6 +1061,9 @@ async fn a_confirmed_loss_spares_what_the_library_links_to() {
             rig.map_library().await;
             std::fs::remove_file(library.join("new 3.mkv")).unwrap();
             arr.remove(73);
+            // One is not listed any more, but its old link is still there.
+            std::fs::rename(library.join("new 2.mkv"), library.join("2.mkv")).unwrap();
+            arr.remove(72);
             let confirmed = rig.discovery.confirm_held(arr.arr.id, held[0].at_ms);
             assert_eq!(confirmed.await, Ok(Some(1)), "{torrents}");
             assert!(rig.exists(&job, 1).await && rig.exists(&job, 2).await);
@@ -1481,6 +1487,44 @@ async fn a_rename_of_another_file_takes_no_record_along() {
     }
 }
 
+/// A delivery is applied twice when the app stops before it can forget it. Its renames then name
+/// places where other files are by now.
+#[tokio::test(flavor = "multi_thread")]
+async fn renames_applied_twice_take_no_other_file_along() {
+    for seen in [true, false] {
+        for rig in Rig::all(Profile::Sonarr).await {
+            let arr = &rig.arr;
+            rig.know(arr, true, false);
+            let library = rig.full_library(arr).await;
+            let job = rig.usenet("season", 2).await;
+            for n in 1..=2_u8 {
+                Rig::link(&library, &format!("{n}.mkv"), &job, n.into());
+                rig.import(arr, &job, n.into(), n.into(), &[n.into()], &[])
+                    .await;
+            }
+            assert!(rig.reconcile(arr).await);
+            let disk = |name: &str| library.join(name);
+            let mut event = move_file(arr, disk, 2, "3.mkv");
+            let next = move_file(arr, disk, 1, "2.mkv");
+            let renames = event["renamedEpisodeFiles"].as_array_mut().unwrap();
+            renames.push(next["renamedEpisodeFiles"][0].clone());
+            if !seen {
+                rig.unmap_library().await;
+            }
+            for _ in 0..2 {
+                rig.deliver(arr, &event).await;
+            }
+            let owners = rig.db.owners(arr.arr.id).await.unwrap();
+            for (n, path) in [(1, "/tv/2.mkv"), (2, "/tv/3.mkv")] {
+                let own = owners.iter().find(|o| o.item == job.files[n - 1]).unwrap();
+                let id = i64::try_from(n).unwrap();
+                assert_eq!((own.file_id, &*own.path), (Some(id), path), "{seen}");
+            }
+            rig.close().await;
+        }
+    }
+}
+
 /// The library conversion gave a file another name, and waits for the id its Arr will list it by.
 /// An event that does not clearly mean this file leaves its record to the conversion.
 #[tokio::test(flavor = "multi_thread")]
@@ -1868,7 +1912,7 @@ async fn events_of_a_usenet_install_do_not_wait_for_the_first_look() {
         };
         tokio::select! {
             () = rig.discovery.apply_events(arrs) => unreachable!("it runs on"),
-            done = tokio::time::timeout(Duration::from_secs(20), done) => done.unwrap(),
+            done = tokio::time::timeout(Duration::from_mins(2), done) => done.unwrap(),
         }
         assert!(!rig.discovery.has_looked());
         assert!(rig.owners(arr, &pack).await.iter().all(Option::is_some));

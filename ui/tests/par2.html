@@ -99,6 +99,8 @@
         repairLabels.includes("42 read requests completed") && repairLabels.includes("40 misses"),
         "Misses must show repair activity even when no body bytes arrive",
       );
+      const quiet = [...document.querySelectorAll('[role="status"] [aria-live="off"]')].map((node) => node.textContent).join(" ");
+      check(quiet.includes("40 misses") && !quiet.includes("running"), "The state is announced, and the numbers beside it are not");
       check(!status().includes("Previous attempt"), "A first attempt has no previous reason");
       const english = (text) =>
         [...document.querySelectorAll('[lang="en"]')].filter((el) => el.tagName !== "HTML" && el.textContent === text);
@@ -285,7 +287,7 @@
       check(text().includes(`${left} 19.5 KB`), "Health follows the estimate");
       check(announced() === entered, "An assessment alone is not announced");
       check(
-        document.querySelectorAll('progress[aria-label="Current job"]:not([value])').length === 1,
+        document.querySelectorAll('[role="progressbar"][aria-label="Current job"]:not([aria-valuenow])').length === 1,
         "The repair bar stays indeterminate while its step has a count and its set has an estimate",
       );
       await updateJob({ phase: "Staging repaired articles", progress: null, assessment: null });
@@ -299,7 +301,7 @@
       );
       check(text().includes("40 of 100 articles checked"), "Show measured article progress");
       check(
-        document.querySelector('progress[aria-label="Current job"][value]')?.value === 40,
+        document.querySelector('[role="progressbar"][aria-label="Current job"][aria-valuenow]')?.getAttribute("aria-valuenow") === "40",
         "Availability progress uses checked articles",
       );
       await act(async () => document.querySelector('button[aria-label="About repair read requests"]').click());

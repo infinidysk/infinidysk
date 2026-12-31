@@ -770,6 +770,12 @@ impl Db {
             .collect())
     }
 
+    /// Every Arr link hold on `item`, as `(instance_id, path)`.
+    pub async fn item_link_holds(&self, item: ItemId) -> Result<Vec<(Uuid, String)>, Error> {
+        const SQL: &str = "SELECT instance_id, path FROM arr_link_holds WHERE item_id = $1";
+        Ok(on!(self, pool => sqlx::query_as(SQL).bind(item.0).fetch_all(pool).await?))
+    }
+
     /// Moves Arr `instance`'s file that is `item` from `from` to `to`, waiting for a new
     /// file id when `pending`. A later import may have reused the same path.
     pub async fn move_owner(

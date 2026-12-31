@@ -3,11 +3,11 @@
 //! an Arr's items deletes nothing and waits for the user to confirm.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use infinidysk_arr::inventory::{self, LibraryFile};
 use infinidysk_arr::webhook::File;
-use infinidysk_arr::{Arr, Import};
+use infinidysk_arr::{Arr, Import, Profile};
 use infinidysk_core::{ItemId, ItemKind, JobId};
 use infinidysk_db::torrents::TorrentOrigin;
 use infinidysk_db::{ArrOwner, Db, Item, OwnedFile, now_ms};
@@ -332,16 +332,31 @@ impl Discovery {
     /// Waits for reconcile requests and takes them. Cancel safe.
     pub async fn requested_reconciles(&self) -> BTreeSet<Uuid> {
         loop {
-            let taken = std::mem::take(
-                &mut *self
-                    .reconcile_requests
+            let pending = || {
+                self.reconcile_requests
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            };
+            if pending().is_empty() {
+                self.reconcile_wake.notified().await;
+                continue;
+            }
+            // Coalesce webhook bursts from HolyArrs without dropping queued IDs on cancel.
+            let holy = {
+                let known = self.lock();
+                pending().iter().any(|id| {
+                    known
+                        .get(id)
+                        .is_some_and(|k| k.arr.profile == Profile::HolyArrs)
+                })
+            };
+            if holy {
+                tokio::time::sleep(super::COALESCE).await;
+            }
+            let taken = std::mem::take(&mut *pending());
             if !taken.is_empty() {
                 return taken;
             }
-            self.reconcile_wake.notified().await;
         }
     }
 
@@ -355,20 +370,17 @@ impl Discovery {
         if arr.profile.link_only() {
             // ponytail: a league walk can miss events without a league. Only enable
             // removal once the API can enumerate the entire library.
-            if self
-                .config
-                .read()
-                .await
-                .settings()
-                .imports
-                .library_dirs
-                .is_empty()
-            {
+            let settings = self.config.read().await.settings().clone();
+            if settings.imports.library_dirs.is_empty() {
                 return Ok(true);
             }
-            let files = inventory::link_candidates(&self.http, arr)
-                .await
-                .map_err(|e| e.to_string())?;
+            let files = if arr.profile == Profile::HolyArrs {
+                self.holy_inventory(arr, &settings).await?
+            } else {
+                inventory::link_candidates(&self.http, arr)
+                    .await
+                    .map_err(|e| e.to_string())?
+            };
             let files = files
                 .into_iter()
                 .map(|f| File {
@@ -480,6 +492,13 @@ impl Discovery {
                     .await
                     .map_err(|e| e.to_string())?;
             linked = Some(view.linked);
+        }
+        // A hold looks at that link by itself.
+        if !protects {
+            let gone = missing(&owners, &files, &taken);
+            let (left, unreadable) = self.left_behind(&gone).await?;
+            owners.retain(|o| !left.contains(&o.item));
+            unseen |= unreadable;
         }
         // Each kind by itself: many hosted files must not make a loss of Usenet files small.
         let hosted = db.hosted_owned(arr.id).await.map_err(|e| e.to_string())?;
@@ -605,11 +624,27 @@ impl Discovery {
         if candidates.is_empty() {
             return Ok(Some(view));
         }
-        let read = self.read_links(&settings, candidates, true).await?;
+        let read = self.read_links(&settings, candidates, true, false).await?;
         let linked = read.linked.into_iter();
         view.linked = linked.map(|(i, item)| (item, files[i].clone())).collect();
         view.absent = read.absent.into_iter().map(|i| files[i].clone()).collect();
         Ok((read.unreadable == 0).then_some(view))
+    }
+
+    /// Those of `gone` that the link at their own library path still leads to: an Arr can let go
+    /// of a title and leave its files in the library. Also whether such a path cannot be read.
+    async fn left_behind(&self, gone: &[ArrOwner]) -> Result<(HashSet<ItemId>, bool), String> {
+        let settings = self.config.read().await.settings().clone();
+        let dirs = &settings.imports.library_dirs;
+        let own = |(i, o): (usize, &ArrOwner)| Some((i, library::local(dirs, &o.path)?));
+        let candidates: Vec<_> = gone.iter().enumerate().filter_map(own).collect();
+        if candidates.is_empty() {
+            return Ok(Default::default());
+        }
+        let read = self.read_links(&settings, candidates, true, false).await?;
+        let linked = read.linked.into_iter();
+        let left = linked.filter(|(i, item)| gone[*i].item == *item);
+        Ok((left.map(|(_, item)| item).collect(), read.unreadable > 0))
     }
 
     /// Records the library files that lead to `doubtful` owners, whose own file id and path the
@@ -758,6 +793,36 @@ impl Discovery {
         Ok(adopted)
     }
 
+    async fn holy_inventory(
+        &self,
+        arr: &Arr,
+        settings: &crate::config::Settings,
+    ) -> Result<Vec<LibraryFile>, String> {
+        let roots = infinidysk_arr::library::root_folders(&self.http, arr)
+            .await
+            .map_err(|e| e.to_string())?;
+        for root in &roots {
+            if mapped(&settings.imports.library_dirs, root)?.is_none() {
+                tracing::warn!(
+                    arr = %arr.name,
+                    %root,
+                    reason = "no library mapping",
+                    "skipped a HolyArrs library folder"
+                );
+            }
+        }
+        let files = inventory::link_candidates(&self.http, arr)
+            .await
+            .map_err(|e| e.to_string())?;
+        for file in &files {
+            if !roots.iter().any(|r| Path::new(&file.path).starts_with(r)) {
+                return Err("HolyArrs listed a file outside its library folders".into());
+            }
+            mapped(&settings.imports.library_dirs, &file.path)?;
+        }
+        Ok(files)
+    }
+
     /// A link proves which item is at a path, including after a rename or upgrade.
     /// For a webhook it must also belong to the reported job.
     pub(super) async fn adopt_pointers(
@@ -769,13 +834,24 @@ impl Discovery {
     ) -> Result<Adoption, String> {
         let _guard = self.link_lock.lock().await;
         let settings = self.config.read().await.settings().clone();
-        let candidates = files
-            .iter()
-            .enumerate()
-            .filter_map(|(i, f)| {
-                Some((i, library::local(&settings.imports.library_dirs, &f.path)?))
-            })
-            .collect::<Vec<_>>();
+        let holy = arr.profile == Profile::HolyArrs;
+        let candidates = if holy {
+            let mut list = Vec::new();
+            for (i, f) in files.iter().enumerate() {
+                if let Some(local) = mapped(&settings.imports.library_dirs, &f.path)? {
+                    list.push((i, local));
+                }
+            }
+            list
+        } else {
+            files
+                .iter()
+                .enumerate()
+                .filter_map(|(i, f)| {
+                    Some((i, library::local(&settings.imports.library_dirs, &f.path)?))
+                })
+                .collect::<Vec<_>>()
+        };
         if candidates.is_empty() {
             return Ok(Adoption::default());
         }
@@ -783,7 +859,7 @@ impl Discovery {
         let LinksRead {
             linked, unreadable, ..
         } = self
-            .read_links(&settings, candidates, job.is_none())
+            .read_links(&settings, candidates, job.is_none(), holy)
             .await?;
         // Re-read the pointers on every pass, but avoid writing the whole library daily.
         let mut current = HashMap::new();
@@ -792,26 +868,52 @@ impl Discovery {
                 current.insert(owner.item, owner);
             }
         }
-        let mut seen = HashSet::new();
+        // Deduplicate owned items once an owner is confirmed so repeated paths do not
+        // overwrite the recorded owner path, while allowing per-path holds when another
+        // Arr owns the item.
+        let mut owned = HashSet::new();
         let mut recorded = 0;
         for (i, id) in linked {
             let file = &files[i];
-            if !seen.insert(id)
-                || current
-                    .get(&id)
-                    .is_some_and(|o| o.file_id == file.id && o.path == file.path)
+            if owned.contains(&id) {
+                continue;
+            }
+            if current
+                .get(&id)
+                .is_some_and(|o| o.file_id == file.id && o.path == file.path)
             {
+                owned.insert(id);
                 continue;
             }
             let Some(item) = db.item(id).await.map_err(|e| e.to_string())? else {
                 continue;
             };
+            // Its torrent clients are not read, so nothing is known of their categories.
+            if holy
+                && item.kind != ItemKind::TorrentFile
+                && let Some(folder) = item
+                    .path
+                    .strip_prefix("/content/")
+                    .and_then(|p| p.split_once('/'))
+                    .map(|(f, _)| f)
+                && self.lock().get(&arr.id).is_some_and(|k| {
+                    k.owns_folder(arr, &settings.sab, folder)
+                        == infinidysk_health::CategoryMatch::Other
+                })
+            {
+                tracing::warn!(
+                    arr = %arr.name,
+                    reason = "the category is not in the verified SAB clients",
+                    "found a HolyArrs link outside the configured categories"
+                );
+            }
             let _writing = db.write_permit().await;
             if db
                 .record_link_owner(arr.id, &item, file.id, &file.path, job)
                 .await
                 .map_err(|e| e.to_string())?
             {
+                owned.insert(id);
                 recorded += 1;
             }
         }
@@ -859,10 +961,12 @@ impl Discovery {
         settings: &crate::config::Settings,
         candidates: Vec<(usize, PathBuf)>,
         check_dirs: bool,
+        permanent: bool,
     ) -> Result<LinksRead, String> {
         let resolver = library::PointerResolver::load(self.queue.db(), settings).await?;
         let dirs = settings.imports.library_dirs.clone();
         tokio::task::spawn_blocking(move || {
+            let roots: Vec<PathBuf> = dirs.iter().map(|d| PathBuf::from(&d.path)).collect();
             let mut failed_dirs = Vec::new();
             if check_dirs {
                 let used = |d: &&crate::config::LibraryDir| {
@@ -884,7 +988,12 @@ impl Discovery {
             let mut unreadable = failed_dirs.len();
             let (mut linked, mut absent) = (Vec::new(), Vec::new());
             for (i, local) in candidates {
-                match resolver.pointed(&local) {
+                let result = if permanent {
+                    resolver.permanent(&roots, &local)
+                } else {
+                    resolver.pointed(&local)
+                };
+                match result {
                     Ok(Some(id)) => linked.push((i, id)),
                     // It answers the same for a path where nothing is.
                     Ok(None) if std::fs::symlink_metadata(&local).is_err() => absent.push(i),
@@ -944,7 +1053,7 @@ impl Discovery {
         }
         let LinksRead {
             linked, unreadable, ..
-        } = self.read_links(&settings, candidates, true).await?;
+        } = self.read_links(&settings, candidates, true, false).await?;
         let mut adopted = 0;
         for (i, id) in linked {
             if owned_items.contains(&id) {
@@ -1056,7 +1165,8 @@ impl Discovery {
         let mut gone = missing(&reviewed, &files, &taken);
         let view = self.view(db, &arr, &files, &gone).await?;
         let View { linked, absent, .. } = view.ok_or("a library link cannot be read now")?;
-        gone.retain(|owner| !linked.contains_key(&owner.item));
+        let (left, _) = self.left_behind(&gone).await?;
+        gone.retain(|o| !linked.contains_key(&o.item) && !left.contains(&o.item));
         let unseen = unrecorded(db, &arr, &absent).await;
         if !gone.is_empty() && unseen.map_err(|e| e.to_string())? {
             return Err(
@@ -1151,6 +1261,22 @@ async fn carried_over(
         job.origin == TorrentOrigin::Library
             || job.arr_instance.is_some_and(|arr| !arrs.contains(&arr))
     }))
+}
+
+/// A `HolyArrs` path must match at most one configured library mapping.
+fn mapped(dirs: &[crate::config::LibraryDir], path: &str) -> Result<Option<PathBuf>, String> {
+    let mut matches = dirs
+        .iter()
+        .filter(|dir| Path::new(path).starts_with(dir.arr_path()));
+    if matches.next().is_none() {
+        return Ok(None);
+    }
+    if matches.next().is_some() {
+        return Err("ambiguous HolyArrs library mapping".into());
+    }
+    library::local(dirs, path)
+        .map(Some)
+        .ok_or_else(|| "invalid HolyArrs library path".into())
 }
 
 /// Where `dropped`, a file under the Arr's completed-downloads folder wherever it

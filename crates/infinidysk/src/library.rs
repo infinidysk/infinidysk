@@ -1706,8 +1706,7 @@ impl Library {
                     let action = planned(&self.gates, &f, item, target, &mut stems)
                         .await
                         .map_err(Stop::Stalled)?;
-                    self.hold(&settings.arr_instances, target, &f, action)
-                        .await?
+                    self.hold(settings, target, &f, action).await?
                 }
                 None => Action::Dangling,
             };
@@ -1762,10 +1761,11 @@ impl Library {
         Ok(())
     }
 
-    /// Keeps a symlink Lidarr or Chaptarr owns, enabled or not: they import symlinks only.
+    /// Keeps a symlink Lidarr, Chaptarr or `HolyArrs` owns (or holds by link), enabled or
+    /// not: they import symlinks only.
     async fn hold(
         &self,
-        arrs: &[config::ArrInstance],
+        settings: &Settings,
         target: &Target,
         f: &Found,
         action: Action,
@@ -1773,22 +1773,7 @@ impl Library {
         if !matches!(action, Action::Move(_, Pointer::Strm(_))) {
             return Ok(action);
         }
-        let owners = self
-            .parts
-            .db
-            .item_owners(f.item)
-            .await
-            .map_err(|e| Stop::Wait(e.to_string()))?;
-        let stays = owners.iter().any(|(instance, _)| {
-            arrs.iter().any(|a| {
-                a.id == *instance
-                    && matches!(
-                        a.profile,
-                        config::ArrProfile::Lidarr | config::ArrProfile::Chaptarr
-                    )
-            })
-        });
-        if stays {
+        if kept_by_symlink_arr(&self.parts.db, settings, f.item, &f.path).await? {
             kept_link(&self.gates, f, target, "its Arr keeps symlinks")
                 .await
                 .map_err(Stop::Stalled)
@@ -2818,18 +2803,13 @@ impl Library {
                         let action = match self.parts.db.item(f.item).await {
                             Ok(Some(item)) => {
                                 match planned(&self.gates, f, &item, &target, &mut stems).await {
-                                    Ok(action) => {
-                                        match self
-                                            .hold(&next.arr_instances, &target, f, action)
-                                            .await
-                                        {
-                                            Ok(action) => action,
-                                            Err(Stop::Stalled(_)) => {
-                                                Action::Skip("the mount did not answer")
-                                            }
-                                            Err(_) => Action::Skip("database unavailable"),
+                                    Ok(action) => match self.hold(next, &target, f, action).await {
+                                        Ok(action) => action,
+                                        Err(Stop::Stalled(_)) => {
+                                            Action::Skip("the mount did not answer")
                                         }
-                                    }
+                                        Err(_) => Action::Skip("database unavailable"),
+                                    },
                                     // Names the folder that did not answer: the library
                                     // folder or the mount.
                                     Err(reason) => {
@@ -4299,6 +4279,46 @@ async fn probe_folder(
     }
 }
 
+/// Whether `item` at `path` must stay a symlink because Lidarr, Chaptarr or `HolyArrs`
+/// owns it or holds a link there.
+async fn kept_by_symlink_arr(
+    db: &Db,
+    settings: &Settings,
+    item: ItemId,
+    path: &Path,
+) -> Result<bool, Stop> {
+    // Read holds before owners: promotion inserts the owner and deletes the hold in one
+    // transaction, so any hold promoted between reads is visible in the owner query below.
+    let holds = db
+        .item_link_holds(item)
+        .await
+        .map_err(|e| Stop::Wait(e.to_string()))?;
+    let owners = db
+        .item_owners(item)
+        .await
+        .map_err(|e| Stop::Wait(e.to_string()))?;
+    if owners.iter().any(|(instance, _)| {
+        settings.arr_instances.iter().any(|a| {
+            a.id == *instance
+                && matches!(
+                    a.profile,
+                    config::ArrProfile::Lidarr
+                        | config::ArrProfile::Chaptarr
+                        | config::ArrProfile::HolyArrs
+                )
+        })
+    }) {
+        return Ok(true);
+    }
+    Ok(holds.iter().any(|(instance, held_path)| {
+        settings
+            .arr_instances
+            .iter()
+            .any(|a| a.id == *instance && a.profile == config::ArrProfile::HolyArrs)
+            && local(&settings.imports.library_dirs, held_path).as_deref() == Some(path)
+    }))
+}
+
 fn warnings(before: &Settings, after: &Settings) -> Vec<String> {
     let mut w = Vec::new();
     let switch = before.imports.strategy != after.imports.strategy;
@@ -4318,15 +4338,30 @@ fn warnings(before: &Settings, after: &Settings) -> Vec<String> {
                 .to_owned(),
         );
     }
-    if after.imports.strategy == ImportStrategy::Strm
-        && after.arr_instances.iter().any(|a| {
+    if after.imports.strategy == ImportStrategy::Strm {
+        let audio_book = after.arr_instances.iter().any(|a| {
             matches!(
                 a.profile,
                 config::ArrProfile::Lidarr | config::ArrProfile::Chaptarr
             )
-        })
-    {
-        w.push("Lidarr and Chaptarr libraries keep symlinks, which need the mount.".to_owned());
+        });
+        let holy = after
+            .arr_instances
+            .iter()
+            .any(|a| a.profile == config::ArrProfile::HolyArrs);
+        match (audio_book, holy) {
+            (true, true) => w.push(
+                "Lidarr, Chaptarr and HolyArrs libraries keep symlinks, which need the mount."
+                    .to_owned(),
+            ),
+            (true, false) => w.push(
+                "Lidarr and Chaptarr libraries keep symlinks, which need the mount.".to_owned(),
+            ),
+            (false, true) => {
+                w.push("HolyArrs libraries keep symlinks, which need the mount.".to_owned());
+            }
+            (false, false) => {}
+        }
     }
     if before.network.public_url != after.network.public_url
         && after.imports.strategy == ImportStrategy::Strm
@@ -5256,5 +5291,99 @@ mod tests {
 
         current.imports.strm_dir = "/elsewhere".to_owned();
         assert!(confirmed(&current, &req, None, Some("/strm")).is_err());
+    }
+
+    #[tokio::test]
+    async fn disabled_holyarrs_link_hold_stays_symlink_at_matching_path_and_warns() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let category =
+            Item::child(&content, "movies", infinidysk_core::ItemKind::Directory).unwrap();
+        let job_dir = Item::child(&category, "job", infinidysk_core::ItemKind::Directory).unwrap();
+        let file = Item::child(&job_dir, "a.mkv", infinidysk_core::ItemKind::NzbFile).unwrap();
+        db.import_items(
+            &[
+                (category, infinidysk_db::HealthStatus::default()),
+                (job_dir.clone(), infinidysk_db::HealthStatus::default()),
+                (file.clone(), infinidysk_db::HealthStatus::default()),
+            ],
+            &[],
+        )
+        .await
+        .unwrap();
+        let job = infinidysk_core::JobId(Uuid::now_v7());
+        db.stamp_jobs(&[(job_dir.path, job)]).await.unwrap();
+
+        let radarr_id = Uuid::now_v7();
+        let holy_id = Uuid::now_v7();
+        db.record_owner(radarr_id, file.id, Some(1), "/movies/a.mkv", Some(job))
+            .await
+            .unwrap();
+        assert!(
+            !db.record_link_owner(holy_id, &file, Some(2), "/holy/a.mkv", None)
+                .await
+                .unwrap(),
+            "shared item records a link hold while Radarr owns the download"
+        );
+
+        let before = Settings::default();
+        let mut after = Settings::default();
+        after.imports.strategy = ImportStrategy::Strm;
+        after.imports.library_dirs = vec![config::LibraryDir {
+            path: "/local/holy".into(),
+            arr_path: "/holy".into(),
+        }];
+        after.arr_instances = vec![
+            config::ArrInstance {
+                id: radarr_id,
+                name: "radarr".into(),
+                profile: config::ArrProfile::Radarr,
+                url: "http://radarr:7878".into(),
+                api_key: config::Secret("placeholder-radarr".into()),
+                enabled: true,
+            },
+            config::ArrInstance {
+                id: holy_id,
+                name: "holy".into(),
+                profile: config::ArrProfile::HolyArrs,
+                url: "http://holyarrs:6262/radarr".into(),
+                api_key: config::Secret("placeholder-holy".into()),
+                enabled: false,
+            },
+        ];
+
+        assert!(
+            kept_by_symlink_arr(&db, &after, file.id, Path::new("/local/holy/a.mkv"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !kept_by_symlink_arr(&db, &after, file.id, Path::new("/local/movies/a.mkv"))
+                .await
+                .unwrap(),
+            "holds at another path must not keep an unrelated symlink"
+        );
+
+        let list = warnings(&before, &after);
+        assert!(
+            list.iter()
+                .any(|w| w == "HolyArrs libraries keep symlinks, which need the mount."),
+            "{list:?}"
+        );
+        after.arr_instances.push(config::ArrInstance {
+            id: Uuid::now_v7(),
+            name: "chaptarr".into(),
+            profile: config::ArrProfile::Chaptarr,
+            url: "http://chaptarr:8789".into(),
+            api_key: config::Secret("placeholder-chaptarr".into()),
+            enabled: true,
+        });
+        let combined = warnings(&before, &after);
+        assert!(
+            combined.iter().any(|w| {
+                w == "Lidarr, Chaptarr and HolyArrs libraries keep symlinks, which need the mount."
+            }),
+            "{combined:?}"
+        );
     }
 }

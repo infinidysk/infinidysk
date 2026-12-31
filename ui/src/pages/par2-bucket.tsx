@@ -17,6 +17,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { JobProgress } from "../progress";
 import { Failure, Field, inlineLink, Locked, ReadFailure, SettingsPanel, Status, type Tone, Toggle } from "../ui";
 
 type Bucket = Schemas["Par2Bucket"];
@@ -686,28 +687,19 @@ function BucketDetach({ view, status, offLocked, dirty }: { view: View; status: 
 
   return (
     <div className="space-y-3">
+      {shown === "restoring" && detach && (
+        <JobProgress
+          label={t("settings.par2_bucket.detach.progress_label")}
+          step={t("settings.par2_bucket.detach.progress_label")}
+          percent={detach.articles > 0 ? Math.min(100, ((detach.restored + detach.unreadable) / detach.articles) * 100) : undefined}
+        >
+          {progress}
+        </JobProgress>
+      )}
       <div aria-live="polite" className="space-y-3">
-        {shown === "restoring" && detach && (
-          <div className="space-y-1.5 text-sm">
-            <div
-              role="progressbar"
-              aria-label={t("settings.par2_bucket.detach.progress_label")}
-              aria-valuemin={0}
-              aria-valuemax={Math.max(detach.articles, 1)}
-              aria-valuenow={detach.restored + detach.unreadable}
-              className="bg-muted h-1.5 overflow-hidden rounded-full"
-            >
-              <div
-                className="bg-primary h-full rounded-full transition-[width]"
-                style={{ width: `${detach.articles > 0 ? ((detach.restored + detach.unreadable) / detach.articles) * 100 : 0}%` }}
-              />
-            </div>
-            <p className="tabular-nums">{progress}</p>
-            {detach.unreadable > 0 && (
-              <p className="text-warning-text text-xs">{t("settings.par2_bucket.detach.unreadable", { count: detach.unreadable })}</p>
-            )}
-            <p className="text-muted-foreground text-xs">{t("settings.par2_bucket.detach.paused")}</p>
-          </div>
+        {shown === "restoring" && <p className="text-muted-foreground text-xs">{t("settings.par2_bucket.detach.paused")}</p>}
+        {shown === "restoring" && detach && detach.unreadable > 0 && (
+          <p className="text-warning-text text-xs">{t("settings.par2_bucket.detach.unreadable", { count: detach.unreadable })}</p>
         )}
         {shown === "failed" && detach && (
           <Alert>

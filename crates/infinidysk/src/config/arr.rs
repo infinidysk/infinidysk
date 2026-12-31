@@ -47,6 +47,7 @@ pub enum ArrProfile {
     Chaptarr,
     Whisparr,
     Sportarr,
+    HolyArrs,
 }
 
 impl ArrInstance {
@@ -72,8 +73,49 @@ impl ArrInstance {
                 format!("{label}: URL must start with http:// or https://"),
             ));
         }
+        if self.profile == ArrProfile::HolyArrs {
+            infinidysk_arr::holy_side(&self.url).map_err(|_| {
+                invalid(
+                    A,
+                    format!("{label}: use a HolyArrs URL ending in /sonarr or /radarr"),
+                )
+            })?;
+        }
         if self.api_key.0.is_empty() {
             return Err(invalid(A, format!("{label}: API key is required")));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn same_endpoint(&self, other: &Self) -> bool {
+        let url = |a: &Self| reqwest::Url::parse(a.url.trim_end_matches('/')).ok();
+        self.url == other.url || url(self).is_some_and(|u| Some(u) == url(other))
+    }
+
+    pub(crate) fn check_edit(&self, old: &Self) -> Result<(), Error> {
+        let switched_side = old.profile == ArrProfile::HolyArrs
+            && matches!(
+                (
+                    infinidysk_arr::holy_side(&self.url),
+                    infinidysk_arr::holy_side(&old.url),
+                ),
+                (Ok(next), Ok(prev)) if next != prev
+            );
+        if (self.profile == ArrProfile::HolyArrs) != (old.profile == ArrProfile::HolyArrs)
+            || switched_side
+        {
+            return Err(invalid(
+                "arr_instances",
+                "Add a new entry to switch to or from HolyArrs, or to change its library".into(),
+            ));
+        }
+        if self.api_key.0 == super::MASK
+            && (!self.same_endpoint(old) || self.profile != old.profile)
+        {
+            return Err(invalid(
+                "arr_instances",
+                "Enter an API key for the new endpoint or profile".into(),
+            ));
         }
         Ok(())
     }

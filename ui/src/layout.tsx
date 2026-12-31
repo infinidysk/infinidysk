@@ -140,6 +140,9 @@ function useLiveUpdates() {
       source.close();
       window.clearTimeout(retry);
       refresh.dispose();
+      // Nobody judges the age of samples any more. A screen outside the shell, such as the switch to PostgreSQL, asks
+      // the server itself, so nothing on it counts as old.
+      connection.heard();
     };
   }, [client]);
   return useCallback(() => again.current(), []);

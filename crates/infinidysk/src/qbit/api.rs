@@ -70,14 +70,15 @@ impl Qbit {
         } else {
             self.db().refused_torrents(now - DAY_MS).await?
         };
-        let looked = self.discovery.has_looked();
+        // With an Arr that never shows its login, an app without a match can be just that one.
+        let matched = self.discovery.has_looked() && !self.discovery.has_unmatched();
         Ok(clients
             .into_iter()
             .map(|client| {
                 let users = self.discovery.torrent_users(client.id);
                 let last_call_at = self.calls().get(&client.id).map(|calls| calls.last);
                 let refused = refused.iter().find(|r| r.client == client.id);
-                let lost = looked
+                let lost = matched
                     && users.is_empty()
                     && last_call_at.is_some_and(|at| now - at < RECENT_MS);
                 let mut warnings = warnings(&users);

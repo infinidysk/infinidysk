@@ -8,6 +8,7 @@ import { api, body, type Schemas } from "./api/client";
 import { recoveryEstimate, recoverySummary } from "./recovery";
 import { ago, bytes, duration, num, pct, seconds, stamp, wallClock } from "./format";
 import type { MessageKey } from "./i18n";
+import { JobProgress } from "./progress";
 import type { Settings as Doc } from "./settings";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -815,30 +816,22 @@ export function JobCard({
 
       <div className="space-y-3 border-t px-4 py-3">
         {mine ? (
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="flex items-center gap-2">
-                <Loader2 className="text-primary size-3.5 animate-spin" />
-                {/* One flex item, like the text it replaces. */}
-                <span>
-                  {mine.dry_run ? (
-                    <Trans i18nKey="maintenance.job.dry_run_step" values={{ step: mine.step }} components={{ step: <span lang="en" /> }} />
-                  ) : (
-                    <Step live={mine} />
-                  )}
-                </span>
+          <JobProgress
+            label={t(jobTitles[job.job])}
+            step={
+              <span role="status">
+                {mine.dry_run ? (
+                  <Trans i18nKey="maintenance.job.dry_run_step" values={{ step: mine.step }} components={{ step: <span lang="en" /> }} />
+                ) : (
+                  <Step live={mine} />
+                )}
               </span>
-              <span className="text-muted-foreground tabular-nums">
-                {progress(job.job, mine)}
-              </span>
-            </div>
-            <div className="bg-muted h-1.5 overflow-hidden rounded-full">
-              <div
-                className={mine.total ? "bg-primary h-full transition-[width]" : "bg-primary/40 h-full w-1/3 motion-safe:animate-pulse"}
-                style={mine.total ? { width: `${(mine.done / mine.total) * 100}%` } : undefined}
-              />
-            </div>
-          </div>
+            }
+            percent={mine.total ? Math.min(100, (mine.done / mine.total) * 100) : undefined}
+            aside={t("progress.elapsed", { time: duration(Math.max(0, (Date.now() - mine.started_ms) / 1000)) })}
+          >
+            {progress(job.job, mine)}
+          </JobProgress>
         ) : r ? (
           <div className="space-y-1 text-xs">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">

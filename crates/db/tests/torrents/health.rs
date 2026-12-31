@@ -3,7 +3,8 @@
 use super::{completed, fixtures, held, torrent};
 use infinidysk_core::{ByteRange, ItemId};
 use infinidysk_db::torrents::{
-    AccessCheck, Attention, CheckResult, FailedRead, FaultKind, HOSTED_MISS_GAP_MS, HostedState,
+    AccessCheck, Attention, CheckResult, FailedRead, FaultKind, HOSTED_MISS_GAP_MS, HandoffState,
+    HostedState,
 };
 use infinidysk_db::{Db, HoldEnd};
 use uuid::Uuid;
@@ -350,6 +351,52 @@ async fn cleanup_sees_open_imports_of_detached_jobs_and_files_nothing_needs() {
         let ended = db.end_hold(hold.id, false).await;
         assert_eq!(ended.expect("end"), HoldEnd::Ended);
         assert_eq!(settled().await, [(a, None), (b, None)]);
+        f.close().await;
+    }
+}
+
+/// An Arr that only proves its files by their links holds one that another Arr imported. That
+/// alone keeps the file once the other Arr lets it go, until the next look makes it the owner.
+#[tokio::test]
+async fn a_link_hold_keeps_a_file_that_its_owner_let_go() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let (client, owner, linked) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let new = torrent(Some(client), Uuid::now_v7(), 1, 100);
+        let (job, out) = completed(db, &new, "Pack", &["a"]).await;
+        let id = out.hosted()[0];
+        db.detach_torrents(client, &[job.id], 200)
+            .await
+            .expect("detach");
+        db.prune_torrents(Some(i64::MAX), i64::MAX)
+            .await
+            .expect("prune");
+        db.record_owner(owner, id, Some(1), "/tv/a", Some(job.id))
+            .await
+            .expect("owner");
+        let item = db.item(id).await.expect("query").expect("stored");
+        let link = async || {
+            let link = db.record_link_owner(linked, &item, Some(2), "/shows/a", None);
+            link.await.expect("link")
+        };
+        assert!(!link().await, "the other Arr has it");
+        let known = &db.owners(owner).await.expect("query")[0];
+        let left = db.forget_owner(owner, known).await.expect("forget");
+        assert_eq!(left, Some(id), "nobody owns it now");
+        assert_eq!(file(db, id).await.handoff, HandoffState::Released);
+
+        let settled = db.settled_torrent_files(ItemId::ROOT, 10).await;
+        assert_eq!(settled.expect("query"), []);
+        let generation = file(db, id).await.generation;
+        db.note_unused_torrent_files(&[(id, generation)], 1000, 0)
+            .await
+            .expect("note");
+        let gone = db.delete_settled_torrent_file(id, generation, 1000, || false);
+        assert!(!gone.await.expect("delete"));
+
+        assert!(link().await);
+        assert_eq!(file(db, id).await.handoff, HandoffState::Imported);
+        assert_eq!(db.item_link_holds(id).await.expect("query"), []);
         f.close().await;
     }
 }

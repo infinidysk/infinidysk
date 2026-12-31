@@ -347,6 +347,33 @@ pub async fn replace_file(
 /// The instance's root folders.
 pub async fn root_folders(http: &reqwest::Client, arr: &Arr) -> Result<Vec<String>, Error> {
     let s = Session::open(http, arr).await?;
+    if arr.profile == Profile::HolyArrs {
+        #[derive(Deserialize)]
+        struct Root {
+            path: String,
+            accessible: bool,
+        }
+        let roots: Vec<Root> = crate::inventory::listing(s.call(Method::GET, "rootfolder")).await?;
+        let mut paths = std::collections::BTreeSet::new();
+        for root in roots {
+            let path = root.path.trim_end_matches('/');
+            if !crate::inventory::valid_path(path) || !paths.insert(path.to_owned()) {
+                return Err(Error::Unexpected("invalid HolyArrs root folder"));
+            }
+            if !root.accessible {
+                tracing::warn!(
+                    arr = %arr.name,
+                    %path,
+                    reason = "HolyArrs reported the folder unavailable or unable to hardlink",
+                    "checking the local library folder"
+                );
+            }
+        }
+        if paths.is_empty() {
+            return Err(Error::Unexpected("no HolyArrs root folders"));
+        }
+        return Ok(paths.into_iter().collect());
+    }
     let roots: Vec<Value> = fetch(s.call(Method::GET, "rootfolder")).await?;
     Ok(roots
         .iter()

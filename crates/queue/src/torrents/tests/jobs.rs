@@ -898,6 +898,42 @@ async fn a_download_without_a_file_list_counts_as_one() {
     }
 }
 
+/// A slow download can go on without new bytes, as Real-Debrid counts in whole percents. One
+/// without a speed stands still from the look that finds it so, or from the end of a hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_tells_how_long_it_stood_still() {
+    for rig in Rig::each(Options::torbox).await {
+        let torrents = rig.boot();
+        let pack = season("Pack");
+        let mut job = torrents.store(grab(&pack)).await;
+        (job.done_bytes, job.total_bytes) = (5, 900);
+        job.progress_at = Some(now_ms() - 15_000);
+        let look = async |job: &TorrentJob, done: u64, speed: u64| {
+            let state = RemoteState::Downloading {
+                done,
+                total: 900,
+                speed,
+                seeds: 1,
+            };
+            let mut job = job.clone();
+            let stop = torrents.note(&mut job, &item("7", state, &[])).await;
+            assert!(matches!(stop, Err(Stop::Rest)));
+            torrents.live(job.id).idle_ms
+        };
+        let since = now_ms() - 10_000;
+        torrents.show(job.id, |live| live.still_since = Some(since));
+        assert_eq!(look(&job, 5, 1).await, 0, "it has a speed");
+        assert!(look(&job, 5, 0).await < 5_000, "the first look without one");
+        torrents.show(job.id, |live| live.still_since = Some(since));
+        assert!((10_000..15_000).contains(&look(&job, 5, 0).await));
+        job.progress_at = Some(now_ms());
+        assert!(look(&job, 5, 0).await < 5_000, "a hold ended");
+        torrents.show(job.id, |live| live.still_since = Some(since));
+        assert_eq!(look(&job, 6, 0).await, 0, "new bytes");
+        rig.database.close().await;
+    }
+}
+
 /// A service that never answers an add clearly gets it less and less often, and in the end a
 /// person has to look. What the last add did is still found out.
 #[tokio::test(flavor = "multi_thread")]

@@ -7,8 +7,9 @@ import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
 import { useOutdated } from "../connection";
 import { addBlurbs, type Policy, policyId, policyTitles, serviceNames, suggestedPolicy } from "../debrid";
-import { ago, bytes, duration, pct, rate, stamp } from "../format";
+import { ago, bytes, duration, rate, stamp } from "../format";
 import type { MessageKey } from "../i18n";
+import { JobProgress } from "../progress";
 import { type Settings, TO_TITLE, useSettings } from "../settings";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -41,7 +42,7 @@ import {
   Status,
   useDiscardGuard,
 } from "../ui";
-import { ArrIssues, Name, QueueTabs, Ring } from "./queue";
+import { ArrIssues, Name, QueueTabs } from "./queue";
 
 type Job = Schemas["TorrentJobView"];
 type State = Schemas["TorrentState"];
@@ -54,14 +55,23 @@ const PROGRESS_MS = 3000;
 /** Files of one request, as the server limits it. */
 const MAX_ADDED = 50;
 
+/** The status of an unfinished job in a word or two. The step of one that runs stands above its bar. */
 const running: Record<Exclude<State, "completed" | "failed" | "cancelled">, MessageKey> = {
   submitted: "torrents.state.submitted",
-  adding: "torrents.state.adding",
+  adding: "torrents.status.adding",
   resolving: "torrents.state.resolving",
+  downloading: "torrents.state.downloading",
+  verifying: "torrents.status.checking",
+  publishing: "torrents.status.adding",
+};
+
+/** What a job does while it runs. In the other unfinished states it waits: for its turn, or for the service. */
+const steps = {
+  adding: "torrents.state.adding",
   downloading: "torrents.state.downloading",
   verifying: "torrents.state.verifying",
   publishing: "torrents.state.publishing",
-};
+} satisfies Partial<Record<State, MessageKey>>;
 
 const isRunning = (state: State): state is keyof typeof running => state in running;
 
@@ -340,7 +350,9 @@ function Row({ job, old, busy, onAct, onDetails }: { job: Job; old: boolean; bus
           </>
         }
         detail={<Origin job={job} />}
-      />
+      >
+        <Progress job={job} old={old} className="mt-1.5 max-w-xl pb-0.5" />
+      </Name>
       <TableCell className="text-muted-foreground hidden md:table-cell">{job.category}</TableCell>
       <TableCell className="hidden text-right tabular-nums sm:table-cell">{size}</TableCell>
       <TableCell className="hidden sm:table-cell">
@@ -393,7 +405,7 @@ function Row({ job, old, busy, onAct, onDetails }: { job: Job; old: boolean; bus
   );
 }
 
-/** `old`: the server may be further by now, so nothing moves and there is no speed. */
+/** `old`: the server may be further by now, so a running job is not shown as one. */
 function JobStatus({ job, old }: { job: Job; old: boolean }) {
   const { t } = useTranslation();
   if (job.state === "completed") return <Status tone="success" compact>{t("torrents.state.completed")}</Status>;
@@ -408,31 +420,44 @@ function JobStatus({ job, old }: { job: Job; old: boolean }) {
         <Status tone="warning" compact>{t("queue.status.waiting")}</Status>
       </span>
     );
-  if (job.state === "downloading" && job.total_bytes > 0) {
-    const share = Math.floor((job.done_bytes / job.total_bytes) * 100);
-    const left = job.speed_bps > 0 ? (job.total_bytes - job.done_bytes) / job.speed_bps : null;
-    return (
-      <span className={cn("inline-flex flex-wrap items-center gap-x-2 tabular-nums", old ? "text-muted-foreground" : "text-primary")}>
-        <Ring percent={share} label={t("torrents.progress")} />
-        {pct(share)}
-        {!old && (
-          <span className="text-muted-foreground text-xs">
-            {left == null ? t("torrents.no_speed") : `${rate(job.speed_bps)} · ${t("queue.importing.time_left", { time: duration(Math.max(1, Math.round(left))) })}`}
-          </span>
-        )}
-      </span>
-    );
-  }
-  const step =
-    job.state === "verifying" && job.files_to_check > 0
-      ? t("torrents.checking", { done: job.checked_files, count: job.files_to_check })
-      : t(running[job.state]);
-  if (old) return <Status tone="muted" compact>{step}</Status>;
+  return <Status tone={old || !stepOf(job) ? "muted" : "primary"} compact>{t(running[job.state])}</Status>;
+}
+
+/** The step of a job that runs now, so none while it is held. */
+const stepOf = ({ state, paused, waiting }: Job) => (!paused && !waiting && state in steps ? (state as keyof typeof steps) : undefined);
+
+/** What a running job does, how far it is and how long it still takes. `old`: nothing moves, and there is no speed or time. */
+function Progress({ job, old, className, announced }: { job: Job; old: boolean; className?: string; announced?: boolean }) {
+  const { t } = useTranslation();
+  const step = stepOf(job);
+  if (!step) return null;
+  const downloading = step === "downloading";
+  const counted = step === "verifying" && job.files_to_check > 0;
+  const [done, total] = downloading ? [job.done_bytes, job.total_bytes] : counted ? [job.checked_files, job.files_to_check] : [0, 0];
+  const speed = downloading && !old ? job.speed_bps : 0;
+  const text = counted
+    ? t("torrents.checking", { done, count: total })
+    : downloading && job.service
+      ? t("torrents.downloading_at", { service: serviceNames[job.service] })
+      : t(steps[step]);
   return (
-    <span className="text-primary inline-flex items-center gap-2 text-xs sm:text-sm">
-      <Loader2 className="size-3.5 shrink-0 animate-spin" />
-      {step}
-    </span>
+    <JobProgress
+      className={className}
+      label={t("torrents.progress", { name: job.name })}
+      step={<span role={announced && !counted ? "status" : undefined}>{text}</span>}
+      // Rounded down: 100% is a download that is there.
+      percent={total > 0 ? Math.min(100, Math.floor((done / total) * 100)) : undefined}
+      aside={speed > 0 && total > done ? t("progress.time_left", { time: duration(Math.max(1, Math.round((total - done) / speed))) }) : undefined}
+      idleMs={old ? 0 : job.idle_ms}
+      old={old}
+    >
+      {downloading && total > 0 && (
+        <>
+          <span>{t("torrents.amount", { done: bytes(done), total: bytes(total) })}</span>
+          {speed > 0 && <span>{rate(speed)}</span>}
+        </>
+      )}
+    </JobProgress>
   );
 }
 
@@ -484,6 +509,7 @@ function Details({ id, onClose }: { id: string; onClose: () => void }) {
                   {note}
                 </p>
               ))}
+              <Progress job={job} old={old} announced />
               <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5">
                 <Fact label={t("queue.column.status")}>
                   <JobStatus job={job} old={old} />

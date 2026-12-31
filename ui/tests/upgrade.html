@@ -115,7 +115,8 @@
         check(percent === "" || text.includes(percent), `${fixture.stage}: missing ${percent}`);
         if (percent === "") {
           check(!text.includes("%"), `${fixture.stage}: showed a percentage without a total`);
-          check(parseFloat(bar.firstElementChild.style.width) > 0, `${fixture.stage}: invisible activity indicator`);
+          // The whole track is tinted, so nothing on it reads as an amount.
+          check(bar.firstElementChild.offsetWidth === bar.clientWidth && bar.clientWidth > 0, `${fixture.stage}: invisible activity indicator`);
         }
       } finally {
         await act(async () => root.unmount());

@@ -832,7 +832,9 @@ async fn fake_sonarr() -> (Log, watch::Receiver<Vec<Arr>>) {
     let log: Log = Arc::default();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let unknown = axum::routing::get(axum::http::StatusCode::NOT_FOUND);
     let app = axum::Router::new()
+        .route("/api/v3/episodefile/9", unknown)
         .fallback(sonarr)
         .with_state(Arc::clone(&log));
     tokio::spawn(async move { axum::serve(listener, app).await });
@@ -1529,9 +1531,9 @@ async fn carried_over_file_is_repaired_through_its_recorded_download() {
     );
 }
 
-/// Repairs a file that was adopted from a library link, so its Arr's file id 7 is known and no
+/// Repairs a file that was adopted from a library link, so its Arr's file id `id` is known and no
 /// download. `recorded` is where we know it. What became of it, and what was asked of the Arr.
-async fn repair_carried(recorded: &str) -> (infinidysk_db::HealthStatus, Vec<String>) {
+async fn repair_carried(id: i64, recorded: &str) -> (infinidysk_db::HealthStatus, Vec<String>) {
     let (articles, len) = mkv("g");
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
     let (source, item, _) = import(&server, &articles, len).await;
@@ -1556,7 +1558,11 @@ async fn repair_carried(recorded: &str) -> (infinidysk_db::HealthStatus, Vec<Str
     }
     let blobs: Vec<_> = blobs.iter().map(|(id, b)| (*id, b.as_slice())).collect();
     db.insert(&items, &blobs).await.unwrap();
-    db.record_owner(uuid::Uuid::nil(), item.id, Some(7), recorded, None)
+    db.record_owner(uuid::Uuid::nil(), item.id, Some(id), recorded, None)
+        .await
+        .unwrap();
+    // The Arrs were asked for their files before, so one that none of them has is unowned.
+    db.write_config(&[(infinidysk_health::BACKFILLED_KEY, "1")], &[])
         .await
         .unwrap();
     let (log, arr) = fake_sonarr().await;
@@ -1572,7 +1578,7 @@ async fn repair_carried(recorded: &str) -> (infinidysk_db::HealthStatus, Vec<Str
 
 #[tokio::test(flavor = "multi_thread")]
 async fn carried_over_file_without_a_download_is_replaced_by_search() {
-    let (status, asked) = repair_carried("/tv/Show/S01E01.strm").await;
+    let (status, asked) = repair_carried(7, "/tv/Show/S01E01.strm").await;
     assert_eq!(status.state, HealthState::Hidden);
     assert_eq!(
         asked,
@@ -1588,18 +1594,20 @@ async fn carried_over_file_without_a_download_is_replaced_by_search() {
     );
 }
 
-/// An Arr with a new database numbers its files anew. The file it has under the id we recorded
-/// is another one then, and nothing is wrong with it.
+/// An Arr with a new database numbers its files anew. The id we recorded is then of another
+/// file, which nothing is wrong with, or of none, which does not make ours unowned.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_repair_never_deletes_another_file_by_an_id_that_moved() {
-    let (status, asked) = repair_carried("/tv/Show/S01E09.strm").await;
-    assert!(
-        asked.iter().all(|call| call.starts_with("GET ")),
-        "{asked:?}"
-    );
-    // An attempt that failed, so it ends with PAR2 or a person, not tried every hour for ever.
-    assert_eq!(status.state, HealthState::Repairing);
-    assert_eq!(status.repair_attempts, 1);
+async fn a_repair_never_deletes_a_file_because_its_id_moved() {
+    for id in [7, 9] {
+        let (status, asked) = repair_carried(id, "/tv/Show/S01E09.strm").await;
+        assert!(
+            asked.iter().all(|call| call.starts_with("GET ")),
+            "{asked:?}"
+        );
+        // An attempt that failed, so it ends with PAR2 or a person, not tried every hour for ever.
+        assert_eq!(status.state, HealthState::Repairing);
+        assert_eq!(status.repair_attempts, 1);
+    }
 }
 
 /// Answers like Lidarr or Chaptarr (`/api/v1`) or Whisparr v3 (`/api/v3`) for one file

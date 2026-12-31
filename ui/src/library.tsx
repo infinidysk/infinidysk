@@ -9,6 +9,7 @@ import { cn } from "@/lib/utils";
 import { api, body, type Schemas } from "./api/client";
 import { ago, day, num } from "./format";
 import type { MessageKey } from "./i18n";
+import { JobProgress } from "./progress";
 import { ConfirmButton, Failure, NotRefreshed, ReadFailure } from "./ui";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -96,15 +97,6 @@ const panelStopped: Record<Strategy, MessageKey> = {
   symlinks: "library.panel.stopped.symlinks",
   strm: "library.panel.stopped.strm",
 };
-
-function Bar({ done, total, labelledBy }: { done: number; total: number; labelledBy: string }) {
-  const pct = total > 0 ? Math.min(100, (done / total) * 100) : 0;
-  return (
-    <div className="bg-muted h-1.5 w-full overflow-hidden rounded-full" role="progressbar" aria-labelledby={labelledBy} aria-valuenow={Math.round(pct)}>
-      <div className="bg-primary h-full transition-[width]" style={{ width: `${pct}%` }} />
-    </div>
-  );
-}
 
 /** What a running conversion is doing, in one line. */
 function Progress({ v }: { v: View }) {
@@ -410,7 +402,6 @@ export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) =
   const v = library.data;
   const [details, setDetails] = useState(false);
   const importedId = useId();
-  const progressId = useId();
   const cancel = useAction(() => body(api.POST("/api/v1/library/cancel")), t("library.toast.stopping"));
   const check = useAction(() => body(api.POST("/api/v1/library/check")), t("library.toast.checking"));
   const revoke = useAction(() => body(api.POST("/api/v1/library/keys/revoke")), t("library.toast.revoked"));
@@ -482,6 +473,10 @@ export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) =
   const active = v.state === "running" || v.state === "waiting";
   const p = v.progress;
   const key = v.previous_keys.at(-1);
+  const title = t(v.state === "cancelled" ? panelStopped[form(v.target)] : panelConverting[form(v.target)]);
+  const [done, total] = p.phase === "rescanning" ? [p.rescans_done, p.rescans_total] : [p.done, p.total];
+  // One that waits or was stopped does no work, so without a total its bar is empty and does not move.
+  const percent = total > 0 ? Math.min(100, (done / total) * 100) : v.state === "running" ? undefined : 0;
   return (
     <div className="space-y-3">
       <NotRefreshed query={library} />
@@ -498,13 +493,8 @@ export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) =
       )}
       {(active || v.state === "cancelled") && (
         <div className="space-y-2 rounded-lg border p-3">
-          <span id={progressId} className="font-medium">
-            {t(v.state === "cancelled" ? panelStopped[form(v.target)] : panelConverting[form(v.target)])}
-          </span>
-          <Bar labelledBy={progressId} done={p.phase === "rescanning" ? p.rescans_done : p.done} total={p.phase === "rescanning" ? p.rescans_total : p.total} />
-          <p className="text-muted-foreground text-xs">
-            <Progress v={v} />
-          </p>
+          <p className="font-medium">{title}</p>
+          <JobProgress label={title} step={<Progress v={v} />} percent={percent} />
           <div className="flex flex-wrap gap-2">
             {active ? (
               <Button type="button" size="sm" variant="outline" disabled={cancel.isPending} onClick={() => cancel.mutate()}>
