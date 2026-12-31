@@ -21,11 +21,11 @@
 //! --start TEXT=FILE                files whose name contains TEXT start with the bytes of
 //!                                  FILE, may repeat. With a video, players and other apps
 //!                                  can open them
+//! --appear MILLIS                  how long the API does not know a new item, as clients
+//!                                  report it (1000)
 //! --tls DIRECTORY                  serve the APIs and files over HTTPS and write the
 //!                                  certificate for clients to trust to DIRECTORY/cert.pem
 //! ```
-//!
-//! A new item is unknown to the API for its first second, as clients report it.
 //!
 //! In a container, pass its own address: `--listen "$(hostname -i)"`. A public address or
 //! `0.0.0.0` is refused, because the control API has no login.
@@ -420,6 +420,7 @@ struct Arguments {
     unknown: Supply,
     starts: Vec<(String, Vec<u8>)>,
     tls: Option<String>,
+    appear: Duration,
 }
 
 impl Arguments {
@@ -440,6 +441,7 @@ impl Arguments {
             unknown: Supply::Cached,
             starts: Vec::new(),
             tls: None,
+            appear: Duration::from_secs(1),
         };
         while let Some(option) = words.next() {
             let value = words
@@ -452,6 +454,10 @@ impl Arguments {
                 "--torbox-token" => arguments.torbox_token = Some(value),
                 "--real-debrid-token" => arguments.real_debrid_token = Some(value),
                 "--tls" => arguments.tls = Some(value),
+                "--appear" => {
+                    let millis = value.parse().map_err(|_| bad())?;
+                    arguments.appear = Duration::from_millis(millis);
+                }
                 "--start" => {
                     let (text, file) = value.split_once('=').ok_or_else(bad)?;
                     let bytes = fs::read(file).map_err(|error| format!("{file}: {error}"))?;
@@ -508,7 +514,7 @@ impl Arguments {
         options.files = self.address(&format!("--{name}-files-port"));
         options.host.names.clone_from(&self.names);
         options.unknown = self.unknown.clone();
-        options.timings.appear = Duration::from_secs(1);
+        options.timings.appear = self.appear;
         if let Some(token) = token {
             options.token.clone_from(token);
         }
