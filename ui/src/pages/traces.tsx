@@ -14,7 +14,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Empty, Failure, IconButton, InfoTip, Loading, PageHeader, Panel, Status } from "../ui";
 
 // The server sends these untyped (`summary`, JSON lines); they mirror `infinidysk_core::trace`.
-type Cause = "budget" | "permit" | "connection" | "pipeline" | "latency" | "transfer" | "decode" | "disk" | "shared" | "other";
+type Cause = "link" | "budget" | "permit" | "connection" | "pipeline" | "latency" | "transfer" | "decode" | "disk" | "shared" | "other";
 type Summary = {
   events: number;
   dropped: number;
@@ -22,6 +22,7 @@ type Summary = {
   stalls: number;
   stall_ns: number;
   longest_stall_ns: number;
+  /** `link` is absent when it is 0. */
   causes: Record<Cause, number>;
   served: number;
   attempts: number;
@@ -75,6 +76,8 @@ type TraceEvent = { at_ns: number } & (
   | { type: "cached"; segment: number; tier: "memory" | "disk" | "shared" }
   | ({ type: "segment"; segment: number; hedge?: boolean } & SegmentStep)
   | { type: "stall"; segment: number; ns: number }
+  // What the reader of a torrent file does: it has no segments.
+  | { type: "hosted" }
   | { type: "idle"; ns: number }
   | {
       type: "sample";
@@ -100,6 +103,7 @@ type Header = {
 
 /** In the order the chart and the legend show them. */
 const causes: { cause: Cause; color: string }[] = [
+  { cause: "link", color: "oklch(0.7 0.17 55)" },
   { cause: "budget", color: "oklch(0.62 0.17 300)" },
   { cause: "permit", color: "oklch(0.74 0.15 75)" },
   { cause: "connection", color: "oklch(0.66 0.18 40)" },
@@ -113,6 +117,7 @@ const causes: { cause: Cause; color: string }[] = [
 ];
 const color = Object.fromEntries(causes.map((c) => [c.cause, c.color])) as Record<Cause, string>;
 const causeLabels: Record<Cause, MessageKey> = {
+  link: "traces.cause.link",
   budget: "traces.cause.budget",
   permit: "traces.cause.permit",
   connection: "traces.cause.connection",
@@ -126,6 +131,7 @@ const causeLabels: Record<Cause, MessageKey> = {
 };
 /** A bar's title in the waterfall, "latency 12 ms": lowercase, so one message per cause. */
 const phaseTitles: Record<Cause, MessageKey> = {
+  link: "traces.waterfall.phase.link",
   budget: "traces.waterfall.phase.budget",
   permit: "traces.waterfall.phase.permit",
   connection: "traces.waterfall.phase.connection",
@@ -138,6 +144,7 @@ const phaseTitles: Record<Cause, MessageKey> = {
   other: "traces.waterfall.phase.other",
 };
 const causeHints: Record<Cause, MessageKey> = {
+  link: "traces.cause.link_hint",
   budget: "traces.cause.budget_hint",
   permit: "traces.cause.permit_hint",
   connection: "traces.cause.connection_hint",
@@ -429,6 +436,7 @@ type Stat = { id: string; label: string; value: string; warn?: boolean; about?: 
 export function TraceBody({ header, events }: { header: Header; events: TraceEvent[] }) {
   const { t } = useTranslation();
   const { read, summary: s, providers, coverage = [] } = header;
+  const hosted = useMemo(() => events.some((e) => e.type === "hosted"), [events]);
   const all = useMemo(() => rows(events), [events]);
   const [page, setPage] = useState(0);
   const shown = all.slice(page * ROWS, (page + 1) * ROWS);
@@ -570,7 +578,8 @@ export function TraceBody({ header, events }: { header: Header; events: TraceEve
         <p className="text-warning-text mb-3 text-xs">{t("traces.dropped", { count: s.dropped })}</p>
       )}
       <dl className="bg-card mb-6 grid grid-cols-2 gap-px overflow-hidden rounded-lg border sm:grid-cols-4">
-        {stats.map(({ id, label, value, warn, about, hint }) => (
+        {/* A torrent file has no segments and drains nothing. */}
+        {stats.filter(({ id }) => !hosted || (id !== "served" && id !== "drained")).map(({ id, label, value, warn, about, hint }) => (
           <div key={id} className="bg-card p-3 outline outline-border">
             <dt className="text-muted-foreground flex items-center gap-1 text-xs">
               {label}
@@ -589,46 +598,59 @@ export function TraceBody({ header, events }: { header: Header; events: TraceEve
           ))}
         </ul>
       )}
-      {s.stall_ns > 0 && <Attribution summary={s} />}
+      {s.stall_ns > 0 && <Attribution summary={s} hosted={hosted} />}
       {samples.length > 0 && <Samples samples={samples} />}
-      <section>
-        <div className="mb-3 flex flex-wrap items-center gap-3">
-          <h2 className="mr-auto font-medium">{t("traces.segments.title")}</h2>
-          <Legend />
-        </div>
-        {all.length === 0 ? (
-          <Empty title={t("traces.segments.empty")}>{t("traces.segments.empty_description")}</Empty>
-        ) : (
-          <>
-            <Waterfall rows={shown} providers={providers} />
-            {pages > 1 && (
-              <div className="mt-4 flex items-center justify-end gap-2">
-                <span className="text-muted-foreground mr-2 tabular-nums">
-                  {t("traces.segments.page", { page: page + 1, pages })}
-                </span>
-                <Button variant="outline" size="sm" disabled={page === 0} onClick={() => setPage(page - 1)}>
-                  <ChevronLeft />
-                  {t("common.pager.previous")}
-                </Button>
-                <Button variant="outline" size="sm" disabled={page + 1 >= pages} onClick={() => setPage(page + 1)}>
-                  {t("common.pager.next")}
-                  <ChevronRight />
-                </Button>
-              </div>
-            )}
-          </>
-        )}
-      </section>
+      {!hosted && (
+        <section>
+          <div className="mb-3 flex flex-wrap items-center gap-3">
+            <h2 className="mr-auto font-medium">{t("traces.segments.title")}</h2>
+            <Legend />
+          </div>
+          {all.length === 0 ? (
+            <Empty title={t("traces.segments.empty")}>{t("traces.segments.empty_description")}</Empty>
+          ) : (
+            <>
+              <Waterfall rows={shown} providers={providers} />
+              {pages > 1 && (
+                <div className="mt-4 flex items-center justify-end gap-2">
+                  <span className="text-muted-foreground mr-2 tabular-nums">
+                    {t("traces.segments.page", { page: page + 1, pages })}
+                  </span>
+                  <Button variant="outline" size="sm" disabled={page === 0} onClick={() => setPage(page - 1)}>
+                    <ChevronLeft />
+                    {t("common.pager.previous")}
+                  </Button>
+                  <Button variant="outline" size="sm" disabled={page + 1 >= pages} onClick={() => setPage(page + 1)}>
+                    {t("common.pager.next")}
+                    <ChevronRight />
+                  </Button>
+                </div>
+              )}
+            </>
+          )}
+        </section>
+      )}
     </>
   );
 }
 
-function Attribution({ summary }: { summary: Summary }) {
+function Attribution({ summary, hosted }: { summary: Summary; hosted: boolean }) {
   const { t } = useTranslation();
+  const { link = 0, latency, transfer, other } = summary.causes;
   return (
     <section className="mb-6">
       <h2 className="mb-1 font-medium">{t("traces.attribution.title")}</h2>
-      <p className="text-muted-foreground mb-3 text-xs">{t("traces.attribution.description")}</p>
+      <p className="text-muted-foreground mb-3 text-xs">
+        {hosted
+          ? t("traces.hosted.split", {
+              total: nanos(summary.stall_ns),
+              link: nanos(link),
+              latency: nanos(latency),
+              transfer: nanos(transfer),
+              other: nanos(other),
+            })
+          : t("traces.attribution.description")}
+      </p>
       <div className="bg-muted flex h-3 overflow-hidden rounded-full">
         {causes.map(({ cause }) =>
           summary.causes[cause] > 0 ? (
@@ -644,7 +666,7 @@ function Attribution({ summary }: { summary: Summary }) {
         {causes
           .filter(({ cause }) => summary.causes[cause] > 0)
           .map(({ cause }) => (
-            <li key={cause} className="flex items-baseline gap-2" title={t(causeHints[cause])}>
+            <li key={cause} className="flex items-baseline gap-2" title={hosted ? undefined : t(causeHints[cause])}>
               <span className="size-2 shrink-0 rounded-full" style={{ background: color[cause] }} aria-hidden />
               <span>{t(causeLabels[cause])}</span>
               <span className="text-muted-foreground ml-auto tabular-nums">
@@ -794,7 +816,7 @@ function Legend() {
   return (
     <ul className="text-muted-foreground flex flex-wrap gap-x-3 gap-y-1 text-xs">
       {causes
-        .filter((c) => c.cause !== "other")
+        .filter((c) => c.cause !== "other" && c.cause !== "link")
         .map(({ cause }) => (
           <li key={cause} className="inline-flex items-center gap-1.5" title={t(causeHints[cause])}>
             <span className="h-2 w-3 rounded-sm" style={{ background: color[cause] }} aria-hidden />

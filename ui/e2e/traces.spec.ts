@@ -92,3 +92,38 @@ test("read-ahead marks a sampling gap that shares its interval with samples", as
     expect(await overflow(page)).toBe(0);
   }
 });
+
+test("a torrent file splits its waiting time", async ({ signedIn: page }) => {
+  const header = {
+    read: { path: "/test", size: 9_000_000, served: 9_000_000, delivery: "fuse" },
+    providers: ["Usenet provider"],
+    summary: {
+      stalls: 1, stall_ns: 4e9, longest_stall_ns: 4e9, first_byte_ns: 4e9, served: 0, attempts: 2, failed: 1, hedges: 0, hedges_won: 0, seeks: 0,
+      causes: { budget: 0, permit: 0, connection: 0, pipeline: 0, latency: 1e9, transfer: 5e8, decode: 0, disk: 0, shared: 0, link: 2e9, other: 5e8 },
+    },
+  };
+  const hosted = (at: number, step: string, more: object = {}) => ({ at_ns: at * 1e9, type: "hosted", step, request: 1, ...more });
+  const range = { start: 0, end: 9_000_000 };
+  const events = [
+    hosted(0, "waiting", { offset: 0 }),
+    hosted(0.25, "sent", range),
+    hosted(0.5, "ended", { how: { failed: "link_refused" } }),
+    hosted(0.75, "link_asked"),
+    hosted(2.75, "link_given", { renewed: true }),
+    hosted(2.75, "sent", range),
+    hosted(3, "sent", range),
+    hosted(3.5, "answered"),
+    hosted(4, "waited", { ns: 4e9 }),
+    hosted(5, "ended", { how: "complete" }),
+    hosted(6, "link_refused", { request: 2, reason: "quota" }),
+  ];
+  await page.route("**/api/v1/traces/1", (route) =>
+    route.fulfill({ body: [header, ...events].map((row) => JSON.stringify(row)).join("\n") }),
+  );
+  await page.goto("/system/traces/1");
+  const split = { total: "4000 ms", link: "2000 ms", latency: "1000 ms", transfer: "500 ms", other: "500 ms" };
+  await expect(page.getByText(msg("traces.hosted.split", split))).toBeVisible();
+  await expect(page.getByText(msg("traces.stat.served"), { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: msg("traces.segments.title") })).toHaveCount(0);
+  expect(await overflow(page)).toBe(0);
+});

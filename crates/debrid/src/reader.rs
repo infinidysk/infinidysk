@@ -21,6 +21,7 @@ use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
 use bytes::Bytes;
+use infinidysk_core::trace::{Event, HostedEnd, HostedStep, Trace};
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
@@ -954,9 +955,34 @@ struct Task {
     account: Arc<Inner>,
     open: Arc<Open>,
     file: Arc<FileRef>,
+    trace: Option<Arc<Trace>>,
+}
+
+fn note(trace: Option<&Arc<Trace>>, step: HostedStep) {
+    if let Some(trace) = trace {
+        trace.record(Event::Hosted { step });
+    }
+}
+
+/// Tells the trace how a request ends, also when it is dropped.
+struct Ending<'a> {
+    task: &'a Task,
+    request: u64,
+    how: HostedEnd,
+}
+
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        let (request, how) = (self.request, self.how);
+        self.task.note(HostedStep::Ended { request, how });
+    }
 }
 
 impl Task {
+    fn note(&self, step: HostedStep) {
+        note(self.trace.as_ref(), step);
+    }
+
     fn memory(&self) -> &Arc<Memory> {
         &self.account.shared.memory
     }
@@ -1029,7 +1055,19 @@ impl Task {
         };
         let mut waited = false;
         loop {
-            let fault = match self.request(job, &link).await {
+            let mut ending = Ending {
+                task: self,
+                request: job.id,
+                how: HostedEnd::Cancelled,
+            };
+            let result = self.request(job, &link).await;
+            ending.how = match &result {
+                Ok(Outcome::Complete) => HostedEnd::Complete,
+                Ok(_) => HostedEnd::Parked,
+                Err(fault) => HostedEnd::Failed(fault.word()),
+            };
+            drop(ending);
+            let fault = match result {
                 Ok(outcome) => return outcome,
                 Err(fault) => fault,
             };
@@ -1060,7 +1098,23 @@ impl Task {
     }
 
     async fn link(&self, job: &Job, instead: Option<Instead<'_>>) -> Result<Arc<Link>, Fault> {
-        self.account.link(&self.file, instead, &job.urgency).await
+        let (request, renewed) = (job.id, instead.is_some());
+        let mut asked = false;
+        let ask = || {
+            asked = true;
+            self.note(HostedStep::LinkAsked { request });
+        };
+        let account = &self.account;
+        let link = account.link(&self.file, instead, &job.urgency, ask).await;
+        match &link {
+            Ok(_) if asked => self.note(HostedStep::LinkGiven { request, renewed }),
+            Ok(_) => {}
+            Err(fault) => {
+                let reason = fault.word();
+                self.note(HostedStep::LinkRefused { request, reason });
+            }
+        }
+        link
     }
 
     /// The link to start with. A suspected one is replaced if that works, and used again if
@@ -1120,6 +1174,10 @@ impl Task {
         let body = loop {
             if let Some(sample) = sample.take() {
                 proven = Some(self.prove(job, link, &sample).await?);
+                self.note(HostedStep::Ended {
+                    request: job.id,
+                    how: HostedEnd::Complete,
+                });
             }
             let body = self.get(job, link, &job.range).await?;
             let mut state = self.open.lock();
@@ -1142,13 +1200,20 @@ impl Task {
         let sent = || {
             let requests = &account.counters.file_requests;
             requests.fetch_add(1, Ordering::Relaxed);
+            self.note(HostedStep::Sent {
+                request: job.id,
+                start: range.start,
+                end: range.end,
+            });
         };
         let body = account
             .hosts
             .get(&link.url, range, self.file.size, &job.urgency, sent)
             .await;
-        if let Err(Fault::Other(Error::Quota { until })) = &body {
-            account.links.used_up(*until);
+        match &body {
+            Ok(_) => self.note(HostedStep::Answered { request: job.id }),
+            Err(Fault::Other(Error::Quota { until })) => account.links.used_up(*until),
+            Err(_) => {}
         }
         body
     }
@@ -1260,6 +1325,7 @@ pub struct RangeReader {
     open: Arc<Open>,
     file: Arc<FileRef>,
     events: Option<ReadEvents>,
+    trace: Option<Arc<Trace>>,
     /// Bytes given out that no event has told of yet, and when the first was requested.
     verified: Range<u64>,
     requested_at: i64,
@@ -1302,12 +1368,20 @@ impl RangeReader {
             open,
             file: Arc::new(file),
             events,
+            trace: None,
             verified: 0..0,
             requested_at: 0,
             waiting: None,
             until: None,
             _place: place,
         }
+    }
+
+    /// Records in `trace` what this reader asks for and waits for.
+    #[must_use]
+    pub fn with_trace(mut self, trace: Arc<Trace>) -> Self {
+        self.trace = Some(trace);
+        self
     }
 
     /// The size of the file.
@@ -1349,7 +1423,7 @@ impl RangeReader {
             Life::Suspended(why) => {
                 let error = Error::Suspended(*why);
                 drop(state);
-                self.waited();
+                self.waited(Some(error.word()));
                 self.report();
                 return Poll::Ready(Err(error));
             }
@@ -1374,7 +1448,7 @@ impl RangeReader {
             drop(state);
             // There may be room again.
             self.open.wake.notify_one();
-            self.waited();
+            self.waited(None);
             self.delivered(from..to, requested_at, last);
             return Poll::Ready(Ok(Some(bytes)));
         }
@@ -1418,6 +1492,7 @@ impl RangeReader {
                 account: Arc::clone(&self.account),
                 open: Arc::clone(&self.open),
                 file: Arc::clone(&self.file),
+                trace: self.trace.clone(),
             };
             state.task = Some(tokio::spawn(task.run()).abort_handle());
         }
@@ -1425,6 +1500,7 @@ impl RangeReader {
         if first {
             let waits = &self.account.counters.waits;
             waits.fetch_add(1, Ordering::Relaxed);
+            note(self.trace.as_ref(), HostedStep::Waiting { offset: from });
             self.open.wake.notify_one();
         }
         ready!(wait.end.as_mut().poll(cx));
@@ -1432,12 +1508,15 @@ impl RangeReader {
         self.poll_next(cx, max)
     }
 
-    /// Ends the wait of a read, if it had to wait.
-    fn waited(&mut self) {
+    /// Ends the wait of a read, if it had to wait. `failed` says why it got nothing.
+    fn waited(&mut self, failed: Option<&'static str>) {
         if let Some(Wait { since, .. }) = self.waiting.take() {
-            let ms = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let took = since.elapsed();
+            let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
             let waited = &self.account.counters.waited_ms;
             waited.fetch_add(ms, Ordering::Relaxed);
+            let ns = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+            note(self.trace.as_ref(), HostedStep::Waited { ns, failed });
         }
     }
 
@@ -1481,7 +1560,7 @@ impl RangeReader {
             .waiting
             .as_ref()
             .is_some_and(|wait| self.account.fetched_for_others(&self.open.lock()) > wait.others);
-        self.waited();
+        self.waited(Some(failure.error.word()));
         self.report();
         if let Some(events) = &self.events {
             // A request is long to save requests. Its far end is no part of the failure.
@@ -1545,7 +1624,7 @@ impl AsyncSeek for RangeReader {
             state.seek(pos);
             this.account.wasted(&mut state.wasted);
             drop(state);
-            this.waited();
+            this.waited(Some("cancelled"));
             this.open.wake.notify_one();
         }
         Ok(())
@@ -1558,7 +1637,7 @@ impl AsyncSeek for RangeReader {
 
 impl Drop for RangeReader {
     fn drop(&mut self) {
-        self.waited();
+        self.waited(Some("cancelled"));
         self.open.end(&self.account, Life::Closed);
         self.account.closed(self.id);
         // Last, as the callback is not ours and may panic.

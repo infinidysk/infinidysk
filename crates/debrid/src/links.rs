@@ -227,18 +227,20 @@ impl Links {
 impl Inner {
     /// The link of `file`, requesting one if there is none or `instead` names the current
     /// one. Readers of the same file share one request for it, which goes ahead as soon as
-    /// a player waits for any of them.
+    /// a player waits for any of them. `asked` is called before this waits for the service.
     pub(crate) async fn link(
         self: &Arc<Self>,
         file: &Arc<FileRef>,
         instead: Option<Instead<'_>>,
         urgency: &Urgency,
+        asked: impl FnOnce(),
     ) -> Issued {
         let source = self.links.lock().source(self, file, instead, urgency)?;
         let (mut request, shared) = match source {
             Source::Known(link) => return Ok(link),
             Source::Request(request, shared) => (request, shared),
         };
+        asked();
         loop {
             tokio::select! {
                 biased;

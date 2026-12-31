@@ -102,6 +102,11 @@ Timing terms
                  bytes. Not the daemon's request time, not click-to-play.
   first_byte_ms  (reads) Stream wait of the first read that returned bytes. Excludes
                  ordering and lock waits and everything before that read.
+  hosted         (torrent files) link_asked to link_given or link_refused: the service makes
+                 a link. sent to answered: the first byte of its file host. answered to
+                 ended: the transfer. waiting to waited: a read had to wait; summary.causes
+                 splits that time into link, latency (first byte), transfer and other
+                 (a place at the file host, or a pause before the next try).
   no_request_ns  After the first request, time with no read request in the daemon. The
                  kernel, its page cache or the player had it; the pack cannot tell which.
   client_ns      Time between stream reads (Idle events). Includes ordering and lock

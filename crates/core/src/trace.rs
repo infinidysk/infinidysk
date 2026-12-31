@@ -112,6 +112,64 @@ pub enum Step {
     },
 }
 
+/// What the reader of a hosted file does. `request` counts what it fetches over one link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum HostedStep {
+    /// Asked the service for a link; next it waits for the answer.
+    LinkAsked {
+        request: u64,
+    },
+    /// The service gave one, `renewed` when there was one before.
+    LinkGiven {
+        request: u64,
+        renewed: bool,
+    },
+    /// There is no link for now.
+    LinkRefused {
+        request: u64,
+        reason: &'static str,
+    },
+    /// Asked the file host for the bytes from `start` up to `end`; next it waits for the
+    /// first of them. A redirect sends it again.
+    Sent {
+        request: u64,
+        start: u64,
+        end: u64,
+    },
+    /// The file host began to answer; next it waits for the transfer.
+    Answered {
+        request: u64,
+    },
+    Ended {
+        request: u64,
+        how: HostedEnd,
+    },
+    /// A read at `offset` found no bytes and waits.
+    Waiting {
+        offset: u64,
+    },
+    /// That read waited `ns`, ending now.
+    Waited {
+        ns: u64,
+        /// Why it got nothing; absent when the bytes are there.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        failed: Option<&'static str>,
+    },
+}
+
+/// How a request for a hosted file ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostedEnd {
+    Complete,
+    /// Given up because there was no room for more, as while the player pauses.
+    Parked,
+    /// Nobody needs it any more: the reader moved, rests or closed.
+    Cancelled,
+    Failed(&'static str),
+}
+
 /// Where a read request is inside the daemon; each stage ends the one before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -262,6 +320,11 @@ pub enum Event {
         segment: u32,
         ns: u64,
     },
+    /// A file from a debrid account has no segments. No link, remote id or host is recorded.
+    Hosted {
+        #[serde(flatten)]
+        step: HostedStep,
+    },
     /// `ns` passed between two stream reads, ending now (kept from 50 ms). Not proof
     /// the client paused: for FUSE it includes request ordering and handle-lock waits,
     /// kernel and player time. Request events split the daemon's part out.
@@ -297,6 +360,11 @@ pub enum Event {
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes a reference.
 const fn is_false(b: &bool) -> bool {
     !*b
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes a reference.
+const fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -617,6 +685,9 @@ pub struct Causes {
     pub disk: u64,
     /// Another reader's fetch of the same article.
     pub shared: u64,
+    /// The debrid service making a link to a hosted file.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub link: u64,
     pub other: u64,
 }
 
@@ -631,6 +702,7 @@ enum Cause {
     Transfer(u32),
     Disk,
     Shared,
+    Link,
     Other,
 }
 
@@ -681,6 +753,7 @@ impl Causes {
             }
             Cause::Disk => &mut self.disk,
             Cause::Shared => &mut self.shared,
+            Cause::Link => &mut self.link,
             Cause::Other => &mut self.other,
         };
         *slot = slot.saturating_add(ns);
@@ -858,6 +931,22 @@ const fn waiting_after(step: Step) -> Cause {
     }
 }
 
+impl HostedStep {
+    /// The wait that starts with it, if it ends the one before.
+    const fn waiting_after(self) -> Option<Cause> {
+        match self {
+            Self::LinkAsked { .. } => Some(Cause::Link),
+            Self::Sent { .. } => Some(Cause::Latency),
+            Self::Answered { .. } => Some(Cause::Transfer(0)),
+            // A place at the file host, or a pause before the next try.
+            Self::LinkGiven { .. } | Self::LinkRefused { .. } | Self::Ended { .. } => {
+                Some(Cause::Other)
+            }
+            Self::Waiting { .. } | Self::Waited { .. } => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Summary {
     pub events: usize,
@@ -928,6 +1017,12 @@ pub struct Summary {
 }
 
 impl Summary {
+    fn stalled(&mut self, ns: u64) {
+        self.stalls += 1;
+        self.stall_ns = self.stall_ns.saturating_add(ns);
+        self.longest_stall_ns = self.longest_stall_ns.max(ns);
+    }
+
     /// `records` in time order, up to the last of them.
     #[must_use]
     pub fn of(records: &[Record], dropped: u64) -> Self {
@@ -1026,10 +1121,26 @@ impl Summary {
                     summary
                         .first_byte_ns
                         .get_or_insert_with(|| record.at_ns.saturating_sub(asked));
-                    summary.stalls += 1;
-                    summary.stall_ns = summary.stall_ns.saturating_add(ns);
-                    summary.longest_stall_ns = summary.longest_stall_ns.max(ns);
+                    summary.stalled(ns);
                     stalls.push((segment, record.at_ns.saturating_sub(ns), record.at_ns));
+                }
+                Event::Hosted { step } => {
+                    // It runs one request at a time, so all of them are one timeline.
+                    if let Some(cause) = step.waiting_after() {
+                        let timeline = steps.entry((0, false)).or_default();
+                        timeline.push((record.at_ns, cause));
+                    }
+                    if let HostedStep::Ended { how, .. } = step {
+                        summary.attempts += 1;
+                        summary.failed += u32::from(matches!(how, HostedEnd::Failed(_)));
+                    }
+                    if let HostedStep::Waited { ns, failed } = step {
+                        if failed.is_none() {
+                            summary.first_byte_ns.get_or_insert(ns);
+                        }
+                        summary.stalled(ns);
+                        stalls.push((0, record.at_ns.saturating_sub(ns), record.at_ns));
+                    }
                 }
                 Event::Sample {
                     idle_connections, ..
@@ -1066,13 +1177,13 @@ impl Summary {
             // Charged to the first fetch; a winning hedge only cuts the wait short.
             let timeline = steps.get(&(segment, false)).map_or(&[][..], Vec::as_slice);
             // Each wait runs from its step to the next; before the first, nothing is known.
-            let mut cause = Cause::Other;
+            let (before, during) =
+                timeline.split_at(timeline.partition_point(|&(step_at, _)| step_at <= start));
+            let mut cause = before.last().map_or(Cause::Other, |&(_, cause)| cause);
             let mut at = start;
-            for &(step_at, next) in timeline {
-                if step_at > at {
-                    summary.causes.add(cause, step_at.min(end) - at);
-                    at = step_at.min(end);
-                }
+            for &(step_at, next) in during {
+                summary.causes.add(cause, step_at.min(end) - at);
+                at = step_at.min(end);
                 cause = next;
                 if at == end {
                     break;
@@ -1182,6 +1293,7 @@ mod tests {
                 decode: 5,
                 disk: 0,
                 shared: 0,
+                link: 0,
                 other: 0,
             }
         );
@@ -1215,6 +1327,50 @@ mod tests {
             (causes.budget, causes.shared, causes.permit, causes.disk),
             (10, 20, 5, 15)
         );
+    }
+
+    #[test]
+    fn waits_for_a_hosted_file_split_into_link_first_byte_and_transfer() {
+        let hosted = |at_ns, step| at(at_ns, Event::Hosted { step });
+        let (request, how) = (1, HostedEnd::Failed("link_refused"));
+        let sent = HostedStep::Sent {
+            request,
+            start: 0,
+            end: 9,
+        };
+        let waited = |ns, failed| HostedStep::Waited { ns, failed };
+        let records = [
+            hosted(0, HostedStep::Waiting { offset: 0 }),
+            hosted(5, sent),
+            hosted(15, HostedStep::Ended { request, how }),
+            hosted(16, HostedStep::LinkAsked { request }),
+            hosted(
+                46,
+                HostedStep::LinkGiven {
+                    request,
+                    renewed: true,
+                },
+            ),
+            hosted(48, sent),
+            hosted(68, HostedStep::Answered { request }),
+            hosted(75, waited(75, None)),
+            // Nobody waits for the rest of it.
+            hosted(100, HostedStep::Waiting { offset: 9 }),
+            hosted(110, waited(10, Some("timeout"))),
+        ];
+        let s = Summary::of(&records, 0);
+        assert_eq!(
+            s.causes,
+            Causes {
+                link: 30,
+                latency: 10 + 20,
+                transfer: 7 + 10,
+                other: 5 + 1 + 2,
+                ..Causes::default()
+            }
+        );
+        assert_eq!((s.stalls, s.stall_ns, s.longest_stall_ns), (2, 85, 75));
+        assert_eq!((s.first_byte_ns, s.attempts, s.failed), (Some(75), 1, 1));
     }
 
     #[test]
