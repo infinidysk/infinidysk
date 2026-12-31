@@ -957,6 +957,7 @@ impl HostedStep {
 /// records. A reader that jumps leaves its request running for a while and may come back.
 #[derive(Default)]
 struct Awaited {
+    /// 0 while there is none.
     request: u64,
     /// The wait that each request is in.
     causes: HashMap<u64, Cause>,
@@ -966,7 +967,7 @@ impl Awaited {
     /// The wait that starts for the reader with `step`.
     fn next(&mut self, step: HostedStep) -> Option<Cause> {
         if let HostedStep::Waiting { request, .. } = step {
-            self.request = request?;
+            self.request = request.unwrap_or_default();
             let cause = self.causes.get(&self.request);
             return Some(cause.copied().unwrap_or(Cause::Other));
         }
@@ -1432,10 +1433,10 @@ mod tests {
         let records = [
             hosted(0, sent(1, 0, 64)),
             hosted(10, HostedStep::Answered { request: 1 }),
+            // Nothing runs for the new place before its request is sent.
             hosted(20, waiting(90, None)),
-            hosted(20, sent(2, 90, 99)),
-            // The first one goes on meanwhile, and a third jump ends it.
-            hosted(30, ended(1, HostedEnd::Cancelled)),
+            hosted(22, ended(1, HostedEnd::Cancelled)),
+            hosted(23, sent(2, 90, 99)),
             hosted(50, HostedStep::Answered { request: 2 }),
             hosted(55, waited(35)),
             hosted(60, waiting(70, None)),
@@ -1449,8 +1450,9 @@ mod tests {
         ];
         let causes = Summary::of(&records, 0).causes;
         let expected = Causes {
-            latency: 30 + 5,
+            latency: 27 + 5,
             transfer: 5 + 7,
+            other: 3,
             ..Causes::default()
         };
         assert_eq!(causes, expected);
