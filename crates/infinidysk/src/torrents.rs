@@ -79,8 +79,10 @@ impl CommittedReader for ReadBack {
                     .await?;
                 reader.read_exact(&mut bytes).await
             };
-            read.await.map_err(|error| failed(Error::of_read(error)))?;
-            Ok(())
+            let read = read.await;
+            drop(reader);
+            read.map(drop)
+                .map_err(|error| failed(Error::of_read(error)))
         })
     }
 }
