@@ -118,6 +118,7 @@ export function usePatchSettings() {
   /** Reads again what the server derives from the settings, once they are known to have changed. */
   const refreshDependents = (changes: Partial<Settings>) => {
     void client.invalidateQueries({ queryKey: ["auth"] });
+    if (changes.debrid || changes.torrents) void client.invalidateQueries({ queryKey: ["debrid"] });
     // Turning the version check off or on changes the offer the sidebar and System show.
     if (changes.update) {
       void client.invalidateQueries({ queryKey: ["status"] });
