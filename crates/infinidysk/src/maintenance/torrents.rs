@@ -77,20 +77,24 @@ impl Walk {
     }
 }
 
+/// Whether a folder with `before` links is probably out of view, now that it has `now`.
+fn is_out_of_view(before: u64, now: Option<&u64>) -> bool {
+    now.is_none_or(|now| before >= MIN_POINTERS as u64 && now * 2 < before)
+}
+
 /// Why part of the library `last` saw is probably out of view now.
 fn out_of_view(last: &Baseline, now: &BTreeMap<String, u64>) -> Option<String> {
-    last.links
-        .iter()
-        .find_map(|(folder, &before)| match now.get(folder) {
-            None => Some(format!(
-                "library folder {folder} was removed since the last run"
-            )),
-            Some(&now) if before >= MIN_POINTERS as u64 && now * 2 < before => Some(format!(
-                "library folder {folder} has {now} of the {before} links and STRM files the last \
-             run found"
-            )),
-            Some(_) => None,
-        })
+    let mut missing = last.links.iter();
+    let (folder, before) = missing.find(|(f, n)| is_out_of_view(**n, now.get(*f)))?;
+    Some(now.get(folder).map_or_else(
+        || format!("library folder {folder} was removed since the last run"),
+        |now| {
+            format!(
+                "library folder {folder} has {now} of the {before} links and STRM files the \
+                 last run found"
+            )
+        },
+    ))
 }
 
 /// What an Arr still has to do with torrents.
@@ -99,7 +103,8 @@ struct ArrWork {
     queued: HashSet<String>,
     /// The torrent and the file name of each import whose file it still has.
     imported: HashSet<(String, String)>,
-    /// The file names in its library, for a file whose history is gone.
+    /// The file names in its library that no import in its history accounts for: that history
+    /// may be gone.
     library: HashSet<String>,
     /// Why it cannot say that a file was not imported.
     blind: Option<String>,
@@ -128,14 +133,16 @@ impl Maintenance {
         self.library_settled().await?;
         let over = self.close_imports(&settings, run, cancel, report).await?;
         if over > 0 && run.dry_run {
-            report.warnings.push(format!(
-                "{over} {} for an import that will not come. A run closes that wait.",
-                if over == 1 {
-                    "file waits"
-                } else {
-                    "files wait"
-                }
-            ));
+            report.warnings.push(if over == 1 {
+                "1 file is still waiting for an import that will not happen. A real run marks it \
+                 unowned, so a later review can remove it."
+                    .to_owned()
+            } else {
+                format!(
+                    "{over} files are still waiting for an import that will not happen. A real \
+                     run marks them unowned, so a later review can remove them."
+                )
+            });
         } else if over > 0 {
             info!(target: TARGET, files = over, "no Arr will import these torrent files");
         }
@@ -206,13 +213,16 @@ impl Maintenance {
             {
                 continue;
             }
-            // The Arr that sent the torrent, or any of them when that was never proved.
+            // The Arr that sent the torrent, or any of them when that was never proved or when
+            // another entry took its place in the settings.
+            let known = |id: &Uuid| settings.arr_instances.iter().any(|a| a.id == *id);
+            let sender = job.arr_instance.filter(known);
             let asked: Vec<&Arr> = arrs
                 .iter()
-                .filter(|a| job.arr_instance.is_none_or(|id| a.id == id))
+                .filter(|a| sender.is_none_or(|id| a.id == id))
                 .collect();
             // A torrent an Arr sent stays open while nobody can say what became of it.
-            if asked.is_empty() && (job.arr_instance.is_some() || job.client.is_some()) {
+            if asked.is_empty() && (sender.is_some() || job.client.is_some()) {
                 silent.insert(
                     "No enabled Arr can say whether it still imports some torrent files".to_owned(),
                 );
@@ -304,6 +314,8 @@ impl Maintenance {
         let kept = |i: &Import| {
             i.file_id.is_some_and(|id| ids.contains(&id)) || paths.contains(i.imported.as_str())
         };
+        let named: HashSet<i64> = imports.iter().filter_map(|i| i.file_id).collect();
+        let named_paths: HashSet<&str> = imports.iter().map(|i| i.imported.as_str()).collect();
         Ok(Ok(ArrWork {
             queued: queue
                 .entries
@@ -315,7 +327,11 @@ impl Maintenance {
                 .filter(|i| kept(i))
                 .map(|i| (i.download_id.to_lowercase(), base(&i.dropped)))
                 .collect(),
-            library: files.iter().map(|f| base(&f.path)).collect(),
+            library: files
+                .iter()
+                .filter(|f| !named.contains(&f.id) && !named_paths.contains(f.path.as_str()))
+                .map(|f| base(&f.path))
+                .collect(),
             blind,
         }))
     }
@@ -385,6 +401,13 @@ impl Maintenance {
             .map_err(|error| format!("what the last run saw could not be read ({error})")))
     }
 
+    async fn save_baseline(&self, baseline: &Baseline) -> Result<(), Stop> {
+        let value = serde_json::to_string(baseline)
+            .map_err(|e| Stop::Reason(format!("saving what this run saw failed: {e}")))?;
+        let config = [(BASELINE_KEY, value.as_str())];
+        Ok(self.parts.db.write_config(&config, &[]).await?)
+    }
+
     async fn remove_settled(
         &self,
         settings: &Settings,
@@ -403,30 +426,43 @@ impl Maintenance {
             }
             settled.extend(page);
         }
-        report.checked = settled.len() as u64;
-        if settled.is_empty() {
+        let all = db.hosted_paths().await?;
+        report.checked = all.len() as u64;
+        if settled.is_empty() && run.dry_run {
             return Ok(());
         }
         live.step("Reading library folders", None);
         let pointers = match self.coverage(settings, cancel).await? {
             Ok(pointers) => pointers,
             Err(why) => {
-                keep_all(report, &why);
+                keep_all(report, settled.len() as u64, &why);
                 return Ok(());
             }
         };
         // A file is seen unused when the walk ends, not when the run started.
         let seen_at = now_ms();
-        settled.retain(|f| !pointers.keep(f.item.id, &f.item.path));
-        let all = db.hosted_paths().await?;
-        let baseline = Baseline {
+        let mut baseline = Baseline {
             kept: all
                 .iter()
                 .filter(|(id, path)| pointers.keep(*id, path))
                 .count() as u64,
             links: pointers.links(),
         };
-        let (last_kept, changed) = match self.torrent_baseline().await? {
+        let last = self.torrent_baseline().await?;
+        if settled.is_empty() {
+            // Nothing asks for a review now. A later run still has to notice what went out of
+            // view, so the numbers of those folders stay.
+            if let Ok(Some(last)) = last {
+                for (folder, before) in last.links {
+                    if is_out_of_view(before, baseline.links.get(&folder)) {
+                        baseline.links.insert(folder, before);
+                    }
+                }
+            }
+            return self.save_baseline(&baseline).await;
+        }
+        settled.retain(|f| !pointers.keep(f.item.id, &f.item.path));
+        let (last_kept, changed) = match last {
             Ok(None) => (None, None),
             Ok(Some(last)) => (Some(last.kept), out_of_view(&last, &baseline.links)),
             Err(why) => (None, Some(why)),
@@ -468,10 +504,17 @@ impl Maintenance {
         let held = run
             .only
             .is_none()
-            .then(|| hold(new, all.len() as u64, last_kept, changed.as_deref()))
+            .then(|| hold("unused", new, report.checked, last_kept, changed.as_deref()))
             .flatten();
+        let reader = if run.only.is_some() {
+            Reader::Confirmed
+        } else if run.dry_run || held.is_some() {
+            Reader::CanConfirm
+        } else {
+            Reader::Nobody
+        };
         // A report that a person can confirm counts what confirming it removes now.
-        let confirmed = run.only.is_some() || run.dry_run || held.is_some();
+        let confirmed = reader != Reader::Nobody;
         let unowned: HashSet<Uuid> = settled
             .iter()
             .filter(|f| f.file.handoff == HandoffState::Unowned)
@@ -489,7 +532,7 @@ impl Maintenance {
         count(report);
         let unowned_files = report.files.iter().filter(|f| unowned.contains(&f.id));
         let (ready, waiting): (Vec<_>, Vec<_>) = unowned_files.partition(|f| due(f));
-        let notes = unowned_notes(run.only.is_some(), confirmed, ready.len(), waiting.len());
+        let notes = unowned_notes(reader, ready.len(), waiting.len());
         report.warnings.extend(notes);
         if let Some(why) = held {
             report.reason = Some(why);
@@ -505,7 +548,7 @@ impl Maintenance {
             let again = match self.coverage(settings, cancel).await? {
                 Ok(again) => again,
                 Err(why) => {
-                    keep_all(report, &why);
+                    keep_all(report, settled.len() as u64, &why);
                     return Ok(());
                 }
             };
@@ -530,9 +573,7 @@ impl Maintenance {
         db.note_unused_torrent_files(&unused, seen_at, stale_before)
             .await?;
         // After the findings, so that a run that ends in between starts them over again.
-        let value = serde_json::to_string(&baseline)
-            .map_err(|e| Stop::Reason(format!("saving what this run saw failed: {e}")))?;
-        db.write_config(&[(BASELINE_KEY, &value)], &[]).await?;
+        self.save_baseline(&baseline).await?;
         let generations: HashMap<ItemId, i64> = unused.into_iter().collect();
 
         live.step("Removing files", Some(report.unlinked - report.deferred));
@@ -547,7 +588,9 @@ impl Maintenance {
                 report.skipped_open += 1;
             } else if let Some(&generation) = generations.get(&id)
                 && db
-                    .delete_settled_torrent_file(id, generation, || self.is_open(id))
+                    .delete_settled_torrent_file(id, generation, due_at - UNLINKED_GRACE_MS, || {
+                        self.is_open(id)
+                    })
                     .await?
             {
                 info!(target: TARGET, path = %file.path, "removed an unused torrent file; nothing was deleted at the debrid service");
@@ -561,27 +604,41 @@ impl Maintenance {
     }
 }
 
+/// What a person can do with a report.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reader {
+    /// Nothing: a plain run did its work.
+    Nobody,
+    /// Confirm it.
+    CanConfirm,
+    /// This run is that confirmation.
+    Confirmed,
+}
+
 /// What a report says about files no Arr ever had: `ready` of them can go with a confirmation
-/// now, `waiting` not yet. `review`: this run is that confirmation.
-fn unowned_notes(review: bool, confirmed: bool, ready: usize, waiting: usize) -> Vec<String> {
+/// now, `waiting` not yet.
+fn unowned_notes(reader: Reader, ready: usize, waiting: usize) -> Vec<String> {
     let mut notes = Vec::new();
     let all = ready + waiting;
-    if !review && all == 1 {
-        notes.push(
-            "No Arr ever had 1 of these files. It stays until you confirm a dry run.".to_owned(),
-        );
-    } else if !review && all > 1 {
-        notes.push(format!(
-            "No Arr ever had {all} of these files. They stay until you confirm a dry run."
-        ));
+    let until = match reader {
+        Reader::Nobody => Some("a dry run"),
+        Reader::CanConfirm => Some("this report"),
+        Reader::Confirmed => None,
+    };
+    if let Some(until) = until.filter(|_| all > 0) {
+        notes.push(if all == 1 {
+            format!("No Arr ever had 1 of these files. It stays until you confirm {until}.")
+        } else {
+            format!("No Arr ever had {all} of these files. They stay until you confirm {until}.")
+        });
     }
-    if confirmed && waiting == 1 {
+    if reader != Reader::Nobody && waiting == 1 {
         notes.push(
             "1 file that no Arr ever had has not waited 20 hours yet. It needs another review \
              later."
                 .to_owned(),
         );
-    } else if confirmed && waiting > 1 {
+    } else if reader != Reader::Nobody && waiting > 1 {
         notes.push(format!(
             "{waiting} files that no Arr ever had have not waited 20 hours yet. They need \
              another review later."
@@ -590,14 +647,13 @@ fn unowned_notes(review: bool, confirmed: bool, ready: usize, waiting: usize) ->
     notes
 }
 
-/// Without a complete walk nothing goes, and the report says what it takes.
-fn keep_all(report: &mut MaintenanceReport, why: &str) {
-    let files = report.checked;
+/// Without a complete walk none of `files` goes, and the report says what it takes.
+fn keep_all(report: &mut MaintenanceReport, files: u64, why: &str) {
     report.deferred = files;
-    let stay = if files == 1 {
-        "1 torrent file that no Arr has stays".to_owned()
-    } else {
-        format!("{files} torrent files that no Arr has stay")
+    let stay = match files {
+        0 => return,
+        1 => "1 torrent file that no Arr has stays".to_owned(),
+        _ => format!("{files} torrent files that no Arr has stay"),
     };
     report.warnings.push(format!(
         "{}. {stay} until every library folder can be checked.",
@@ -650,14 +706,18 @@ mod tests {
 
     #[test]
     fn a_report_says_what_a_confirmation_leaves_for_later() {
-        assert_eq!(unowned_notes(false, false, 0, 0), Vec::<String>::new());
-        let run = unowned_notes(false, false, 0, 1);
+        use Reader::{CanConfirm, Confirmed, Nobody};
+        assert_eq!(unowned_notes(Nobody, 0, 0), Vec::<String>::new());
         assert_eq!(
-            run,
+            unowned_notes(Nobody, 0, 1),
             ["No Arr ever had 1 of these files. It stays until you confirm a dry run."]
         );
-        let dry = unowned_notes(false, true, 2, 1);
-        assert!(dry[0].starts_with("No Arr ever had 3") && dry[1].contains("another review"));
-        assert_eq!(unowned_notes(true, true, 2, 0), Vec::<String>::new());
+        let dry = unowned_notes(CanConfirm, 2, 1);
+        assert_eq!(
+            dry[0],
+            "No Arr ever had 3 of these files. They stay until you confirm this report."
+        );
+        assert!(dry[1].contains("another review"), "{dry:?}");
+        assert_eq!(unowned_notes(Confirmed, 2, 0), Vec::<String>::new());
     }
 }
