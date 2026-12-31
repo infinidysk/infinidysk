@@ -60,9 +60,19 @@ impl Rig {
         }
     }
 
+    /// Puts a finished pack into the account, with every video in it selected.
+    pub fn ready(&self, pack: &Pack) -> String {
+        let videos: Vec<u32> = pack
+            .visible()
+            .filter(|f| self.account.service().streams(&f.joined()))
+            .map(|f| f.index)
+            .collect();
+        self.fake.users_item_with(pack, Stage::Ready, &videos)
+    }
+
     /// Puts a finished pack into the account and binds one of its files.
     pub async fn file(&self, pack: &Pack, index: u32) -> FileRef {
-        let id = self.fake.users_item(pack, Stage::Ready);
+        let id = self.ready(pack);
         bind(&self.item(&id).await, pack, index).unwrap()
     }
 }

@@ -31,7 +31,7 @@ turmoil.workspace = true
 [dev-dependencies]
 base64.workspace = true
 reqwest.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

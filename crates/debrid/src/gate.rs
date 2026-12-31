@@ -1,5 +1,6 @@
-//! Who may send the next request. One gate per account and kind of request bounds how many
-//! run at once and how many start per minute, and lets the most urgent waiter go first.
+//! Who may send the next request. A gate bounds how many requests of one kind run at once
+//! and how many start per minute, lets the most urgent waiter go first and holds everyone
+//! back while a service asks for silence.
 
 use std::collections::BTreeSet;
 use std::pin::pin;
@@ -9,6 +10,9 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
+
+/// How long the others wait for the first request after a [`Gate::close`].
+const TRIAL: Duration = Duration::from_secs(15);
 
 /// Whose request it is, most urgent first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -22,28 +26,79 @@ pub(crate) enum Class {
     Health,
 }
 
+/// How long someone waits for a gate.
+#[derive(Clone, Copy, Debug)]
+enum Patience {
+    /// Never for the end of a pause: the caller comes back later by itself.
+    Short,
+    /// A read has until then.
+    Until(Instant),
+    /// Until it is cancelled.
+    Endless,
+}
+
 /// The class of one piece of work. It becomes [`Class::Player`] once a player waits for it,
 /// also while it already queues.
 #[derive(Clone, Debug)]
 pub(crate) struct Urgency {
     class: Class,
     player: CancellationToken,
+    patience: Arc<Mutex<Patience>>,
 }
 
 impl Urgency {
-    pub(crate) fn new(class: Class) -> Self {
+    fn new(class: Class, patience: Patience) -> Self {
         let urgency = Self {
             class,
             player: CancellationToken::new(),
+            patience: Arc::new(Mutex::new(patience)),
         };
         if class == Class::Player {
-            urgency.raise();
+            urgency.player.cancel();
         }
         urgency
     }
 
-    pub(crate) fn raise(&self) {
+    /// A call that nobody reads from.
+    pub(crate) fn call(class: Class) -> Self {
+        Self::new(class, Patience::Short)
+    }
+
+    /// A read that waits no longer than `until`.
+    pub(crate) fn read(class: Class, until: Instant) -> Self {
+        Self::new(class, Patience::Until(until))
+    }
+
+    pub(crate) fn read_ahead() -> Self {
+        Self::new(Class::ReadAhead, Patience::Endless)
+    }
+
+    /// The same for work that others can wait for too.
+    pub(crate) fn shared(&self) -> Self {
+        Self::new(self.class(), self.patience())
+    }
+
+    fn patience(&self) -> Patience {
+        *self.patience.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A player waits for the work now, until `until`.
+    pub(crate) fn raise(&self, until: Instant) {
+        {
+            let mut patience = self.patience.lock().unwrap_or_else(PoisonError::into_inner);
+            *patience = Patience::Until(match *patience {
+                Patience::Until(before) if self.is_raised() => before.max(until),
+                _ => until,
+            });
+        }
         self.player.cancel();
+    }
+
+    /// Gives the work the place of `other`, for as long as `other` waits.
+    pub(crate) fn raise_like(&self, other: &Self) {
+        if let Patience::Until(until) = other.patience() {
+            self.raise(until);
+        }
     }
 
     pub(crate) fn is_raised(&self) -> bool {
@@ -68,9 +123,20 @@ impl Urgency {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
     pub(crate) concurrent: usize,
-    /// Time between two starts once `burst` is used up. Zero means no rate limit.
+    /// Time between two starts once `burst` is used up. Zero means no rate limit. So no
+    /// minute sees more than `burst` and one minute's worth of these.
     pub(crate) every: Duration,
     pub(crate) burst: u32,
+}
+
+impl Limits {
+    pub(crate) const fn rate(every: Duration, burst: u32) -> Self {
+        Self {
+            concurrent: usize::MAX,
+            every,
+            burst,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -83,10 +149,16 @@ pub(crate) struct Gate {
 #[derive(Debug)]
 struct State {
     running: usize,
+    /// Running requests that end to make room.
+    leaving: usize,
     /// When the starts so far would have finished at one per [`Limits::every`].
     due: Instant,
     /// The service asked for silence until then.
     paused: Option<Instant>,
+    /// Nobody got through since the pause began. After it one request tries, and the others
+    /// wait until then to see how that goes.
+    closed: bool,
+    trial: Option<Instant>,
     /// Waiters by class, then arrival. Only the first may start.
     queue: BTreeSet<(Class, u64)>,
     arrivals: u64,
@@ -94,12 +166,44 @@ struct State {
 
 /// A running request. Dropping it lets the next one start.
 #[derive(Debug)]
-pub(crate) struct Permit(Arc<Gate>);
+pub(crate) struct Permit {
+    gate: Arc<Gate>,
+    leaving: bool,
+}
+
+impl Permit {
+    /// Completes when another request waits for the place of this one, which then has to
+    /// end. Each waiter asks one request.
+    pub(crate) async fn wanted(&mut self) {
+        while !self.leaving {
+            let mut changed = pin!(self.gate.changed.notified());
+            changed.as_mut().enable();
+            {
+                let mut state = self.gate.lock();
+                let full = state
+                    .queue
+                    .first()
+                    .is_some_and(|(class, _)| state.running >= self.gate.room(*class));
+                self.leaving = full && state.leaving < state.queue.len();
+                state.leaving += usize::from(self.leaving);
+                drop(state);
+                if self.leaving {
+                    return;
+                }
+            }
+            changed.await;
+        }
+    }
+}
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.0.lock().running -= 1;
-        self.0.changed.notify_waiters();
+        {
+            let mut state = self.gate.lock();
+            state.running -= 1;
+            state.leaving -= usize::from(self.leaving);
+        }
+        self.gate.changed.notify_waiters();
     }
 }
 
@@ -142,6 +246,8 @@ enum Try {
     Blocked,
     /// Only time is in the way.
     At(Instant),
+    /// Another request tries for everyone until then at the latest.
+    Trial(Instant),
 }
 
 impl Gate {
@@ -150,8 +256,11 @@ impl Gate {
             limits,
             state: Mutex::new(State {
                 running: 0,
+                leaving: 0,
                 due: Instant::now(),
                 paused: None,
+                closed: false,
+                trial: None,
                 queue: BTreeSet::new(),
                 arrivals: 0,
             }),
@@ -163,58 +272,126 @@ impl Gate {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Requests of `class` that may run at once. The last place is kept for a player, so
+    /// background work can never fill the gate.
+    fn room(&self, class: Class) -> usize {
+        match class {
+            Class::Player => self.limits.concurrent,
+            _ => (self.limits.concurrent - 1).max(1),
+        }
+    }
+
     /// Keeps new requests back for `after`, because the service asked for it.
     pub(crate) fn pause(&self, after: Duration) {
         let until = Instant::now() + after;
-        let mut state = self.lock();
-        state.paused = Some(state.paused.map_or(until, |at| at.max(until)));
+        {
+            let mut state = self.lock();
+            state.paused = Some(state.paused.map_or(until, |at| at.max(until)));
+        }
+        self.changed.notify_waiters();
     }
 
-    /// Waits for a turn. During a pause a player and its read-ahead wait it out, while
-    /// background work gets the time left back as the error, to come back later.
-    pub(crate) async fn enter(self: &Arc<Self>, urgency: &Urgency) -> Result<Permit, Duration> {
-        let mut ticket = Ticket::new(self, urgency.class());
+    /// Keeps requests back for `after`, and then until one of them got through.
+    pub(crate) fn close(&self, after: Duration) {
+        {
+            let mut state = self.lock();
+            state.closed = true;
+            state.trial = None;
+        }
+        self.pause(after);
+    }
+
+    /// Somebody got through. Returns whether the gate was closed.
+    pub(crate) fn open(&self) -> bool {
+        let closed = {
+            let mut state = self.lock();
+            if state.closed {
+                state.paused = None;
+                state.trial = None;
+            }
+            std::mem::take(&mut state.closed)
+        };
+        if closed {
+            self.changed.notify_waiters();
+        }
+        closed
+    }
+
+    /// Waits for the end of a pause without a place in the queue. The error is the time left
+    /// when that is longer than `urgency` allows.
+    pub(crate) async fn pass(&self, urgency: &Urgency) -> Result<(), Duration> {
         loop {
             let mut changed = pin!(self.changed.notified());
             changed.as_mut().enable();
-            let at = match self.attempt(ticket.place) {
-                Try::Start => return Ok(Permit(Arc::clone(self))),
-                Try::Blocked => None,
-                Try::At(at) => Some(at),
+            let now = Instant::now();
+            let Some(paused) = self.paused(now) else {
+                let Some(trial) = self.lock().trial.filter(|at| *at > now) else {
+                    return Ok(());
+                };
+                tokio::select! {
+                    () = changed => {}
+                    () = sleep_until(trial) => {}
+                }
+                continue;
             };
-            if ticket.place.0 > Class::ReadAhead
-                && let Some(left) = self.pause_left()
-            {
-                return Err(left);
+            match urgency.patience() {
+                Patience::Until(until) if paused <= until => sleep_until(paused).await,
+                Patience::Endless => tokio::select! {
+                    () = sleep_until(paused) => {}
+                    () = urgency.raised() => {}
+                },
+                Patience::Until(_) | Patience::Short => return Err(paused.duration_since(now)),
+            }
+        }
+    }
+
+    fn paused(&self, now: Instant) -> Option<Instant> {
+        self.lock().paused.filter(|at| *at > now)
+    }
+
+    /// Waits for a turn. The error is the time left when that is longer than `urgency`
+    /// allows.
+    pub(crate) async fn enter(self: &Arc<Self>, urgency: &Urgency) -> Result<Permit, Duration> {
+        let mut ticket = Ticket::new(self, urgency.class());
+        self.changed.notify_waiters();
+        loop {
+            let mut changed = pin!(self.changed.notified());
+            changed.as_mut().enable();
+            let turn = self.attempt(ticket.place);
+            let at = match turn {
+                Try::Start => {
+                    return Ok(Permit {
+                        gate: Arc::clone(self),
+                        leaving: false,
+                    });
+                }
+                Try::Blocked => None,
+                Try::At(at) | Try::Trial(at) => Some(at),
+            };
+            let now = Instant::now();
+            let paused = self.paused(now);
+            let too_late = match (urgency.patience(), &turn) {
+                (Patience::Short, _) => paused,
+                // A trial can be over any moment.
+                (Patience::Until(until), Try::At(at)) => Some(*at).filter(|at| *at > until),
+                (Patience::Until(until), Try::Blocked) => paused.filter(|at| *at > until),
+                (Patience::Until(_) | Patience::Endless, _) => None,
+            };
+            if let Some(at) = too_late {
+                return Err(at.duration_since(now));
             }
             tokio::select! {
                 () = changed => {}
-                () = sleep_until(at.unwrap_or_else(Instant::now)), if at.is_some() => {}
+                () = sleep_until(at.unwrap_or(now)), if at.is_some() => {}
                 () = urgency.raised(), if ticket.place.0 != Class::Player => ticket.raise(),
             }
         }
     }
 
-    fn pause_left(&self) -> Option<Duration> {
-        let left = self
-            .lock()
-            .paused?
-            .saturating_duration_since(Instant::now());
-        (!left.is_zero()).then_some(left)
-    }
-
     fn attempt(&self, place: (Class, u64)) -> Try {
         let now = Instant::now();
         let mut state = self.lock();
-        if state.queue.first() != Some(&place) {
-            return Try::Blocked;
-        }
-        // The last place is kept for a player, so background work can never fill the gate.
-        let room = match place.0 {
-            Class::Player => self.limits.concurrent,
-            _ => (self.limits.concurrent - 1).max(1),
-        };
-        if state.running >= room {
+        if state.queue.first() != Some(&place) || state.running >= self.room(place.0) {
             return Try::Blocked;
         }
         if let Some(paused) = state.paused {
@@ -223,6 +400,9 @@ impl Gate {
             }
             state.paused = None;
         }
+        if let Some(trial) = state.trial.filter(|at| *at > now) {
+            return Try::Trial(trial);
+        }
         let due = state.due.max(now) + self.limits.every;
         let ahead = self.limits.every * self.limits.burst;
         if due > now + ahead {
@@ -230,6 +410,9 @@ impl Gate {
         }
         state.due = due;
         state.running += 1;
+        if state.closed {
+            state.trial = Some(now + TRIAL);
+        }
         Try::Start
     }
 }
@@ -243,6 +426,11 @@ mod tests {
         every: Duration::ZERO,
         burst: 0,
     };
+
+    fn player(seconds: u64) -> Urgency {
+        let until = Instant::now() + Duration::from_secs(seconds);
+        Urgency::read(Class::Player, until)
+    }
 
     async fn settle() {
         for _ in 0..20 {
@@ -268,25 +456,24 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_waiting_player_goes_before_everyone_who_came_earlier() {
         let gate = Gate::new(OPEN);
-        let player = Urgency::new(Class::Player);
         let held = [
-            gate.enter(&player).await.unwrap(),
-            gate.enter(&player).await.unwrap(),
+            gate.enter(&player(60)).await.unwrap(),
+            gate.enter(&player(60)).await.unwrap(),
         ];
         let order = Arc::new(Mutex::new(Vec::new()));
-        let ahead = Urgency::new(Class::ReadAhead);
-        for (name, class) in [
-            ("health", Class::Health),
-            ("add", Class::Acquisition),
-            ("other-ahead", Class::ReadAhead),
+        let ahead = Urgency::read_ahead();
+        for (name, urgency) in [
+            ("health", Urgency::call(Class::Health)),
+            ("add", Urgency::call(Class::Acquisition)),
+            ("other-ahead", Urgency::read_ahead()),
         ] {
-            queue(&gate, &order, name, &Urgency::new(class));
+            queue(&gate, &order, name, &urgency);
             settle().await;
         }
         queue(&gate, &order, "ahead", &ahead);
         settle().await;
         // The player catches up with read-ahead that already queues.
-        ahead.raise();
+        ahead.raise(Instant::now() + Duration::from_secs(60));
         settle().await;
         assert!(order.lock().unwrap().is_empty());
         drop(held);
@@ -300,22 +487,18 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn background_work_leaves_one_place_for_a_player() {
         let gate = Gate::new(OPEN);
-        let health = Urgency::new(Class::Health);
+        let health = Urgency::call(Class::Health);
         let _held = gate.enter(&health).await.unwrap();
         let second = tokio::time::timeout(Duration::from_secs(9), gate.enter(&health)).await;
         assert!(second.is_err(), "one place stays free");
         // The one that gave up must not block the queue.
-        gate.enter(&Urgency::new(Class::Player)).await.unwrap();
+        gate.enter(&player(60)).await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
     async fn starts_stay_below_the_rate_after_a_burst() {
-        let gate = Gate::new(Limits {
-            concurrent: 4,
-            every: Duration::from_millis(250),
-            burst: 40,
-        });
-        let urgency = Urgency::new(Class::Acquisition);
+        let gate = Gate::new(Limits::rate(Duration::from_millis(300), 40));
+        let urgency = Urgency::call(Class::Acquisition);
         let begun = Instant::now();
         let mut in_first_minute = 0;
         while begun.elapsed() < Duration::from_mins(2) {
@@ -324,18 +507,70 @@ mod tests {
                 in_first_minute += 1;
             }
         }
-        assert!((270..=280).contains(&in_first_minute), "{in_first_minute}");
+        assert!((230..=240).contains(&in_first_minute), "{in_first_minute}");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_pause_holds_players_and_turns_background_work_away() {
+    async fn a_pause_is_waited_out_only_by_those_with_the_time() {
         let gate = Gate::new(OPEN);
         gate.pause(Duration::from_secs(20));
-        let left = gate.enter(&Urgency::new(Class::Health)).await.unwrap_err();
+        let left = gate.enter(&Urgency::call(Class::Health)).await.unwrap_err();
         assert_eq!(left, Duration::from_secs(20));
+        // A player without the time hears of it at once, also when it waits already.
         let begun = Instant::now();
-        gate.enter(&Urgency::new(Class::Player)).await.unwrap();
+        assert_eq!(gate.enter(&player(19)).await.unwrap_err(), left);
+        assert_eq!(gate.pass(&player(19)).await, Err(left));
+        let ahead = Urgency::read_ahead();
+        let waiting = tokio::spawn({
+            let (gate, ahead) = (Arc::clone(&gate), ahead.clone());
+            async move { gate.enter(&ahead).await.map(drop) }
+        });
+        settle().await;
+        ahead.raise(begun + Duration::from_secs(5));
+        assert_eq!(waiting.await.unwrap(), Err(left));
+        assert_eq!(begun.elapsed(), Duration::ZERO);
+
+        gate.pass(&player(30)).await.unwrap();
         assert_eq!(begun.elapsed(), Duration::from_secs(20));
-        gate.enter(&Urgency::new(Class::Health)).await.unwrap();
+        gate.enter(&player(30)).await.unwrap();
+        gate.enter(&Urgency::call(Class::Health)).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_lockout_one_request_tries_for_all() {
+        let gate = Gate::new(Limits::rate(Duration::ZERO, 0));
+        gate.close(Duration::from_secs(30));
+        let begun = Instant::now();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        queue(&gate, &order, "ahead", &Urgency::read_ahead());
+        settle().await;
+        queue(&gate, &order, "player", &player(32));
+        // The trial may last longer than this one has. It waits all the same.
+        queue(&gate, &order, "late", &player(32));
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        assert_eq!(*order.lock().unwrap(), ["player"]);
+        assert!(gate.open(), "it got through");
+        settle().await;
+        assert_eq!(*order.lock().unwrap(), ["player", "late", "ahead"]);
+        assert_eq!(begun.elapsed().as_secs(), 31);
+        assert!(!gate.open());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_running_request_leaves_for_each_that_waits() {
+        let gate = Gate::new(OPEN);
+        let mut first = gate.enter(&player(60)).await.unwrap();
+        let mut second = gate.enter(&player(60)).await.unwrap();
+        let soon = Duration::from_millis(1);
+        assert!(tokio::time::timeout(soon, first.wanted()).await.is_err());
+        let waiting = tokio::spawn({
+            let gate = Arc::clone(&gate);
+            async move { gate.enter(&player(60)).await }
+        });
+        first.wanted().await;
+        let other = tokio::time::timeout(soon, second.wanted()).await;
+        assert!(other.is_err(), "one is enough");
+        drop(first);
+        waiting.await.unwrap().unwrap();
     }
 }

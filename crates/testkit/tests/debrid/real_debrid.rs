@@ -9,7 +9,7 @@ use infinidysk_testkit::debrid::{
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use crate::client::{Client, reply};
+use crate::client::{Client, files, reply};
 
 const LIST: &str = "/rest/1.0/torrents";
 
@@ -42,17 +42,32 @@ fn ids(list: &Value) -> Vec<&str> {
 
 #[tokio::test]
 async fn a_magnet_waits_for_a_selection_and_then_downloads_it() {
-    let service = FakeDebrid::real_debrid().await.unwrap();
+    let mut options = Options::real_debrid();
+    options.timings.resolve = Duration::from_secs(1);
+    let service = FakeDebrid::start(options).await.unwrap();
     let client = Client::new(&service);
     let pack = pack();
     service.hold(&pack, Supply::Download { rate: 1_000 });
     let id = add_magnet(&client, &pack).await;
 
+    // Measured: a new item is unknown at first, and one without files says so oddly.
+    let code = |(status, body): (u16, Value)| (status, body["error_code"].as_i64());
+    assert_eq!(
+        code(select(&client, &id, "all").await.unwrap()),
+        (404, Some(7))
+    );
+    service.advance(Duration::from_millis(200));
     let item = client.item(&id).await;
-    assert_eq!(item["status"], "magnet_conversion");
+    assert_eq!(
+        (&item["status"], &item["filename"]),
+        (&json!("magnet_conversion"), &json!("Magnet"))
+    );
     assert_eq!((&item["files"], &item["seeders"]), (&json!([]), &json!(0)));
     assert!(item.get("speed").is_none() && item.get("ended").is_none());
-    assert_eq!(select(&client, &id, "all").await.unwrap().0, 404);
+    assert_eq!(
+        code(select(&client, &id, "all").await.unwrap()),
+        (404, Some(1))
+    );
 
     service.advance(Duration::from_secs(1));
     let item = client.item(&id).await;
@@ -67,26 +82,37 @@ async fn a_magnet_waits_for_a_selection_and_then_downloads_it() {
     assert_eq!(client.item(&id).await["status"], "waiting_files_selection");
     assert_eq!(service.downloads_started(), Vec::<String>::new());
 
-    let (status, body) = select(&client, &id, "2,99").await.unwrap();
-    assert_eq!((status, &body["error_code"]), (404, &json!(2)));
-    assert_eq!(select(&client, &id, "2,3").await.unwrap().0, 204);
+    assert_eq!(
+        code(select(&client, &id, "2,99").await.unwrap()),
+        (404, Some(2))
+    );
+    assert_eq!(select(&client, &id, "1,2").await.unwrap().0, 204);
     assert_eq!(service.downloads_started(), [pack.hash()]);
-    let (status, body) = select(&client, &id, "all").await.unwrap();
-    assert_eq!((status, &body["error_code"]), (202, &json!(31)));
+    // Measured: a second selection looks like it worked and changes nothing.
+    assert_eq!(select(&client, &id, "all").await.unwrap(), (204, json!("")));
 
-    service.advance(Duration::from_secs(45));
+    service.advance(Duration::from_secs(50));
     let item = client.item(&id).await;
+    let progress = item["progress"].as_f64().unwrap();
+    assert!((50.0..60.0).contains(&progress), "{progress}");
     assert_eq!(
-        (&item["status"], &item["progress"]),
-        (&json!("downloading"), &json!(50))
+        (&item["status"], &item["speed"]),
+        (&json!("downloading"), &json!(1_000))
     );
     assert_eq!(
-        (&item["bytes"], &item["speed"]),
-        (&json!(90_000), &json!(1_000))
+        (&item["bytes"], &item["links"]),
+        (&json!(100_000), &json!([]))
     );
-    assert_eq!(item["links"], json!([]));
 
-    service.advance(Duration::from_secs(46));
+    // Measured: the progress starts again while the links arrive.
+    service.advance(Duration::from_secs(67));
+    let item = client.item(&id).await;
+    let progress = item["progress"].as_f64().unwrap();
+    assert!((50.0..90.0).contains(&progress), "{progress}");
+    let links = item["links"].as_array().unwrap().len();
+    assert_eq!((&item["status"], links), (&json!("uploading"), 1));
+
+    service.advance(Duration::from_secs(14));
     let item = client.item(&id).await;
     assert_eq!(
         (&item["status"], &item["progress"]),
@@ -94,23 +120,51 @@ async fn a_magnet_waits_for_a_selection_and_then_downloads_it() {
     );
     assert!(item["ended"].is_string() && item.get("seeders").is_none());
     assert_eq!(item["links"].as_array().unwrap().len(), 2);
-    let selected: Vec<&Value> = item["files"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|f| &f["selected"])
-        .collect();
-    assert_eq!(selected[..4], [0, 1, 1, 0]);
-    let file = pack.visible().nth(2).unwrap();
+    let selected: Vec<Value> = files(&item).iter().map(|f| f["selected"].clone()).collect();
+    assert_eq!(selected[..4], [1, 1, 0, 0]);
     let (_, link) = client.link(&id, 1).await;
     assert_eq!(
         (&link["filename"], &link["filesize"]),
-        (&json!("2_English.srt"), &json!(40_000))
+        (&json!("episode-02.mkv"), &json!(50_000))
     );
     let read = client
-        .read(link["download"].as_str().unwrap(), 0..40_000)
+        .read(link["download"].as_str().unwrap(), 0..50_000)
         .await;
+    let file = pack.visible().nth(1).unwrap();
     assert!(pack.matches(file.index, 0, &read.bytes));
+}
+
+#[tokio::test]
+async fn the_selection_decides_what_comes_back() {
+    let service = FakeDebrid::real_debrid().await.unwrap();
+    let client = Client::new(&service);
+    let pack = pack();
+    service.hold(&pack, Supply::Cached);
+    let chosen = async |ids: &str| {
+        let id = add_magnet(&client, &pack).await;
+        client.item(&id).await;
+        assert_eq!(select(&client, &id, ids).await.unwrap().0, 204);
+        let item = client.item(&id).await;
+        let links = item["links"].as_array().unwrap().len();
+        (item, links, id)
+    };
+    // Every video and nothing else: a link for each.
+    let (item, links, _) = chosen("1,2").await;
+    assert_eq!((&item["status"], links), (&json!("downloaded"), 2));
+    // One text file puts everything in a single archive. The files still look selected.
+    let (item, links, id) = chosen("all").await;
+    assert_eq!((&item["status"], links), (&json!("downloaded"), 1));
+    assert!(files(&item).iter().all(|file| file["selected"] == 1));
+    let (_, link) = client.link(&id, 0).await;
+    assert_eq!(link["filename"], "placeholder-pack.rar");
+    assert!(link["filesize"].as_u64().unwrap() > pack.size());
+    assert_eq!(service.downloads_started(), Vec::<String>::new());
+    // A part of a cached pack is not cached. The item is called like its only file.
+    let (item, links, _) = chosen("2").await;
+    assert_eq!((item["status"] == "downloaded", links), (false, 0));
+    assert_eq!(item["filename"], "episode-02.mkv");
+    assert_eq!(item["original_filename"], "placeholder-pack");
+    assert_eq!(service.downloads_started(), [pack.hash()]);
 }
 
 #[tokio::test]
@@ -137,8 +191,10 @@ async fn lists_count_page_and_change() {
     assert_eq!(ids(&body), all[3..]);
     // Documented: `page` wins over `offset`.
     assert_eq!(ids(&page("limit=2&page=2&offset=0").await.2), all[2..4]);
-    assert_eq!(page("page=9").await.2, json!([]));
-    assert_eq!(page("offset=6").await.0, 400);
+    // Measured: an empty page has no body, but it still has the total.
+    assert_eq!(page("page=9").await, (204, Some("5".to_owned()), json!("")));
+    assert_eq!(page("offset=6").await.0, 204);
+    assert_eq!(page("page=0").await.0, 400);
     assert_eq!(page("limit=5001").await.0, 400);
     assert_eq!(page("filter=active").await.1.as_deref(), Some("0"));
 
@@ -165,7 +221,7 @@ async fn lost_replies_leave_the_change_behind() {
     let id = service.items()[0].id.clone();
     service.advance(Duration::from_secs(1));
     service.fault(Call::Select, When::Once, ApiFault::LostReply);
-    assert!(select(&client, &id, "all").await.is_err());
+    assert!(select(&client, &id, "1,2").await.is_err());
     assert_eq!(client.item(&id).await["status"], "downloaded");
     service.fault(Call::Control, When::Once, ApiFault::LostReply);
     let path = format!("/rest/1.0/torrents/delete/{id}");
@@ -183,7 +239,7 @@ async fn lost_replies_leave_the_change_behind() {
 #[tokio::test]
 async fn links_can_lie() {
     let pack = pack();
-    let count = pack.visible().count();
+    let count = 2;
     let links = async |shape: Shape| {
         let service = FakeDebrid::real_debrid().await.unwrap();
         let client = Client::new(&service);
@@ -192,12 +248,12 @@ async fn links_can_lie() {
         let id = client.add(&pack).await;
         let item = client.item(&id).await;
         let (_, first) = client.link(&id, 0).await;
-        assert_eq!(item["files"].as_array().unwrap().len(), count, "{shape:?}");
+        assert_eq!(files(&item).len(), pack.visible().count(), "{shape:?}");
         let links = item["links"].as_array().unwrap().clone();
         (links, first["filename"].as_str().unwrap().to_owned())
     };
     let (reversed, name) = links(Shape::LinksReversed).await;
-    assert_eq!((reversed.len(), name.as_str()), (count, "readme.txt"));
+    assert_eq!((reversed.len(), name.as_str()), (count, "episode-02.mkv"));
     assert_eq!(links(Shape::LinkMissing).await.0.len(), count - 1);
     let (shared, _) = links(Shape::LinkShared).await;
     assert!(shared.len() == count && shared.iter().all(|link| *link == shared[0]));
@@ -217,7 +273,7 @@ async fn the_users_items_can_be_in_any_state() {
         (Stage::Resolving, "magnet_conversion"),
         (Stage::Queued, "queued"),
         (Stage::Downloading, "downloading"),
-        (Stage::Expired, "error"),
+        (Stage::Expired, "downloaded"),
     ] {
         let id = service.users_item(&pack, stage);
         assert_eq!(client.item(&id).await["status"], status);
@@ -239,11 +295,24 @@ async fn the_users_items_can_be_in_any_state() {
     );
     assert_eq!(service.touched(), []);
 
-    // Somebody chooses files for the user. That is a change, and then the item is ready.
+    // Measured: an item stays `downloaded` when its files are gone. Only its links tell.
+    service.expire_item(&partly);
+    assert_eq!(client.item(&partly).await["status"], "downloaded");
+    let (status, body) = client.link(&partly, 0).await;
+    assert_eq!(
+        (status, &body["error"]),
+        (503, &json!("hoster_unavailable"))
+    );
+
+    // Somebody chooses files for the user. That is a change, and it starts what the
+    // service has for the pack.
+    service.hold(&pack, Supply::Download { rate: 1 });
+    let waiting = service.users_item(&pack, Stage::WaitingForSelection);
     assert_eq!(select(&client, &waiting, "1").await.unwrap().0, 204);
     let touched = service.touched();
     assert_eq!((&touched[0].id, touched[0].call), (&waiting, Call::Select));
-    assert_eq!(client.item(&waiting).await["status"], "downloaded");
+    assert_eq!(client.item(&waiting).await["status"], "downloading");
+    assert_eq!(service.downloads_started(), [pack.hash()]);
 }
 
 #[tokio::test]
@@ -299,15 +368,15 @@ async fn the_page_s_smaller_promises_hold() {
 
     let mut options = Options::real_debrid();
     options.instant_availability = InstantAvailability::Empty;
-    options.empty_list_is_204 = true;
+    options.empty_list_is_204 = false;
     let service = FakeDebrid::start(options).await.unwrap();
     let client = Client::new(&service);
     assert_eq!(client.get(&path).await.1[pack.hash()], json!([]));
-    assert_eq!(client.get(LIST).await.0, 204);
+    assert_eq!(client.get(LIST).await, (200, json!([])));
 }
 
 #[tokio::test]
-async fn the_account_can_lose_its_token_plan_quota_and_patience() {
+async fn the_account_can_lose_its_token_plan_and_patience() {
     let service = FakeDebrid::real_debrid().await.unwrap();
     let client = Client::new(&service);
     let pack = pack();
@@ -315,9 +384,6 @@ async fn the_account_can_lose_its_token_plan_quota_and_patience() {
     let id = client.add(&pack).await;
     let code = |(status, body): (u16, Value)| (status, body["error_code"].as_i64());
 
-    service.set_quota_spent(true);
-    assert_eq!(code(client.link(&id, 0).await), (503, Some(36)));
-    service.set_quota_spent(false);
     service.set_subscribed(false);
     assert_eq!(code(client.link(&id, 0).await), (403, Some(20)));
     assert_eq!(client.get("/rest/1.0/user").await.1["type"], "free");
@@ -351,9 +417,9 @@ async fn magnets_nobody_has_give_up_and_unknown_files_can_be_supplied() {
     let client = Client::new(&service);
     // A magnet alone does not tell what is in the torrent. A torrent file does.
     let id = add_magnet(&client, &pack()).await;
-    service.advance(Duration::from_mins(9));
+    service.advance(Duration::from_secs(300));
     assert_eq!(client.item(&id).await["status"], "magnet_conversion");
-    service.advance(Duration::from_mins(2));
+    service.advance(Duration::from_secs(18));
     assert_eq!(client.item(&id).await["status"], "magnet_error");
     let other = Pack::single("placeholder-file.mkv", 700);
     let id = client.add(&other).await;

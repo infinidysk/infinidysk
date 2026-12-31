@@ -22,6 +22,8 @@ pub(crate) async fn whole<'a>(
     page: impl Fn(u64) -> BoxFuture<'a, Result<Entries, Error>>,
 ) -> Result<Vec<Listed>, Error> {
     const TRIES: usize = 3;
+    // No account comes near this, so a list that goes on is broken.
+    const MOST: usize = 100_000;
     'again: for _ in 0..TRIES {
         let mut all: Vec<Listed> = Vec::new();
         loop {
@@ -34,6 +36,9 @@ pub(crate) async fn whole<'a>(
                 continue 'again;
             }
             all.append(&mut entries);
+            if all.len() > MOST {
+                return Err(Error::Malformed("a list without an end"));
+            }
             if end {
                 return Ok(all);
             }
