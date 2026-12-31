@@ -5667,7 +5667,6 @@ impl TorrentRepair {
             selection: None,
             total_bytes: 1,
             source: b"source",
-            change: None,
         };
         let TorrentSubmission::Created(job) = self.db.submit_torrent(&new).await.unwrap() else {
             panic!("a new torrent")

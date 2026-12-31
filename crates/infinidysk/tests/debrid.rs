@@ -803,8 +803,9 @@ async fn what_an_app_was_refused_is_not_retried_for_it() {
     let TorrentSubmission::Created(job) = submitted else {
         panic!("{submitted:?}")
     };
-    let failed = library.db.fail_torrent(&job.stamp(), "no", true, now);
-    assert!(failed.await.unwrap());
+    let stamp = job.stamp();
+    let failed = library.db.fail_torrent(&stamp, "no", true, now).await;
+    assert!(failed.unwrap());
     library.db.close().await;
     let home = home();
     let nowhere = "http://127.0.0.1:9";
