@@ -15,6 +15,7 @@ members = ["."]
 [dependencies]
 arbitrary = { version = "1", features = ["derive"] }
 infinidysk-archive = { path = "../crates/archive" }
+infinidysk-core = { path = "../crates/core" }
 infinidysk-nntp = { path = "../crates/nntp" }
 infinidysk-par2 = { path = "../crates/par2" }
 infinidysk-queue = { path = "../crates/queue" }
@@ -71,6 +72,13 @@ bench = false
 [[bin]]
 name = "nntp_transport"
 path = "fuzz_targets/nntp_transport.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "metainfo"
+path = "fuzz_targets/metainfo.rs"
 test = false
 doc = false
 bench = false
