@@ -20,10 +20,10 @@ use infinidysk_db::{Db, HealthState};
 use infinidysk_debrid::{
     AccountConfig, Accounts, Endpoints, FileRef, FileState, ReadLimits, Service,
 };
-use infinidysk_import::DebridService;
 use infinidysk_import::decypharr::{
     Counts, Home, Install, Skip, prepare, survey, survey_with_library_dirs,
 };
+use infinidysk_import::{DebridService, Stage};
 use infinidysk_nntp::Client;
 use infinidysk_stream::Budget;
 use infinidysk_testkit::debrid::FakeDebrid;
@@ -71,8 +71,9 @@ async fn the_survey_counts_debrid_files_by_service_and_reason() {
         assert_eq!(debrid.accounts, BTreeMap::from(accounts), "{version}");
         let torbox = Counts {
             jobs: 4 + signed,
-            files: 6 + signed,
-            bytes: 1_024_209 + signed * 213_001,
+            files: 6 + 2 * signed,
+            // One is behind a newer torrent, one was deleted in the mount only.
+            bytes: 1_024_209 + signed * (213_001 + 202_003),
         };
         let real_debrid = Counts {
             jobs: 3,
@@ -81,7 +82,7 @@ async fn the_survey_counts_debrid_files_by_service_and_reason() {
         };
         assert_eq!(debrid.imported[&Home::TorBox], torbox, "{version}");
         assert_eq!(debrid.imported[&Home::RealDebrid], real_debrid, "{version}");
-        assert_eq!(debrid.stream_only, signed, "{version}");
+        assert_eq!(debrid.stream_only, 2 * signed, "{version}");
         let skipped = [
             (Skip::LocalDownload, 1),
             (Skip::OtherService, 1),
@@ -105,7 +106,7 @@ async fn the_survey_counts_debrid_files_by_service_and_reason() {
             "{version}"
         );
         // One Usenet file comes along.
-        assert_eq!(report.importable_files(), 10 + signed, "{version}");
+        assert_eq!(report.importable_files(), 10 + 2 * signed, "{version}");
         assert!(report.needs_source_mount(), "{version}");
 
         let text = report.to_string();
@@ -187,7 +188,7 @@ async fn check_import(version: &str, db: &Db) {
     );
 
     let result = apply(&install, db).await;
-    assert_eq!(result.files, 10 + signed);
+    assert_eq!(result.files, 10 + 2 * signed);
     assert_eq!(result.skipped_count, 8);
     assert_eq!(result.fetched, 0);
 
@@ -248,7 +249,7 @@ async fn check_import(version: &str, db: &Db) {
     assert_eq!(job.created_at, START + DAY);
     assert_eq!(job.finished_at, Some(START + DAY + 60_000));
     assert_eq!(job.remote_id.as_deref(), Some("1002"));
-    assert_eq!(job.total_bytes, 404_003);
+    assert_eq!(job.total_bytes, 404_003 + signed * 202_003);
     assert_eq!(job.download_dir, item.parent);
     assert!(!job.downloads && !job.client_visible && job.history_visible);
     assert!(job.client.is_none() && job.intent.is_none());
@@ -292,7 +293,7 @@ async fn check_import(version: &str, db: &Db) {
         assert_eq!((streams, identities.len()), (0, 0));
     } else {
         // Every file but the second name of one.
-        assert_eq!((streams, identities.len()), (11, 11));
+        assert_eq!((streams, identities.len()), (12, 12));
         let behind = db.torrent_job_files(hidden[0].id).await.unwrap();
         let identity = identities.iter().find(|(_, _, id)| *id == behind[0].item);
         let (identity, verifier, _) = identity.unwrap();
@@ -312,7 +313,7 @@ async fn check_import(version: &str, db: &Db) {
     let again = prepare(&dir, |_| {}).await.unwrap();
     assert_eq!(again.source_id, install.source_id);
     let result = apply(&again, db).await;
-    assert_eq!((result.files, result.directories), (10 + signed, 0));
+    assert_eq!((result.files, result.directories), (10 + 2 * signed, 0));
     assert_eq!(sorted(db).await, entries);
     assert_eq!(before, snapshot(&dir));
 }
@@ -354,41 +355,223 @@ async fn debrid_files_become_finished_jobs_on_postgres() {
     }
 }
 
+/// Torrent `n` at `TorBox` with the one file `file`, in a folder named `name`.
+fn add(store: &mut Store, n: u16, name: &str, file: &str) -> String {
+    let mut bytes = [0; 20];
+    bytes[18..].copy_from_slice(&n.to_be_bytes());
+    let hash = InfoHash(bytes).to_string();
+    store.add(&Torrent {
+        hash: &hash,
+        name,
+        category: "tv",
+        origin: Origin::Grabbed,
+        service: "torbox",
+        remote_id: &n.to_string(),
+        files: &[("0".to_owned(), file.to_owned(), 5)],
+    });
+    hash
+}
+
+/// The install that `store` makes, with an account at each service.
+async fn installed(store: &Store, change: impl FnOnce(&mut serde_json::Value)) -> Install {
+    let source = TempDir::new();
+    let mut config = decypharr_store::config("placeholder-one", "placeholder-two", MOUNT);
+    change(&mut config);
+    fs::create_dir_all(source.path().join("usenet/meta")).unwrap();
+    store.write(source.path(), &config);
+    prepare(source.path(), |_| {}).await.unwrap()
+}
+
+#[tokio::test]
+async fn whatever_hides_a_file_keeps_its_signed_link_and_its_earlier_path() {
+    let mut store = Store::new(Version::V272);
+    // A newer torrent hides it today. An earlier folder setting still shows it.
+    let earlier = add(&mut store, 1, "a", "1.mkv");
+    store.show("a-old", &earlier);
+    let newer = add(&mut store, 2, "a", "1.mkv");
+    // The newer one was deleted in the mount.
+    let behind_deleted = add(&mut store, 3, "b", "1.mkv");
+    let deleted = add(&mut store, 4, "b", "1.mkv");
+    store.row("b", "1.mkv").deleted = true;
+    // A Usenet file has the name.
+    let behind_usenet = add(&mut store, 5, "c", "1.mkv");
+    let usenet = add(&mut store, 6, "c", "1.mkv");
+    store.entry(&usenet).protocol = "nzb".to_owned();
+    // Only the row of the mount says that it is inside an archive.
+    let ranged = add(&mut store, 7, "d", "1.mkv");
+    store.row("d", "1.mkv").has_byte_range = true;
+
+    let install = installed(&store, |_| {}).await;
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    apply(&install, &db).await;
+    install.install_streams(&db).await.unwrap();
+    let signed: HashMap<_, _> = db
+        .decypharr_streams()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(identity, _, item)| (identity.split_once('/').unwrap().0.to_owned(), item))
+        .collect();
+    let file = |hash: &String| signed.get(hash).copied();
+    let path = |path: &str| {
+        let (db, path) = (db.clone(), path.to_owned());
+        async move { db.legacy_path(&path).await.unwrap() }
+    };
+    assert_eq!(path("__all__/a-old/1.mkv").await, file(&earlier));
+    assert_eq!(path("__all__/a/1.mkv").await, file(&newer));
+    assert_ne!(file(&earlier), file(&newer));
+    for hash in [&behind_deleted, &deleted, &behind_usenet] {
+        assert!(file(hash).is_some());
+        let id = &store.entry(hash).files["1.mkv"].id;
+        assert_eq!(path(&format!("stream/{hash}/{id}/1.mkv")).await, file(hash));
+    }
+    assert_eq!(path("__all__/b/1.mkv").await, None);
+    assert_eq!(file(&ranged), None);
+    assert_eq!(install.survey.debrid.skipped[&Skip::InsideArchive], 1);
+}
+
+async fn check_names(db: &Db) {
+    let mut store = Store::new(Version::V272);
+    // The mount shows none of the first two, only signed links lead there.
+    let empty = add(&mut store, 1, "", "1.mkv");
+    let nested = add(&mut store, 2, "x/y", "1.mkv");
+    let renamed = add(&mut store, 3, "n", "1.mkv");
+    store.show("good", &renamed);
+    store.entry(&renamed).name = String::new();
+    // Text that does not compress, so that nothing hides how long it is.
+    let long = |len: usize| -> String {
+        let blocks = (0..len.div_ceil(64)).map(|n| sha256_hex(&n.to_string()));
+        blocks.collect::<String>()[..len].to_owned()
+    };
+    let too_long = add(
+        &mut store,
+        4,
+        "long",
+        &format!("{}.mkv", long(LONGEST_NAME + 1)),
+    );
+    let longest = add(
+        &mut store,
+        5,
+        "long",
+        &format!("{}.mkv", long(LONGEST_NAME)),
+    );
+    let same = add(&mut store, 6, "good", "2.mkv");
+
+    let install = installed(&store, |_| {}).await;
+    let result = apply(&install, db).await;
+    assert_eq!(result.files, 5);
+    assert_eq!(install.survey.debrid.skipped[&Skip::InvalidNames], 1);
+    let mut folders = HashMap::new();
+    for hash in [&empty, &nested, &renamed, &too_long, &longest, &same] {
+        let jobs = db.torrent_generations(None, hash.parse().unwrap()).await;
+        if let [job] = &jobs.unwrap()[..] {
+            let folder = db.item(job.download_dir.unwrap()).await.unwrap();
+            folders.insert(hash, folder.unwrap().name);
+        }
+    }
+    let expected = [
+        (&empty, empty.as_str()),
+        (&nested, "x_y"),
+        (&renamed, "good"),
+        (&longest, "long"),
+        (&same, "good (2)"),
+    ];
+    let expected = expected.map(|(hash, name)| (hash, name.to_owned()));
+    assert_eq!(folders, HashMap::from(expected));
+}
+
+/// The longest file name that fits in the folder `/content/tv/long (1000)/`.
+const LONGEST_NAME: usize = 2600 - 24 - 4;
+
+#[tokio::test]
+async fn no_name_stops_the_import() {
+    check_names(&Db::connect("sqlite::memory:").await.unwrap()).await;
+    if let Some(postgres) = Postgres::create().await {
+        let db = Db::connect(&postgres.url).await.unwrap();
+        check_names(&db).await;
+        db.close().await;
+        postgres.drop().await;
+    }
+}
+
+#[tokio::test]
+async fn only_what_decypharr_still_serves_keeps_its_mount() {
+    let mut store = Store::new(Version::V25);
+    let local = add(&mut store, 1, "a", "1.mkv");
+    store.entry(&local).action = "download".to_owned();
+    let unfinished = add(&mut store, 2, "b", "1.mkv");
+    let held = store.entry(&unfinished).providers.get_mut("torbox");
+    held.unwrap().status = "downloading".to_owned();
+    let unknown = add(&mut store, 3, "c", "1.mkv");
+    let held = store.entry(&unknown).providers.get_mut("torbox");
+    held.unwrap().id = String::new();
+    let install = installed(&store, |_| {}).await;
+    assert_eq!(install.survey.debrid.skipped.len(), 3);
+    assert!(!install.survey.needs_source());
+
+    add(&mut store, 4, "d", "1.rar");
+    let install = installed(&store, |_| {}).await;
+    assert!(install.survey.needs_source_mount());
+    // Without a mount there is nothing that could stay in its place.
+    for (field, value) in [("type", "none"), ("mount_path", "")] {
+        let install = installed(&store, |config| config["mount"][field] = value.into()).await;
+        assert!(install.survey.needs_source(), "{field}");
+        assert!(!install.survey.needs_source_mount(), "{field}");
+    }
+
+    assert!(!install.survey.has_direct_mount_mode());
+    let direct = add(&mut store, 5, "e", "1.mkv");
+    store.entry(&direct).action = "none".to_owned();
+    let install = installed(&store, |_| {}).await;
+    assert!(install.survey.has_direct_mount_mode());
+}
+
 #[tokio::test]
 async fn a_run_that_was_cut_short_is_finished_by_the_next_one() {
-    let source = TempDir::new();
-    let config = decypharr_store::config("placeholder-one", "placeholder-two", MOUNT);
-    let db = Db::connect("sqlite::memory:").await.unwrap();
+    const JOBS: u16 = 1100;
     let mut store = Store::new(Version::V272);
-    let files = [("0".to_owned(), "1.mkv".to_owned(), 5)];
-    let mut kept = Vec::new();
-    // Jobs are written whole, so an interruption leaves some of them.
-    for (n, name) in ["1", "2", "3"].into_iter().enumerate() {
-        store.add(&Torrent {
-            hash: &hash(u8::try_from(n).unwrap() + 1).to_string(),
-            name,
-            category: "tv",
-            origin: Origin::Grabbed,
-            service: "torbox",
-            remote_id: &n.to_string(),
-            files: &files,
-        });
-        store.write(source.path(), &config);
-        let install = prepare(source.path(), |_| {}).await.unwrap();
-        apply(&install, &db).await;
-        let entries = sorted(&db).await;
-        assert!(kept.iter().all(|entry| entries.contains(entry)), "{n}");
-        kept = entries;
+    for n in 0..JOBS {
+        // Every second job needs a number behind its folder.
+        add(
+            &mut store,
+            n,
+            &format!("{}", n / 2),
+            &format!("{}.mkv", n % 2),
+        );
     }
-    let mut folders = Vec::new();
-    for n in 1..=3 {
-        let [job] = &db.torrent_generations(None, hash(n)).await.unwrap()[..] else {
-            panic!("one job for each torrent")
-        };
-        let folder = db.item(job.download_dir.unwrap()).await.unwrap();
-        folders.push(folder.unwrap().path);
+    let install = installed(&store, |_| {}).await;
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    let written = tokio::sync::Notify::new();
+    let client = Client::new([]);
+    let run = install.apply(&db, &client, |progress| {
+        if progress.stage == Stage::Files && progress.done > 0 {
+            written.notify_one();
+        }
+    });
+    // Ends the run at the first wait after a batch is saved, as a stop of the process does.
+    tokio::select! {
+        biased;
+        () = written.notified() => {}
+        _ = run => panic!("the run had one batch only"),
     }
-    assert_eq!(folders, ["/content/tv/1", "/content/tv/2", "/content/tv/3"]);
+    let first = sorted(&db).await;
+    assert_eq!(first.len(), 500);
+
+    let result = apply(&install, &db).await;
+    assert_eq!(result.files, u64::from(JOBS));
+    let all = sorted(&db).await;
+    assert_eq!(all.len(), usize::from(JOBS));
+    assert!(first.iter().all(|entry| all.contains(entry)));
+    let mut folders = std::collections::BTreeSet::new();
+    for (_, item) in &all {
+        let file = db.item(*item).await.unwrap().unwrap();
+        folders.insert(file.path.rsplit_once('/').unwrap().0.to_owned());
+    }
+    assert_eq!(
+        folders.len(),
+        usize::from(JOBS),
+        "each job has its own folder"
+    );
 }
 
 /// A new database on the test server.
@@ -570,12 +753,11 @@ async fn check_playback(version: Version, other_hash: bool, db: &Db) {
     services.untouched();
 }
 
+// Playback of the format of 2.5 is proved with the whole application.
 #[tokio::test]
 async fn every_file_plays_after_the_import_and_a_lost_one_is_found() {
-    for version in [Version::V25, Version::V272] {
-        let db = Db::connect("sqlite::memory:").await.unwrap();
-        check_playback(version, false, &db).await;
-    }
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    check_playback(Version::V272, false, &db).await;
 }
 
 /// The old files name only the hash that was added.
@@ -588,15 +770,13 @@ async fn a_file_plays_although_the_service_shows_another_hash() {
 
 #[tokio::test]
 async fn every_file_plays_after_the_import_on_postgres() {
-    for version in [Version::V25, Version::V272] {
-        let Some(postgres) = Postgres::create().await else {
-            return;
-        };
-        let db = Db::connect(&postgres.url).await.unwrap();
-        check_playback(version, false, &db).await;
-        db.close().await;
-        postgres.drop().await;
-    }
+    let Some(postgres) = Postgres::create().await else {
+        return;
+    };
+    let db = Db::connect(&postgres.url).await.unwrap();
+    check_playback(Version::V272, false, &db).await;
+    db.close().await;
+    postgres.drop().await;
 }
 
 struct TempDir(PathBuf);

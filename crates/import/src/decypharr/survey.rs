@@ -16,7 +16,7 @@ use super::appendstore::{StoreIndex, read_value_from};
 use super::apply::{Candidate, Manifest};
 use super::codec::{self, DecodeError};
 use super::config::{ArrSummary, Config, FolderNaming, ProviderCatalogSummary, custom_url_base_of};
-use super::debrid::{self, DebridSurvey, Home, HostedFile, Logins, Shown};
+use super::debrid::{self, DebridSurvey, HostedFile, Logins, Shown};
 use super::meta::{self, Outcome, Skip};
 use super::proto::{self, EntryItemProto, EntryProto, FileProto};
 use super::{
@@ -116,17 +116,27 @@ impl Survey {
         self.offline_untrusted_tail_bytes + self.needs_probe_bytes + self.debrid.importable().bytes
     }
 
-    /// Whether Decypharr keeps serving debrid files after the import, so that its mount
-    /// has to stay where it is.
+    /// Whether Decypharr keeps serving debrid files that the import leaves behind.
     #[must_use]
-    pub fn needs_source_mount(&self) -> bool {
+    pub fn needs_source(&self) -> bool {
         self.debrid.needs_source()
     }
 
+    /// Whether its mount has to stay where it is for them. An install without a mount has
+    /// no path that we could take away.
+    #[must_use]
+    pub fn needs_source_mount(&self) -> bool {
+        let mounts = !self.mount_type.eq_ignore_ascii_case("none") && !self.mount_dir.is_empty();
+        mounts && self.needs_source()
+    }
+
+    /// Whether a library is read straight from the old mount, so that there are no links
+    /// to carry over.
     #[must_use]
     pub fn has_direct_mount_mode(&self) -> bool {
         self.default_download_action.eq_ignore_ascii_case("none")
             || self.entries_by_action.get("none").copied().unwrap_or(0) > 0
+            || self.debrid.direct > 0
     }
 
     fn record_skip(&mut self, skip: Skip, size: i64) {
@@ -202,7 +212,8 @@ impl EntryRecord {
 enum EntrySlot {
     Nzb(Box<EntryRecord>),
     Debrid(Box<EntryRecord>),
-    Conflict,
+    /// Several entries whose keys differ only in case; whether one is of a debrid service.
+    Conflict(bool),
 }
 
 /// A row of `items.db` joined with its entry.
@@ -212,6 +223,9 @@ enum Joined<'a> {
     Broken(&'static str),
     File(&'a str, &'a FileProto),
 }
+
+const NOT_IN_ENTRY: &str = "visible file missing from entry";
+const UNSAFE_NAME: &str = "unsafe path component in items index";
 
 /// Joins file `file_key` of `folder` with `entry`, which its row names. Neither database
 /// wins over the other: a file is used only when both agree on it.
@@ -231,7 +245,7 @@ fn join<'a>(
         row.name.as_str()
     };
     let Some(file) = entry.files.get(filename) else {
-        return Joined::Broken("visible file missing from entry");
+        return Joined::Broken(NOT_IN_ENTRY);
     };
     if file.deleted {
         return Joined::Deleted;
@@ -242,7 +256,7 @@ fn join<'a>(
     } else if !file.name.is_empty() && file.name != filename {
         "entry file key disagrees with file name"
     } else if !is_safe_component(folder) || !is_safe_component(filename) {
-        "unsafe path component in items index"
+        UNSAFE_NAME
     } else if !same_hash(&row.info_hash) {
         "entry info hash disagrees with index"
     } else if !file.info_hash.is_empty() && !same_hash(&file.info_hash) {
@@ -381,13 +395,11 @@ pub(super) fn survey_blocking(
             reason,
         })?;
         s.entries_total += 1;
+        s.entries_bad += u64::from(entry.bad);
         let lower = key.to_ascii_lowercase();
         let attr_folder = live.attributes.get("name").cloned().unwrap_or_default();
         let slot = if entry.protocol.eq_ignore_ascii_case("nzb") {
             s.entries_nzb += 1;
-            if entry.bad {
-                s.entries_bad += 1;
-            }
             let action = if entry.action.is_empty() {
                 "symlink".to_owned()
             } else {
@@ -399,11 +411,15 @@ pub(super) fn survey_blocking(
         } else {
             s.entries_non_nzb += 1;
             s.debrid.bad += u64::from(entry.bad);
+            s.debrid.direct += u64::from(entry.action.eq_ignore_ascii_case("none"));
             EntrySlot::Debrid(Box::new(EntryRecord { entry, attr_folder }))
         };
         match entry_slots.entry(lower) {
             std::collections::hash_map::Entry::Occupied(mut e) => {
-                e.insert(EntrySlot::Conflict);
+                let debrid = [e.get(), &slot]
+                    .into_iter()
+                    .any(|slot| matches!(slot, EntrySlot::Debrid(_) | EntrySlot::Conflict(true)));
+                e.insert(EntrySlot::Conflict(debrid));
             }
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(slot);
@@ -424,8 +440,6 @@ pub(super) fn survey_blocking(
     let mut pending_by_job: BTreeMap<String, Vec<PendingFile>> = BTreeMap::new();
     // By entry and file name.
     let mut hosted: BTreeMap<String, BTreeMap<String, Shown>> = BTreeMap::new();
-    // Which entry a path of the mount shows. Only signed links reach the files behind it.
-    let mut shown_by: HashMap<(String, String), String> = HashMap::new();
     for item_key in item_keys {
         let live = &items_store.entries[item_key];
         let raw = read_value_from(&mut items_reader, live, "items")?;
@@ -459,7 +473,8 @@ pub(super) fn survey_blocking(
             let (rec, debrid) = match slot {
                 Some(EntrySlot::Nzb(rec)) => (rec, false),
                 Some(EntrySlot::Debrid(rec)) => (rec, true),
-                Some(EntrySlot::Conflict) => {
+                Some(EntrySlot::Conflict(debrid)) => {
+                    s.debrid.inconsistent += u64::from(*debrid);
                     s.record_failure("conflicting case-insensitive entry keys");
                     continue;
                 }
@@ -483,15 +498,13 @@ pub(super) fn survey_blocking(
                 Joined::File(filename, file) => (filename, file),
                 Joined::Broken(reason) => {
                     s.record_failure(reason);
-                    s.debrid.inconsistent += u64::from(debrid);
+                    // Decypharr itself cannot open these two.
+                    let served = !matches!(reason, NOT_IN_ENTRY | UNSAFE_NAME);
+                    s.debrid.inconsistent += u64::from(debrid && served);
                     continue;
                 }
                 Joined::Deleted => continue,
             };
-            if debrid && config.strm_active() {
-                shown_by.insert((folder.to_owned(), filename.to_owned()), hash.clone());
-            }
-
             let expected = rec.folder(folder_naming) == folder;
             if !expected {
                 s.folder_name_mismatches += 1;
@@ -504,13 +517,16 @@ pub(super) fn survey_blocking(
             };
             let added = added(&rec.entry, row.added_on_unix, entry_file.added_on_unix);
 
+            let ranged = row.has_byte_range || entry_file.has_byte_range;
             if debrid {
                 let legacy = format!("__all__/{folder}/{filename}");
                 // An earlier folder setting can have left the same file in a second folder.
                 match hosted.entry(hash).or_default().entry(filename.to_owned()) {
                     btree_map::Entry::Occupied(mut known) => {
-                        let paths = &mut known.get_mut().legacy;
-                        paths.insert(if expected { 0 } else { paths.len() }, legacy);
+                        let known = known.get_mut();
+                        known.ranged |= ranged;
+                        let at = if expected { 0 } else { known.legacy.len() };
+                        known.legacy.insert(at, legacy);
                     }
                     btree_map::Entry::Vacant(new) => {
                         new.insert(Shown {
@@ -518,6 +534,7 @@ pub(super) fn survey_blocking(
                             size: file_size,
                             added,
                             file_id: entry_file.id.clone(),
+                            ranged,
                             legacy: vec![legacy],
                         });
                     }
@@ -532,7 +549,7 @@ pub(super) fn survey_blocking(
                 }
                 continue;
             }
-            if row.has_byte_range || entry_file.has_byte_range {
+            if ranged {
                 s.record_skip(Skip::UnexpectedByteRange, file_size);
                 if let Some(m) = &mut manifest {
                     m.skip(folder, filename, Skip::UnexpectedByteRange.reason());
@@ -584,7 +601,6 @@ pub(super) fn survey_blocking(
     };
     debrid.classify(
         hosted,
-        &shown_by,
         &mut s.debrid,
         &mut importable_paths,
         manifest.as_deref_mut(),
@@ -630,15 +646,12 @@ impl DebridEntries<'_> {
     fn classify(
         &self,
         mut shown: BTreeMap<String, BTreeMap<String, Shown>>,
-        shown_by: &HashMap<(String, String), String>,
         s: &mut DebridSurvey,
         importable: &mut HashSet<(String, String)>,
         mut manifest: Option<&mut Manifest>,
     ) {
-        for login in &self.config.debrids {
-            *s.accounts.entry(Home::of(login)).or_default() += 1;
-            s.accounts_without_token += u64::from(debrid::token(login).is_none());
-        }
+        (s.accounts, s.accounts_without_token) = self.logins.counts();
+        s.more_tokens = self.config.debrids.iter().any(debrid::has_more_tokens);
         let mut categories = BTreeSet::new();
         for (hash, slot) in self.slots {
             let EntrySlot::Debrid(rec) = slot else {
@@ -648,10 +661,13 @@ impl DebridEntries<'_> {
                 categories.insert(rec.entry.category.clone());
             }
             if self.config.strm_active() {
-                let hidden = self.behind(hash, rec, shown_by);
-                if !hidden.is_empty() {
+                let hidden = hidden(&rec.entry);
+                let mut hidden = hidden.peekable();
+                if hidden.peek().is_some() {
                     let files = shown.entry(hash.clone()).or_default();
-                    files.extend(hidden.into_iter().map(|file| (file.name.clone(), file)));
+                    for file in hidden {
+                        files.entry(file.name.clone()).or_insert(file);
+                    }
                 }
             }
         }
@@ -706,36 +722,22 @@ impl DebridEntries<'_> {
             m.clients = clients;
         }
     }
+}
 
-    /// Files of an entry that the mount hides, because a newer entry has the same folder
-    /// and file name. Decypharr still writes and serves signed links to them.
-    fn behind(
-        &self,
-        hash: &str,
-        rec: &EntryRecord,
-        shown_by: &HashMap<(String, String), String>,
-    ) -> Vec<Shown> {
-        let folder = rec.folder(self.naming);
-        let mut names: Vec<&String> = rec.entry.files.keys().collect();
-        names.sort();
-        let mut hidden = Vec::new();
-        for name in names {
-            let file = &rec.entry.files[name];
-            let taken = shown_by.get(&(folder.clone(), name.clone()));
-            if file.deleted || file.id.is_empty() || taken.is_none_or(|by| by == hash) {
-                continue;
-            }
-            hidden.push(Shown {
-                name: name.clone(),
-                size: file.size,
-                added: added(&rec.entry, 0, file.added_on_unix),
-                file_id: file.id.clone(),
-                // No path of the old mount leads here, but every link needs one.
-                legacy: vec![format!("stream/{}/{}", rec.entry.info_hash, file.id)],
-            });
-        }
-        hidden
-    }
+/// The files of an entry that signed links can name, as files that no path of the mount
+/// shows. Decypharr writes and serves those links from the entry alone, also when a newer
+/// entry has the same folder and file name.
+fn hidden(entry: &EntryProto) -> impl Iterator<Item = Shown> {
+    let signed = |(_, file): &(&String, &FileProto)| !file.deleted && !file.id.is_empty();
+    entry.files.iter().filter(signed).map(|(name, file)| Shown {
+        name: name.clone(),
+        size: file.size,
+        added: added(entry, 0, file.added_on_unix),
+        file_id: file.id.clone(),
+        ranged: file.has_byte_range,
+        // The name is there for a rollback, which writes it into the link.
+        legacy: vec![format!("stream/{}/{}/{name}", entry.info_hash, file.id)],
+    })
 }
 
 pub(super) fn read_config(root_canon: &Path, path: &Path) -> Result<Config, Error> {
@@ -1397,6 +1399,8 @@ impl fmt::Display for Survey {
             notes.push(
                 "some debrid files stay with Decypharr: keep it on its existing mount path and use a separate infinidysk mount path",
             );
+        } else if self.needs_source() {
+            notes.push("some debrid files stay with Decypharr: keep it running for them");
         }
         if self.debrid.importable().files > 0 {
             notes.push(
@@ -1405,12 +1409,27 @@ impl fmt::Display for Survey {
         }
         if self.debrid.clients > 0 {
             notes.push(
-                "each Arr that used the qBittorrent interface gets a new login, which refuses every torrent until you choose its account and whether it may download",
+                "every Arr and category that used the qBittorrent interface gets a new login, which refuses every torrent until you choose its account and whether it may download",
             );
         }
         if self.debrid.private > 0 {
             notes.push(
                 "some torrents have only trackers with a passkey, as private ones do: their files are imported, but infinidysk does not forward those trackers",
+            );
+        }
+        if self.debrid.bad > 0 {
+            notes.push(
+                "debrid jobs that are marked bad are imported too: files their account no longer has show as missing after the first look at it",
+            );
+        }
+        if self.debrid.more_tokens {
+            notes.push(
+                "a debrid account has more download API keys: only its main token is carried over",
+            );
+        }
+        if self.strm_enabled && self.strm_delivery_mode.eq_ignore_ascii_case("redirect") {
+            notes.push(
+                "STRM delivery mode is redirect: infinidysk always serves the file itself, so the traffic goes through this host",
             );
         }
         if self.has_direct_mount_mode() {
@@ -1453,9 +1472,11 @@ impl fmt::Display for Survey {
                 "legacy protobuf .meta files found: open a copy with Decypharr v2.5+ to convert them if needed",
             );
         }
-        notes.push(
-            "imported files carry native metadata without original NZB XML or PAR2 proofs (NZB export, reprocessing, and PAR2 repair are unavailable for them)",
-        );
+        if self.entries_nzb > 0 {
+            notes.push(
+                "imported files carry native metadata without original NZB XML or PAR2 proofs (NZB export, reprocessing, and PAR2 repair are unavailable for them)",
+            );
+        }
 
         writeln!(f, "  notes:")?;
         for note in notes {
@@ -1707,6 +1728,7 @@ mod tests {
         );
         assert_eq!(report.visible_files_non_nzb, 0);
         assert_eq!(report.importable_files(), 0);
+        assert!(report.needs_source_mount(), "a debrid file stays behind");
         assert!(
             !report.to_string().contains("non-empty url_base configured"),
             "slash-only url_base should not trigger SAB URL note"

@@ -61,8 +61,23 @@ impl Skip {
             Self::Version2 => "torrent of version 2 only",
             Self::NoInfoHash => "entry has no valid info hash",
             Self::NoSize => "file has no valid size",
-            Self::InvalidNames => "the torrent's file names are not valid",
+            Self::InvalidNames => "a name is not valid or too long",
         }
+    }
+
+    /// Whether Decypharr goes on serving a debrid file that is left behind for this reason.
+    /// A token that config.json does not hold came from its environment.
+    #[must_use]
+    pub const fn is_served(self) -> bool {
+        matches!(
+            self,
+            Self::OtherService
+                | Self::NoToken
+                | Self::SeveralAccounts
+                | Self::InsideArchive
+                | Self::Version2
+                | Self::InvalidNames
+        )
     }
 }
 

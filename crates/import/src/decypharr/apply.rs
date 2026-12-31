@@ -11,7 +11,7 @@ use sha2::{Digest as _, Sha256};
 use tracing::info;
 use uuid::Uuid;
 
-use super::debrid::HostedJob;
+use super::debrid::{HostedJob, destination_category};
 use super::{
     Config, ConversionError, Error, MAX_META_BYTES, Survey, codec, convert, read_regular_limited,
     survey,
@@ -19,7 +19,7 @@ use super::{
 use crate::model::{DebridAccount, TorrentClient};
 use crate::writer::{BATCH, Imported, ItemBatch, Progress, Stage};
 
-/// Folders of one name in a category before a job is given up.
+/// Folders of one name in a category before a job gets its hash as the name.
 const MAX_DUPLICATES: usize = 1000;
 
 pub(super) struct Candidate {
@@ -391,15 +391,17 @@ impl Install {
             if !existing.is_empty() && db.torrent_job(job_id(job)).await?.is_some() {
                 continue;
             }
-            let category = destination_category(&job.category);
-            let parent = folder(db, dirs, batch, &mut result, root, &category).await?;
-            batch.flush(db).await?;
+            let parent = folder(db, dirs, batch, &mut result, root, &job.category).await?;
+            // It names the job's folder, so a new category goes first.
+            if !batch.is_empty() {
+                batch.flush(db).await?;
+            }
+            let numbered = (2..=MAX_DUPLICATES).map(|n| format!("{} ({n})", job.folder));
+            let names = std::iter::once(job.folder.clone())
+                .chain(numbered)
+                .chain([job.hash.to_string()]);
             let mut free = None;
-            for n in 1..=MAX_DUPLICATES {
-                let name = match n {
-                    1 => job.folder.clone(),
-                    _ => format!("{} ({n})", job.folder),
-                };
+            for name in names {
                 let place = (parent.id, infinidysk_core::name::fold(&name));
                 if !taken.contains(&place) && !db.has_child_named(parent.id, &name).await? {
                     taken.insert(place);
@@ -409,7 +411,7 @@ impl Install {
             }
             let name = free.ok_or(Error::NoFolder)?;
             result.directories += 1;
-            torrents.push(torrent(job, &parent, &name, category)?);
+            torrents.push(torrent(job, &parent, &name)?);
             waiting += files;
             if waiting >= BATCH {
                 db.import_torrents(&torrents, now_ms()).await?;
@@ -461,13 +463,8 @@ fn job_id(job: &HostedJob) -> JobId {
     JobId(Uuid::new_v5(&NAMESPACE, job.key.as_bytes()))
 }
 
-/// The rows of `job` in a new folder `name` of `category`.
-fn torrent(
-    job: &HostedJob,
-    category_dir: &Item,
-    name: &str,
-    category: String,
-) -> Result<ImportedTorrent, Error> {
+/// The rows of `job` in a new folder `name` of its category.
+fn torrent(job: &HostedJob, category_dir: &Item, name: &str) -> Result<ImportedTorrent, Error> {
     let created_at = millis(job.created).unwrap_or_else(now_ms);
     let mut folder = Item::child(category_dir, name, ItemKind::Directory)?;
     folder.created_at = created_at;
@@ -488,7 +485,7 @@ fn torrent(
         info_hash: job.hash,
         account: job.account,
         remote_id: job.remote_id.clone(),
-        category,
+        category: job.category.clone(),
         name: job.manifest.name.clone(),
         created_at,
         finished_at: millis(job.finished).unwrap_or(created_at),
@@ -502,23 +499,4 @@ fn torrent(
 /// Unix milliseconds of a time in seconds that is known.
 fn millis(seconds: i64) -> Option<i64> {
     (seconds > 0).then(|| seconds.saturating_mul(1000))
-}
-
-/// The `/content` folder for a Decypharr category. A nested label such as `tv/hd` becomes
-/// `tv_hd`, the folder the queue gives the same SAB category, so its files still import.
-fn destination_category(category: &str) -> String {
-    infinidysk_queue::names::sanitize(category).unwrap_or_else(|| "uncategorized".to_owned())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::destination_category;
-
-    #[test]
-    fn nested_and_empty_categories_map_to_one_safe_folder() {
-        assert_eq!(destination_category("tv"), "tv");
-        assert_eq!(destination_category("tv/hd"), "tv_hd");
-        assert_eq!(destination_category(""), "uncategorized");
-        assert_eq!(destination_category(".."), "uncategorized");
-    }
 }

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use infinidysk_core::torrent::{Magnet, Manifest, Source};
-use infinidysk_core::{InfoHash, format_decimal_bytes};
+use infinidysk_core::{InfoHash, format_decimal_bytes, name};
 use infinidysk_queue::names;
 use uuid::Uuid;
 
@@ -20,6 +20,14 @@ use crate::model::{DebridAccount, DebridService, TorrentClient};
 /// Longest id of an item or file that is taken over.
 const MAX_REMOTE_ID: usize = 128;
 const MAX_TOKEN: usize = 1000;
+/// Longest folder name that is kept. A number still fits behind it in the 255 bytes that a
+/// file system allows.
+const MAX_FOLDER: usize = 248;
+/// Longest old path that is taken over.
+const MAX_PATH: usize = 4096;
+/// Longest new path or name. PostgreSQL refuses a row with a longer one, because its
+/// indexes hold at most 2,704 bytes.
+const MAX_INDEXED: usize = 2600;
 
 /// The service of an account as the report names it. An account's own name can say who its
 /// owner is, so it is never shown.
@@ -35,10 +43,6 @@ pub enum Home {
 }
 
 impl Home {
-    pub(super) fn of(debrid: &Debrid) -> Self {
-        Self::named(provider(debrid))
-    }
-
     fn named(provider: &str) -> Self {
         match provider {
             "torbox" => Self::TorBox,
@@ -98,8 +102,11 @@ pub struct DebridSurvey {
     pub imported: BTreeMap<Home, Counts>,
     /// The files that are not, by reason.
     pub skipped: BTreeMap<Skip, u64>,
-    /// Files whose records contradict each other.
+    /// Files that Decypharr serves although its records contradict each other, or share a
+    /// key that differs only in case.
     pub inconsistent: u64,
+    /// Jobs whose files are read straight from the old mount, without links.
+    pub direct: u64,
     /// Files that were deleted in the mount.
     pub deleted: u64,
     /// Jobs that several accounts hold. The one in use is taken over.
@@ -107,10 +114,12 @@ pub struct DebridSurvey {
     /// Imported jobs whose trackers all need a passkey.
     pub private: u64,
     pub bad: u64,
-    /// Imported files the mount hides behind a newer one, for their signed STRM links.
+    /// Imported files that no path of the mount shows, for their signed STRM links.
     pub stream_only: u64,
-    /// Arrs that get a login of their own.
+    /// Logins for the Arrs that used the qBittorrent interface.
     pub clients: u64,
+    /// An account has tokens besides its main one.
+    pub more_tokens: bool,
 }
 
 impl DebridSurvey {
@@ -124,12 +133,12 @@ impl DebridSurvey {
         total(&self.shown)
     }
 
-    /// Whether Decypharr has to stay for files this import cannot take over, or for a
-    /// service it does not support.
+    /// Whether Decypharr still serves something that this import leaves behind, or has an
+    /// account of a service we do not support.
     #[must_use]
     pub fn needs_source(&self) -> bool {
         self.inconsistent > 0
-            || !self.skipped.is_empty()
+            || self.skipped.keys().any(|skip| skip.is_served())
             || self.accounts.keys().any(|home| home.service().is_none())
     }
 }
@@ -171,13 +180,8 @@ impl fmt::Display for DebridSurvey {
         }
         writeln!(
             f,
-            "  debrid details: {} jobs on several accounts, {} deleted files, {} jobs marked bad, {} jobs with only passkey trackers, {} files only signed links reach, {} Arrs get a new torrent client login",
-            self.several_accounts,
-            self.deleted,
-            self.bad,
-            self.private,
-            self.stream_only,
-            self.clients
+            "  debrid details: {} jobs on several accounts, {} deleted files, {} jobs with only passkey trackers, {} files only signed links reach, {} new torrent client logins",
+            self.several_accounts, self.deleted, self.private, self.stream_only, self.clients
         )
     }
 }
@@ -196,10 +200,17 @@ fn provider(debrid: &Debrid) -> &str {
 }
 
 /// The token, if it is one: an HTTP header has to carry it.
-pub(super) fn token(debrid: &Debrid) -> Option<&str> {
+fn token(debrid: &Debrid) -> Option<&str> {
     let token = debrid.api_key.trim();
     let usable = !token.is_empty() && token.len() <= MAX_TOKEN;
     (usable && token.bytes().all(|b| b.is_ascii_graphic())).then_some(token)
+}
+
+/// Whether Decypharr used other tokens too, to spread delivery links over several users.
+pub(super) fn has_more_tokens(debrid: &Debrid) -> bool {
+    let main = debrid.api_key.trim();
+    let other = |key: &String| non_empty(key).is_some_and(|key| key != main);
+    debrid.download_api_keys.iter().any(other)
 }
 
 /// The accounts in the old settings, by the name entries use.
@@ -214,7 +225,14 @@ impl Logins {
         // Persistent: files name these ids, also those of an attempt that was interrupted.
         const NAMESPACE: Uuid = uuid::uuid!("0d1b6f3a-7f0e-4c0c-9a52-2a6b0f6f3c51");
         let mut logins = Self::default();
-        for debrid in &config.debrids {
+        for (n, debrid) in config.debrids.iter().enumerate() {
+            // Decypharr keeps the last account of a name.
+            if config.debrids[n + 1..]
+                .iter()
+                .any(|d| d.name == debrid.name)
+            {
+                continue;
+            }
             let provider = provider(debrid);
             let home = Home::named(provider);
             let account = match (home.service(), token(debrid)) {
@@ -241,10 +259,19 @@ impl Logins {
                     Ok(id)
                 }
             };
-            // Decypharr keeps the last account of a name.
             logins.by_name.insert(debrid.name.clone(), (home, account));
         }
         logins
+    }
+
+    /// The accounts by service, and how many have no usable token.
+    pub fn counts(&self) -> (BTreeMap<Home, u64>, u64) {
+        let (mut homes, mut without_token) = (BTreeMap::new(), 0);
+        for (home, account) in self.by_name.values() {
+            *homes.entry(*home).or_default() += 1;
+            without_token += u64::from(*account == Err(Skip::NoToken));
+        }
+        (homes, without_token)
     }
 
     fn get(&self, name: &str) -> (Home, Result<Uuid, Skip>) {
@@ -254,32 +281,36 @@ impl Logins {
             .unwrap_or_else(|| (Home::named(name), Err(Skip::NoAccount)))
     }
 
-    /// The Arrs that used the qBittorrent interface. That interface identified an Arr by
-    /// its category, so an entry in it proves the use, and so does a debrid choice.
+    /// A login for everything that used the qBittorrent interface. That interface knew an
+    /// Arr only by its category, so an entry in one proves the use, and so does a debrid
+    /// choice in the settings. Letter case does not count.
     pub fn clients(&self, config: &Config, categories: &BTreeSet<String>) -> Vec<TorrentClient> {
+        let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+        let only = match self.accounts.as_slice() {
+            [only] => Some(only.id),
+            _ => None,
+        };
+        let arrs = config.arrs.iter().filter_map(|arr| {
+            let name = non_empty(&arr.name)?;
+            let selected = non_empty(&arr.selected_debrid);
+            let used = selected.is_some()
+                || arr.download_uncached.is_some()
+                || categories.iter().any(|category| same(category, name));
+            let account = selected.map_or(only, |selected| self.get(selected).1.ok());
+            used.then_some((name, account))
+        });
+        // An Arr that the settings do not name was still one of these.
+        let others = categories
+            .iter()
+            .filter_map(|c| Some((non_empty(c)?, only)));
         let mut clients: Vec<TorrentClient> = Vec::new();
-        for arr in &config.arrs {
-            let Some(name) = non_empty(&arr.name) else {
-                continue;
-            };
-            let used = categories.contains(name)
-                || non_empty(&arr.selected_debrid).is_some()
-                || arr.download_uncached.is_some();
-            let known = |c: &TorrentClient| c.name.to_lowercase() == name.to_lowercase();
-            if !used || clients.iter().any(known) {
-                continue;
+        for (name, account) in arrs.chain(others) {
+            if !clients.iter().any(|c| same(&c.name, name)) {
+                clients.push(TorrentClient {
+                    name: name.to_owned(),
+                    account,
+                });
             }
-            let account = match non_empty(&arr.selected_debrid) {
-                Some(selected) => self.get(selected).1.ok(),
-                None => match self.accounts.as_slice() {
-                    [only] => Some(only.id),
-                    _ => None,
-                },
-            };
-            clients.push(TorrentClient {
-                name: name.to_owned(),
-                account,
-            });
         }
         clients
     }
@@ -293,6 +324,8 @@ pub(super) struct Shown {
     pub added: i64,
     /// The id signed links name; empty before Decypharr had them.
     pub file_id: String,
+    /// One of its records says that it is a range of an archive.
+    pub ranged: bool,
     /// The paths old links use, never none. The one the folder setting gives today is first.
     pub legacy: Vec<String>,
 }
@@ -315,6 +348,7 @@ pub(super) struct HostedJob {
     pub hash: InfoHash,
     pub account: Uuid,
     pub remote_id: String,
+    /// Valid names of its folder and its category's, before one is added to a taken name.
     pub folder: String,
     pub category: String,
     /// Unix seconds; 0 when unknown.
@@ -333,7 +367,9 @@ pub(super) struct Plan {
     pub skipped: Vec<(Shown, Skip)>,
 }
 
-/// What the import makes of `entry`, whose files `shown` old links can name.
+/// What the import makes of `entry`, whose files `shown` old links can name. `folder` is
+/// where the mount shows it today. Every name of the job is valid, so that none of them can
+/// stop the import once it writes.
 pub(super) fn plan(entry: &EntryProto, folder: String, shown: Vec<Shown>, logins: &Logins) -> Plan {
     let placed = placement(entry);
     let name = placed
@@ -370,9 +406,12 @@ pub(super) fn plan(entry: &EntryProto, folder: String, shown: Vec<Shown>, logins
         }
     };
     let top = top_folder(&entry.name, hash);
+    let folder = job_folder(folder, &shown, &entry.name, hash);
+    let category = destination_category(&entry.category);
+    let dir = format!("/content/{category}/{folder} (1000)/");
     let mut files = Vec::new();
     for file in shown {
-        match hosted(entry, placed, home, &top, &file) {
+        match hosted(placed, home, &top, &dir, &file) {
             Ok((path, size, remote_file_id)) => files.push(HostedFile {
                 shown: file,
                 size,
@@ -403,7 +442,7 @@ pub(super) fn plan(entry: &EntryProto, folder: String, shown: Vec<Shown>, logins
         account,
         remote_id: placed.id.clone(),
         folder,
-        category: entry.category.clone(),
+        category,
         created,
         finished: first_set([entry.completed_at_unix, placed.downloaded_at_unix]).max(created),
         // A link to another torrent says nothing about this one.
@@ -436,8 +475,7 @@ fn placement(entry: &EntryProto) -> Result<(&String, &ProviderEntryProto), Skip>
     }
 }
 
-/// Only hex: Decypharr makes other 32 digit keys, and some of those would also read as
-/// base32.
+/// Only hex, as Decypharr writes it. Text of 32 characters could also read as base32.
 fn info_hash(key: &str) -> Result<InfoHash, Skip> {
     let hex = key.bytes().all(|b| b.is_ascii_hexdigit());
     match key.len() {
@@ -461,23 +499,20 @@ fn is_archive(name: &str) -> bool {
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("zip"))
 }
 
-/// The path, size and remote id of a file that can be read by itself.
+/// The path, size and remote id of a file that can be read by itself and gets a valid path
+/// below `dir`.
 fn hosted(
-    entry: &EntryProto,
     placed: &ProviderEntryProto,
     home: Home,
     top: &str,
+    dir: &str,
     file: &Shown,
 ) -> Result<(Vec<String>, u64, String), Skip> {
     // Real-Debrid packs some selections. Decypharr then shows the archive as file 0, or a
     // range of it as the file.
-    let ranged = entry
-        .files
-        .get(&file.name)
-        .is_some_and(|f| f.has_byte_range);
     let remote = placed.files.get(&file.name);
     let packed = home == Home::RealDebrid && remote.is_some_and(|f| f.id == "0");
-    if ranged || packed || is_archive(&file.name) {
+    if file.ranged || packed || is_archive(&file.name) {
         return Err(Skip::InsideArchive);
     }
     let remote = remote
@@ -487,11 +522,40 @@ fn hosted(
         .ok()
         .filter(|&size| size > 0)
         .ok_or(Skip::NoSize)?;
-    Ok((
-        torrent_path(home, top, &remote.path, &file.name),
-        size,
-        remote.id.clone(),
-    ))
+    let path = torrent_path(home, top, &remote.path, &file.name);
+    let length = path.iter().map(|part| part.len() + 1).sum::<usize>();
+    // Some letters take more bytes once their case is folded.
+    let fits = length <= MAX_INDEXED
+        && dir.len() + file.name.len() <= MAX_INDEXED
+        && name::fold(&file.name).len() <= MAX_INDEXED
+        && file.legacy.iter().all(|path| path.len() <= MAX_PATH);
+    if !fits || !is_safe_component(&file.name) {
+        return Err(Skip::InvalidNames);
+    }
+    Ok((path, size, remote.id.clone()))
+}
+
+/// The name of a job's folder: where the mount shows it today, else a folder that showed it
+/// before, else its cleaned name.
+fn job_folder(today: String, shown: &[Shown], name: &str, hash: InfoHash) -> String {
+    let earlier = shown
+        .iter()
+        .flat_map(|file| &file.legacy)
+        .filter_map(|path| {
+            let (folder, _) = path.strip_prefix("__all__/")?.split_once('/')?;
+            Some(folder.to_owned())
+        });
+    std::iter::once(today)
+        .chain(earlier)
+        .find(|folder| folder.len() <= MAX_FOLDER && is_safe_component(folder))
+        .or_else(|| names::sanitize(name))
+        .unwrap_or_else(|| hash.to_string())
+}
+
+/// The `/content` folder for a Decypharr category. A nested label such as `tv/hd` becomes
+/// `tv_hd`, the folder the queue gives the same SAB category, so its files still import.
+pub(super) fn destination_category(category: &str) -> String {
+    names::sanitize(category).unwrap_or_else(|| "uncategorized".to_owned())
 }
 
 /// The name of a torrent as the first part of its paths.
@@ -565,7 +629,7 @@ mod tests {
     fn only_a_full_hex_hash_names_a_torrent() {
         assert!(info_hash(&"aB".repeat(20)).is_ok());
         assert_eq!(info_hash(&"ab".repeat(32)), Err(Skip::Version2));
-        // The key Decypharr gives one season of a pack. It would also read as base32.
+        // Would also read as base32.
         assert!("abcdef23".repeat(4).parse::<InfoHash>().is_ok());
         assert_eq!(info_hash(&"abcdef23".repeat(4)), Err(Skip::NoInfoHash));
         assert_eq!(info_hash("deb-1"), Err(Skip::NoInfoHash));
@@ -610,7 +674,7 @@ mod tests {
     }
 
     #[test]
-    fn a_client_is_made_only_for_an_arr_that_used_debrid() {
+    fn every_arr_and_category_that_used_debrid_gets_one_client() {
         let cfg = config(
             r#"{"debrids": [
                 {"name": "torbox", "api_key": "placeholder-one"},
@@ -622,7 +686,8 @@ mod tests {
             ]}"#,
         );
         let logins = Logins::of(&cfg);
-        let clients = logins.clients(&cfg, &BTreeSet::from(["tv".to_owned()]));
+        let categories = ["Tv", "MOVIES", "anime", " "].map(str::to_owned);
+        let clients = logins.clients(&cfg, &BTreeSet::from(categories));
         let found: Vec<_> = clients
             .iter()
             .map(|c| (c.name.as_str(), c.account))
@@ -632,9 +697,26 @@ mod tests {
             [
                 ("tv", None),
                 ("movies", Some(logins.accounts[1].id)),
-                ("music", None)
+                ("music", None),
+                // No Arr in the settings has this category.
+                ("anime", None),
             ]
         );
+    }
+
+    #[test]
+    fn the_last_account_of_a_name_is_the_one_in_use() {
+        let json = r#"{"debrids": [
+            {"name": "torbox", "api_key": "placeholder-old"},
+            {"name": "torbox", "api_key": "placeholder-new"},
+            {"name": "x", "provider": "alldebrid", "api_key": "placeholder-x"},
+            {"name": "x", "provider": "realdebrid", "api_key": "placeholder-y"}
+        ]}"#;
+        let logins = Logins::of(&config(json));
+        let tokens: Vec<_> = logins.accounts.iter().map(|a| a.token.as_str()).collect();
+        assert_eq!(tokens, ["placeholder-new", "placeholder-y"]);
+        let homes = BTreeMap::from([(Home::TorBox, 1), (Home::RealDebrid, 1)]);
+        assert_eq!(logins.counts(), (homes, 0));
     }
 
     #[test]
@@ -669,6 +751,7 @@ mod tests {
                 size: 5,
                 added: 0,
                 file_id: String::new(),
+                ranged: false,
                 legacy: Vec::new(),
             };
             let plan = plan(entry, "1".to_owned(), vec![shown], &logins);
@@ -684,5 +767,13 @@ mod tests {
         assert_eq!(made(&entry).as_deref(), Ok("8"));
         entry.providers.get_mut("tb2").unwrap().id = "8/../9".to_owned();
         assert_eq!(made(&entry), Err(Skip::NoRemoteItem));
+    }
+
+    #[test]
+    fn nested_and_empty_categories_map_to_one_safe_folder() {
+        assert_eq!(destination_category("tv"), "tv");
+        assert_eq!(destination_category("tv/hd"), "tv_hd");
+        assert_eq!(destination_category(""), "uncategorized");
+        assert_eq!(destination_category(".."), "uncategorized");
     }
 }

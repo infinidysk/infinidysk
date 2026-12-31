@@ -3,6 +3,8 @@
 //! Credential-bearing structs intentionally omit `Debug` so provider passwords, Arr API
 //! keys, debrid keys, and STRM secrets are never logged.
 
+use std::path::Path;
+
 use infinidysk_nntp::catalog;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -132,6 +134,16 @@ pub struct Config {
     /// Deprecated top-level rclone block kept for older configs.
     pub rclone: Rclone,
     pub strm: Strm,
+    /// Filtered views, each a folder at the top of the mount.
+    pub virtual_folders: Vec<VirtualFolder>,
+    /// Their form in older settings, by name.
+    pub custom_folders: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct VirtualFolder {
+    pub name: String,
 }
 
 /// No `Debug`: holds the account's token.
@@ -143,7 +155,11 @@ pub struct Debrid {
     /// What entries call the account.
     pub name: String,
     pub(super) api_key: String,
+    /// More tokens, only for delivery links. Decypharr adds `api_key` itself.
+    pub(super) download_api_keys: Vec<String>,
     pub proxy: String,
+    /// Deprecated `<mount>/<name>/__all__`, the mount path of older settings.
+    pub folder: String,
     /// Deprecated per-debrid folder naming fallback.
     pub folder_naming: String,
 }
@@ -276,14 +292,40 @@ impl Config {
         serde_json::from_str(json).map_err(|_| super::Error::Config)
     }
 
-    /// The mount path Decypharr served (`mount.mount_path`, falling back to
-    /// `mount.rclone.mount_path`, then deprecated top-level `rclone.mount_path`).
+    /// The mount path Decypharr served: `mount.mount_path`, else as in older settings the
+    /// folder above the first account's `folder`, else `mount.rclone.mount_path` and the
+    /// deprecated top-level `rclone.mount_path`.
     #[must_use]
     pub fn mount_dir(&self) -> &str {
+        let above = || {
+            let folder = Path::new(non_empty(&self.debrids.first()?.folder)?);
+            folder.parent().filter(|dir| dir.is_absolute())?.to_str()
+        };
         non_empty(&self.mount.path)
+            .or_else(above)
             .or_else(|| non_empty(&self.mount.rclone.mount_path))
             .or_else(|| non_empty(&self.rclone.mount_path))
             .unwrap_or("")
+    }
+
+    /// The folders at the top of Decypharr's mount that showed entries again, by the same
+    /// names as `__all__`. `nzbs` is not among them: it is a folder of our own.
+    #[must_use]
+    pub fn mount_groups(&self) -> Vec<String> {
+        let accounts = self.debrids.iter().map(|d| d.name.as_str());
+        let views = self.virtual_folders.iter().map(|f| f.name.trim());
+        let old_views = self.custom_folders.keys().map(|name| name.trim());
+        let mut groups: Vec<String> = ["torrents", "__bad__"]
+            .into_iter()
+            .chain(accounts)
+            .chain(views)
+            .chain(old_views)
+            .filter(|name| super::is_safe_component(name) && !matches!(*name, "__all__" | "nzbs"))
+            .map(str::to_owned)
+            .collect();
+        groups.sort();
+        groups.dedup();
+        groups
     }
 
     /// Effective `folder_naming`, honoring Decypharr's fallback to `debrids[0].folder_naming`.
@@ -535,6 +577,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.mount_dir(), "/mnt/old");
+        assert_eq!(cfg.mount_groups(), ["__bad__", "d1", "torrents"]);
         assert_eq!(cfg.folder_naming(), FolderNaming::FilenameNoExt);
         assert_eq!(cfg.custom_url_base(), Some("decypharr"));
         assert!(cfg.has_debrids());
@@ -550,6 +593,29 @@ mod tests {
                 unknown_profile: 2,
                 incomplete: 3,
             }
+        );
+    }
+
+    #[test]
+    fn older_settings_name_the_mount_and_its_views_elsewhere() {
+        let cfg = |mount: &str, folder: &str| {
+            Config::parse(&format!(
+                r#"{{"mount": {{"mount_path": "{mount}"}}, "rclone": {{"mount_path": "/mnt/unused"}},
+                    "debrids": [{{"name": "torbox", "folder": "{folder}"}}],
+                    "virtual_folders": [{{"name": " new "}}, {{"name": "a/b"}}, {{"name": "nzbs"}}],
+                    "custom_folders": {{"old": {{"filters": {{"include": "x"}}}}}}}}"#
+            ))
+            .unwrap()
+        };
+        let old = "/mnt/remote/torbox/__all__/";
+        assert_eq!(cfg("", old).mount_dir(), "/mnt/remote/torbox");
+        assert_eq!(cfg("/mnt/new", old).mount_dir(), "/mnt/new");
+        for unusable in ["", "/", "relative/__all__"] {
+            assert_eq!(cfg("", unusable).mount_dir(), "/mnt/unused", "{unusable}");
+        }
+        assert_eq!(
+            cfg("", old).mount_groups(),
+            ["__bad__", "new", "old", "torbox", "torrents"]
         );
     }
 

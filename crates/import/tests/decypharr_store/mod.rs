@@ -20,22 +20,26 @@ pub const MOUNT: &str = "/mnt/decypharr";
 pub const SECRET: &str = "placeholder-strm-secret";
 
 #[derive(Clone, PartialEq, Message)]
-struct File {
+pub struct File {
     #[prost(string, tag = "1")]
-    name: String,
+    pub name: String,
     #[prost(int64, tag = "3")]
-    added_on: i64,
+    pub added_on: i64,
     #[prost(int64, tag = "4")]
-    size: i64,
+    pub size: i64,
+    #[prost(bool, tag = "7")]
+    pub has_byte_range: bool,
+    #[prost(bool, tag = "8")]
+    pub deleted: bool,
     #[prost(string, tag = "9")]
-    info_hash: String,
+    pub info_hash: String,
     /// Not there before 2.6.
     #[prost(string, tag = "10")]
-    id: String,
+    pub id: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
-struct ProviderFile {
+pub struct ProviderFile {
     #[prost(string, tag = "1")]
     id: String,
     #[prost(string, tag = "2")]
@@ -45,49 +49,49 @@ struct ProviderFile {
 }
 
 #[derive(Clone, PartialEq, Message)]
-struct ProviderEntry {
+pub struct ProviderEntry {
     #[prost(string, tag = "1")]
-    provider: String,
+    pub provider: String,
     #[prost(string, tag = "2")]
-    id: String,
+    pub id: String,
     #[prost(int64, tag = "3")]
-    added_at: i64,
+    pub added_at: i64,
     #[prost(string, tag = "6")]
-    status: String,
+    pub status: String,
     #[prost(double, tag = "7")]
-    progress: f64,
+    pub progress: f64,
     #[prost(map = "string, message", tag = "8")]
-    files: HashMap<String, ProviderFile>,
+    pub files: HashMap<String, ProviderFile>,
 }
 
 #[derive(Clone, PartialEq, Message)]
-struct Entry {
+pub struct Entry {
     #[prost(string, tag = "1")]
-    protocol: String,
+    pub protocol: String,
     #[prost(string, tag = "2")]
-    info_hash: String,
+    pub info_hash: String,
     #[prost(string, tag = "3")]
-    name: String,
+    pub name: String,
     #[prost(string, tag = "4")]
-    original_filename: String,
+    pub original_filename: String,
     #[prost(string, tag = "7")]
-    magnet: String,
+    pub magnet: String,
     #[prost(string, tag = "10")]
-    active_provider: String,
+    pub active_provider: String,
     #[prost(map = "string, message", tag = "11")]
-    providers: HashMap<String, ProviderEntry>,
+    pub providers: HashMap<String, ProviderEntry>,
     #[prost(map = "string, message", tag = "12")]
-    files: HashMap<String, File>,
+    pub files: HashMap<String, File>,
     #[prost(string, tag = "14")]
-    status: String,
+    pub status: String,
     #[prost(bool, tag = "18")]
-    is_complete: bool,
+    pub is_complete: bool,
     #[prost(string, tag = "20")]
-    category: String,
+    pub category: String,
     #[prost(int64, tag = "25")]
-    added_on: i64,
+    pub added_on: i64,
     #[prost(string, tag = "32")]
-    action: String,
+    pub action: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -166,6 +170,7 @@ impl Store {
                     Version::V25 => String::new(),
                     Version::V272 => stable,
                 },
+                ..File::default()
             };
             files.insert(name, file);
         }
@@ -199,6 +204,24 @@ impl Store {
         torrent.name.clone_into(&mut item.name);
         item.files.extend(files);
         names
+    }
+
+    /// Shows the files of entry `hash` in `folder` too, as an earlier folder setting did.
+    pub fn show(&mut self, folder: &str, hash: &str) {
+        let files = self.entries[hash].files.clone();
+        let item = self.items.entry(folder.to_owned()).or_default();
+        folder.clone_into(&mut item.name);
+        item.files.extend(files);
+    }
+
+    pub fn entry(&mut self, hash: &str) -> &mut Entry {
+        self.entries.get_mut(hash).unwrap()
+    }
+
+    /// The row that the mount reads for a file.
+    pub fn row(&mut self, folder: &str, name: &str) -> &mut File {
+        let item = self.items.get_mut(folder).unwrap();
+        item.files.get_mut(name).unwrap()
     }
 
     /// The path and query of the signed link to a file.
