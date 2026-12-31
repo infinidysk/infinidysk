@@ -83,14 +83,14 @@ impl Rig {
                 dir,
                 postgres,
             };
-            rig.know(&rig.arr, true);
+            rig.know(&rig.arr, true, true);
             rigs.push(rig);
         }
         rigs
     }
 
-    /// What discovery finds in `arr`: a SAB client and, with `torrents`, a torrent client.
-    fn know(&self, arr: &FakeArr, torrents: bool) {
+    /// Which verified clients discovery finds in `arr`.
+    fn know(&self, arr: &FakeArr, usenet: bool, torrents: bool) {
         let client = |name: &str| (name.to_owned(), vec![("tv".to_owned(), &[Kind::Video][..])]);
         let (name, categories) = client("usenet");
         let sab = DiscoveredClient {
@@ -108,7 +108,7 @@ impl Rig {
             login: Some(LOGIN),
         };
         let mut known = tests::known(&arr.arr, "key", &[]);
-        known.clients = vec![sab];
+        known.clients = usenet.then_some(sab).into_iter().collect();
         known.torrents = torrents.then_some(login).into_iter().collect();
         self.discovery.lock().insert(arr.arr.id, known);
     }
@@ -161,15 +161,19 @@ impl Rig {
         }
     }
 
-    /// A torrent job of `arr` in state `Submitted`. `hash` is the torrent.
-    async fn torrent(&self, arr: &FakeArr, name: &str, hash: u8) -> JobId {
+    /// A torrent job that `arr` sent, or one that came with a library. `hash` is the torrent.
+    async fn torrent(&self, arr: Option<&FakeArr>, name: &str, hash: u8) -> JobId {
         let id = JobId::new();
         let new = NewTorrentJob {
             id,
             created_at: now_ms(),
-            origin: TorrentOrigin::Client,
-            client: Some(LOGIN),
-            arr_instance: Some(arr.arr.id),
+            origin: if arr.is_some() {
+                TorrentOrigin::Client
+            } else {
+                TorrentOrigin::Library
+            },
+            client: arr.map(|_| LOGIN),
+            arr_instance: arr.map(|arr| arr.arr.id),
             info_hash: infinidysk_core::InfoHash([hash; 20]),
             account: Uuid::from_u128(7),
             downloads: true,
@@ -190,7 +194,7 @@ impl Rig {
 
     /// A finished torrent with files `1.mkv` to `<files>.mkv`, taken off the list of its
     /// client, as after the Arr's own clean-up.
-    async fn hosted_for(&self, arr: &FakeArr, name: &str, hash: u8, files: usize) -> Job {
+    async fn hosted_for(&self, arr: Option<&FakeArr>, name: &str, hash: u8, files: usize) -> Job {
         let id = self.torrent(arr, name, hash).await;
         let (db, now) = (&self.db, now_ms());
         let step = TorrentStep {
@@ -231,7 +235,9 @@ impl Rig {
         assert!(db.publish_torrent(&stamp, &output, now).await.unwrap());
         let stamp = db.torrent_job(id).await.unwrap().unwrap().stamp();
         assert!(db.finish_torrent(&stamp, now).await.unwrap());
-        db.detach_torrents(LOGIN, &[id], now).await.unwrap();
+        if arr.is_some() {
+            db.detach_torrents(LOGIN, &[id], now).await.unwrap();
+        }
         Job {
             download: infinidysk_core::InfoHash([hash; 20])
                 .to_string()
@@ -243,7 +249,7 @@ impl Rig {
     }
 
     async fn hosted(&self, name: &str, hash: u8, files: usize) -> Job {
-        self.hosted_for(&self.arr, name, hash, files).await
+        self.hosted_for(Some(&self.arr), name, hash, files).await
     }
 
     async fn of(&self, usenet: bool, name: &str, hash: u8, files: usize) -> Job {
@@ -273,13 +279,12 @@ impl Rig {
         media: &[i64],
         old: &[i64],
     ) {
-        for event in self.import_events(arr, job, n, file, media, old) {
+        for event in Self::import_events(arr, job, n, file, media, old) {
             self.deliver(arr, &event).await;
         }
     }
 
     fn import_events(
-        &self,
         arr: &FakeArr,
         job: &Job,
         n: usize,
@@ -380,6 +385,7 @@ impl Rig {
             arr_path: "/tv".into(),
         }];
         store.save(settings).await.unwrap();
+        drop(store);
         root
     }
 }
@@ -435,7 +441,7 @@ async fn an_upgrade_keeps_the_old_file_until_the_new_one_is_proved() {
                     assert_eq!(rig.handoff(&old, 1).await, HandoffState::Imported);
                 }
 
-                let events = rig.import_events(arr, &new, 1, base + 2, &media, &[base + 1]);
+                let events = Rig::import_events(arr, &new, 1, base + 2, &media, &[base + 1]);
                 assert_eq!(events.len(), 2);
                 rig.deliver(arr, &events[0]).await;
                 assert_eq!(rig.owners(arr, &old).await, [None]);
@@ -493,10 +499,10 @@ async fn an_upgrade_keeps_the_old_file_until_the_new_one_is_proved() {
 async fn an_arr_without_torrents_replaces_at_once_and_asks_nothing() {
     for rig in Rig::all(Profile::Sonarr).await {
         let arr = &rig.arr;
-        rig.know(arr, false);
+        rig.know(arr, true, false);
         let (old, new) = (rig.usenet("old", 1).await, rig.usenet("new", 1).await);
         rig.import(arr, &old, 1, 1, &[1], &[]).await;
-        let events = rig.import_events(arr, &new, 1, 2, &[1], &[1]);
+        let events = Rig::import_events(arr, &new, 1, 2, &[1], &[1]);
         rig.deliver(arr, &events[0]).await;
         assert!(!rig.exists(&old, 1).await);
         rig.deliver(arr, &events[1]).await;
@@ -545,7 +551,7 @@ async fn a_file_for_several_episodes_waits_for_all_of_them() {
         let pack = rig.hosted("pack", 2, 1).await;
         rig.import(arr, &pack, 1, 4, &[3, 4], &[]).await;
         let next = rig.usenet("next", 1).await;
-        let events = rig.import_events(arr, &next, 1, 5, &[3], &[4]);
+        let events = Rig::import_events(arr, &next, 1, 5, &[3], &[4]);
         rig.deliver(arr, &events[1]).await;
         assert_eq!(
             rig.holds().await,
@@ -608,7 +614,7 @@ async fn two_arrs_share_a_file_and_let_go_apart() {
             &rig.arr,
             FakeArr::start("more series", Profile::Sonarr).await,
         );
-        rig.know(&two, true);
+        rig.know(&two, true, true);
         let (old, new) = (rig.usenet("old", 1).await, rig.hosted("new", 1, 1).await);
         rig.import(one, &old, 1, 1, &[1], &[]).await;
         rig.import(&two, &old, 1, 1, &[1], &[]).await;
@@ -621,7 +627,7 @@ async fn two_arrs_share_a_file_and_let_go_apart() {
         assert_eq!(rig.holds().await.len(), 1, "that of the second Arr");
         assert!(rig.exists(&old, 1).await);
 
-        let own = rig.hosted_for(&two, "own", 2, 1).await;
+        let own = rig.hosted_for(Some(&two), "own", 2, 1).await;
         rig.import(&two, &own, 1, 3, &[1], &[]).await;
         assert_eq!(rig.holds().await, []);
         assert!(!rig.exists(&old, 1).await);
@@ -668,7 +674,7 @@ async fn the_daily_look_finds_missed_imports_upgrades_and_removals() {
         let mut jobs = Vec::new();
         for n in 1_u8..=4 {
             let job = rig.of(n % 2 == 0, &format!("job {n}"), n, 1).await;
-            rig.import_events(arr, &job, 1, n.into(), &[n.into()], &[]);
+            Rig::import_events(arr, &job, 1, n.into(), &[n.into()], &[]);
             jobs.push(job);
         }
         assert!(rig.reconcile(arr).await);
@@ -681,7 +687,7 @@ async fn the_daily_look_finds_missed_imports_upgrades_and_removals() {
         for (job, base) in [(&library, 100), (&hosted, 200)] {
             for n in 1..=40 {
                 let id = base + i64::try_from(n).unwrap();
-                rig.import_events(arr, job, n, id, &[id], &[]);
+                Rig::import_events(arr, job, n, id, &[id], &[]);
             }
         }
         assert!(rig.reconcile(arr).await);
@@ -689,7 +695,7 @@ async fn the_daily_look_finds_missed_imports_upgrades_and_removals() {
         // Job 1 was upgraded, job 2 removed by hand, and job 4 went while its replacement is
         // still on its way.
         let upgrade = rig.usenet("upgrade", 1).await;
-        rig.import_events(arr, &upgrade, 1, 11, &[1], &[1]);
+        Rig::import_events(arr, &upgrade, 1, 11, &[1], &[1]);
         arr.remove(2);
         arr.remove(4);
         arr.lib().queue = vec![json!({
@@ -725,6 +731,47 @@ async fn the_daily_look_finds_missed_imports_upgrades_and_removals() {
     }
 }
 
+/// An install that has no Usenet at all, and a library that came from another program, whose
+/// downloads the Arr knows by ids and paths that mean nothing here.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_arr_with_torrents_alone_gets_its_first_owners() {
+    use std::os::unix::fs::symlink;
+    for rig in Rig::all(Profile::Sonarr).await {
+        let arr = &rig.arr;
+        let missed = rig.hosted("missed", 1, 1).await;
+        Rig::import_events(arr, &missed, 1, 1, &[1], &[]);
+        let library = rig.map_library().await;
+        let link = |job: &Job, file: i64| {
+            let to = format!("/mnt/{}", job.files[0].ids_path());
+            symlink(to, library.join(format!("{file}.mkv"))).unwrap();
+        };
+        let carried = rig.hosted_for(None, "carried over", 2, 1).await;
+        arr.import(
+            &carried.download,
+            "/old/mount/x/1.mkv",
+            2,
+            "/tv/2.mkv",
+            &[2],
+        );
+        link(&missed, 1);
+        link(&carried, 2);
+        // Without a client that is ours it could be anybody's.
+        rig.know(arr, false, false);
+        assert!(rig.reconcile(arr).await);
+        assert_eq!(rig.db.owners(arr.arr.id).await.unwrap(), []);
+        assert_eq!(arr.lib().calls, 0);
+
+        rig.know(arr, false, true);
+        assert!(rig.reconcile(arr).await);
+        assert_eq!(rig.owners(arr, &missed).await, [Some(1)]);
+        assert_eq!(rig.owners(arr, &carried).await, [Some(2)]);
+        let jobs = rig.db.owner_jobs(carried.files[0]).await.unwrap();
+        assert_eq!(jobs, [(arr.arr.id, carried.id)]);
+        assert_eq!(rig.handoff(&carried, 1).await, HandoffState::Imported);
+        rig.close().await;
+    }
+}
+
 /// Only a library entry that leads to the file proves the import, where it can be seen.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_library_entry_must_lead_to_the_hosted_file() {
@@ -743,7 +790,7 @@ async fn the_library_entry_must_lead_to_the_hosted_file() {
         rig.import(arr, &old, 1, 1, &[1], &[]).await;
         // It leads to another file of the pack, or nothing is there yet.
         link(&new, 2, 2);
-        let events = rig.import_events(arr, &new, 1, 2, &[1], &[1]);
+        let events = Rig::import_events(arr, &new, 1, 2, &[1], &[1]);
         for event in &events {
             rig.deliver(arr, event).await;
         }
@@ -844,7 +891,7 @@ async fn a_stuck_torrent_is_reported_and_never_touched() {
     for rig in Rig::all(Profile::Sonarr).await {
         let (arr, names) = (&rig.arr, ["torrents".to_owned()]);
         let job = rig.hosted("pack", 1, 1).await;
-        let again = rig.torrent(arr, "pack", 2).await;
+        let again = rig.torrent(Some(arr), "pack", 2).await;
         let hash = |n: u8| {
             infinidysk_core::InfoHash([n; 20])
                 .to_string()

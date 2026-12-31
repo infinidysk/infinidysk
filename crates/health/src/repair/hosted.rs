@@ -93,6 +93,17 @@ impl Health {
         Ok(holds.iter().any(|hold| hold.reason != HELD))
     }
 
+    /// Whether a delete that went to an Arr which holds `item` still waits for its search.
+    pub(super) async fn has_fallback(&self, item: &Item) -> Result<bool, Error> {
+        for hold in self.db.replacement_holds(Some(item.id)).await? {
+            let pending = self.db.pending_fallback(item.id, hold.instance).await?;
+            if pending.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The torrent job `arr` means by `download`: the one in its queue, else the only one it
     /// can have imported from.
     async fn torrent_of(&self, arr: &Arr, download: &str) -> Result<Option<TorrentJob>, Error> {

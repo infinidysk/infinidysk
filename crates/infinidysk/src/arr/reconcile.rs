@@ -9,7 +9,8 @@ use infinidysk_arr::inventory::{self, LibraryFile};
 use infinidysk_arr::webhook::File;
 use infinidysk_arr::{Arr, Import};
 use infinidysk_core::{ItemId, ItemKind, JobId};
-use infinidysk_db::{ArrOwner, Db, OwnedFile, now_ms};
+use infinidysk_db::torrents::TorrentOrigin;
+use infinidysk_db::{ArrOwner, Db, Item, OwnedFile, now_ms};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -722,14 +723,18 @@ impl Discovery {
             if item.kind == ItemKind::Directory || !item.path.starts_with("/content/") {
                 continue;
             }
-            // Files with a download record are adopted through import history.
+            // Files with a download record are adopted through import history. A torrent
+            // carried over with a library has a record, but the Arr knew it by another
+            // client, so only its link can tell.
+            let carried = carried_over(db, &item).await.map_err(|e| e.to_string())?;
             let job_dir: String = item.path.split_inclusive('/').take(4).collect();
             let job_dir = job_dir.trim_end_matches('/');
-            if db
-                .job_at(job_dir)
-                .await
-                .map_err(|e| e.to_string())?
-                .is_some()
+            if (carried.is_none()
+                && db
+                    .job_at(job_dir)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .is_some())
                 || !db
                     .owner_jobs(id)
                     .await
@@ -740,7 +745,7 @@ impl Discovery {
             }
             let file = &files[i];
             if db
-                .adopt_owner(arr.id, id, file.id, &file.path, None)
+                .adopt_owner(arr.id, id, file.id, &file.path, carried)
                 .await
                 .map_err(|e| e.to_string())?
             {
@@ -852,6 +857,20 @@ impl Discovery {
         };
         result.map_err(|e| e.to_string())
     }
+}
+
+/// The torrent job of `item`, when it came with an existing library.
+async fn carried_over(db: &Db, item: &Item) -> Result<Option<JobId>, infinidysk_db::Error> {
+    if item.kind != ItemKind::TorrentFile {
+        return Ok(None);
+    }
+    let Some(file) = db.torrent_file(item.id).await? else {
+        return Ok(None);
+    };
+    let job = db.torrent_job(file.job).await?;
+    Ok(job
+        .filter(|job| job.origin == TorrentOrigin::Library)
+        .map(|job| job.id))
 }
 
 /// Where `dropped`, a file under the Arr's completed-downloads folder wherever it

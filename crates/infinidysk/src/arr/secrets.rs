@@ -51,6 +51,7 @@ impl HookSecrets {
         next.insert(arr, new.clone());
         store(db, &next).await?;
         *secrets = next;
+        drop(read);
         Ok(new.secret)
     }
 
@@ -71,6 +72,7 @@ impl HookSecrets {
         }
         store(db, &next).await?;
         *secrets = next;
+        drop(read);
         Ok(())
     }
 }

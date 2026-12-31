@@ -5568,6 +5568,8 @@ async fn new_damage_waits_for_the_repair_cooldown_or_a_free_slot() {
 /// asked beside.
 #[derive(Clone)]
 struct TorrentArr {
+    /// Answers 503 while set.
+    down: Arc<AtomicBool>,
     db: Db,
     item: ItemId,
     log: Log,
@@ -5577,7 +5579,11 @@ struct TorrentArr {
     held: Arc<Mutex<Vec<bool>>>,
 }
 
-async fn torrent_arr(State(arr): State<TorrentArr>, req: Request) -> Json<Value> {
+async fn torrent_arr(State(arr): State<TorrentArr>, req: Request) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    if arr.down.load(Ordering::Relaxed) {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     if req.method() != "GET" {
         let held = arr.db.is_held(arr.item).await.unwrap();
         arr.held.lock().unwrap().push(held);
@@ -5589,9 +5595,10 @@ async fn torrent_arr(State(arr): State<TorrentArr>, req: Request) -> Json<Value>
                 .iter()
                 .map(|id| json!({ "downloadId": id }))
                 .collect::<Vec<_>>()
-        ));
+        ))
+        .into_response();
     }
-    sonarr(State(arr.log), req).await
+    sonarr(State(arr.log), req).await.into_response()
 }
 
 struct TorrentRepair {
@@ -5614,6 +5621,7 @@ impl TorrentRepair {
             .await
             .unwrap();
         let arr = TorrentArr {
+            down: Arc::default(),
             db: db.clone(),
             item: item.id,
             log: Arc::default(),
@@ -5809,6 +5817,27 @@ async fn a_replaced_file_goes_only_when_nothing_holds_it() {
     // The delete made the Arr show file 8.
     assert_eq!(rig.repair().await.state, HealthState::Hidden);
     assert_eq!(rig.look(false).await.state, HealthState::Hidden);
+    // An Arr that does not answer keeps it out of sight no longer than the day either.
+    let (_, hidden) = rig.db.health(rig.item.id).await.unwrap().unwrap();
+    rig.arr.down.store(true, Ordering::Relaxed);
+    assert_eq!(rig.look(false).await.state, HealthState::Hidden);
+    assert_eq!(rig.look(true).await.state, HealthState::ActionNeeded);
+    rig.arr.down.store(false, Ordering::Relaxed);
+    let hidden = infinidysk_db::HealthStatus {
+        repair_request: rig
+            .db
+            .health(rig.item.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .repair_request,
+        ..hidden
+    };
+    rig.db
+        .set_health(rig.item.id, &hidden, Recheck::None)
+        .await
+        .unwrap();
     assert_eq!(rig.look(true).await.state, HealthState::ActionNeeded);
     let hold = rig.db.replacement_holds(None).await.unwrap().remove(0);
     assert!(rig.db.release_hold(hold.id).await.unwrap());

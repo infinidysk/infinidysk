@@ -982,6 +982,19 @@ impl Health {
                     return Ok(());
                 }
             }
+            // Its replacement may have arrived, but the Arr cannot tell. A held file is safe
+            // to show again after its day, unless a delete that was sent still needs its
+            // search.
+            (
+                _,
+                Lookup::Failed {
+                    transient: true,
+                    message,
+                },
+            ) if held && late && !self.has_fallback(item).await? => {
+                let reason = format!("the Arr could not be asked for its replacement: {message}");
+                return self.give_up(item, status, &reason).await;
+            }
             // An Arr that could not be asked is asked again in an hour, whichever call
             // failed. So is a fallback that started: the wait running out does not end
             // the repair under it, as its delete may have gone through, and giving up

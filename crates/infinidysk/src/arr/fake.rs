@@ -92,6 +92,7 @@ impl FakeArr {
             "id": id, "name": implementation, "implementation": implementation, "enable": true,
             "fields": fields,
         }));
+        drop(lib);
         id
     }
 
@@ -131,6 +132,7 @@ impl FakeArr {
         }
         let fields = client["fields"].as_array_mut().unwrap();
         fields.iter_mut().find(|f| f["name"] == name).unwrap()["value"] = value;
+        drop(lib);
     }
 
     pub(crate) fn password(&self, id: i64, password: &str) {
@@ -246,8 +248,7 @@ async fn answer(State(fake): State<FakeArr>, method: Method, uri: Uri, body: Byt
     let query: Vec<(String, String)> = uri
         .query()
         .map(|q| reqwest::Url::parse(&format!("http://x/?{q}")).unwrap())
-        .map(|u| u.query_pairs().into_owned().collect())
-        .unwrap_or_default();
+        .map_or_else(Vec::new, |u| u.query_pairs().into_owned().collect());
     match respond(&fake, &method, path, &query, body) {
         Some(value) => Json(value).into_response(),
         None if fake.lib().down => StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -351,16 +352,17 @@ fn respond(
             json!({ "id": id, "seriesId": 1, "seasonNumber": 1,
                 "episodeFileId": holder(&lib, id).unwrap_or(0) })
         }
-        ("GET", "episodefile" | "moviefile") => match number {
-            Some(id) => file(id, lib.files.get(&id)?),
-            None => {
+        ("GET", "episodefile" | "moviefile") => {
+            if let Some(id) = number {
+                file(id, lib.files.get(&id)?)
+            } else {
                 let wanted = numbers("movieId");
                 let found = lib.files.iter().filter(|(_, f)| {
                     wanted.is_empty() || f.media.iter().any(|id| wanted.contains(id))
                 });
                 json!(found.map(|(id, f)| file(*id, f)).collect::<Vec<_>>())
             }
-        },
+        }
         ("DELETE", "episodefile" | "moviefile") => {
             lib.files.remove(&number?)?;
             json!({})
@@ -371,7 +373,7 @@ fn respond(
                 move |r: &Value| {
                     want.as_ref().is_none_or(|want| match &r[key] {
                         Value::String(have) => have.eq_ignore_ascii_case(want),
-                        have => have.to_string() == *want,
+                        have => want.parse().is_ok_and(|want: Value| *have == want),
                     })
                 }
             };

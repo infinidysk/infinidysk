@@ -448,6 +448,9 @@ async fn a_refusal_lets_the_app_take_another_release_and_keeps_the_reason() {
         let answer = rig.post(&sid, "torrents/add", &[(field, value)]).await;
         assert_eq!((answer.status, &*answer.body), (StatusCode::OK, REFUSED));
     }
+    let long = ("category", &*"x".repeat(MAX_CATEGORY + 1));
+    let answer = rig.add_file(&sid, pack(21).torrent(), &[long]).await;
+    assert_eq!(answer.body, REFUSED);
     let answer = rig.add_file(&sid, b"not a torrent", &[tv]).await;
     assert_eq!(answer.body, REFUSED);
     let answer = rig.add_file(&sid, &vec![b'x'; MAX_ADD + 1], &[tv]).await;

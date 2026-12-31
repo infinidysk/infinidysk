@@ -216,8 +216,7 @@ fn query(parts: &Parts, name: &str) -> Option<String> {
 
 fn query_pairs(parts: &Parts) -> Vec<(String, String)> {
     axum::extract::Query::<Vec<(String, String)>>::try_from_uri(&parts.uri)
-        .map(|query| query.0)
-        .unwrap_or_default()
+        .map_or_else(|_| Vec::new(), |query| query.0)
 }
 
 /// The hashes of a `hash|hash` list; `None` when one is no hash, as in `all`.
@@ -301,14 +300,10 @@ impl Qbit {
         };
         let username = form.text("username").unwrap_or_default();
         let password = form.text("password").unwrap_or_default();
-        let (caller, clients) = {
-            let store = self.config.read().await;
-            let settings = store.settings();
-            (
-                auth::caller(settings, &headers, &extensions),
-                settings.torrents.clients.clone(),
-            )
-        };
+        let store = self.config.read().await;
+        let caller = auth::caller(store.settings(), &headers, &extensions);
+        let clients = store.settings().torrents.clients.clone();
+        drop(store);
         let sid = self
             .sessions()
             .log_in(caller, &clients, &username, &password, Instant::now());
@@ -643,6 +638,7 @@ impl Qbit {
             {
                 tracing::warn!(%job, reason = "the app stopped waiting for the answer",
                     "torrent cancelled");
+                let _writing = self.db().write_permit().await;
                 if let Err(error) = self.torrents.detach(client.id, &[job]).await {
                     tracing::warn!(%job, reason = %error, "could not cancel a torrent");
                 }
@@ -655,6 +651,11 @@ impl Qbit {
 
     async fn take(&self, client: &TorrentClient, form: Form) -> Result<Submitted, Refusal> {
         let category = form.text("category").unwrap_or_default();
+        if category.len() > MAX_CATEGORY || category.contains(char::is_control) {
+            return Err(Refusal::Asked(
+                "its category cannot be used as a name".to_owned(),
+            ));
+        }
         let given = given(&form)?;
         let root = self.config.read().await.settings().completed_dir();
         let own = format!("{root}/{}", folder(&category));

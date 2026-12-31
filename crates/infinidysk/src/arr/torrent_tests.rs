@@ -185,9 +185,9 @@ async fn a_login_that_two_arrs_share_takes_no_torrents() {
 
 /// The password of the webhook `arr` holds.
 fn hook_password(arr: &FakeArr) -> String {
-    let lib = arr.lib();
-    assert_eq!(lib.hooks.len(), 1, "one webhook for both kinds of client");
-    let fields = lib.hooks[0]["fields"].as_array().unwrap();
+    let hooks = arr.lib().hooks.clone();
+    assert_eq!(hooks.len(), 1, "one webhook for both kinds of client");
+    let fields = hooks[0]["fields"].as_array().unwrap();
     let field = |name: &str| fields.iter().find(|f| f["name"] == name).unwrap()["value"].clone();
     assert!(field("url").as_str().unwrap().ends_with("/webhook"));
     field("password").as_str().unwrap().to_owned()
@@ -200,8 +200,10 @@ async fn an_arr_with_a_torrent_client_gets_its_own_webhook_secret() {
     let rig = Rig::new().await;
     let base = rig.listen().await;
     let root = base.trim_end_matches(crate::qbit::BASE).to_owned();
-    let key = rig.config.read().await.settings().sab.api_key.0.clone();
-    assert!(!key.is_empty());
+    let key = "placeholder-sab".to_owned();
+    let mut settings = rig.config.read().await.settings().clone();
+    settings.sab.api_key.0.clone_from(&key);
+    rig.config.write().await.save(settings).await.unwrap();
     let (mixed, usenet) = (
         FakeArr::start("mixed", Profile::Sonarr).await,
         FakeArr::start("usenet", Profile::Radarr).await,
@@ -279,7 +281,7 @@ async fn an_arr_with_a_torrent_client_gets_its_own_webhook_secret() {
     let mut settings = rig.config.read().await.settings().clone();
     settings.torrents.clients = vec![client(1, None), client(2, None)];
     rig.config.write().await.save(settings).await.unwrap();
-    rig.discovery.discover(&[new.arr.clone()]).await;
+    rig.discovery.discover(std::slice::from_ref(&new.arr)).await;
     let secret = hook_password(&new);
     assert_eq!(
         (send(&new, &key).await, send(&new, &secret).await),
