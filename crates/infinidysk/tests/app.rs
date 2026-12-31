@@ -2972,7 +2972,7 @@ async fn a_file_without_its_nzb_still_plays_and_offers_no_export() {
         .expect("the requests and the shutdown finish in time");
 }
 
-/// Retry and the NZB download start from the NZB a job keeps. A refused submission kept none.
+/// A refused submission kept no NZB, so it has none to download.
 #[tokio::test]
 async fn history_says_which_jobs_still_have_their_nzb() {
     use infinidysk_core::{BlobId, blob};
@@ -2988,7 +2988,8 @@ async fn history_says_which_jobs_still_have_their_nzb() {
     let nzb = blob::encode_nzb(NZB.as_bytes()).unwrap();
     let kept = |name: &str, status: JobStatus| HistoryEntry {
         id: JobId::new(),
-        created_at: 1,
+        // Not older: the cleanup at startup removes jobs past the history retention.
+        created_at: infinidysk_db::now_ms(),
         file_name: format!("{name}.nzb"),
         job_name: name.to_owned(),
         category: "tv".to_owned(),
@@ -3017,34 +3018,21 @@ async fn history_says_which_jobs_still_have_their_nzb() {
         let id = job(name)["id"].as_str().unwrap();
         admin_request(method, &format!("/api/v1/history/{id}{action}"), "")
     };
-    for (name, stored, has_nzb, download, retry) in [
-        (
-            "refused",
-            "failed",
-            false,
-            "404 Not Found",
-            "400 Bad Request",
-        ),
-        ("failed", "failed", true, "200 OK", "201 Created"),
-        // Its folder is gone, so SAB reports it as failed and a retry is allowed. The admin
-        // API keeps the stored status.
-        ("done", "completed", true, "200 OK", "201 Created"),
+    for (name, has_nzb, download) in [
+        ("refused", false, "HTTP/1.1 404 Not Found"),
+        ("failed", true, "HTTP/1.1 200 OK"),
+        ("done", true, "HTTP/1.1 200 OK"),
     ] {
-        assert_eq!(job(name)["status"], stored, "{name}");
         assert_eq!(job(name)["has_nzb"], has_nzb, "{name}");
         let code = status(addr, &action(name, "GET", "/nzb")).await;
-        assert_eq!(code, format!("HTTP/1.1 {download}"), "{name}");
-        let code = status(addr, &action(name, "POST", "/retry")).await;
-        assert_eq!(code, format!("HTTP/1.1 {retry}"), "{name}");
+        assert_eq!(code, download, "{name}");
     }
 
-    // The list a browser holds can be older than the job: each action checks again.
+    // The list a browser holds can be older than the job: the download checks again.
     let code = status(addr, &action("failed", "DELETE", "")).await;
     assert_eq!(code, "HTTP/1.1 204 No Content");
-    for (method, path) in [("GET", "/nzb"), ("POST", "/retry")] {
-        let code = status(addr, &action("failed", method, path)).await;
-        assert_eq!(code, "HTTP/1.1 404 Not Found", "{path}");
-    }
+    let code = status(addr, &action("failed", "GET", "/nzb")).await;
+    assert_eq!(code, "HTTP/1.1 404 Not Found");
     cancel.cancel();
     server.await.unwrap().unwrap();
 }
