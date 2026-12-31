@@ -1136,7 +1136,8 @@ impl Health {
             Some(_) => Vec::new(),
             None => self.db.owner_jobs(item.id).await?,
         };
-        let recorded = self.db.owner_instances(item.id).await?;
+        let owners = self.db.item_owners(item.id).await?;
+        let recorded: Vec<uuid::Uuid> = owners.iter().map(|(arr, _)| *arr).collect();
         let (mut instances, unrepairable): (Vec<Arr>, Vec<Arr>) = self
             .arr
             .borrow()
@@ -1161,7 +1162,10 @@ impl Health {
                 own.or_else(|| recorded_jobs.first())
                     .map(|&(_, job)| (job, dir_name.to_owned()))
             });
-            let recorded_file = self.db.owner_file(instance.id, item.id).await?;
+            let own = owners
+                .iter()
+                .find_map(|(arr, own)| (*arr == instance.id).then_some(own));
+            let recorded_file = own.and_then(|own| own.file_id);
             let found = match &job {
                 Some((job, _)) => {
                     let job_id = job.to_string();
@@ -1169,10 +1173,15 @@ impl Health {
                 }
                 None => Ok(None),
             };
-            // Without the download in its history, the file id we recorded names the media.
-            let found = match (found, recorded_file) {
-                (Ok(None), Some(file)) => arr::owner_of_file(&self.http, &instance, file).await,
-                (found, _) => found,
+            // Without the download in its history, the file we recorded names the media. An Arr
+            // with a new or restored database numbers its files anew: a repair by the id alone
+            // would delete another file.
+            let found = match (found, own, recorded_file) {
+                (Ok(None), Some(own), Some(file)) => {
+                    let named = arr::owner_of_file(&self.http, &instance, file).await;
+                    named.map(|owner| owner.filter(|owner| owner.is_at(&own.path)))
+                }
+                (found, ..) => found,
             };
             match found {
                 Ok(Some(owner)) => {
@@ -1183,6 +1192,14 @@ impl Health {
                         job,
                         job_name: job_name.unwrap_or_else(|| dir_name.to_owned()),
                     });
+                }
+                // We recorded it as a file of this Arr, so it is not unowned.
+                Ok(None) if own.is_some() => {
+                    transient = false;
+                    failures.push(format!(
+                        "{}: it lists no file with this one's id and path",
+                        instance.name
+                    ));
                 }
                 Ok(None) => {}
                 Err(error) => {
