@@ -28,7 +28,7 @@ use futures_util::future::BoxFuture;
 use futures_util::stream::{self, Stream};
 use futures_util::{FutureExt as _, StreamExt as _};
 use infinidysk_fuse::raw::MountHandle;
-use infinidysk_fuse::raw::flags::FOPEN_KEEP_CACHE;
+use infinidysk_fuse::raw::flags::{FOPEN_DIRECT_IO, FOPEN_KEEP_CACHE};
 use infinidysk_fuse::raw::prelude::*;
 use infinidysk_fuse::{Errno, Inode, MountOptions, Result};
 use infinidysk_vfs::{
@@ -42,6 +42,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, trace, warn};
+use uuid::Uuid;
 
 /// Per-request log target: `RUST_LOG=infinidysk_mount::ops=debug` logs every kernel request
 /// but reads, `=trace` adds reads.
@@ -852,6 +853,13 @@ impl Drop for Turn<'_> {
     }
 }
 
+impl<R> OpenFile<R> {
+    /// The debrid account that serves the file; `None` for a Usenet file.
+    fn account(&self) -> Option<Uuid> {
+        Some(self.session.as_ref()?.hosted?.account)
+    }
+}
+
 impl<R: AsyncRead + AsyncSeek + Unpin> OpenFile<R> {
     /// Reads `size` bytes at `offset` for FUSE request `id`, which reached the daemon at
     /// `arrived`; a traced session records each stage and the reply.
@@ -1496,12 +1504,16 @@ impl Fs {
 #[allow(clippy::unused_async_trait_impl)] // The trait is async; sync bodies read clearer than `ready()`.
 impl Filesystem for Fs {
     async fn ready(&self, notify: infinidysk_fuse::notify::Notify) {
-        self.invalidator.ready(
+        let mounted = self.invalidator.ready(
             notify,
             Arc::clone(&self.inodes),
             Arc::clone(&self.handles),
             self.stopping.clone(),
         );
+        // Subscribed before the first request, so no open file can miss its revocation.
+        if let Some(revocations) = self.vfs.revocations() {
+            tokio::spawn(mounted.follow(revocations));
+        }
     }
     async fn init(&self, _req: Request) -> Result<ReplyInit> {
         // Writes always fail, so the write size is moot; any valid value will do.
@@ -1680,6 +1692,7 @@ impl Filesystem for Fs {
         Err(libc::EROFS.into())
     }
 
+    #[allow(clippy::significant_drop_tightening)] // The file moves into the handle table.
     async fn open(&self, req: Request, inode: Inode, flags: u32) -> Result<ReplyOpen> {
         let started = Instant::now();
         let _pending = self
@@ -1725,12 +1738,19 @@ impl Filesystem for Fs {
                     return Err(libc::EIO.into());
                 }
             };
+            // The kernel must hold no bytes of a hosted file that outlive access to its
+            // account. Direct reads leave none behind, and one that waits takes none of the
+            // background requests that read-ahead of other files needs.
+            let flags = match file.account() {
+                Some(_) => FOPEN_DIRECT_IO,
+                None => FOPEN_KEEP_CACHE,
+            };
             let session = file.session.clone();
             let fh = self.insert(Handle::File(Arc::new(file), attr));
             if let Some(session) = session {
                 session.opened(req.unique, fh, inode, started);
             }
-            Ok(ReplyOpen::new(fh, FOPEN_KEEP_CACHE))
+            Ok(ReplyOpen::new(fh, flags))
         };
         let result = guarded("open", self.interruptible(&req, open)).await;
         self.traced(&req, "open", inode, None, None, started, result)
@@ -1901,6 +1921,7 @@ fn modified(node: &Node, epoch: bool) -> i64 {
 }
 
 #[cfg(test)]
+#[allow(clippy::significant_drop_tightening)] // Readers stay open to the end of a test.
 mod tests {
     #[tokio::test]
     async fn a_cloned_read_reply_keeps_publication_waiting_until_its_bytes_are_released() {
