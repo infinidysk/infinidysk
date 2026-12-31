@@ -2,11 +2,10 @@
 
 use super::{completed, fixtures, torrent};
 use infinidysk_core::{ByteRange, ItemId};
-use infinidysk_db::Db;
 use infinidysk_db::torrents::{
     AccessCheck, Attention, CheckResult, FailedRead, FaultKind, HOSTED_MISS_GAP_MS, HostedState,
-    VerifiedRead,
 };
+use infinidysk_db::{Db, ReplacementHold};
 use uuid::Uuid;
 
 const DAY: i64 = 24 * 60 * 60 * 1000;
@@ -179,7 +178,8 @@ async fn lookups_go_to_what_is_due_and_then_to_what_waited_longest() {
         }
         assert_eq!(stalest(1000).await, None);
         assert_eq!(stalest(4000).await, Some(first));
-        assert_eq!(db.watched_torrent_files(mine).await.expect("count"), 3);
+        let watched = async || db.watched_torrent_files(mine).await.expect("count");
+        assert_eq!(watched().await, 3);
 
         // A listing is a look only where it proves something.
         let overdue = async |before, listing| {
@@ -216,6 +216,16 @@ async fn lookups_go_to_what_is_due_and_then_to_what_waited_longest() {
             .await
             .expect("query");
         assert_eq!(found.len(), 3);
+
+        // A confirmed loss waits for a person: it is neither due nor late.
+        for at in [6000, 6000 + HOSTED_MISS_GAP_MS] {
+            check(db, first, at, CheckResult::Absent).await;
+        }
+        assert_eq!(watched().await, 2);
+        assert_ne!(stalest(i64::MAX).await, Some(first));
+        assert_eq!(overdue(i64::MAX, false).await, 2);
+        assert!(db.has_files_at(mine).await.expect("query"));
+        assert!(!db.has_files_at(Uuid::now_v7()).await.expect("query"));
         f.close().await;
     }
 }
@@ -291,36 +301,28 @@ async fn cleanup_sees_open_imports_of_detached_jobs_and_files_nothing_needs() {
             settled().await,
             [(a, Some((9000, 9000))), (b, Some((9000, 9000)))]
         );
-        // What an Arr has again is not among them, and starts over after it.
+        // What an Arr had since, or somebody holds, starts over, also without a run between.
         db.record_owner(arr, a, Some(2), "/tv/a", None)
             .await
             .expect("owner");
-        note(&[b], 9500, 8000).await;
         let owner = &db.owners(arr).await.expect("query")[0];
         db.forget_owner(arr, owner).await.expect("forget");
-        assert_eq!(settled().await[0], (a, None));
-        f.close().await;
-    }
-}
-
-/// A verified read ends the state it was in, and nothing else.
-#[tokio::test]
-async fn a_read_takes_a_failed_file_off_the_list() {
-    for f in fixtures().await {
-        let db = &f.db;
-        let new = torrent(Some(Uuid::now_v7()), Uuid::now_v7(), 1, 100);
-        let (job, out) = completed(db, &new, "Pack", &["a"]).await;
-        let id = out.hosted()[0];
-        fail(db, id, 1000).await;
-        let read = VerifiedRead {
-            generation: job.generation,
-            range: ByteRange { start: 0, end: 4 },
-            proof: "etag",
-            started_at: 1001,
-            at: 1002,
+        let hold = ReplacementHold {
+            id: Uuid::now_v7(),
+            instance: arr,
+            item: b,
+            file_id: None,
+            path: "/tv/b".to_owned(),
+            job: None,
+            kind: "episode".to_owned(),
+            media: vec![1],
+            reason: "upgrade".to_owned(),
+            created_at: 1,
         };
-        assert!(db.record_torrent_read(id, &read).await.expect("read"));
-        assert_eq!(file(db, id).await.state(), HostedState::Available);
+        assert!(db.hold_for_replacement(&hold).await.expect("hold"));
+        assert_eq!(settled().await, [(a, None)]);
+        assert!(db.release_hold(hold.id).await.expect("release"));
+        assert_eq!(settled().await, [(a, None), (b, None)]);
         f.close().await;
     }
 }

@@ -444,16 +444,15 @@ async fn an_item_that_vanishes_is_missing_after_two_answers_and_told_once() {
             let before = rig.fake.calls(Call::Item);
             rig.settle().await;
             assert_eq!(rig.states(&ids).await, [S::Suspected; 3]);
-            assert_eq!(
-                rig.fake.calls(Call::Item) - before,
-                1,
-                "one answer covers the whole item"
-            );
+            // One answer about the item covers its files. Real-Debrid is asked about the
+            // file first.
+            let asked = if service == Fake::TorBox { 1 } else { 2 };
+            assert_eq!(rig.fake.calls(Call::Item) - before, asked);
             assert_eq!(rig.log.count("no longer has files"), 0);
-            rig.advance(14 * MINUTE);
+            rig.advance(10 * MINUTE);
             rig.settle().await;
             assert_eq!(rig.states(&ids).await, [S::Suspected; 3], "too soon");
-            rig.advance(2 * MINUTE);
+            rig.advance(6 * MINUTE);
             rig.settle().await;
             assert_eq!(rig.states(&ids).await, [S::Missing; 3]);
             let health = rig.checks.hosted_file(ids[0]).await.unwrap();
@@ -485,7 +484,7 @@ async fn a_missing_file_that_comes_back_needs_a_read() {
         // Two answers said that it is gone.
         for _ in 0..2 {
             let file = rig.file(ids[0]).await;
-            let settled = rig.checks.settle(&[file], &Found::Absent, rig.now()).await;
+            let settled = rig.checks.settle(&[(file, Found::Absent)], rig.now()).await;
             settled.unwrap();
             rig.advance(16 * MINUTE);
         }
@@ -708,6 +707,109 @@ async fn a_link_that_recovers_within_a_day_was_never_lost() {
     }
 }
 
+/// The pace fits every file into a week, and stays far below what the services allow.
+#[test]
+fn a_cycle_fits_into_its_week_at_any_size() {
+    let pace = |files| Pace {
+        files,
+        ..Pace::default()
+    };
+    for (files, gap, busy) in [
+        (1, 10_000, MINUTE),
+        (5_000, 10_000, MINUTE),
+        (50_000, 4_032, 12_096),
+        (100_000, 2_016, 10_000),
+        (1_000_000, 2_000, 10_000),
+    ] {
+        let pace = pace(files);
+        assert_eq!(
+            (pace.request_gap(), pace.busy_gap()),
+            (gap, busy),
+            "{files}"
+        );
+        if files <= 100_000 {
+            assert!(pace.link_gap() * files < LINK_EVERY, "{files}");
+            assert!(2 * pace.request_gap() <= pace.link_gap(), "{files}");
+        }
+    }
+}
+
+/// A service that drops one torrent after the other is one message, then one an hour.
+#[tokio::test]
+async fn losses_are_told_together_for_an_hour() {
+    for rig in Rig::all(Fake::TorBox).await {
+        let hook = rig.webhook().await;
+        let mut ids = Vec::new();
+        for n in 0..4 {
+            let pack = Pack::single(&format!("placeholder-{n}.mkv"), 1000);
+            ids.extend(rig.publish(&pack).await);
+        }
+        rig.settle().await;
+        for id in &ids {
+            rig.fake.remove_item(&rig.remote(*id).await);
+        }
+        rig.advance(LIST_EVERY);
+        rig.settle().await;
+        rig.advance(16 * MINUTE);
+        rig.settle().await;
+        assert_eq!(rig.states(&ids).await, [S::Missing; 4]);
+        assert_eq!(told(&hook, 1).await.len(), 1);
+        rig.pass(3 * HOUR, 30 * MINUTE).await;
+        let told = told(&hook, 2).await;
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told[1].1.contains("and 2 more files"), "{told:?}");
+        assert_eq!(rig.log.count("no longer has files"), 2);
+        rig.close().await;
+    }
+}
+
+/// Services write names in another letter case or Unicode form than the torrent.
+#[tokio::test]
+async fn an_item_speaks_for_each_of_its_files() {
+    for rig in Rig::all(Fake::TorBox).await {
+        let pack = Pack::builder("placeholder-pack")
+            .file("caf\u{e9}.mkv", 1000)
+            .file("b.mkv", 2000)
+            .build();
+        let ids = rig.publish(&pack).await;
+        let file = rig.file(ids[0]).await;
+        let account = rig.checks.debrid.accounts().get(MAIN).unwrap();
+        let answer = account.remote(&file.remote_id.clone().into()).await;
+        let Lookup::Found(good) = answer.unwrap() else {
+            panic!("the item is gone")
+        };
+        let at = |change: &dyn Fn(&mut Remote)| {
+            let mut remote = good.clone();
+            change(&mut remote);
+            says(&remote, &file)
+        };
+        let ours = |r: &Remote| {
+            let id = file.remote_file_id.clone().into();
+            r.files.iter().position(|f| f.id == id).unwrap()
+        };
+        assert_eq!(at(&|_| {}), Found::Present);
+        let spelled = at(&|r| {
+            let i = ours(r);
+            *r.files[i].path.last_mut().unwrap() = "CAFE\u{301}.MKV".to_owned();
+        });
+        assert_eq!(spelled, Found::Present);
+        let resized = at(&|r| {
+            let i = ours(r);
+            r.files[i].size += 1;
+        });
+        assert!(matches!(resized, Found::Unclear(_)), "{resized:?}");
+        let left_out = at(&|r| {
+            let i = ours(r);
+            r.files.remove(i);
+        });
+        assert_eq!(left_out, Found::Absent);
+        assert_eq!(at(&|r| r.state = RemoteState::Expired), Found::Absent);
+        let empty = at(&|r| r.files.clear());
+        assert!(matches!(empty, Found::Unclear(_)), "{empty:?}");
+        rig.close().await;
+    }
+}
+
 /// Requests in the busiest hour of the clock, by the times the service saw.
 fn busiest_hour(rig: &Rig, from: usize) -> usize {
     let log = rig.fake.log();
@@ -890,7 +992,7 @@ async fn a_file_nobody_can_ask_about_is_read_all_the_same() {
         // Not one that may be lost: an old link can outlive the file.
         let file = rig.file(ids[0]).await;
         rig.advance(SECOND);
-        let settled = rig.checks.settle(&[file], &Found::Absent, rig.now()).await;
+        let settled = rig.checks.settle(&[(file, Found::Absent)], rig.now()).await;
         settled.unwrap();
         rig.advance(SECOND);
         let reads = rig.fake.host().requests().len();

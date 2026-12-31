@@ -4,9 +4,9 @@
 use infinidysk_core::ItemId;
 use uuid::Uuid;
 
-use super::files::{FileRow, files, select_files};
+use super::files::{FileRow, file_columns, files, select_files};
 use super::{Presence, TorrentFile, stored};
-use crate::{Db, Error, Item, ItemRow, Pool, item_columns, on, select_items};
+use crate::{Db, Error, Item, ItemRow, Pool, on};
 
 stored! {
     /// How a hosted file is doing, by the worst that is known about it. It leaves out the
@@ -47,19 +47,42 @@ macro_rules! attention {
     };
 }
 
-/// The item and the record of hosted file `$id`, on transaction `$tx`.
-macro_rules! hosted_row {
-    ($tx:ident, $id:expr) => {{
-        let item: ItemRow = sqlx::query_as(select_items!("WHERE id = $1"))
-            .bind($id)
-            .fetch_one(&mut *$tx)
-            .await?;
-        let file: FileRow = sqlx::query_as(select_files!("WHERE f.item_id = $1"))
-            .bind($id)
-            .fetch_one(&mut *$tx)
-            .await?;
-        (item, file)
-    }};
+/// A hosted item with its record, for [`HostedRow`].
+macro_rules! select_hosted {
+    ($more:literal, $filter:expr) => {
+        concat!(
+            "SELECT i.id, i.parent_id, i.name, i.path, i.kind, i.size, i.meta_blob, i.nzb_blob, \
+             i.created_at, i.release_date, i.health_state, i.encrypted, ",
+            file_columns!(),
+            $more,
+            " FROM torrent_files f JOIN items i ON i.id = f.item_id ",
+            $filter
+        )
+    };
+}
+
+#[derive(sqlx::FromRow)]
+struct HostedRow {
+    #[sqlx(flatten)]
+    item: ItemRow,
+    #[sqlx(flatten)]
+    file: FileRow,
+}
+
+impl TryFrom<HostedRow> for (Item, TorrentFile) {
+    type Error = Error;
+
+    fn try_from(r: HostedRow) -> Result<Self, Error> {
+        Ok((r.item.try_into()?, r.file.try_into()?))
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct SettledRow {
+    #[sqlx(flatten)]
+    hosted: HostedRow,
+    unused_at: Option<i64>,
+    unused_seen_at: Option<i64>,
 }
 
 impl TorrentFile {
@@ -110,12 +133,13 @@ pub struct SettledFile {
 /// Up to `$3` files of account `$1` whose own lookup is due at `$2`.
 pub(super) const ACCOUNT_DUE: &str = select_files!(
     "WHERE f.account_id = $1 AND f.next_check_at IS NOT NULL AND f.next_check_at <= $2 \
-     ORDER BY f.next_check_at, f.item_id LIMIT $3"
+     AND f.handoff_state <> 3 ORDER BY f.next_check_at, f.item_id LIMIT $3"
 );
 
-/// The file of account `$1` that was looked up the longest ago, before `$2`.
+/// The file of account `$1` that was looked up the longest ago, before `$2`. A confirmed loss
+/// is asked about again only when a person wants to know.
 pub(super) const STALEST: &str = select_files!(
-    "WHERE f.account_id = $1 AND f.handoff_state <> 3 \
+    "WHERE f.account_id = $1 AND f.handoff_state <> 3 AND f.presence <> 3 \
      AND COALESCE(f.checked_at, f.presence_at, 0) < $2 \
      ORDER BY COALESCE(f.checked_at, f.presence_at, 0), f.item_id LIMIT 1"
 );
@@ -128,16 +152,18 @@ pub(super) const OPEN: &str = select_files!(
      ORDER BY f.item_id LIMIT $3"
 );
 
-/// Ids of up to `$2` files after `$1` that meet every condition the database knows of
+/// Up to `$2` files after `$1` that meet every condition the database knows of
 /// [`Db::delete_settled_torrent_file`].
-pub(super) const SETTLED: &str = "SELECT f.item_id, f.unused_at, f.unused_seen_at \
-     FROM torrent_files f JOIN torrent_jobs j ON j.id = f.job_id \
+pub(super) const SETTLED: &str = select_hosted!(
+    ", f.unused_at, f.unused_seen_at",
+    "JOIN torrent_jobs j ON j.id = f.job_id \
      WHERE f.handoff_state IN (2, 3) AND f.item_id > $1 \
      AND j.state >= 6 AND NOT j.client_visible AND NOT j.history_visible \
      AND NOT EXISTS (SELECT 1 FROM arr_owners o WHERE o.item_id = f.item_id) \
      AND NOT EXISTS (SELECT 1 FROM arr_link_holds h WHERE h.item_id = f.item_id) \
      AND NOT EXISTS (SELECT 1 FROM replacement_holds h WHERE h.item_id = f.item_id) \
-     ORDER BY f.item_id LIMIT $2";
+     ORDER BY f.item_id LIMIT $2"
+);
 
 /// Whether an unused file of a run at `$3` was already found so before: `$4` is the oldest
 /// time that still counts.
@@ -157,16 +183,42 @@ impl Db {
         .await?))
     }
 
-    /// How many files of account `account` are looked after. One closed without an owner
-    /// is not.
+    /// How many files of account `account` get routine lookups. A confirmed loss and a file
+    /// closed without an owner do not.
     pub async fn watched_torrent_files(&self, account: Uuid) -> Result<u64, Error> {
         let files: i64 = on!(self, pool => sqlx::query_scalar(
-            "SELECT COUNT(*) FROM torrent_files WHERE account_id = $1 AND handoff_state <> 3",
+            "SELECT COUNT(*) FROM torrent_files \
+             WHERE account_id = $1 AND handoff_state <> 3 AND presence <> 3",
         )
         .bind(account)
         .fetch_one(pool)
         .await?);
         Ok(files.cast_unsigned())
+    }
+
+    /// Whether account `account` has a file to look after, also one that is lost and may
+    /// come back.
+    pub async fn has_files_at(&self, account: Uuid) -> Result<bool, Error> {
+        Ok(on!(self, pool => sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM torrent_files \
+             WHERE account_id = $1 AND handoff_state <> 3)",
+        )
+        .bind(account)
+        .fetch_one(pool)
+        .await?))
+    }
+
+    /// Every hosted item, with its path.
+    pub async fn hosted_paths(&self) -> Result<Vec<(ItemId, String)>, Error> {
+        let rows: Vec<(Uuid, String)> = on!(self, pool => sqlx::query_as(
+            "SELECT i.id, i.path FROM torrent_files f JOIN items i ON i.id = f.item_id",
+        )
+        .fetch_all(pool)
+        .await?);
+        Ok(rows
+            .into_iter()
+            .map(|(id, path)| (ItemId(id), path))
+            .collect())
     }
 
     /// Up to `limit` files of `account` whose own lookup is due at `now`, longest due first.
@@ -290,7 +342,7 @@ impl Db {
         listing: bool,
     ) -> Result<u64, Error> {
         const SQL: &str = "SELECT COUNT(*) FROM torrent_files \
-             WHERE account_id = $1 AND handoff_state <> 3 \
+             WHERE account_id = $1 AND handoff_state <> 3 AND presence <> 3 \
              AND COALESCE(checked_at, presence_at, 0) < $2 AND COALESCE(presence_at, 0) < $2 \
              AND NOT ($3 AND COALESCE(listed_at, 0) >= $2)";
         let files: i64 = on!(self, pool => sqlx::query_scalar(SQL)
@@ -308,14 +360,17 @@ impl Db {
         &self,
         query: &Attention,
     ) -> Result<(Vec<(Item, TorrentFile)>, u64), Error> {
-        const PAGE: &str = concat!(
-            "SELECT item_id FROM torrent_files WHERE ",
-            attention!(),
-            " AND ($1 IS NULL OR account_id = $1) AND ($2 IS NULL OR ",
-            state!(),
-            " = $2) ORDER BY ",
-            state!(),
-            ", item_id LIMIT $3 OFFSET $4"
+        const PAGE: &str = select_hosted!(
+            "",
+            concat!(
+                "WHERE ",
+                attention!(),
+                " AND ($1 IS NULL OR account_id = $1) AND ($2 IS NULL OR ",
+                state!(),
+                " = $2) ORDER BY ",
+                state!(),
+                ", item_id LIMIT $3 OFFSET $4"
+            )
         );
         const COUNT: &str = concat!(
             "SELECT COUNT(*) FROM torrent_files WHERE ",
@@ -326,19 +381,15 @@ impl Db {
         );
         let state = query.state.map(|s| s as i16);
         // One snapshot, so a file that recovers meanwhile leaves both.
-        let (rows, total): (Vec<(ItemRow, FileRow)>, i64) = on!(self, pool => {
+        let (rows, total): (Vec<HostedRow>, i64) = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_read()).await?;
-            let ids: Vec<Uuid> = sqlx::query_scalar(PAGE)
+            let rows = sqlx::query_as(PAGE)
                 .bind(query.account)
                 .bind(state)
                 .bind(query.limit)
                 .bind(query.offset)
                 .fetch_all(&mut *tx)
                 .await?;
-            let mut rows = Vec::with_capacity(ids.len());
-            for id in ids {
-                rows.push(hosted_row!(tx, id));
-            }
             let total = sqlx::query_scalar(COUNT)
                 .bind(query.account)
                 .bind(state)
@@ -347,11 +398,8 @@ impl Db {
             tx.commit().await?;
             (rows, total)
         });
-        let rows = rows
-            .into_iter()
-            .map(|(item, file)| Ok((item.try_into()?, file.try_into()?)))
-            .collect::<Result<_, Error>>()?;
-        Ok((rows, total.cast_unsigned()))
+        let rows = rows.into_iter().map(TryInto::try_into);
+        Ok((rows.collect::<Result<_, Error>>()?, total.cast_unsigned()))
     }
 
     /// Up to `limit` files after `after`, by id, whose import is still open although their
@@ -378,28 +426,18 @@ impl Db {
         after: ItemId,
         limit: i64,
     ) -> Result<Vec<SettledFile>, Error> {
-        type Row = (ItemRow, FileRow, Option<i64>, Option<i64>);
-        let rows: Vec<Row> = on!(self, pool => {
-            let mut tx = pool.begin_with(self.begin_read()).await?;
-            let found: Vec<(Uuid, Option<i64>, Option<i64>)> = sqlx::query_as(SETTLED)
-                .bind(after.0)
-                .bind(limit)
-                .fetch_all(&mut *tx)
-                .await?;
-            let mut rows = Vec::with_capacity(found.len());
-            for (id, first, last) in found {
-                let (item, file) = hosted_row!(tx, id);
-                rows.push((item, file, first, last));
-            }
-            tx.commit().await?;
-            rows
-        });
+        let rows: Vec<SettledRow> = on!(self, pool => sqlx::query_as(SETTLED)
+            .bind(after.0)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?);
         rows.into_iter()
-            .map(|(item, file, first, last)| {
+            .map(|r| {
+                let (item, file) = r.hosted.try_into()?;
                 Ok(SettledFile {
-                    item: item.try_into()?,
-                    file: file.try_into()?,
-                    unused: first.zip(last),
+                    item,
+                    file,
+                    unused: r.unused_at.zip(r.unused_seen_at),
                 })
             })
             .collect()
@@ -407,13 +445,16 @@ impl Db {
 
     /// Records what a cleanup run at `now` found: nothing uses `unused` (each with its
     /// generation), and what is not among them starts over the next time it is found so. A
-    /// finding older than `stale_before` starts over as well.
+    /// finding older than `stale_before` starts over as well. It writes in batches, so that a
+    /// large library does not keep other writers waiting; what a run that stopped in between
+    /// noted stays true.
     pub async fn note_unused_torrent_files(
         &self,
         unused: &[(ItemId, i64)],
         now: i64,
         stale_before: i64,
     ) -> Result<(), Error> {
+        const BATCH: usize = 500;
         const NOTED: &str = "SELECT item_id FROM torrent_files \
              WHERE unused_at IS NOT NULL ORDER BY item_id";
         const FORGET: &str = "UPDATE torrent_files SET unused_at = NULL, unused_seen_at = NULL \
@@ -424,24 +465,27 @@ impl Db {
             .map(|(id, generation)| (id.0, *generation))
             .collect();
         on!(self, pool => {
-            let mut tx = pool.begin_with(self.begin_write()).await?;
-            let noted: Vec<Uuid> = sqlx::query_scalar(NOTED).fetch_all(&mut *tx).await?;
+            let noted: Vec<Uuid> = sqlx::query_scalar(NOTED).fetch_all(pool).await?;
             let all: std::collections::BTreeSet<Uuid> =
                 noted.into_iter().chain(unused.keys().copied()).collect();
-            for id in all {
-                if let Some(generation) = unused.get(&id) {
-                    sqlx::query(NOTE_UNUSED)
-                        .bind(id)
-                        .bind(generation)
-                        .bind(now)
-                        .bind(stale_before)
-                        .execute(&mut *tx)
-                        .await?;
-                } else {
-                    sqlx::query(FORGET).bind(id).execute(&mut *tx).await?;
+            let all: Vec<Uuid> = all.into_iter().collect();
+            for batch in all.chunks(BATCH) {
+                let mut tx = pool.begin_with(self.begin_write()).await?;
+                for id in batch {
+                    if let Some(generation) = unused.get(id) {
+                        sqlx::query(NOTE_UNUSED)
+                            .bind(id)
+                            .bind(generation)
+                            .bind(now)
+                            .bind(stale_before)
+                            .execute(&mut *tx)
+                            .await?;
+                    } else {
+                        sqlx::query(FORGET).bind(id).execute(&mut *tx).await?;
+                    }
                 }
+                tx.commit().await?;
             }
-            tx.commit().await?;
         });
         Ok(())
     }

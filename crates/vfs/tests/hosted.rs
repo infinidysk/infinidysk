@@ -481,21 +481,32 @@ async fn trouble_with_the_account_is_not_a_fault_of_the_file() {
 
 #[tokio::test]
 async fn a_file_that_the_service_dropped_is_looked_up_soon() {
-    let library = Library::torbox(&[12 * MB]).await;
-    let vfs = library.vfs("/mnt");
-    let mut file = open(&library, &vfs, 0).await.unwrap();
-    let id = record(&library, library.files[0].id).await.remote_id;
-    library.fake.remove_item(&id);
-    let error = read(&mut file, &library, 0, 0..MB).await.unwrap_err();
-    assert_eq!(*hosted(&error), Debrid::Gone);
-    let after = saved(&library, &vfs, 0).await;
-    assert_eq!(
-        after.access.presence,
-        Presence::Present,
-        "a read proves no loss"
-    );
-    assert!(after.access.next_check_at.unwrap() <= now_ms());
-    assert_eq!(after.fault.unwrap().kind, FaultKind::Unavailable);
+    // One service no longer has the item, the other one not this file of it.
+    let [item_gone, file_gone] = Library::both(&[12 * MB]).await;
+    let id = record(&item_gone, item_gone.files[0].id).await.remote_id;
+    item_gone.fake.remove_item(&id);
+    let unavailable_file = ApiFault::error("24");
+    file_gone
+        .fake
+        .fault(Call::Link, When::Always, unavailable_file);
+    for library in [item_gone, file_gone] {
+        let vfs = library.vfs("/mnt");
+        let mut file = open(&library, &vfs, 0).await.unwrap();
+        let error = read(&mut file, &library, 0, 0..MB).await.unwrap_err();
+        let error = hosted(&error);
+        assert!(
+            matches!(error, Debrid::Gone | Debrid::Refused(_)),
+            "{error:?}"
+        );
+        let after = saved(&library, &vfs, 0).await;
+        assert_eq!(
+            after.access.presence,
+            Presence::Present,
+            "a read proves no loss"
+        );
+        assert!(after.access.next_check_at.unwrap() <= now_ms());
+        assert_eq!(after.fault.unwrap().kind, FaultKind::Unavailable);
+    }
 }
 
 #[tokio::test]

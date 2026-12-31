@@ -36,7 +36,7 @@ use uuid::Uuid;
 pub use fence::{
     ArmedWrites, Publication, ReadFence, ReadLease, ReadVersion, RetiredWrites, WriteLease, Writers,
 };
-pub use hosted::{Hosted, Revocations, Revoked};
+pub use hosted::{Hosted, Revocations, Revoked, file_ref};
 pub use reader::{PartsReader, PinLayout, ReadAhead, Reader};
 pub use session::{
     Delivery, FuseOp, FuseOps, Handle, OpInFlight, Origin, PendingOp, PendingRead, ReadStage,

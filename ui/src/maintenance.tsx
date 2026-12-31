@@ -79,6 +79,7 @@ const jobRules = {
   "remove-unused-torrent-files/meaning": "maintenance.jobs.remove_unused_torrent_files.rules.meaning",
   "remove-unused-torrent-files/two_runs": "maintenance.jobs.remove_unused_torrent_files.rules.two_runs",
   "remove-unused-torrent-files/library": "maintenance.jobs.remove_unused_torrent_files.rules.library",
+  "remove-unused-torrent-files/review": "maintenance.jobs.remove_unused_torrent_files.rules.review",
   "remove-unused-torrent-files/unowned": "maintenance.jobs.remove_unused_torrent_files.rules.unowned",
   "remove-unused-torrent-files/imports": "maintenance.jobs.remove_unused_torrent_files.rules.imports",
   "remove-unread-downloads/scope": "maintenance.jobs.remove_unread_downloads.rules.scope",

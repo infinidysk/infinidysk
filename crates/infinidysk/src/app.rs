@@ -664,9 +664,17 @@ pub(crate) async fn run(
             Arc::clone(&sab.probes),
             Arc::clone(&queue),
         )
-        .context("building the Arr client")?,
+        .context("building the Arr client")?
+        .with_torrents(Arc::clone(&torrents)),
     );
+    let qbit = Arc::new(crate::qbit::Qbit::new(
+        Arc::clone(&torrents),
+        Arc::clone(&queue),
+        Arc::clone(&config),
+        Arc::clone(&discovery),
+    ));
     let categories = Arc::clone(&discovery);
+    let torrent_clients = Arc::clone(&discovery);
     let health_events = Arc::clone(&notifications);
     let health_queue = Arc::clone(&queue);
     let health = Health::new(db.clone(), Arc::clone(&client), arr_rx, health_rx)
@@ -679,7 +687,8 @@ pub(crate) async fn run(
             };
             health_events.emit_file(event, item.id.0, health_queue.file_report_name(item));
         })
-        .with_category_owner(move |arr, folder| categories.owns_folder(arr, folder));
+        .with_category_owner(move |arr, folder| categories.owns_folder(arr, folder))
+        .with_torrent_clients(move |arr| torrent_clients.has_torrent_client(arr));
     let (health, busy) = gate_health(health, &queue, &vfs, analyzes, boot);
     let health_task = {
         let health = Arc::clone(&health);
@@ -964,6 +973,7 @@ pub(crate) async fn run(
         queue: Arc::clone(&queue),
         client: Arc::clone(&client),
         debrid,
+        qbit,
         checks,
         torrents: Arc::clone(&torrents),
         vfs: Arc::clone(&vfs),
@@ -1558,7 +1568,7 @@ fn mount_config(settings: &Settings, tuning: &Tuning, boot: &Boot) -> infinidysk
     }
 }
 
-/// Every route of the one port: the SAB API, Arr webhooks, the health check, the admin
+/// Every route of the one port: the SAB and qBittorrent APIs, Arr webhooks, the health check, the admin
 /// API, sign-in, `WebDAV` and the UI.
 async fn routes(
     sab: Sab,
@@ -1569,9 +1579,11 @@ async fn routes(
     webdav_stop: infinidysk_webdav::Shutdown,
 ) -> axum::Router {
     let hooks = crate::arr::router(Arc::clone(&admin.arr));
+    let qbit = crate::qbit::router(Arc::clone(&admin.qbit));
     let adoption = Arc::new(crate::upgrade::WebDavAdoption::load(Arc::clone(&admin)).await);
     sab::router(Arc::new(sab))
         .merge(hooks)
+        .merge(qbit)
         .merge(crate::healthcheck::router(healthcheck))
         .merge(admin::router(admin, Arc::clone(&auth)))
         .merge(auth::router(auth))
@@ -1607,13 +1619,19 @@ async fn mark_playback(request: Request, next: axum::middleware::Next) -> axum::
     response
 }
 
-/// Serves an Arr's probe calls, `…/infinidysk-probe-<nonce>/api`, as the SAB API.
-async fn probe_path(mut req: Request) -> Request {
-    if let Some(nonce) = crate::arr::nonce(req.uri().path()).map(str::to_owned) {
-        let uri = req
-            .uri()
-            .query()
-            .map_or_else(|| "/api".to_owned(), |q| format!("/api?{q}"));
+/// Serves an Arr's probe calls: `…/infinidysk-probe-<nonce>/api` as the SAB API, and
+/// `/qbittorrent/infinidysk-probe-<nonce>/api/v2/…` as the qBittorrent one.
+pub(crate) async fn probe_path(mut req: Request) -> Request {
+    let path = req.uri().path();
+    let probe = crate::arr::nonce(path)
+        .map(|nonce| (nonce, "/api".to_owned()))
+        .or_else(|| crate::arr::torrent_nonce(path));
+    if let Some((nonce, path)) = probe {
+        let nonce = nonce.to_owned();
+        let uri = match req.uri().query() {
+            Some(query) => format!("{path}?{query}"),
+            None => path,
+        };
         if let Ok(uri) = uri.parse() {
             *req.uri_mut() = uri;
             req.extensions_mut().insert(Probe(nonce));

@@ -1,0 +1,286 @@
+//! Files held for a replacement, and replacements that a torrent brings.
+
+use std::sync::Arc;
+
+use super::*;
+use infinidysk_db::replacements::{Awaited, Download};
+use infinidysk_db::torrents::{FailedRead, FaultKind, HandoffState};
+use infinidysk_db::{ArrOwner, Superseded, UnownedDelete};
+
+const fn why(media: &[i64], at: i64) -> Superseded<'_> {
+    Superseded {
+        kind: "episode",
+        media,
+        reason: "upgrade",
+        at,
+    }
+}
+
+async fn owner(db: &Db, arr: Uuid, item: ItemId) -> ArrOwner {
+    let owners = db.owners(arr).await.expect("owners");
+    let found = owners.into_iter().find(|o| o.item == item);
+    found.expect("owned")
+}
+
+/// An owner turns into a hold in one step, once for each Arr and item, however often and in
+/// whatever order the events come.
+#[tokio::test]
+async fn an_owner_becomes_one_hold() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let tv = category(db, "tv").await;
+        let (entry, items) = nzb_download(db, &tv, "Old").await;
+        let (arr, other, old) = (Uuid::now_v7(), Uuid::now_v7(), items[1].id);
+        for arr in [arr, other] {
+            db.record_owner(arr, old, Some(7), "/tv/old.mkv", Some(entry.id))
+                .await
+                .expect("own");
+        }
+        assert!(!db.has_torrent_work(arr).await.expect("query"));
+        let read = owner(db, arr, old).await;
+        let hold = db
+            .hold_owner(arr, &read, Some(entry.id), &why(&[2, 1, 2], 5))
+            .await;
+        let hold = hold.expect("hold").expect("held");
+        assert_eq!(
+            (hold.media.as_slice(), hold.file_id),
+            (&[1, 2][..], Some(7))
+        );
+        assert_eq!(db.owners(arr).await.expect("owners"), []);
+        assert_eq!(db.owner_instances(old).await.expect("owners"), [other]);
+        assert!(db.has_torrent_work(arr).await.expect("query"));
+
+        // The event again finds nothing. Another one adds what it knows.
+        let again = db.hold_owner(arr, &read, None, &why(&[3], 6)).await;
+        assert_eq!(again.expect("hold"), None);
+        let before = db.hold_before(arr, &read, None, &why(&[3], 6)).await;
+        assert_eq!(before.expect("hold").expect("held").id, hold.id);
+        let kept = db.holds_of(arr).await.expect("holds");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            (kept[0].media.as_slice(), kept[0].created_at),
+            (&[1, 2, 3][..], 5)
+        );
+        assert!(
+            !db.release_covered(&hold, &[]).await.expect("release"),
+            "it changed"
+        );
+
+        // An owner that changed since it was read is not the one the event meant.
+        let read = owner(db, other, old).await;
+        db.rename_owner(other, Some(7), "/tv/old.mkv", "/tv/new name.mkv")
+            .await
+            .expect("rename");
+        let late = db.hold_owner(other, &read, None, &why(&[1], 7)).await;
+        assert_eq!(late.expect("hold"), None);
+        assert_eq!(db.owner_instances(old).await.expect("owners"), [other]);
+        let deleted = db.delete_unowned_exact(old, true, None).await;
+        assert_eq!(deleted.expect("delete"), UnownedDelete::Owned);
+        f.close().await;
+    }
+}
+
+/// A hold ends only with proof that still stands when it ends, and takes the superseded
+/// reference with it.
+#[tokio::test]
+async fn a_hold_ends_with_covers_that_still_hold() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let tv = category(db, "tv").await;
+        let (entry, items) = nzb_download(db, &tv, "Old").await;
+        let (arr, old) = (Uuid::now_v7(), items[1].id);
+        let new = torrent(Some(Uuid::now_v7()), Uuid::now_v7(), 1, 1000);
+        let (job, out) = completed(db, &new, "New", &["a.mkv"]).await;
+        let file = out.hosted()[0];
+        db.record_owner(arr, old, Some(1), "/tv/old.mkv", Some(entry.id))
+            .await
+            .expect("own");
+        let read = owner(db, arr, old).await;
+        let hold = db
+            .hold_before(arr, &read, Some(entry.id), &why(&[1], 5))
+            .await;
+        let hold = hold.expect("hold").expect("held");
+        let release = async |covers: &[(ItemId, i64)]| {
+            db.release_covered(&hold, covers).await.expect("release")
+        };
+        assert!(!release(&[(file, 2)]).await, "not the Arr's");
+        db.record_owner(arr, file, Some(2), "/tv/new.mkv", Some(job.id))
+            .await
+            .expect("own");
+        assert_eq!(db.hosted_owned(arr).await.expect("query").len(), 1);
+        assert!(!release(&[(file, 3)]).await, "another file of the Arr");
+        assert!(!release(&[(old, 1)]).await, "a file cannot replace itself");
+        let failed = FailedRead {
+            generation: job.generation,
+            range: None,
+            proof: None,
+            kind: FaultKind::Invalid,
+            reason: "short",
+            at: 2000,
+        };
+        assert!(db.record_torrent_fault(file, &failed).await.expect("fault"));
+        assert!(!release(&[(file, 2)]).await, "it cannot be read");
+        assert!(
+            db.clear_torrent_fault(file, job.generation, 3000)
+                .await
+                .expect("clear")
+        );
+        assert_eq!(
+            db.owners(arr).await.expect("owners").len(),
+            2,
+            "so far nothing went"
+        );
+        assert!(release(&[(file, 2)]).await);
+        assert!(!release(&[(file, 2)]).await, "once");
+        let left = db.owners(arr).await.expect("owners");
+        assert_eq!((left.len(), left[0].item), (1, file));
+        assert!(db.delete_unowned(old).await.expect("delete"));
+        let state = db.torrent_file(file).await.expect("query").expect("file");
+        assert_eq!(state.handoff, HandoffState::Imported);
+        f.close().await;
+    }
+}
+
+/// The hold and an automatic delete meet: the item stays exactly when the hold was first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hold_and_a_delete_never_both_win() {
+    for f in fixtures().await {
+        let db = Arc::new(f.db.clone());
+        let tv = category(&db, "tv").await;
+        for n in 1..=12 {
+            let (entry, items) = nzb_download(&db, &tv, &format!("Old {n}")).await;
+            let (arr, old) = (Uuid::now_v7(), items[1].id);
+            db.record_owner(arr, old, Some(1), "/tv/old.mkv", Some(entry.id))
+                .await
+                .expect("own");
+            let read = owner(&db, arr, old).await;
+            let media = [1];
+            let because = why(&media, 5);
+            let (held, gone) =
+                tokio::join!(db.hold_owner(arr, &read, Some(entry.id), &because), async {
+                    db.forget_owner(arr, &read).await.expect("forget");
+                    db.delete_unowned(old).await.expect("delete")
+                });
+            let held = held.expect("hold").is_some();
+            assert_ne!(held, gone, "round {n}");
+            assert_eq!(exists(&db, old).await, held);
+        }
+        drop(db);
+        f.close().await;
+    }
+}
+
+/// Two jobs of one torrent share the id the Arr sends. The import of one does not settle an
+/// attempt that waits for the other.
+#[tokio::test]
+async fn an_attempt_waits_for_one_job_of_a_torrent() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let tv = category(db, "tv").await;
+        let (_, items) = nzb_download(db, &tv, "Broken").await;
+        let (arr, broken) = (Uuid::now_v7(), items[1].id);
+        let hash = hash(1).to_string().to_uppercase();
+        let (first, second) = (JobId::new(), JobId::new());
+        let of = |job| Download {
+            id: &hash,
+            job: Some(job),
+        };
+        let track = async |job: Option<JobId>, now| {
+            let awaited = match job {
+                Some(job) => Awaited(Some(of(job))),
+                None => Some(hash.as_str()).into(),
+            };
+            db.track_replacement(broken, "/b", arr, "episode", &[1], awaited, now)
+                .await
+                .expect("track")
+        };
+        let attempt = track(Some(second), 1000).await;
+        assert_eq!(track(Some(second), 1001).await, attempt, "the same wait");
+        assert_eq!(
+            db.awaited_torrent(attempt).await.expect("query"),
+            Some(second)
+        );
+        for (job, waited) in [(second, true), (first, false)] {
+            let found = db.waited_for_torrent(broken, arr, job).await;
+            assert_eq!(found.expect("query"), waited);
+        }
+
+        let import = async |job: Option<JobId>, successor| {
+            let download = job.map_or_else(|| Download::from(&hash), of);
+            db.link_replacement(arr, "episode", &[1], successor, 2000, download)
+                .await
+                .expect("link")
+                .len()
+        };
+        assert_eq!(
+            import(Some(first), ItemId::new()).await,
+            0,
+            "the earlier job"
+        );
+        assert_eq!(
+            import(None, ItemId::new()).await,
+            0,
+            "nobody knows which job"
+        );
+        let successor = ItemId::new();
+        assert_eq!(import(Some(second), successor).await, 1);
+        let linked = db.replacement_successor(attempt).await.expect("query");
+        assert_eq!(linked, Some(successor));
+
+        // A fallback waits for no download any more, neither by id nor by job.
+        let (_, items) = nzb_download(db, &tv, "Broken too").await;
+        let broken = items[1].id;
+        let attempt = db
+            .track_replacement(
+                broken,
+                "/c",
+                arr,
+                "episode",
+                &[2],
+                Awaited(Some(of(first))),
+                3000,
+            )
+            .await
+            .expect("track");
+        db.start_fallback(attempt, 4000).await.expect("fallback");
+        assert_eq!(db.awaited_torrent(attempt).await.expect("query"), None);
+        let linked = db.link_replacement(arr, "episode", &[2], ItemId::new(), 5000, of(second));
+        assert_eq!(linked.await.expect("link").len(), 1);
+        f.close().await;
+    }
+}
+
+/// A hash in an Arr's queue means the one job it is still offered.
+#[tokio::test]
+async fn a_queued_hash_means_the_offered_job() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let (arr, account) = (Uuid::now_v7(), Uuid::now_v7());
+        let of = |client| NewTorrentJob {
+            arr_instance: Some(arr),
+            ..torrent(Some(client), account, 1, 1000)
+        };
+        let (one, two) = (Uuid::now_v7(), Uuid::now_v7());
+        let queued = async || {
+            db.torrent_in_queue(arr, hash(1))
+                .await
+                .expect("query")
+                .map(|j| j.id)
+        };
+        assert_eq!(queued().await, None);
+        let first = created(db, &of(one)).await;
+        db.detach_torrents(one, &[first.id], 1001)
+            .await
+            .expect("detach");
+        assert_eq!(queued().await, None);
+        let again = created(db, &of(one)).await;
+        assert_eq!(queued().await, Some(again.id));
+        created(db, &of(two)).await;
+        assert_eq!(queued().await, None, "two clients of that Arr have it");
+        let other = db.torrent_in_queue(Uuid::now_v7(), hash(1)).await;
+        assert_eq!(other.expect("query"), None);
+        let hashes = db.torrent_hashes(arr).await.expect("query");
+        assert_eq!(hashes.into_iter().collect::<Vec<_>>(), [hash(1)]);
+        f.close().await;
+    }
+}

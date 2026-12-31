@@ -1265,6 +1265,30 @@ async fn the_health_of_hosted_files_is_told_over_the_api() {
     assert_eq!(main["files"]["suspected"], 1, "{main}");
     assert_eq!(main["action"], "wait");
 
+    // While the account serves nothing, that is told once. The list keeps what it knows of
+    // each file.
+    let off = json!([{
+        "id": hosted::ACCOUNT, "name": "main", "service": "torbox", "enabled": false,
+    }]);
+    let (status, _) = server.patch(json!({"debrid": {"accounts": off}})).await;
+    assert_eq!(status, 200);
+    let list = server.get("health/hosted/files?state=suspected").await;
+    assert_eq!(list["files"][0]["health"]["state"], "suspected", "{list}");
+    let one = server.get(&format!("files/{}/hosted", lost.0)).await;
+    assert_eq!(one["state"], "account_down");
+    assert_eq!(
+        one["summary"],
+        "The account main is switched off. Switch it on to play again."
+    );
+    let main = server.get("health/hosted").await["accounts"][0].clone();
+    assert_eq!(main["serves"], false);
+    assert!(
+        main["summary"]
+            .as_str()
+            .unwrap()
+            .ends_with("2 files cannot be played.")
+    );
+
     // Each kind of file has its own checks.
     for (method, path) in [("GET", "hosted"), ("POST", "check-access")] {
         let other = format!("files/{}/{path}", usenet.id.0);
