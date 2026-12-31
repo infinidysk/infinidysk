@@ -1507,7 +1507,7 @@
       "categories_hint": "Folder names under /content, as they appear there, one per entry; case does not matter. In a folder an enabled Arr downloads into, only downloads added with the unread cleanup key qualify, even when listed.",
       "category": "Category folder {{n, number}}",
       "days": "Unread for",
-      "days_hint": "A download goes once none of its files was played for this long. At least 7.",
+      "days_hint": "A download goes once none of its files was played for this long. At least 7 days.",
       "remove_category": "Remove category folder {{n, number}}"
     },
     "window": {

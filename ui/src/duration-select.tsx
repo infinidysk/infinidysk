@@ -48,8 +48,7 @@ export function DurationSelect<T extends Days>({
     <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
       <Select
         disabled={disabled}
-        // A special value that is typed in as a number still shows by its name.
-        value={open && value !== special?.value ? "custom" : String(value)}
+        value={open ? "custom" : String(value)}
         onValueChange={(chosen) => {
           if (chosen === "custom") {
             const start = value === null || value === special?.value ? (choices[0] ?? min) : value;
@@ -63,7 +62,8 @@ export function DurationSelect<T extends Days>({
         }}
       >
         <SelectTrigger id={id} aria-label={label} className="min-w-40 flex-1">
-          <SelectValue />
+          {/* A special value that is typed in as a number still shows by its name. */}
+          <SelectValue>{open && value === special?.value ? special?.label : undefined}</SelectValue>
         </SelectTrigger>
         <SelectContent
           onCloseAutoFocus={(event) => {
@@ -71,6 +71,7 @@ export function DurationSelect<T extends Days>({
             if (!picked.current) return;
             picked.current = false;
             event.preventDefault();
+            number.current?.focus();
             number.current?.select();
           }}
         >

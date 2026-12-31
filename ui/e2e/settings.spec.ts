@@ -483,6 +483,8 @@ test("a cleared number blocks the save, and a typed 0 is saved", async ({ signed
   await expect(page.getByText(msg("settings.save.unsaved"))).toBeHidden();
   await expect(days).toHaveValue("0");
   expect((await savedSettings(page)).queue.nzb_retention_days).toBe(0);
+  await chooseDuration(page, unused, msg("settings.imports.retention_none"));
+  await expect(days).toHaveCount(0);
   await page.reload();
   await expect(list).toContainText(msg("settings.imports.retention_none"));
   await expect(days).toHaveCount(0);
