@@ -134,6 +134,8 @@ pub struct HostedFileRow {
     added: i64,
     /// Whether an Arr has it.
     owned: bool,
+    /// Its own state, also while its account serves nothing: `GET /health/hosted` tells that
+    /// once for the account.
     health: HostedFileHealth,
 }
 
@@ -188,7 +190,7 @@ pub async fn get_hosted_files(
                 size_bytes: file.size,
                 added: item.created_at,
                 owned: file.handoff == HandoffState::Imported,
-                health: HostedFileHealth::of(&file, context),
+                health: HostedFileHealth::row(&file, context),
             }
         })
         .collect();
