@@ -57,6 +57,17 @@ async fn an_arr_is_known_by_the_login_its_own_test_uses() {
     let tv = [("category", "tv")];
     assert_eq!(rig.add_file(&sid, pack.torrent(), &tv).await.body, "Ok.");
     assert!(asked_to_look(&rig).await, "its files need an owner soon");
+    let second = Pack::single("Part 2.mkv", 50_000);
+    rig.add_file(&sid, second.torrent(), &tv).await;
+    assert!(!asked_to_look(&rig).await, "only for the first");
+    let later = |after| rig.qbit.shift(ONE, after);
+    later(Duration::from_mins(1));
+    rig.rows(&sid).await;
+    assert!(asked_to_look(&rig).await);
+    // Nobody is found, so it asks less and less, whatever the app adds.
+    later(Duration::from_mins(1));
+    rig.add_file(&sid, pack.torrent(), &tv).await;
+    assert!(!asked_to_look(&rig).await);
     let row = rig.db.client_torrents(ONE).await.unwrap().remove(0);
     assert_eq!(row.arr_instance, None);
 
@@ -70,6 +81,25 @@ async fn an_arr_is_known_by_the_login_its_own_test_uses() {
         !asked_to_look(&rig).await,
         "its own test is no reason to look"
     );
+
+    // Its Arr is known. Another caller or another category can be a second app.
+    later(Duration::from_mins(1));
+    let sid = rig.session(1).await;
+    rig.rows(&sid).await;
+    assert!(!asked_to_look(&rig).await, "it signed in from there before");
+    let new = [("category", "more")];
+    rig.post(&sid, "torrents/createCategory", &new).await;
+    rig.rows(&sid).await;
+    assert!(asked_to_look(&rig).await);
+    let second = rig.session_from(1, [10, 0, 0, 2]).await;
+    rig.rows(&second).await;
+    assert!(!asked_to_look(&rig).await, "once a minute");
+    later(Duration::from_mins(1));
+    rig.rows(&sid).await;
+    assert!(asked_to_look(&rig).await, "it is not forgotten");
+    later(Duration::from_mins(1));
+    rig.rows(&second).await;
+    assert!(!asked_to_look(&rig).await);
 
     // Neither the SAB list nor what an NZB must contain knows of it.
     let status = rig.discovery.status();

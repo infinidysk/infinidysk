@@ -13,7 +13,7 @@
 //!   state of an account or a service.
 //! - After an accepted torrent failed, only a person gets it further.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -73,6 +73,8 @@ const LOGIN_WARN_EVERY_MS: i64 = 5 * 60 * 1000;
 /// How soon discovery looks again for the Arr behind a login, at first and in the end.
 const LOOK_AGAIN: Duration = Duration::from_mins(1);
 const LOOK_SELDOM: Duration = Duration::from_hours(1);
+/// Callers of a login to remember; a container gets a new address now and then.
+const MAX_CALLERS: usize = 32;
 
 const REFUSED: &str = "Fails.";
 
@@ -93,9 +95,29 @@ pub struct Qbit {
 struct Calls {
     /// Unix milliseconds of the last one.
     last: i64,
-    /// While no Arr is known to use the login: when to look for it, and how long after.
-    look_at: Instant,
-    look_again: Duration,
+    /// Who signed in with it.
+    callers: HashSet<auth::throttle::Client>,
+    /// Whether something points to another app since the Arrs were last looked at for it: a
+    /// new caller or a new category.
+    news: bool,
+    /// When that look was, and how long to wait for the next while no Arr uses the login.
+    looked: Option<Instant>,
+    pause: Duration,
+    /// Whether it added a torrent while no Arr was known to use it.
+    added: bool,
+}
+
+impl Default for Calls {
+    fn default() -> Self {
+        Self {
+            last: 0,
+            callers: HashSet::new(),
+            news: false,
+            looked: None,
+            pause: LOOK_AGAIN,
+            added: false,
+        }
+    }
 }
 
 /// Why a torrent was not taken.
@@ -258,33 +280,51 @@ impl Qbit {
     }
 
     /// Notes a call of `client`. An Arr that was just set up is found by its first calls, not
-    /// at the next hourly look: until it is known, nobody can tell whose files its jobs are.
+    /// at the next hourly look: until it is known, nobody can tell whose files its jobs are,
+    /// or that it shares a login. The first torrent does not wait for the next look: the import
+    /// can follow within seconds, and an Arr nobody knows sends no event of it.
     fn called(&self, client: Uuid, adds: bool) {
         let now = Instant::now();
         let known = !self.discovery.torrent_users(client).is_empty();
         let mut calls = self.calls();
-        let seen = calls.entry(client).or_insert(Calls {
-            last: 0,
-            look_at: now,
-            look_again: LOOK_AGAIN,
-        });
+        let seen = calls.entry(client).or_default();
         seen.last = now_ms();
         if known {
-            seen.look_again = LOOK_AGAIN;
-            return;
+            seen.pause = LOOK_AGAIN;
         }
-        if now < seen.look_at && !(adds && seen.look_again > LOOK_AGAIN) {
+        let first = adds && !known && !std::mem::replace(&mut seen.added, true);
+        let pause = if seen.news { LOOK_AGAIN } else { seen.pause };
+        let waits = known && !seen.news || seen.looked.is_some_and(|at| now - at < pause);
+        if waits && !first {
             return;
         }
         // An app that is no Arr of the settings is never found, so ask less and less.
-        seen.look_at = now + seen.look_again;
-        seen.look_again = if adds {
-            LOOK_AGAIN
-        } else {
-            (seen.look_again * 2).min(LOOK_SELDOM)
-        };
+        if !seen.news && !first {
+            seen.pause = (seen.pause * 2).min(LOOK_SELDOM);
+        }
+        seen.looked = Some(now);
+        seen.news = false;
         drop(calls);
         self.discovery.rediscover();
+    }
+
+    /// Makes the last look for the Arr of `client` `by` older.
+    #[cfg(test)]
+    pub(crate) fn shift(&self, client: Uuid, by: Duration) {
+        if let Some(seen) = self.calls().get_mut(&client) {
+            seen.looked = seen.looked.and_then(|at| at.checked_sub(by));
+        }
+    }
+
+    /// Notes that `caller` signed in as `client`. Its next call looks for its Arr.
+    fn signed_in(&self, client: Uuid, caller: auth::throttle::Client) {
+        let mut calls = self.calls();
+        let seen = calls.entry(client).or_default();
+        if seen.callers.len() >= MAX_CALLERS {
+            seen.callers.clear();
+        }
+        seen.news |= seen.callers.insert(caller);
+        drop(calls);
     }
 
     // --- Logging in
@@ -308,8 +348,9 @@ impl Qbit {
             .log_in(caller, &clients, &username, &password, Instant::now());
         match sid {
             Ok((sid, client)) => {
-                if let Some(Probe(nonce)) = extensions.get::<Probe>() {
-                    self.discovery.probes().logged_in(nonce, client);
+                match extensions.get::<Probe>() {
+                    Some(Probe(nonce)) => self.discovery.probes().logged_in(nonce, client),
+                    None => self.signed_in(client, caller),
                 }
                 (
                     [(
@@ -606,6 +647,8 @@ impl Qbit {
             self.db()
                 .write_config(&[(CATEGORIES_KEY, &made)], &[])
                 .await?;
+            // Its next call looks for its Arr. Behind a reverse proxy all apps have one address.
+            self.calls().entry(client.id).or_default().news = true;
         }
         Ok(StatusCode::OK.into_response())
     }

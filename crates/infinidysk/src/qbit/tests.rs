@@ -165,6 +165,22 @@ impl Rig {
         cookie.split(';').next().unwrap().to_owned()
     }
 
+    /// [`Self::session`] of an app at the address `ip`.
+    pub(crate) async fn session_from(&self, n: u128, ip: [u8; 4]) -> String {
+        let client = client(n, None);
+        let form = encoded(&[
+            ("username", &client.username),
+            ("password", &client.password.0),
+        ]);
+        let mut request = post("auth/login", "", form);
+        let peer = std::net::SocketAddr::from((ip, 1));
+        let peer = axum::extract::ConnectInfo(peer);
+        request.extensions_mut().insert(peer);
+        let answer = self.send(request).await;
+        let cookie = answer.headers[header::SET_COOKIE].to_str().unwrap();
+        cookie.split(';').next().unwrap().to_owned()
+    }
+
     pub(crate) async fn get(&self, sid: &str, call: &str) -> Answer {
         let request = Request::get(format!("/qbittorrent/api/v2/{call}"))
             .header(header::COOKIE, sid)
@@ -472,6 +488,7 @@ async fn a_refusal_lets_the_app_take_another_release_and_keeps_the_reason() {
     let none = [tv, ("ratioLimit", "-2"), ("seedingTimeLimit", "0")];
     let answer = rig.add_file(&sid, free.torrent(), &none).await;
     assert_eq!(answer.body, "Ok.");
+    rig.row(&sid, |row| row["state"] == "stoppedUP").await;
     let hash = [("hashes", free.hash())];
     rig.post(&sid, "torrents/delete", &hash).await;
 
