@@ -1122,7 +1122,8 @@ mod tests {
         check_imported_pointers(true).await;
     }
 
-    /// A Sonarr with three files. Its history knows two, as downloads of the old app.
+    /// A Sonarr with three files. Its history knows one as a torrent of the old app, and one
+    /// as the download of a SAB client that used the same names.
     async fn sonarr() -> Arr {
         use axum::Json;
         use serde_json::json;
@@ -1137,11 +1138,15 @@ mod tests {
                     {"id": 93, "seriesId": 5, "path": "/tv/3.mkv"}
                 ]),
                 "/api/v3/history" => {
-                    let records = [(91, "202/1.mkv"), (93, "201/201.mkv")].map(|(id, dropped)| {
+                    let records = [
+                        (91, "202/1.mkv", format!("{:040X}", 2)),
+                        (93, "201/201.mkv", Uuid::now_v7().to_string()),
+                    ];
+                    let records = records.map(|(id, dropped, download)| {
                         json!({
                             "id": id,
                             "eventType": "downloadFolderImported",
-                            "downloadId": format!("{id:040X}"),
+                            "downloadId": download,
                             "data": {
                                 "droppedPath": format!("/data/links/tv-1/{dropped}"),
                                 "importedPath": format!("/tv/{}.mkv", id - 90),
@@ -1209,7 +1214,7 @@ mod tests {
             let target = Path::new("/mnt/decypharr").join(target);
             std::os::unix::fs::symlink(target, lib.path().join(name)).unwrap();
         }
-        // The history knows this one as a download too, but no link leads to it from here.
+        // No link leads from this one to the torrent file with the names of its download.
         std::fs::write(lib.path().join("3.mkv"), "x").unwrap();
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../import/tests/fixtures/decypharr/debrid-v272");
