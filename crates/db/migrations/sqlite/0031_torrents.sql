@@ -93,6 +93,7 @@ WHERE intent IS NOT NULL;
 CREATE UNIQUE INDEX torrent_jobs_reserved ON torrent_jobs (reserved_parent, reserved_name_folded)
 WHERE reserved_parent IS NOT NULL;
 CREATE INDEX torrent_jobs_hash ON torrent_jobs (info_hash, client_id, generation);
+CREATE INDEX torrent_jobs_client ON torrent_jobs (client_id, created_at) WHERE client_visible;
 CREATE INDEX torrent_jobs_active ON torrent_jobs (created_at) WHERE state < 6;
 CREATE INDEX torrent_jobs_finished ON torrent_jobs (finished_at) WHERE history_visible;
 CREATE INDEX torrent_jobs_account ON torrent_jobs (account_id);
@@ -107,7 +108,8 @@ CREATE TABLE torrent_sources (
     data BLOB NOT NULL
 );
 
--- Which bytes a hosted item serves, and what is known about access to them.
+-- Which bytes a hosted item serves, and what is known about access to them. `info_hash` is
+-- the one the account shows for its item; a service can file a torrent under another.
 CREATE TABLE torrent_files (
     item_id BLOB PRIMARY KEY NOT NULL REFERENCES items (id) ON DELETE CASCADE,
     job_id BLOB NOT NULL REFERENCES torrent_jobs (id),
@@ -129,6 +131,8 @@ CREATE TABLE torrent_files (
     presence_at BIGINT,
     listed_at BIGINT,
     missed_at BIGINT,
+    -- Since when every lookup has said that the service cannot serve the file now.
+    unavailable_at BIGINT,
     checked_at BIGINT,
     check_reason TEXT,
     next_check_at BIGINT,
