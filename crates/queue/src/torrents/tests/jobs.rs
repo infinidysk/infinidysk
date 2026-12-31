@@ -408,6 +408,40 @@ async fn a_lost_item_fails_the_job_and_a_retry_adds_it_again() {
     }
 }
 
+/// Somebody selected other files in the account. Once they removed that item, the first
+/// retry adds the torrent anew.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_selection_is_forgotten_with_its_item() {
+    for state in [TorrentState::Resolving, TorrentState::Verifying] {
+        for rig in Rig::each(Options::real_debrid).await {
+            let pack = season("Pack");
+            rig.hold(&pack, FAST);
+            let theirs = rig.fake.users_item_with(&pack, Stage::Ready, &[0]);
+            let torrents = rig.boot();
+            torrents.running_for_long();
+            // As long as this is set, one file is all that the job wants.
+            let blocked = vec!["*Two*".to_owned()];
+            torrents.queue.update_rules(|r| r.blocklist = blocked);
+            let mut job = torrents.store(grab(&pack)).await;
+            while job.state != state {
+                torrents.step(&mut job, None).await.unwrap();
+                job = rig.job(job.id).await;
+            }
+            torrents.queue.update_rules(|r| r.blocklist.clear());
+            let job = torrents.finish_job(job.id).await;
+            assert_eq!(job.state, TorrentState::Failed, "{state:?}: {job:?}");
+            assert!(job.last_error.unwrap().contains("selected"), "{state:?}");
+
+            rig.fake.remove_item(&theirs);
+            let torrents = rig.boot();
+            torrents.retry(job.id).await.unwrap().unwrap();
+            let job = torrents.finish_job(job.id).await;
+            assert_eq!(job.state, TorrentState::Completed, "{state:?}: {job:?}");
+            rig.database.close().await;
+        }
+    }
+}
+
 /// A tracker with a passkey is never passed on, so a download could wait for ever. What the
 /// service has already does not need it.
 #[tokio::test(flavor = "multi_thread")]

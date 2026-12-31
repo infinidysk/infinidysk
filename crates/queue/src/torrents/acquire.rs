@@ -501,7 +501,7 @@ impl Torrents {
             self.choose_there(job, account, remote, &layout, &choice)
                 .await?;
         } else if service == Service::RealDebrid && !covered(remote, &layout, &choice) {
-            return Err(Stop::End(format!(
+            return Err(Stop::Lost(format!(
                 "This torrent has other files selected in the Real-Debrid account. {OTHER_FILES}"
             )));
         }
