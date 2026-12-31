@@ -2854,6 +2854,9 @@ mod tests {
             let limit = HOSTED_READ..HOSTED_READ + Duration::from_millis(5);
             assert!(limit.contains(&took), "{took:?}");
         }
+        // The reader is free, but this one has no time left.
+        let past = tokio::time::Instant::now() - HOSTED_READ;
+        assert!(file.read(5, 0, 4096, past.into_std()).await.is_err());
         let mut slot = file.reader.lock().await;
         let failed = slot.as_ref().unwrap().failed;
         assert_eq!(failed, 3, "a read without time left does not start");
