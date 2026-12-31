@@ -1226,28 +1226,6 @@ impl Health {
             .filter(|a| a.profile.repairs() || recorded.contains(&a.id))
             .cloned()
             .partition(|a| a.profile.repairs() && (self.eligible)(a));
-        // A recorded owner that cannot repair still owns it, so it is never unowned.
-        let unrepairable = skipped
-            .iter()
-            .filter(|a| recorded.contains(&a.id))
-            .map(|a| {
-                if a.profile.repairs()
-                    && !matches!(
-                        (self.category_owner)(a, folder),
-                        crate::CategoryMatch::Failed(_)
-                    )
-                {
-                    return Lookup::Failed {
-                        message: format!("waiting to verify {}", a.name),
-                        transient: true,
-                    };
-                }
-                Lookup::Unrepairable(format!(
-                    "{} owns it but cannot be asked for a replacement",
-                    a.name
-                ))
-            })
-            .max_by_key(|owner| matches!(owner, Lookup::Failed { .. }));
         let dir_name = job_dir.rsplit('/').next().unwrap_or_default();
         // Instances whose webhook told us they own it go first.
         instances.sort_by_key(|a| !recorded.contains(&a.id));
@@ -1288,26 +1266,39 @@ impl Health {
                 }
             }
         }
+        // A peer skipped during discovery may still have import history,
+        // even if a link-only Arr owns the file or shares its category.
+        // Keep permanent discovery failures on the normal repair budget.
+        let mut failed_identity = None;
+        for arr in skipped.iter().filter(|a| a.profile.repairs()) {
+            if let crate::CategoryMatch::Failed(reason) = (self.category_owner)(arr, folder)
+                && !(self.eligible)(arr)
+            {
+                failed_identity = Some(Lookup::Failed {
+                    message: format!("{} discovery failed: {reason}", arr.name),
+                    transient: false,
+                });
+                continue;
+            }
+            return Ok(Lookup::Failed {
+                message: format!("waiting to check {} import history", arr.name),
+                transient: true,
+            });
+        }
         if !failures.is_empty() {
             return Ok(Lookup::Failed {
                 message: failures.join("; "),
                 transient,
             });
         }
-        if let Some(unrepairable) = unrepairable {
-            return Ok(unrepairable);
+        if let Some(arr) = skipped.iter().find(|a| recorded.contains(&a.id)) {
+            return Ok(Lookup::Unrepairable(format!(
+                "{} owns it but cannot be asked for a replacement",
+                arr.name
+            )));
         }
-        if let Some(result) = self.category_fallback(item) {
+        if let Some(result) = self.category_fallback(item).or(failed_identity) {
             return Ok(result);
-        }
-        // Discovery may have finished during another Arr's history lookup.
-        // An eligible Arr now bypasses the category fallback, but we never
-        // checked its history. Retry before declaring this download unowned.
-        if let Some(arr) = skipped.iter().find(|a| a.profile.repairs()) {
-            return Ok(Lookup::Failed {
-                message: format!("waiting to check {} import history", arr.name),
-                transient: true,
-            });
         }
         if configured.is_empty() {
             return Ok(Lookup::Unowned(

@@ -5560,10 +5560,18 @@ async fn new_damage_waits_for_the_repair_cooldown_or_a_free_slot() {
 /// before Radarr returns, so the category fallback no longer covers it.
 #[tokio::test]
 async fn discovery_finishing_during_another_lookup_retries_before_deletion() {
+    let (log, sonarr) = fake_sonarr().await;
+    check_skipped_history(log, sonarr, None).await;
+}
+
+async fn check_skipped_history(
+    log: Log,
+    sonarr: watch::Receiver<Vec<Arr>>,
+    holy_claim: Option<bool>,
+) {
     let (articles, len) = mkv("identity");
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
-    let (db, item, _) = import(&server, &articles, len).await;
-    let (log, sonarr) = fake_sonarr().await;
+    let (db, item, job) = import(&server, &articles, len).await;
     let (ready, identified) = watch::channel(false);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let radarr = Arr {
@@ -5578,13 +5586,31 @@ async fn discovery_finishing_during_another_lookup_retries_before_deletion() {
         async { Json(json!({"records":[]})) }
     });
     tokio::spawn(async move { axum::serve(listener, api).await });
-    let (_tx, arr) = watch::channel(vec![radarr, sonarr.borrow()[0].clone()]);
+    let mut instances = vec![radarr, sonarr.borrow()[0].clone()];
+    if let Some(recorded) = holy_claim {
+        let holy = Arr {
+            id: uuid::Uuid::now_v7(),
+            profile: Profile::HolyArrs,
+            name: "shows".into(),
+            api_key: "placeholder-shows".into(),
+            url: "http://127.0.0.1:9/sonarr".into(),
+        };
+        if recorded {
+            assert!(
+                db.record_link_owner(holy.id, &item, Some(22), "/tv/a.mkv", Some(job), true)
+                    .await
+                    .unwrap()
+            );
+        }
+        instances.push(holy);
+    }
+    let (_tx, arr) = watch::channel(instances);
     let (_settings_tx, settings) = watch::channel(Settings::default());
     let verified = identified.clone();
     let health = Health::new(db.clone(), client(&server), arr, settings)
         .unwrap()
         .with_arr_identity(
-            move |a| a.profile == Profile::Radarr || *verified.borrow(),
+            move |a| a.profile != Profile::Sonarr || *verified.borrow(),
             |_| Some(Box::new(())),
         )
         .with_category_owner(|_, _| CategoryMatch::Owned)
@@ -5613,5 +5639,39 @@ async fn discovery_finishing_during_another_lookup_retries_before_deletion() {
             .iter()
             .any(|call| call.starts_with("GET /api/v3/history"))
     );
+    if holy_claim.is_some() {
+        assert!(
+            log.0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call == "POST /api/v3/command")
+        );
+    }
     assert!(db.item(item.id).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_holyarrs_claim_or_category_cannot_hide_a_repairable_peer() {
+    // Keep the original file at its imported path so Sonarr must replace it.
+    async fn original(log: State<Log>, request: Request) -> Json<Value> {
+        let file = request.uri().path() == "/api/v3/episodefile/7";
+        let mut result = sonarr(log, request).await;
+        if file {
+            result["path"] = json!("/tv/a.strm");
+        } else if let Some(path) = result.pointer_mut("/records/0/data/importedPath") {
+            *path = json!("/tv/a.strm");
+        }
+        result
+    }
+    for recorded in [false, true] {
+        let log: Log = Arc::default();
+        let sonarr = serve_arr(
+            axum::Router::new()
+                .fallback(original)
+                .with_state(Arc::clone(&log)),
+        )
+        .await;
+        check_skipped_history(log, sonarr, Some(recorded)).await;
+    }
 }
