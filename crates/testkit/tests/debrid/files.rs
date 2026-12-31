@@ -404,18 +404,19 @@ async fn real_debrid_repeats_a_dead_link_for_a_while() {
         (ended.status, ended.header("x-error")),
         (404, "invalid_download_code")
     );
-    assert_eq!(client.url(&id, 0).await, url);
-    service.advance(Duration::from_secs(80));
-    let renewed = client.url(&id, 0).await;
-    assert_ne!(renewed, url);
-    // The next time it is the newer one that comes back.
-    service.host().expire_links();
-    assert_eq!(client.url(&id, 0).await, renewed);
-    service.advance(Duration::from_secs(80));
-    let renewed = client.url(&id, 0).await;
+    // Each time it is the newest one that comes back, however many are dead by then.
+    let mut newest = url;
+    for _ in 0..6 {
+        service.host().expire_links();
+        assert_eq!(client.url(&id, 0).await, newest);
+        service.advance(Duration::from_secs(80));
+        let renewed = client.url(&id, 0).await;
+        assert_ne!(renewed, newest);
+        newest = renewed;
+    }
 
     service.set_quota_spent(true);
-    let spent = client.read(&renewed, 0..5).await;
+    let spent = client.read(&newest, 0..5).await;
     assert_eq!(
         (spent.status, spent.header("x-error")),
         (503, "bytes_limit_reached")
