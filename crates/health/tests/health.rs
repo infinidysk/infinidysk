@@ -5816,6 +5816,19 @@ async fn hide_for_reconciliation(db: &Db, item: &Item) -> infinidysk_db::HealthS
     status
 }
 
+async fn move_pointer(db: &Db, id: ItemId, old: i64) {
+    db.move_owner(
+        uuid::Uuid::nil(),
+        id,
+        Some(old),
+        "/tv/a.mkv",
+        "/tv/a.strm",
+        true,
+    )
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn a_library_rescan_preserves_the_hidden_repair_until_the_file_id_settles() {
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -5826,19 +5839,6 @@ async fn a_library_rescan_preserves_the_hidden_repair_until_the_file_id_settles(
     }
 
     // Sonarr already reports file 7. The converter still has file 5.
-    async fn move_pointer(db: &Db, id: ItemId) {
-        db.move_owner(
-            uuid::Uuid::nil(),
-            id,
-            Some(5),
-            "/tv/a.mkv",
-            "/tv/a.strm",
-            true,
-        )
-        .await
-        .unwrap();
-    }
-
     let (articles, len) = mkv("remap");
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
     for timing in [Move::Before, Move::DuringLookup, Move::DuringGrab] {
@@ -5872,7 +5872,7 @@ async fn a_library_rescan_preserves_the_hidden_repair_until_the_file_id_settles(
             .unwrap();
         }
         if timing == Move::Before {
-            move_pointer(&db, item.id).await;
+            move_pointer(&db, item.id, 5).await;
         }
         let log: Log = Arc::default();
         let calls = Arc::clone(&log);
@@ -5889,7 +5889,7 @@ async fn a_library_rescan_preserves_the_hidden_repair_until_the_file_id_settles(
                     }
                 };
                 if convert {
-                    move_pointer(&moving, item.id).await;
+                    move_pointer(&moving, item.id, 5).await;
                 }
                 sonarr(State(calls), req).await
             }
@@ -6009,6 +6009,138 @@ async fn every_recorded_owner_must_confirm_replacement_and_no_link_hold_can_rema
         assert_eq!(
             checks.iter().any(|c| c.repair == Repair::Replaced),
             peer == Peer::Replaced
+        );
+    }
+}
+
+/// A rescan can discard the old file ID or finish before a slow Arr read returns.
+/// Neither case lets health act on the previous owner information.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rescan_during_arr_reads_preserves_the_repair_and_its_budget() {
+    use axum::http::StatusCode;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum During {
+        ExpiredHistory,
+        DeleteGuard,
+        File,
+        Queue,
+        FailedGrab,
+    }
+
+    let (articles, len) = mkv("remap");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    for during in [
+        During::ExpiredHistory,
+        During::DeleteGuard,
+        During::File,
+        During::Queue,
+        During::FailedGrab,
+    ] {
+        let (db, item, job) = import(&server, &articles, len).await;
+        let instance = uuid::Uuid::nil();
+        let old = if during == During::File { 5 } else { 7 };
+        db.record_owner(instance, item.id, Some(old), "/tv/a.mkv", Some(job))
+            .await
+            .unwrap();
+        let log: Log = Arc::default();
+        let calls = Arc::clone(&log);
+        let moving = db.clone();
+        let arr = serve_arr(axum::Router::new().fallback(move |req: Request| {
+            let calls = Arc::clone(&calls);
+            let moving = moving.clone();
+            async move {
+                let path = req.uri().path();
+                let query = req.uri().query().unwrap_or_default();
+                let file = path == "/api/v3/episodefile/7";
+                let failed = query.contains("downloadId=new") && query.contains("eventType=4");
+                let convert = match during {
+                    During::ExpiredHistory | During::File => file,
+                    During::Queue => path == "/api/v3/queue/details",
+                    During::FailedGrab => failed,
+                    During::DeleteGuard => false,
+                };
+                if convert {
+                    move_pointer(&moving, item.id, old).await;
+                    if during == During::Queue {
+                        // The rescan has already settled by the time the queue answers.
+                        assert!(moving.settle_owner(instance, item.id, Some(old), "/tv/a.strm", 8)
+                            .await.unwrap());
+                    }
+                }
+                if matches!(during, During::ExpiredHistory | During::DeleteGuard) {
+                    if path == "/api/v3/history" {
+                        return Ok(Json(json!({"records":[]})));
+                    }
+                    if file {
+                        return Err(StatusCode::NOT_FOUND);
+                    }
+                }
+                if path == "/api/v3/command" && req.method() == "GET" {
+                    return Ok(Json(json!([])));
+                }
+                if path == "/api/v3/history" && query.contains("episodeId=5") {
+                    return Ok(Json(json!({"records":[{
+                        "id":40, "downloadId":"new", "date":jiff::Timestamp::now().to_string(), "data":{}
+                    }]})));
+                }
+                if failed {
+                    return Ok(Json(json!({"records":[{"id":41, "downloadId":"new", "data":{}}]})));
+                }
+                Ok(sonarr(State(calls), req).await)
+            }
+        })).await;
+        let (_tx, settings) = watch::channel(Settings::default());
+        let mut health = Health::new(db.clone(), client(&server), arr, settings)
+            .unwrap()
+            .with_arr_wait(Duration::ZERO);
+        if during == During::DeleteGuard {
+            // Change the claim after the last read, just before the delete transaction.
+            let moving = db.clone();
+            health = health.with_arr_identity(
+                |_| true,
+                move |_| {
+                    tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current()
+                            .block_on(move_pointer(&moving, item.id, old));
+                    });
+                    Some(Box::new(()))
+                },
+            );
+        }
+        let before = if during == During::FailedGrab {
+            hide_for_reconciliation(&db, &item).await
+        } else {
+            assert!(health.request_repair(item.id).await.unwrap());
+            db.health(item.id).await.unwrap().unwrap().1
+        };
+        let start = infinidysk_db::now_ms();
+        assert!(health.step().await.unwrap());
+        if during == During::Queue {
+            assert_eq!(db.owner_file(instance, item.id).await.unwrap(), Some(8));
+        } else {
+            assert!(db.item_remap_pending(item.id).await.unwrap(), "{during:?}");
+        }
+        let (_, after) = db.health(item.id).await.unwrap().expect("keep the file");
+        assert_eq!(after.state, before.state, "{during:?}");
+        assert_eq!(after.repair_attempts, before.repair_attempts);
+        assert_eq!(after.hidden_until, before.hidden_until);
+        assert!(after.next_check.unwrap() >= start + 3_600_000);
+        for _ in 0..infinidysk_db::SEARCH_LIMIT {
+            assert!(
+                db.reserve_searches(instance, "episode", &[5], infinidysk_db::now_ms())
+                    .await
+                    .unwrap(),
+                "{during:?} spent a search"
+            );
+        }
+        assert!(
+            log.0
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|call| call.starts_with("GET ")),
+            "{during:?}"
         );
     }
 }

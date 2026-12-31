@@ -4,8 +4,8 @@
 use infinidysk_arr as arr;
 use infinidysk_core::{BlobId, FileMeta, ItemId, JobId, blob, media};
 use infinidysk_db::{
-    Blocklisted, Db, Finish, HealthResult, HealthState, HealthStatus, Item, Recheck, Repair,
-    now_ms,
+    ArrClaim, Blocklisted, Db, Finish, HealthResult, HealthState, HealthStatus, Item, Recheck,
+    Repair, now_ms,
     replacements::{Admission, REPLACEMENT_LIMIT, REPLACEMENT_WINDOW_MS, RepairStep},
 };
 
@@ -121,7 +121,8 @@ impl Health {
         {
             return self.defer_repair(item, status, until).await;
         }
-        if self.db.item_remap_pending(item.id).await? {
+        let claims = self.db.item_claims(item.id).await?;
+        if claims.iter().any(|claim| claim.pending) {
             let reason = "its Arr is rescanning a converted library file";
             return self.retry(item, status, reason, true).await;
         }
@@ -131,8 +132,12 @@ impl Health {
             return self.budget_spent(item, status).await;
         }
         let instances = self.arr.borrow().clone();
-        let claims = self.db.item_claims(item.id).await?;
         let lookup = self.released(writing, self.owner(item, &instances)).await?;
+        // A conversion can retire the old Arr file ID during a read. Neither
+        // a different ID nor a missing old ID then proves replacement or loss.
+        if self.db.item_claims(item.id).await? != claims {
+            return self.postpone_lookup(item, status).await;
+        }
         if !matches!(lookup, Lookup::Unowned(_) | Lookup::Unrepairable(_))
             && let Some(until) = self.playback_retry(item, status)
         {
@@ -215,6 +220,9 @@ impl Health {
                 .end_grab_wait(item, &arr, &owner, writing)
                 .await?
                 .linked();
+            if self.db.item_claims(item.id).await? != claims {
+                return self.postpone_lookup(item, status).await;
+            }
             self.hide(item, status, &arr, &job_name, attempt, now)
                 .await?;
             return match attempt {
@@ -227,7 +235,7 @@ impl Health {
         if !exhausted && let Some(attempt) = self.db.pending_fallback(item.id, arr.id).await? {
             let finished = self
                 .finish_fallback(
-                    item,
+                    (item, &claims),
                     status,
                     &arr,
                     &owner,
@@ -272,6 +280,9 @@ impl Health {
                 Ok::<_, arr::Error>((replacement, next))
             })
             .await;
+        if self.db.item_claims(item.id).await? != claims {
+            return self.postpone_lookup(item, status).await;
+        }
         let (replacement, plan) = match checked {
             Ok((replacement, Next::Ask(plan))) => (replacement, plan),
             // Only an accepted wait gets here. Its download left the queue,
@@ -586,7 +597,7 @@ impl Health {
     #[allow(clippy::too_many_arguments)] // The owner and its pending attempt share the playback guard.
     async fn finish_fallback(
         &self,
-        item: &Item,
+        (item, claims): (&Item, &[ArrClaim]),
         status: HealthStatus,
         arr: &Arr,
         owner: &arr::Owner,
@@ -595,7 +606,11 @@ impl Health {
         writing: &mut Writing,
     ) -> Result<Fallback, Error> {
         let read = arr::resume_search(&self.http, arr, job, owner);
-        let pending = match self.released(writing, read).await {
+        let pending = self.released(writing, read).await;
+        if self.db.item_claims(item.id).await? != claims {
+            return Ok(Fallback::Deferred(now_ms() + ARR_RETRY_MS));
+        }
+        let pending = match pending {
             Ok(Some(pending)) => pending,
             Ok(None) => {
                 tracing::info!(target: TARGET, path = %item.path, arr = %arr.name, "the Arr already searches for a fallback that had not reached it");
@@ -921,7 +936,7 @@ impl Health {
                 && (self.eligible)(arr)
                 && self.arr.borrow().contains(arr) =>
             {
-                self.search_again(item, status, arr, owner, *job, writing)
+                self.search_again((item, &claims), status, arr, owner, *job, writing)
                     .await?
             }
             _ => Again::No,
@@ -1033,7 +1048,7 @@ impl Health {
     /// limit holds it. An Arr call that fails for now is tried again at the next look.
     async fn search_again(
         &self,
-        item: &Item,
+        (item, claims): (&Item, &[ArrClaim]),
         status: HealthStatus,
         arr: &Arr,
         owner: &arr::Owner,
@@ -1054,7 +1069,15 @@ impl Health {
         let job = job.map(|j| j.to_string());
         if let Some(attempt) = pending {
             let finished = self
-                .finish_fallback(item, status, arr, owner, job.as_deref(), attempt, writing)
+                .finish_fallback(
+                    (item, claims),
+                    status,
+                    arr,
+                    owner,
+                    job.as_deref(),
+                    attempt,
+                    writing,
+                )
                 .await?;
             return match finished {
                 Fallback::Sent(attempt) => {
@@ -1085,7 +1108,11 @@ impl Health {
             .saturating_sub(GRAB_SLACK_MS);
         // Every read, the session's included, is done before anything is charged.
         let failed = arr::replacement_failed(&self.http, arr, job.as_deref(), owner, since);
-        let failed = match self.released(writing, failed).await {
+        let failed = self.released(writing, failed).await;
+        if self.db.item_claims(item.id).await? != claims {
+            return Ok(Again::Pending);
+        }
+        let failed = match failed {
             Ok(Some(failed)) => failed,
             Ok(None) => return Ok(Again::No),
             Err(error) => {
@@ -1179,7 +1206,7 @@ impl Health {
         item: &Item,
         status: HealthStatus,
         check: &infinidysk_db::HealthCheck,
-        (instances, claims): (&[Arr], Vec<infinidysk_db::ArrClaim>),
+        (instances, claims): (&[Arr], Vec<ArrClaim>),
         replaced_by: Option<&[uuid::Uuid]>,
     ) -> Result<bool, Error> {
         use infinidysk_db::CheckedDelete;
@@ -1221,13 +1248,12 @@ impl Health {
         };
         drop(guard);
         if result == CheckedDelete::Protected {
-            // A late move can invalidate the lookup while linking a grab
-            // or waiting for the delete transaction. Recheck fresh claims.
-            if replaced_by.is_some() && self.db.item_claims(item.id).await? != claims {
-                self.postpone_lookup(item, status).await?;
-            } else {
+            // A late move invalidates both unowned and replacement decisions.
+            if self.db.item_claims(item.id).await? == claims {
                 self.give_up(item, status, "an Arr may still use this file")
                     .await?;
+            } else {
+                self.postpone_lookup(item, status).await?;
             }
         }
         Ok(result == CheckedDelete::Deleted)
