@@ -39,10 +39,18 @@ pub struct Committed<'a> {
     /// job, and then only `path` works.
     pub offered: bool,
     /// The STRM an Arr imports instead of a link.
-    pub handoff: Option<&'a str>,
+    pub strm: Option<CommittedStrm<'a>>,
     pub size: u64,
     /// The bytes to read, all of them.
     pub range: Range<u64>,
+}
+
+/// A STRM as it was written, whatever the settings say now.
+#[derive(Clone, Copy, Debug)]
+pub struct CommittedStrm<'a> {
+    /// The completed STRM directory it is in.
+    pub root: &'a str,
+    pub path: &'a str,
 }
 
 /// Why a committed file could not be read.
@@ -61,11 +69,6 @@ pub trait CommittedReader: Send + Sync {
     /// Opens `file` and reads its range. An error keeps the job unfinished, and it is tried
     /// again.
     fn read_back<'a>(&'a self, file: Committed<'a>) -> Answer<'a, (), ReadBackError>;
-}
-
-/// Keeps both publishers from choosing folders, writing handoffs and committing.
-pub struct PublishHold<'a> {
-    _serial: MutexGuard<'a, ()>,
 }
 
 /// The outputs of a reservation that `keep` accepts, to take back.
@@ -165,7 +168,8 @@ impl Torrents {
             draft.category = names::sanitize(&job.category).unwrap_or_else(|| "default".to_owned());
             // Somebody deleted the folder this job published before. Its outputs go before
             // their record does.
-            if let Ok(old) = self.reservation(job.id).await {
+            let old = self.db.torrent_reservation(job.id).await?;
+            if let Some(old) = old.and_then(|data| Reservation::decode(&data).ok()) {
                 self.withdraw(&old).await?;
             }
         }
@@ -361,7 +365,10 @@ impl Torrents {
                 item: file.item,
                 path: &item.path,
                 offered: job.client_visible,
-                handoff: written.get(&file.item).map(|o| o.path.as_str()),
+                strm: written.get(&file.item).map(|o| CommittedStrm {
+                    root: &reservation.root,
+                    path: &o.path,
+                }),
                 size: file.size,
                 range: start..file.size.min(start + READ_BACK_BYTES),
             };
@@ -442,19 +449,15 @@ fn published(draft: &Reservation, file: &ReservedFile) -> PublishedFile {
 }
 
 impl Queue {
-    /// Waits until no job is being published, and keeps it so.
-    pub async fn hold_publishing(&self) -> PublishHold<'_> {
-        PublishHold {
-            _serial: self.serial.lock().await,
-        }
+    /// Waits until no job of either kind is choosing its folder, writing its handoff or
+    /// committing, and keeps it so.
+    pub(super) async fn hold_publishing(&self) -> MutexGuard<'_, ()> {
+        self.serial.lock().await
     }
 
     /// Removes the handoff files of torrent jobs that no Arr can import any more, where they
-    /// still hold what was written. The hold covers reading the records to forgetting them.
-    pub async fn sweep_torrent_handoffs(
-        &self,
-        _hold: &PublishHold<'_>,
-    ) -> Result<(), infinidysk_db::Error> {
+    /// still hold what was written.
+    pub async fn sweep_torrent_handoffs(&self) -> Result<(), infinidysk_db::Error> {
         let mut jobs: BTreeMap<JobId, Vec<Handoff>> = BTreeMap::new();
         for handoff in self.db().stale_torrent_handoffs().await? {
             if let Some(job) = handoff.job {
@@ -462,6 +465,11 @@ impl Queue {
             }
         }
         for (job, handoffs) in jobs {
+            // For each job by itself, so an import waits for one of them at most. No torrent
+            // takes over a path between the look at a file and its removal. A record that
+            // moved to another job since names that job, and stays.
+            let _writing = self.db().write_permit().await;
+            let _hold = self.hold_publishing().await;
             let stored = self.db().torrent_reservation(job).await?;
             let Some(reservation) = stored.and_then(|data| Reservation::decode(&data).ok()) else {
                 continue;
