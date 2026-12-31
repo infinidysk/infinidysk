@@ -102,6 +102,25 @@ test("a page that cannot load says so and opens by itself", async ({ signedIn: p
   }).toPass();
 });
 
+// The page asks for these two things before it shows anything.
+for (const first of ["/api/v1/upgrade/status", "/api/v1/auth"]) {
+  test(`a page that cannot load keeps saying so while it tries again (${first})`, async ({ signedIn: page }) => {
+    let answers = true;
+    await page.clock.install();
+    // First an error, and then no answer at all, as from a host that is gone.
+    await page.route((url) => url.pathname === first, (route) => (answers ? route.fulfill({ status: 502, body: "Bad Gateway" }) : undefined));
+    await page.goto(MAIN.overview.path);
+    const notice = page.getByText(msg("connection.unreachable.description"));
+    await expect(notice).toBeVisible();
+    answers = false;
+    const retry = page.waitForRequest((request) => new URL(request.url()).pathname === first);
+    await page.clock.runFor(3_000);
+    await retry;
+    await page.clock.runFor(1_000);
+    await expect(notice).toBeVisible();
+  });
+}
+
 test("Overview names a check it could not make, and keeps its chart when a refresh fails", async ({ signedIn: page }) => {
   await page.clock.install();
   let failing = ["/api/v1/health/summary"];
