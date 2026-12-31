@@ -11,6 +11,7 @@ use infinidysk_core::crypt::{BLOCK, Chain, Chains};
 use infinidysk_core::trace::Trace;
 use infinidysk_core::wait::Watch;
 use infinidysk_core::{BlobId, FileMeta, Par2Proof, Segments, repair::Omitted};
+use infinidysk_debrid::RangeReader;
 use infinidysk_nntp::{Client, Expect};
 use infinidysk_stream::{
     Access, Budget, Cache, Filler, Gaps, Layout, Report, Segment, SegmentReader,
@@ -41,6 +42,8 @@ pub enum Reader {
     Parts(PartsReader),
     Crypt(Box<CryptReader>),
     Live(Box<crate::live::LiveReader>),
+    /// A file a debrid account serves, checked and read ahead by its own reader.
+    Hosted(Box<RangeReader>),
 }
 
 impl Reader {
@@ -265,7 +268,7 @@ impl Reader {
 
     pub(crate) fn with_access(self, access: Access) -> Self {
         match self {
-            Self::Memory(_) | Self::Live(_) => self,
+            Self::Memory(_) | Self::Live(_) | Self::Hosted(_) => self,
             Self::Segments(r) => Self::Segments(r.with_access(access)),
             Self::Parts(mut r) => {
                 r.inner = r.inner.with_access(access);
@@ -282,7 +285,7 @@ impl Reader {
     #[must_use]
     pub(crate) fn with_gaps(self, gaps: Arc<Gaps>) -> Self {
         match self {
-            Self::Memory(_) | Self::Live(_) => self,
+            Self::Memory(_) | Self::Live(_) | Self::Hosted(_) => self,
             Self::Segments(r) => Self::Segments(r.with_gaps(gaps)),
             Self::Parts(mut r) => {
                 r.inner = r.inner.with_gaps(gaps);
@@ -299,7 +302,7 @@ impl Reader {
     #[must_use]
     pub(crate) fn with_item(self, item: impl std::fmt::Display + Copy) -> Self {
         match self {
-            Self::Memory(_) | Self::Live(_) => self,
+            Self::Memory(_) | Self::Live(_) | Self::Hosted(_) => self,
             Self::Segments(r) => Self::Segments(r.with_item(item)),
             Self::Parts(mut r) => {
                 r.inner = r.inner.with_item(item);
@@ -316,7 +319,7 @@ impl Reader {
     #[must_use]
     pub(crate) fn with_watch(self, watch: Arc<Watch>) -> Self {
         match self {
-            Self::Memory(_) | Self::Live(_) => self,
+            Self::Memory(_) | Self::Live(_) | Self::Hosted(_) => self,
             Self::Segments(r) => Self::Segments(r.with_watch(watch)),
             Self::Parts(mut r) => {
                 r.inner = r.inner.with_watch(watch);
@@ -333,7 +336,7 @@ impl Reader {
     #[must_use]
     pub(crate) fn into_strict(self) -> Self {
         match self {
-            Self::Memory(_) | Self::Live(_) => self,
+            Self::Memory(_) | Self::Live(_) | Self::Hosted(_) => self,
             Self::Segments(r) => Self::Segments(r.with_strict()),
             Self::Parts(mut r) => {
                 r.inner = r.inner.with_strict();
@@ -351,7 +354,7 @@ impl Reader {
     #[must_use]
     pub(crate) fn with_whole_articles(self) -> Self {
         match self {
-            Self::Memory(_) | Self::Live(_) => self,
+            Self::Memory(_) | Self::Live(_) | Self::Hosted(_) => self,
             Self::Segments(r) => Self::Segments(r.with_whole_articles()),
             Self::Parts(mut r) => {
                 r.inner = r.inner.with_whole_articles();
@@ -369,6 +372,7 @@ impl Reader {
         match self {
             Self::Memory(_) => {}
             Self::Live(r) => r.set_end(end),
+            Self::Hosted(r) => r.set_end(end),
             Self::Segments(r) => r.set_end(end),
             Self::Parts(r) => r.set_end(end),
             Self::Crypt(r) => r.set_end(end),
@@ -398,6 +402,7 @@ impl Reader {
             Self::Parts(r) => r.poll_chunk(cx, max),
             Self::Crypt(r) => r.poll_chunk(cx, max),
             Self::Live(r) => r.poll_chunk(cx, max),
+            Self::Hosted(r) => r.poll_chunk(cx, max),
         }
     }
 
@@ -419,6 +424,7 @@ impl AsyncRead for Reader {
             Self::Parts(r) => Pin::new(r).poll_read(cx, buf),
             Self::Crypt(r) => Pin::new(r).poll_read(cx, buf),
             Self::Live(r) => Pin::new(r).poll_read(cx, buf),
+            Self::Hosted(r) => Pin::new(r).poll_read(cx, buf),
         }
     }
 }
@@ -431,6 +437,7 @@ impl AsyncSeek for Reader {
             Self::Parts(r) => Pin::new(r).start_seek(position),
             Self::Crypt(r) => Pin::new(r).start_seek(position),
             Self::Live(r) => Pin::new(r).start_seek(position),
+            Self::Hosted(r) => Pin::new(r).start_seek(position),
         }
     }
 
@@ -441,6 +448,7 @@ impl AsyncSeek for Reader {
             Self::Parts(r) => Pin::new(r).poll_complete(cx),
             Self::Crypt(r) => Pin::new(r).poll_complete(cx),
             Self::Live(r) => Pin::new(r).poll_complete(cx),
+            Self::Hosted(r) => Pin::new(r).poll_complete(cx),
         }
     }
 }

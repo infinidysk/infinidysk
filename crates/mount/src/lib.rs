@@ -1441,7 +1441,7 @@ impl Fs {
     fn attr(&self, ino: Inode, node: &Node) -> FileAttr {
         if let Node::Item(item) | Node::IdFile(item) | Node::LegacyFile(item) = node
             && node.kind() == Kind::File
-            && let Some(fence) = self.vfs.coordinated_fence(item.id)
+            && let Some(fence) = self.vfs.coordinated_fence(item)
         {
             let mut inodes = lock(&self.inodes);
             if inodes.by_ino.contains_key(&ino) {
@@ -1698,7 +1698,7 @@ impl Filesystem for Fs {
             let attr = self.attr(inode, &node);
             let fence = match &node {
                 Node::Item(item) | Node::IdFile(item) | Node::LegacyFile(item) => {
-                    self.vfs.coordinated_fence(item.id)
+                    self.vfs.coordinated_fence(item)
                 }
                 _ => None,
             };

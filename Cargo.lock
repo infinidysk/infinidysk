@@ -2025,6 +2025,7 @@ dependencies = [
  "bytes",
  "infinidysk-core",
  "infinidysk-db",
+ "infinidysk-debrid",
  "infinidysk-nntp",
  "infinidysk-stream",
  "infinidysk-testkit",
