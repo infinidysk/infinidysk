@@ -151,6 +151,9 @@ test("what was added leaves the form, and Real-Debrid waits for a choice", async
   const first = await simulator.pack(files("first"));
   await connect(page, "real_debrid");
   await page.goto(PATH);
+  // Held, a torrent is stored and answered at once. The first one after a start would wait for its turn there.
+  await page.getByRole("button", { name: msg("torrents.pause_all") }).click();
+  await expect(page.getByText(msg("torrents.paused.title"), { exact: true })).toBeVisible();
   await page.getByRole("button", { name: msg("torrents.add.button") }).first().click();
   const dialog = page.getByRole("dialog", { name: msg("torrents.add.title") });
   const submit = dialog.getByRole("button", { name: msg("torrents.add.button") });
@@ -166,7 +169,7 @@ test("what was added leaves the form, and Real-Debrid waits for a choice", async
   expect(Math.abs(edge.y + edge.height - footer.y - footer.height)).toBeLessThan(2);
   await submit.click();
   // The line that was pasted twice counts once.
-  await expect(dialog.getByRole("listitem")).toHaveCount(2, { timeout: 15_000 });
+  await expect(dialog.getByRole("listitem")).toHaveCount(2);
   await dialog.getByRole("button", { name: msg("torrents.add.back") }).click();
   await expect(dialog.getByLabel(msg("torrents.add.links"), { exact: true })).toHaveValue("magnet:?xt=urn:btih:broken");
   // The choice belonged to that visit of the dialog.
@@ -367,6 +370,17 @@ test("a file kept for its replacement says so, and a person can end that", async
   await expect(sheet).toContainText("Sonarr");
   await sheet.getByRole("button", { name: msg("kept.end") }).click();
   const confirm = page.getByRole("alertdialog", { name: msg("kept.end_title") });
+  await expect(confirm).toContainText(msg("kept.end_torrent"));
+  // The same for a Usenet file, which goes at once when no Arr has it.
+  await confirm.getByRole("button", { name: msg("common.cancel") }).click();
+  const details = `/api/v1/files/${file!.item_id}`;
+  await page.route(details, async (route) => {
+    const real = (await api(page).get(details)).json<Schemas["FileDetails"]>();
+    await route.fulfill({ json: { ...real, entry: { ...real.entry, source: "usenet", hosted: null } } });
+  });
+  await page.reload();
+  await sheet.getByRole("button", { name: msg("kept.end") }).click();
+  await expect(confirm).toContainText(msg("kept.end_usenet"));
   await confirm.getByRole("button", { name: msg("kept.end") }).click();
   await expect(sheet.getByText(msg("kept.title"))).toHaveCount(0);
   expect(kept).toEqual([]);
@@ -391,6 +405,15 @@ test("an install without Usenet counts what comes from debrid, apart from provid
     await expect(main.getByText(msg(usenet), { exact: true })).toHaveCount(0);
   }
   await expect(page.getByRole("heading", { name: msg("overview.start.title") })).toHaveCount(0);
+
+  // What an Arr needs from a person is told on the tab this install uses.
+  const issue: Schemas["ArrQueueIssue"] = { kind: "download", title: "<release-name>", messages: ["Import requires a decision"] };
+  const arr = { id: ACCOUNT, name: "Arr", clients: [], torrent_clients: [], warnings: [], queue_issues: [issue] };
+  await page.route("/api/v1/arr/status", (route) => route.fulfill({ json: { categories: [], instances: [arr] } satisfies Schemas["ArrStatus"] }));
+  await page.goto(MAIN.overview.path);
+  await page.getByRole("link", { name: msg("overview.attention.arr_issues", { count: 1 }) }).click();
+  await expect(page).toHaveURL(`${PATH}#arr-issues`);
+  await expect(page.getByRole("button", { name: msg("queue.issues.downloads") })).toHaveAttribute("aria-expanded", "true");
 
   await page.goto(MAIN.stats.path);
   await settled(page);
@@ -445,4 +468,13 @@ test("running and finished torrents page as one list, which stays in view when i
   await page.getByRole("alertdialog").getByRole("button", { name: msg("queue.action.remove") }).click();
   await expect(page.getByRole("row")).toHaveCount(51);
   await expect(row(page, "job-50")).toBeVisible();
+
+  // A job that ends between the two requests is in both answers, and still one row. No row of it stays behind.
+  const both = finished[0]!;
+  running.push({ ...both, state: "publishing" });
+  await expect(page.getByRole("row")).toHaveCount(50, { timeout: 10_000 });
+  await expect(page.getByRole("row", { name: new RegExp(`^${both.name}\\b.*`) })).toHaveCount(1);
+  running.pop();
+  await expect(page.getByRole("row")).toHaveCount(51, { timeout: 10_000 });
+  await expect(page.getByText(msg("torrents.state.publishing")).filter({ visible: true })).toHaveCount(0);
 });

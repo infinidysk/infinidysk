@@ -349,10 +349,12 @@ impl Torrents {
         if paused {
             self.db.write_config(&[(PAUSED_KEY, "true")], &[]).await?;
         } else {
-            self.db.write_config(&[], &[PAUSED_KEY]).await?;
+            // The clocks first: with the pause gone and the clocks as they were, the time spent
+            // paused would count as torrents that stand still.
             if self.is_paused() {
                 self.db.restart_torrent_clocks(now_ms()).await?;
             }
+            self.db.write_config(&[], &[PAUSED_KEY]).await?;
         }
         self.paused.store(paused, Ordering::Relaxed);
         self.db.notify(Change::Torrents);

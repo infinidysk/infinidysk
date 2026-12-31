@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use axum::http::header;
+use axum::response::IntoResponse;
 use infinidysk_nntp::catalog;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -458,7 +460,7 @@ pub(super) struct RevealedKey {
 pub(super) async fn get_key(
     State(admin): State<Arc<Admin>>,
     Path(name): Path<String>,
-) -> Result<Json<RevealedKey>, Fail> {
+) -> Result<impl IntoResponse, Fail> {
     let settings = admin.config.read().await.settings().clone();
     let key = match name.as_str() {
         "sab.api_key" => settings.sab.api_key,
@@ -468,7 +470,10 @@ pub(super) async fn get_key(
         "imports.strm_key" => settings.imports.strm_key,
         _ => client_password(&settings.torrents, &name).ok_or(Fail::NotFound)?,
     };
-    Ok(Json(RevealedKey { value: key.0 }))
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(RevealedKey { value: key.0 }),
+    ))
 }
 
 /// The password that `torrents.clients.{id}.password` names.

@@ -39,7 +39,7 @@
     },
     "edit": "Edit {{name}}",
     "empty": {
-      "description": "Add Sonarr, Radarr or another Arr so broken files can be replaced.",
+      "purpose": "Add Sonarr, Radarr or another Arr so infinidysk knows which files it uses and can replace broken Usenet files.",
       "title": "No Arr instances"
     },
     "issue": {
@@ -50,17 +50,17 @@
     "locked": "Arr instances are set by environment variables and cannot be changed here.",
     "not_connected": "Not connected",
     "remove": {
+      "effect": "infinidysk no longer tracks which files it uses or asks it to replace broken Usenet files.",
       "label": "Remove {{name}}",
-      "message": "It is no longer asked to replace broken files.",
       "title": "Remove {{name}}?"
     },
     "retry": "Retry",
     "sheet": {
       "api_key": "API key",
-      "description": "Asked for a replacement when one of its files breaks.",
       "description_locked": "Set by environment variables.",
       "discovered": "Discovered",
       "name": "Name",
+      "purpose": "Shows infinidysk which files it uses, and replaces broken Usenet files.",
       "removed": "This instance was removed while this editor was open. Close the editor; to use the instance again, add it as a new one.",
       "stale": "Settings changed while this editor was open. Close it and reopen the instance to use the latest settings.",
       "submit_add": "Add Arr instance",
@@ -1004,8 +1004,9 @@
   },
   "kept": {
     "end": "Stop keeping it",
-    "end_message": "infinidysk no longer waits for the new file. This one stays for now, but a cleanup can remove it once no Arr and no library link uses it. Check in the Arr that the new file plays first.",
     "end_title": "Stop keeping this file?",
+    "end_torrent": "infinidysk no longer waits for the new file. This one stays until a cleanup finds that nothing uses it. Check in the Arr that the new file plays first.",
+    "end_usenet": "infinidysk no longer waits for the new file and deletes this one if no Arr uses it any more. Check in the Arr that the new file plays first.",
     "ended": "The file is no longer kept for its replacement",
     "more_one": "And {{count, number}} more file.",
     "more_other": "And {{count, number}} more files.",
@@ -1016,7 +1017,7 @@
     "title": "Kept until its replacement is confirmed",
     "until": "infinidysk keeps this file until the new one is confirmed. If the new file already plays in the Arr, you can stop keeping this one.",
     "why": {
-      "missing": "{{arr}} no longer lists it since {{time}}.",
+      "missing": "{{arr}} stopped listing it {{time}}.",
       "repair": "{{arr}} was asked for another release {{time}}.",
       "upgrade": "{{arr}} replaced it {{time}}."
     }
@@ -4063,12 +4064,12 @@
       "files_more_one": "And {{count, number}} more file.",
       "files_more_other": "And {{count, number}} more files.",
       "files_none": "Its files never became known.",
-      "files_unknown": "The service has not told which files are in it yet.",
+      "files_unknown": "The service has not listed its files yet.",
       "finished": "Finished",
       "folder": "Folder",
       "policy": "Downloads",
       "refused_client": "Nothing was started. Sonarr and Radarr try another release after a refusal, and do not show this reason.",
-      "refused_in_account": "It is in your {{service}} account already. Remove it there if you do not need it.",
+      "refused_in_account": "It is in your {{service}} account now. Remove it there if you do not need it.",
       "refused_policy": "This login may not start downloads. You can change that on the <settings_link>Download client</settings_link> page.",
       "seeds": "Seeds",
       "title": "Torrent"

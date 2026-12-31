@@ -765,7 +765,7 @@ function HostedAccess({ hosted }: { hosted: Schemas["HostedFile"] }) {
         </p>
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
           {canReconnect(state) && <Reconnect id={hosted.account} />}
-          <Button variant="outline" size="xs" className="mt-1 no-underline!" asChild>
+          <Button variant="outline" size="xs" className="mt-1 no-underline! max-sm:h-9" asChild>
             <Link to="/settings/debrid" state={TO_TITLE}>
               {t("torrent_clients.account_link")}
             </Link>
@@ -916,7 +916,7 @@ function Details({
                       {t("explorer.action.remove")}
                     </Button>
                   </div>
-                  {file && <KeptFile id={id} />}
+                  {file && <KeptFile id={id} torrent={isTorrent(entry)} />}
                   {entry.hosted && <HostedAccess hosted={entry.hosted} />}
                   {entry.hosted && <HostedFileHealth id={id} down={isDown(entry)} />}
                   {usenet && <FilePin key={id} id={id} />}

@@ -23,8 +23,11 @@ const why: Record<Schemas["HoldReason"], MessageKey> = {
   repair: "kept.why.repair",
 };
 
-/** Whether an Arr waits here for a replacement of the file, since when, and the way to end that. */
-export function KeptFile({ id }: { id: string }) {
+/**
+ * Whether an Arr waits here for a replacement of the file, since when, and the way to end that. It does what the Arr's
+ * delete would have done: a Usenet file that no Arr has goes at once, a `torrent` file is left to the cleanup.
+ */
+export function KeptFile({ id, torrent }: { id: string; torrent: boolean }) {
   const { t } = useTranslation();
   // Asked for without an account and a login too: a file can outlive both. Only a failure is no concern then.
   const uses = useUsesTorrents();
@@ -36,7 +39,12 @@ export function KeptFile({ id }: { id: string }) {
   const end = useMutation({
     mutationFn: (hold: string) => body(api.DELETE("/api/v1/health/kept/{id}", { params: { path: { id: hold } } })),
     onSuccess: () => toast.success(t("kept.ended")),
-    onSettled: () => client.invalidateQueries({ queryKey: KEPT }),
+    onSettled: () => {
+      void client.invalidateQueries({ queryKey: KEPT });
+      // The file itself can be gone, and then its details close.
+      void client.invalidateQueries({ queryKey: ["file", id] });
+      void client.invalidateQueries({ queryKey: ["files"] });
+    },
   });
   return (
     <>
@@ -54,8 +62,9 @@ export function KeptFile({ id }: { id: string }) {
                 disabled={end.isPending}
                 label={t("kept.end")}
                 title={t("kept.end_title")}
-                message={t("kept.end_message")}
+                message={torrent ? t("kept.end_torrent") : t("kept.end_usenet")}
                 confirm={t("kept.end")}
+                confirmVariant={torrent ? "default" : "destructive"}
                 onConfirm={() => end.mutate(file.id)}
               />
             </div>

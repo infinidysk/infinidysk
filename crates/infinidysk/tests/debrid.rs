@@ -482,7 +482,10 @@ async fn an_account_is_added_tested_reconnected_and_removed_over_the_api() {
     assert_eq!(settings["torrents"]["clients"][0]["password"], MASK);
     assert_eq!(settings["torrents"]["clients"][0]["downloads"], Value::Null);
     let key = format!("settings/keys/torrents.clients.{tv}.password");
-    let password = server.get(&key).await["value"].as_str().unwrap().to_owned();
+    let shown = server.send("GET", &key, Value::Null).await;
+    assert_eq!(shown.headers()["cache-control"], "no-store");
+    let shown: Value = shown.json().await.unwrap();
+    let password = shown["value"].as_str().unwrap().to_owned();
     assert_eq!(password.len(), 32);
 
     let view = server.accounts().await;
