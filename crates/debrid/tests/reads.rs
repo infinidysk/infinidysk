@@ -1043,6 +1043,61 @@ async fn a_host_that_stops_answering_costs_at_most_a_minute() {
 }
 
 #[tokio::test]
+async fn a_caller_can_give_up_earlier() {
+    let events = Events::default();
+    let failing = HostFault::Status {
+        code: 503,
+        retry_after: None,
+    };
+    // The host sends a little and stalls, or fails at once.
+    let stall = HostFault::Stall {
+        after: 100_000,
+        millis: None,
+    };
+    let in_seconds = |n| Some(Instant::now() + Duration::from_secs(n));
+    for rig in Rig::both().await {
+        for (fault, sent) in [(stall.clone(), 100_000), (failing.clone(), 0)] {
+            let (pack, file) = video(&rig, 12 * MB).await;
+            let target = Target::file(&pack, 0).starting(5 * MB..12 * MB);
+            rig.fake.host().fault(target, When::Always, fault.clone());
+            let open = || {
+                let mode = ReadMode::Playback;
+                let callback = Some(events.callback());
+                let mut reader = rig.account.open(file.clone(), mode, callback).unwrap();
+                reader.set_deadline(in_seconds(10));
+                reader
+            };
+            let mut reader = open();
+            reader.seek(SeekFrom::Start(5 * MB)).await.unwrap();
+            let (result, took) = read_while_time_flies(reader, &pack, 5 * MB).await;
+            let (good, error) = result.unwrap_err();
+            assert_eq!(good, sent, "{fault:?}");
+            assert!((9..=11).contains(&took), "{fault:?}: {took} s");
+            let reason = matches!(error, Error::Unavailable(_));
+            assert_eq!(reason, fault == failing, "{error:?}");
+            let failed = events.take().pop();
+            assert!(
+                matches!(&failed, Some(ReadEvent::Failed { range, error: told, .. })
+                    if range.start == 5 * MB + sent && **told == error),
+                "{failed:?}"
+            );
+
+            // What is here is given out, and nothing else is waited for.
+            let mut reader = open();
+            read(&mut reader, &pack, 0, 1000).await.unwrap();
+            settle().await;
+            reader.set_deadline(Some(Instant::now()));
+            read(&mut reader, &pack, 1000, 900_000).await.unwrap();
+            let late = read_at(&mut reader, &pack, 9 * MB, 1).await;
+            assert_eq!(late, Err((0, Error::Timeout)));
+            rig.fake.host().clear_faults();
+            reader.set_deadline(None);
+            read_at(&mut reader, &pack, 9 * MB, 1000).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_silent_or_crawling_connection_is_replaced() {
     let stall = |after| HostFault::Stall {
         after,

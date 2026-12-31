@@ -1211,8 +1211,8 @@ impl Task {
 ///
 /// A read ends with the bytes of the file or with an error that carries an [`Error`]; see
 /// [`Error::of`]. It waits at most 60 seconds, counted from its first poll and only while
-/// it is polled. After most errors a later read tries again. [`Error::Changed`] and
-/// [`Error::Suspended`] are final.
+/// it is polled, or less with [`RangeReader::set_deadline`]. After most errors a later read
+/// tries again. [`Error::Changed`] and [`Error::Suspended`] are final.
 pub struct RangeReader {
     account: Arc<Inner>,
     id: u64,
@@ -1223,6 +1223,8 @@ pub struct RangeReader {
     verified: Range<u64>,
     requested_at: i64,
     waiting: Option<Wait>,
+    /// When the caller gives up.
+    until: Option<Instant>,
     _place: Place,
 }
 
@@ -1262,6 +1264,7 @@ impl RangeReader {
             verified: 0..0,
             requested_at: 0,
             waiting: None,
+            until: None,
             _place: place,
         }
     }
@@ -1277,6 +1280,13 @@ impl RangeReader {
     pub fn set_end(&mut self, end: u64) {
         self.open.lock().stop = Some(end);
         self.open.wake.notify_one();
+    }
+
+    /// From now on a read that waits fails at `until`, if that comes before its own 60
+    /// seconds are over. The error and the event are those of any read that takes too long.
+    /// `None` leaves the 60 seconds only. Bytes that are here are given out at any time.
+    pub fn set_deadline(&mut self, until: Option<Instant>) {
+        self.until = until;
     }
 
     /// Reads up to `max` bytes without copying them. `None` is the end of the file.
@@ -1338,8 +1348,12 @@ impl RangeReader {
             end: Box::pin(sleep(DEADLINE)),
             others: self.account.fetched_for_others(&state),
         });
+        let limit = wait.since + DEADLINE;
         state.want = Some(max);
-        state.deadline = wait.since + DEADLINE;
+        state.deadline = self.until.map_or(limit, |until| until.min(limit));
+        if wait.end.deadline() != state.deadline {
+            wait.end.as_mut().reset(state.deadline);
+        }
         if !state
             .reader
             .as_ref()
