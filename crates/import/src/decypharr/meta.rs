@@ -52,7 +52,7 @@ impl Skip {
             Self::IncompleteJob => "job is not completed",
             Self::OtherService => "debrid service is not supported",
             Self::NoAccount => "debrid account is no longer in Decypharr's settings",
-            Self::NoToken => "debrid account has no token in config.json",
+            Self::NoToken => "debrid account has no usable token in config.json",
             Self::SeveralAccounts => "on several debrid accounts and none is marked as in use",
             Self::NoRemoteItem => "no id of the item at the debrid service",
             Self::NoRemoteFile => "no id of the file at the debrid service",

@@ -419,6 +419,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_debrid_library_starts_once_and_leaves_what_it_cannot_take_on_the_old_mount() {
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../import/tests/fixtures/decypharr");
+        for (version, files) in [("debrid-v25", 10), ("debrid-v272", 11)] {
+            let db = Db::connect("sqlite::memory:").await.unwrap();
+            let config = std::env::temp_dir().join(Uuid::new_v4().to_string());
+            std::fs::create_dir_all(&config).unwrap();
+            let source = fixtures.join(version).display().to_string();
+            let vars = [(IMPORT_FROM_VAR.to_owned(), format!("decypharr:{source}"))];
+            // The only Usenet file needs no provider, so the import is all offline.
+            let import = import_with_progress(&db, &config, &vars, "/config/cache", |_| {}).await;
+            // Decypharr had no file ids before 2.6, so nothing is signed there.
+            import.unwrap();
+
+            let cfg: HashMap<_, _> = db.config().await.unwrap().into_iter().collect();
+            assert_eq!(cfg[DECYPHARR_STATE_KEY], "\"done\"");
+            assert_eq!(
+                cfg.contains_key(super::super::DECYPHARR_STRM_KEY),
+                files == 11
+            );
+            let paths: AltmountPaths = serde_json::from_str(&cfg[DECYPHARR_PATHS_KEY]).unwrap();
+            assert_eq!(paths.mount_dir, "/mnt/decypharr");
+            // Decypharr still serves the files of the other service, so its mount stays.
+            assert!(cfg.contains_key(config::DECYPHARR_MIXED_MOUNT), "{version}");
+            assert_eq!(cfg[crate::maintenance::DEAD_LINKS_REVIEW_KEY], "true");
+            let store =
+                ConfigStore::load_in(db.clone(), std::iter::empty(), "/config/cache".into())
+                    .await
+                    .unwrap();
+            assert_ne!(store.settings().mount.dir, "/mnt/decypharr");
+
+            let report: String = serde_json::from_str(&cfg[REPORT_KEY]).unwrap();
+            assert!(
+                report.contains("debrid service is not supported"),
+                "{report}"
+            );
+            for secret in [
+                "realdebrid-key",
+                "torbox-key",
+                "strm-secret",
+                "link-",
+                "passkey",
+            ] {
+                assert!(
+                    !report.contains(&format!("placeholder-{secret}")),
+                    "{secret}"
+                );
+            }
+            // One file has a second name.
+            let entries = db.legacy_path_entries().await.unwrap();
+            assert_eq!(entries.len(), files + 1, "{version}");
+            assert_eq!(
+                import_plan(&db, &config, &vars).await.unwrap(),
+                ImportPlan::None
+            );
+            import_with_progress(&db, &config, &vars, "/config/cache", |_| {})
+                .await
+                .unwrap();
+            assert_eq!(db.legacy_path_entries().await.unwrap(), entries);
+            std::fs::remove_dir_all(config).unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn migration_retries_a_miss_after_the_other_provider_regains_quota() {
         let db = Db::connect("sqlite::memory:").await.unwrap();
         let fixture =

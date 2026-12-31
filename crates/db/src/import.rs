@@ -59,7 +59,8 @@ pub struct ImportedTorrent {
 pub struct ImportedTorrentFile {
     /// A sized torrent file in the job's folder.
     pub item: Item,
-    /// The end of the path the service lists, `/`-separated: all of it if it is known.
+    /// Its path in the torrent, `/`-separated: the torrent's name, the folders that are
+    /// known, and the file name.
     pub path: String,
     pub remote_file_id: String,
     /// The paths old links use.

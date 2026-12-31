@@ -11,14 +11,15 @@ use infinidysk_core::{InfoHash, format_decimal_bytes};
 use infinidysk_queue::names;
 use uuid::Uuid;
 
-use super::Config;
 use super::config::{Debrid, non_empty};
 use super::meta::Skip;
 use super::proto::{EntryProto, ProviderEntryProto};
+use super::{Config, is_safe_component};
 use crate::model::{DebridAccount, DebridService, TorrentClient};
 
 /// Longest id of an item or file that is taken over.
 const MAX_REMOTE_ID: usize = 128;
+const MAX_TOKEN: usize = 1000;
 
 /// The service of an account as the report names it. An account's own name can say who its
 /// owner is, so it is never shown.
@@ -194,6 +195,13 @@ fn provider(debrid: &Debrid) -> &str {
     non_empty(&debrid.provider).unwrap_or(&debrid.name)
 }
 
+/// The token, if it is one: an HTTP header has to carry it.
+pub(super) fn token(debrid: &Debrid) -> Option<&str> {
+    let token = debrid.api_key.trim();
+    let usable = !token.is_empty() && token.len() <= MAX_TOKEN;
+    (usable && token.bytes().all(|b| b.is_ascii_graphic())).then_some(token)
+}
+
 /// The accounts in the old settings, by the name entries use.
 #[derive(Default)]
 pub(super) struct Logins {
@@ -209,11 +217,10 @@ impl Logins {
         for debrid in &config.debrids {
             let provider = provider(debrid);
             let home = Home::named(provider);
-            let token = debrid.api_key.trim();
-            let account = match home.service() {
-                None => Err(Skip::OtherService),
-                Some(_) if token.is_empty() => Err(Skip::NoToken),
-                Some(service) => {
+            let account = match (home.service(), token(debrid)) {
+                (None, _) => Err(Skip::OtherService),
+                (_, None) => Err(Skip::NoToken),
+                (Some(service), Some(token)) => {
                     // Two names for one login are one account.
                     let same = |a: &&DebridAccount| a.service == service && a.token == token;
                     let known = logins.accounts.iter().find(same).map(|a| a.id);
@@ -292,8 +299,9 @@ pub(super) struct Shown {
 pub(super) struct HostedFile {
     pub shown: Shown,
     pub size: u64,
-    /// The end of the path the service lists: all of it, or only the file name when the
-    /// old database has no more. Never a guess.
+    /// Its path in the torrent, whose first part is the torrent's name. Folders between that
+    /// and the file name are there only if the old database has them, never as a guess: the
+    /// account accepts the end of a path, but no wrong one.
     pub path: Vec<String>,
     pub remote_file_id: String,
 }
@@ -360,9 +368,10 @@ pub(super) fn plan(entry: &EntryProto, folder: String, shown: Vec<Shown>, logins
             return plan;
         }
     };
+    let top = top_folder(&entry.name, hash);
     let mut files = Vec::new();
     for file in shown {
-        match hosted(entry, placed, home, &file) {
+        match hosted(entry, placed, home, &top, &file) {
             Ok((path, size, remote_file_id)) => files.push(HostedFile {
                 shown: file,
                 size,
@@ -375,7 +384,7 @@ pub(super) fn plan(entry: &EntryProto, folder: String, shown: Vec<Shown>, logins
     if files.is_empty() {
         return plan;
     }
-    let Some(manifest) = manifest(entry, placed, hash, &files) else {
+    let Some(manifest) = manifest(entry, placed, home, &top, hash, &files) else {
         let refused = files
             .into_iter()
             .map(|file| (file.shown, Skip::InvalidNames));
@@ -456,6 +465,7 @@ fn hosted(
     entry: &EntryProto,
     placed: &ProviderEntryProto,
     home: Home,
+    top: &str,
     file: &Shown,
 ) -> Result<(Vec<String>, u64, String), Skip> {
     // Real-Debrid packs some selections. Decypharr then shows the archive as file 0, or a
@@ -477,23 +487,37 @@ fn hosted(
         .filter(|&size| size > 0)
         .ok_or(Skip::NoSize)?;
     Ok((
-        remote_path(&remote.path, &file.name),
+        torrent_path(home, top, &remote.path, &file.name),
         size,
         remote.id.clone(),
     ))
 }
 
-/// The recorded path if it leads to `name`, else `name` alone.
-fn remote_path(recorded: &str, name: &str) -> Vec<String> {
-    let path: Vec<&str> = recorded
+/// The name of a torrent as the first part of its paths.
+fn top_folder(name: &str, hash: InfoHash) -> String {
+    let name = name.replace('/', "_");
+    if is_safe_component(&name) && !name.contains('\\') {
+        name
+    } else {
+        hash.to_string()
+    }
+}
+
+/// The path in the torrent of the file `name`, from what was recorded for it.
+fn torrent_path(home: Home, top: &str, recorded: &str, name: &str) -> Vec<String> {
+    let recorded: Vec<&str> = recorded
         .split('/')
         .filter(|part| !part.is_empty())
         .collect();
-    if path.last() == Some(&name) && !path.iter().any(|part| matches!(*part, "." | "..")) {
-        path.into_iter().map(str::to_owned).collect()
-    } else {
-        vec![name.to_owned()]
-    }
+    let usable =
+        recorded.last() == Some(&name) && !recorded.iter().any(|part| matches!(*part, "." | ".."));
+    let path = match recorded.as_slice() {
+        // `TorBox` lists the top folder, also for a single file. Real-Debrid leaves it out.
+        whole @ [_, _, ..] if usable && home == Home::TorBox => whole.to_vec(),
+        below if usable => [&[top], below].concat(),
+        _ => vec![top, name],
+    };
+    path.into_iter().map(str::to_owned).collect()
 }
 
 /// The layout as far as the old database knows it. Decypharr leaves out files its settings
@@ -501,6 +525,8 @@ fn remote_path(recorded: &str, name: &str) -> Vec<String> {
 fn manifest(
     entry: &EntryProto,
     placed: &ProviderEntryProto,
+    home: Home,
+    top: &str,
     hash: InfoHash,
     files: &[HostedFile],
 ) -> Option<Manifest> {
@@ -509,7 +535,7 @@ fn manifest(
         .iter()
         .filter_map(|(name, remote)| {
             let size = u64::try_from(entry.files.get(name)?.size).ok()?;
-            Some((remote_path(&remote.path, name), size))
+            Some((torrent_path(home, top, &remote.path, name), size))
         })
         .collect();
     // A file that is not imported must not cost those that are.
@@ -545,10 +571,19 @@ mod tests {
     }
 
     #[test]
-    fn a_path_is_kept_only_as_far_as_it_is_certain() {
-        assert_eq!(remote_path("/1/a/2.mkv", "2.mkv"), ["1", "a", "2.mkv"]);
+    fn a_path_starts_with_the_torrent_and_holds_only_known_folders() {
+        let torbox = |recorded| torrent_path(Home::TorBox, "1", recorded, "2.mkv").join("/");
+        assert_eq!(torbox("/own/a/2.mkv"), "own/a/2.mkv");
         for recorded in ["", "2.mkv", "1/3.mkv", "1/../2.mkv"] {
-            assert_eq!(remote_path(recorded, "2.mkv"), ["2.mkv"], "{recorded}");
+            assert_eq!(torbox(recorded), "1/2.mkv", "{recorded}");
+        }
+        let real_debrid = torrent_path(Home::RealDebrid, "1", "a/2.mkv", "2.mkv");
+        assert_eq!(real_debrid, ["1", "a", "2.mkv"]);
+
+        let hash = InfoHash([7; 20]);
+        assert_eq!(top_folder("a/b", hash), "a_b");
+        for name in ["", "..", "..\\a"] {
+            assert_eq!(top_folder(name, hash), hash.to_string(), "{name}");
         }
     }
 

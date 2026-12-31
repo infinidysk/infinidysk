@@ -381,6 +381,8 @@ impl Install {
     ) -> Result<Imported, Error> {
         let mut result = Imported::default();
         let mut torrents: Vec<ImportedTorrent> = Vec::new();
+        // Folders of jobs that are not written yet.
+        let mut taken: HashSet<(ItemId, String)> = HashSet::new();
         let (mut waiting, mut written) = (0, 0);
         for job in &self.manifest.hosted {
             let files = job.files.len();
@@ -397,20 +399,15 @@ impl Install {
             let category = destination_category(&job.category);
             let parent = folder(db, dirs, batch, &mut result, root, &category).await?;
             batch.flush(db).await?;
-            let taken = |name: &str| {
-                torrents.iter().any(|t| {
-                    t.folder.parent == Some(parent.id)
-                        && infinidysk_core::name::fold(&t.folder.name)
-                            == infinidysk_core::name::fold(name)
-                })
-            };
             let mut free = None;
             for n in 1..=MAX_DUPLICATES {
                 let name = match n {
                     1 => job.folder.clone(),
                     _ => format!("{} ({n})", job.folder),
                 };
-                if !taken(&name) && !db.has_child_named(parent.id, &name).await? {
+                let place = (parent.id, infinidysk_core::name::fold(&name));
+                if !taken.contains(&place) && !db.has_child_named(parent.id, &name).await? {
+                    taken.insert(place);
                     free = Some(name);
                     break;
                 }
@@ -424,6 +421,7 @@ impl Install {
                 written += waiting as u64;
                 progress(written);
                 torrents.clear();
+                taken.clear();
                 waiting = 0;
             }
         }

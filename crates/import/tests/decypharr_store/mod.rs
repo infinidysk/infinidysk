@@ -142,7 +142,7 @@ impl Store {
     pub fn add(&mut self, torrent: &Torrent<'_>) -> Vec<String> {
         let added_on = 1_790_000_000 + self.entries.len() as i64 * 60;
         let (mut files, mut held) = (HashMap::new(), HashMap::new());
-        for (id, path, size) in torrent.files {
+        for (n, (id, path, size)) in torrent.files.iter().enumerate() {
             // Two files of one name leave only the later one, as in Decypharr.
             let name = path.rsplit('/').next().unwrap().to_owned();
             let full = torrent.service == "torbox" && torrent.origin == Origin::Synced;
@@ -152,7 +152,7 @@ impl Store {
                 path: if full { path.clone() } else { name.clone() },
             };
             held.insert(name.clone(), provider);
-            let stable = format!("{:016x}", files.len() + self.entries.len() * 1000);
+            let stable = format!("{:016x}", n + self.entries.len() * 1000);
             let file = File {
                 name: name.clone(),
                 added_on,

@@ -3,7 +3,7 @@
 //! Never writes to the source directory, never creates lock files, never follows symlinks
 //! inside the source directory, and never contacts Usenet providers or Arrs.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map};
 use std::fmt;
 use std::fs::File as FsFile;
 use std::io::Read as _;
@@ -86,6 +86,8 @@ pub struct Survey {
     pub meta_bad_jobs: u64,
     pub queue_active_nzbs: u64,
     pub queue_failed_nzbs: u64,
+    /// Debrid jobs whose files are not handed to an Arr yet.
+    pub queue_active_debrid: u64,
     pub staged_nzb_files: u64,
 
     pub offline_untrusted_tail: u64,
@@ -333,7 +335,10 @@ pub(super) fn survey_blocking(
         match StoreIndex::open(&root_canon, &db_canon.join("queue.db"), "queue") {
             Ok(queue) => {
                 s.queue_db_version = Some(queue.version);
-                (s.queue_active_nzbs, s.queue_failed_nzbs) = count_queue_nzbs(&queue)?;
+                let counts = count_queue(&queue)?;
+                s.queue_active_nzbs = counts.active_nzbs;
+                s.queue_failed_nzbs = counts.failed_nzbs;
+                s.queue_active_debrid = counts.active_debrid;
             }
             Err(Error::NoDatabase(_)) => {}
             Err(err) => return Err(err),
@@ -418,7 +423,8 @@ pub(super) fn survey_blocking(
 
     let mut items_reader = items_store.open_reader()?;
     let mut pending_by_job: BTreeMap<String, Vec<PendingFile>> = BTreeMap::new();
-    let mut hosted: BTreeMap<String, Vec<Shown>> = BTreeMap::new();
+    // By entry and file name.
+    let mut hosted: BTreeMap<String, BTreeMap<String, Shown>> = BTreeMap::new();
     // Which entry a path of the mount shows. Only signed links reach the files behind it.
     let mut shown_by: HashMap<(String, String), String> = HashMap::new();
     for item_key in item_keys {
@@ -501,20 +507,21 @@ pub(super) fn survey_blocking(
 
             if debrid {
                 let legacy = format!("__all__/{folder}/{filename}");
-                let files = hosted.entry(hash).or_default();
                 // An earlier folder setting can have left the same file in a second folder.
-                if let Some(known) = files.iter_mut().find(|f| f.name == filename) {
-                    known
-                        .legacy
-                        .insert(if expected { 0 } else { known.legacy.len() }, legacy);
-                } else {
-                    files.push(Shown {
-                        name: filename.to_owned(),
-                        size: file_size,
-                        added,
-                        file_id: entry_file.id.clone(),
-                        legacy: vec![legacy],
-                    });
+                match hosted.entry(hash).or_default().entry(filename.to_owned()) {
+                    btree_map::Entry::Occupied(mut known) => {
+                        let paths = &mut known.get_mut().legacy;
+                        paths.insert(if expected { 0 } else { paths.len() }, legacy);
+                    }
+                    btree_map::Entry::Vacant(new) => {
+                        new.insert(Shown {
+                            name: filename.to_owned(),
+                            size: file_size,
+                            added,
+                            file_id: entry_file.id.clone(),
+                            legacy: vec![legacy],
+                        });
+                    }
                 }
                 continue;
             }
@@ -623,15 +630,15 @@ struct DebridEntries<'a> {
 impl DebridEntries<'_> {
     fn classify(
         &self,
-        mut shown: BTreeMap<String, Vec<Shown>>,
+        mut shown: BTreeMap<String, BTreeMap<String, Shown>>,
         shown_by: &HashMap<(String, String), String>,
         s: &mut DebridSurvey,
         importable: &mut HashSet<(String, String)>,
         mut manifest: Option<&mut Manifest>,
     ) {
-        for debrid in &self.config.debrids {
-            *s.accounts.entry(Home::of(debrid)).or_default() += 1;
-            s.accounts_without_token += u64::from(debrid.api_key.trim().is_empty());
+        for login in &self.config.debrids {
+            *s.accounts.entry(Home::of(login)).or_default() += 1;
+            s.accounts_without_token += u64::from(debrid::token(login).is_none());
         }
         let mut categories = BTreeSet::new();
         for (hash, slot) in self.slots {
@@ -644,7 +651,8 @@ impl DebridEntries<'_> {
             if self.config.strm_active() {
                 let hidden = self.behind(hash, rec, shown_by);
                 if !hidden.is_empty() {
-                    shown.entry(hash.clone()).or_default().extend(hidden);
+                    let files = shown.entry(hash.clone()).or_default();
+                    files.extend(hidden.into_iter().map(|file| (file.name.clone(), file)));
                 }
             }
         }
@@ -655,6 +663,7 @@ impl DebridEntries<'_> {
             let Some(EntrySlot::Debrid(rec)) = self.slots.get(&hash) else {
                 continue;
             };
+            let files: Vec<Shown> = files.into_values().collect();
             let total = files.iter().map(|f| u64::try_from(f.size).unwrap_or(0));
             let (count, total) = (files.len() as u64, total.sum::<u64>());
             let plan = debrid::plan(&rec.entry, rec.folder(self.naming), files, self.logins);
@@ -744,40 +753,39 @@ pub(super) fn read_config(root_canon: &Path, path: &Path) -> Result<Config, Erro
     Config::parse(&text)
 }
 
-fn count_queue_nzbs(queue: &StoreIndex) -> Result<(u64, u64), Error> {
+#[derive(Debug, Default, PartialEq, Eq)]
+struct QueueCounts {
+    active_nzbs: u64,
+    failed_nzbs: u64,
+    active_debrid: u64,
+}
+
+fn count_queue(queue: &StoreIndex) -> Result<QueueCounts, Error> {
     let mut reader = queue.open_reader()?;
-    let mut active = 0u64;
-    let mut failed = 0u64;
+    let mut counts = QueueCounts::default();
     for live in queue.entries.values() {
         let raw = read_value_from(&mut reader, live, "queue")?;
         let entry = proto::decode_entry(&raw).map_err(|reason| Error::Database {
             name: "queue",
             reason,
         })?;
-        if !entry.protocol.eq_ignore_ascii_case("nzb") {
-            continue;
-        }
         // Decypharr sets `status = downloaded` before the download action (e.g. symlink
         // creation) finishes, and sets `is_complete = true` afterward.
-        let completed = entry.is_complete
-            || entry.status.eq_ignore_ascii_case("completed")
-            || entry.state.eq_ignore_ascii_case("completed");
-        if completed {
+        let is = |word: &str| {
+            entry.status.eq_ignore_ascii_case(word) || entry.state.eq_ignore_ascii_case(word)
+        };
+        if entry.is_complete || is("completed") {
             continue;
         }
-        let is_failed = entry.status.eq_ignore_ascii_case("failed")
-            || entry.status.eq_ignore_ascii_case("error")
-            || entry.status.eq_ignore_ascii_case("cancelled")
-            || entry.state.eq_ignore_ascii_case("error")
-            || entry.state.eq_ignore_ascii_case("failed")
-            || entry.state.eq_ignore_ascii_case("cancelled");
-        if is_failed {
-            failed += 1;
-        } else {
-            active += 1;
+        let failed = is("failed") || is("error") || is("cancelled");
+        match (entry.protocol.eq_ignore_ascii_case("nzb"), failed) {
+            (true, true) => counts.failed_nzbs += 1,
+            (true, false) => counts.active_nzbs += 1,
+            (false, true) => {}
+            (false, false) => counts.active_debrid += 1,
         }
     }
-    Ok((active, failed))
+    Ok(counts)
 }
 
 fn strip_suffix_ignore_ascii_case<'a>(value: &'a str, suffix: &str) -> Option<&'a str> {
@@ -1267,8 +1275,11 @@ impl fmt::Display for Survey {
         if self.queue_scan != QueueScan::Skipped {
             writeln!(
                 f,
-                "  queue: {} active NZBs, {} failed NZBs, {} staged NZB jobs",
-                self.queue_active_nzbs, self.queue_failed_nzbs, self.staged_nzb_files
+                "  queue: {} active NZBs, {} failed NZBs, {} staged NZB jobs, {} active debrid jobs",
+                self.queue_active_nzbs,
+                self.queue_failed_nzbs,
+                self.staged_nzb_files,
+                self.queue_active_debrid
             )?;
         }
         if self.folder_name_mismatches > 0 {
@@ -1393,6 +1404,11 @@ impl fmt::Display for Survey {
                 "debrid files are imported without asking the service: nothing is added, selected or deleted there, and files start as unchecked",
             );
         }
+        if self.debrid.clients > 0 {
+            notes.push(
+                "each Arr that used the qBittorrent interface gets a new login, which refuses every torrent until you choose its account and whether it may download",
+            );
+        }
         if self.debrid.private > 0 {
             notes.push(
                 "some torrents have only trackers with a passkey, as private ones do: their files are imported, but infinidysk does not forward those trackers",
@@ -1418,6 +1434,11 @@ impl fmt::Display for Survey {
         if self.queue_active_nzbs > 0 || self.staged_nzb_files > 0 {
             notes.push(
                 "active or staged NZB jobs present: drain the Decypharr queue before cutover",
+            );
+        }
+        if self.queue_active_debrid > 0 {
+            notes.push(
+                "active debrid jobs present: let their Arrs import them before cutover, or the new install does not know them",
             );
         }
         if self.queue_scan == QueueScan::StagingIncomplete {
@@ -1599,6 +1620,12 @@ mod tests {
             is_complete: true,
             ..EntryProto::default()
         };
+        let debrid = EntryProto {
+            protocol: "torrent".to_owned(),
+            info_hash: "q5".to_owned(),
+            status: "downloading".to_owned(),
+            ..EntryProto::default()
+        };
         write_test_store(
             &qpath,
             &[
@@ -1606,13 +1633,19 @@ mod tests {
                 ("q4", &downloaded_unfinished.encode_to_vec()),
                 ("q2", &failed.encode_to_vec()),
                 ("q3", &done.encode_to_vec()),
+                ("q5", &debrid.encode_to_vec()),
             ],
         );
 
         let store = StoreIndex::open(&root_canon, &qpath, "queue").unwrap();
-        let counts = count_queue_nzbs(&store).unwrap();
+        let counts = count_queue(&store).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(counts, (2, 1));
+        let expected = QueueCounts {
+            active_nzbs: 2,
+            failed_nzbs: 1,
+            active_debrid: 1,
+        };
+        assert_eq!(counts, expected);
     }
 
     #[test]
