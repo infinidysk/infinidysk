@@ -338,14 +338,15 @@ async fn a_torrent_that_is_taken_back_is_submitted_anew() {
     }
 }
 
-/// Notifications tell about torrents as about NZBs, but not about refused ones.
+/// Notifications tell about torrents as about NZBs, but not about refused ones. A retry has a
+/// result of its own, and each is told once by its id.
 #[tokio::test(flavor = "multi_thread")]
 async fn accepted_torrents_are_reported_when_they_end() {
     for rig in Rig::each(Options::torbox).await {
         let torrents = rig.boot();
         let (pack, lost) = (season("Pack"), season("Other Pack"));
         rig.hold(&pack, FAST);
-        rig.hold(&lost, Supply::Download { rate: 100_000 });
+        rig.hold(&lost, FAST);
         refused(&rig, torrents.submit(strict(&pack)).await).await;
         assert_eq!(*rig.reports.lock().unwrap(), [], "the client was told");
 
@@ -362,15 +363,22 @@ async fn accepted_torrents_are_reported_when_they_end() {
         torrents.stopped(&bad, stop, None).await;
         let stop = Stop::End("It ended already.".to_owned());
         torrents.stopped(&bad, stop, None).await;
+        let torrents = rig.boot();
+        torrents.retry(bad.id).await.unwrap().unwrap();
+        torrents.finish_job(bad.id).await;
         let reports = rig.reports.lock().unwrap().clone();
         let why = "The torrent failed. Its details in Queue say why.";
+        let told: Vec<_> = reports.iter().map(|r| (r.1.as_str(), r.2)).collect();
         assert_eq!(
-            reports,
+            told,
             [
-                (good, "Pack".to_owned(), Ok(3)),
-                (bad.id, "Unnamed import".to_owned(), Err(why))
+                ("Pack", Ok(3)),
+                ("Unnamed import", Err(why)),
+                ("Other Pack", Ok(3))
             ]
         );
+        let ids: std::collections::HashSet<_> = reports.iter().map(|r| r.0).collect();
+        assert_eq!(ids.len(), 3);
         rig.database.close().await;
     }
 }

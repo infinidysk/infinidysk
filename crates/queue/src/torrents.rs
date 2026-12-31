@@ -800,7 +800,8 @@ impl Torrents {
         if job.history_visible {
             let named = !submit::is_unnamed(job);
             self.queue.report(ImportReport {
-                id: job.id,
+                // A retry has a result of its own.
+                id: JobId::new(),
                 name: if named { &job.name } else { UNNAMED },
                 category: &job.category,
                 total_bytes: job.total_bytes,

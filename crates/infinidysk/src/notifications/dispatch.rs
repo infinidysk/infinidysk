@@ -824,8 +824,8 @@ impl Worker {
                         self.status.discard(1);
                         continue;
                     }
-                    // A committed job only ever has one outcome. Health and provider
-                    // transitions can recur for the same id after a recovery.
+                    // Each import result has an id of its own and is told once. Health and
+                    // provider transitions can recur for the same id after a recovery.
                     let imports = match event {
                         Event::ImportFailed => Some(&mut failures),
                         Event::ImportCompleted => Some(&mut completions),

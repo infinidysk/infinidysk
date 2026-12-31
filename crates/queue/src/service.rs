@@ -147,6 +147,8 @@ pub(crate) const UNNAMED: &str = "Unnamed import";
 /// Committed import details for notifications, of an NZB or a torrent. The result carries the
 /// number of published files or a short reason without paths, credentials or provider errors.
 pub struct ImportReport<'a> {
+    /// Of this result: the job of an NZB, which has only one, or a new id for each result of a
+    /// torrent.
     pub id: JobId,
     pub name: &'a str,
     pub category: &'a str,
