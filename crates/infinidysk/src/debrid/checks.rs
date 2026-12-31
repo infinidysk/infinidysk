@@ -101,7 +101,8 @@ pub struct Checks {
     notifications: Arc<Notifications>,
     clock: Clock,
     paces: Mutex<HashMap<Uuid, Pace>>,
-    outages: Mutex<Outages>,
+    /// Accounts whose refusal is no news, and since when they work again.
+    outages: Mutex<HashMap<Uuid, Option<i64>>>,
     /// Missing files the service has again. A read has to prove them before that is told.
     returned: Mutex<Option<HashSet<ItemId>>>,
     /// Files a person has checked right now.
@@ -160,14 +161,6 @@ enum Work {
     Done,
     /// Nothing is due before this time.
     Idle(i64),
-}
-
-#[derive(Default)]
-struct Outages {
-    /// Accounts that were refused before this start are no news.
-    started: bool,
-    /// Accounts whose refusal was told, and since when they work again.
-    told: HashMap<Uuid, Option<i64>>,
 }
 
 /// What a lookup of one file says.
@@ -243,7 +236,9 @@ impl Checks {
         busy: impl Fn() -> bool + Send + Sync + 'static,
         notifications: Arc<Notifications>,
     ) -> Self {
+        let refused = debrid.refused_before.iter().map(|id| (*id, None));
         Self {
+            outages: Mutex::new(refused.collect()),
             debrid,
             db,
             settings,
@@ -251,7 +246,6 @@ impl Checks {
             notifications,
             clock: Box::new(infinidysk_db::now_ms),
             paces: Mutex::default(),
-            outages: Mutex::default(),
             returned: Mutex::default(),
             checking: Mutex::default(),
             access_time: super::access::TIME,
@@ -724,17 +718,16 @@ impl Checks {
     fn tell_outages(&self, accounts: &[Listed]) {
         let now = self.now();
         let mut outages = self.outages.lock().unwrap_or_else(PoisonError::into_inner);
-        let old = !std::mem::replace(&mut outages.started, true);
         for account in accounts {
             let id = account.id;
             let refused = matches!(
                 account.suspension,
                 Some(Suspension::Unauthorized | Suspension::Plan)
             );
-            let event = match (outages.told.get_mut(&id), refused) {
+            let event = match (outages.get_mut(&id), refused) {
                 (None, true) => {
-                    outages.told.insert(id, None);
-                    (!old).then_some(NotificationEvent::ProviderUnavailable)
+                    outages.insert(id, None);
+                    Some(NotificationEvent::ProviderUnavailable)
                 }
                 (Some(well), true) => {
                     *well = None;
@@ -743,7 +736,7 @@ impl Checks {
                 (Some(well), false) if account.suspension.is_none() => {
                     let steady = now >= *well.get_or_insert(now) + STEADY;
                     if steady {
-                        outages.told.remove(&id);
+                        outages.remove(&id);
                     }
                     steady.then_some(NotificationEvent::ProviderRecovered)
                 }
@@ -755,9 +748,7 @@ impl Checks {
             }
         }
         // An account that was removed cannot look like one that works again.
-        outages
-            .told
-            .retain(|id, _| accounts.iter().any(|a| a.id == *id));
+        outages.retain(|id, _| accounts.iter().any(|a| a.id == *id));
     }
 }
 
