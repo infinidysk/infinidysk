@@ -17,7 +17,7 @@
 //! gap shrinks only from 20,000 files on, so that a cycle still fits into its seven days. The
 //! rest is for lookups of files in doubt, where one dead link in a pack costs a request for
 //! each of its files. While something plays or imports there is one piece of work a minute,
-//! or one for each file of the cycle when that is more. What was missed while infinidysk was
+//! or as many as the cycle needs from 8,000 files on. What was missed while infinidysk was
 //! off is not made up for: the next list is one list, and the links keep their pace.
 //!
 //! Everything a restart needs is in the database: the place in the list, and per file when
@@ -31,7 +31,7 @@ use infinidysk_core::ItemId;
 use infinidysk_db::Db;
 use infinidysk_db::torrents::{
     Access, AccessCheck, Attention, CheckResult, DebridAccount, HOSTED_RETRY_MS, HandoffState,
-    HostedState, ListedMember, Presence, TorrentFile,
+    HostedState, Presence, TorrentFile,
 };
 use infinidysk_debrid::{
     Account, Error, FileState, Lookup, Page, Remote, RemoteState, Service, Suspension,
@@ -41,7 +41,6 @@ use infinidysk_vfs::file_ref;
 use tokio::sync::watch;
 use tokio::time::timeout;
 use tracing::{info, warn};
-use unicode_normalization::UnicodeNormalization as _;
 use uuid::Uuid;
 
 use super::{Debrid, sentence};
@@ -74,8 +73,9 @@ const LONGEST_SILENCE: i64 = 6 * HOUR;
 /// a handful of them says it as well as fifty.
 const LONGEST_DOUBT: i64 = DAY;
 const LONGEST_ABSENCE: i64 = 6 * HOUR;
-/// The longest one request and its place in the queue may take.
-const PATIENCE: Duration = Duration::from_mins(1);
+/// The longest one lookup and its place in the queue may take. A dead link in a pack of 64
+/// files takes that many questions.
+const PATIENCE: Duration = Duration::from_mins(2);
 /// Between two looks for something to do.
 const TICK: Duration = Duration::from_mins(1);
 /// Lets the mount and the first streams settle.
@@ -143,9 +143,10 @@ impl Pace {
         (LINK_EVERY / self.files.saturating_mul(REQUESTS).max(1)).clamp(SHORTEST_GAP, REQUEST_GAP)
     }
 
-    /// Between two pieces of work while something plays or imports.
+    /// Between two pieces of work while something plays or imports. A fifth of the cycle is
+    /// left for lists, doubts and delays.
     fn busy_gap(&self) -> i64 {
-        (LINK_EVERY / self.files.max(1)).clamp(REQUEST_GAP, BUSY_GAP)
+        (LINK_EVERY / 10 * 8 / self.files.max(1)).clamp(2 * SHORTEST_GAP, BUSY_GAP)
     }
 
     /// Between two routine checks of a link. A tenth of the cycle is left for delays.
@@ -193,38 +194,21 @@ impl From<infinidysk_db::Error> for Stop {
     }
 }
 
-/// A path as services may write it: in any letter case and Unicode form.
-fn folded(path: &[String]) -> Vec<String> {
-    let part = |part: &String| infinidysk_core::name::fold(&part.nfc().collect::<String>());
-    path.iter().map(part).collect()
-}
-
-/// What the item `remote`, which `TorBox` lists with all of its files, says about `file`. The
-/// client answers the same way when it is asked about one file.
-fn says(remote: &Remote, file: &TorrentFile) -> Found {
-    let wanted = file_ref(file);
-    let other = || Found::Unclear(sentence(&Error::Changed.to_string()));
-    if remote.id != wanted.remote || !remote.is(wanted.hash) {
-        return other();
-    }
-    match &remote.state {
-        RemoteState::Expired => Found::Absent,
-        RemoteState::Complete if remote.files.is_empty() => {
-            Found::Unclear("The item is finished but shows no files".to_owned())
-        }
-        RemoteState::Complete => match remote.files.iter().find(|f| f.id == wanted.file) {
-            None => Found::Absent,
-            Some(f)
-                if f.size == wanted.size && folded(&f.path).ends_with(&folded(&wanted.path)) =>
-            {
-                Found::Present
-            }
-            Some(_) => other(),
-        },
-        RemoteState::Failed(why) => Found::Unclear(sentence(why)),
-        RemoteState::Resolving | RemoteState::NeedsSelection | RemoteState::Downloading { .. } => {
-            Found::Unclear("The service is still fetching this item".to_owned())
-        }
+/// What the client's answer about one file says. An error is about the account or the
+/// service, not about the file.
+fn read(answer: Result<FileState, Error>, service: Service) -> Result<Found, Error> {
+    let service = service.title();
+    match answer {
+        Ok(FileState::Present) => Ok(Found::Present),
+        Ok(FileState::Missing) | Err(Error::Gone) => Ok(Found::Absent),
+        Ok(FileState::Unavailable) => Ok(Found::Unavailable(format!(
+            "{service} says that it cannot serve this file now"
+        ))),
+        Ok(FileState::Unknown) => Ok(Found::Unclear(format!(
+            "{service} did not give a clear answer about this file"
+        ))),
+        Err(error) if is_general(&error) => Err(error),
+        Err(error) => Ok(Found::Unclear(sentence(&error.to_string()))),
     }
 }
 
@@ -337,6 +321,11 @@ impl Checks {
     pub(super) async fn step(&self) -> Duration {
         let standing = self.debrid.roster().await;
         self.tell_outages(&standing);
+        // Also what a person found while routine checks are off or the account is down.
+        let now = self.now();
+        for account in &standing {
+            self.tell_lost(account.id, now).await;
+        }
         if let Err(error) = self.tell_returned().await {
             warn!(reason = %error, "could not follow torrent files that are back");
         }
@@ -357,7 +346,6 @@ impl Checks {
     /// back.
     async fn look(&self, id: Uuid) -> i64 {
         let now = self.now();
-        self.tell_lost(id, now).await;
         let ready_at = self.pace(id, |pace| pace.ready_at);
         if ready_at > now {
             return ready_at;
@@ -526,29 +514,22 @@ impl Checks {
             let remotes: Vec<&str> = items.iter().map(|r| r.id.as_str()).collect();
             let files = self.db.remote_torrent_files(id, &remotes).await?;
             let by_id: HashMap<&str, &Remote> = items.iter().map(|r| (r.id.as_str(), r)).collect();
-            let named: Vec<&TorrentFile> = files
-                .iter()
-                .filter(|f| {
-                    by_id
-                        .get(f.remote_id.as_str())
-                        .is_some_and(|r| says(r, f) == Found::Present)
-                })
-                .collect();
-            let members: Vec<ListedMember<'_>> = named
-                .iter()
-                .map(|f| ListedMember {
-                    remote_id: &f.remote_id,
-                    remote_file_id: Some(&f.remote_file_id),
-                })
-                .collect();
+            let shown = |f: &&TorrentFile| {
+                by_id
+                    .get(f.remote_id.as_str())
+                    .is_some_and(|r| file_ref(f).listed(r) == Ok(FileState::Present))
+            };
+            let named: Vec<&TorrentFile> = files.iter().filter(shown).collect();
+            let listed: Vec<_> = named.iter().map(|f| (f.item, f.generation)).collect();
             let _writing = self.db.write_permit().await;
             self.db
-                .note_torrents_listed(id, started, &members, ended)
+                .note_torrents_listed(id, started, &listed, ended)
                 .await?;
             // A list never ends an absence, but it is a reason to ask again.
             self.pace(id, |pace| {
                 for file in &named {
                     if file.access.presence == Presence::Missing
+                        && file.handoff != HandoffState::Unowned
                         && !pace.revived.contains(&file.remote_id)
                     {
                         pace.revived.push_back(file.remote_id.clone());
@@ -579,18 +560,17 @@ impl Checks {
         let mut started = self.now();
         let found = if account.service() == Service::TorBox {
             // The item's own page names every file.
-            answer(account.remote(&item))
-                .await
-                .map(|answer| match answer {
-                    Lookup::Gone => group.into_iter().map(|f| (f, Found::Absent)).collect(),
-                    Lookup::Found(remote) => group
-                        .into_iter()
-                        .map(|f| {
-                            let found = says(&remote, &f);
-                            (f, found)
-                        })
-                        .collect(),
-                })
+            match answer(account.remote(&item)).await {
+                Ok(Lookup::Gone) => Ok(group.into_iter().map(|f| (f, Found::Absent)).collect()),
+                Ok(Lookup::Found(remote)) => group
+                    .into_iter()
+                    .map(|f| {
+                        let found = read(file_ref(&f).listed(&remote), account.service())?;
+                        Ok((f, found))
+                    })
+                    .collect(),
+                Err(error) => Err(error),
+            }
         } else {
             match ask(account, file).await {
                 // Either the link is dead or the whole item is gone.
@@ -708,7 +688,7 @@ impl Checks {
         };
         let (account, service) = self.debrid.called(id).await;
         warn!(account = %account, service, files,
-            "a debrid service no longer has files of the library; see Health for what to do");
+            "a debrid service no longer serves files of the library; see Health for what to do");
         self.notifications.emit_hosted_file(
             NotificationEvent::ActionNeeded,
             item.0,
@@ -852,19 +832,8 @@ pub(super) async fn answer<T>(call: impl Future<Output = Result<T, Error>>) -> R
 /// Asks the service about this exact file, without a delivery link or traffic. An error is
 /// about the account or the service, not about the file.
 pub(super) async fn ask(account: &Account, file: &TorrentFile) -> Result<Found, Error> {
-    let service = account.service().title();
-    match answer(account.check(&file_ref(file))).await {
-        Ok(FileState::Present) => Ok(Found::Present),
-        Ok(FileState::Missing) | Err(Error::Gone) => Ok(Found::Absent),
-        Ok(FileState::Unavailable) => Ok(Found::Unavailable(format!(
-            "{service} says that it cannot serve this file now"
-        ))),
-        Ok(FileState::Unknown) => Ok(Found::Unclear(format!(
-            "{service} did not give a clear answer about this file"
-        ))),
-        Err(error) if is_general(&error) => Err(error),
-        Err(error) => Ok(Found::Unclear(sentence(&error.to_string()))),
-    }
+    let answer = answer(account.check(&file_ref(file))).await;
+    read(answer, account.service())
 }
 
 #[cfg(test)]

@@ -397,14 +397,16 @@ impl Checks {
                 format_decimal_bytes(left),
             ),
             (AccessResult::Unknown, Some(Failure::Elsewhere(error))) => {
+                let why = error.to_string();
                 format!(
-                    "This file could not be read now: {error}. Nothing shows that this is about the \
-                 file. Try again later."
+                    "This file could not be read now: {}. Nothing shows that this is about the \
+                     file. Try again later.",
+                    why.trim_end_matches('.')
                 )
             }
             (AccessResult::Unknown, Some(Failure::Time)) => {
-                "No byte arrived in time. Nothing shows that this is about the file. Try again \
-                 later."
+                "The service sent no data in time. Nothing shows that this file is broken. Try \
+                 again later."
                     .to_owned()
             }
             _ => health.summary.clone(),

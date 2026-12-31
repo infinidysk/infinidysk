@@ -447,7 +447,7 @@ async fn an_item_that_vanishes_is_missing_after_two_answers_and_told_once() {
             // file first.
             let asked = if service == Fake::TorBox { 1 } else { 2 };
             assert_eq!(rig.fake.calls(Call::Item) - before, asked);
-            assert_eq!(rig.log.count("no longer has files"), 0);
+            assert_eq!(rig.log.count("no longer serves files"), 0);
             rig.advance(10 * MINUTE);
             rig.settle().await;
             assert_eq!(rig.states(&ids).await, [S::Suspected; 3], "too soon");
@@ -463,7 +463,7 @@ async fn an_item_that_vanishes_is_missing_after_two_answers_and_told_once() {
             rig.pass(3 * DAY, 6 * HOUR).await;
             assert_eq!(rig.states(&ids).await, [S::Missing; 3]);
             assert_eq!(rig.fake.calls(Call::Item), calls);
-            assert_eq!(rig.log.count("no longer has files"), 1);
+            assert_eq!(rig.log.count("no longer serves files"), 1);
             let told = told(&hook, 1).await;
             assert_eq!(told.len(), 1, "{told:?}");
             assert_eq!(told[0].0, "health.action_needed");
@@ -677,7 +677,11 @@ async fn a_dead_link_shows_behind_an_item_that_says_downloaded() {
         assert_eq!(rig.states(&ids).await, [S::Missing; 2]);
         let health = rig.checks.hosted_file(ids[0]).await.unwrap();
         assert!(health.summary.contains("for a day"), "{}", health.summary);
-        assert_eq!(rig.log.count("no longer has files"), 2, "found on two days");
+        assert_eq!(
+            rig.log.count("no longer serves files"),
+            2,
+            "found on two days"
+        );
         rig.assert_harmless();
         rig.close().await;
     }
@@ -701,7 +705,7 @@ async fn a_link_that_recovers_within_a_day_was_never_lost() {
         rig.fake.clear_faults();
         rig.pass(7 * HOUR, HOUR).await;
         assert_eq!(rig.states(&ids).await, [S::Available]);
-        assert_eq!(rig.log.count("no longer has files"), 0);
+        assert_eq!(rig.log.count("no longer serves files"), 0);
         rig.close().await;
     }
 }
@@ -716,9 +720,10 @@ fn a_cycle_fits_into_its_week_at_any_size() {
     for (files, gap, busy) in [
         (1, 10_000, MINUTE),
         (5_000, 10_000, MINUTE),
-        (50_000, 4_032, 12_096),
-        (100_000, 2_016, 10_000),
-        (1_000_000, 2_000, 10_000),
+        (20_000, 10_000, 24_192),
+        (50_000, 4_032, 9_676),
+        (100_000, 2_016, 4_838),
+        (1_000_000, 2_000, 4_000),
     ] {
         let pace = pace(files);
         assert_eq!(
@@ -729,6 +734,13 @@ fn a_cycle_fits_into_its_week_at_any_size() {
         if files <= 100_000 {
             assert!(pace.link_gap() * files < LINK_EVERY, "{files}");
             assert!(2 * pace.request_gap() <= pace.link_gap(), "{files}");
+            // Also while something plays all week.
+            let busy = pace.busy_gap().max(2 * pace.request_gap());
+            assert!(files > 5_000 || busy * files < LINK_EVERY, "{files}");
+            assert!(
+                files <= 5_000 || busy * files <= LINK_EVERY / 10 * 8,
+                "{files}"
+            );
         }
     }
 }
@@ -757,54 +769,35 @@ async fn losses_are_told_together_for_an_hour() {
         let told = told(&hook, 2).await;
         assert_eq!(told.len(), 2, "{told:?}");
         assert!(told[1].1.contains("and 2 more files"), "{told:?}");
-        assert_eq!(rig.log.count("no longer has files"), 2);
+        assert_eq!(rig.log.count("no longer serves files"), 2);
         rig.close().await;
     }
 }
 
-/// Services write names in another letter case or Unicode form than the torrent.
+/// What a person finds is told as well, also when nothing looks by itself.
 #[tokio::test]
-async fn an_item_speaks_for_each_of_its_files() {
+async fn losses_a_person_finds_are_told_without_routine_checks() {
     for rig in Rig::all(Fake::TorBox).await {
-        let pack = Pack::builder("placeholder-pack")
-            .file("caf\u{e9}.mkv", 1000)
-            .file("b.mkv", 2000)
-            .build();
-        let ids = rig.publish(&pack).await;
-        let file = rig.file(ids[0]).await;
-        let account = rig.checks.debrid.accounts().get(MAIN).unwrap();
-        let answer = account.remote(&file.remote_id.clone().into()).await;
-        let Lookup::Found(good) = answer.unwrap() else {
-            panic!("the item is gone")
-        };
-        let at = |change: &dyn Fn(&mut Remote)| {
-            let mut remote = good.clone();
-            change(&mut remote);
-            says(&remote, &file)
-        };
-        let ours = |r: &Remote| {
-            let id = file.remote_file_id.clone().into();
-            r.files.iter().position(|f| f.id == id).unwrap()
-        };
-        assert_eq!(at(&|_| {}), Found::Present);
-        let spelled = at(&|r| {
-            let i = ours(r);
-            *r.files[i].path.last_mut().unwrap() = "CAFE\u{301}.MKV".to_owned();
-        });
-        assert_eq!(spelled, Found::Present);
-        let resized = at(&|r| {
-            let i = ours(r);
-            r.files[i].size += 1;
-        });
-        assert!(matches!(resized, Found::Unclear(_)), "{resized:?}");
-        let left_out = at(&|r| {
-            let i = ours(r);
-            r.files.remove(i);
-        });
-        assert_eq!(left_out, Found::Absent);
-        assert_eq!(at(&|r| r.state = RemoteState::Expired), Found::Absent);
-        let empty = at(&|r| r.files.clear());
-        assert!(matches!(empty, Found::Unclear(_)), "{empty:?}");
+        rig.routine.send_modify(|s| s.enabled = false);
+        let mut ids = Vec::new();
+        for n in 0..2 {
+            let pack = Pack::single(&format!("placeholder-{n}.mkv"), 1000);
+            ids.extend(rig.publish(&pack).await);
+        }
+        for id in &ids {
+            rig.fake.remove_item(&rig.remote(*id).await);
+        }
+        for _ in 0..2 {
+            for id in &ids {
+                rig.checks.check_access(*id).await.unwrap();
+            }
+            rig.advance(16 * MINUTE);
+        }
+        assert_eq!(rig.states(&ids).await, [S::Missing; 2]);
+        assert_eq!(rig.log.count("no longer serves files"), 1);
+        rig.advance(TELL_EVERY);
+        rig.checks.step().await;
+        assert_eq!(rig.log.count("no longer serves files"), 2);
         rig.close().await;
     }
 }
