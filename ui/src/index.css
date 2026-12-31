@@ -211,10 +211,6 @@ html:not(.dark) .shell {
     forced-color-adjust: none;
     background: Highlight;
   }
-  /* An unknown amount: only the segment that travels is filled. */
-  [data-slot="progress-fill"]:has([data-slot="progress-segment"]) {
-    background: Canvas;
-  }
   /* The label beside it names the state. */
   [data-slot="status-dot"] {
     forced-color-adjust: none;

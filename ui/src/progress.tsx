@@ -26,7 +26,7 @@ export function ProgressBar({ label, percent, idle }: { label: string; percent?:
       className="bg-muted h-1.5 w-full overflow-hidden rounded-full"
     >
       {percent === undefined ? (
-        <div data-slot="progress-fill" className="bg-primary/30 h-full">
+        <div data-slot="progress-unknown" className="bg-primary/30 h-full">
           {!outdated && <div data-slot="progress-segment" className="bg-primary h-full w-1/4 motion-safe:animate-(--animate-travel) motion-reduce:hidden" />}
         </div>
       ) : (
