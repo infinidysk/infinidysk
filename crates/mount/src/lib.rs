@@ -12,7 +12,8 @@
 //!   that feature yet. A private one works.
 //! - A killed player in another PID namespace can hang until its read ends.
 //! - `sendfile` reads ahead in the background, so such readers use the kernel's background
-//!   slots.
+//!   slots. While a file host is silent they wait twice as long as a player: once for the
+//!   read-ahead, and then for the page itself. Readers of one page wait one after another.
 #![cfg(target_os = "linux")]
 
 mod invalidate;
