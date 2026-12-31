@@ -1278,6 +1278,41 @@ async fn a_position_that_is_kept_takes_no_more_bytes() {
 }
 
 #[tokio::test]
+async fn a_player_that_comes_back_can_get_another_link_after_old_failures() {
+    let mut options = Options::torbox();
+    options.host.names = vec!["127.0.0.1".into(), "localhost".into()];
+    let rig = Rig::new(options, ReadLimits::BALANCED).await;
+    let (pack, file) = video(&rig, 9 * MB).await;
+    let mut reader = play(&rig, &file);
+    reader.set_end(3 * MB / 2);
+    read(&mut reader, &pack, 0, MB).await.unwrap();
+    settle().await;
+    // The next request closes the host. The one after it waits for another link in vain.
+    let first = rig.fake.host().requests()[0].host.clone();
+    let nobody = format!("http://{}:1/", first.split(':').next().unwrap());
+    let next = Target::file(&pack, 0).starting(MB..9 * MB);
+    let fault = HostFault::Redirect(nobody);
+    rig.fake.host().fault(next, When::Once, fault);
+    rig.fake.fault(Call::Link, When::Always, ApiFault::Hang);
+    reader.set_end(u64::MAX);
+    soon("the question", || rig.fake.calls(Call::Link) == 2).await;
+    // The player looks elsewhere meanwhile, and gives up there.
+    let elsewhere = read_at(&mut reader, &pack, 8 * MB, 1);
+    let waits = timeout(Duration::from_millis(100), elsewhere).await;
+    assert!(waits.is_err(), "the host is closed");
+    skip(Duration::from_secs(4)).await;
+    settle().await;
+
+    // The service recovers. It repeats a link for as long as that works.
+    rig.fake.clear_faults();
+    rig.fake.advance(Duration::from_hours(25));
+    // The host stays closed for longer than this.
+    reader.set_deadline(Some(Instant::now() + Duration::from_secs(15)));
+    let back = read_at(&mut reader, &pack, 0, u64::MAX).await;
+    assert_eq!(back, Ok(9 * MB));
+}
+
+#[tokio::test]
 async fn bytes_for_the_position_that_is_kept_do_not_count_as_those_of_others() {
     let rig = Rig::real_debrid().await;
     let host = rig.fake.host();

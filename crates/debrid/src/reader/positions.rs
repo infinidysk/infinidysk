@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::task::AbortHandle;
 use tokio::time::sleep;
 
-use super::{Inner, Life, Open};
+use super::{Episode, Inner, Life, Open};
 use crate::error::Suspension;
 
 /// How long a position is kept that the reader does not come back to.
@@ -51,6 +51,10 @@ impl Positions {
         let next = match self.kept.take_if(|(kept, _)| kept.lock().reaches(pos)) {
             Some((kept, timer)) => {
                 timer.abort();
+                // What failed while nobody read there is forgotten, as at a fresh start.
+                let mut state = kept.lock();
+                (state.stuck, state.episode) = (0, Episode::default());
+                drop(state);
                 kept
             }
             None if stays => self.now.beside(&account.shared.memory),
