@@ -24,6 +24,14 @@ const HOLDS_FILES: &str = "WITH RECURSIVE sub (id) AS ( \
         UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
     SELECT 1 FROM items WHERE id IN (SELECT id FROM sub) AND kind <> 1 LIMIT 1";
 
+/// `1` when [`Db::completed_dirs`] lists directory `$1`; `$2` is [`JobStatus::Completed`].
+pub(crate) const COMPLETED_DIR: &str = concat!(
+    "SELECT 1 FROM history WHERE download_dir = $1 AND status = $2 \
+             UNION ALL SELECT 1 FROM torrent_jobs WHERE download_dir = $1 AND ",
+    listed_torrents!(),
+    " LIMIT 1"
+);
+
 const ISOLATION: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
 
 impl Db {
@@ -98,13 +106,7 @@ impl Db {
 
     /// Whether [`Db::completed_dirs`] lists directory `id`.
     pub async fn is_completed_dir(&self, id: ItemId) -> Result<bool, Error> {
-        const SQL: &str = concat!(
-            "SELECT 1 FROM history WHERE download_dir = $1 AND status = $2 \
-             UNION ALL SELECT 1 FROM torrent_jobs WHERE download_dir = $1 AND ",
-            listed_torrents!(),
-            " LIMIT 1"
-        );
-        let found: Option<i32> = on!(self, pool => sqlx::query_scalar(SQL)
+        let found: Option<i32> = on!(self, pool => sqlx::query_scalar(COMPLETED_DIR)
         .bind(id.0)
         .bind(JobStatus::Completed as i16)
         .fetch_optional(pool)

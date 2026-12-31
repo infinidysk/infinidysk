@@ -108,7 +108,7 @@ async fn a_backup_brings_jobs_and_files_back() {
             .expect("restore");
         assert_eq!(
             restored.client_torrents(client).await.expect("query"),
-            [done.clone()]
+            std::slice::from_ref(&done)
         );
         let files = restored.torrent_job_files(done.id).await.expect("query");
         assert_eq!(

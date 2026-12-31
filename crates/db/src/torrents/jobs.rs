@@ -163,10 +163,22 @@ pub struct TorrentQuery<'a> {
     pub offset: i64,
 }
 
-/// The offered job of client `$1` (nil when added by hand) with info hash `$2`.
-const OFFERED: &str = select_jobs!(
-    "WHERE COALESCE(client_id, $1) = $1 AND info_hash = $2 AND client_visible \
-     AND (client_id IS NOT NULL OR $3)"
+/// The offered job of client `$1` (null when added by hand) with info hash `$2`.
+pub(super) const OFFERED: &str =
+    select_jobs!("WHERE client_id IS NOT DISTINCT FROM $1 AND info_hash = $2 AND client_visible");
+
+/// The jobs client `$1` is offered.
+pub(super) const CLIENT: &str =
+    select_jobs!("WHERE client_id = $1 AND client_visible ORDER BY created_at, id");
+
+/// Up to `$2` jobs to work on at `$1`. Account states: 0 is ready and 3 out of quota; see
+/// [`super::AccountState`].
+pub(super) const DUE: &str = select_jobs!(
+    "WHERE state < 6 AND NOT paused AND (retry_at IS NULL OR retry_at <= $1) \
+     AND NOT EXISTS (SELECT 1 FROM debrid_accounts a WHERE a.id = account_id \
+         AND (a.state NOT IN (0, 3) OR (a.state = 3 AND torrent_jobs.state < 2)) \
+         AND (a.retry_at IS NULL OR a.retry_at > $1)) \
+     ORDER BY COALESCE(retry_at, created_at), id LIMIT $2"
 );
 
 /// The job other than `$3` whose unanswered change holds torrent `$2` on account `$1`.
@@ -266,9 +278,8 @@ impl Db {
                     return Err(Error::Corrupt("a torrent job conflicts with none that is stored"));
                 }
                 let offered: Option<JobRow> = sqlx::query_as(OFFERED)
-                    .bind(new.client.unwrap_or_default())
+                    .bind(new.client)
                     .bind(&hash)
-                    .bind(new.client.is_none())
                     .fetch_optional(&mut *tx)
                     .await?;
                 if let Some(row) = offered {
@@ -839,9 +850,8 @@ impl Db {
         hash: InfoHash,
     ) -> Result<Option<TorrentJob>, Error> {
         let row: Option<JobRow> = on!(self, pool => sqlx::query_as(OFFERED)
-            .bind(client.unwrap_or_default())
+            .bind(client)
             .bind(hash.to_string())
-            .bind(client.is_none())
             .fetch_optional(pool)
             .await?);
         row.map(TorrentJob::try_from).transpose()
@@ -923,25 +933,13 @@ impl Db {
 
     /// The jobs client `client` is offered, oldest first.
     pub async fn client_torrents(&self, client: Uuid) -> Result<Vec<TorrentJob>, Error> {
-        let sql = select_jobs!(
-            "WHERE COALESCE(client_id, $1) = $1 AND client_id IS NOT NULL \
-                AND client_visible ORDER BY created_at, id"
-        );
-        jobs(on!(self, pool => sqlx::query_as(sql).bind(client).fetch_all(pool).await?))
+        jobs(on!(self, pool => sqlx::query_as(CLIENT).bind(client).fetch_all(pool).await?))
     }
 
     /// Up to `limit` unfinished jobs to work on at `now`: neither paused nor waiting, and
     /// their account is not held. An account out of quota still finishes what it has.
     pub async fn due_torrents(&self, now: i64, limit: i64) -> Result<Vec<TorrentJob>, Error> {
-        // Account states: 0 is ready and 3 out of quota; see `AccountState`.
-        let sql = select_jobs!(
-            "WHERE state < 6 AND NOT paused AND (retry_at IS NULL OR retry_at <= $1) \
-             AND NOT EXISTS (SELECT 1 FROM debrid_accounts a WHERE a.id = account_id \
-                 AND (a.state NOT IN (0, 3) OR (a.state = 3 AND torrent_jobs.state < 2)) \
-                 AND (a.retry_at IS NULL OR a.retry_at > $1)) \
-             ORDER BY COALESCE(retry_at, created_at), id LIMIT $2"
-        );
-        jobs(on!(self, pool => sqlx::query_as(sql)
+        jobs(on!(self, pool => sqlx::query_as(DUE)
             .bind(now)
             .bind(limit)
             .fetch_all(pool)

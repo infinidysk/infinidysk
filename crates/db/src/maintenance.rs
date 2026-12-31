@@ -44,6 +44,7 @@ pub struct UnreadRoot {
 }
 
 /// One item of an [`UnreadRoot`]'s tree, the root included. See [`Db::unread_members`].
+#[allow(clippy::struct_excessive_bools)] // Independent reasons to keep it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnreadMember {
     pub id: ItemId,
