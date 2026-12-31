@@ -882,7 +882,7 @@ function Legend({ hosted }: { hosted: boolean }) {
       {causes
         .filter(({ cause }) => shown(cause))
         .map(({ cause }) => (
-          <li key={cause} className="inline-flex items-center gap-1.5" title={t(causeHints[cause])}>
+          <li key={cause} className="inline-flex items-center gap-1.5" title={hosted && cause !== "link" ? undefined : t(causeHints[cause])}>
             <span className="h-2 w-3 rounded-sm" style={{ background: color[cause] }} aria-hidden />
             {t(causeLabels[cause])}
           </li>
