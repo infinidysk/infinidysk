@@ -363,6 +363,15 @@ impl Discovery {
 
     async fn apply(&self, db: &Db, arr: &Arr, body: &[u8]) -> Result<(), Failure> {
         let event = webhook::parse(body).map_err(|e| Failure::Drop(e.to_string()))?;
+        if arr.profile == arr::Profile::HolyArrs {
+            if matches!(
+                event,
+                Event::Imported { .. } | Event::Renamed(_) | Event::Reconcile
+            ) {
+                self.request_reconcile(arr.id);
+            }
+            return Ok(());
+        }
         if arr.profile.link_only() {
             // A path-only delete may refer to the previous occupant of a reused path.
             // Only the pointer on disk can establish the new owner.
@@ -568,6 +577,8 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod holyarrs;
 #[cfg(test)]
 mod replacement;
 #[cfg(test)]

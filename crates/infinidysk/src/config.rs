@@ -298,6 +298,7 @@ impl Settings {
         }
         for a in &mut self.arr_instances {
             if let Some(c) = current.arr_instances.iter().find(|c| c.id == a.id) {
+                a.check_edit(c)?;
                 a.api_key.restore(&c.api_key);
             }
         }
@@ -428,6 +429,30 @@ impl Settings {
     /// [`Self::validate`], with the disk cache in `default_cache_dir` when none is saved.
     pub(crate) fn validate_in(&mut self, default_cache_dir: &str) -> Result<(), Error> {
         self.check_values()?;
+        for holy in self
+            .arr_instances
+            .iter()
+            .filter(|a| a.enabled && a.profile == ArrProfile::HolyArrs)
+        {
+            if self.imports.strategy != ImportStrategy::Symlinks
+                || self.imports.library_dirs.is_empty()
+            {
+                return Err(invalid(
+                    "arr_instances",
+                    "HolyArrs requires symlink imports and a mapped library folder".into(),
+                ));
+            }
+            if self
+                .arr_instances
+                .iter()
+                .any(|a| a.enabled && a.id != holy.id && a.same_endpoint(holy))
+            {
+                return Err(invalid(
+                    "arr_instances",
+                    "Only one enabled entry can use each HolyArrs endpoint".into(),
+                ));
+            }
+        }
         // A mount over the config folder would hide its files once it mounts.
         if let Some(config_dir) = std::path::Path::new(default_cache_dir).parent()
             && config_dir.starts_with(&self.mount.dir)

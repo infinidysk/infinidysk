@@ -1784,7 +1784,9 @@ impl Library {
                 a.id == *instance
                     && matches!(
                         a.profile,
-                        config::ArrProfile::Lidarr | config::ArrProfile::Chaptarr
+                        config::ArrProfile::Lidarr
+                            | config::ArrProfile::Chaptarr
+                            | config::ArrProfile::HolyArrs
                     )
             })
         });
