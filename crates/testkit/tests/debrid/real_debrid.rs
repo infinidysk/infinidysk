@@ -1,0 +1,362 @@
+//! The simulated Real-Debrid against its API page.
+
+use std::time::Duration;
+
+use infinidysk_testkit::debrid::{
+    ApiFault, Call, FakeDebrid, InstantAvailability, ListChange, Options, Pack, Shape, Stage,
+    Supply, When,
+};
+use reqwest::Method;
+use serde_json::{Value, json};
+
+use crate::client::{Client, reply};
+
+const LIST: &str = "/rest/1.0/torrents";
+
+fn pack() -> Pack {
+    Pack::season("placeholder-pack", 2, 50_000)
+}
+
+async fn add_magnet(client: &Client<'_>, pack: &Pack) -> String {
+    let path = "/rest/1.0/torrents/addMagnet";
+    let (status, body) = client.form(path, ("magnet", &pack.magnet())).await.unwrap();
+    assert_eq!(status, 201, "{body}");
+    let id = body["id"].as_str().unwrap().to_owned();
+    let uri = body["uri"].as_str().unwrap();
+    assert!(uri.starts_with(&client.service.url()) && uri.ends_with(&id));
+    id
+}
+
+async fn select(client: &Client<'_>, id: &str, files: &str) -> reqwest::Result<(u16, Value)> {
+    let path = format!("/rest/1.0/torrents/selectFiles/{id}");
+    client.form(&path, ("files", files)).await
+}
+
+fn ids(list: &Value) -> Vec<&str> {
+    let items = list.as_array().unwrap();
+    items
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_magnet_waits_for_a_selection_and_then_downloads_it() {
+    let service = FakeDebrid::real_debrid().await.unwrap();
+    let client = Client::new(&service);
+    let pack = pack();
+    service.hold(&pack, Supply::Download { rate: 1_000 });
+    let id = add_magnet(&client, &pack).await;
+
+    let item = client.item(&id).await;
+    assert_eq!(item["status"], "magnet_conversion");
+    assert_eq!((&item["files"], &item["seeders"]), (&json!([]), &json!(0)));
+    assert!(item.get("speed").is_none() && item.get("ended").is_none());
+    assert_eq!(select(&client, &id, "all").await.unwrap().0, 404);
+
+    service.advance(Duration::from_secs(1));
+    let item = client.item(&id).await;
+    assert_eq!(item["status"], "waiting_files_selection");
+    assert_eq!(item["files"][0]["path"], "/Season 01/episode-01.mkv");
+    assert_eq!(
+        (&item["files"][0]["id"], &item["bytes"]),
+        (&json!(1), &json!(0))
+    );
+    assert_eq!(item["original_bytes"], pack.size());
+    service.advance(Duration::from_hours(9));
+    assert_eq!(client.item(&id).await["status"], "waiting_files_selection");
+    assert_eq!(service.downloads_started(), Vec::<String>::new());
+
+    let (status, body) = select(&client, &id, "2,99").await.unwrap();
+    assert_eq!((status, &body["error_code"]), (404, &json!(2)));
+    assert_eq!(select(&client, &id, "2,3").await.unwrap().0, 204);
+    assert_eq!(service.downloads_started(), [pack.hash()]);
+    let (status, body) = select(&client, &id, "all").await.unwrap();
+    assert_eq!((status, &body["error_code"]), (202, &json!(31)));
+
+    service.advance(Duration::from_secs(45));
+    let item = client.item(&id).await;
+    assert_eq!(
+        (&item["status"], &item["progress"]),
+        (&json!("downloading"), &json!(50))
+    );
+    assert_eq!(
+        (&item["bytes"], &item["speed"]),
+        (&json!(90_000), &json!(1_000))
+    );
+    assert_eq!(item["links"], json!([]));
+
+    service.advance(Duration::from_secs(46));
+    let item = client.item(&id).await;
+    assert_eq!(
+        (&item["status"], &item["progress"]),
+        (&json!("downloaded"), &json!(100))
+    );
+    assert!(item["ended"].is_string() && item.get("seeders").is_none());
+    assert_eq!(item["links"].as_array().unwrap().len(), 2);
+    let selected: Vec<&Value> = item["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| &f["selected"])
+        .collect();
+    assert_eq!(selected[..4], [0, 1, 1, 0]);
+    let file = pack.visible().nth(2).unwrap();
+    let (_, link) = client.link(&id, 1).await;
+    assert_eq!(
+        (&link["filename"], &link["filesize"]),
+        (&json!("2_English.srt"), &json!(40_000))
+    );
+    let read = client
+        .read(link["download"].as_str().unwrap(), 0..40_000)
+        .await;
+    assert!(pack.matches(file.index, 0, &read.bytes));
+}
+
+#[tokio::test]
+async fn lists_count_page_and_change() {
+    let service = FakeDebrid::real_debrid().await.unwrap();
+    let client = Client::new(&service);
+    let added: Vec<String> = (0..5)
+        .map(|n| Pack::single(&format!("placeholder-{n}.mkv"), 5))
+        .map(|pack| service.users_item(&pack, Stage::Ready))
+        .collect();
+    let all: Vec<&str> = added.iter().rev().map(String::as_str).collect();
+    let page = async |query: &str| {
+        let request = client.request(Method::GET, &format!("{LIST}?{query}"));
+        let response = request.send().await.unwrap();
+        let total = response
+            .headers()
+            .get("x-total-count")
+            .map(|total| total.to_str().unwrap().to_owned());
+        let (status, body) = reply(response).await;
+        (status, total, body)
+    };
+    let (status, total, body) = page("limit=2&offset=3").await;
+    assert_eq!((status, total.as_deref()), (200, Some("5")));
+    assert_eq!(ids(&body), all[3..]);
+    // Documented: `page` wins over `offset`.
+    assert_eq!(ids(&page("limit=2&page=2&offset=0").await.2), all[2..4]);
+    assert_eq!(page("page=9").await.2, json!([]));
+    assert_eq!(page("offset=6").await.0, 400);
+    assert_eq!(page("limit=5001").await.0, 400);
+    assert_eq!(page("filter=active").await.1.as_deref(), Some("0"));
+
+    let new = pack();
+    service.change_list_after(1, ListChange::AddFirst(new.clone()));
+    assert_eq!(ids(&page("limit=2").await.2), all[..2]);
+    let (_, total, body) = page("limit=2&offset=2").await;
+    assert_eq!(
+        (ids(&body), total.as_deref()),
+        (all[1..3].to_vec(), Some("6"))
+    );
+}
+
+#[tokio::test]
+async fn lost_replies_leave_the_change_behind() {
+    let service = FakeDebrid::real_debrid().await.unwrap();
+    let client = Client::new(&service);
+    let pack = pack();
+    service.hold(&pack, Supply::Cached);
+    service.fault(Call::Add, When::Once, ApiFault::LostReply);
+    let magnet = pack.magnet();
+    let path = "/rest/1.0/torrents/addMagnet";
+    assert!(client.form(path, ("magnet", &magnet)).await.is_err());
+    let id = service.items()[0].id.clone();
+    service.advance(Duration::from_secs(1));
+    service.fault(Call::Select, When::Once, ApiFault::LostReply);
+    assert!(select(&client, &id, "all").await.is_err());
+    assert_eq!(client.item(&id).await["status"], "downloaded");
+    service.fault(Call::Control, When::Once, ApiFault::LostReply);
+    let path = format!("/rest/1.0/torrents/delete/{id}");
+    assert!(client.request(Method::DELETE, &path).send().await.is_err());
+    assert_eq!(
+        (service.items(), service.deleted()),
+        (vec![], vec![id.clone()])
+    );
+    let response = client.request(Method::DELETE, &path).send().await.unwrap();
+    assert_eq!(response.status(), 404);
+    let (status, body) = client.get(&format!("/rest/1.0/torrents/info/{id}")).await;
+    assert_eq!((status, &body["error_code"]), (404, &json!(7)));
+}
+
+#[tokio::test]
+async fn links_can_lie() {
+    let pack = pack();
+    let count = pack.visible().count();
+    let links = async |shape: Shape| {
+        let service = FakeDebrid::real_debrid().await.unwrap();
+        let client = Client::new(&service);
+        service.hold(&pack, Supply::Cached);
+        service.shape(&pack, shape);
+        let id = client.add(&pack).await;
+        let item = client.item(&id).await;
+        let (_, first) = client.link(&id, 0).await;
+        assert_eq!(item["files"].as_array().unwrap().len(), count, "{shape:?}");
+        let links = item["links"].as_array().unwrap().clone();
+        (links, first["filename"].as_str().unwrap().to_owned())
+    };
+    let (reversed, name) = links(Shape::LinksReversed).await;
+    assert_eq!((reversed.len(), name.as_str()), (count, "readme.txt"));
+    assert_eq!(links(Shape::LinkMissing).await.0.len(), count - 1);
+    let (shared, _) = links(Shape::LinkShared).await;
+    assert!(shared.len() == count && shared.iter().all(|link| *link == shared[0]));
+    let (rar, name) = links(Shape::Rar).await;
+    assert_eq!((rar.len(), name.as_str()), (1, "placeholder-pack.rar"));
+}
+
+#[tokio::test]
+async fn the_users_items_can_be_in_any_state() {
+    let service = FakeDebrid::real_debrid().await.unwrap();
+    let client = Client::new(&service);
+    let pack = pack();
+    let waiting = service.users_item(&pack, Stage::WaitingForSelection);
+    let partly = service.users_item_with(&pack, Stage::Ready, &[0]);
+    let failed = service.users_item(&pack, Stage::Failed("dead".to_owned()));
+    for (stage, status) in [
+        (Stage::Resolving, "magnet_conversion"),
+        (Stage::Queued, "queued"),
+        (Stage::Downloading, "downloading"),
+        (Stage::Expired, "error"),
+    ] {
+        let id = service.users_item(&pack, stage);
+        assert_eq!(client.item(&id).await["status"], status);
+    }
+    service.advance(Duration::from_hours(100));
+    assert_eq!(client.item(&failed).await["status"], "dead");
+    assert_eq!(
+        client.item(&waiting).await["status"],
+        "waiting_files_selection"
+    );
+    let item = client.item(&partly).await;
+    assert_eq!(
+        (&item["status"], &item["bytes"]),
+        (&json!("downloaded"), &json!(50_000))
+    );
+    assert_eq!(
+        client.get("/rest/1.0/torrents/activeCount").await.1["nb"],
+        4
+    );
+    assert_eq!(service.touched(), []);
+
+    // Somebody chooses files for the user. That is a change, and then the item is ready.
+    assert_eq!(select(&client, &waiting, "1").await.unwrap().0, 204);
+    let touched = service.touched();
+    assert_eq!((&touched[0].id, touched[0].call), (&waiting, Call::Select));
+    assert_eq!(client.item(&waiting).await["status"], "downloaded");
+}
+
+#[tokio::test]
+async fn the_page_s_smaller_promises_hold() {
+    let service = FakeDebrid::real_debrid().await.unwrap();
+    let client = Client::new(&service);
+    let pack = pack();
+    service.hold(&pack, Supply::Cached);
+    let id = client.add(&pack).await;
+    assert_ne!(
+        client.add(&pack).await,
+        id,
+        "a second add makes a second item"
+    );
+
+    let path = format!("/rest/1.0/torrents/instantAvailability/{}", pack.hash());
+    let (status, body) = client.get(&path).await;
+    assert_eq!((status, &body["error_code"]), (403, &json!(37)));
+
+    let first = client
+        .request(Method::GET, "/rest/1.0/torrents/activeCount")
+        .send()
+        .await
+        .unwrap();
+    let etag = first.headers()["etag"].clone();
+    let again = client.request(Method::GET, "/rest/1.0/torrents/activeCount");
+    assert_eq!(
+        again
+            .header("if-none-match", etag)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        304
+    );
+
+    let by_parameter = format!(
+        "{}/rest/1.0/user?auth_token={}",
+        service.url(),
+        service.token()
+    );
+    let (status, body) = reply(client.http.get(by_parameter).send().await.unwrap()).await;
+    assert_eq!((status, &body["type"]), (200, &json!("premium")));
+
+    let delete = format!("/rest/1.0/torrents/delete/{id}");
+    let request = client
+        .request(Method::POST, &delete)
+        .header("x-http-verb", "DELETE");
+    assert_eq!(request.send().await.unwrap().status(), 204);
+    assert_eq!(client.get("/rest/1.0/nothing").await.1["error_code"], 3);
+    assert_eq!(client.get(&delete).await.0, 405);
+    assert_eq!(client.get("/rest/1.0/downloads").await.0, 501);
+
+    let mut options = Options::real_debrid();
+    options.instant_availability = InstantAvailability::Empty;
+    options.empty_list_is_204 = true;
+    let service = FakeDebrid::start(options).await.unwrap();
+    let client = Client::new(&service);
+    assert_eq!(client.get(&path).await.1[pack.hash()], json!([]));
+    assert_eq!(client.get(LIST).await.0, 204);
+}
+
+#[tokio::test]
+async fn the_account_can_lose_its_token_plan_quota_and_patience() {
+    let service = FakeDebrid::real_debrid().await.unwrap();
+    let client = Client::new(&service);
+    let pack = pack();
+    service.hold(&pack, Supply::Cached);
+    let id = client.add(&pack).await;
+    let code = |(status, body): (u16, Value)| (status, body["error_code"].as_i64());
+
+    service.set_quota_spent(true);
+    assert_eq!(code(client.link(&id, 0).await), (503, Some(36)));
+    service.set_quota_spent(false);
+    service.set_subscribed(false);
+    assert_eq!(code(client.link(&id, 0).await), (403, Some(20)));
+    assert_eq!(client.get("/rest/1.0/user").await.1["type"], "free");
+    service.set_subscribed(true);
+    service.revoke_token();
+    assert_eq!(code(client.get(LIST).await), (401, Some(8)));
+    service.log_in("placeholder-new-token", 1);
+
+    // Documented: refused requests count, so asking on keeps the door closed.
+    service.set_request_limit(0);
+    assert_eq!(code(client.get(LIST).await), (429, Some(34)));
+    service.set_request_limit(1);
+    assert_eq!(code(client.get(LIST).await), (429, Some(34)));
+    service.advance(Duration::from_secs(61));
+    assert_eq!(client.get(LIST).await.0, 200);
+    service.advance(Duration::from_secs(40));
+    assert_eq!(client.get(LIST).await.0, 429);
+    service.advance(Duration::from_secs(40));
+    assert_eq!(
+        client.get(LIST).await.0,
+        429,
+        "the refused request still counts"
+    );
+}
+
+#[tokio::test]
+async fn magnets_nobody_has_give_up_and_unknown_files_can_be_supplied() {
+    let mut options = Options::real_debrid();
+    options.unknown = Supply::Cached;
+    let service = FakeDebrid::start(options).await.unwrap();
+    let client = Client::new(&service);
+    // A magnet alone does not tell what is in the torrent. A torrent file does.
+    let id = add_magnet(&client, &pack()).await;
+    service.advance(Duration::from_mins(9));
+    assert_eq!(client.item(&id).await["status"], "magnet_conversion");
+    service.advance(Duration::from_mins(2));
+    assert_eq!(client.item(&id).await["status"], "magnet_error");
+    let other = Pack::single("placeholder-file.mkv", 700);
+    let id = client.add(&other).await;
+    let read = client.read(&client.url(&id, 0).await, 0..700).await;
+    assert!(other.matches(0, 0, &read.bytes));
+}
