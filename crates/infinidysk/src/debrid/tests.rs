@@ -690,37 +690,68 @@ async fn switching_off_ends_readers_and_switching_on_asks_first() {
 }
 
 #[tokio::test]
-async fn a_token_from_a_variable_is_held_until_its_user_is_known() {
+async fn a_start_trusts_only_the_token_that_was_confirmed() {
     let rig = Rig::new().await;
     let (running, mut settings) = with_account(&rig).await;
     drop(running);
+    let down = || {
+        rig.torbox
+            .fault(Call::User, When::Always, ApiFault::Status(502));
+    };
 
-    rig.torbox
-        .fault(Call::User, When::Once, ApiFault::Status(502));
+    // The confirmed token serves at once, also out of quota, whoever defines the account.
+    down();
+    let (state, reason) = (AccountState::Quota, Some("No slot is free"));
+    let stored = rig
+        .db
+        .set_debrid_account_state(MAIN, state, reason, None, now_ms());
+    stored.await.unwrap();
+    for variable in [false, true] {
+        let running = rig.start(&settings, variable).await;
+        assert_eq!(running.account(MAIN).suspension(), None);
+        assert_eq!(running.view(MAIN).await.state, DebridState::Quota);
+        assert_eq!(rig.row(MAIN).await.state, state);
+    }
+
+    // Another one is held, and its jobs know that too.
+    settings.debrid.accounts[0].token = Secret("placeholder-new".to_owned());
     let running = rig.start(&settings, true).await;
-    assert!(running.account(MAIN).suspension().is_some());
-    // Its jobs know that too.
+    let held = Some(Suspension::Unchecked);
+    assert_eq!(running.account(MAIN).suspension(), held);
     let row = rig.row(MAIN).await;
     assert_eq!(
         (row.state, row.state_reason.as_deref()),
         (AccountState::Disabled, Some(UNCONFIRMED))
     );
     running.viewed(MAIN, |v| v.unanswered.is_some()).await;
+    rig.torbox.clear_faults();
+    rig.torbox.log_in("placeholder-new", 1);
     skip(HELD).await;
     running.until(MAIN, None).await;
+    running
+        .viewed(MAIN, |v| v.state == DebridState::Ready)
+        .await;
 
     // Nobody is asked about a change that cannot be saved.
     let asked = rig.torbox.calls(Call::User);
     let locked = running
         .save(&mut settings, |s| {
-            s.debrid.accounts[0].token = Secret("placeholder-new".to_owned());
+            s.debrid.accounts[0].token = Secret("placeholder-other".to_owned());
         })
         .await;
     assert!(locked.unwrap_err().starts_with("debrid.accounts is set by"));
     assert_eq!(rig.torbox.calls(Call::User), asked);
     drop(running);
 
-    rig.torbox.log_in(&rig.token(), 2);
+    // From now on it is the confirmed one.
+    down();
+    let running = rig.start(&settings, true).await;
+    assert_eq!(running.account(MAIN).suspension(), None);
+    drop(running);
+    rig.torbox.clear_faults();
+
+    settings.debrid.accounts[0].token = Secret("placeholder-other".to_owned());
+    rig.torbox.log_in("placeholder-other", 2);
     let running = rig.start(&settings, true).await;
     running.until(MAIN, Some(Suspension::Unauthorized)).await;
     running
@@ -729,7 +760,7 @@ async fn a_token_from_a_variable_is_held_until_its_user_is_known() {
     drop(running);
 
     // The user is known, but the variable gives the account another id.
-    rig.torbox.log_in(&rig.token(), 1);
+    rig.torbox.log_in("placeholder-other", 1);
     settings.debrid.accounts[0].id = OTHER;
     let running = rig.start(&settings, true).await;
     running.until(OTHER, Some(Suspension::Unauthorized)).await;
