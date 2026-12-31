@@ -981,17 +981,17 @@ fn note(trace: Option<&Arc<Trace>>, step: HostedStep) {
     }
 }
 
-/// Tells the trace how a request ends, also when it is dropped.
+/// Tells the trace how a question for a link or a request ends, also when it is dropped.
 struct Ending<'a> {
     task: &'a Task,
-    request: u64,
-    how: HostedEnd,
+    step: Option<HostedStep>,
 }
 
 impl Drop for Ending<'_> {
     fn drop(&mut self) {
-        let (request, how) = (self.request, self.how);
-        self.task.note(HostedStep::Ended { request, how });
+        if let Some(step) = self.step {
+            self.task.note(step);
+        }
     }
 }
 
@@ -1072,17 +1072,18 @@ impl Task {
         };
         let mut waited = false;
         loop {
+            let request = job.id;
+            let ended = |how| Some(HostedStep::Ended { request, how });
             let mut ending = Ending {
                 task: self,
-                request: job.id,
-                how: HostedEnd::Cancelled,
+                step: ended(HostedEnd::Cancelled),
             };
             let result = self.request(job, &link).await;
-            ending.how = match &result {
+            ending.step = ended(match &result {
                 Ok(Outcome::Complete) => HostedEnd::Complete,
                 Ok(_) => HostedEnd::Parked,
                 Err(fault) => HostedEnd::Failed(fault.word()),
-            };
+            });
             drop(ending);
             let fault = match result {
                 Ok(outcome) => return outcome,
@@ -1114,22 +1115,29 @@ impl Task {
         }
     }
 
+    /// The link of the file. One in place of a link that is only suspected has to come soon.
     async fn link(&self, job: &Job, instead: Option<Instead<'_>>) -> Result<Arc<Link>, Fault> {
         let (request, renewed) = (job.id, instead.is_some());
-        let mut asked = false;
-        let ask = || {
-            asked = true;
-            self.note(HostedStep::LinkAsked { request });
+        let refused = |reason| Some(HostedStep::LinkRefused { request, reason });
+        let mut ending = Ending {
+            task: self,
+            step: None,
         };
-        let account = &self.account;
-        let link = account.link(&self.file, instead, &job.urgency, ask).await;
+        let ask = || {
+            self.note(HostedStep::LinkAsked { request });
+            ending.step = refused("cancelled");
+        };
+        let link = self.account.link(&self.file, instead, &job.urgency, ask);
+        let link = if instead.is_some_and(|i| !i.refused) {
+            let late = |_| Err(Error::Timeout.into());
+            timeout(SUSPICION, link).await.unwrap_or_else(late)
+        } else {
+            link.await
+        };
         match &link {
-            Ok(_) if asked => self.note(HostedStep::LinkGiven { request, renewed }),
-            Ok(_) => {}
-            Err(fault) => {
-                let reason = fault.word();
-                self.note(HostedStep::LinkRefused { request, reason });
-            }
+            Ok(_) if ending.step.is_none() => {}
+            Ok(_) => ending.step = Some(HostedStep::LinkGiven { request, renewed }),
+            Err(fault) => ending.step = refused(fault.word()),
         }
         link
     }
@@ -1144,15 +1152,14 @@ impl Task {
             link: suspect,
             refused: false,
         };
-        let another = self.link(job, Some(instead));
-        match timeout(SUSPICION, another).await {
-            Ok(Err(Fault::Other(error)))
+        match self.link(job, Some(instead)).await {
+            Err(Fault::Other(error))
                 if !error.is_transient() && !matches!(error, Error::Quota { .. }) =>
             {
                 Err(error.into())
             }
-            Ok(Ok(link)) => Ok(link),
-            Ok(Err(_)) | Err(_) => Ok(Arc::clone(suspect)),
+            Ok(link) => Ok(link),
+            Err(_) => Ok(Arc::clone(suspect)),
         }
     }
 
@@ -1207,6 +1214,11 @@ impl Task {
             }
             // Another version, says the host. The bytes decide.
             sample = Some(state.sample.clone());
+            drop(state);
+            self.note(HostedStep::Ended {
+                request: job.id,
+                how: HostedEnd::Failed("other_version"),
+            });
         };
         link.works();
         self.receive(job, body).await
@@ -1227,10 +1239,8 @@ impl Task {
             .hosts
             .get(&link.url, range, self.file.size, &job.urgency, sent)
             .await;
-        match &body {
-            Ok(_) => self.note(HostedStep::Answered { request: job.id }),
-            Err(Fault::Other(Error::Quota { until })) => account.links.used_up(*until),
-            Err(_) => {}
+        if let Err(Fault::Other(Error::Quota { until })) = &body {
+            account.links.used_up(*until);
         }
         body
     }
@@ -1251,6 +1261,9 @@ impl Task {
         let mut body = self.get(job, link, &range).await?;
         let mut left = sample.bytes.as_slice();
         while let Some(chunk) = body.chunk(STALL).await? {
+            if left.len() == sample.bytes.len() {
+                self.note(HostedStep::Answered { request: job.id });
+            }
             {
                 let mut state = self.open.lock();
                 self.count(&mut state, chunk.len());
@@ -1271,6 +1284,7 @@ impl Task {
     /// Takes the bytes off the connection as there is room for them.
     async fn receive(&self, job: &Job, mut body: Body) -> Result<Outcome, Fault> {
         let (mut waited, mut got) = (Duration::ZERO, 0);
+        let mut answered = false;
         while !body.is_complete() {
             if !self.wait_for_room(job, &mut body).await {
                 return Ok(Outcome::Parked);
@@ -1280,6 +1294,9 @@ impl Task {
             let Some(chunk) = body.chunk(patience).await? else {
                 break;
             };
+            if !std::mem::replace(&mut answered, true) {
+                self.note(HostedStep::Answered { request: job.id });
+            }
             waited += begun.elapsed();
             got += chunk.len() as u64;
             {

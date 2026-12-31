@@ -522,6 +522,69 @@ async fn an_expired_link_is_renewed_once_for_all_readers() {
     }
 }
 
+/// What a trace says about links and requests. Each that began has ended before the next.
+fn told(trace: &Trace) -> Vec<String> {
+    let mut open = false;
+    let mut steps = Vec::new();
+    for record in trace.records().0 {
+        let Event::Hosted { step } = record.event else {
+            continue;
+        };
+        match step {
+            HostedStep::Waiting { .. } | HostedStep::Waited { .. } => continue,
+            HostedStep::LinkAsked { .. } | HostedStep::Sent { .. } => {
+                assert!(!open, "{step:?} after {steps:?}");
+                open = true;
+            }
+            HostedStep::Answered { .. } => assert!(open, "{step:?} after {steps:?}"),
+            HostedStep::LinkGiven { .. }
+            | HostedStep::LinkRefused { .. }
+            | HostedStep::Ended { .. } => open = false,
+        }
+        steps.push(serde_json::to_string(&step).unwrap());
+    }
+    steps
+}
+
+#[tokio::test]
+async fn a_question_for_a_link_that_is_given_up_ends_in_the_trace() {
+    let rig = Rig::torbox().await;
+    let (pack, file) = video(&rig, 6 * MB).await;
+    rig.fake.fault(Call::Link, When::Always, ApiFault::Hang);
+    let trace = Arc::new(Trace::new(100));
+    let mut reader = play(&rig, &file).with_trace(Arc::clone(&trace));
+    let waits = read(&mut reader, &pack, 0, 1);
+    assert!(timeout(Duration::from_millis(200), waits).await.is_err());
+    drop(reader);
+    soon("the end", || told(&trace).len() > 1).await;
+    assert_eq!(
+        told(&trace),
+        [
+            r#"{"step":"link_asked","request":1}"#,
+            r#"{"step":"link_refused","request":1,"reason":"cancelled"}"#,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_host_that_sends_its_headers_first_has_not_answered_yet() {
+    let rig = Rig::torbox().await;
+    let (pack, file) = video(&rig, 6 * MB).await;
+    let late = HostFault::Stall {
+        after: 0,
+        millis: Some(600),
+    };
+    rig.fake
+        .host()
+        .fault(Target::file(&pack, 0), When::Once, late);
+    let trace = Arc::new(Trace::new(1000));
+    let mut reader = play(&rig, &file).with_trace(Arc::clone(&trace));
+    read(&mut reader, &pack, 0, 1).await.unwrap();
+    let causes = trace.summary().causes;
+    assert!(causes.latency >= 500_000_000, "{causes:?}");
+    assert!(causes.transfer < causes.latency, "{causes:?}");
+}
+
 #[tokio::test]
 async fn a_trace_tells_how_a_link_was_renewed() {
     for rig in Rig::both().await {
@@ -540,19 +603,7 @@ async fn a_trace_tells_how_a_link_was_renewed() {
         settle().await;
         drop(reader);
 
-        let (records, _) = trace.records();
-        let is_wait = |step: &HostedStep| {
-            matches!(step, HostedStep::Waiting { .. } | HostedStep::Waited { .. })
-        };
-        let steps: Vec<String> = records
-            .iter()
-            .filter_map(|record| match record.event {
-                Event::Hosted { step } if !is_wait(&step) => {
-                    Some(serde_json::to_string(&step).unwrap())
-                }
-                _ => None,
-            })
-            .collect();
+        let steps = told(&trace);
         assert_eq!(
             steps,
             [
@@ -652,10 +703,14 @@ async fn a_suspicion_costs_a_read_a_moment_at_most() {
         rig.fake
             .host()
             .fault(target, When::Times(2), HostFault::Drop);
-        let reader = play(&rig, &file);
+        let trace = Arc::new(Trace::new(10_000));
+        let reader = play(&rig, &file).with_trace(Arc::clone(&trace));
         let (result, took) = read_while_time_flies(reader, &pack, 0).await;
         assert_eq!(result, Ok(6 * MB));
         assert!((3..=6).contains(&took), "{took} s");
+        let steps = told(&trace);
+        let late = |s: &String| s.contains("link_refused") && s.contains("timeout");
+        assert!(steps.iter().any(late), "{steps:?}");
     }
 }
 
@@ -826,7 +881,8 @@ async fn a_validator_that_changes_makes_the_bytes_decide() {
         options.host.etag = ETag::Strong;
         let rig = Rig::new(options, ReadLimits::BALANCED).await;
         let (pack, file) = video(&rig, 30 * MB).await;
-        let mut reader = play(&rig, &file);
+        let trace = Arc::new(Trace::new(10_000));
+        let mut reader = play(&rig, &file).with_trace(Arc::clone(&trace));
         read(&mut reader, &pack, 0, 1000).await.unwrap();
         if changed {
             rig.fake.host().change_bytes(&pack, 0, true);
@@ -841,6 +897,10 @@ async fn a_validator_that_changes_makes_the_bytes_decide() {
         };
         assert_eq!(after, wanted);
         assert_eq!(rig.fake.calls(Call::Link), 1, "the link was never in doubt");
+        let steps = told(&trace);
+        let other = steps.iter().position(|s| s.contains("other_version"));
+        let proof = &steps[other.unwrap() + 1];
+        assert!(proof.contains(r#""sent""#) && proof.contains(r#""end":65536"#));
         // The new validator counts from then on.
         if !changed {
             let before = rig.fake.host().requests().len();
