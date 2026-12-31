@@ -143,6 +143,9 @@ pub(super) struct TorrentJobView {
     /// Of the download at the service, in bytes per second. 0 while the job is paused or
     /// waits, because nobody asks the service then.
     speed_bps: u64,
+    /// How long the download at the service stood still when the service was last asked, with
+    /// neither new bytes nor a speed. 0 while the job is paused or waits.
+    idle_ms: u64,
     /// Seeds the service is connected to.
     seeds: u32,
     /// Files read so far before publishing, and how many will be.
@@ -266,6 +269,7 @@ impl Around {
             total_bytes: job.total_bytes,
             done_bytes: job.done_bytes,
             speed_bps: if downloading { live.speed } else { 0 },
+            idle_ms: if downloading { live.idle_ms } else { 0 },
             seeds: if downloading { live.seeds } else { 0 },
             checked_files: live.checked,
             files_to_check: live.to_check,
