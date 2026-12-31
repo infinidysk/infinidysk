@@ -519,11 +519,32 @@ async fn only_what_decypharr_still_serves_keeps_its_mount() {
         assert!(!install.survey.needs_source_mount(), "{field}");
     }
 
-    assert!(!install.survey.has_direct_mount_mode());
-    let direct = add(&mut store, 5, "e", "1.mkv");
-    store.entry(&direct).action = "none".to_owned();
+    assert_eq!(install.survey.direct_mount_problem(), None);
+    for (n, protocol) in [(5, "torrent"), (6, "nzb")] {
+        let direct = add(&mut store, n, "e", "1.mkv");
+        let entry = store.entry(&direct);
+        entry.action = "none".to_owned();
+        entry.protocol = protocol.to_owned();
+    }
     let install = installed(&store, |_| {}).await;
-    assert!(install.survey.has_direct_mount_mode());
+    let problem = install.survey.direct_mount_problem().unwrap();
+    for text in [
+        "(2)",
+        "again there with symlinks",
+        "deletes torrents from the debrid account",
+    ] {
+        assert!(problem.contains(text), "{problem}");
+    }
+    assert!(install.survey.to_string().contains(&problem));
+    // With this default there is no single download to change.
+    let direct = |config: &mut serde_json::Value| {
+        config["default_download_action"] = "none".into();
+    };
+    let problem = installed(&store, direct)
+        .await
+        .survey
+        .direct_mount_problem();
+    assert!(problem.unwrap().contains("Switch to symlinks"));
 }
 
 #[tokio::test]
@@ -626,6 +647,10 @@ fn accounts(services: &Services, install: &Install) -> Accounts {
         enabled: true,
     });
     accounts.apply(configs.collect());
+    // The settings do this once the service named the same user.
+    for account in install.debrid_accounts() {
+        assert!(accounts.get(account.id).unwrap().resume());
+    }
     accounts
 }
 
@@ -763,7 +788,6 @@ async fn every_file_plays_after_the_import_and_a_lost_one_is_found() {
 
 /// The old files name only the hash that was added.
 #[tokio::test]
-#[ignore = "waits until a binding accepts the other hashes that the service names for an item"]
 async fn a_file_plays_although_the_service_shows_another_hash() {
     let db = Db::connect("sqlite::memory:").await.unwrap();
     check_playback(Version::V272, true, &db).await;

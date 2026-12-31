@@ -193,10 +193,9 @@ pub(super) async fn import(
     }
     let survey = &install.survey;
     let streams = install.config().strm_active();
-    anyhow::ensure!(
-        !survey.has_direct_mount_mode(),
-        "Decypharr direct mount mode is unsupported. Switch to symlinks before importing"
-    );
+    if let Some(problem) = survey.direct_mount_problem() {
+        anyhow::bail!(problem);
+    }
     let old = survey.mount_dir.trim_end_matches('/');
     anyhow::ensure!(
         survey.mount_dir.is_empty()

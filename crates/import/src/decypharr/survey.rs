@@ -130,13 +130,30 @@ impl Survey {
         mounts && self.needs_source()
     }
 
-    /// Whether a library is read straight from the old mount, so that there are no links
-    /// to carry over.
+    /// Downloads with the action `none`. Their files are read straight from the old mount,
+    /// so there are no links to carry over.
+    fn direct_downloads(&self) -> u64 {
+        self.entries_by_action.get("none").copied().unwrap_or(0) + self.debrid.direct
+    }
+
+    /// Why the library cannot be imported when it is read straight from the old mount, and
+    /// what to do about it.
     #[must_use]
-    pub fn has_direct_mount_mode(&self) -> bool {
-        self.default_download_action.eq_ignore_ascii_case("none")
-            || self.entries_by_action.get("none").copied().unwrap_or(0) > 0
-            || self.debrid.direct > 0
+    pub fn direct_mount_problem(&self) -> Option<String> {
+        if self.default_download_action.eq_ignore_ascii_case("none") {
+            return Some(
+                "Decypharr direct mount mode is unsupported. Switch to symlinks before importing"
+                    .to_owned(),
+            );
+        }
+        // Only a person can have chosen it for a single download. Decypharr has no way to
+        // remove a finished one that leaves the debrid account alone.
+        let count = self.direct_downloads();
+        (count > 0).then(|| {
+            format!(
+                "Decypharr has downloads with the action \"none\" ({count}), whose files are read straight from its mount. Add them again there with symlinks, or remove them there, which also deletes torrents from the debrid account. Then import again"
+            )
+        })
     }
 
     fn record_skip(&mut self, skip: Skip, size: i64) {
@@ -1432,11 +1449,8 @@ impl fmt::Display for Survey {
                 "STRM delivery mode is redirect: infinidysk always serves the file itself, so the traffic goes through this host",
             );
         }
-        if self.has_direct_mount_mode() {
-            notes.push(
-                "direct mount mode (action=none) detected: switch to symlinks before migrating",
-            );
-        }
+        let direct = self.direct_mount_problem();
+        notes.extend(direct.as_deref());
         if self.strm_enabled && !self.strm_ready {
             notes.push("STRM export needs the original signing secret, export path and a valid URL base in config.json");
         } else if self.strm_ready {
