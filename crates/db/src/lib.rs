@@ -30,7 +30,7 @@ mod health;
 mod history;
 mod holds;
 mod import;
-pub use import::LegacyPathItem;
+pub use import::{ImportedTorrent, ImportedTorrentFile, LegacyPathItem};
 mod items;
 mod pins;
 pub use pins::CachePin;

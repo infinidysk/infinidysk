@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use infinidysk_core::{BlobId, ItemId, JobId, name::fold};
+use infinidysk_core::{BlobId, InfoHash, ItemId, ItemKind, JobId, name::fold};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
@@ -31,7 +31,146 @@ pub struct LegacyPathItem {
     pub nzb_blob: Option<BlobId>,
 }
 
+/// A finished torrent job carried over from another install. Nobody has looked at the
+/// account, so nothing is recorded about access to its files.
+#[derive(Clone, Debug)]
+pub struct ImportedTorrent {
+    pub id: JobId,
+    pub info_hash: InfoHash,
+    /// The debrid account's id in the settings.
+    pub account: Uuid,
+    /// The account's item that holds the torrent.
+    pub remote_id: String,
+    /// The name of its category folder.
+    pub category: String,
+    pub name: String,
+    /// Unix milliseconds.
+    pub created_at: i64,
+    pub finished_at: i64,
+    /// What a new job for it would submit, and its layout, as versioned blobs.
+    pub source: Vec<u8>,
+    pub manifest: Vec<u8>,
+    /// Its folder, new and its own.
+    pub folder: Item,
+    pub files: Vec<ImportedTorrentFile>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportedTorrentFile {
+    /// A sized torrent file in the job's folder.
+    pub item: Item,
+    /// The end of the path the service lists, `/`-separated: all of it if it is known.
+    pub path: String,
+    pub remote_file_id: String,
+    /// The paths old links use.
+    pub legacy_paths: Vec<String>,
+}
+
 impl Db {
+    /// Writes finished torrent jobs with their folders, files and `legacy_paths` rows in one
+    /// transaction. No client is offered them, no Arr hears about them, and their files count
+    /// as unchecked until the next listing of their account. `now` starts their generation.
+    pub async fn import_torrents(
+        &self,
+        torrents: &[ImportedTorrent],
+        now: i64,
+    ) -> Result<(), Error> {
+        // Origin 2 is an imported library, state 6 a completed job.
+        const JOB: &str = "INSERT INTO torrent_jobs (id, created_at, updated_at, finished_at, \
+             origin, info_hash, generation, account_id, downloads, category, submitted_category, \
+             name, name_folded, state, remote_id, manifest_id, total_bytes, done_bytes, \
+             download_dir, client_visible, history_visible) \
+             VALUES ($1, $2, $3, $4, 2, $5, $3, $6, FALSE, $7, $7, $8, $9, 6, $10, $11, $12, $12, \
+             $13, FALSE, TRUE)";
+        const FILE: &str = "INSERT INTO torrent_files (item_id, job_id, manifest_id, account_id, \
+             info_hash, path, size, remote_id, remote_file_id, generation) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)";
+        const LEGACY: &str = "INSERT INTO legacy_paths (path_hash, virtual_path, item_id) \
+             VALUES ($1, $2, $3) ON CONFLICT (path_hash) DO NOTHING";
+        let size = |file: &ImportedTorrentFile| match (file.item.kind, file.item.size) {
+            (ItemKind::TorrentFile, Some(size)) => Ok(size),
+            _ => Err(Error::TorrentOutput("an item is not a sized torrent file")),
+        };
+        on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            for t in torrents {
+                let hash = t.info_hash.to_string();
+                let manifest = Uuid::now_v7();
+                let mut total = 0_u64;
+                for file in &t.files {
+                    total = total.saturating_add(size(file)?);
+                }
+                sqlx::query("INSERT INTO torrent_manifests (id, info_hash, data) VALUES ($1, $2, $3)")
+                    .bind(manifest)
+                    .bind(&hash)
+                    .bind(&t.manifest)
+                    .execute(&mut *tx)
+                    .await?;
+                insert_rows!(tx, [&t.folder], &[] as &[(BlobId, &[u8])]);
+                sqlx::query(JOB)
+                    .bind(t.id.0)
+                    .bind(t.created_at)
+                    .bind(now)
+                    .bind(t.finished_at)
+                    .bind(&hash)
+                    .bind(t.account)
+                    .bind(&t.category)
+                    .bind(&t.name)
+                    .bind(fold(&t.name))
+                    .bind(&t.remote_id)
+                    .bind(manifest)
+                    .bind(total.cast_signed())
+                    .bind(t.folder.id.0)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("UPDATE items SET job_id = $2, job_name = $3 WHERE id = $1")
+                    .bind(t.folder.id.0)
+                    .bind(t.id.0)
+                    .bind(&t.name)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("INSERT INTO torrent_sources (job_id, data) VALUES ($1, $2)")
+                    .bind(t.id.0)
+                    .bind(&t.source)
+                    .execute(&mut *tx)
+                    .await?;
+                insert_rows!(tx, t.files.iter().map(|f| &f.item), &[] as &[(BlobId, &[u8])]);
+                for file in &t.files {
+                    sqlx::query(FILE)
+                        .bind(file.item.id.0)
+                        .bind(t.id.0)
+                        .bind(manifest)
+                        .bind(t.account)
+                        .bind(&hash)
+                        .bind(&file.path)
+                        .bind(size(file)?.cast_signed())
+                        .bind(&t.remote_id)
+                        .bind(&file.remote_file_id)
+                        .bind(now)
+                        .execute(&mut *tx)
+                        .await?;
+                    for path in &file.legacy_paths {
+                        sqlx::query(LEGACY)
+                            .bind(sha256_hex(path))
+                            .bind(path)
+                            .bind(file.item.id.0)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                }
+            }
+            tx.commit().await?;
+        });
+        let items: Vec<&Item> = torrents
+            .iter()
+            .flat_map(|t| std::iter::once(&t.folder).chain(t.files.iter().map(|f| &f.item)))
+            .collect();
+        self.items_changed(items);
+        self.legacy_paths_changed();
+        self.notify(Change::Torrents);
+        Ok(())
+    }
+
     /// Writes `blobs`, then items carried over from another install with their health
     /// bookkeeping (parents before children), in one transaction.
     pub async fn import_items(
