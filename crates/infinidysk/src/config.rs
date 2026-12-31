@@ -8,6 +8,7 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use infinidysk_db::Db;
 use serde::{Deserialize, Serialize};
@@ -1137,6 +1138,31 @@ pub(crate) fn check_input(path: &str, supplied: &Value, decoded: &Value) -> Resu
     Ok(())
 }
 
+/// One version of the Arr list and library folders. A blocking worker
+/// pins it only while changing a file, never while walking a share.
+#[derive(Clone, Default)]
+pub(crate) struct LibraryMapping {
+    expired: Arc<tokio::sync::RwLock<bool>>,
+}
+
+impl LibraryMapping {
+    pub(crate) fn pin(&self) -> Option<tokio::sync::RwLockReadGuard<'_, bool>> {
+        self.expired.try_read().ok().filter(|expired| !**expired)
+    }
+
+    fn invalidate(&mut self, path: &'static str) -> Result<(), Error> {
+        // Never hold up the settings lock (and SAB requests) on a hung share.
+        *self.expired.try_write().map_err(|_| {
+            invalid(
+                path,
+                "A library file is being converted. Try again after the write finishes.".into(),
+            )
+        })? = true;
+        *self = Self::default();
+        Ok(())
+    }
+}
+
 /// Effective settings plus the layers they came from.
 pub struct ConfigStore {
     db: Db,
@@ -1147,6 +1173,7 @@ pub struct ConfigStore {
     default_cache_dir: String,
     /// Changes on every load and save, so a conditional write sees any write between.
     revision: Uuid,
+    pub(crate) library_mapping: LibraryMapping,
 }
 
 impl ConfigStore {
@@ -1194,6 +1221,7 @@ impl ConfigStore {
             settings,
             default_cache_dir,
             revision: Uuid::new_v4(),
+            library_mapping: LibraryMapping::default(),
         })
     }
 
@@ -1219,6 +1247,7 @@ impl ConfigStore {
             settings: settings.clone(),
             default_cache_dir: default_cache_dir.to_owned(),
             revision: Uuid::new_v4(),
+            library_mapping: LibraryMapping::default(),
         };
         store.save(settings).await?;
         store.generate_missing_secrets().await
@@ -1538,6 +1567,11 @@ impl ConfigStore {
             .filter(|k| defaults.get(k).is_some() && !next.contains_key(*k))
             .map(String::as_str)
             .collect();
+        if new.arr_instances != self.settings.arr_instances {
+            self.library_mapping.invalidate("arr_instances")?;
+        } else if new.imports.library_dirs != self.settings.imports.library_dirs {
+            self.library_mapping.invalidate("imports.library_dirs")?;
+        }
         self.db.write_config(&set, &remove).await?;
 
         for (k, v) in &self.stored {

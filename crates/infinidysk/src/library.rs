@@ -62,6 +62,7 @@ const HOUR_MS: i64 = 60 * 60 * 1000;
 const LISTED: usize = 200;
 const RESCAN_POLL: Duration = Duration::from_secs(2);
 const RESCAN_TIMEOUT: Duration = Duration::from_mins(30);
+const MAPPING_CHANGED: &str = "Arr instances or library folders changed during conversion";
 /// Pause between sweep rewrites, so the sweep never competes with playback.
 const SWEEP_PACE: Duration = Duration::from_millis(20);
 
@@ -660,6 +661,11 @@ impl Library {
         self.parts.config.read().await.settings().clone()
     }
 
+    async fn conversion_settings(&self) -> (Settings, config::LibraryMapping) {
+        let store = self.parts.config.read().await;
+        (store.settings().clone(), store.library_mapping.clone())
+    }
+
     async fn stored<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
         stored(&self.parts.db, key).await
     }
@@ -1011,8 +1017,8 @@ impl Library {
         if paths.is_empty() {
             return Ok(());
         }
-        let settings = self.settings().await;
-        let pass = Pass::new(&settings, self.strm_signatures(&settings, keys));
+        let (settings, mapping) = self.conversion_settings().await;
+        let pass = Pass::new(&settings, mapping, self.strm_signatures(&settings, keys));
         let mut kept_all_keys = !check_keys;
         let mut kept_legacy = !check_legacy;
         for path in paths {
@@ -1381,7 +1387,7 @@ impl Library {
         if run.is_none() && imported.is_empty() && !unfinished && !remaps {
             return Next::Idle;
         }
-        let settings = self.settings().await;
+        let (settings, mapping) = self.conversion_settings().await;
         {
             let mut job = self.lock();
             job.target = Some(settings.imports.strategy);
@@ -1393,7 +1399,7 @@ impl Library {
             }
         }
         let result = self
-            .convert_once(&settings, run.as_ref(), &mut imported, cancel)
+            .convert_once(&settings, mapping, run.as_ref(), &mut imported, cancel)
             .await;
         // A cancelled or stalled pass may not have inspected every import.
         if !imported.is_empty() {
@@ -1431,6 +1437,7 @@ impl Library {
     async fn convert_once(
         &self,
         settings: &Settings,
+        mapping: config::LibraryMapping,
         run: Option<&Run>,
         imported: &mut Vec<String>,
         cancel: &CancellationToken,
@@ -1457,7 +1464,7 @@ impl Library {
             .into_iter()
             .filter(|k| k.key != settings.imports.strm_key.0 && k.rewritten_ms.is_none())
             .collect();
-        let mut pass = Pass::new(settings, known);
+        let mut pass = Pass::new(settings, mapping, known);
         pass.reserved = cancel
             .run_until_cancelled(self.reserved_roots(settings))
             .await
@@ -1567,6 +1574,9 @@ impl Library {
         }
         // What did convert is rescanned while another folder waits; rows that an earlier
         // rescan did not pick up are retried only once the run can finish.
+        if pass.mapping.pin().is_none() {
+            return Err(Stop::Wait(MAPPING_CHANGED.into()));
+        }
         let retry = run.is_some() && waiting.is_none();
         self.remap(settings, &mut pass, retry, cancel).await?;
         if let Some(reason) = waiting {
@@ -1583,6 +1593,10 @@ impl Library {
                 if cancel.is_cancelled() {
                     return Err(Stop::Cancelled);
                 }
+                let _pin = pass
+                    .mapping
+                    .pin()
+                    .ok_or_else(|| Stop::Wait(MAPPING_CHANGED.into()))?;
                 self.forget(RUN_KEY).await;
             }
             if let Some(reason) = unread_reason {
@@ -1757,8 +1771,8 @@ impl Library {
                     self.progress(|p| p.dangling += 1);
                     Ok(())
                 }
-                (Action::Rewrite(to), _) => self.rewrite(settings, &f, to).await,
-                (Action::Copy, Some(item)) => self.copy(settings, &f, &item).await,
+                (Action::Rewrite(to), _) => self.rewrite(pass, &f, to).await,
+                (Action::Copy, Some(item)) => self.copy(pass, &f, &item).await,
                 (Action::Move(path, to), _) => {
                     if pass.blocked.contains(&path) {
                         self.keep_strm(pass, &f, "skipped during recovery").await?;
@@ -1840,23 +1854,38 @@ impl Library {
         }
     }
 
-    async fn rewrite(&self, settings: &Settings, f: &Found, to: Pointer) -> Result<(), Fault> {
-        let (path, from, owner, folders) = (
-            f.path.clone(),
-            f.pointer.clone(),
-            self.parts.handoff.owner(),
-            folders(settings),
-        );
+    /// Check the source and the mapping on the blocking worker. It may start
+    /// after the converter timed out or after a new Arr took over the folder.
+    async fn replace(
+        &self,
+        pass: &Pass,
+        f: &Found,
+        write: impl FnOnce(&Root, &Path) -> io::Result<()> + Send + 'static,
+    ) -> Result<bool, Fault> {
+        let mapping = pass.mapping.clone();
+        let (path, from, folders) = (f.path.clone(), f.pointer.clone(), Arc::clone(&pass.folders));
         let folder = folder_of(&folders, &path);
-        let rewritten = self
-            .gates
+        self.gates
             .run(&folder, move |_| {
                 let root = Root::below(&folders, &path)?;
                 if holds(&root, &path, &from)? != Some(true) {
-                    return Ok(false);
+                    return Ok(Some(false));
                 }
-                put(&root, &path, &to, owner, Publish::Replace)?;
-                Ok(true)
+                let Some(_pin) = mapping.pin() else {
+                    return Ok(None);
+                };
+                write(&root, &path)?;
+                Ok(Some(true))
+            })
+            .await?
+            .ok_or_else(|| Fault::Wait(MAPPING_CHANGED.into()))
+    }
+
+    async fn rewrite(&self, pass: &Pass, f: &Found, to: Pointer) -> Result<(), Fault> {
+        let owner = self.parts.handoff.owner();
+        let rewritten = self
+            .replace(pass, f, move |root, path| {
+                put(root, path, &to, owner, Publish::Replace)
             })
             .await?;
         if rewritten {
@@ -1865,7 +1894,7 @@ impl Library {
         Ok(())
     }
 
-    async fn copy(&self, settings: &Settings, f: &Found, item: &Item) -> Result<(), Fault> {
+    async fn copy(&self, pass: &Pass, f: &Found, item: &Item) -> Result<(), Fault> {
         let size = item.size.unwrap_or_default();
         if size > MAX_SUBTITLE_BYTES {
             return Err(Fault::File(format!(
@@ -1884,23 +1913,9 @@ impl Library {
             .read_to_end(&mut bytes)
             .await
             .map_err(|e| Fault::File(format!("reading the subtitle: {e}")))?;
-        let (path, from, owner, folders) = (
-            f.path.clone(),
-            f.pointer.clone(),
-            self.parts.handoff.owner(),
-            folders(settings),
-        );
-        let folder = folder_of(&folders, &path);
+        let owner = self.parts.handoff.owner();
         let copied = self
-            .gates
-            .run(&folder, move |_| {
-                let root = Root::below(&folders, &path)?;
-                if holds(&root, &path, &from)? != Some(true) {
-                    return Ok(false);
-                }
-                root.write(&path, &bytes, owner)?;
-                Ok(true)
-            })
+            .replace(pass, f, move |root, path| root.write(path, &bytes, owner))
             .await?;
         if copied {
             self.progress(|p| p.copied += 1);
@@ -1992,6 +2007,9 @@ impl Library {
                 .map_err(|e| Fault::File(format!("could not save the Arr owners: {e}")))?,
             reason: None,
         };
+        if pass.mapping.pin().is_none() {
+            return Err(Fault::Wait(MAPPING_CHANGED.into()));
+        }
         let inserted = self
             .writing(db.insert_conversion(&c))
             .await
@@ -2123,6 +2141,12 @@ impl Library {
             }
             match result {
                 Ok(Step::Ready) => {}
+                Ok(Step::MappingChanged) => {
+                    if !resumed && c.state == INTENT {
+                        self.undo(&c, &owned, pass).await?;
+                    }
+                    return Err(Fault::Wait(MAPPING_CHANGED.into()));
+                }
                 Ok(Step::Retain(need)) => {
                     if let Some(index) = need.key {
                         self.keep_keys(Some(&pass.known.keys[index]))
@@ -2165,6 +2189,10 @@ impl Library {
                     .map_err(|e| Fault::Wait(e.to_string()))?;
             }
             for o in &owned {
+                let _pin = pass
+                    .mapping
+                    .pin()
+                    .ok_or_else(|| Fault::Wait(MAPPING_CHANGED.into()))?;
                 self.writing(db.move_owner(
                     o.instance,
                     c.item,
@@ -2244,6 +2272,7 @@ impl Library {
         let (item, state) = (c.item, c.state);
         let owner = self.parts.handoff.owner();
         let folders = Arc::clone(&pass.folders);
+        let mapping = pass.mapping.clone();
         let known = Arc::clone(&pass.known);
         let dav = Arc::clone(&self.parts.dav);
         let handoff = Arc::clone(&self.parts.handoff);
@@ -2266,7 +2295,7 @@ impl Library {
                 if state == INTENT {
                     let original = holds(&root, &source, &from)?;
                     return match original {
-                        Some(true) => publish(&root, &target, &to, item, &known, owner),
+                        Some(true) => publish(&root, &target, &to, item, &known, owner, &mapping),
                         Some(false) if root.entry(&target)?.is_some() => {
                             Ok(Step::conflict(&target, "the source changed"))
                         }
@@ -2370,7 +2399,11 @@ impl Library {
                     });
                 }
                 if remove {
+                    let Some(pin) = mapping.pin() else {
+                        return Ok(Step::MappingChanged);
+                    };
                     root.remove(&source, usize::MAX)?;
+                    drop(pin);
                     sync_folder(&root, &source)?;
                 }
                 Ok(Step::Ready)
@@ -2510,6 +2543,10 @@ impl Library {
             let Some(arr) = arrs.iter().find(|a| a.id == instance) else {
                 // The Arr is gone; nothing will remap its files.
                 for i in medias.into_values().flatten() {
+                    let _pin = pass
+                        .mapping
+                        .pin()
+                        .ok_or_else(|| Stop::Wait(MAPPING_CHANGED.into()))?;
                     let (c, owned) = &mut rows[i];
                     for o in owned.iter_mut().filter(|o| o.instance == instance) {
                         self.writing(
@@ -4064,6 +4101,7 @@ fn publish(
     item: ItemId,
     known: &Known,
     owner: (u32, u32),
+    mapping: &config::LibraryMapping,
 ) -> io::Result<Step> {
     let mut existing = destination(root, path, to, item, known)?;
     if existing == Check::Missing {
@@ -4072,6 +4110,9 @@ fn publish(
         if !known.target(path, to, item)?.matches() {
             return Ok(Step::Stopped(None));
         }
+        let Some(_pin) = mapping.pin() else {
+            return Ok(Step::MappingChanged);
+        };
         let create = || put(root, path, to, owner, Publish::Create);
         #[cfg(test)]
         let result = stall::fail_point(path, create);
@@ -4148,6 +4189,7 @@ impl Kept {
 /// State shared by journal recovery, folder walks and late imports in one pass.
 struct Pass {
     folders: Arc<[PathBuf]>,
+    mapping: config::LibraryMapping,
     library_dirs: Vec<config::LibraryDir>,
     known: Arc<Known>,
     arr_files: ArrFiles,
@@ -4159,9 +4201,10 @@ struct Pass {
 }
 
 impl Pass {
-    fn new(settings: &Settings, known: Known) -> Self {
+    fn new(settings: &Settings, mapping: config::LibraryMapping, known: Known) -> Self {
         Self {
             folders: folders(settings).into(),
+            mapping,
             library_dirs: settings.imports.library_dirs.clone(),
             known: Arc::new(known),
             arr_files: ArrFiles::default(),
@@ -4242,6 +4285,7 @@ impl Pass {
 
 enum Step {
     Ready,
+    MappingChanged,
     Retain(Retiring),
     /// Close the row. A move superseded before publication needs no warning.
     Stopped(Option<String>),

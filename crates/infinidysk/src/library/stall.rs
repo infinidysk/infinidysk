@@ -269,8 +269,8 @@ impl Fixture {
     }
 
     async fn pass(&self) -> Pass {
-        let settings = self.library.settings().await;
-        Pass::new(&settings, self.library.known(&settings).await)
+        let (settings, mapping) = self.library.conversion_settings().await;
+        Pass::new(&settings, mapping, self.library.known(&settings).await)
     }
 
     /// Reserve the TV folder through a real discovery pass.
@@ -480,6 +480,71 @@ async fn a_run_started_while_a_pass_finishes_stays_saved() {
         .convert(&tokio_util::sync::CancellationToken::new())
         .await;
     assert!(f.library.stored::<Run>(super::RUN_KEY).await.is_none());
+}
+
+#[tokio::test]
+async fn a_library_write_only_excludes_saves_that_change_the_mapping() {
+    let f = Fixture::new().await;
+    let (mut settings, mapping) = f.library.conversion_settings().await;
+    let write = mapping.pin().expect("current library folders");
+    let mut store = f.library.parts.config.write().await;
+    settings.health.auto_repair = !settings.health.auto_repair;
+    store.save(settings.clone()).await.unwrap();
+    settings.imports.library_dirs.pop();
+    let result = store.save(settings.clone()).await;
+    assert!(
+        matches!(result, Err(crate::config::Error::Invalid { path, .. }) if path == "imports.library_dirs")
+    );
+    drop(write);
+    store.save(settings).await.unwrap();
+    let current = store.library_mapping.clone();
+    drop(store);
+    assert!(mapping.pin().is_none());
+    assert!(current.pin().is_some());
+}
+
+#[tokio::test]
+async fn adding_a_holyarrs_root_during_a_walk_or_target_sync_keeps_the_source() {
+    for during_sync in [false, true] {
+        let f = Fixture::with_stall(LIMIT * 3).await;
+        let (source, original) = seed_old_strm(&f).await;
+        let target = source.with_extension("");
+        let hung = Hung::new(if during_sync { &target } else { &f.tv });
+        f.library.start(Run::default()).await;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let reserve = async {
+            hung.entered().await;
+            f.holyarrs().await;
+            let settings = f.library.settings().await;
+            assert_eq!(
+                f.library
+                    .parts
+                    .discovery
+                    .holy_roots(&settings)
+                    .await
+                    .unwrap(),
+                std::slice::from_ref(&f.tv)
+            );
+            drop(hung);
+        };
+        let (next, ()) = Box::pin(tokio::time::timeout(LIMIT, async {
+            tokio::join!(f.library.convert(&cancel), reserve)
+        }))
+        .await
+        .expect("a stalled folder must not block settings");
+        assert_eq!(next, Next::Later);
+        assert_eq!(f.job().1.as_deref(), Some(super::MAPPING_CHANGED));
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+        assert_eq!(target.is_symlink(), during_sync);
+        assert_eq!(
+            f.db.conversions().await.unwrap().len(),
+            usize::from(during_sync)
+        );
+        // A retry sees the new root and leaves the original in place.
+        let _ = f.library.convert(&cancel).await;
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), original);
+        assert_eq!(target.is_symlink(), during_sync);
+    }
 }
 
 #[tokio::test]
