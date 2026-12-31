@@ -1063,8 +1063,9 @@ async fn a_confirmed_loss_spares_what_the_library_links_to() {
     }
 }
 
-/// A series is taken out of the Arr with its files left, and added again: a new id and path. While
-/// its new place cannot be seen here, nobody can tell that it is the file we miss.
+/// A series is taken out of the Arr with its files left, and added again: a new path, and an id
+/// that we know another file by. While its new place cannot be seen here, nobody can tell that it
+/// is the file we miss.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_added_anew_out_of_sight_waits_for_a_person() {
     for torrents in [false, true] {
@@ -1092,7 +1093,8 @@ async fn a_file_added_anew_out_of_sight_waits_for_a_person() {
                     "no folders" => rig.unmap_library().await,
                     _ => {}
                 }
-                arr.lib().files.insert(5000, held);
+                let other = arr.lib().files.insert(1040, held).unwrap();
+                arr.lib().files.insert(5000, other);
                 assert!(rig.reconcile(arr).await);
                 let case = format!("torrents {torrents}, {seen}");
                 let waiting = rig.discovery.held().await;
@@ -1119,7 +1121,7 @@ async fn a_file_added_anew_out_of_sight_waits_for_a_person() {
                     assert!(rig.discovery.held().await.is_empty());
                 }
                 assert!(rig.exists(&one, 1).await, "{case}");
-                assert_eq!(rig.owners(arr, &one).await, [Some(5000)], "{case}");
+                assert_eq!(rig.owners(arr, &one).await, [Some(1040)], "{case}");
                 rig.close().await;
             }
         }

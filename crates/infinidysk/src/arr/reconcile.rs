@@ -85,10 +85,10 @@ struct LinksRead {
 #[derive(Default)]
 struct View {
     linked: Linked,
-    /// The ids of the files that are not there, in a library folder.
-    absent: Vec<i64>,
-    /// The ids of the files in no library folder.
-    outside: Vec<i64>,
+    /// The files that are not there, in a library folder.
+    absent: Vec<LibraryFile>,
+    /// The files in no library folder.
+    outside: Vec<LibraryFile>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -599,7 +599,7 @@ impl Discovery {
         for (i, file) in files.iter().enumerate() {
             match library::local(dirs, &file.path) {
                 Some(local) => candidates.push((i, local)),
-                None => view.outside.push(file.id),
+                None => view.outside.push(file.clone()),
             }
         }
         if candidates.is_empty() {
@@ -608,7 +608,7 @@ impl Discovery {
         let read = self.read_links(&settings, candidates, true).await?;
         let linked = read.linked.into_iter();
         view.linked = linked.map(|(i, item)| (item, files[i].clone())).collect();
-        view.absent = read.absent.into_iter().map(|i| files[i].id).collect();
+        view.absent = read.absent.into_iter().map(|i| files[i].clone()).collect();
         Ok((read.unreadable == 0).then_some(view))
     }
 
@@ -1189,15 +1189,21 @@ async fn forget(db: &Db, arr: &Arr, gone: &[ArrOwner]) -> Result<usize, infinidy
     Ok(deleted)
 }
 
-/// Whether no record of `arr` has one of the file ids `listed`. That file can be one of ours all
-/// the same, which the Arr knows by a new id and path.
-async fn unrecorded(db: &Db, arr: &Arr, listed: &[i64]) -> Result<bool, infinidysk_db::Error> {
+/// Whether no record of `arr` has both the id and the path of one of the files `listed`. That file
+/// can be one of ours all the same, which the Arr knows by a new id and path.
+async fn unrecorded(
+    db: &Db,
+    arr: &Arr,
+    listed: &[LibraryFile],
+) -> Result<bool, infinidysk_db::Error> {
     if listed.is_empty() {
         return Ok(false);
     }
     let owners = db.owners(arr.id).await?;
-    let known: HashSet<i64> = owners.iter().filter_map(|o| o.file_id).collect();
-    Ok(listed.iter().any(|id| !known.contains(id)))
+    let known: HashSet<_> = owners.iter().map(|o| (o.file_id, &o.path)).collect();
+    Ok(listed
+        .iter()
+        .any(|f| !known.contains(&(Some(f.id), &f.path))))
 }
 
 /// Whether the library folder holding `local` lists at least one entry. Only then
