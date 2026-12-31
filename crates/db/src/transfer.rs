@@ -91,6 +91,13 @@ pub(crate) const TABLES: &[(&str, Key)] = &[
     ("legacy_job_ids", Key::One("external_id_hash")),
     ("library_files", Key::One("source")),
     ("unlinked_files", Key::One("item_id")),
+    ("debrid_accounts", Key::One("id")),
+    ("torrent_manifests", Key::One("id")),
+    ("torrent_jobs", Key::One("id")),
+    ("torrent_sources", Key::One("job_id")),
+    ("torrent_files", Key::One("item_id")),
+    ("retired_hosted_items", Key::One("item_id")),
+    ("replacement_holds", Key::One("id")),
 ];
 
 /// Tables a foreign key points at. Their deletes run after every upsert.
@@ -100,6 +107,8 @@ const PARENTS: &[&str] = &[
     "rejected_releases",
     "repair_jobs",
     "replacement_attempts",
+    "torrent_manifests",
+    "torrent_jobs",
 ];
 
 const CHANGES: &str = "pg_sync_changes";
@@ -518,6 +527,27 @@ async fn apply(
             .execute(&mut *tx)
             .await?;
             report("items", done);
+        }
+    }
+    if changed.contains("torrent_jobs") {
+        // A torrent that was removed and added again hands its unique places to a new row:
+        // the offer to its client, the claim on its account and the folder it reserved.
+        // Every changed job gives them up first, then takes what the snapshot says.
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT k1 FROM pg_sync_changes WHERE tbl = 'torrent_jobs' AND seq <= $1",
+        )
+        .bind(hw)
+        .fetch_all(&mut *snap)
+        .await?;
+        for chunk in ids.chunks(KEY_BATCH) {
+            sqlx::query(
+                "UPDATE torrent_jobs SET client_visible = FALSE, intent = NULL, intent_at = NULL, \
+                 intent_known = NULL, reserved_parent = NULL, reserved_name_folded = NULL WHERE id = ANY($1)",
+            )
+            .bind(chunk)
+            .execute(&mut *tx)
+            .await?;
+            report("torrent_jobs", done);
         }
     }
     // Child deletes first: they free unique keys such as the one admin account.

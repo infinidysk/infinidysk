@@ -898,6 +898,10 @@ impl Health {
         match (again, lookup) {
             (Again::Searched, _) => return Ok(()),
             (Again::Deferred(until), _) => next.next_check = Some(until),
+            // Something still needs the file, such as a replacement that is not proved yet:
+            // it stays as it is, and the outcome is recorded once it may go.
+            (_, Lookup::Found { owner, .. })
+                if owner.replaced() && self.db.is_held(item.id).await? => {}
             (_, Lookup::Found { arr, owner, .. }) if owner.replaced() => {
                 // A file imported while the attempt still waited for the Arr's grab is
                 // linked now, so its outcome is known. A history the Arr could not give
@@ -925,7 +929,9 @@ impl Health {
                 };
                 self.record(item, HealthResult::Missing, Repair::Replaced, &message)
                     .await?;
-                return Ok(self.db.delete_item(item.id).await?);
+                if self.db.delete_replaced(item.id).await? {
+                    return Ok(());
+                }
             }
             // An Arr that could not be asked is asked again in an hour, whichever call
             // failed. So is a fallback that started: the wait running out does not end

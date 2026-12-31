@@ -1,12 +1,16 @@
 //! What the maintenance jobs work on: unlinked files, empty folders and unread
 //! downloads, with the read stamps that decide what is unread. Each delete checks its
 //! condition again in the transaction that deletes.
+//!
+//! These jobs are for Usenet downloads. They never pick a hosted file (kind 4), a folder a
+//! torrent job published or reserved, or an item held for a replacement.
 
 use std::sync::atomic::Ordering;
 
 use infinidysk_core::{ItemId, ItemKind, JobId};
 use uuid::Uuid;
 
+use crate::holds::held;
 use crate::{
     Change, DAY_MS, DELETE_UNUSED_BLOB, Db, EMPTY_DIR, Error, Item, ItemRow, ListingChange, Pool,
     RELEASE_NZB, SUBTREE_BLOBS, delete_subtree, item_columns, now_ms, on, release_nzb,
@@ -40,6 +44,7 @@ pub struct UnreadRoot {
 }
 
 /// One item of an [`UnreadRoot`]'s tree, the root included. See [`Db::unread_members`].
+#[allow(clippy::struct_excessive_bools)] // Independent reasons to keep it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnreadMember {
     pub id: ItemId,
@@ -52,26 +57,35 @@ pub struct UnreadMember {
     pub owned: bool,
     /// Another job's history row names it as its download folder.
     pub other_history: bool,
+    /// It is a hosted file, or held for a replacement: no cleanup may take it.
+    pub kept: bool,
 }
 
-/// Ids of every item in a download that history still lists.
+/// Ids of every item in a download that history still lists, or that a torrent job
+/// published.
 macro_rules! in_history {
     () => {
         "(WITH RECURSIVE kept (id) AS ( \
             SELECT download_dir FROM history WHERE download_dir IS NOT NULL \
+            UNION ALL SELECT download_dir FROM torrent_jobs WHERE download_dir IS NOT NULL \
             UNION ALL SELECT i.id FROM items i JOIN kept ON i.parent_id = kept.id) \
          SELECT id FROM kept)"
     };
 }
 
-/// `1` when file `$1` is under `/content`, created before `$2`, in no download history
-/// lists.
-const STILL_OUTSIDE_HISTORY: &str = "WITH RECURSIVE up (id, parent_id) AS ( \
+/// `1` when Usenet file `$1` is under `/content`, created before `$2`, in no download
+/// history lists or a torrent job published, and not held.
+const STILL_OUTSIDE_HISTORY: &str = concat!(
+    "WITH RECURSIVE up (id, parent_id) AS ( \
         SELECT id, parent_id FROM items WHERE id = $1 \
         UNION ALL SELECT p.id, p.parent_id FROM items p JOIN up ON p.id = up.parent_id) \
-    SELECT 1 FROM items WHERE id = $1 AND kind <> 1 AND path LIKE '/content/%' \
+    SELECT 1 FROM items WHERE id = $1 AND kind NOT IN (1, 4) AND path LIKE '/content/%' \
     AND created_at < $2 \
-    AND NOT EXISTS (SELECT 1 FROM history h JOIN up ON h.download_dir = up.id)";
+    AND NOT EXISTS (SELECT 1 FROM history h JOIN up ON h.download_dir = up.id) \
+    AND NOT EXISTS (SELECT 1 FROM torrent_jobs t JOIN up ON t.download_dir = up.id) \
+    AND NOT ",
+    held!("$1")
+);
 
 /// `1` when the cleanup first saw file `$1` unlinked at `$2` or earlier and saw it again
 /// at `$3` or later.
@@ -88,18 +102,23 @@ const NOTE_UNLINKED: &str = "INSERT INTO unlinked_files (item_id, first_seen_at,
     last_seen_at = excluded.last_seen_at";
 
 /// Empty folders below `/content/<category>` created before `$1` in no download history
-/// lists.
+/// lists or a torrent job published, none of them held or reserved.
 const EMPTY_DIRS_OUTSIDE_HISTORY: &str = concat!(
     "SELECT id FROM items d WHERE kind = 1 AND path LIKE '/content/%/%' AND created_at < $1 \
-     AND NOT EXISTS (SELECT 1 FROM items c WHERE c.parent_id = d.id) AND id NOT IN ",
+     AND NOT EXISTS (SELECT 1 FROM items c WHERE c.parent_id = d.id) \
+     AND NOT EXISTS (SELECT 1 FROM torrent_jobs r WHERE r.reserved_parent = d.id \
+         OR (r.reserved_parent = d.parent_id AND r.reserved_name_folded = d.name_folded)) \
+     AND NOT ",
+    held!("d.id"),
+    " AND id NOT IN ",
     in_history!(),
     " LIMIT 500"
 );
 
 /// Published downloads below `/content` (`$1`) that finished at `$2` or earlier, oldest
 /// first, as [`UnreadRoot`]s; `$extra` narrows the folders further. A download qualifies
-/// while it has no queue entry, no other job's history names its folder, and its own
-/// history row, if it is still there, completed into this folder.
+/// while it has no queue entry, no other job's history names its folder, its own history
+/// row, if it is still there, completed into this folder, and its job is not a torrent.
 macro_rules! unread_roots {
     ($extra:literal) => {
         concat!(
@@ -114,7 +133,9 @@ macro_rules! unread_roots {
                 AND (h.id IS NULL OR (h.status = 1 AND h.download_dir = d.id)) \
                 AND NOT EXISTS (SELECT 1 FROM history h2 \
                     WHERE h2.download_dir = d.id AND h2.id <> d.job_id) \
-                AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.id = d.job_id) ",
+                AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.id = d.job_id) \
+                AND NOT EXISTS (SELECT 1 FROM torrent_jobs t \
+                    WHERE t.id = d.job_id OR t.download_dir = d.id) ",
             $extra,
             ") SELECT id, job_id, path, folder_category, history_category, unread_consent, completed_ms \
              FROM roots WHERE completed_ms <= $2 ORDER BY completed_ms, id"
@@ -123,19 +144,34 @@ macro_rules! unread_roots {
 }
 
 /// Every item of the tree at `$1`, the root included, in id order, with whether an Arr
-/// owns it and whether a history row other than job `$2`'s names it as its folder.
-const UNREAD_MEMBERS: &str = "WITH RECURSIVE sub (id) AS ( \
+/// owns it, whether a history row other than job `$2`'s names it as its folder, and whether
+/// it is hosted or held.
+const UNREAD_MEMBERS: &str = concat!(
+    "WITH RECURSIVE sub (id) AS ( \
         SELECT id FROM items WHERE id = $1 \
         UNION ALL SELECT child.id FROM items child JOIN sub ON child.parent_id = sub.id) \
     SELECT i.id, i.path, i.kind, i.size, i.last_read_at, \
         EXISTS (SELECT 1 FROM arr_owners a WHERE a.item_id = i.id) AS owned, \
         EXISTS (SELECT 1 FROM history other \
-            WHERE other.download_dir = i.id AND other.id <> $2) AS other_history \
-    FROM items i JOIN sub ON sub.id = i.id ORDER BY i.id";
+            WHERE other.download_dir = i.id AND other.id <> $2) AS other_history, \
+        (i.kind = 4 OR ",
+    held!("i.id"),
+    ") AS kept \
+    FROM items i JOIN sub ON sub.id = i.id ORDER BY i.id"
+);
 
 type UnreadRootRow = (Uuid, Uuid, String, String, Option<String>, bool, i64);
 
-type UnreadMemberRow = (Uuid, String, i16, Option<i64>, Option<i64>, bool, bool);
+type UnreadMemberRow = (
+    Uuid,
+    String,
+    i16,
+    Option<i64>,
+    Option<i64>,
+    bool,
+    bool,
+    bool,
+);
 
 fn unread_root(row: UnreadRootRow) -> UnreadRoot {
     let (dir, job, path, folder_category, history_category, unread_consent, completed_ms) = row;
@@ -151,7 +187,7 @@ fn unread_root(row: UnreadRootRow) -> UnreadRoot {
 }
 
 fn unread_member(row: UnreadMemberRow) -> UnreadMember {
-    let (id, path, kind, size, read_ms, owned, other_history) = row;
+    let (id, path, kind, size, read_ms, owned, other_history, kept) = row;
     UnreadMember {
         id: ItemId(id),
         path,
@@ -160,16 +196,18 @@ fn unread_member(row: UnreadMemberRow) -> UnreadMember {
         read_ms,
         owned,
         other_history,
+        kept,
     }
 }
 
 impl Db {
-    /// Files under `/content` created before `before` that no download in history holds,
-    /// in path order: what the unlinked-file cleanup may remove.
+    /// Usenet files under `/content` created before `before` that no download in history
+    /// holds, in path order: what the unlinked-file cleanup may remove.
     pub async fn files_outside_history(&self, before: i64) -> Result<Vec<Item>, Error> {
         const SQL: &str = concat!(
             select_items!(
-                "WHERE kind <> 1 AND path LIKE '/content/%' AND created_at < $1 AND id NOT IN "
+                "WHERE kind NOT IN (1, 4) AND path LIKE '/content/%' AND created_at < $1 \
+                 AND id NOT IN (SELECT item_id FROM replacement_holds) AND id NOT IN "
             ),
             in_history!(),
             " ORDER BY path"
@@ -293,7 +331,7 @@ impl Db {
                 .fetch_optional(&mut *tx)
                 .await?;
             let removed = if still.is_some() && seen.is_some() {
-                let removed = delete_subtree!(self, tx, id.0);
+                let (removed, _) = delete_subtree!(self, tx, id.0);
                 tx.commit().await?;
                 removed
             } else {
@@ -329,7 +367,7 @@ impl Db {
                 .await?;
             let mut removed = 0;
             for &dir in &dirs {
-                removed += delete_subtree!(self, tx, dir);
+                removed += delete_subtree!(self, tx, dir).0;
             }
             tx.commit().await?;
             removed
@@ -396,7 +434,8 @@ impl Db {
     /// Deletes download `root` with its completed history row and every item below it, if,
     /// checked in the same transaction, it is still `root` for `cutoff`, its tree is
     /// exactly `expected` (ids and paths), no member has an owner or another job's history,
-    /// and no file was read after `cutoff` less a day. Returns whether it went.
+    /// is hosted or held, and no file was read after `cutoff` less a day. Returns whether it
+    /// went.
     pub async fn delete_unread_download(
         &self,
         root: &UnreadRoot,
@@ -453,7 +492,10 @@ impl Db {
                     .zip(expected)
                     .all(|(m, e)| m.id == e.id && m.path == e.path);
             let free = members.iter().all(|m| {
-                !m.owned && !m.other_history && m.read_ms.is_none_or(|ms| ms <= read_by)
+                !m.owned
+                    && !m.other_history
+                    && !m.kept
+                    && m.read_ms.is_none_or(|ms| ms <= read_by)
             });
             if !same || !free || members.iter().all(|m| m.is_dir) {
                 tx.rollback().await?;
@@ -465,7 +507,7 @@ impl Db {
                 .bind(root.dir.0)
                 .fetch_optional(&mut *tx)
                 .await?;
-            if delete_subtree!(self, tx, root.dir.0) == 0 {
+            if delete_subtree!(self, tx, root.dir.0).0 == 0 {
                 tx.rollback().await?;
                 return Ok(false);
             }

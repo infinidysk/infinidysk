@@ -83,6 +83,11 @@ async fn remove(
         UnownedDelete::NotFound => return Ok(Removal::NotFound),
         UnownedDelete::NotEmpty => return Ok(Removal::NotEmpty),
         UnownedDelete::Owned => return Ok(Removal::Refused("an Arr imported this download")),
+        UnownedDelete::Protected => {
+            return Ok(Removal::Refused(
+                "a torrent or a pending replacement still needs this download",
+            ));
+        }
     }
     tracing::info!(
         path = %item.path,

@@ -540,7 +540,7 @@ impl Discovery {
                 retry = Duration::ZERO;
                 loop {
                     match changes.recv().await {
-                        Ok(Change::History) | Err(RecvError::Lagged(_)) => break,
+                        Ok(Change::History | Change::Torrents) | Err(RecvError::Lagged(_)) => break,
                         Ok(_) => {}
                         Err(RecvError::Closed) => return,
                     }
@@ -571,7 +571,9 @@ impl Discovery {
             tick.tick().await;
             for index in 0..256 {
                 match changes.try_recv() {
-                    Ok(Change::History) | Err(TryRecvError::Lagged(_)) => need_arr = true,
+                    Ok(Change::History | Change::Torrents) | Err(TryRecvError::Lagged(_)) => {
+                        need_arr = true;
+                    }
                     Ok(_) => {}
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Closed) => return,

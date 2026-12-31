@@ -640,6 +640,9 @@ impl From<config::Error> for Fail {
 
 impl From<infinidysk_db::Error> for Fail {
     fn from(error: infinidysk_db::Error) -> Self {
+        if matches!(error, infinidysk_db::Error::Publishing) {
+            return Self::Conflict(error.to_string());
+        }
         tracing::warn!(reason = %error, "admin API request failed");
         Self::Internal
     }

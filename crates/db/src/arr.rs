@@ -6,9 +6,10 @@ use std::sync::atomic::Ordering;
 use infinidysk_core::{ItemId, JobId};
 use uuid::Uuid;
 
+use crate::torrents::{follow_owner, lock_owned};
 use crate::{
-    Change, DELETE_UNUSED_BLOB, Db, EMPTY_DIR, Error, LOCK_SUBTREE, ListingChange, Pool,
-    RELEASE_NZB, SUBTREE_BLOBS, delete_subtree, now_ms, on, release_nzb,
+    Change, DELETE_UNUSED_BLOB, Db, EMPTY_DIR, Error, ListingChange, Pool, RELEASE_NZB,
+    SUBTREE_BLOBS, delete_subtree, kept_from_cleanup, lock_subtree, now_ms, on, release_nzb,
 };
 
 /// What [`Db::delete_unowned_exact`] did.
@@ -17,6 +18,8 @@ pub enum UnownedDelete {
     Removed,
     /// An Arr owns or links to the item or something below it.
     Owned,
+    /// A torrent job or a pending replacement still needs the item or something below it.
+    Protected,
     /// A non-recursive delete (`rmdir`) targeted a folder that still holds entries.
     NotEmpty,
     NotFound,
@@ -28,6 +31,7 @@ impl UnownedDelete {
             None => Self::NotFound,
             Some(0) => Self::Removed,
             Some(2) => Self::NotEmpty,
+            Some(3) => Self::Protected,
             Some(_) => Self::Owned,
         }
     }
@@ -58,13 +62,60 @@ pub struct ArrOwner {
     pub remap_pending: bool,
 }
 
+/// Whether a client may not delete the `sub` items: one is held for a replacement, in a
+/// folder a torrent job is writing or still offers, or a hosted file whose import is open.
+/// A hosted file its Arr let go is the client's to delete, as an NZB file is.
+macro_rules! kept_from_clients {
+    () => {
+        "(EXISTS (SELECT 1 FROM replacement_holds WHERE item_id IN (SELECT id FROM sub)) \
+         OR EXISTS (SELECT 1 FROM torrent_jobs WHERE reserved_parent IN (SELECT id FROM sub)) \
+         OR EXISTS (SELECT 1 FROM torrent_jobs WHERE download_dir IN (SELECT id FROM sub) \
+             AND (client_visible OR state = 5)) \
+         OR EXISTS (SELECT 1 FROM items i LEFT JOIN torrent_files f ON f.item_id = i.id \
+             LEFT JOIN torrent_jobs t ON t.id = f.job_id \
+             WHERE i.id IN (SELECT id FROM sub) AND i.kind = 4 \
+             AND (t.id IS NULL OR f.handoff_state = 0 OR t.client_visible OR t.state = 5)))"
+    };
+}
+
+/// Whether the tree at `$1` may go: `1` when an Arr owns or links to something in it, `3`
+/// when `$kept` holds, whatever `$more` adds, `0` when nothing keeps it; no row when `$1`
+/// does not exist.
+macro_rules! check {
+    ($kept:expr, $more:literal) => {
+        concat!(
+            "WITH RECURSIVE sub (id) AS ( \
+                SELECT id FROM items WHERE id = $1 \
+                UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
+            SELECT CASE \
+                WHEN EXISTS (SELECT 1 FROM arr_owners WHERE item_id IN (SELECT id FROM sub)) \
+                OR EXISTS (SELECT 1 FROM arr_link_holds WHERE item_id IN (SELECT id FROM sub)) \
+                THEN 1 WHEN ",
+            $kept,
+            " THEN 3 ",
+            $more,
+            "ELSE 0 END FROM items WHERE id = $1"
+        )
+    };
+}
+
+pub(crate) const CHECK_AUTOMATIC: &str = check!(kept_from_cleanup!(), "");
+/// The same for a client, whose rule on hosted files is narrower.
+pub(crate) const CHECK_CLIENT: &str = check!(kept_from_clients!(), "");
+/// The same for a client's `rmdir`: `2` when `$1` still has a direct child.
+pub(crate) const CHECK_CLIENT_EXACT: &str = check!(
+    kept_from_clients!(),
+    "WHEN EXISTS (SELECT 1 FROM items WHERE parent_id = $1) THEN 2 "
+);
+
 fn under(folder: &str) -> String {
     format!("{}/", folder.trim_end_matches('/'))
 }
 
 impl Db {
     /// Deletes `id` like [`Db::delete_item`] if it exists and no Arr owns or links to it or anything
-    /// below it, checked in the same transaction. Returns whether it went.
+    /// below it, checked in the same transaction. A hosted file, one held for a replacement
+    /// and a folder a torrent job publishes stay too. Returns whether it went.
     pub async fn delete_unowned(&self, id: ItemId) -> Result<bool, Error> {
         Ok(self.unowned_delete(id, true, true, None).await? == UnownedDelete::Removed)
     }
@@ -73,6 +124,8 @@ impl Db {
     /// but never the folders above it, even when it leaves them empty: a client deleting a
     /// folder file by file still finds the folder for its last call. With `recursive = false`,
     /// a folder that still holds entries answers [`UnownedDelete::NotEmpty`] and nothing goes.
+    /// For a client's own delete: a hosted file goes once its import is settled and its job
+    /// is neither offered nor publishing.
     /// When `forget_history` is set, removes that history row in the same transaction so the
     /// folder and its history go together.
     pub async fn delete_unowned_exact(
@@ -92,33 +145,13 @@ impl Db {
         recursive: bool,
         forget_history: Option<JobId>,
     ) -> Result<UnownedDelete, Error> {
-        // READ COMMITTED lets the check below see an owner or child committed while the lock waited.
-        const ISOLATION: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
-        // `1` when an Arr owns or links to `$1` or anything below it, `0` when none does; no row when
-        // `$1` does not exist.
-        const CHECK_RECURSIVE: &str = "WITH RECURSIVE sub (id) AS ( \
-                SELECT id FROM items WHERE id = $1 \
-                UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
-            SELECT CASE WHEN EXISTS (SELECT 1 FROM arr_owners o JOIN sub ON o.item_id = sub.id) \
-                OR EXISTS (SELECT 1 FROM arr_link_holds h JOIN sub ON h.item_id = sub.id) \
-                THEN 1 ELSE 0 END FROM items WHERE id = $1";
-        // Same as `CHECK_RECURSIVE`, plus `2` when `$1` still has a direct child (`rmdir`).
-        const CHECK_EXACT: &str = "WITH RECURSIVE sub (id) AS ( \
-                SELECT id FROM items WHERE id = $1 \
-                UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
-            SELECT CASE \
-                WHEN EXISTS (SELECT 1 FROM arr_owners o JOIN sub ON o.item_id = sub.id) THEN 1 \
-                WHEN EXISTS (SELECT 1 FROM arr_link_holds h JOIN sub ON h.item_id = sub.id) THEN 1 \
-                WHEN EXISTS (SELECT 1 FROM items WHERE parent_id = $1) THEN 2 \
-                ELSE 0 \
-            END FROM items WHERE id = $1";
-        let check = if recursive {
-            CHECK_RECURSIVE
-        } else {
-            CHECK_EXACT
+        // Only the automatic delete climbs, and it always takes the whole tree.
+        let check = match (climb, recursive) {
+            (true, _) => CHECK_AUTOMATIC,
+            (false, true) => CHECK_CLIENT,
+            (false, false) => CHECK_CLIENT_EXACT,
         };
-        let postgres = matches!(self.pool, Pool::Postgres(_));
-        let (outcome, forgot_history) = on!(self, pool => {
+        let (outcome, forgot_history, took_hosted) = on!(self, pool => {
             let code: Option<i32> = sqlx::query_scalar(check)
                 .bind(id.0)
                 .fetch_optional(pool)
@@ -126,19 +159,17 @@ impl Db {
             if code != Some(0) {
                 return Ok(UnownedDelete::from_code(code));
             }
-            // SQLite has one writer; on PostgreSQL the subtree lock holds owner and child inserts out.
+            // SQLite has one writer; on PostgreSQL the subtree lock holds owner and child
+            // inserts out, and the check below sees one that committed while the lock waited.
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            if postgres {
-                sqlx::query(ISOLATION).execute(&mut *tx).await?;
-                sqlx::query(LOCK_SUBTREE).bind(id.0).execute(&mut *tx).await?;
-            }
+            lock_subtree!(self, tx, id.0);
             let code: Option<i32> = sqlx::query_scalar(check)
                 .bind(id.0)
                 .fetch_optional(&mut *tx)
                 .await?;
-            let mut forgot_history = false;
+            let (mut forgot_history, mut took_hosted) = (false, false);
             if code == Some(0) {
-                delete_subtree!(self, tx, id.0, climb = climb);
+                (_, took_hosted) = delete_subtree!(self, tx, id.0, climb = climb);
                 if let Some(job) = forget_history {
                     let blob: Option<Option<Uuid>> = sqlx::query_scalar(
                         "DELETE FROM history WHERE id = $1 RETURNING nzb_blob",
@@ -157,7 +188,7 @@ impl Db {
             } else {
                 tx.rollback().await?;
             }
-            (UnownedDelete::from_code(code), forgot_history)
+            (UnownedDelete::from_code(code), forgot_history, took_hosted)
         });
         if outcome == UnownedDelete::Removed {
             self.legacy_paths_changed();
@@ -166,6 +197,9 @@ impl Db {
                 self.listing_changed(|| ListingChange::Completed);
             }
             self.notify(Change::History);
+        }
+        if took_hosted {
+            self.notify(Change::Torrents);
         }
         Ok(outcome)
     }
@@ -194,6 +228,8 @@ impl Db {
     }
 
     /// Records that Arr `instance` imported `item` as its library file `file_id` at `path`.
+    /// As every change of an owner here, a hosted item's handoff follows in the same
+    /// transaction.
     pub async fn record_owner(
         &self,
         instance: Uuid,
@@ -208,14 +244,18 @@ impl Db {
                    remap_pending = arr_owners.remap_pending AND arr_owners.path = excluded.path \
                    AND arr_owners.file_id IS NOT DISTINCT FROM excluded.file_id";
         on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            lock_owned!(self, tx, &[item.0]);
             sqlx::query(sql)
                 .bind(instance)
                 .bind(item.0)
                 .bind(file_id)
                 .bind(path)
                 .bind(job.map(|j| j.0))
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
+            follow_owner!(tx, item.0);
+            tx.commit().await?;
         });
         Ok(())
     }
@@ -238,15 +278,20 @@ impl Db {
                      WHERE instance_id = $1 AND remap_pending AND path = $4) \
                    ON CONFLICT (instance_id, item_id) DO NOTHING";
         let inserted = on!(self, pool => {
-            sqlx::query(sql)
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            lock_owned!(self, tx, &[item.0]);
+            let inserted = sqlx::query(sql)
                 .bind(instance)
                 .bind(item.0)
                 .bind(file_id)
                 .bind(path)
                 .bind(job.map(|j| j.0))
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?
-                .rows_affected()
+                .rows_affected();
+            follow_owner!(tx, item.0);
+            tx.commit().await?;
+            inserted
         });
         Ok(inserted > 0)
     }
@@ -285,11 +330,14 @@ impl Db {
                      path = excluded.path, job_id = COALESCE(excluded.job_id, arr_owners.job_id)";
         let recorded = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            // Serialize validation and publication with the subtree lock in unowned_delete.
-            if matches!(self.pool, Pool::Postgres(_)) {
-                sqlx::query("SELECT id FROM items WHERE id = $1 FOR UPDATE")
-                    .bind(item.id.0).execute(&mut *tx).await?;
-            }
+            // The item, and the files this path is taken from. Locking the item alone
+            // serializes validation and publication with other claims on it and with the
+            // subtree lock in unowned_delete.
+            let mut touched: std::collections::BTreeSet<Uuid> = sqlx::query_scalar(
+                "SELECT item_id FROM arr_owners WHERE instance_id = $1 AND path = $2")
+                .bind(instance).bind(path).fetch_all(&mut *tx).await?.into_iter().collect();
+            touched.insert(item.id.0);
+            lock_owned!(self, tx, &touched, alone = item.id.0);
             let verified: Option<(Option<Uuid>, bool)> = sqlx::query_as(verify)
                 .bind(instance).bind(dir.trim_end_matches('/')).bind(item.id.0)
                 .bind(&item.path).bind(expected.map(|j| j.0))
@@ -310,8 +358,15 @@ impl Db {
             if done.rows_affected() > 0 {
                 sqlx::query("DELETE FROM arr_link_holds WHERE instance_id = $1 AND path = $2")
                     .bind(instance).bind(path).execute(&mut *tx).await?;
-                sqlx::query("DELETE FROM arr_owners WHERE instance_id = $1 AND path = $2 AND item_id <> $3")
-                    .bind(instance).bind(path).bind(item.id.0).execute(&mut *tx).await?;
+                // An owner that took the path since the read above came later, and stays.
+                for other in touched.iter().filter(|other| **other != item.id.0) {
+                    sqlx::query("DELETE FROM arr_owners \
+                        WHERE instance_id = $1 AND path = $2 AND item_id = $3")
+                        .bind(instance).bind(path).bind(other).execute(&mut *tx).await?;
+                }
+                for item in touched {
+                    follow_owner!(tx, item);
+                }
             }
             tx.commit().await?;
             done.rows_affected() > 0
@@ -326,35 +381,60 @@ impl Db {
         instance: Uuid,
         which: &OwnedFile,
     ) -> Result<Vec<ItemId>, Error> {
-        const BY_FILE: &str = "DELETE FROM arr_owners WHERE instance_id = $1 \
-                               AND (file_id = $2 OR (file_id IS NULL AND path = $3)) \
-                               RETURNING item_id";
-        const BY_PATH: &str = "DELETE FROM arr_owners WHERE instance_id = $1 AND path = $2 \
-                               RETURNING item_id";
-        const BY_UNDER: &str = "DELETE FROM arr_owners WHERE instance_id = $1 \
-                                AND substr(path, 1, length($2)) = $2 RETURNING item_id";
-        let unowned = on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            let items: Vec<Uuid> = match which {
-                OwnedFile::File { id, path } => sqlx::query_scalar(BY_FILE)
+        // The owners `which` names, for a statement that starts with a condition on `$1`, an
+        // item id.
+        macro_rules! named {
+            ($tx:ident, $start:literal, $item:expr, $end:literal) => {
+                match which {
+                    OwnedFile::File { id, path } => sqlx::query_scalar(concat!(
+                        $start,
+                        " AND instance_id = $2 \
+                         AND (file_id = $3 OR (file_id IS NULL AND path = $4))",
+                        $end
+                    ))
+                    .bind($item)
                     .bind(instance)
                     .bind(*id)
-                    .bind(path.as_str())
-                    .fetch_all(&mut *tx)
-                    .await?,
-                OwnedFile::Path(p) => sqlx::query_scalar(BY_PATH)
+                    .bind(path.as_str()),
+                    OwnedFile::Path(p) => sqlx::query_scalar(concat!(
+                        $start,
+                        " AND instance_id = $2 AND path = $3",
+                        $end
+                    ))
+                    .bind($item)
                     .bind(instance)
-                    .bind(p.as_str())
-                    .fetch_all(&mut *tx)
-                    .await?,
-                OwnedFile::Under(p) => sqlx::query_scalar(BY_UNDER)
+                    .bind(p.as_str()),
+                    OwnedFile::Under(p) => sqlx::query_scalar(concat!(
+                        $start,
+                        " AND instance_id = $2 AND substr(path, 1, length($3)) = $3",
+                        $end
+                    ))
+                    .bind($item)
                     .bind(instance)
-                    .bind(under(p))
-                    .fetch_all(&mut *tx)
-                    .await?,
+                    .bind(under(p)),
+                }
+                .fetch_all(&mut *$tx)
+                .await?
             };
+        }
+        let unowned = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            // The items lock before their owners go, so they are read first: all of them, as
+            // nothing owns the nil id, the root. An owner that appears since came later, and
+            // stays.
+            let mut items: Vec<Uuid> = named!(
+                tx, "SELECT item_id FROM arr_owners WHERE item_id <> $1", Uuid::nil(), ""
+            );
+            items.sort_unstable();
+            lock_owned!(self, tx, &items);
             let mut unowned = Vec::new();
             for item in items {
+                let gone: Vec<Uuid> = named!(
+                    tx, "DELETE FROM arr_owners WHERE item_id = $1", item, " RETURNING item_id"
+                );
+                if gone.is_empty() {
+                    continue;
+                }
                 let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM arr_owners WHERE item_id = $1")
                     .bind(item)
                     .fetch_one(&mut *tx)
@@ -362,6 +442,7 @@ impl Db {
                 if left == 0 {
                     unowned.push(ItemId(item));
                 }
+                follow_owner!(tx, item);
             }
             tx.commit().await?;
             unowned
@@ -468,7 +549,8 @@ impl Db {
         let sql = "DELETE FROM arr_owners WHERE instance_id = $1 AND item_id = $2 \
                    AND file_id IS NOT DISTINCT FROM $3 AND path = $4 AND remap_pending = FALSE";
         let unowned = on!(self, pool => {
-            let mut tx = pool.begin().await?;
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            lock_owned!(self, tx, &[owner.item.0]);
             let gone = sqlx::query(sql)
                 .bind(instance)
                 .bind(owner.item.0)
@@ -481,6 +563,7 @@ impl Db {
                 .bind(owner.item.0)
                 .fetch_one(&mut *tx)
                 .await?;
+            follow_owner!(tx, owner.item.0);
             tx.commit().await?;
             gone > 0 && left == 0
         });
