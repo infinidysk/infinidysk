@@ -776,6 +776,8 @@ struct Fs {
 impl Drop for Fs {
     fn drop(&mut self) {
         self.invalidator.stopped(&self.inodes);
+        // A session can also end by itself. Whatever follows it ends too.
+        self.stopping.cancel();
     }
 }
 
