@@ -1,6 +1,6 @@
 //! Submitting, moving, pausing, removing and listing jobs.
 
-use super::{begin, category, completed, created, fixtures, hash, job, published, torrent};
+use super::{begin, completed, created, fixtures, hash, job, published, torrent};
 use infinidysk_db::torrents::{
     AccountBinding, AccountState, TorrentChange, TorrentClaim, TorrentIntent, TorrentList,
     TorrentQuery, TorrentState, TorrentStep, TorrentSubmission, TorrentWork,
@@ -261,7 +261,7 @@ async fn one_job_at_a_time_changes_a_torrent_on_an_account() {
             .await
             .expect("prune");
         assert_eq!(begin_second().await, TorrentClaim::Held(first.id));
-        let unsettled = db.unsettled_torrents().await.expect("query");
+        let unsettled = db.unsettled_torrents(i64::MAX).await.expect("query");
         assert_eq!(
             unsettled.iter().map(|j| j.id).collect::<Vec<_>>(),
             [first.id]
@@ -387,7 +387,7 @@ async fn due_jobs_wait_with_their_account() {
             "no new download without quota"
         );
         assert_eq!(due(600).await, [new.id, running.id], "the quota came back");
-        assert!(set(AccountState::Unauthorized, None, 300).await);
+        assert!(set(AccountState::Unauthorized, Some(301), 300).await);
         assert_eq!(due(i64::MAX).await, []);
         assert!(set(AccountState::Ready, None, 400).await);
         assert_eq!(due(400).await, [new.id, running.id]);
@@ -596,7 +596,6 @@ async fn an_arr_event_finds_one_job_or_none() {
         .await
         .expect("handoff");
         assert_eq!(find(Some("/mnt/tv/other.strm")).await, None);
-        category(db, "tv").await;
         f.close().await;
     }
 }
@@ -659,6 +658,95 @@ async fn a_lost_item_is_forgotten_and_a_late_one_is_kept_for_the_next_job() {
         let ended = super::job(db, job.id).await;
         assert_eq!((ended.state, ended.intent), (TorrentState::Cancelled, None));
         assert!(db.remote_is_ours(account, "9").await.expect("query"));
+        f.close().await;
+    }
+}
+
+/// While the call that sent a change still waits for its answer, nobody else sends it, not
+/// for a job that ended meanwhile either.
+#[tokio::test]
+async fn a_change_that_was_just_sent_is_not_sent_again() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let (client, account) = (Uuid::now_v7(), Uuid::now_v7());
+        db.verify_debrid_account(account, "torbox", &"a".repeat(64), 1)
+            .await
+            .expect("account");
+        let due = async |now| {
+            let jobs = db.due_torrents(now, 10).await.expect("due");
+            jobs.into_iter().map(|j| j.id).collect::<Vec<_>>()
+        };
+        let unsettled = async |now| {
+            let jobs = db.unsettled_torrents(now).await.expect("query");
+            jobs.into_iter().map(|j| j.id).collect::<Vec<_>>()
+        };
+        let mut new = torrent(Some(client), account, 1, 1000);
+        new.change = Some(TorrentChange::Add { known: &[] });
+        let sent = created(db, &new).await;
+        assert_eq!(due(60_999).await, []);
+        assert_eq!(due(61_000).await, [sent.id], "its caller is gone");
+        let stamp = begin(db, &sent.stamp(), 2000).await;
+        assert_eq!(due(61_999).await, []);
+        let step = TorrentStep::to(TorrentWork::Resolving);
+        let stamp = db
+            .advance_torrent(&stamp, &step, 2100)
+            .await
+            .expect("advance");
+        assert_eq!(due(2100).await, [sent.id], "answered");
+
+        // Settled without a step, only the lease ends; a delay stored since stays.
+        let stamp = begin(db, &stamp.expect("current"), 3000).await;
+        assert!(db.settle_torrent_change(&stamp).await.expect("settle"));
+        assert_eq!(due(3000).await, [sent.id]);
+        let stamp = begin(db, &stamp, 4000).await;
+        assert!(
+            db.delay_torrent(&stamp, 9000, "busy", 4100)
+                .await
+                .expect("delay")
+        );
+        assert!(db.settle_torrent_change(&stamp).await.expect("settle"));
+        assert_eq!(due(8999).await, []);
+
+        // Cancelled while the call runs: the search for its outcome waits as long.
+        let stamp = begin(db, &stamp, 10_000).await;
+        db.detach_torrents(client, &[stamp.id], 10_001)
+            .await
+            .expect("detach");
+        let lease = 70_000;
+        assert_eq!(unsettled(lease - 1).await, []);
+        assert_eq!(unsettled(lease).await, [sent.id]);
+        let ended = job(db, sent.id).await.stamp();
+        assert!(
+            db.delay_torrent(&ended, 99_000, "not found", lease)
+                .await
+                .expect("delay")
+        );
+        assert_eq!(unsettled(98_999).await, []);
+        assert_eq!(job(db, sent.id).await.last_error.as_deref(), Some("busy"));
+        // It needs the account, whatever time that names for its next look.
+        let hold = AccountState::Unauthorized;
+        db.set_debrid_account_state(account, hold, None, Some(1), 20_000)
+            .await
+            .expect("state");
+        assert_eq!(unsettled(i64::MAX).await, []);
+        db.set_debrid_account_state(account, AccountState::Quota, None, None, 20_000)
+            .await
+            .expect("state");
+        assert_eq!(
+            unsettled(99_000).await,
+            [sent.id],
+            "a search costs no quota"
+        );
+        assert!(
+            db.settle_ended_torrent(sent.id, 10_000, None)
+                .await
+                .expect("settle")
+        );
+        assert_eq!(unsettled(i64::MAX).await, []);
+        assert!(
+            !db.delay_torrent(&ended, 1, "late", 1).await.expect("delay"),
+            "settled"
+        );
         f.close().await;
     }
 }

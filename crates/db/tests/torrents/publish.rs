@@ -77,9 +77,18 @@ async fn a_publication_shows_its_folder_before_it_completes_and_refreshes_the_ar
             .expect("stored");
         assert_eq!((stored, layout.as_slice()), (hash(1), &b"layout"[..]));
 
-        // Committing the same stamp again writes nothing.
+        // Asked again, as after a commit nobody confirmed: it is saved. Nothing is written
+        // twice, and another folder is another matter.
+        let before = job(db, stamp.id).await;
         assert!(
-            !db.publish_torrent(&stamp, &out.output(), 200)
+            db.publish_torrent(&stamp, &out.output(), 200)
+                .await
+                .expect("publish")
+        );
+        assert_eq!(job(db, stamp.id).await, before);
+        let other = Publication::new(&tv, "Other", stamp.id, &["a.mkv"]);
+        assert!(
+            !db.publish_torrent(&stamp, &other.output(), 200)
                 .await
                 .expect("publish")
         );
@@ -242,13 +251,13 @@ async fn a_cancelled_publication_keeps_its_reservation_until_it_is_cleaned() {
         db.prune_torrents(Some(i64::MAX), i64::MAX)
             .await
             .expect("prune");
-        let unsettled = db.unsettled_torrents().await.expect("query");
+        let unsettled = db.unsettled_torrents(i64::MAX).await.expect("query");
         assert_eq!(unsettled.len(), 1);
         db.clear_torrent_reservation(&unsettled[0].stamp(), 150)
             .await
             .expect("clear")
             .expect("reserved");
-        assert_eq!(db.unsettled_torrents().await.expect("query"), []);
+        assert_eq!(db.unsettled_torrents(i64::MAX).await.expect("query"), []);
         db.prune_torrents(Some(i64::MAX), i64::MAX)
             .await
             .expect("prune");
@@ -405,6 +414,69 @@ async fn an_import_a_release_and_a_late_import_move_the_handoff_with_the_owner()
         );
         assert_eq!(db.forget_exact_handoffs(&due).await.expect("forget"), 3);
         assert_eq!(stale().await, []);
+        f.close().await;
+    }
+}
+
+/// A publication that failed after its reservation is in history and with its client, which
+/// is where a retry comes from. Once neither has it, someone has to clean the folder.
+#[tokio::test]
+async fn a_failed_publication_nobody_lists_is_cleaned_up() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let tv = category(db, "tv").await;
+        let new = created(db, &torrent(None, Uuid::now_v7(), 1, 100)).await;
+        let folder = Item::child(&tv, "Pack", ItemKind::Directory).expect("valid");
+        let stamp = reserved(db, &new, &folder, 110).await;
+        assert!(
+            db.fail_torrent(&stamp, "disk full", false, 120)
+                .await
+                .expect("fail")
+        );
+        let unsettled = async |now| db.unsettled_torrents(now).await.expect("query");
+        assert_eq!(unsettled(i64::MAX).await, [], "it can be retried");
+        db.prune_torrents(None, i64::MAX).await.expect("prune");
+        let left = unsettled(i64::MAX).await;
+        assert_eq!(left.len(), 1);
+        assert_eq!((left[0].id, left[0].state), (new.id, TorrentState::Failed));
+        let stamp = left[0].stamp();
+        assert!(
+            db.delay_torrent(&stamp, 500, "disk still full", 400)
+                .await
+                .expect("delay")
+        );
+        assert_eq!(unsettled(499).await, []);
+        let cleared = db.clear_torrent_reservation(&stamp, 500).await;
+        assert!(cleared.expect("clear").is_some());
+        db.prune_torrents(None, i64::MAX).await.expect("prune");
+        assert_eq!(db.torrent_job(new.id).await.expect("query"), None);
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_failed_read_back_and_its_retry_change_what_is_listed() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let new = torrent(Some(Uuid::now_v7()), Uuid::now_v7(), 1, 100);
+        let (stamp, out) = published(db, &new, "Pack", &["a.mkv"]).await;
+        let listed = async || db.is_completed_dir(out.dir().id).await.expect("query");
+        let mut listings = db.subscribe_listings();
+        assert!(
+            db.fail_torrent(&stamp, "read failed", false, 200)
+                .await
+                .expect("fail")
+        );
+        assert!(!listed().await);
+        assert!(matches!(listings.try_recv(), Ok(ListingChange::Completed)));
+        assert!(
+            db.retry_torrent(stamp.id, 300)
+                .await
+                .expect("retry")
+                .is_some()
+        );
+        assert!(listed().await);
+        assert!(matches!(listings.try_recv(), Ok(ListingChange::Completed)));
         f.close().await;
     }
 }
