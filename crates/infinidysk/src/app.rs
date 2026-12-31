@@ -674,6 +674,7 @@ pub(crate) async fn run(
         Arc::clone(&discovery),
     ));
     let categories = Arc::clone(&discovery);
+    let torrent_clients = Arc::clone(&discovery);
     let health_events = Arc::clone(&notifications);
     let health_queue = Arc::clone(&queue);
     let health = Health::new(db.clone(), Arc::clone(&client), arr_rx, health_rx)
@@ -686,7 +687,8 @@ pub(crate) async fn run(
             };
             health_events.emit_file(event, item.id.0, health_queue.file_report_name(item));
         })
-        .with_category_owner(move |arr, folder| categories.owns_folder(arr, folder));
+        .with_category_owner(move |arr, folder| categories.owns_folder(arr, folder))
+        .with_torrent_clients(move |arr| torrent_clients.has_torrent_client(arr));
     let (health, busy) = gate_health(health, &queue, &vfs, analyzes, boot);
     let health_task = {
         let health = Arc::clone(&health);

@@ -3,10 +3,15 @@
 //! about finished jobs (§10.2), get stuck imports cleared (§10.3) and tell us about theirs
 //! through webhooks (§10.4).
 
+mod downloads;
 #[cfg(test)]
 pub(crate) mod fake;
+mod protect;
+#[cfg(test)]
+mod protect_tests;
 mod queue;
 mod reconcile;
+mod secrets;
 #[cfg(test)]
 mod torrent_tests;
 mod webhook;
@@ -329,6 +334,7 @@ pub struct Discovery {
     /// Starts a discovery now.
     rediscover: Notify,
     install: OnceCell<String>,
+    hook_secrets: secrets::HookSecrets,
     /// Keep a link scan and a webhook from publishing the same path out of order.
     link_lock: tokio::sync::Mutex<()>,
     /// Serializes updates of the held reconciliations.
@@ -389,6 +395,7 @@ impl Discovery {
             wake: Notify::new(),
             rediscover: Notify::new(),
             install: OnceCell::new(),
+            hook_secrets: secrets::HookSecrets::default(),
             link_lock: tokio::sync::Mutex::new(()),
             held_lock: tokio::sync::Mutex::default(),
             discovered: watch::channel(false).0,
@@ -519,6 +526,7 @@ impl Discovery {
         }
         self.attribute().await;
         self.discovered.send_replace(true);
+        self.settle_all(&checked).await;
         // Optional warnings come last, so a slow Arr does not hold back readiness.
         for arr in checked {
             let warnings = self.warnings(arr).await;
@@ -1192,7 +1200,7 @@ fn merge_warnings(previous: &[String], found: [(&'static str, Option<bool>); 2])
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1243,7 +1251,7 @@ mod tests {
         }
     }
 
-    fn known(arr: &Arr, key: &str, clients: &[(&str, ArrBinding)]) -> Known {
+    pub(super) fn known(arr: &Arr, key: &str, clients: &[(&str, ArrBinding)]) -> Known {
         Known {
             arr: arr.clone(),
             sab_key: key.to_owned(),

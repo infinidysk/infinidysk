@@ -183,6 +183,110 @@ async fn a_login_that_two_arrs_share_takes_no_torrents() {
     assert_eq!(answer.status, StatusCode::OK);
 }
 
+/// The password of the webhook `arr` holds.
+fn hook_password(arr: &FakeArr) -> String {
+    let lib = arr.lib();
+    assert_eq!(lib.hooks.len(), 1, "one webhook for both kinds of client");
+    let fields = lib.hooks[0]["fields"].as_array().unwrap();
+    let field = |name: &str| fields.iter().find(|f| f["name"] == name).unwrap()["value"].clone();
+    assert!(field("url").as_str().unwrap().ends_with("/webhook"));
+    field("password").as_str().unwrap().to_owned()
+}
+
+/// An Arr changes from the shared credential to its own without losing an event, and one
+/// without a torrent client never changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_arr_with_a_torrent_client_gets_its_own_webhook_secret() {
+    let rig = Rig::new().await;
+    let base = rig.listen().await;
+    let root = base.trim_end_matches(crate::qbit::BASE).to_owned();
+    let key = rig.config.read().await.settings().sab.api_key.0.clone();
+    assert!(!key.is_empty());
+    let (mixed, usenet) = (
+        FakeArr::start("mixed", Profile::Sonarr).await,
+        FakeArr::start("usenet", Profile::Radarr).await,
+    );
+    // The SAB client uses the path SABnzbd has by default.
+    mixed.add_sab(&format!("{root}/sabnzbd"), &key);
+    usenet.add_sab(&root, &key);
+    let arrs = [mixed.arr.clone(), usenet.arr.clone()];
+    let http = reqwest::Client::new();
+    let send = async |arr: &FakeArr, password: &str| {
+        http.post(format!("{root}/api/v1/arr/{}/webhook", arr.arr.id))
+            .basic_auth("infinidysk", Some(password))
+            .body(json!({ "eventType": "Test" }).to_string())
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    rig.discovery.discover(&arrs).await;
+    assert_eq!(
+        (hook_password(&mixed), hook_password(&usenet)),
+        (key.clone(), key.clone())
+    );
+    assert_eq!(
+        (send(&mixed, &key).await, send(&mixed, "wrong").await),
+        (200, 401)
+    );
+
+    let login = client(1, None);
+    mixed.add_qbit(&base, &login.username, &login.password.0);
+    rig.discovery.discover(&arrs).await;
+    let secret = hook_password(&mixed);
+    assert_ne!(secret, key);
+    assert_eq!(hook_password(&usenet), key);
+    let url = rig
+        .discovery
+        .status()
+        .instances
+        .into_iter()
+        .find(|i| i.name == "mixed");
+    let url = url.unwrap().webhook_url.unwrap();
+    assert_eq!(url, format!("{root}/api/v1/arr/{}/webhook", mixed.arr.id));
+    // Events that the Arr sent with the earlier credential still count, until one arrives
+    // with the new one. That of another Arr never does.
+    assert_eq!(send(&mixed, &key).await, 200);
+    assert_eq!(send(&usenet, &secret).await, 401);
+    assert_eq!(send(&mixed, &secret).await, 200);
+    assert_eq!(
+        (send(&mixed, &key).await, send(&usenet, &key).await),
+        (401, 200)
+    );
+
+    // It keeps the secret after a restart and without the torrent client.
+    let again = Discovery::new(
+        Arc::clone(&rig.config),
+        Arc::default(),
+        Arc::clone(&rig.discovery.queue),
+    );
+    let known = again.unwrap().hook_secrets.get(&rig.db, mixed.arr.id).await;
+    let known = known.unwrap().unwrap();
+    assert!(known.secret == secret && !known.previous);
+    let settings = {
+        let mut settings = rig.config.read().await.settings().clone();
+        settings.torrents.clients.clear();
+        settings
+    };
+    rig.config.write().await.save(settings).await.unwrap();
+    rig.discovery.discover(&arrs).await;
+    assert_eq!(logins(&rig, &mixed), []);
+    assert_eq!(hook_password(&mixed), secret);
+
+    // One that never had another credential accepts only its own from the start.
+    let (new, _) = arr_as("new", &base, 2).await;
+    let mut settings = rig.config.read().await.settings().clone();
+    settings.torrents.clients = vec![client(1, None), client(2, None)];
+    rig.config.write().await.save(settings).await.unwrap();
+    rig.discovery.discover(&[new.arr.clone()]).await;
+    let secret = hook_password(&new);
+    assert_eq!(
+        (send(&new, &key).await, send(&new, &secret).await),
+        (401, 200)
+    );
+}
+
 #[test]
 fn a_probe_counts_only_at_the_address_that_works() {
     let call = "/qbittorrent/infinidysk-probe-0123abcd/api/v2/auth/login";
