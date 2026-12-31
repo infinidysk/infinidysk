@@ -15,7 +15,7 @@ use infinidysk::config::{
     ConfigStore, DebridAccount, DebridService, Error, MASK, Secret, Settings, TorrentClient,
 };
 use infinidysk_db::Db;
-use infinidysk_testkit::debrid::{ApiFault, Call, FakeDebrid, Speed, When};
+use infinidysk_testkit::debrid::{ApiFault, Call, FakeDebrid, Options, Pack, Speed, Supply, When};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -828,6 +828,288 @@ async fn a_file_says_which_account_serves_it_until_it_is_removed() {
     let details = server.get(&format!("files/{other}")).await;
     assert_eq!(details["job"], Value::Null);
     assert!(!offered(&details), "{details}");
+    server.stop().await;
+    let _ = std::fs::remove_dir_all(home);
+}
+
+impl Server {
+    /// Adds torrents the way the interface does.
+    async fn add(
+        &self,
+        fields: &[(&'static str, String)],
+        files: &[(&'static str, &[u8])],
+    ) -> (u16, Value) {
+        const EDGE: &str = "placeholder-boundary";
+        let mut body = Vec::new();
+        for (name, value) in fields {
+            let head = format!("Content-Disposition: form-data; name=\"{name}\"");
+            body.extend(format!("--{EDGE}\r\n{head}\r\n\r\n{value}\r\n").bytes());
+        }
+        for (name, data) in files {
+            let head =
+                format!("Content-Disposition: form-data; name=\"torrent\"; filename=\"{name}\"");
+            body.extend(format!("--{EDGE}\r\n{head}\r\n\r\n").bytes());
+            body.extend(*data);
+            body.extend(b"\r\n");
+        }
+        body.extend(format!("--{EDGE}--\r\n").bytes());
+        let response = self
+            .http
+            .post(format!("http://{}/api/v1/torrents", self.addr))
+            .header("X-Api-Key", "adminkey")
+            .header(
+                "Content-Type",
+                format!("multipart/form-data; boundary={EDGE}"),
+            )
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap())
+    }
+
+    /// The job once `done` accepts it.
+    async fn job(&self, id: &str, done: impl Fn(&Value) -> bool) -> Value {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let job = self.get(&format!("torrents/{id}")).await;
+            if done(&job) {
+                return job;
+            }
+            assert!(Instant::now() < until, "{job}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+fn is(state: &'static str) -> impl Fn(&Value) -> bool {
+    move |job| job["state"] == state
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn torrents_are_added_together_and_each_says_what_became_of_it() {
+    let (torbox, real_debrid) = (
+        FakeDebrid::torbox().await.unwrap(),
+        FakeDebrid::real_debrid().await.unwrap(),
+    );
+    let pack = |name: &str| {
+        Pack::builder(name)
+            .file("one.mkv", 3 * hosted::MB)
+            .file("two.mkv", 2 * hosted::MB)
+            .build()
+    };
+    let (cached, by_file, uncached) = (pack("cached"), pack("by-file"), pack("uncached"));
+    torbox.hold(&cached, Supply::Cached);
+    torbox.hold(&by_file, Supply::Cached);
+    torbox.hold(&uncached, Supply::Download { rate: 1 });
+    let home = home();
+    let server = Server::start(&home, &torbox.url(), &real_debrid.url()).await;
+    let id = Uuid::now_v7();
+    let main = json!({"id": id, "name": "main", "service": "torbox", "token": torbox.token()});
+    let (status, saved) = server.patch(json!({"debrid": {"accounts": [main]}})).await;
+    assert_eq!(status, 200, "{saved}");
+
+    let account = ("account", id.to_string());
+    let links = ("magnet", format!("{}\n\n not a link \n", cached.magnet()));
+    let fields = [account.clone(), links, ("magnet", uncached.magnet())];
+    let files: [(&str, &[u8]); 2] = [("by.torrent", by_file.torrent()), ("bad.torrent", b"no")];
+    let (status, results) = server.add(&fields, &files).await;
+    assert_eq!(status, 200, "{results}");
+    let outcomes: Vec<&Value> = (0..5).map(|i| &results[i]["outcome"]).collect();
+    assert_eq!(
+        outcomes,
+        ["added", "invalid", "refused", "added", "invalid"],
+        "{results}"
+    );
+    assert_eq!(results[0]["name"], "cached");
+    assert!(results[2]["error"].is_string() && results[2]["job"].is_string());
+    assert_eq!(results[4]["name"], "bad.torrent");
+    // A link can hold a personal tracker key, so an answer never repeats it.
+    assert!(!results.to_string().contains("magnet:"), "{results}");
+    assert_eq!(torbox.downloads_started(), [] as [String; 0]);
+
+    let added = results[0]["job"].as_str().unwrap();
+    let job = server.job(added, is("completed")).await;
+    assert_eq!(
+        (&job["added_by"], &job["account_name"], &job["service"]),
+        (&json!("person"), &json!("main"), &json!("torbox"))
+    );
+    assert_eq!(
+        (&job["file_count"], &job["total_bytes"]),
+        (&json!(2), &json!(5 * hosted::MB))
+    );
+    assert_eq!(job["files"][0]["path"], "one.mkv");
+    let item = job["files"][0]["item_id"].as_str().unwrap();
+    let file = server.get(&format!("files/{item}")).await;
+    assert_eq!(file["entry"]["hosted"]["job"], json!(added));
+    let folder = job["path"].as_str().unwrap();
+    assert!(
+        file["entry"]["path"].as_str().unwrap().starts_with(folder),
+        "{file}"
+    );
+    server
+        .job(results[3]["job"].as_str().unwrap(), is("completed"))
+        .await;
+
+    // The same torrent again is the job there is. A refused one keeps its reason.
+    let again = [account.clone(), ("magnet", cached.magnet())];
+    let (_, results) = server.add(&again, &[]).await;
+    assert_eq!(
+        (&results[0]["outcome"], &results[0]["job"]),
+        (&json!("existing"), &json!(added))
+    );
+    let finished = server.get("torrents?list=finished").await;
+    assert_eq!(finished["total"], 3, "{finished}");
+    let refused = server.get("torrents?list=finished&state=failed").await;
+    assert_eq!(refused["torrents"][0]["refused"], true, "{refused}");
+    assert_eq!(refused["torrents"][0]["name"], "uncached");
+    assert!(refused["torrents"][0]["reason"].is_string());
+    let total = async |filter: &str| {
+        let page = server.get(&format!("torrents?list=finished{filter}")).await;
+        page["total"].as_u64().unwrap()
+    };
+    assert_eq!(total("&refused=true").await, 1);
+    assert_eq!(total("&state=failed&refused=false").await, 0);
+    assert_eq!(total("&refused=false").await, 2);
+    let found = server
+        .get("torrents?list=finished&search=BY-&limit=1")
+        .await;
+    assert_eq!(
+        (&found["total"], &found["torrents"][0]["name"]),
+        (&json!(1), &json!("by-file"))
+    );
+    // The two lists stay apart.
+    assert_eq!(server.get("history").await, json!([]));
+    assert_eq!(server.get("queue").await, json!([]));
+
+    for (fields, why) in [
+        (vec![("magnet", cached.magnet())], "choose a debrid account"),
+        (
+            vec![account.clone()],
+            "no magnet link or torrent file was sent",
+        ),
+        (
+            vec![account.clone(), ("magnet", "x\n".repeat(51))],
+            "add at most 50 torrents at once",
+        ),
+        (
+            vec![
+                account.clone(),
+                ("magnet", "x".into()),
+                ("selection", "1".into()),
+            ],
+            "selection needs exactly one torrent file",
+        ),
+        (
+            vec![
+                account.clone(),
+                ("magnet", "x".into()),
+                ("category", "nope".into()),
+            ],
+            "unknown category \"nope\"",
+        ),
+        (
+            vec![("account", Uuid::nil().to_string()), ("magnet", "x".into())],
+            "unknown account",
+        ),
+    ] {
+        let (status, body) = server.add(&fields, &[]).await;
+        assert_eq!((status, &body["error"]), (400, &json!(why)));
+    }
+    server.stop().await;
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_torrent_is_held_resumed_retried_and_removed() {
+    let mut options = Options::torbox();
+    options.timings.resolve = Duration::ZERO;
+    options.timings.finish = Duration::ZERO;
+    options.timings.appear = Duration::ZERO;
+    let torbox = FakeDebrid::start(options).await.unwrap();
+    let pack = Pack::builder("held")
+        .file("one.mkv", 4 * hosted::MB)
+        .build();
+    // Five seconds into the download, the service gives up. The job is looked at every two.
+    let fails = Supply::Fails {
+        rate: 600_000,
+        at: 3_000_000,
+        state: "error".to_owned(),
+    };
+    torbox.hold(&pack, fails);
+    let home = home();
+    // Nothing listens on the discard port.
+    let server = Server::start(&home, &torbox.url(), "http://127.0.0.1:9").await;
+    let id = Uuid::now_v7();
+    let main = json!({"id": id, "name": "main", "service": "torbox", "token": torbox.token()});
+    server.patch(json!({"debrid": {"accounts": [main]}})).await;
+
+    // Held as a whole, a torrent is stored and nothing is sent.
+    let hold = async |paused: bool| {
+        let body = json!({ "paused": paused });
+        let (status, answer) = server.call("PUT", "torrents/paused", body.clone()).await;
+        assert_eq!((status, &answer), (200, &body));
+        assert_eq!(server.get("torrents/paused").await, body);
+    };
+    hold(true).await;
+    assert_eq!(server.get("queue/paused").await, json!({"paused": false}));
+    let fields = [
+        ("account", id.to_string()),
+        ("downloads", "true".to_owned()),
+    ];
+    // TorBox lists the files of a magnet link only once it has them all.
+    let file: (&str, &[u8]) = ("held.torrent", pack.torrent());
+    let (status, results) = server.add(&fields, &[file]).await;
+    assert_eq!((status, &results[0]["outcome"]), (200, &json!("added")));
+    let job = results[0]["job"].as_str().unwrap().to_owned();
+    assert_eq!(torbox.downloads_started(), [] as [String; 0]);
+    hold(false).await;
+    let running = server
+        .job(&job, |job| {
+            job["state"] == "downloading" && job["done_bytes"].as_u64() > Some(0)
+        })
+        .await;
+    assert_eq!(running["downloads"], true);
+    assert!(running["speed_bps"].as_u64() > Some(0), "{running}");
+    assert_eq!(server.get("torrents").await["total"], 1);
+
+    let act = async |what: &str| {
+        let path = format!("torrents/{job}/{what}");
+        server
+            .send("POST", &path, Value::Null)
+            .await
+            .status()
+            .as_u16()
+    };
+    assert_eq!(act("pause").await, 204);
+    assert_eq!(server.get(&format!("torrents/{job}")).await["paused"], true);
+    assert_eq!(act("resume").await, 204);
+    assert_eq!(
+        server.get(&format!("torrents/{job}")).await["paused"],
+        false
+    );
+    assert_eq!(act("retry").await, 409, "it did not fail");
+
+    let failed = server.job(&job, is("failed")).await;
+    assert_eq!(failed["refused"], false, "it was accepted: {failed}");
+    assert_eq!(act("pause").await, 404);
+    for item in torbox.items() {
+        torbox.remove_item(&item.id);
+    }
+    torbox.hold(&pack, Supply::Cached);
+    assert_eq!(act("retry").await, 204);
+    server.job(&job, is("completed")).await;
+
+    let remove = json!({ "ids": [job, Uuid::now_v7()] });
+    let (status, removed) = server.call("POST", "torrents/delete", remove).await;
+    assert_eq!((status, &removed["removed"]), (200, &json!(1)));
+    let (status, _) = server
+        .call("GET", &format!("torrents/{job}"), Value::Null)
+        .await;
+    assert_eq!(status, 404);
+    // Its files stay.
+    assert_eq!(server.get("files?kind=torrent_file").await["total"], 1);
     server.stop().await;
     let _ = std::fs::remove_dir_all(home);
 }

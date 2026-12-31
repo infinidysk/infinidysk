@@ -869,6 +869,13 @@ pub async fn serve_with_primary(
             tokio::join!(copies, trim);
         })
     });
+    let torrents = crate::torrents::load(&queue, debrid.accounts(), &vfs, &handoff)
+        .await
+        .context("loading the torrent jobs")?;
+    let torrent_task = spawn_named("torrents", {
+        let torrents = Arc::clone(&torrents);
+        async move { torrents.run().await }
+    });
     let restart = Arc::new(AtomicBool::new(false));
     let backups = Arc::new(
         crate::backup::Backups::new(crate::backup::Parts {
@@ -935,6 +942,7 @@ pub async fn serve_with_primary(
         queue: Arc::clone(&queue),
         client: Arc::clone(&client),
         debrid,
+        torrents,
         vfs: Arc::clone(&vfs),
         health,
         repairs,
@@ -1023,6 +1031,7 @@ pub async fn serve_with_primary(
     pin_task.abort();
     worker.abort();
     debrid_task.abort();
+    torrent_task.abort();
     health_task.abort();
     discovery_task.abort();
     cleanup_task.abort();
