@@ -234,8 +234,12 @@ pub(super) fn answer(api: &Api, ask: &Ask) -> Reply {
 }
 
 /// Adds the headers about a limit. Documented: the names. Measured: the reset is the end of
-/// the window, with a fraction. MODEL: they come with every reply.
+/// the window, with a fraction, and they came first in November 2026. MODEL: they come with
+/// every reply.
 fn with_limit(reply: Reply, api: &Api, limit: usize, left: usize, end: Duration) -> Reply {
+    if !api.options.limit_headers {
+        return reply;
+    }
     let reset = format!("{}.{:03}", api.clock.unix(end), end.subsec_millis());
     reply
         .with("x-ratelimit-limit", &limit)

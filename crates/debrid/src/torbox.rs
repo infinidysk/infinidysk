@@ -1,20 +1,21 @@
 //! `TorBox`, from <https://api.torbox.app/openapi.json>.
 
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use infinidysk_core::InfoHash;
 use infinidysk_core::torrent::Source;
+use reqwest::header::{HeaderMap, HeaderName};
 use reqwest::multipart::{Form, Part};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Number, Value};
 
-use crate::api::{Answer, Api, Rates, count, unix};
+use crate::api::{Answer, Api, MINUTE, Rates, count, unix};
 use crate::error::{Error, explanation};
 use crate::gate::Limits;
 use crate::listing::{Entries, Listed, whole};
-use crate::net::Fault;
+use crate::net::{Fault, header};
 use crate::remote::{
     FileRef, FileState, Lookup, Profile, Remote, RemoteFile, RemoteId, RemoteState, Says,
     split_path,
@@ -22,7 +23,9 @@ use crate::remote::{
 
 pub(crate) const ORIGIN: &str = "https://api.torbox.app/";
 /// The documented limit is 300 calls a minute. This starts at most 280. New links ran into
-/// a tighter limit once: about 100 in 5 minutes, then 5 minutes of nothing.
+/// a tighter limit in August 2026: about 100 in 5 minutes, then 5 minutes of nothing. Since
+/// November 2026 every answer names the limit of its path, 100 a minute for these too. Once
+/// one does, they get what every other path gets, see `trust_links`.
 pub(crate) const RATES: Rates = Rates {
     total: Limits {
         concurrent: 4,
@@ -33,6 +36,9 @@ pub(crate) const RATES: Rates = Rates {
     path: Limits::rate(Duration::from_secs(1), 28),
     links: ("requestdl", Limits::rate(Duration::from_secs(5), 40)),
 };
+const LIMIT: HeaderName = HeaderName::from_static("x-ratelimit-limit");
+/// When the limit starts over, in Unix seconds with a fraction.
+const RESET: HeaderName = HeaderName::from_static("x-ratelimit-reset");
 /// The most items a list returns by default.
 const LIST: u64 = 1000;
 /// Prefix of our id for a torrent that waits in the service's own queue. It has no item
@@ -75,7 +81,18 @@ async fn call<T: DeserializeOwned>(
     request: RequestBuilder,
 ) -> Result<Option<T>, Error> {
     let answer = api.send(path, request).await?;
+    if path == RATES.links.0 && counts_by_minute(&answer.headers) {
+        api.line.trust_links();
+    }
     settled(api, &answer)
+}
+
+/// Whether an answer names a limit of its path that starts over within a minute.
+fn counts_by_minute(headers: &HeaderMap) -> bool {
+    let number = |name: HeaderName| header(headers, &name)?.parse::<f64>().ok();
+    let now = UNIX_EPOCH.elapsed().unwrap_or_default().as_secs_f64();
+    number(LIMIT).is_some_and(|limit| limit >= 100.0)
+        && number(RESET).is_some_and(|reset| reset - now <= MINUTE.as_secs_f64())
 }
 
 fn settled<T: DeserializeOwned>(api: Api<'_>, answer: &Answer) -> Result<Option<T>, Error> {
@@ -555,6 +572,7 @@ pub(crate) async fn link(api: Api<'_>, file: &FileRef) -> Result<Url, Fault> {
 
 #[cfg(test)]
 mod tests {
+    use reqwest::header::RETRY_AFTER;
     use serde_json::json;
 
     use super::*;
@@ -667,6 +685,30 @@ mod tests {
         assert_eq!(add(hash), Ok("7".to_owned().into()));
         let other = add(&hash.replace('0', "f"));
         assert!(matches!(other, Err(Error::Refused(_))), "{other:?}");
+    }
+
+    #[test]
+    fn a_long_pause_brings_the_careful_limit_for_links_back() {
+        let (line, urgency) = (line(), Urgency::call(Class::Health));
+        let api = Api {
+            line: &line,
+            urgency: &urgency,
+            always: false,
+        };
+        let path = RATES.links.0;
+        let throttled = |seconds: u64| {
+            let mut answer = Answer::recorded(429, path, "");
+            answer.headers.insert(RETRY_AFTER, seconds.into());
+            line.trust_links();
+            api.throttled(&answer);
+            line.gate(path).limits.every
+        };
+        assert_eq!(line.gate(path).limits.every, RATES.links.1.every);
+        assert_eq!(throttled(29), RATES.path.every);
+        assert!(line.gate(path).is_paused());
+        for seconds in [300, 29] {
+            assert_eq!(throttled(seconds), RATES.links.1.every, "for good");
+        }
     }
 
     #[test]

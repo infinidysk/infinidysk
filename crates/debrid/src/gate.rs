@@ -157,7 +157,7 @@ impl Limits {
 
 #[derive(Debug)]
 pub(crate) struct Gate {
-    limits: Limits,
+    pub(crate) limits: Limits,
     state: Mutex<State>,
     changed: Notify,
 }
