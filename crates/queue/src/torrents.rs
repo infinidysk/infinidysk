@@ -46,7 +46,7 @@ pub use verify::places;
 use crate::Queue;
 use crate::service::{ImportReport, UNNAMED};
 use select::{Choice, Policy, choose};
-use submit::Asked;
+use submit::{Asked, Told};
 
 /// Config key holding the pause of all torrent work, `true` or absent.
 const PAUSED_KEY: &str = "torrents.paused";
@@ -282,8 +282,8 @@ pub struct Torrents {
     wake: Notify,
     paused: AtomicBool,
     busy: Busy,
-    /// Submissions by their job, cancelled once they have their answer.
-    submissions: Mutex<HashMap<JobId, CancellationToken>>,
+    /// Submissions by their job, as long as somebody has them.
+    submissions: Mutex<HashMap<JobId, Told>>,
     watched: Mutex<HashMap<JobId, Watched>>,
     /// Media kinds the Arrs owning each lowercased category through a torrent client import.
     owners: Mutex<Arc<HashMap<String, Vec<media::Kind>>>>,
@@ -642,7 +642,7 @@ impl Torrents {
         self.listings.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn submissions(&self) -> MutexGuard<'_, HashMap<JobId, CancellationToken>> {
+    fn submissions(&self) -> MutexGuard<'_, HashMap<JobId, Told>> {
         self.submissions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

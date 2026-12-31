@@ -300,6 +300,44 @@ async fn a_second_submission_gets_the_answer_of_the_first() {
     }
 }
 
+/// The client hung up during its first submission and sends the torrent again. While the job
+/// is taken back, nobody is told yes about it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_torrent_that_is_taken_back_is_submitted_anew() {
+    for rig in Rig::each(Options::torbox).await {
+        let torrents = rig.boot();
+        let pack = season("Pack");
+        rig.hold(&pack, FAST);
+        let first = torrents.submit(grab(&pack)).await.unwrap();
+        // Something else is being published.
+        let publishing = torrents.queue.hold_publishing().await;
+        let taken_back = tokio::spawn({
+            let (torrents, first) = (Arc::clone(&torrents), first.clone());
+            async move { torrents.take_back(SONARR, &first).await }
+        });
+        let begun = tokio::time::timeout(Duration::from_secs(5), async {
+            while torrents.submissions()[&first.job.id].try_lock().is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        begun.await.expect("it waits for its turn to publish");
+        let second = tokio::spawn({
+            let (torrents, pack) = (Arc::clone(&torrents), pack.clone());
+            async move { torrents.submit(grab(&pack)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!second.is_finished(), "the first job is still there");
+        drop(publishing);
+        assert!(taken_back.await.unwrap().unwrap());
+        let second = second.await.unwrap().unwrap();
+        assert!(!second.existing && second.job.id != first.job.id);
+        let job = torrents.finish_job(second.job.id).await;
+        assert_eq!(job.state, TorrentState::Completed, "{job:?}");
+        assert!(job.client_visible);
+        rig.database.close().await;
+    }
+}
+
 /// Notifications tell about torrents as about NZBs, but not about refused ones.
 #[tokio::test(flavor = "multi_thread")]
 async fn accepted_torrents_are_reported_when_they_end() {
