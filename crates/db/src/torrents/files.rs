@@ -730,7 +730,9 @@ impl Db {
                 return Ok(None);
             };
             if closed {
+                // Nobody asks again until it is imported, and that time counts for nothing.
                 next.next_check_at = None;
+                next.unavailable_at = None;
             }
             sqlx::query(SET_ACCESS)
                 .bind(id.0)
@@ -891,7 +893,8 @@ impl Db {
     /// Their lookups stop; after a later proved import the next listing resumes them.
     /// Returns how many it closed.
     pub async fn close_torrent_handoffs(&self, ids: &[ItemId]) -> Result<u64, Error> {
-        const CLOSE: &str = "UPDATE torrent_files SET handoff_state = 3, next_check_at = NULL \
+        const CLOSE: &str = "UPDATE torrent_files SET handoff_state = 3, next_check_at = NULL, \
+             unavailable_at = NULL \
              WHERE item_id = $1 AND handoff_state = 0 \
              AND EXISTS (SELECT 1 FROM torrent_jobs j WHERE j.id = torrent_files.job_id \
                  AND j.state >= 6 AND NOT j.client_visible) \

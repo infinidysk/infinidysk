@@ -627,3 +627,113 @@ async fn a_listing_keeps_every_wait_and_picks_up_what_was_dropped() {
         f.close().await;
     }
 }
+
+/// Nobody looks after a file while it is closed as unowned, so that time says nothing about
+/// it. An outage right after a late import is a new one.
+#[tokio::test]
+async fn the_time_a_file_was_closed_does_not_count_as_an_outage() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let client = Uuid::now_v7();
+        let new = torrent(Some(client), Uuid::now_v7(), 1, 100);
+        let (job, out) = completed(db, &new, "Pack", &["a.mkv"]).await;
+        let id = out.hosted()[0];
+        let refused = async |at| {
+            let check = AccessCheck {
+                generation: job.generation,
+                started_at: at,
+                ended_at: at,
+                result: CheckResult::Unavailable {
+                    reason: "link refused",
+                    retry_at: None,
+                },
+            };
+            let access = db.record_torrent_check(id, &check).await.expect("check");
+            access.expect("applied")
+        };
+        assert_eq!(refused(1000).await.unavailable_at, Some(1000));
+        db.detach_torrents(client, &[job.id], 1100)
+            .await
+            .expect("detach");
+        assert_eq!(db.close_torrent_handoffs(&[id]).await.expect("close"), 1);
+        let closed = db.torrent_file(id).await.expect("query").expect("stored");
+        assert_eq!(closed.access.unavailable_at, None);
+        assert_eq!(refused(2000).await.unavailable_at, None, "asked by hand");
+
+        let later = 2000 + 3 * HOSTED_UNAVAILABLE_MS;
+        db.record_owner(Uuid::now_v7(), id, Some(1), "/tv/a.mkv", Some(job.id))
+            .await
+            .expect("owner");
+        let first = refused(later).await;
+        assert_eq!(
+            (first.presence, first.unavailable_at),
+            (Presence::Present, Some(later))
+        );
+        f.close().await;
+    }
+}
+
+/// A listing of a large account ends in several steps. One that stops in between is still
+/// under way, and running it again asks for the rest.
+#[tokio::test]
+async fn a_listing_that_stopped_while_it_ended_goes_on_when_run_again() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let account = Uuid::now_v7();
+        db.verify_debrid_account(account, "torbox", &"a".repeat(64), &"f".repeat(64), 1)
+            .await
+            .expect("account");
+        let names: Vec<String> = (0..600).map(|n| format!("{n}.mkv")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (_, out) = completed(db, &torrent(None, account, 1, 100), "Pack", &names).await;
+        let mut ids = out.hosted();
+        ids.sort_unstable_by_key(|id| id.0);
+        assert!(
+            db.begin_account_listing(account, 1000)
+                .await
+                .expect("begin")
+        );
+
+        // Something fails at one file of the second batch.
+        let sqlite = f.url.starts_with("sqlite:");
+        if sqlite {
+            f.exec(&format!(
+                "CREATE TRIGGER stop BEFORE UPDATE ON torrent_files \
+                 WHEN OLD.item_id = X'{}' BEGIN SELECT RAISE(ABORT, 'stop'); END",
+                ids[550].0.simple()
+            ))
+            .await;
+        } else {
+            f.exec(&format!(
+                "CREATE FUNCTION stop() RETURNS TRIGGER LANGUAGE plpgsql AS \
+                 $$ BEGIN RAISE EXCEPTION 'stop'; END $$; \
+                 CREATE TRIGGER stop BEFORE UPDATE ON torrent_files FOR EACH ROW \
+                 WHEN (OLD.item_id = '{}') EXECUTE FUNCTION stop()",
+                ids[550]
+            ))
+            .await;
+        }
+        let stopped = db.finish_account_listing(account, 1000, 1100).await;
+        assert!(stopped.is_err(), "{stopped:?}");
+        let stored = async || {
+            let account = db.debrid_account(account).await.expect("query");
+            let account = account.expect("stored");
+            (account.listing_started_at, account.listed_at)
+        };
+        assert_eq!(stored().await, (Some(1000), None), "still under way");
+        let due = db.due_torrent_checks(1100, 1000).await.expect("due");
+        let due: Vec<ItemId> = due.into_iter().map(|f| f.item).collect();
+        assert_eq!(due, ids[..500], "the first batch stands");
+
+        f.exec(if sqlite {
+            "DROP TRIGGER stop"
+        } else {
+            "DROP TRIGGER stop ON torrent_files"
+        })
+        .await;
+        let finished = db.finish_account_listing(account, 1000, 1200).await;
+        assert_eq!(finished.expect("finish"), Some(100));
+        assert_eq!(stored().await, (None, Some(1200)));
+        f.close().await;
+    }
+}
