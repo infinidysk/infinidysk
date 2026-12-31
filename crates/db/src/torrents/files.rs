@@ -455,9 +455,9 @@ const FILE_LOCKED: &str = select_files!("WHERE f.item_id = $1 FOR UPDATE");
 /// Up to `$2` files whose own lookup is due at `$1`.
 pub(super) const DUE: &str = select_files!(
     "WHERE f.next_check_at IS NOT NULL AND f.next_check_at <= $1 \
-             AND NOT EXISTS (SELECT 1 FROM debrid_accounts a WHERE a.id = f.account_id \
-                 AND a.state NOT IN (0, 3) AND (a.retry_at IS NULL OR a.retry_at > $1)) \
-             ORDER BY f.next_check_at, f.item_id LIMIT $2"
+     AND NOT EXISTS (SELECT 1 FROM debrid_accounts a WHERE a.id = f.account_id \
+         AND a.state NOT IN (0, 3) AND (a.retry_at IS NULL OR a.retry_at > $1)) \
+     ORDER BY f.next_check_at, f.item_id LIMIT $2"
 );
 
 const SET_ACCESS: &str = "UPDATE torrent_files SET presence = $2, presence_at = $3, \

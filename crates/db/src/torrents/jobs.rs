@@ -175,10 +175,10 @@ pub(super) const CLIENT: &str =
 /// [`super::AccountState`].
 pub(super) const DUE: &str = select_jobs!(
     "WHERE state < 6 AND NOT paused AND (retry_at IS NULL OR retry_at <= $1) \
-             AND NOT EXISTS (SELECT 1 FROM debrid_accounts a WHERE a.id = account_id \
-                 AND (a.state NOT IN (0, 3) OR (a.state = 3 AND torrent_jobs.state < 2)) \
-                 AND (a.retry_at IS NULL OR a.retry_at > $1)) \
-             ORDER BY COALESCE(retry_at, created_at), id LIMIT $2"
+     AND NOT EXISTS (SELECT 1 FROM debrid_accounts a WHERE a.id = account_id \
+         AND (a.state NOT IN (0, 3) OR (a.state = 3 AND torrent_jobs.state < 2)) \
+         AND (a.retry_at IS NULL OR a.retry_at > $1)) \
+     ORDER BY COALESCE(retry_at, created_at), id LIMIT $2"
 );
 
 /// The job other than `$3` whose unanswered change holds torrent `$2` on account `$1`.
