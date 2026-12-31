@@ -308,7 +308,7 @@ export function Name({
           <div lang="en" className="text-muted-foreground line-clamp-2 text-xs whitespace-normal wrap-anywhere sm:line-clamp-none">
             {onReason ? (
               // Its touch area covers the status above it too, so a phone needs no menu to read why.
-              <button type="button" aria-haspopup="dialog" className="hover:text-foreground text-left hover:underline max-sm:after:absolute max-sm:after:inset-0" onClick={onReason}>
+              <button type="button" aria-haspopup="dialog" className="hover:text-foreground text-left after:absolute hover:underline max-sm:after:inset-0 sm:relative sm:after:-inset-y-1 sm:after:inset-x-0" onClick={onReason}>
                 {reason}
               </button>
             ) : (

@@ -37,9 +37,9 @@ export function KeptFile({ id }: { id: string }) {
     onSuccess: () => toast.success(t("kept.ended")),
     onSettled: () => client.invalidateQueries({ queryKey: KEPT }),
   });
-  if (kept.isError) return <Failure error={kept.error} />;
   return (
     <>
+      {kept.isError && <Failure error={kept.error} />}
       {kept.data?.files.map((file) => (
         <Alert key={file.id}>
           <Info />
@@ -77,29 +77,32 @@ export function KeptFiles() {
     queryFn: () => body(api.GET("/api/v1/health/kept", { params: { query } })),
     enabled: useUsesTorrents(),
   });
-  if (kept.isError) return <Failure error={kept.error} className="mb-6" />;
-  if (!kept.data?.total) return null;
+  const failure = kept.isError && <Failure error={kept.error} className="mb-6" />;
+  if (!kept.data?.total) return failure || null;
   const { files, total } = kept.data;
   return (
-    <Panel className="mb-6">
-      <div className="border-b px-4 py-3">
-        <h2 className="font-medium">{t("kept.overdue", { count: total })}</h2>
-        <p className="text-muted-foreground text-xs text-pretty">{t("kept.overdue_about")}</p>
-      </div>
-      {/* Reachable by keyboard: a list that scrolls needs something in it that takes focus, and each row is a link. */}
-      <ul className="max-h-48 overflow-y-auto px-4 py-2 text-xs">
-        {files.map((file) => (
-          <li key={file.id} className="flex flex-wrap items-baseline gap-x-3 py-1">
-            <Link to={`/explorer?${new URLSearchParams({ item: file.item_id, search: file.name })}`} className="min-w-0 truncate hover:underline" title={file.path}>
-              <ReleaseName name={file.name} />
-            </Link>
-            <span className="text-muted-foreground" title={stamp(file.since)}>
-              {t(why[file.reason], { arr: arrName(file, t("kept.removed_arr")), time: ago(file.since) })}
-            </span>
-          </li>
-        ))}
-        {total > files.length && <li className="text-muted-foreground py-1">{t("kept.more", { count: total - files.length })}</li>}
-      </ul>
-    </Panel>
+    <>
+      {failure}
+      <Panel className="mb-6">
+        <div className="border-b px-4 py-3">
+          <h2 className="font-medium">{t("kept.overdue", { count: total })}</h2>
+          <p className="text-muted-foreground text-xs text-pretty">{t("kept.overdue_about")}</p>
+        </div>
+        {/* Reachable by keyboard: a list that scrolls needs something in it that takes focus, and each row is a link. */}
+        <ul className="max-h-48 overflow-y-auto px-4 py-2 text-xs">
+          {files.map((file) => (
+            <li key={file.id} className="flex flex-wrap items-baseline gap-x-3">
+              <Link to={`/explorer?${new URLSearchParams({ item: file.item_id, search: file.name })}`} className="min-w-0 truncate py-1 hover:underline" title={file.path}>
+                <ReleaseName name={file.name} />
+              </Link>
+              <span className="text-muted-foreground" title={stamp(file.since)}>
+                {t(why[file.reason], { arr: arrName(file, t("kept.removed_arr")), time: ago(file.since) })}
+              </span>
+            </li>
+          ))}
+          {total > files.length && <li className="text-muted-foreground py-1">{t("kept.more", { count: total - files.length })}</li>}
+        </ul>
+      </Panel>
+    </>
   );
 }

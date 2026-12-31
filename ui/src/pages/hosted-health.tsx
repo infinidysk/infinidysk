@@ -114,6 +114,7 @@ function Files({ account }: { account: string }) {
   if (total === 0) return null;
   return (
     <div className="border-t">
+      {list.isError && <Failure error={list.error} className="m-3 w-auto" />}
       {/* Its text starts where that of the account above it does. */}
       <Table className={cn("[&_tr>*:first-child]:pl-3 [&_tr>*:last-child]:pr-3", list.isPlaceholderData && "opacity-80")}>
         <TableHeader>
@@ -253,6 +254,7 @@ export function HostedFileHealth({ id, down }: { id: string; down: boolean }) {
   const service = health.service ? serviceNames[health.service] : t("torrents.service");
   return (
     <section aria-label={t("explorer.details.health")} className="space-y-3 rounded-lg border p-3">
+      {file.isError && <Failure error={file.error} />}
       {!down && (
         <div className="space-y-1.5">
           <FileState health={health} />

@@ -186,6 +186,7 @@ test("a failed poll keeps the list, and a failed search keeps the box", async ({
     return route.fulfill({ status: 500, json: { error: "placeholder-failure" } });
   });
   await expect.poll(() => failed, { timeout: 10_000 }).toBeGreaterThan(0);
+  await expect(page.getByRole("alert")).toContainText("placeholder-failure");
   await expect(row(page, "slow")).toBeVisible();
   const search = page.getByRole("textbox", { name: msg("queue.search") });
   await search.fill("slo");

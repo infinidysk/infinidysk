@@ -133,8 +133,9 @@ export function Torrents() {
     onSettled: refresh,
   });
   const failure = act.error ?? setPaused.error;
-  // A failed poll keeps what is there; only a list that never came gives way to its failure.
+  // A failed poll keeps what is there, below its failure. Only a list that never came gives way to it.
   const error = (withRunning && !active.data ? active.error : null) ?? (filter !== "active" && !finished.data ? finished.error : null);
+  const late = error ? null : ((withRunning ? active.error : null) ?? (filter !== "active" ? finished.error : null));
   const loading = !error && ((withRunning && active.isPending) || (filter !== "active" && finished.isPending));
   const nothing = jobs.length === 0 && ended.length === 0;
   const accounts = settings?.debrid.accounts;
@@ -227,6 +228,7 @@ export function Torrents() {
               </SelectContent>
             </Select>
           </div>
+          {late && <Failure error={late} className="mb-3" />}
           {error ? (
             <Failure error={error} />
           ) : loading ? (
