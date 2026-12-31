@@ -1370,6 +1370,53 @@ async fn a_rename_of_another_file_takes_no_record_along() {
     }
 }
 
+/// The library conversion gave a file another name, and waits for the id its Arr will list it by.
+/// An event that does not clearly mean this file leaves its record to the conversion.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_that_waits_for_a_rescan_is_left_to_the_conversion() {
+    for mapped in [false, true] {
+        for rig in Rig::all(Profile::Sonarr).await {
+            let arr = &rig.arr;
+            rig.know(arr, true, false);
+            let one = rig.usenet("one", 1).await;
+            rig.import(arr, &one, 1, 1, &[1], &[]).await;
+            let (old, new) = ("/tv/1.mkv", "/tv/converted.mkv");
+            let moved = rig
+                .db
+                .move_owner(arr.arr.id, one.files[0], Some(1), old, new, true);
+            moved.await.unwrap();
+            if mapped {
+                Rig::link(&rig.map_library().await, "converted.mkv", &one, 1);
+            }
+            let row = async || rig.db.owners(arr.arr.id).await.unwrap();
+            let before = row().await;
+            assert!(before[0].remap_pending);
+            let mut held = arr.lib().files[&1].clone();
+            arr.remove(1);
+            let delete = |held: &fake::Held| deleted(arr, 1, held, "manual");
+            held.path = "/tv/else.mkv".to_owned();
+            let by_id = delete(&held);
+            held.path = new.to_owned();
+            let both = delete(&held);
+            let mut by_path = both.clone();
+            by_path["episodeFile"]["id"] = Value::Null;
+            for event in [
+                by_id,
+                by_path,
+                renamed(9, new, "/tv/n.mkv"),
+                renamed(1, "/tv/x.mkv", "/tv/y.mkv"),
+            ] {
+                rig.deliver(arr, &event).await;
+                assert_eq!(row().await, before, "{mapped} {event}");
+            }
+            rig.deliver(arr, &both).await;
+            assert_eq!(row().await, [], "id and path fit");
+            assert!(!rig.exists(&one, 1).await);
+            rig.close().await;
+        }
+    }
+}
+
 /// A restored Arr gives a new import an id that we know another file by. Only the one an event is
 /// about goes, now or with the daily look.
 #[tokio::test(flavor = "multi_thread")]
@@ -1509,10 +1556,14 @@ async fn a_stored_import_keeps_its_own_file() {
 }
 
 /// Two upgrades to one path are worked off after the daily look recorded the last one. The first
-/// names the path that the second took.
+/// names the path that the second took, and the newest can have moved on from there.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_stored_upgrades_to_one_path_keep_the_newest() {
-    for (torrents, renames) in [(false, false), (false, true), (true, false), (true, true)] {
+    let cases = [(false, false), (true, false), (true, true)];
+    for (torrents, (renames, seen)) in [false, true]
+        .into_iter()
+        .flat_map(|torrents| cases.map(|case| (torrents, case)))
+    {
         for rig in Rig::all(Profile::Radarr).await {
             let arr = &rig.arr;
             rig.know(arr, true, torrents);
@@ -1529,6 +1580,12 @@ async fn two_stored_upgrades_to_one_path_keep_the_newest() {
             if renames {
                 arr.lib().files.get_mut(&3).unwrap().path = "/tv/moved.mkv".to_owned();
             }
+            if seen {
+                // Another item of ours is at the path by now.
+                let library = rig.map_library().await;
+                Rig::link(&library, "1.mkv", &rig.usenet("next", 1).await, 1);
+                Rig::link(&library, "moved.mkv", &new, 1);
+            }
             for (job, id) in [(&mid, 2), (&new, 3)] {
                 let event = json!({
                     "eventType": "Download", "downloadId": job.download, "isUpgrade": true,
@@ -1538,7 +1595,7 @@ async fn two_stored_upgrades_to_one_path_keep_the_newest() {
                 });
                 rig.deliver(arr, &event).await;
             }
-            assert!(rig.exists(&new, 1).await, "{torrents} {renames}");
+            assert!(rig.exists(&new, 1).await, "{torrents} {renames} {seen}");
             assert_eq!(rig.owners(arr, &new).await, [Some(3)]);
             assert!(!rig.exists(&old, 1).await && !rig.exists(&mid, 1).await);
             assert_eq!(rig.holds().await, []);
