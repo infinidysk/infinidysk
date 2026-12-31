@@ -122,18 +122,15 @@ impl Maintenance {
             return Err(Stop::Cancelled);
         }
         let items: HashSet<ItemId> = self.parts.db.item_ids().await?.into_iter().collect();
-        // A link to a torrent file that is gone is not a dead Usenet link: its media can
-        // still come back the way it came. It is only named, before anything is chosen.
-        let retired: HashSet<ItemId> = self
-            .parts
-            .db
-            .retired_hosted_items()
-            .await?
-            .into_iter()
-            .collect();
-        let (hosted, links): (Vec<library::Found>, Vec<library::Found>) = links
-            .into_iter()
-            .partition(|l| !items.contains(&l.item) && retired.contains(&l.item));
+        // Links to torrent files stay out of all that follows, also out of the count the hold
+        // below compares with. One whose file is gone is only named: its media can still come
+        // back the way it came.
+        let mut hosted: HashSet<ItemId> = self.parts.db.hosted_items().await?.into_iter().collect();
+        hosted.extend(self.parts.db.retired_hosted_items().await?);
+        let (mut hosted, links): (Vec<library::Found>, Vec<library::Found>) =
+            links.into_iter().partition(|l| hosted.contains(&l.item));
+        report.checked = links.len() as u64;
+        hosted.retain(|l| !items.contains(&l.item));
         report.warnings.extend(retired_links(&hosted));
         let (dead, unseen): (Vec<library::Found>, Vec<library::Found>) = links
             .into_iter()
