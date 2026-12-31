@@ -392,6 +392,15 @@ test("an install without Usenet counts what comes from debrid, apart from provid
   }
   await expect(page.getByRole("heading", { name: msg("overview.start.title") })).toHaveCount(0);
 
+  // What an Arr needs from a person is told on the tab this install uses.
+  const issue: Schemas["ArrQueueIssue"] = { kind: "download", title: "<release-name>", messages: ["Import requires a decision"] };
+  const arr = { id: ACCOUNT, name: "Arr", clients: [], torrent_clients: [], warnings: [], queue_issues: [issue] };
+  await page.route("/api/v1/arr/status", (route) => route.fulfill({ json: { categories: [], instances: [arr] } satisfies Schemas["ArrStatus"] }));
+  await page.goto(MAIN.overview.path);
+  await page.getByRole("link", { name: msg("overview.attention.arr_issues", { count: 1 }) }).click();
+  await expect(page).toHaveURL(`${PATH}#arr-issues`);
+  await expect(page.getByRole("button", { name: msg("queue.issues.downloads") })).toHaveAttribute("aria-expanded", "true");
+
   await page.goto(MAIN.stats.path);
   await settled(page);
   const account = main.getByRole("table").filter({ hasText: msg("stats.debrid.received") }).getByRole("row", { name: /Main account/ });

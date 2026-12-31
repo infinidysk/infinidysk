@@ -111,7 +111,7 @@ export function ArrInstances({ title, description }: { title: string; descriptio
       {save.isError && editing === null && <Failure error={save.error} />}
       {arr.length === 0 ? (
         <Empty title={t("arr.empty.title")} action={!locked && addButton("outline")}>
-          {t("arr.empty.description")}
+          {t("arr.empty.purpose")}
         </Empty>
       ) : (
         <ul className="bg-card divide-y rounded-lg border">
@@ -146,7 +146,7 @@ export function ArrInstances({ title, description }: { title: string; descriptio
                     icon={<Trash2 />}
                     label={t("arr.remove.label", { name: a.name })}
                     title={t("arr.remove.title", { name: a.name })}
-                    message={t("arr.remove.message")}
+                    message={t("arr.remove.effect")}
                     confirm={t("common.remove")}
                     onConfirm={() => store(arr.filter((x) => x.id !== a.id))}
                   />
@@ -274,7 +274,7 @@ function ArrSheet({
     <EditorSheet
       open={arr !== null}
       title={isNew ? t("arr.sheet.title_add") : locked ? (arr?.name ?? "") : t("arr.sheet.title_edit", { name: arr?.name })}
-      description={locked ? t("arr.sheet.description_locked") : t("arr.sheet.description")}
+      description={locked ? t("arr.sheet.description_locked") : t("arr.sheet.purpose")}
       dirty={JSON.stringify(draft) !== JSON.stringify(arr)}
       saving={saving}
       error={error}

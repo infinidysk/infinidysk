@@ -263,6 +263,8 @@ function Attention({ live }: { live?: Live }) {
   const settings = useSettings().data?.settings;
   const accounts = useDebridAccounts();
   const torrentsPaused = useTorrentsPaused();
+  // The notices about the Arrs are on both tabs. Without Usenet, the first one has nothing else to show.
+  const queuePage = useDebridOnly() ? "/queue/torrents" : "/queue";
   const actionNeeded = summary?.find((s) => s.state === "action_needed")?.files ?? 0;
   const arrIssues = arr?.instances.reduce((n, i) => n + i.queue_issues.filter((issue) => issue.kind === "download").length, 0) ?? 0;
   const partialQueues =
@@ -294,11 +296,11 @@ function Attention({ live }: { live?: Live }) {
   }
   if (actionNeeded > 0) items.push({ id: "action-needed", to: "/health", tone: "warning", text: t("overview.attention.action_needed", { count: actionNeeded }) });
   if (troubled > 0) items.push({ id: "torrent-files", to: "/health", tone: "warning", text: t("overview.attention.torrent_files", { count: troubled }) });
-  if (arrIssues > 0) items.push({ id: "arr-issues", to: "/queue#arr-issues", tone: "warning", text: t("overview.attention.arr_issues", { count: arrIssues }) });
+  if (arrIssues > 0) items.push({ id: "arr-issues", to: `${queuePage}#arr-issues`, tone: "warning", text: t("overview.attention.arr_issues", { count: arrIssues }) });
   for (const q of partialQueues) {
     items.push({
       id: `partial-${q.name}`,
-      to: "/queue",
+      to: queuePage,
       tone: "warning",
       text: q.total != null ? t("overview.attention.queue_too_long", { name: q.name }) : t("overview.attention.queue_maybe_too_long", { name: q.name }),
     });

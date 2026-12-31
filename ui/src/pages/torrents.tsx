@@ -714,7 +714,7 @@ function AddTorrents({ open, settings, onClose, onAdded }: { open: boolean; sett
               {service && (
                 <div className="space-y-2">
                   <p className="text-sm leading-none font-medium">{t("torrent_clients.sheet.policy", { service: serviceNames[service] })}</p>
-                  {!policy && <p className="text-muted-foreground text-xs">{t("torrents.add.choose", { service: serviceNames[service] })}</p>}
+                  {!policy && <p className="text-muted-foreground text-xs">{t("torrents.add.choose")}</p>}
                   <OptionCards
                     label={t("torrent_clients.sheet.policy", { service: serviceNames[service] })}
                     value={policy ?? ("" as Policy)}

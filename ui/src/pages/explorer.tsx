@@ -765,7 +765,7 @@ function HostedAccess({ hosted }: { hosted: Schemas["HostedFile"] }) {
         </p>
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
           {canReconnect(state) && <Reconnect id={hosted.account} />}
-          <Button variant="outline" size="xs" className="mt-1 no-underline!" asChild>
+          <Button variant="outline" size="xs" className="mt-1 no-underline! max-sm:h-9" asChild>
             <Link to="/settings/debrid" state={TO_TITLE}>
               {t("torrent_clients.account_link")}
             </Link>
