@@ -415,15 +415,18 @@ async fn details(admin: &Admin, id: Uuid) -> Result<TorrentDetails, Fail> {
         .map(|file| (file.path, file.item.0))
         .collect();
     let around = Around::read(admin, std::slice::from_ref(&job)).await?;
-    let service = around.account(&job).map(|account| account.service);
+    // The stored row stays when the account leaves the settings.
+    let row = db.debrid_account(job.account).await?;
+    let service = row.and_then(|row| row.service.parse().ok());
     let (named, files) = layout.map_or_default(|mut layout| {
         // A service lists them in any order, and Real-Debrid leaves out the torrent's name.
-        // Without the account, a folder that every file shares is taken for it.
+        // Of a service nobody knows, a folder that every file shares is taken for it.
         let named = layout.indexed || {
             layout.files.sort_by(|a, b| a.path.cmp(&b.path));
             let mut tops = layout.files.iter().map(|file| file.path.first());
             let first = tops.next();
-            service != Some(DebridService::RealDebrid) && tops.all(|top| Some(top) == first)
+            service != Some(infinidysk_debrid::Service::RealDebrid)
+                && tops.all(|top| Some(top) == first)
         };
         (named, layout.files)
     });
@@ -660,7 +663,16 @@ async fn added(
             // about downloads makes no difference any more.
             let job = &submitted.job;
             let other = job.state.is_active() && job.downloads != downloads;
-            let stuck = submitted.existing && (job.state == Stored::Failed || other);
+            let stuck = if !submitted.existing {
+                None
+            } else if job.state == Stored::Failed {
+                Some(
+                    "This torrent failed before. Retry it in the list, or remove it there \
+                     first to add it again.",
+                )
+            } else {
+                other.then_some("Remove it from the list first to add it with this choice.")
+            };
             return AddResult {
                 outcome: if submitted.existing {
                     AddOutcome::Existing
@@ -669,9 +681,7 @@ async fn added(
                 },
                 name: Some(submitted.job.name),
                 job: Some(submitted.job.id.0),
-                error: stuck.then(|| {
-                    "Remove it from the list first to add it with this choice.".to_owned()
-                }),
+                error: stuck.map(str::to_owned),
             };
         }
         Err(error) => error,

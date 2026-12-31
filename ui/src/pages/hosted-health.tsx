@@ -68,7 +68,7 @@ function Account({ account: a }: { account: AccountHealth }) {
         <div className="min-w-0 flex-1 basis-64 space-y-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <Status tone={accountTone(a)} className="min-w-0">
-              <span className="min-w-0 truncate font-medium">{a.name || t("explorer.hosted.account_removed")}</span>
+              <span className="min-w-0 truncate font-medium">{a.name ?? t("explorer.hosted.account_removed")}</span>
             </Status>
             {a.name !== service && <Badge variant="secondary">{service}</Badge>}
           </div>
@@ -276,7 +276,7 @@ export function HostedFileHealth({ id, down }: { id: string; down: boolean }) {
           {health.action !== "check_access" && <NextStep id={id} health={health} />}
           <CheckAccess id={id} health={health}>
             <p className="text-muted-foreground text-xs text-pretty">
-              {limits ? t("hosted.check.cost", { service, size: bytes(limits.bytes) }) : t("hosted.check.cost_unknown", { service })}
+              {limits ? t("hosted.check.cost", { service, size: bytes(limits.max_bytes) }) : t("hosted.check.cost_unknown", { service })}
             </p>
           </CheckAccess>
         </div>
