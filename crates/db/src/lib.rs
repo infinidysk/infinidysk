@@ -568,13 +568,21 @@ const LOCK_HOSTED: &str = "WITH RECURSIVE sub (id) AS ( \
 /// Starts transaction `$tx`, which may delete `$id`, on PostgreSQL: each statement sees what
 /// committed before it, and nobody else changes the subtree. Takes the rows in the order
 /// every writer does, see `lock_owned`; the cascade alone would take the files in any.
+///
+/// The items lock twice. The first pass can wait for a publication, and what that added is
+/// not in its snapshot. Without the second pass the hosted files it added would lock before
+/// their items.
 macro_rules! lock_subtree {
     ($db:expr, $tx:ident, $id:expr) => {
         if $db.is_postgres() {
             sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 .execute(&mut *$tx)
                 .await?;
-            for sql in [$crate::LOCK_SUBTREE, $crate::LOCK_HOSTED] {
+            for sql in [
+                $crate::LOCK_SUBTREE,
+                $crate::LOCK_SUBTREE,
+                $crate::LOCK_HOSTED,
+            ] {
                 sqlx::query(sql).bind($id).execute(&mut *$tx).await?;
             }
         }
@@ -591,13 +599,14 @@ const EMPTY_DIR: &str = "SELECT parent_id, nzb_blob, \
 
 /// Whether `$1` or anything below it is kept from every automatic delete: a hosted file, a
 /// folder a torrent job published or is writing to, or an item held for a replacement.
-/// Needs the recursive `sub (id)` of the tree at `$1`.
+/// Needs the recursive `sub (id)` of the tree at `$1`, and asks for its ids with `IN`: for a
+/// join SQLite would read the whole other table.
 macro_rules! kept_from_cleanup {
     () => {
-        "(EXISTS (SELECT 1 FROM items i JOIN sub ON i.id = sub.id WHERE i.kind = 4) \
-         OR EXISTS (SELECT 1 FROM torrent_jobs t JOIN sub ON t.download_dir = sub.id) \
-         OR EXISTS (SELECT 1 FROM torrent_jobs t JOIN sub ON t.reserved_parent = sub.id) \
-         OR EXISTS (SELECT 1 FROM replacement_holds h JOIN sub ON h.item_id = sub.id))"
+        "(EXISTS (SELECT 1 FROM items i WHERE i.id IN (SELECT id FROM sub) AND i.kind = 4) \
+         OR EXISTS (SELECT 1 FROM torrent_jobs WHERE download_dir IN (SELECT id FROM sub)) \
+         OR EXISTS (SELECT 1 FROM torrent_jobs WHERE reserved_parent IN (SELECT id FROM sub)) \
+         OR EXISTS (SELECT 1 FROM replacement_holds WHERE item_id IN (SELECT id FROM sub)))"
     };
 }
 pub(crate) use kept_from_cleanup;
