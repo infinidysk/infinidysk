@@ -30,7 +30,7 @@ impl fmt::Debug for Source {
 impl From<Magnet> for Source {
     fn from(magnet: Magnet) -> Self {
         Self {
-            magnet,
+            magnet: magnet.public(),
             torrent: None,
         }
     }

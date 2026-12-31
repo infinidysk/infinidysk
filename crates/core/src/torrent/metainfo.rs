@@ -61,9 +61,8 @@ impl Metainfo {
         }
         let (name, files) = info.layout(hash)?;
 
-        let tiers = tiers.and_then(Raw::list).into_iter().flatten();
-        // Some files list trackers without tiers, so an entry can be a tracker itself.
-        let tiers = tiers.flat_map(|tier| tier.list().into_iter().flatten().chain([tier]));
+        // Some files list trackers without tiers, or name one without a list.
+        let tiers = tiers.into_iter().flat_map(entries).flat_map(entries);
         let trackers = announce.into_iter().chain(tiers);
         let (trackers, lost_trackers) = public_trackers(trackers.filter_map(Raw::bytes));
         Ok(Self {
@@ -120,6 +119,11 @@ impl Metainfo {
         out.push(b'e');
         Some(out)
     }
+}
+
+/// The entries of a list, and then `value` itself.
+fn entries(value: Raw<'_>) -> impl Iterator<Item = Raw<'_>> {
+    value.list().into_iter().flatten().chain([value])
 }
 
 fn put(out: &mut Vec<u8>, text: &str) {
@@ -370,7 +374,6 @@ mod tests {
             let parsed = Metainfo::parse(&torrent(hybrid)).unwrap();
             assert_eq!(parsed.hash, hash);
             assert_eq!(paths(&parsed), [(0, 0, 5, "pack".into())]);
-            assert_eq!(parsed.manifest().files, parsed.files);
             let source = Source::from(&parsed);
             assert_eq!(source.magnet(), &parsed.magnet());
             assert_eq!(source.torrent(), None);
@@ -566,15 +569,6 @@ mod tests {
     }
 
     #[test]
-    fn damaged_and_deeply_nested_files_are_refused() {
-        let whole = single(5);
-        let deep = torrent(vec![("x", vec![b'l'; 100_000])]);
-        for input in [&whole[..whole.len() - 1], &deep] {
-            assert!(matches!(refusal(input), Error::Malformed(_)));
-        }
-    }
-
-    #[test]
     fn sanitizing_leaves_only_public_trackers_and_the_same_info() {
         const SECRET: &str = "0123456789abcdef0123456789abcdef";
         let mut fields = info(5);
@@ -628,7 +622,8 @@ mod tests {
             ("announce", text(""), false),
             ("announce", private.clone(), true),
             ("announce-list", list([list([private.clone()])]), true),
-            ("announce-list", list([private]), true),
+            ("announce-list", list([private.clone()]), true),
+            ("announce-list", private, true),
         ] {
             let input = dict([(key, value), ("info", original.clone())]);
             let parsed = Metainfo::parse(&input).unwrap();

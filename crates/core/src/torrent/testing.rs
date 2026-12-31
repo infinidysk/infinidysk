@@ -56,12 +56,6 @@ pub fn torrent(info: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
     dict([("info", dict(info))])
 }
 
-pub fn single(size: i64) -> Vec<u8> {
-    let mut info = info(size);
-    info.push(("length", int(size)));
-    torrent(info)
-}
-
 /// Several files with the given sizes, padding included in `total`.
 pub fn pack(total: i64, files: impl IntoIterator<Item = Vec<u8>>) -> Vec<u8> {
     let mut info = info(total);

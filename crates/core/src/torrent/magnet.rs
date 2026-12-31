@@ -6,6 +6,7 @@ use std::net::Ipv6Addr;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
+use super::manifest::turns_text;
 use super::{Error, InfoHash, MAX_MAGNET_BYTES, MAX_PATH_BYTES};
 
 /// Most trackers we forward. A service that needs more of them finds none.
@@ -83,19 +84,31 @@ impl Magnet {
         })
     }
 
-    /// The link we store and forward. It applies the tracker and name rules again, so a
-    /// link that was put together by hand cannot carry more than a parsed one.
+    /// Only what may be forwarded. A parsed magnet holds nothing else, but one that was put
+    /// together by hand can.
+    pub(super) fn public(&self) -> Self {
+        let (trackers, lost) = public_trackers(self.trackers.iter().map(String::as_bytes));
+        Self {
+            hash: self.hash,
+            name: self.name.as_deref().and_then(plain_name),
+            lost_trackers: lost || (self.lost_trackers && trackers.is_empty()),
+            trackers,
+        }
+    }
+
+    /// The link we store and forward.
     pub fn to_uri(&self) -> String {
+        let public = self.public();
         let mut uri = format!("magnet:?xt=urn:btih:{}", self.hash);
         let mut add = |key: &str, value: &str| {
             uri.push_str(key);
             uri.extend(utf8_percent_encode(value, ESCAPED));
         };
-        if let Some(name) = self.name.as_deref().and_then(plain_name) {
-            add("&dn=", &name);
+        if let Some(name) = &public.name {
+            add("&dn=", name);
         }
-        for tracker in public_trackers(self.trackers.iter().map(String::as_bytes)).0 {
-            add("&tr=", &tracker);
+        for tracker in &public.trackers {
+            add("&tr=", tracker);
         }
         uri
     }
@@ -122,7 +135,7 @@ pub(super) fn plain_name(name: &str) -> Option<String> {
     let plain = !name.is_empty()
         && name.len() <= MAX_PATH_BYTES
         && !name.contains("://")
-        && !name.contains(char::is_control)
+        && !name.contains(|c: char| c.is_control() || turns_text(c))
         && !escaped
         && !parameters;
     plain.then(|| name.to_owned())
@@ -201,6 +214,7 @@ fn is_public_label(label: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Source;
     use super::*;
 
     const HEX: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -356,6 +370,7 @@ mod tests {
             "dn=a%2526passkey%253DKEY",
             "dn=a%26passkey%3DKEY",
             "DN=http://t.example/KEY",
+            "dn=a%E2%80%AEb",
         ] {
             let magnet = parse(&format!("{query}&xt=V1")).unwrap();
             assert_eq!(
@@ -396,8 +411,14 @@ mod tests {
             trackers: vec!["http://t.example/announce?KEY".into(), "x&KEY=1".into()],
             lost_trackers: false,
         };
-        assert_eq!(magnet.to_uri(), format!("magnet:?xt=urn:btih:{HEX}"));
+        let bare = format!("magnet:?xt=urn:btih:{HEX}");
+        assert_eq!(magnet.to_uri(), bare);
         assert!(!format!("{magnet:?}").contains("KEY"));
+        let lost = Magnet {
+            lost_trackers: true,
+            ..Magnet::parse(&bare).unwrap()
+        };
+        assert_eq!(Source::from(magnet).magnet(), &lost);
     }
 
     #[test]
