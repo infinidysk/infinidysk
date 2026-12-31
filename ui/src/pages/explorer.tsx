@@ -4,6 +4,7 @@ import {
   ArrowUpNarrowWide,
   ChevronDown,
   ChevronRight,
+  Cloud,
   Copy,
   Download,
   File,
@@ -19,6 +20,7 @@ import {
   SlidersHorizontal,
   Stethoscope,
   Trash2,
+  TriangleAlert,
   Wrench,
   X,
 } from "lucide-react";
@@ -29,9 +31,12 @@ import { Link, useSearchParams } from "react-router";
 import { toast } from "sonner";
 import { api, body, HttpError, type Schemas } from "../api/client";
 import type { operations } from "../api/schema";
+import { canReconnect, serves, serviceNames, usesTorrents } from "../debrid";
 import { ago, bytes, duration, fixed, millis, num, rate, stamp, typedCount, typedNumber } from "../format";
 import type { MessageKey } from "../i18n";
+import { TO_TITLE, useSettings } from "../settings";
 import { cn } from "@/lib/utils";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -51,6 +56,7 @@ import {
   healthTones,
   IconButton,
   InfoTip,
+  inlineLink,
   Loading,
   PAGE,
   PageHeader,
@@ -62,6 +68,7 @@ import {
 } from "../ui";
 import { copyStreamLink, download, playable, Player } from "./player";
 import { FilePin, PinBadge } from "../pins";
+import { Reconnect } from "./debrid";
 import { Par2Actions } from "../par2";
 
 type Entry = Schemas["FileEntry"];
@@ -78,8 +85,17 @@ async function files(query: Filters) {
   return body(api.GET("/api/v1/files", { params: { query } }));
 }
 
+/** Whether a debrid service holds the file. It has no articles, NZB or PAR2 data, and its health is another one. */
+const isTorrent = (entry: Entry) => entry.source === "torrent";
+
 function HealthStatus({ entry, compact }: { entry: Entry; compact?: boolean }) {
   const { t } = useTranslation();
+  if (entry.hosted && !serves(entry.hosted.account_state))
+    return (
+      <Status tone="destructive" compact={compact} dot={compact}>
+        {t("explorer.hosted.unavailable")}
+      </Status>
+    );
   if (entry.item_id == null || entry.kind === "directory" || !entry.state) return null;
   // The table's Health column is a dot wide on phones; the label stays for screen readers.
   return (
@@ -94,6 +110,7 @@ function Icon({ entry }: { entry: Entry }) {
   if (entry.kind === "directory") return <Folder className={className} />;
   if (entry.kind === "symlink") return <Link2 className={className} />;
   if (entry.storage === "multipart") return <FileArchive className={className} />;
+  if (isTorrent(entry)) return <Cloud className={className} />;
   return <File className={className} />;
 }
 
@@ -115,7 +132,7 @@ function EntryActions({ entry, actions }: { entry: Entry; actions: Actions }) {
         file && playable(entry.name) && { label: t("explorer.action.play"), icon: <Play />, onSelect: () => actions.play(entry) },
         !!id && entry.path !== "/content" && { label: t("explorer.action.details"), icon: <Info />, onSelect: () => actions.select(entry) },
         file && { label: t("explorer.action.download"), icon: <Download />, onSelect: () => void download(entry.path, entry.name) },
-        !!id && file && { label: t("explorer.action.recheck_health"), icon: <Stethoscope />, onSelect: () => actions.check(id) },
+        !!id && file && !isTorrent(entry) && { label: t("explorer.action.recheck_health"), icon: <Stethoscope />, onSelect: () => actions.check(id) },
         // Only library items; the same items under `/.ids` and the symlink folders are views of them.
         !!id &&
           entry.path.startsWith("/content/") && {
@@ -141,7 +158,7 @@ function Cells({ entry, actions, name }: { entry: Entry; actions: Actions; name:
     <>
       <TableCell className="w-full max-w-0">{name}</TableCell>
       <TableCell>
-        {entry.kind === "directory" || !entry.state ? (
+        {entry.kind === "directory" || (!entry.state && (!entry.hosted || serves(entry.hosted.account_state))) ? (
           <span className="text-muted-foreground hidden sm:inline">–</span>
         ) : (
           <HealthStatus entry={entry} compact />
@@ -724,6 +741,36 @@ function RemoveDialog({
   );
 }
 
+/** Why a torrent file cannot be played now, when its account is the reason, and the way back. */
+function HostedAccess({ hosted }: { hosted: Schemas["HostedFile"] }) {
+  const { t } = useTranslation();
+  const { account_state: state, account_name: name } = hosted;
+  if (serves(state)) return null;
+  return (
+    <Alert>
+      <TriangleAlert className="text-warning-text" />
+      <AlertDescription>
+        <p>
+          {state === "removed"
+            ? t("explorer.hosted.down_removed", { service: serviceNames[hosted.service] })
+            : state === "disabled"
+              ? t("explorer.hosted.down_disabled", { name })
+              : t("explorer.hosted.down", { name })}
+        </p>
+        {canReconnect(state) ? (
+          <Reconnect id={hosted.account} />
+        ) : (
+          <Button variant="outline" size="sm" className="mt-2" asChild>
+            <Link to="/settings/debrid" state={TO_TITLE}>
+              {t("torrent_clients.account_link")}
+            </Link>
+          </Button>
+        )}
+      </AlertDescription>
+    </Alert>
+  );
+}
+
 /** The state of the import job behind a file. */
 const jobStates: Record<Schemas["JobState"], MessageKey> = {
   completed: "explorer.details.job_completed",
@@ -793,6 +840,7 @@ function Details({
             (() => {
               const { entry, checks, job, links, segments, contents, has_nzb, media } = details.data;
               const file = entry.kind === "file";
+              const usenet = file && !isTorrent(entry);
               return (
                 <div className="space-y-6">
                   <div className="flex flex-wrap gap-2">
@@ -829,7 +877,7 @@ function Details({
                         </a>
                       </Button>
                     )}
-                    {file && (
+                    {usenet && (
                       <>
                         <Button variant="outline" size="sm" onClick={() => actions.check(id)}>
                           <Stethoscope />
@@ -862,8 +910,9 @@ function Details({
                       {t("explorer.action.remove")}
                     </Button>
                   </div>
-                  {file && <FilePin key={id} id={id} />}
-                  {file && <Par2Actions id={id} hasNzb={has_nzb} />}
+                  {entry.hosted && <HostedAccess hosted={entry.hosted} />}
+                  {usenet && <FilePin key={id} id={id} />}
+                  {usenet && <Par2Actions id={id} hasNzb={has_nzb} />}
                   <div className="grid gap-6">
                     <dl className="grid grid-cols-[auto_1fr] content-start gap-x-4 gap-y-1.5">
                       <Fact label={t("explorer.details.kind")}>
@@ -873,11 +922,23 @@ function Details({
                             ? t("explorer.details.kind_multipart")
                             : t("explorer.details.kind_file")}
                       </Fact>
+                      {isTorrent(entry) && (
+                        <Fact label={t("explorer.details.source")}>
+                          {entry.hosted ? t("explorer.hosted.source", { service: serviceNames[entry.hosted.service] }) : t("explorer.hosted.source_unknown")}
+                        </Fact>
+                      )}
+                      {entry.hosted && (
+                        <Fact label={t("explorer.hosted.account")}>
+                          <Link to="/settings/debrid" state={TO_TITLE} className={inlineLink}>
+                            {entry.hosted.account_name ?? t("explorer.hosted.account_removed")}
+                          </Link>
+                        </Fact>
+                      )}
                       {/* A folder has no size of its own; Contents gives its total. */}
                       {(entry.size != null || entry.kind !== "directory") && (
                         <Fact label={t("explorer.details.size")}>{entry.size != null ? bytes(entry.size) : "–"}</Fact>
                       )}
-                      {entry.kind !== "directory" && (
+                      {entry.kind !== "directory" && !isTorrent(entry) && (
                         <Fact label={t("explorer.details.encrypted")}>
                           {entry.encrypted ? t("explorer.details.encrypted_yes") : t("explorer.details.encrypted_no")}
                         </Fact>
@@ -918,7 +979,8 @@ function Details({
                           <span className="text-muted-foreground"> · {t(jobStates[job.status])}</span>
                         </Fact>
                       )}
-                      {job && <Fact label={t("explorer.details.nzb")}>{job.file_name}</Fact>}
+                      {/* The job of a torrent has no NZB. */}
+                      {job && has_nzb && <Fact label={t("explorer.details.nzb")}>{job.file_name}</Fact>}
                       {(job?.category ?? entry.category) && (
                         <Fact label={t("explorer.details.category")}>{job?.category ?? entry.category}</Fact>
                       )}
@@ -945,32 +1007,34 @@ function Details({
                           </ul>
                         )}
                       </div>
-                      <div>
-                        <h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">
-                          {t("explorer.details.health_history")}
-                        </h3>
-                        {checks.length === 0 ? (
-                          <p className="text-muted-foreground">{t("explorer.details.not_checked")}</p>
-                        ) : (
-                          <ul className="space-y-1">
-                            {checks.map((c) => (
-                              <li key={c.created_at} className="flex items-baseline gap-3">
-                                <span className="text-muted-foreground w-28 shrink-0" title={stamp(c.created_at)}>
-                                  {ago(c.created_at)}
-                                </span>
-                                <span className="min-w-0">
-                                  <CheckStatus check={c} />
-                                  {c.message && (
-                                    <span lang="en" className="text-muted-foreground block text-xs break-words">
-                                      {c.message}
-                                    </span>
-                                  )}
-                                </span>
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-                      </div>
+                      {!isTorrent(entry) && (
+                        <div>
+                          <h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">
+                            {t("explorer.details.health_history")}
+                          </h3>
+                          {checks.length === 0 ? (
+                            <p className="text-muted-foreground">{t("explorer.details.not_checked")}</p>
+                          ) : (
+                            <ul className="space-y-1">
+                              {checks.map((c) => (
+                                <li key={c.created_at} className="flex items-baseline gap-3">
+                                  <span className="text-muted-foreground w-28 shrink-0" title={stamp(c.created_at)}>
+                                    {ago(c.created_at)}
+                                  </span>
+                                  <span className="min-w-0">
+                                    <CheckStatus check={c} />
+                                    {c.message && (
+                                      <span lang="en" className="text-muted-foreground block text-xs break-words">
+                                        {c.message}
+                                      </span>
+                                    )}
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1026,6 +1090,8 @@ export function Explorer() {
   }, [layered]);
   const [removing, setRemoving] = useState<string>();
   const [system, setSystem] = useState(false);
+  const settings = useSettings().data?.settings;
+  const torrents = !!settings && usesTorrents(settings);
 
   const minBytes = typedNumber(minSize) * 1e9;
   const filters: Filters = {
@@ -1225,6 +1291,7 @@ export function Explorer() {
                 <SelectItem value={ANY}>{t("explorer.filter.any_kind")}</SelectItem>
                 <SelectItem value="nzb_file">{t("explorer.filter.kind_file")}</SelectItem>
                 <SelectItem value="multipart">{t("explorer.filter.kind_multipart")}</SelectItem>
+                {torrents && <SelectItem value="torrent_file">{t("explorer.filter.kind_torrent")}</SelectItem>}
                 <SelectItem value="directory">{t("explorer.filter.kind_folder")}</SelectItem>
               </SelectContent>
             </Select>

@@ -157,7 +157,8 @@ CREATE TABLE torrent_files (
 CREATE UNIQUE INDEX torrent_files_member ON torrent_files (job_id, path);
 CREATE INDEX torrent_files_remote ON torrent_files (account_id, remote_id, item_id);
 CREATE INDEX torrent_files_manifest ON torrent_files (manifest_id);
-CREATE INDEX torrent_files_due ON torrent_files (next_check_at) WHERE next_check_at IS NOT NULL;
+CREATE INDEX torrent_files_due ON torrent_files (next_check_at, item_id)
+WHERE next_check_at IS NOT NULL;
 CREATE INDEX torrent_files_trouble ON torrent_files (item_id) WHERE fault IS NOT NULL OR presence > 1;
 
 -- Ids of hosted files that are gone. A library pointer to one is not a dead Usenet link.

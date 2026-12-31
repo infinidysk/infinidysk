@@ -2311,7 +2311,11 @@ async fn support_pack_holds_diagnostics_without_secrets() {
         serde_json::from_str(&text).unwrap()
     };
     let manifest = json(&mut zip, "manifest.json");
-    assert_eq!(manifest["pack_version"], 5);
+    assert_eq!(manifest["pack_version"], 6);
+    // Unfinished torrent jobs, then finished ones.
+    let torrents = json(&mut zip, "status/torrents.json");
+    let none = serde_json::json!({ "torrents": [], "total": 0 });
+    assert_eq!(torrents, serde_json::json!([none, none]));
     assert!(manifest["generated_unix_ms"].as_u64().unwrap() > 0);
     let resources = json(&mut zip, "status/resources.json");
     assert_eq!(resources["sample_every_ms"], 2000);
@@ -2947,6 +2951,11 @@ async fn a_file_without_its_nzb_still_plays_and_offers_no_export() {
             assert_eq!(view["entry"]["size"], data.len(), "{body}");
             assert!(view["segments"]["segments"].as_u64() > Some(0), "{body}");
             assert_eq!(view["has_nzb"], kept, "{body}");
+            assert_eq!(
+                (&view["entry"]["source"], &view["entry"]["hosted"]),
+                (&serde_json::json!("usenet"), &Value::Null)
+            );
+            assert_eq!(view["entry"]["state"], "unchecked", "{body}");
 
             let export = admin_request("GET", &format!("{details}/nzb"), "");
             let (code, body) = send(addr, &export).await;

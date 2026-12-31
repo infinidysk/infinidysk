@@ -2,8 +2,9 @@
 //!
 //! Submodules hold the queries: `jobs` from submission to pruning, `publish` the folder
 //! reservation and the two commits that publish a job, `files` the hosted items with what
-//! is known about access to them, `accounts` the debrid logins, and `clients` what the apps
-//! that submit torrents need beside their jobs.
+//! is known about access to them, `health` what its checks and the cleanup ask about those,
+//! `accounts` the debrid logins, and `clients` what the apps that submit torrents need beside
+//! their jobs.
 //!
 //! A worker holds a [`TorrentStamp`] of the job it read. Every write it makes names that
 //! stamp and changes nothing once the job moved on, so a late reply cannot undo a pause, a
@@ -17,6 +18,7 @@ use crate::Error;
 mod accounts;
 mod clients;
 mod files;
+mod health;
 mod jobs;
 mod publish;
 
@@ -27,6 +29,7 @@ pub use files::{
     HOSTED_RETRY_MS, HOSTED_UNAVAILABLE_MS, HandoffState, ListedMember, Presence, TorrentFile,
     VerifiedRead,
 };
+pub use health::{Attention, HostedCount, HostedState, SettledFile};
 pub use jobs::{
     NewTorrentJob, TORRENT_LEASE_MS, TorrentChange, TorrentClaim, TorrentList, TorrentQuery,
     TorrentStep, TorrentSubmission, TorrentWork,
@@ -186,6 +189,15 @@ impl TorrentJob {
             state: self.state,
             generation: self.generation,
         }
+    }
+
+    /// Whether its submission was refused: the write that ended it also ended its offer. A
+    /// client that lets go of a failed job does so in a later write.
+    #[must_use]
+    pub fn is_refused(&self) -> bool {
+        self.state == TorrentState::Failed
+            && !self.client_visible
+            && self.finished_at == Some(self.updated_at)
     }
 
     /// Whether its folder, items and handoffs are committed.
@@ -451,6 +463,12 @@ mod tests {
                 "torrent_jobs_hash (info_hash=? AND client_id=?)",
             ),
             (jobs::DUE, "torrent_jobs_active"),
+            (accounts::RESUME, "torrent_jobs_active"),
+            (accounts::ACCOUNT_FILES, "INDEX torrent_files_trouble"),
+            (
+                accounts::ACCOUNT_FILES,
+                "COVERING INDEX torrent_files_remote",
+            ),
             (files::DUE, "torrent_files_due (next_check_at"),
             (
                 files::OF_ACCOUNT,
@@ -464,6 +482,16 @@ mod tests {
                 crate::items::COMPLETED_DIR,
                 "torrent_jobs_download_dir (download_dir=?)",
             ),
+            (
+                health::ACCOUNT_DUE,
+                "torrent_files_account_due (account_id=? AND next_check_at>? AND next_check_at<?)",
+            ),
+            (
+                health::STALEST,
+                "torrent_files_stalest (account_id=? AND <expr><?)",
+            ),
+            (health::OPEN, "torrent_files_open (item_id>?)"),
+            (health::SETTLED, "torrent_files_settled (item_id>?)"),
             // Reference checks when an item goes.
             (
                 "SELECT 1 FROM torrent_jobs WHERE reserved_parent = $1",
@@ -477,6 +505,31 @@ mod tests {
                 plan.iter().any(|step| step.3.contains(index)),
                 "{index}: {plan:?}"
             );
+        }
+        // Every delete asks these, and the worker asks for unsettled jobs all the time. Only
+        // the subtree and the two small indexes may be read from end to end.
+        for sql in [
+            crate::arr::CHECK_AUTOMATIC,
+            crate::arr::CHECK_CLIENT,
+            crate::arr::CHECK_CLIENT_EXACT,
+            crate::KEPT_FROM_CLEANUP,
+            jobs::UNSETTLED,
+        ] {
+            let explain = sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}"));
+            let plan: Vec<(i64, i64, i64, String)> =
+                sqlx::query_as(explain).fetch_all(pool).await.expect("plan");
+            let small = [
+                "SCAN sub",
+                "torrent_jobs_claim",
+                "torrent_jobs_reserved",
+                "CONSTANT ROW",
+            ];
+            for (.., step) in &plan {
+                assert!(
+                    !step.starts_with("SCAN") || small.iter().any(|s| step.contains(s)),
+                    "{step}: {plan:?}"
+                );
+            }
         }
         db.close().await;
         for suffix in ["", "-wal", "-shm"] {

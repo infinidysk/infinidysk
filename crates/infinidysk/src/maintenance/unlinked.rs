@@ -10,17 +10,18 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use super::{Maintenance, MaintenanceFile, MaintenanceReport, NO_LIBRARY, Order, Stop, TARGET};
+use crate::config::Settings;
 
 /// Fewer distinct pointers than this means the library folders are probably wrong.
-const MIN_POINTERS: usize = 5;
+pub(super) const MIN_POINTERS: usize = 5;
 /// A run that finds more than this share of the files it checked newly unlinked waits for
 /// review.
 const HOLD_PERCENT: u64 = 90;
 /// A file goes only once two runs at least this far apart saw it unlinked. Under a day, so a
 /// daily window that starts its run a little earlier still removes it the next day.
-const UNLINKED_GRACE_MS: i64 = 20 * 60 * 60 * 1000;
+pub(super) const UNLINKED_GRACE_MS: i64 = 20 * 60 * 60 * 1000;
 /// A file no run saw unlinked for this long starts over: an old sighting says little now.
-const UNLINKED_EXPIRE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+pub(super) const UNLINKED_EXPIRE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// A run that finds more newly unlinked files than this share of the files the last run kept
 /// waits for review, when they are more than [`SHRINK_MIN_FILES`]: part of the library is
 /// probably out of view.
@@ -53,25 +54,12 @@ impl Maintenance {
             return Err(Stop::Reason(NO_LIBRARY.to_owned()));
         }
         self.library_settled().await?;
-        for arr in crate::app::arr_instances(&settings.arr_instances) {
-            let roots = infinidysk_arr::library::root_folders(self.parts.discovery.http(), &arr)
-                .await
-                .map_err(|e| Stop::Reason(format!("{} did not answer: {e}", arr.name)))?;
-            for root in roots {
-                if !dirs
-                    .iter()
-                    .any(|d| Path::new(&root).starts_with(d.arr_path()))
-                {
-                    let problem = format!(
-                        "{}'s root folder {root} is not inside a library folder",
-                        arr.name
-                    );
-                    if !run.dry_run {
-                        return Err(Stop::Reason(problem));
-                    }
-                    report.warnings.push(problem);
-                }
+        // A real run stops at the first one.
+        for problem in self.uncovered_roots(&settings, !run.dry_run).await? {
+            if !run.dry_run {
+                return Err(Stop::Reason(problem));
             }
+            report.warnings.push(problem);
         }
 
         live.step("Listing downloads", None);
@@ -247,6 +235,37 @@ impl Maintenance {
             .write_config(&[(UNLINKED_BASELINE_KEY, &value)], &[])
             .await?;
         Ok(())
+    }
+
+    /// The root folders of enabled Arrs that are not inside a library folder, as sentences;
+    /// only the first one when `first`.
+    pub(super) async fn uncovered_roots(
+        &self,
+        settings: &Settings,
+        first: bool,
+    ) -> Result<Vec<String>, Stop> {
+        let mut problems = Vec::new();
+        for arr in crate::app::arr_instances(&settings.arr_instances) {
+            let roots = infinidysk_arr::library::root_folders(self.parts.discovery.http(), &arr)
+                .await
+                .map_err(|e| Stop::Reason(format!("{} did not answer: {e}", arr.name)))?;
+            for root in roots {
+                let dirs = &settings.imports.library_dirs;
+                if !dirs
+                    .iter()
+                    .any(|d| Path::new(&root).starts_with(d.arr_path()))
+                {
+                    problems.push(format!(
+                        "{}'s root folder {root} is not inside a library folder",
+                        arr.name
+                    ));
+                    if first {
+                        return Ok(problems);
+                    }
+                }
+            }
+        }
+        Ok(problems)
     }
 
     /// The last finished remove unlinked files run's baseline. A database error stops the

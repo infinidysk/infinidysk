@@ -30,9 +30,13 @@ use uuid::Uuid;
 
 use crate::config::{self, Preset, Settings};
 
+mod access;
 pub(crate) mod api;
+pub(crate) mod checks;
+pub(crate) mod health_api;
 #[cfg(test)]
 mod tests;
+mod verdict;
 
 /// Replaces the addresses of both services with simulated ones, as
 /// `torbox=http://127.0.0.1:4101,real_debrid=http://127.0.0.1:4102`. For tests with
@@ -212,13 +216,6 @@ const fn suspension(state: AccountState) -> Option<Suspension> {
     }
 }
 
-/// Whether the service confirmed this very token for the account before.
-// ponytail: stands in for the digest of the confirmed token, which `debrid_accounts` will
-// store. Until then a token from a variable, which can change unseen, never counts.
-fn was_confirmed(row: &DebridAccount, from_variable: bool) -> bool {
-    row.state != AccountState::Disabled && !from_variable
-}
-
 /// Unix milliseconds of `at`, for people and the database.
 fn unix_ms(at: Instant) -> i64 {
     let ahead = at.saturating_duration_since(Instant::now());
@@ -251,8 +248,13 @@ impl Debrid {
             let config = account_config(account);
             let mut entry = Entry::new(debrid.version(), config, account.name.clone());
             if let Some(row) = rows.iter().find(|row| row.id == account.id) {
-                entry.held = !was_confirmed(row, debrid.locked.is_some());
-                entry.outage = suspension(row.state).map(|_| Outage {
+                // The stored state is about the token that was confirmed last. A variable, or
+                // a database from elsewhere, can bring another one.
+                let digest = hex_digest(&entry.config.token);
+                let confirmed = row.token_digest.as_deref() == Some(&digest);
+                let serves = matches!(row.state, AccountState::Ready | AccountState::Quota);
+                entry.held = !(confirmed && serves);
+                entry.outage = suspension(row.state).filter(|_| confirmed).map(|_| Outage {
                     state: row.state,
                     reason: row.state_reason.clone().unwrap_or_default(),
                 });

@@ -47,6 +47,7 @@ mod queue;
 mod settings;
 mod status;
 mod support;
+mod torrents;
 mod traces;
 
 pub use health::{
@@ -65,6 +66,7 @@ pub struct Admin {
     pub client: Arc<Client>,
     pub debrid: Arc<crate::debrid::Debrid>,
     pub qbit: Arc<crate::qbit::Qbit>,
+    pub(crate) checks: Arc<crate::debrid::checks::Checks>,
     pub torrents: Arc<infinidysk_queue::torrents::Torrents>,
     pub vfs: Arc<Vfs>,
     pub(crate) pins: crate::pins::Pins,
@@ -116,8 +118,8 @@ pub struct Admin {
         (name = "notifications", description = "Outbound notification tests and delivery status"),
         (name = "queue", description = "Adding, inspecting, pausing and removing NZB import jobs"),
         (name = "settings", description = "Settings, providers, provider tests and quotas"),
+        (name = "torrents", description = "Torrent jobs: adding, inspecting, pausing, retrying and removing them, and the apps that add some"),
         (name = "status", description = "Version, mount and cache state, logs, restart and support packs"),
-        (name = "torrents", description = "Torrent clients: the logins of the apps that add torrents"),
         (name = "tracing", description = "Open reads and read traces for bug reports"),
         (name = "upgrade", description = "The one-time import from 1.x and the 1.x data it left behind"),
     ),
@@ -203,6 +205,19 @@ pub struct Admin {
         crate::debrid::api::post_debrid_test,
         crate::debrid::api::post_debrid_reconnect,
         crate::qbit::api::get_torrent_clients,
+        torrents::get_torrents,
+        torrents::post_torrents,
+        torrents::get_torrent,
+        torrents::post_pause,
+        torrents::post_resume,
+        torrents::post_torrent_retry,
+        torrents::post_delete,
+        torrents::get_torrents_paused,
+        torrents::put_torrents_paused,
+        crate::debrid::health_api::get_hosted_health,
+        crate::debrid::health_api::get_hosted_files,
+        crate::debrid::health_api::get_hosted_file,
+        crate::debrid::health_api::post_check_access,
         status::get_logs,
         support::post_support_pack,
         traces::get_reads,
@@ -366,6 +381,24 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
             "/api/v1/nzb/inspect",
             post(inspect::post_nzb_inspect).layer(DefaultBodyLimit::max(sab::MAX_NZB)),
         )
+        .route(
+            "/api/v1/torrents",
+            get(torrents::get_torrents)
+                .post(torrents::post_torrents)
+                .layer(DefaultBodyLimit::max(torrents::MAX_UPLOAD)),
+        )
+        .route(
+            "/api/v1/torrents/paused",
+            get(torrents::get_torrents_paused).put(torrents::put_torrents_paused),
+        )
+        .route("/api/v1/torrents/delete", post(torrents::post_delete))
+        .route("/api/v1/torrents/{id}", get(torrents::get_torrent))
+        .route("/api/v1/torrents/{id}/pause", post(torrents::post_pause))
+        .route("/api/v1/torrents/{id}/resume", post(torrents::post_resume))
+        .route(
+            "/api/v1/torrents/{id}/retry",
+            post(torrents::post_torrent_retry),
+        )
         .route("/api/v1/history", get(history::get_history))
         .route("/api/v1/history/{id}", delete(history::delete_history_job))
         .route("/api/v1/history/{id}/nzb", get(history::get_history_nzb))
@@ -492,6 +525,22 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
         .route(
             "/api/v1/torrents/clients",
             get(crate::qbit::api::get_torrent_clients),
+        )
+        .route(
+            "/api/v1/health/hosted",
+            get(crate::debrid::health_api::get_hosted_health),
+        )
+        .route(
+            "/api/v1/health/hosted/files",
+            get(crate::debrid::health_api::get_hosted_files),
+        )
+        .route(
+            "/api/v1/files/{id}/hosted",
+            get(crate::debrid::health_api::get_hosted_file),
+        )
+        .route(
+            "/api/v1/files/{id}/check-access",
+            post(crate::debrid::health_api::post_check_access),
         )
         .route("/api/v1/logs", get(status::get_logs))
         .route("/api/v1/support-pack", post(support::post_support_pack))

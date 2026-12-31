@@ -39,7 +39,7 @@ test("nothing typed lists every category with its settings, in the order of the 
   const found = all();
   assert.deepEqual(index.search(found, "  "), found);
   assert.deepEqual([...new Set(found.map((entry) => entry.category))].length, index.categories.length);
-  assert.deepEqual(keys(found).slice(0, 3), ["providers", "network.provider_proxy.enabled", "webdav"]);
+  assert.deepEqual(keys(found).slice(0, 3), ["providers", "network.provider_proxy.enabled", "debrid"]);
   assert.equal(new Set(keys(found)).size, found.length, "every entry has its own key");
 });
 

@@ -127,6 +127,14 @@ async fn daily(db: &Db, history_days: Option<u32>) {
         Ok(n) => info!(jobs = n, "removed expired download history entries"),
         Err(error) => warn!(reason = %error, "could not prune history"),
     }
+    match db
+        .prune_torrents(completed_before, now - FAILED_HISTORY_MS)
+        .await
+    {
+        Ok(0) => {}
+        Ok(n) => info!(torrents = n, "removed expired torrents from the history"),
+        Err(error) => warn!(reason = %error, "could not prune the torrent history"),
+    }
     expire(db).await;
     let now = now_ms().to_string();
     if let Err(error) = db.write_config(&[(LAST_KEY, &now)], &[]).await {

@@ -348,12 +348,12 @@ impl Mounted {
 
     /// The inodes of open files that `revoked` served. Each name of a file has its own.
     fn hosted_inodes(&self, revoked: Revoked) -> BTreeSet<Inode> {
-        let handles = lock(&self.handles);
-        let hosted = handles.values().filter_map(|handle| match handle {
-            Handle::File(file, attr) => Some((file.account?, attr.ino)),
-            Handle::Dir(_) => None,
-        });
-        hosted
+        lock(&self.handles)
+            .values()
+            .filter_map(|handle| match handle {
+                Handle::File(file, attr) => Some((file.account?, attr.ino)),
+                Handle::Dir(_) => None,
+            })
             .filter(|(account, _)| match revoked {
                 Revoked::Account(id) => id == *account,
                 Revoked::Any => true,
@@ -394,7 +394,6 @@ fn unavailable() -> io::Error {
 }
 
 #[cfg(test)]
-#[allow(clippy::significant_drop_tightening)] // Guards stay to the end of a test.
 mod tests {
     use super::*;
     use infinidysk_db::Db;
