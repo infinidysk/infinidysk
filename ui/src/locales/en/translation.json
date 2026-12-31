@@ -1876,8 +1876,8 @@
     "attention": {
       "action_needed_one": "{{count, number}} file needs action",
       "action_needed_other": "{{count, number}} files need action",
-      "arr_issues_one": "{{count, number}} download needs you in the Arr before it can import",
-      "arr_issues_other": "{{count, number}} downloads need you in the Arr before they can import",
+      "arr_needs_you_one": "{{count, number}} download needs you in the Arr",
+      "arr_needs_you_other": "{{count, number}} downloads need you in the Arr",
       "debrid_checking_one": "{{name}} did not answer yet, so {{count, number}} file cannot be played",
       "debrid_checking_other": "{{name}} did not answer yet, so {{count, number}} files cannot be played",
       "debrid_no_access": "The plan of {{name}} gives no access",
@@ -2901,8 +2901,8 @@
       "downloads": "Downloads",
       "in_arr_one": "{{count, number}} in {{arr}}",
       "in_arr_other": "{{count, number}} in {{arr}}",
-      "title_one": "{{count, number}} download needs you in the Arr before it can import",
-      "title_other": "{{count, number}} downloads need you in the Arr before they can import"
+      "needs_you_one": "{{count, number}} download needs you in the Arr",
+      "needs_you_other": "{{count, number}} downloads need you in the Arr"
     },
     "jobs_size_one": "{{count, number}} job · {{size}}",
     "jobs_size_other": "{{count, number}} jobs · {{size}}",

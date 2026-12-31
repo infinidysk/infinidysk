@@ -1604,10 +1604,15 @@ async fn files_that_only_the_service_told_keep_the_folders_that_tell_them_apart(
     // That stays known without the account.
     let (status, _) = server.patch(json!({"debrid": {"accounts": []}})).await;
     assert_eq!(status, 200);
-    assert_eq!(
-        paths(&server.get(&format!("torrents/{added}")).await),
-        with_folders
-    );
+    let job = server.get(&format!("torrents/{added}")).await;
+    assert_eq!(paths(&job), with_folders);
+    let list = server.get("torrents?list=finished").await;
+    for job in [&job, &list["torrents"][0]] {
+        assert_eq!(
+            (&job["service"], &job["account_name"]),
+            (&json!("real_debrid"), &Value::Null)
+        );
+    }
 
     // A body past the limit is no mistake in its fields. The length alone gives it away.
     let too_large = server

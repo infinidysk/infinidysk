@@ -121,7 +121,8 @@ pub enum AccountBinding {
 pub struct AccountFiles {
     pub account: Uuid,
     pub files: i64,
-    /// The files [`Db::hosted_attention`] lists.
+    /// The files a person can do something about: missing, returned, or a read of them
+    /// failed. [`Db::hosted_attention`] also lists those that only wait for another lookup.
     pub troubled: i64,
 }
 
@@ -142,7 +143,10 @@ macro_rules! select_accounts {
 pub(super) const ACCOUNT_FILES: &str = concat!(
     "WITH troubled AS MATERIALIZED (SELECT account_id FROM torrent_files WHERE ",
     super::health::attention!(),
-    ") SELECT f.account_id AS account, f.files, \
+    // 1 is `Missing`, 3 is `ReadFailed`, 5 is `Returned`.
+    " AND ",
+    super::health::state!(),
+    " IN (1, 3, 5)) SELECT f.account_id AS account, f.files, \
          (SELECT COUNT(*) FROM troubled t WHERE t.account_id = f.account_id) AS troubled \
      FROM (SELECT account_id, COUNT(*) AS files FROM torrent_files GROUP BY account_id) f \
      ORDER BY f.account_id"

@@ -133,6 +133,7 @@ pub(super) struct TorrentJobView {
     account: Option<Uuid>,
     /// The account's name in the settings; absent once it left them.
     account_name: Option<String>,
+    /// The service of that account, also after it left the settings.
     service: Option<DebridService>,
     /// Whether the service may download what it does not hold.
     downloads: bool,
@@ -165,8 +166,13 @@ struct Around {
 impl Around {
     async fn read(admin: &Admin, jobs: &[TorrentJob]) -> Result<Self, Fail> {
         let settings = admin.config.read().await.settings().clone();
-        // What an account does now says nothing about a job that ended.
-        let accounts = if jobs.iter().any(|job| job.state.is_active()) {
+        let known = |id| settings.debrid.accounts.iter().any(|a| a.id == id);
+        // What an account does now says nothing about a job that ended. Its row still names
+        // the service of one that left the settings.
+        let accounts = if jobs
+            .iter()
+            .any(|job| job.state.is_active() || !known(job.account))
+        {
             admin.queue.db().debrid_accounts().await?
         } else {
             Vec::new()
@@ -178,6 +184,15 @@ impl Around {
     fn account(&self, job: &TorrentJob) -> Option<&crate::config::DebridAccount> {
         let mut accounts = self.settings.debrid.accounts.iter();
         accounts.find(|account| account.id == job.account)
+    }
+
+    /// The service of `job`, also after its account left the settings.
+    fn service(&self, job: &TorrentJob) -> Option<DebridService> {
+        self.account(job).map(|a| a.service).or_else(|| {
+            let row = self.accounts.iter().find(|row| row.id == job.account)?;
+            let service: infinidysk_debrid::Service = row.service.parse().ok()?;
+            Some(service.into())
+        })
     }
 
     /// What keeps an unfinished job from getting any further, whatever it last said itself,
@@ -246,7 +261,7 @@ impl Around {
             client: client.map(|c| c.name.clone()),
             account: (!job.account.is_nil()).then_some(job.account),
             account_name: account.map(|a| a.name.clone()),
-            service: account.map(|a| a.service),
+            service: self.service(&job),
             downloads: job.downloads,
             total_bytes: job.total_bytes,
             done_bytes: job.done_bytes,
@@ -415,9 +430,7 @@ async fn details(admin: &Admin, id: Uuid) -> Result<TorrentDetails, Fail> {
         .map(|file| (file.path, file.item.0))
         .collect();
     let around = Around::read(admin, std::slice::from_ref(&job)).await?;
-    // The stored row stays when the account leaves the settings.
-    let row = db.debrid_account(job.account).await?;
-    let service = row.and_then(|row| row.service.parse().ok());
+    let service = around.service(&job);
     let (named, files) = layout.map_or_default(|mut layout| {
         // A service lists them in any order, and Real-Debrid leaves out the torrent's name.
         // Of a service nobody knows, a folder that every file shares is taken for it.
@@ -425,8 +438,7 @@ async fn details(admin: &Admin, id: Uuid) -> Result<TorrentDetails, Fail> {
             layout.files.sort_by(|a, b| a.path.cmp(&b.path));
             let mut tops = layout.files.iter().map(|file| file.path.first());
             let first = tops.next();
-            service != Some(infinidysk_debrid::Service::RealDebrid)
-                && tops.all(|top| Some(top) == first)
+            service != Some(DebridService::RealDebrid) && tops.all(|top| Some(top) == first)
         };
         (named, layout.files)
     });
