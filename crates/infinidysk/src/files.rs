@@ -33,6 +33,7 @@ pub enum StorageFilter {
     Directory,
     NzbFile,
     Multipart,
+    TorrentFile,
 }
 
 #[derive(Deserialize, ToSchema, Clone, Copy, Default)]
@@ -101,6 +102,7 @@ pub enum EntryKind {
 pub enum Storage {
     NzbFile,
     Multipart,
+    TorrentFile,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -149,6 +151,7 @@ fn storage(kind: ItemKind) -> Option<Storage> {
         ItemKind::Directory => None,
         ItemKind::NzbFile => Some(Storage::NzbFile),
         ItemKind::Multipart => Some(Storage::Multipart),
+        ItemKind::TorrentFile => Some(Storage::TorrentFile),
     }
 }
 
@@ -262,6 +265,7 @@ pub async fn get_files(
             StorageFilter::Directory => ItemKind::Directory,
             StorageFilter::NzbFile => ItemKind::NzbFile,
             StorageFilter::Multipart => ItemKind::Multipart,
+            StorageFilter::TorrentFile => ItemKind::TorrentFile,
         }),
         search,
         category: q.category.as_deref().filter(|c| !c.is_empty()),

@@ -7,6 +7,7 @@ pub mod media;
 mod meta;
 pub mod name;
 pub mod repair;
+pub mod torrent;
 pub mod trace;
 pub mod wait;
 
@@ -15,6 +16,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+pub use torrent::InfoHash;
 
 pub use meta::{
     FileMeta, FilePart, MultipartFile, NzbFile, Par2Proof, Run, Segment, Segments, Slice,
@@ -177,6 +180,9 @@ pub enum ItemKind {
     NzbFile = 2,
     /// One file stitched from parts of several NZB file entries (archive members, split files).
     Multipart = 3,
+    /// One file of a torrent, served by the debrid account that holds it. Has no metadata
+    /// blob and no NZB.
+    TorrentFile = 4,
 }
 
 impl TryFrom<i16> for ItemKind {
@@ -187,6 +193,7 @@ impl TryFrom<i16> for ItemKind {
             1 => Ok(Self::Directory),
             2 => Ok(Self::NzbFile),
             3 => Ok(Self::Multipart),
+            4 => Ok(Self::TorrentFile),
             other => Err(other),
         }
     }
