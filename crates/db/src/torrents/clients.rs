@@ -1,10 +1,15 @@
 //! What the apps that submit torrents need beside their jobs: refusals that never became a
-//! job, and which jobs of an Arr a download id can mean.
+//! job, which jobs of an Arr a download id can mean, and what an Arr still needs of us.
+
+use std::collections::HashSet;
 
 use infinidysk_core::name::fold;
+use infinidysk_core::{InfoHash, ItemId};
 use uuid::Uuid;
 
-use super::{NewTorrentJob, TorrentState, stored_selection};
+use super::{
+    JobRow, NewTorrentJob, TorrentJob, TorrentState, info_hash, select_jobs, stored_selection,
+};
 use crate::{Change, Db, Error, Pool, on};
 
 /// The longest a submission waits for the service's answer, with room for a slow write. A
@@ -76,5 +81,59 @@ impl Db {
             .bind(REFUSED_WITHIN_MS)
             .fetch_all(pool)
             .await?))
+    }
+
+    /// The torrents Arr `instance` has or had a job for.
+    pub async fn torrent_hashes(&self, instance: Uuid) -> Result<HashSet<InfoHash>, Error> {
+        let hashes: Vec<String> = on!(self, pool => sqlx::query_scalar(
+            "SELECT DISTINCT info_hash FROM torrent_jobs WHERE arr_instance = $1",
+        )
+        .bind(instance)
+        .fetch_all(pool)
+        .await?);
+        hashes.iter().map(|hash| info_hash(hash)).collect()
+    }
+
+    /// The job that Arr `instance` has torrent `hash` queued as: the one its client is still
+    /// offered. `None` when there is none, or two clients of that Arr have it.
+    pub async fn torrent_in_queue(
+        &self,
+        instance: Uuid,
+        hash: InfoHash,
+    ) -> Result<Option<TorrentJob>, Error> {
+        let sql =
+            select_jobs!("WHERE info_hash = $1 AND arr_instance = $2 AND client_visible LIMIT 2");
+        let mut rows: Vec<JobRow> = on!(self, pool => sqlx::query_as(sql)
+            .bind(hash.to_string())
+            .bind(instance)
+            .fetch_all(pool)
+            .await?);
+        let row = rows.pop().filter(|_| rows.is_empty());
+        row.map(TorrentJob::try_from).transpose()
+    }
+
+    /// Whether Arr `instance` has something from a torrent that is not settled: a job its
+    /// client is still offered, a file it owns, or a file held for a replacement.
+    pub async fn has_torrent_work(&self, instance: Uuid) -> Result<bool, Error> {
+        const WORK: &str = "SELECT EXISTS (SELECT 1 FROM replacement_holds WHERE instance_id = $1) \
+             OR EXISTS (SELECT 1 FROM torrent_jobs WHERE arr_instance = $1 \
+                 AND (client_visible OR state < 6)) \
+             OR EXISTS (SELECT 1 FROM torrent_files f JOIN arr_owners o ON o.item_id = f.item_id \
+                 WHERE o.instance_id = $1) \
+             OR EXISTS (SELECT 1 FROM torrent_jobs j JOIN torrent_files f ON f.job_id = j.id \
+                 WHERE j.arr_instance = $1 AND f.handoff_state = 0)";
+        Ok(on!(self, pool => sqlx::query_scalar(WORK).bind(instance).fetch_one(pool).await?))
+    }
+
+    /// The hosted files that Arr `instance` owns.
+    pub async fn hosted_owned(&self, instance: Uuid) -> Result<HashSet<ItemId>, Error> {
+        let items: Vec<Uuid> = on!(self, pool => sqlx::query_scalar(
+            "SELECT o.item_id FROM arr_owners o JOIN torrent_files f ON f.item_id = o.item_id \
+             WHERE o.instance_id = $1",
+        )
+        .bind(instance)
+        .fetch_all(pool)
+        .await?);
+        Ok(items.into_iter().map(ItemId).collect())
     }
 }

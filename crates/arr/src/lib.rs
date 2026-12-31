@@ -18,7 +18,8 @@ use uuid::Uuid;
 
 pub use repair::{
     FailedReplacement, Grabbed, Import, Owner, Plan, Replacement, Requested, Underway, all_imports,
-    current_download, imports, owner, owner_of_file, replace, replacement_failed, resume_search,
+    current_download, import_of, imports, media_of, owner, owner_of_file, replace,
+    replacement_failed, resume_search,
 };
 
 /// What the Arr shows in place of a stored secret.
