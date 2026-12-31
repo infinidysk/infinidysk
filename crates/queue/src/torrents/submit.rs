@@ -9,10 +9,9 @@ use infinidysk_db::torrents::{NewTorrentJob, TorrentJob, TorrentOrigin, TorrentS
 use infinidysk_debrid::Suspension;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{TorrentState, Torrents, Working, sentence, stored_layout};
+use super::{Torrents, Working, can_be_refused, sentence, stored_layout};
 use crate::service::blocking;
 
 pub(super) const NO_ACCOUNT: &str =
@@ -150,7 +149,7 @@ impl Torrents {
         };
         let id = JobId::new();
         // The worker must not take the job before this call did.
-        let working = self.busy.take([id]);
+        let working = self.busy.take_new(id);
         let lost_trackers = parsed.source.magnet().lost_trackers;
         let stored = self
             .db
@@ -175,7 +174,6 @@ impl Torrents {
                     .map(|f| f.size)
                     .sum(),
                 source: &parsed.encoded,
-                change: None,
             })
             .await?;
         let job = match stored {
@@ -246,28 +244,23 @@ impl Torrents {
         self: &Arc<Self>,
         job: TorrentJob,
         layout: Option<Manifest>,
-        working: Option<Working>,
+        working: Working,
     ) -> Result<Submitted, SubmitError> {
         let (answer, mut outcome) = oneshot::channel();
         let asked = Arc::new(Asked(Mutex::new(Some(answer))));
         let id = job.id;
         let until = Instant::now() + self.timing.answer;
-        // A new id, so nobody else works on it.
-        let ended = match &working {
-            Some(working) => working.ended.clone(),
-            None => CancellationToken::new(),
-        };
+        let ended = working.ended.clone();
         let torrents = Arc::clone(self);
         let task = Arc::clone(&asked);
         let work = async move {
-            if let Some(working) = &working {
-                working.run(torrents.ask(job, layout, &task, until)).await;
-            }
+            working.run(torrents.ask(job, layout, &task, until)).await;
             drop(working);
             task.accept();
             torrents.wake.notify_one();
         };
-        let work = self.stopping.clone().run_until_cancelled_owned(work);
+        let stopping = self.stopping.clone();
+        let work = async move { super::until(&stopping, Box::pin(work)).await };
         infinidysk_nntp::spawn_named("torrent-submission", self.tasks.track_future(work));
         let given_up = async {
             tokio::select! {
@@ -305,12 +298,7 @@ impl Torrents {
             let Ok(Some(job)) = self.db.torrent_job(id).await else {
                 return;
             };
-            // Until its files are known, any of these can still end in a refusal.
-            let open = matches!(
-                job.state,
-                TorrentState::Submitted | TorrentState::Adding | TorrentState::Resolving
-            );
-            if !open || job.paused || !asked.is_waiting() {
+            if !can_be_refused(&job) || job.paused || self.is_paused() || !asked.is_waiting() {
                 return;
             }
             let watched = self.watched().get(&id).map_or(0, |w| w.next);

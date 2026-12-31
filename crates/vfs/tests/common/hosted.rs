@@ -178,7 +178,6 @@ async fn publish(db: &Db, pack: &Pack, output: &TorrentOutput<'_>) {
             selection: None,
             total_bytes: pack.size(),
             source: b"",
-            change: None,
         })
         .await
         .unwrap();

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
-use infinidysk_core::{BlobId, FileMeta, ItemId, media};
+use infinidysk_core::{BlobId, FileMeta, ItemId, media, name::fold};
 use infinidysk_db::{Db, Handoff};
 use infinidysk_queue::handoff::{Answer, Placed, fingerprint};
 pub use infinidysk_queue::handoff::{MAX_SUBTITLE_BYTES, is_subtitle};
@@ -267,10 +267,11 @@ impl Writer {
         placed.map_err(HandoffError::Failed)?
     }
 
-    /// Whether the STRM at `path` still plays `item`, with a key this server accepts.
-    pub async fn plays(&self, path: &str, item: ItemId) -> Result<(), String> {
+    /// Whether the STRM at `path`, written below `root`, still plays `item`, with a key this
+    /// server accepts.
+    pub async fn plays(&self, root: &str, path: &str, item: ItemId) -> Result<(), String> {
         let c = self.config();
-        let (root, path) = (strm_root(&c), PathBuf::from(path));
+        let (root, path) = (PathBuf::from(root), PathBuf::from(path));
         bounded(
             &self.busy,
             FS_TIMEOUT,
@@ -484,7 +485,7 @@ fn strm_names(paths: &[&[String]]) -> Vec<Option<String>> {
     let key = |path: &[String]| {
         let (name, dirs) = path.split_last()?;
         let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
-        media::is_video(name).then(|| (dirs.join("/").to_lowercase(), stem.to_lowercase()))
+        media::is_video(name).then(|| (fold(&dirs.join("/")), fold(stem)))
     };
     let mut stems: HashMap<(String, String), usize> = HashMap::new();
     for path in paths {
@@ -1226,6 +1227,8 @@ mod tests {
             path("b.mkv"),
             path("B.mp4"),
             path("s1/a.mkv"),
+            path("s1/\u{3c3}.mkv"),
+            path("s1/\u{3c2}.mp4"),
         ];
         let paths: Vec<&[String]> = paths.iter().map(Vec::as_slice).collect();
         assert_eq!(
@@ -1236,6 +1239,8 @@ mod tests {
                 Some("b.mkv.strm".to_owned()),
                 Some("B.mp4.strm".to_owned()),
                 Some("a.strm".to_owned()),
+                Some("\u{3c3}.mkv.strm".to_owned()),
+                Some("\u{3c2}.mp4.strm".to_owned()),
             ]
         );
     }

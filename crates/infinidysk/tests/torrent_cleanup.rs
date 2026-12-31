@@ -314,7 +314,6 @@ impl Install {
             selection: None,
             total_bytes: 10,
             source: b"",
-            change: None,
         };
         let TorrentSubmission::Created(job) = db.submit_torrent(&new).await.unwrap() else {
             panic!("not created")

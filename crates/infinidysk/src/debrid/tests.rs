@@ -372,7 +372,6 @@ async fn waiting_job(db: &Db) -> JobId {
         selection: None,
         total_bytes: 0,
         source: b"placeholder",
-        change: None,
     };
     let TorrentSubmission::Created(job) = db.submit_torrent(&new).await.unwrap() else {
         panic!("the job is new");
