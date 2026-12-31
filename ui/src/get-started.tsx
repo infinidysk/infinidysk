@@ -1,14 +1,14 @@
 import { useQuery } from "@tanstack/react-query";
 import { Check, X } from "lucide-react";
 import { type ReactNode, useState } from "react";
-import { useTranslation } from "react-i18next";
+import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { api, body } from "./api/client";
 import type { MessageKey } from "./i18n";
 import { useLive } from "./live-sample";
-import { IconButton } from "./ui";
+import { IconButton, inlineLink } from "./ui";
 
 const DISMISSED = "infinidysk.dismissed-get-started";
 
@@ -66,6 +66,15 @@ export function GetStarted({ empty }: { empty: boolean }) {
     arr: names(arrs),
     mount: mount.mounted && <span className="font-mono break-all">{mount.dir}</span>,
   };
+  // An Arr that did not answer yet may have the client already.
+  const unchecked = names(arrs.filter((arr) => arr.error != null || arr.checked_at_ms == null));
+  /** Below the reason of an open step: when infinidysk sees that it is done, or why it cannot tell. */
+  const notes: Partial<Record<Step, ReactNode>> = {
+    client:
+      arrs.length === 0
+        ? t("get_started.client.later")
+        : unchecked && <Trans i18nKey="get_started.client.unchecked" values={{ names: unchecked }} components={{ arrs: <Link to={links.arr} className={inlineLink} /> }} />,
+  };
   const list = STEPS.filter((id) => id !== "mount" || mount.enabled);
   const next = list.find((id) => !done[id]);
   return (
@@ -92,23 +101,18 @@ export function GetStarted({ empty }: { empty: boolean }) {
         {list.map((id, i) => (
           <li key={id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3">
             <span
-              aria-hidden
               className={cn(
                 "grid size-5 shrink-0 place-items-center rounded-full border text-xs tabular-nums",
                 done[id] ? "border-success text-success" : id === next ? "border-primary text-primary" : "text-muted-foreground",
               )}
             >
-              {done[id] ? <Check className="size-3" /> : i + 1}
+              {done[id] ? <Check className="size-3" aria-hidden /> : <span aria-hidden>{i + 1}</span>}
+              {done[id] && <span className="sr-only">{t("get_started.step_done")}</span>}
             </span>
             <div className="min-w-0 flex-1 basis-56">
-              <p className="font-medium">
-                {t(titles[id])}
-                {done[id] && <span className="sr-only"> ({t("get_started.step_done")})</span>}
-              </p>
-              <p className="text-muted-foreground text-xs">
-                {done[id] || t(reasons[id])}
-                {id === "client" && arrs.length === 0 && ` ${t("get_started.client.later")}`}
-              </p>
+              <p className="font-medium">{t(titles[id])}</p>
+              <p className="text-muted-foreground text-xs">{done[id] || t(reasons[id])}</p>
+              {!done[id] && notes[id] && <p className="text-muted-foreground text-xs">{notes[id]}</p>}
             </div>
             {!done[id] && (
               // Only the next step has the filled button: one primary action at a time.

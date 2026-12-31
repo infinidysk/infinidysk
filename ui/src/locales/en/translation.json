@@ -680,6 +680,7 @@
       "action": "Show address and key",
       "later": "infinidysk sees it after the next step.",
       "title": "Add infinidysk to your Arrs",
+      "unchecked": "infinidysk has not been able to check <arrs>{{names}}</arrs> yet, so this may already be done.",
       "why": "In Sonarr, Radarr and the others, add a SABnzbd download client with the address and API key from here."
     },
     "dismiss": "Hide these steps",
@@ -699,7 +700,7 @@
       "title": "Add a Usenet provider",
       "why": "Every file streams from your providers. Nothing imports or plays without one."
     },
-    "step_done": "done",
+    "step_done": "Done",
     "title": "Get started"
   },
   "health": {
