@@ -191,7 +191,10 @@ impl Torrents {
             open.insert(id, Arc::clone(&told));
         }
         let job = loop {
-            match self.db.submit_torrent(&parsed.job(id, &new)).await? {
+            let writing = self.db.write_permit().await;
+            let stored = self.db.submit_torrent(&parsed.job(id, &new)).await?;
+            drop(writing);
+            match stored {
                 TorrentSubmission::Created(job) => break job,
                 TorrentSubmission::Existing(job) => {
                     if let Some(same) = self.same(job).await? {
@@ -208,6 +211,7 @@ impl Torrents {
         };
         if let Some(reason) = self.policy(&new, &job, parsed.layout.as_ref()).await {
             tracing::warn!(job = %id, %reason, "torrent refused");
+            let _writing = self.db.write_permit().await;
             self.db
                 .fail_torrent(&job.stamp(), &reason, true, now_ms())
                 .await?;
