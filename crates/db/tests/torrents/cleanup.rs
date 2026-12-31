@@ -138,7 +138,7 @@ async fn hosted_files_survive_everything_that_happens_to_usenet_history() {
         let stale = db.stale_handoffs().await.expect("query");
         assert_eq!(stale.len(), 1, "only the NZB job's");
         assert_eq!(stale[0].job, Some(sab.id));
-        assert_eq!(db.stale_torrent_handoffs().await.expect("query"), []);
+        assert_eq!(db.stale_torrent_handoffs(None).await.expect("query"), []);
         run_cleanups(db, left).await;
 
         // The unread cleanup took the NZB download, as before.

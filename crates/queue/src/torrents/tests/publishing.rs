@@ -510,7 +510,7 @@ async fn a_sweep_removes_only_what_nobody_can_import_any_more() {
             .await;
         sweep().await;
         assert_eq!(rig.on_disk(), ["strm/tv/Pack/Season 1/Subs/Part One.srt"]);
-        assert_eq!(rig.db().stale_torrent_handoffs().await.unwrap(), []);
+        assert_eq!(rig.db().stale_torrent_handoffs(None).await.unwrap(), []);
         assert!(
             rig.tree().await.contains(&"tv/Pack/".into()),
             "the files stay"
