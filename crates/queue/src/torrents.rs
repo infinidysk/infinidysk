@@ -169,6 +169,10 @@ pub struct Live {
     /// Bytes per second and connected seeds of the service's download.
     pub speed: u64,
     pub seeds: u32,
+    /// The look that first found a download with neither new bytes nor a speed, Unix
+    /// milliseconds, and how long it stood still at the last one. Between looks nobody knows.
+    still_since: Option<i64>,
+    pub idle_ms: u64,
     /// Files whose bytes were read so far before publishing, and how many will be.
     pub checked: usize,
     pub to_check: usize,

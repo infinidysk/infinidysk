@@ -7414,6 +7414,12 @@ export interface components {
             finished_at?: number | null;
             /** Format: uuid */
             id: string;
+            /**
+             * Format: int64
+             * @description How long the download at the service stood still when the service was last asked, with
+             *     neither new bytes nor a speed. 0 while the job is paused or waits.
+             */
+            idle_ms: number;
             name: string;
             /** @description Its folder under `/content`, while it exists. */
             path?: string | null;

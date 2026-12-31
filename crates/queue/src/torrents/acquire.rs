@@ -580,12 +580,21 @@ impl Torrents {
                 speed,
                 seeds,
             } => {
-                self.show(job.id, |live| (live.speed, live.seeds) = (speed, seeds));
                 // A service can go back, for example while it moves the finished files. Only
                 // new bytes are progress.
                 let done = done.max(job.done_bytes);
                 let total = if total == 0 { job.total_bytes } else { total };
                 let grew = done > job.done_bytes;
+                let now = now_ms();
+                self.show(job.id, |live| {
+                    (live.speed, live.seeds) = (speed, seeds);
+                    // Real-Debrid counts in whole percents, so a slow download can go on without
+                    // new bytes. The time a job was held does not count.
+                    let since = live.still_since.unwrap_or(now);
+                    let since = since.max(job.progress_at.unwrap_or(0)).min(now);
+                    live.still_since = (!grew && speed == 0).then_some(since);
+                    live.idle_ms = live.still_since.map_or(0, |at| (now - at).cast_unsigned());
+                });
                 if (done, total) != (job.done_bytes, job.total_bytes) {
                     let _writing = self.db.write_permit().await;
                     let stamp = job.stamp();
@@ -605,7 +614,7 @@ impl Torrents {
                 return Err(self.standing(job, STILL));
             }
         };
-        self.show(job.id, |live| (live.speed, live.seeds) = (0, 0));
+        self.show(job.id, |live| *live = super::Live::default());
         self.advance(job, &step, None).await
     }
 
