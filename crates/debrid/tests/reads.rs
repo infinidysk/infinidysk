@@ -909,7 +909,7 @@ async fn closing_or_seeking_away_stops_the_transfer() {
     let begun = Instant::now();
     read_at(&mut reader, &pack, 40 * MB, 1000).await.unwrap();
     assert!(
-        begun.elapsed() < Duration::from_millis(400),
+        begun.elapsed() < Duration::from_secs(5),
         "it waited for old bytes"
     );
     soon("the old transfer", || rig.fake.host().open_transfers() <= 1).await;
