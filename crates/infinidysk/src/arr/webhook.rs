@@ -612,6 +612,8 @@ impl Discovery {
                 // Radarr names what it replaced by the path alone. That can be a newer file
                 // which moved on before we got to this event.
                 Pointer::Leads(_) if file.id.is_some() || owner.file_id.is_none() => true,
+                // It can have moved and got a new id since.
+                Pointer::Unreadable => false,
                 _ if file.id.is_none() => self.is_unlisted(arr, &owner).await?,
                 _ => false,
             };

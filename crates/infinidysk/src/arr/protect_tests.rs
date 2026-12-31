@@ -1663,8 +1663,8 @@ async fn a_stored_import_keeps_its_own_file() {
 /// names the path that the second took, and the newest can have moved on from there.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_stored_upgrades_to_one_path_keep_the_newest() {
-    let cases = [(false, false), (true, false), (true, true)];
-    for (torrents, (renames, seen)) in [false, true]
+    let cases = ["there", "moved", "moved, path taken", "moved, new id"];
+    for (torrents, now) in [false, true]
         .into_iter()
         .flat_map(|torrents| cases.map(|case| (torrents, case)))
     {
@@ -1681,14 +1681,18 @@ async fn two_stored_upgrades_to_one_path_keep_the_newest() {
             upgrade_in_place(arr, &new, 2, 3);
             assert!(rig.reconcile(arr).await);
             assert_eq!(rig.owners(arr, &new).await, [Some(3)]);
-            if renames {
+            if now != "there" {
                 arr.lib().files.get_mut(&3).unwrap().path = "/tv/moved.mkv".to_owned();
             }
-            if seen {
-                // Another item of ours is at the path by now.
+            if now.contains(',') {
                 let library = rig.map_library().await;
-                Rig::link(&library, "1.mkv", &rig.usenet("next", 1).await, 1);
                 Rig::link(&library, "moved.mkv", &new, 1);
+                if now.ends_with("taken") {
+                    Rig::link(&library, "1.mkv", &rig.usenet("next", 1).await, 1);
+                } else {
+                    let held = arr.lib().files.remove(&3).unwrap();
+                    arr.lib().files.insert(4, held);
+                }
             }
             for (job, id) in [(&mid, 2), (&new, 3)] {
                 let event = json!({
@@ -1699,7 +1703,13 @@ async fn two_stored_upgrades_to_one_path_keep_the_newest() {
                 });
                 rig.deliver(arr, &event).await;
             }
-            assert!(rig.exists(&new, 1).await, "{torrents} {renames} {seen}");
+            assert!(rig.exists(&new, 1).await, "{torrents} {now}");
+            if now.ends_with("new id") {
+                assert!(rig.reconcile(arr).await);
+                assert_eq!(rig.owners(arr, &new).await, [Some(4)], "{torrents}");
+                rig.close().await;
+                continue;
+            }
             assert_eq!(rig.owners(arr, &new).await, [Some(3)]);
             assert!(!rig.exists(&old, 1).await && !rig.exists(&mid, 1).await);
             assert_eq!(rig.holds().await, []);
