@@ -36,6 +36,7 @@ import {
 } from "../settings";
 import { LibraryPanel, PreviewDialog, type PreviewKind, previewKind, type PreviewRequest } from "../library";
 import { BackupsPanel } from "../backups";
+import { useLive } from "../live-sample";
 import { MaintenancePanel } from "../maintenance";
 import { DatabasePanel } from "../database";
 import { categories, categoryDescriptions, categoryTitles, experimentId, groupLabels, type Slug } from "../settings-index";
@@ -79,6 +80,7 @@ import {
   NumberInput,
   OptionCards,
   PageHeader,
+  ReadFailure,
   SettingGroup,
   SettingsSection,
   SettingsPanel,
@@ -661,7 +663,7 @@ function RestartBanner({ required }: { required: boolean }) {
   }, [required]);
   const restart = useRestart();
   // Kept fresh by the `live` server-sent event.
-  const live = useQuery({ queryKey: ["live"], queryFn: () => body(api.GET("/api/v1/live")), staleTime: Infinity }).data;
+  const live = useLive().data;
   const outdated = useOutdated();
   // Without a current answer nobody knows what a restart would interrupt.
   const known = live !== undefined && !outdated;
@@ -787,11 +789,12 @@ export function Settings() {
   const settings = useSettings();
   const save = usePatchSettings();
   const auth = useAuth();
-  const status = useQuery({
+  const statusRead = useQuery({
     queryKey: ["status"],
     queryFn: () => body(api.GET("/api/v1/status")),
     enabled: slug === "mount" || slug === "access",
-  }).data;
+  });
+  const status = statusRead.data;
   const [draft, setDraft] = useState<Doc | null>(null);
   const bucketCheck = useBucketCheck();
   const bucketTest = useRef<HTMLButtonElement>(null);
@@ -1807,6 +1810,7 @@ export function Settings() {
             {category.slug === "mount" && (
               <Section category={category}>
                 <SettingsPanel>
+                  <ReadFailure query={statusRead} />
                   {status && (
                     <div className="space-y-0.5">
                       <Status tone={!status.mount.enabled ? "muted" : status.mount.mounted ? "success" : "warning"}>

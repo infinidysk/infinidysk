@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import { api, body, HttpError, type Schemas } from "./api/client";
 import { ago, bytes, stamp } from "./format";
 import type { MessageKey } from "./i18n";
+import { useLive } from "./live-sample";
 import { waitForRestart } from "./settings";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -115,8 +116,7 @@ async function installTaken(before: number, version: string): Promise<boolean> {
 export function UpdateNotice() {
   const { t } = useTranslation();
   const client = useQueryClient();
-  const update = useUpdate();
-  const view = update.data;
+  const view = useUpdate().data;
   const [seen, setSeen] = useState(() => Number(localStorage.getItem(SEEN)) || 0);
   // The download the dialog asks about. Kept after the restart clears `job`, so an error still names it.
   const [target, setTarget] = useState<Job | null>(null);
@@ -261,7 +261,6 @@ export function UpdateNotice() {
         <CircleArrowUp />
         <AlertTitle>{t("update.offer.title", { version })}</AlertTitle>
         <AlertDescription>
-          <NotRefreshed query={update} className="text-foreground" />
           {!can && !job ? (
             <>
               <p lang="en">{view.advice}</p>
@@ -368,7 +367,7 @@ function InstallDialog({
   const { t } = useTranslation();
   const version = release(job.version);
   // Kept fresh by the `live` server-sent event.
-  const live = useQuery({ queryKey: ["live"], queryFn: () => body(api.GET("/api/v1/live")), staleTime: Infinity }).data;
+  const live = useLive().data;
   const current = useQuery({ queryKey: ["status"], queryFn: () => body(api.GET("/api/v1/status")) }).data?.version;
   const update = useUpdate();
   const view = update.data;

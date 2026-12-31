@@ -4,7 +4,7 @@ import { ArrowDown, ArrowUp, Settings } from "lucide-react";
 import { memo, useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
-import { api, body, type Schemas } from "../api/client";
+import type { Schemas } from "../api/client";
 import { useOutdated } from "../connection";
 import { ago, bucketTime, bytes, date, fixed, longDuration, millis, num, pct, rate, share, stamp } from "../format";
 import type { MessageKey } from "../i18n";
@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { type Live, useLive } from "../live-sample";
 import { Failure, InfoTip, Loading, NotRefreshed, PageHeader, ReadFailure, ReleaseName, Status, useReadFailed } from "../ui";
 import { useSettings } from "../settings";
 import { BucketState, BucketUnreadable, par2Jobs, useBucketStatus } from "../par2";
@@ -19,7 +20,6 @@ import { type BucketStatus, JOBS_UPLOADS_POLL_MS, access, bucketKey, uploading }
 import {
   Card,
   type History,
-  type Live,
   Spark,
   Tiles,
   type Window,
@@ -91,11 +91,7 @@ export function Stats() {
   const { t } = useTranslation();
   const [span, setSpan] = useState<Window>("24h");
   // Kept fresh by the `live` server-sent event; only the provider table reads it.
-  const live = useQuery({
-    queryKey: ["live"],
-    queryFn: () => body(api.GET("/api/v1/live")),
-    staleTime: Infinity,
-  });
+  const live = useLive();
   const history = useHistory(span);
   const error = live.data?.writer_error ?? history.data?.writer_error;
   const h = history.data;

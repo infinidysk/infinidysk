@@ -6,6 +6,7 @@ import { Link, useSearchParams } from "react-router";
 import { api, body, HttpError, type Schemas } from "../api/client";
 import { ago, buildChannel, bytes, clock, fixed, stamp } from "../format";
 import type { MessageKey } from "../i18n";
+import { useLive } from "../live-sample";
 import { jobTitles } from "../maintenance";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
@@ -16,7 +17,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Empty, Failure, Field, InfoTip, Loading, NotRefreshed, PageHeader, Panel, ReadFailure, Status, Toggle } from "../ui";
-import { UpdateMethod, UpdateNotice } from "../update";
+import { UpdateMethod, UpdateNotice, useUpdate } from "../update";
 import { ReleaseNotesDialog, WhatsNewReopenDialog } from "../whats-new";
 import { ImportReportDialog } from "./overview";
 import { PinList } from "../pins";
@@ -48,12 +49,8 @@ export function System() {
     queryFn: () => body(api.GET("/api/v1/status")),
     refetchInterval: 10_000,
   });
-  // Kept fresh by the `live` server-sent event.
-  const live = useQuery({
-    queryKey: ["live"],
-    queryFn: () => body(api.GET("/api/v1/live")),
-    staleTime: Infinity,
-  });
+  const update = useUpdate();
+  const live = useLive();
 
   return (
     <>
@@ -69,7 +66,8 @@ export function System() {
         <SupportPack />
       </PageHeader>
       <UpdateNotice />
-      <NotRefreshed query={status} className="mb-3" />
+      <NotRefreshed query={[status, update]} className="mb-3" />
+      {!update.data && <ReadFailure query={update} className="mb-3" />}
       {/* A lone last card spans the row instead of leaving a hole. */}
       <div className="mb-6 grid gap-4 lg:grid-cols-2 lg:[&>:last-child:nth-child(odd)]:col-span-2">
         {status.isPending ? (

@@ -10,6 +10,7 @@ import { ago, bucketTime, bytes, clock, duration, fixed, lastTime, longDuration,
 import { useConnection, useOutdated } from "../connection";
 import type { MessageKey } from "../i18n";
 import { parseImportReport } from "../import-report";
+import { type Live, useLive } from "../live-sample";
 import { copyText } from "../settings";
 import { cn } from "@/lib/utils";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -22,7 +23,6 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Empty, Failure, InfoTip, inlineLink, NotRefreshed, PageHeader, Panel, ReleaseName, Status, type Tone, TryAgain } from "../ui";
 
 export type Window = Schemas["Window"];
-export type Live = Schemas["LiveView"];
 export type History = Schemas["Overview"];
 
 const windows: Window[] = ["1h", "24h", "7d", "30d", "all"];
@@ -153,11 +153,7 @@ export function Overview() {
     () => localStorage.getItem("infinidysk.dismissed-github-star-notice") === "true",
   );
   // Kept fresh by the `live` server-sent event; the request only fills the first paint.
-  const live = useQuery({
-    queryKey: ["live"],
-    queryFn: () => body(api.GET("/api/v1/live")),
-    staleTime: Infinity,
-  });
+  const live = useLive();
   const history = useHistory(span);
 
   return (

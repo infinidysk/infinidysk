@@ -188,14 +188,16 @@ test("the history still follows its filter when the queue above it cannot be rea
   await expect(page.locator("#main")).toBeFocused();
 });
 
-// Every section that loads again by itself, and what it reads.
-const POLLED: Record<string, string[]> = {
-  "/queue": ["queue", "history", "arr/status"],
+// What each page reads for its sections. Left out: the counts in the navigation, one-time notices after an upgrade, and
+// reads that a dialog makes before it lets the user act.
+const READS: Record<string, string[]> = {
+  "/queue": ["queue", "queue/paused", "history", "arr/status"],
   "/explorer": ["files"],
-  "/health": ["health/action-needed", "health/schedule", "health", "health/par2"],
+  "/health": ["settings", "health/summary", "arr/reconcile", "health/action-needed", "health/par2", "health/rejected", "health/schedule", "health"],
   "/stats": ["overview", "health/par2/bucket"],
-  "/system": ["status", "tracing", "traces", "logs"],
-  "/settings/providers": ["providers/status", "provider-usage", "settings"],
+  "/system": ["status", "update", "tracing", "traces", "logs"],
+  "/settings/providers": ["settings", "providers/status", "provider-usage"],
+  "/settings/mount": ["status"],
   "/settings/arr": ["arr/status"],
   "/settings/library": ["library"],
   "/settings/notifications": ["notifications"],
@@ -205,20 +207,35 @@ const POLLED: Record<string, string[]> = {
   "/settings/maintenance": ["maintenance"],
 };
 
-test("every section that loads again by itself says when that failed", async ({ signedIn: page, isMobile }) => {
-  test.skip(isMobile, "the desktop project checks the same sections");
-  test.setTimeout(120_000);
-  for (const [path, reads] of Object.entries(POLLED)) {
-    await page.goto(path);
-    await settled(page);
-    for (const read of reads) {
-      const restore = await failRefresh(page, `/api/v1/${read}`);
-      await expect(page.getByText(FAULT).first(), `${path} without ${read}`).toBeVisible();
-      await restore();
-      await readAgain(page, `/api/v1/${read}`, 200);
-      await expect(page.getByText(FAULT), `${path} with ${read} again`).toHaveCount(0);
+test.describe("every section says so when its read fails", () => {
+  test.skip(({ isMobile }) => isMobile, "the desktop project checks the same sections");
+  // One page load or two for each read.
+  test.beforeEach(() => test.setTimeout(180_000));
+
+  test("again", async ({ signedIn: page }) => {
+    for (const [path, reads] of Object.entries(READS)) {
+      await page.goto(path);
+      await settled(page);
+      for (const read of reads) {
+        const restore = await failRefresh(page, `/api/v1/${read}`);
+        await expect(page.getByText(FAULT).first(), `${path} without ${read}`).toBeVisible();
+        await restore();
+        await readAgain(page, `/api/v1/${read}`, 200);
+        await expect(page.getByText(FAULT), `${path} with ${read} again`).toHaveCount(0);
+      }
     }
-  }
+  });
+
+  test("the first time", async ({ signedIn: page }) => {
+    for (const [path, reads] of Object.entries(READS)) {
+      for (const read of reads) {
+        await page.route((url) => url.pathname === `/api/v1/${read}`, (route) => route.fulfill({ status: 500, json: { error: FAULT } }));
+        await page.goto(path);
+        await expect(page.getByText(FAULT).first(), `${path} without ${read}`).toBeVisible();
+        await page.unrouteAll();
+      }
+    }
+  });
 });
 
 test("signing out leaves nothing on screen when the server goes away, and says when it failed", async ({ signedIn: page }) => {
@@ -266,13 +283,9 @@ test("during an outage no rate shows, and a sheet that covers the page notice sa
 
   await page.goto(MAIN.overview.path);
   await settled(page);
-  const requests = page
-    .locator("dl > div")
-    .filter({ has: page.getByRole("term").filter({ hasText: msg("overview.now.requests") }) })
-    .getByRole("definition");
-  await expect(requests.first()).toHaveText("0.0");
+  await expect(requestRate(page)).toHaveText("0.0");
   await outage();
-  await expect(requests).toHaveText(["–"]);
+  await expect(requestRate(page)).toHaveText("–");
 
   proxy.away = false;
   await page.goto(`${MAIN.explorer.path}?item=${ID}`);
@@ -281,4 +294,106 @@ test("during an outage no rate shows, and a sheet that covers the page notice sa
   await expect(notice(page)).toHaveCount(0);
   await outage();
   await expect(sheet.getByText(msg("connection.lost.title"))).toBeVisible();
+});
+
+test("nothing that fails offline runs later", async ({ signedIn: page }) => {
+  await page.goto(MAIN.overview.path);
+  await settled(page);
+  const sent: string[] = [];
+  page.on("response", (response) => {
+    if (response.request().method() !== "GET") sent.push(new URL(response.url()).pathname);
+  });
+  await page.context().setOffline(true);
+  await openAccountMenu(page);
+  await page.getByRole("menuitem", { name: msg("layout.account.sign_out") }).click();
+  await expect(page.getByText(msg("layout.account.sign_out_failed"))).toBeVisible();
+  const back = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/auth");
+  await page.context().setOffline(false);
+  await back;
+  await settled(page);
+  expect(sent).toEqual([]);
+});
+
+test("the queue button shows the state the server took, and says when it cannot read it", async ({ signedIn: page }) => {
+  await page.goto(MAIN.queue.path);
+  await settled(page);
+  await page.route((url) => url.pathname === "/api/v1/queue/paused", (route) =>
+    route.request().method() === "GET" ? route.fulfill({ status: 500, json: { error: FAULT } }) : route.fallback(),
+  );
+  await page.getByRole("button", { name: msg("queue.pause_queue") }).click();
+  await expect(page.getByRole("button", { name: msg("queue.resume_queue") })).toBeVisible();
+  await expect(page.getByText(FAULT)).toBeVisible();
+});
+
+/** The Overview's requests per second, which is the rate of a sample. */
+const requestRate = (page: Page) =>
+  page
+    .locator("dl > div")
+    .filter({ has: page.getByRole("term").filter({ hasText: msg("overview.now.requests") }) })
+    .getByRole("definition")
+    .first();
+
+for (const late of ["a sample of the stream", "the first read"] as const) {
+  test(`${late} that arrives late does not replace a newer answer`, async ({ signedIn: page }) => {
+    const live = (await api(page).get("/api/v1/live")).json<Schemas["LiveView"]>();
+    const older = { ...live, requests_minute: 60 };
+    const newer = { ...live, at: live.at + 10_000, requests_minute: 120 };
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let requests = 0;
+    await page.clock.install();
+    await page.route("**/api/v1/events", async (route) => {
+      await released;
+      const event = late === "the first read" ? ": held back" : `event: live\ndata: ${JSON.stringify(older)}`;
+      return route.fulfill({ status: 200, contentType: "text/event-stream", body: `retry: 60000\n\n${event}\n\n` });
+    });
+    await page.route("**/api/v1/live", async (route) => {
+      const first = ++requests === 1;
+      if (first && late === "the first read") await released;
+      return route.fulfill({ json: first ? older : newer });
+    });
+    await page.goto(MAIN.overview.path);
+    await expect(async () => {
+      await page.clock.runFor(SILENCE_MS);
+      await expect(requestRate(page)).toHaveText("2.0", { timeout: 500 });
+    }).toPass();
+    const arrived = page.waitForResponse((response) => response.url().endsWith(late === "the first read" ? "/live" : "/events"));
+    release();
+    await arrived;
+    await page.clock.runFor(1_000);
+    await expect(requestRate(page)).toHaveText("2.0");
+  });
+}
+
+test("a read that fails after the outage it began in gets one more try", async ({ signedIn: page }) => {
+  const gate = () => {
+    let open!: () => void;
+    return { opened: new Promise<void>((resolve) => { open = resolve; }), open: () => open() };
+  };
+  const stream = gate();
+  const failure = gate();
+  let requests = 0;
+  await page.clock.install();
+  // The server's own stream, which opens once and stays open. One that breaks makes the page load what failed anyway.
+  await page.route("**/api/v1/events", async (route) => {
+    await stream.opened;
+    return route.fallback();
+  });
+  await page.route("**/api/v1/live", (route) => route.fulfill({ status: 502, json: { error: "away" } }));
+  await page.route("**/api/v1/settings", async (route) => {
+    if (++requests > 1) return route.fallback();
+    await failure.opened;
+    return route.fulfill({ status: 502, json: { error: FAULT } });
+  });
+  await page.goto("/settings/network");
+  await expect.poll(() => requests).toBe(1);
+  await expect(async () => {
+    await page.clock.runFor(SILENCE_MS);
+    await expect(notice(page)).toBeVisible({ timeout: 500 });
+  }).toPass();
+  await page.unroute("**/api/v1/live");
+  stream.open();
+  await expect(notice(page)).toHaveCount(0);
+  failure.open();
+  await expect(page.getByRole("textbox", { name: msg("settings.network.public_url") })).toBeVisible();
 });

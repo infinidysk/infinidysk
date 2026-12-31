@@ -1,4 +1,4 @@
-import { keepPreviousData, useMutation, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCheck, ChevronRight, Download, Info, Loader2, Pause, Play, RotateCcw, Search, Trash2, TriangleAlert, Upload } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
 import { useOutdated } from "../connection";
 import { ago, bytes, duration, pct, stamp } from "../format";
+import { useLive } from "../live-sample";
 import { useSettings } from "../settings";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -17,7 +18,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { Empty, Failure, IconButton, InfoTip, Loading, NotRefreshed, PAGE, PageHeader, Pager, Panel, ReleaseName, RowActions, Status } from "../ui";
+import { Empty, Failure, IconButton, InfoTip, Loading, NotRefreshed, PAGE, PageHeader, Pager, Panel, ReadFailure, ReleaseName, RowActions, Status } from "../ui";
 
 const RING = 2 * Math.PI * 6;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -63,11 +64,7 @@ function Importing({ id }: { id: string }) {
   const { t } = useTranslation();
   const outdated = useOutdated();
   // Kept fresh by the `live` server-sent event every 2 s.
-  const live = useQuery({
-    queryKey: ["live"],
-    queryFn: () => body(api.GET("/api/v1/live")),
-    staleTime: Infinity,
-  });
+  const live = useLive();
   const progress = live.data?.imports.find((i) => i.id === id);
   if (!progress) {
     return (
@@ -375,13 +372,10 @@ function AddNzbs() {
 }
 
 /** Finished downloads an Arr will not import for a reason only the user can settle, counted per Arr, and Arr queues too long to read in full. */
-function ArrIssues({ status }: { status: UseQueryResult<Schemas["ArrStatus"]> }) {
+function ArrIssues({ instances: all }: { instances: Schemas["ArrInstanceStatus"][] }) {
   const { t } = useTranslation();
   // Overview links here with this hash: open the list, since the Arr's messages are the point of the visit.
   const { hash } = useLocation();
-  // Without an answer nobody knows whether an Arr waits for the user.
-  if (!status.data) return status.error && <Failure error={status.error} className="mb-6" />;
-  const all = status.data.instances;
   const instances = all
     .map((i) => ({ name: i.name, downloads: i.queue_issues.flatMap((issue) => (issue.kind === "download" ? [issue] : [])) }))
     .filter((i) => i.downloads.length > 0);
@@ -476,6 +470,8 @@ export function Queue() {
   const paused = useQuery({ queryKey: ["queue", "paused"], queryFn: () => body(api.GET("/api/v1/queue/paused")) });
   const setPaused = useMutation({
     mutationFn: (value: boolean) => body(api.PUT("/api/v1/queue/paused", { body: { paused: value } })),
+    // The button turns with the answer, not only with the read that follows it.
+    onSuccess: (state) => client.setQueryData(["queue", "paused"], state),
     onSettled: () => client.invalidateQueries({ queryKey: ["queue"] }),
   });
   const pauseJob = useMutation({
@@ -604,8 +600,10 @@ export function Queue() {
         </Alert>
       )}
       {removeError && <Failure error={removeError} className="mb-6" />}
-      <ArrIssues status={arrs} />
-      <NotRefreshed query={[queue, history, arrs]} className="mb-3" />
+      {/* The table shows the error of its own reads. Without the others nobody knows whether something is held up. */}
+      <ReadFailure query={[arrs, paused].filter((read) => !read.data)} className="mb-6" />
+      <ArrIssues instances={arrs.data?.instances ?? []} />
+      <NotRefreshed query={[queue, history, arrs, paused]} className="mb-3" />
       {error && (!queue.data || !history.data) ? (
         <Failure error={error} />
       ) : !queue.data || !history.data || (blank && !anyHistory.data && !anyHistory.isError) ? (

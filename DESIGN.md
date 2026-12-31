@@ -873,7 +873,7 @@ Modals interrupt, so use them sparingly: to confirm, to collect input an action 
 
 A number on screen is a promise. It is current, or the page says how old it is.
 
-The server sends a `live` sample every 2 s. `ui/src/connection.ts` is the one place that judges their age. Never show a rate, a live dot, a countdown or a time left without asking it: while `useOutdated` is true they give way to "–", a neutral dot, or nothing. This is about what the server measured. A time that the page counts from a fixed moment ("opened 8 minutes ago", "removable in 3 days") stays true without it. An answer to a request never replaces a newer sample.
+The server sends a `live` sample every 2 s. `ui/src/connection.ts` is the one place that judges their age. Never show a rate, a live dot, a countdown or a time left without asking it: while `useOutdated` is true they give way to "–", a neutral dot, or nothing. This is about what the server measured. A time that the page counts from a fixed moment ("opened 8 minutes ago", "removable in 3 days") stays true without it. Every reader takes the sample from `useLive`, where an older one never replaces a newer one, whichever way it came.
 
 | State | When | What shows |
 |---|---|---|
@@ -882,12 +882,13 @@ The server sends a `live` sample every 2 s. `ui/src/connection.ts` is the one pl
 | `lost` | After 10 s the server does not answer a request either | The page notice as well (`ConnectionNotice`): what is wrong, how old the values are, what to check, and "Try now" |
 | `polling` | The server answers, but its samples do not get through | The values, renewed every 10 s, and "Refreshes every 10 s" with an `InfoTip` in the status block. No notice, because nothing on screen is wrong |
 
-- All of it goes away by itself, and what failed meanwhile loads again, whichever way the server comes back (`whenBack`). A tab that wakes up is `stale` until the next sample or answer, also when it was `polling`, and shows no notice.
+- All of it goes away by itself, and what failed meanwhile loads again, whichever way the server comes back (`whenBack`, `reloadFailed`). A tab that wakes up is `stale` until the next sample or answer, also when it was `polling`, and shows no notice.
 - An app that has loaded is never replaced, so what the user typed stays. The one exception is signing out, which resets the sign-in state instead of refreshing it. Only a page that waits for its first answer shows the whole-screen `Unreachable`, and it opens by itself.
 - A restart that this tab started is no outage: `waitForRestart` keeps the notice and `NotRefreshed` away, and the dialog shows the progress.
 - **A failed refresh keeps the data.** `NotRefreshed` above it says since when it is old, why, and offers "Try again". `Failure` takes the place of data only when there is none. Choose by `query.data`, never by `isError` or `isSuccess`, also where one query waits for another (`enabled`). `ReadFailure` makes the choice. Reads that fill the same place go into it together: one notice with the oldest time, every reason, and one retry for all of them.
 - **Say so before the data decides anything.** An empty state or a hidden section may be an old answer, so the notice comes before that branch, and a section that hides while it has nothing to show asks `useReadFailed` first. On Overview a check that failed keeps its row in the attention list, with the time of its last answer.
 - **A sheet or a dialog covers the page notice.** The first read of one that shows what the server said passes `modal`, and then also speaks while the server is away. The other reads in it stay quiet, so it is said once.
+- **A change happens now or fails now.** Requests do not wait for the browser to say that it is online (`networkMode: "always"`): the server may run on the same device, and a change that waited would run later, when nobody expects it. What the server answers to a change is the new state, so it goes on screen before the read that follows.
 - **Unknown is not zero.** A read that failed never looks like 0, an empty list or "all is well". A dialog that asks for a restart says that it does not know what is streaming, not that nothing is.
 
 ### Charts and metrics

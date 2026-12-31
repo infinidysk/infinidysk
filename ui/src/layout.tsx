@@ -48,8 +48,9 @@ import { ConnectionNotice, Reconnecting, SlowRefresh } from "./connection-notice
 import { buildChannel, num, rate } from "./format";
 import { browserLanguage, languages, type MessageKey, setLanguage, storedLanguage } from "./i18n";
 import { LibraryBanner } from "./library";
+import { type Live, showAnswer, showStreamed, useLive } from "./live-sample";
 import { WhatsNew } from "./whats-new";
-import { liveRefresh } from "./live";
+import { liveRefresh, reloadFailed } from "./live";
 import { MaintenanceNow } from "./maintenance";
 import { setTheme, type Theme, useTheme } from "./theme";
 import { Loading } from "./ui";
@@ -75,17 +76,13 @@ function useLiveUpdates() {
     // when the first connection attempt failed.
     let dropped = false;
     const refresh = liveRefresh(client);
-    // What failed while the server was away loads now, not at its next poll.
-    const loadFailed = () =>
-      void client.refetchQueries({ type: "active", predicate: ({ state }) => state.status === "error" && state.fetchStatus === "idle" });
     const connect = () => {
       source = new EventSource("/api/v1/events");
       for (const name of ["queue", "history", "health", "resync"]) {
         source.addEventListener(name, () => refresh.change(name));
       }
       source.addEventListener("live", (e) => {
-        client.setQueryData(["live"], JSON.parse((e as MessageEvent<string>).data));
-        connection.heard();
+        if (showStreamed(client, JSON.parse((e as MessageEvent<string>).data) as Live)) connection.heard();
       });
       source.onopen = () => {
         // Reconnecting usually means the server restarted, perhaps on a new version.
@@ -95,7 +92,7 @@ function useLiveUpdates() {
         if (dropped) {
           void client.invalidateQueries({ queryKey: ["whats-new"] });
           void client.invalidateQueries({ queryKey: ["release-notes"] });
-          loadFailed();
+          reloadFailed(client);
         }
         dropped = false;
         refresh.opened();
@@ -114,9 +111,9 @@ function useLiveUpdates() {
       try {
         const sample = await body(api.GET("/api/v1/live", { signal: AbortSignal.timeout(PROBE_REQUEST_MS) }));
         return () => {
-          client.setQueryData(["live"], sample);
+          showAnswer(client, sample);
           refresh.change("reconnect");
-          loadFailed();
+          reloadFailed(client);
         };
       } catch (error) {
         if (error instanceof HttpError && error.status === 401) void client.invalidateQueries({ queryKey: authKey });
@@ -127,7 +124,7 @@ function useLiveUpdates() {
     // The clock starts here, not when the tab opened: nothing was sent before the sign-in.
     connection.heard();
     // The stream can be back before a request is, and it may never have broken.
-    const stop = whenBack(connection, loadFailed);
+    const stop = whenBack(connection, () => reloadFailed(client));
     const ticker = window.setInterval(() => connection.tick(probe), TICK_MS);
     again.current = () => {
       source.close();
@@ -267,11 +264,7 @@ function Version() {
 function Now() {
   const { t } = useTranslation();
   // Kept fresh by the `live` server-sent event.
-  const query = useQuery({
-    queryKey: ["live"],
-    queryFn: () => body(api.GET("/api/v1/live")),
-    staleTime: Infinity,
-  });
+  const query = useLive();
   const live = query.data;
   const { state, at } = useConnection();
   if (state === "stale" || state === "lost") return <Reconnecting at={at} />;

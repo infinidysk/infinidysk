@@ -119,17 +119,23 @@ function Summary() {
     queryKey: ["health", "summary"],
     queryFn: () => body(api.GET("/api/v1/health/summary")),
   });
+  // `Disabled`, right above, has nothing to say without them.
+  const settings = useSettings();
   if (!summary.isFetched) return <Loading />;
-  if (!summary.data?.length) return null;
   return (
-    <div className="mb-6 flex flex-wrap gap-x-6 gap-y-2">
-      {summary.data.map(({ state, files }) => (
-        <Status key={state} tone={healthTones[state]}>
-          {t(healthStates[state])} <span className="text-muted-foreground tabular-nums">{num(files)}</span>
-          <InfoTip label={t(stateAbout[state])}>{t(stateHints[state])}</InfoTip>
-        </Status>
-      ))}
-    </div>
+    <>
+      <ReadFailure query={[settings, summary]} className="mb-6" />
+      {!!summary.data?.length && (
+        <div className="mb-6 flex flex-wrap gap-x-6 gap-y-2">
+          {summary.data.map(({ state, files }) => (
+            <Status key={state} tone={healthTones[state]}>
+              {t(healthStates[state])} <span className="text-muted-foreground tabular-nums">{num(files)}</span>
+              <InfoTip label={t(stateAbout[state])}>{t(stateHints[state])}</InfoTip>
+            </Status>
+          ))}
+        </div>
+      )}
+    </>
   );
 }
 
@@ -156,12 +162,22 @@ function Reconcile() {
     },
   });
   const [deleting, setDeleting] = useState<Schemas["HeldReconcile"]>();
+  const failed = useReadFailed(held);
   if (!held.isFetched) return <Loading />;
-  if (!held.data?.length) return null;
+  if (!held.data?.length)
+    return (
+      failed && (
+        <section className="mb-6">
+          <h2 className="mb-3 font-medium">{t("health.reconcile.title")}</h2>
+          <ReadFailure query={held} />
+        </section>
+      )
+    );
   return (
     <section className="mb-6">
       <h2 className="mb-1 font-medium">{t("health.reconcile.title")}</h2>
       <p className="text-muted-foreground mb-3">{t("health.reconcile.description")}</p>
+      <NotRefreshed query={held} className="mb-3" />
       {act.isError && <Failure error={act.error} className="mb-3" />}
       <div className="space-y-3">
         {held.data.map((run) => (
@@ -747,12 +763,22 @@ function Rejected() {
     queryKey: ["health", "rejected"],
     queryFn: () => body(api.GET("/api/v1/health/rejected")),
   });
+  const failed = useReadFailed(rejected);
   if (!rejected.isFetched) return <Loading />;
-  if (!rejected.data?.length) return null;
+  if (!rejected.data?.length)
+    return (
+      failed && (
+        <section className="mb-6">
+          <h2 className="mb-3 font-medium">{t("health.rejected.title")}</h2>
+          <ReadFailure query={rejected} />
+        </section>
+      )
+    );
   return (
     <section className="mb-6">
       <h2 className="mb-1 font-medium">{t("health.rejected.title")}</h2>
       <p className="text-muted-foreground mb-3 text-pretty">{t("health.rejected.summary")}</p>
+      <NotRefreshed query={rejected} className="mb-3" />
       <Panel>
         <Table>
           <TableHeader>
