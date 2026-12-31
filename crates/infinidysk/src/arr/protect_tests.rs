@@ -420,13 +420,17 @@ impl Rig {
 
     /// Makes the Arr's `/tv` a folder here.
     async fn map_library(&self) -> PathBuf {
+        self.map_folder("/tv").await
+    }
+
+    async fn map_folder(&self, arr_path: &str) -> PathBuf {
         let root = self.dir.path().join("library");
         std::fs::create_dir_all(&root).unwrap();
         let mut store = self.discovery.config.write().await;
         let mut settings = store.settings().clone();
         settings.imports.library_dirs = vec![LibraryDir {
             path: root.display().to_string(),
-            arr_path: "/tv".into(),
+            arr_path: arr_path.into(),
         }];
         store.save(settings).await.unwrap();
         drop(store);
@@ -1663,7 +1667,14 @@ async fn a_stored_import_keeps_its_own_file() {
 /// names the path that the second took, and the newest can have moved on from there.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_stored_upgrades_to_one_path_keep_the_newest() {
-    let cases = ["there", "moved", "moved, path taken", "moved, new id"];
+    let cases = [
+        "there",
+        "moved",
+        "moved, path taken",
+        "moved, new id",
+        "moved, path taken, new id",
+        "moved, old folder not set, new id",
+    ];
     for (torrents, now) in [false, true]
         .into_iter()
         .flat_map(|torrents| cases.map(|case| (torrents, case)))
@@ -1681,15 +1692,21 @@ async fn two_stored_upgrades_to_one_path_keep_the_newest() {
             upgrade_in_place(arr, &new, 2, 3);
             assert!(rig.reconcile(arr).await);
             assert_eq!(rig.owners(arr, &new).await, [Some(3)]);
+            let folder = if now.contains("not set") {
+                "/new"
+            } else {
+                "/tv"
+            };
             if now != "there" {
-                arr.lib().files.get_mut(&3).unwrap().path = "/tv/moved.mkv".to_owned();
+                arr.lib().files.get_mut(&3).unwrap().path = format!("{folder}/moved.mkv");
             }
             if now.contains(',') {
-                let library = rig.map_library().await;
+                let library = rig.map_folder(folder).await;
                 Rig::link(&library, "moved.mkv", &new, 1);
-                if now.ends_with("taken") {
+                if now.contains("taken") {
                     Rig::link(&library, "1.mkv", &rig.usenet("next", 1).await, 1);
-                } else {
+                }
+                if now.ends_with("new id") {
                     let held = arr.lib().files.remove(&3).unwrap();
                     arr.lib().files.insert(4, held);
                 }
@@ -1704,9 +1721,12 @@ async fn two_stored_upgrades_to_one_path_keep_the_newest() {
                 rig.deliver(arr, &event).await;
             }
             assert!(rig.exists(&new, 1).await, "{torrents} {now}");
-            if now.ends_with("new id") {
+            // With library folders the daily look decides about a path alone. The file between
+            // the two waits for it, and here, where it is one of two, for a person.
+            if now.contains(',') {
                 assert!(rig.reconcile(arr).await);
-                assert_eq!(rig.owners(arr, &new).await, [Some(4)], "{torrents}");
+                let id = if now.ends_with("new id") { 4 } else { 3 };
+                assert_eq!(rig.owners(arr, &new).await, [Some(id)], "{torrents} {now}");
                 rig.close().await;
                 continue;
             }
