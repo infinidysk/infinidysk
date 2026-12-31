@@ -489,6 +489,17 @@ async fn only_what_nobody_needs_goes_and_only_with_the_whole_library_in_view() {
         fs::remove_file(lib.join("Show/back.mkv")).unwrap();
         assert_eq!(run().await["report"]["removed"], 0);
         install.wait().await;
+        // The last run saw a folder that is not set any more, or nobody knows what it saw.
+        for before in ["[\"/gone\"]", "not json"] {
+            let key = "maintenance.torrent_library_dirs";
+            install
+                .db
+                .write_config(&[(key, before)], &[])
+                .await
+                .unwrap();
+            assert_eq!(run().await["report"]["removed"], 0, "{before}");
+            install.wait().await;
+        }
         let report = run().await;
         assert_eq!(report["report"]["removed"], 1, "{report}");
         assert!(!install.exists(gone).await);

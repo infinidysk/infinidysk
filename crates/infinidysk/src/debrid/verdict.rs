@@ -246,17 +246,13 @@ impl Context<'_> {
 impl HostedFileHealth {
     pub(super) fn of(file: &TorrentFile, context: Context<'_>) -> Self {
         let access = &file.access;
-        let (state, summary, action) = match context.down() {
-            Some((why, action)) => (
-                HostedFileState::AccountDown,
-                format!("{why} The file cannot be played until then."),
-                action,
-            ),
-            None => {
-                let state = file.state();
-                let (summary, action) = explain(file, state, context);
-                (state.into(), summary, action)
-            }
+        let (state, summary, action) = if let Some((why, action)) = context.down() {
+            let summary = format!("{why} The file cannot be played until then.");
+            (HostedFileState::AccountDown, summary, action)
+        } else {
+            let state = file.state();
+            let (summary, action) = explain(file, state, context);
+            (state.into(), summary, action)
         };
         Self {
             account: file.account,

@@ -118,10 +118,13 @@ fn plan(file: &TorrentFile) -> (Vec<ByteRange>, bool) {
         return (places(file.size), true);
     }
     let mut pieces = left.iter().flat_map(|range| {
-        let starts = (range.start..range.end).step_by(MAX_READ as usize);
-        starts.map(|start| ByteRange {
-            start,
-            end: range.end.min(start + MAX_READ),
+        let count = (range.end - range.start).div_ceil(MAX_READ);
+        (0..count).map(|n| {
+            let start = range.start + n * MAX_READ;
+            ByteRange {
+                start,
+                end: range.end.min(start + MAX_READ),
+            }
         })
     });
     let planned = pieces.by_ref().take(MAX_READS).collect();
@@ -335,6 +338,7 @@ impl Checks {
             });
             return Ok(reads);
         }
+        drop(reader);
         // A fault that does not say which bytes failed ends when all three places work.
         if file.fault.as_ref().is_some_and(|f| f.found.is_empty()) {
             let _writing = self.db.write_permit().await;

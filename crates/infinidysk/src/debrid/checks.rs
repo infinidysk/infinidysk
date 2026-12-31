@@ -244,11 +244,14 @@ impl Checks {
         self.paces.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Reads or changes where the looks at account `id` are.
+    fn pace<T>(&self, id: Uuid, change: impl FnOnce(&mut Pace) -> T) -> T {
+        change(self.paces().entry(id).or_default())
+    }
+
     /// Why the last look at an account failed and when the next one is.
     pub(super) fn failure(&self, account: Uuid) -> Option<(String, i64)> {
-        let paces = self.paces();
-        let pace = paces.get(&account)?;
-        Some((pace.failed.clone()?, pace.ready_at))
+        self.pace(account, |pace| Some((pace.failed.clone()?, pace.ready_at)))
     }
 
     /// Looks after the accounts for as long as the process runs. Without an account it
@@ -302,7 +305,7 @@ impl Checks {
     async fn look(&self, id: Uuid) -> i64 {
         let now = self.now();
         self.tell_lost(id, now).await;
-        let ready_at = self.paces().entry(id).or_default().ready_at;
+        let ready_at = self.pace(id, |pace| pace.ready_at);
         if ready_at > now {
             return ready_at;
         }
@@ -324,13 +327,11 @@ impl Checks {
         match done {
             Ok(false) => now + millis(TICK),
             Ok(true) => {
-                let worked_again = {
-                    let mut paces = self.paces();
-                    let pace = paces.entry(id).or_default();
+                let worked_again = self.pace(id, |pace| {
                     pace.ready_at = now + gap;
                     pace.failures = 0;
                     pace.failed.take().is_some()
-                };
+                });
                 if worked_again {
                     let (name, service) = self.debrid.called(id).await;
                     info!(account = %name, service,
@@ -358,15 +359,13 @@ impl Checks {
             _ => now,
         };
         let reason = sentence(&error.to_string());
-        let (ready_at, first) = {
-            let mut paces = self.paces();
-            let pace = paces.entry(id).or_default();
+        let (ready_at, first) = self.pace(id, |pace| {
             let wait = (HOSTED_RETRY_MS << pace.failures.min(4)).min(LONGEST_SILENCE);
             pace.failures += 1;
             pace.ready_at = (now + wait).max(asked);
             let first = pace.failed.replace(reason.clone()).is_none();
             (pace.ready_at, first)
-        };
+        });
         if first {
             let (name, service) = self.debrid.called(id).await;
             warn!(account = %name, service, %reason,
@@ -386,25 +385,19 @@ impl Checks {
         let Some(row) = row else {
             return Ok(false);
         };
-        let (list_at, link_at, revived) = {
-            let mut paces = self.paces();
-            let pace = paces.entry(id).or_default();
+        let (list_at, link_at, revived) = self.pace(id, |pace| {
             (pace.list_at, pace.link_at, pace.revived.pop_front())
-        };
+        });
         let list_due = row.listing_started_at.is_some()
             || row.listed_at.is_none_or(|at| at <= now - LIST_EVERY);
         if list_due && list_at <= now {
             if let Some(remote) = revived {
-                self.paces()
-                    .entry(id)
-                    .or_default()
-                    .revived
-                    .push_front(remote);
+                self.pace(id, |pace| pace.revived.push_front(remote));
             }
             let read = self.read_page(account, &row, now).await;
             if read.is_err() {
                 // A list that cannot be read must not keep files from their own lookups.
-                self.paces().entry(id).or_default().list_at = now + 2 * HOSTED_RETRY_MS;
+                self.pace(id, |pace| pace.list_at = now + 2 * HOSTED_RETRY_MS);
             }
             return read.map(|()| true);
         }
@@ -424,7 +417,7 @@ impl Checks {
         }
         if account.service() == Service::RealDebrid && link_at <= now {
             let slot = LINK_EVERY / i64::try_from(files).unwrap_or(i64::MAX).max(1);
-            self.paces().entry(id).or_default().link_at = now + slot;
+            self.pace(id, |pace| pace.link_at = now + slot);
             if let Some(file) = self.db.stalest_torrent_file(id, now - LINK_EVERY).await? {
                 self.look_up(account, &file).await?;
                 return Ok(true);
@@ -479,16 +472,15 @@ impl Checks {
                 .note_torrents_listed(id, started, &members, ended)
                 .await?;
             // A list never ends an absence, but it is a reason to ask again.
-            let lost = named
-                .iter()
-                .filter(|f| f.access.presence == Presence::Missing);
-            let mut paces = self.paces();
-            let revived = &mut paces.entry(id).or_default().revived;
-            for file in lost {
-                if !revived.contains(&file.remote_id) {
-                    revived.push_back(file.remote_id.clone());
+            self.pace(id, |pace| {
+                for file in &named {
+                    if file.access.presence == Presence::Missing
+                        && !pace.revived.contains(&file.remote_id)
+                    {
+                        pace.revived.push_back(file.remote_id.clone());
+                    }
                 }
-            }
+            });
         }
         if let Some(next) = next {
             self.db
@@ -594,10 +586,7 @@ impl Checks {
 
     /// Tells once of `files` files of one item that are lost, of which `first` is one.
     async fn lost(&self, first: &TorrentFile, files: u64, now: i64) {
-        {
-            let mut paces = self.paces();
-            paces.entry(first.account).or_default().untold += files;
-        }
+        self.pace(first.account, |pace| pace.untold += files);
         let (_, service) = self.debrid.called(first.account).await;
         let name = first.path.rsplit('/').next().unwrap_or(&first.path);
         self.notifications.emit_hosted_file(
@@ -612,15 +601,16 @@ impl Checks {
 
     /// One line for everything an account lost since the last one.
     async fn tell_lost(&self, id: Uuid, now: i64) {
-        let files = {
-            let mut paces = self.paces();
-            let pace = paces.entry(id).or_default();
+        let files = self.pace(id, |pace| {
             if pace.untold == 0 || pace.told_at.is_some_and(|at| now < at + TELL_EVERY) {
-                return;
+                return 0;
             }
             pace.told_at = Some(now);
             std::mem::take(&mut pace.untold)
-        };
+        });
+        if files == 0 {
+            return;
+        }
         let (name, service) = self.debrid.called(id).await;
         warn!(account = %name, service, files,
             "a debrid service no longer has files of the library; see Health for what to do");
@@ -738,7 +728,9 @@ impl Debrid {
                 .get(entry.config.id)
                 .map_or(Some(Suspension::Removed), |a| a.suspension()),
         });
-        listed.collect()
+        let listed = listed.collect();
+        drop(entries);
+        listed
     }
 
     /// The name of account `id` in the settings and of its service, for people.

@@ -401,7 +401,7 @@ async fn told(seen: &Mutex<Vec<serde_json::Value>>, want: usize) -> Vec<(String,
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let seen = seen.lock().unwrap();
+    let seen = seen.lock().unwrap().clone();
     let text = |v: &serde_json::Value| v.as_str().unwrap().to_owned();
     let told = seen
         .iter()

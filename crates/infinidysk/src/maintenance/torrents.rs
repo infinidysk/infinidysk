@@ -18,6 +18,7 @@
 //! confirmed report removes it. A download that many Arr files lost at once needs no hold
 //! here, because the daily Arr reconciliation already waits for a person then.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -127,10 +128,11 @@ impl Maintenance {
             if cancel.is_cancelled() {
                 return Err(Stop::Cancelled);
             }
-            if !jobs.contains_key(&file.job) {
-                jobs.insert(file.job, db.torrent_job(file.job).await?);
-            }
-            let Some(Some(job)) = jobs.get(&file.job) else {
+            let job = match jobs.entry(file.job) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(new) => new.insert(db.torrent_job(file.job).await?),
+            };
+            let Some(job) = job else {
                 continue;
             };
             let Some(item) = db.item(file.item).await? else {
@@ -154,10 +156,11 @@ impl Maintenance {
             }
             let mut awaited = false;
             for arr in asked {
-                if !work.contains_key(&arr.id) {
-                    work.insert(arr.id, self.arr_work(arr).await);
-                }
-                match &work[&arr.id] {
+                let work = match work.entry(arr.id) {
+                    Entry::Occupied(known) => known.into_mut(),
+                    Entry::Vacant(new) => new.insert(self.arr_work(arr).await),
+                };
+                match work {
                     // Its history does not name downloads. Only the walk can speak for it.
                     Ok(_) if arr.profile.link_only() && pointers.is_none() => {
                         silent.insert(format!(
@@ -280,7 +283,10 @@ impl Maintenance {
         live.step("Reading library folders", None);
         let pointers = match self.coverage(settings, cancel).await? {
             Ok(pointers) => pointers,
-            Err(why) => return Ok(keep_all(report, &why)),
+            Err(why) => {
+                keep_all(report, &why);
+                return Ok(());
+            }
         };
         // A file is seen unused when the walk ends, not when the run started.
         let seen_at = now_ms();
@@ -293,8 +299,13 @@ impl Maintenance {
             .iter()
             .map(|d| d.path.as_str())
             .collect();
-        let last: Option<Vec<String>> = self.stored(FOLDERS_KEY).await;
-        let same = last.is_none_or(|last| last.iter().all(|f| folders.contains(&f.as_str())));
+        let config = db.config().await?;
+        let last = config.into_iter().find(|(key, _)| key == FOLDERS_KEY);
+        // A list that cannot be read may name a folder that is gone.
+        let same = last.is_none_or(|(_, last)| {
+            serde_json::from_str::<Vec<String>>(&last)
+                .is_ok_and(|last| last.iter().all(|f| folders.contains(&f.as_str())))
+        });
         let at = report.at_ms;
         let stale_before = if same {
             at - UNLINKED_EXPIRE_MS
@@ -356,7 +367,10 @@ impl Maintenance {
             live.step("Reading library folders again", None);
             let again = match self.coverage(settings, cancel).await? {
                 Ok(again) => again,
-                Err(why) => return Ok(keep_all(report, &why)),
+                Err(why) => {
+                    keep_all(report, &why);
+                    return Ok(());
+                }
             };
             settled.retain(|f| !again.keep(f.item.id, &f.item.path));
             report.files.retain(|f| !again.keep(ItemId(f.id), &f.path));
@@ -376,7 +390,10 @@ impl Maintenance {
         let unused: Vec<(ItemId, i64)> = generations.iter().map(|(id, g)| (*id, *g)).collect();
         db.note_unused_torrent_files(&unused, seen_at, stale_before)
             .await?;
-        self.store(FOLDERS_KEY, &folders).await;
+        // After the findings, so that a run that ends in between starts them over again.
+        let walked = serde_json::to_string(&folders)
+            .map_err(|e| Stop::Reason(format!("saving the library folders failed: {e}")))?;
+        db.write_config(&[(FOLDERS_KEY, &walked)], &[]).await?;
 
         live.step("Removing files", Some(report.unlinked - report.deferred));
         let mut n = 0;
