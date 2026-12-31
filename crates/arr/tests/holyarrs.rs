@@ -14,7 +14,7 @@ fn client() -> reqwest::Client {
         .redirect(infinidysk_arr::redirects())
         .http1_only()
         .build()
-        .unwrap()
+        .expect("build test HTTP client")
 }
 
 fn instance(profile: Profile, url: String) -> Arr {
@@ -66,18 +66,14 @@ async fn version_verifies_markers_and_rejects_emulated_sonarr_or_radarr() {
                 "packageAuthor": "HolyArrs",
                 "version": "4.0.0"
             }),
-            "/holy/radarr/api/v3/system/status" => json!({
-                "appName": "Radarr",
-                "instanceName": "HolyArrs",
-                "packageAuthor": "HolyArrs",
-                "version": "5.0.0"
-            }),
-            "/wrong-side/sonarr/api/v3/system/status" => json!({
-                "appName": "Radarr",
-                "instanceName": "HolyArrs",
-                "packageAuthor": "HolyArrs",
-                "version": "5.0.0"
-            }),
+            "/holy/radarr/api/v3/system/status" | "/wrong-side/sonarr/api/v3/system/status" => {
+                json!({
+                    "appName": "Radarr",
+                    "instanceName": "HolyArrs",
+                    "packageAuthor": "HolyArrs",
+                    "version": "5.0.0"
+                })
+            }
             "/real/sonarr/api/v3/system/status" => json!({
                 "appName": "Sonarr",
                 "version": "4.0.0"
@@ -267,7 +263,7 @@ async fn sab_clients_webhooks_roots_and_inventory_follow_holyarrs_compatibility_
         password: "placeholder-sab-key",
     };
     webhook::register(&http, &arr, &hook).await.unwrap();
-    let hooks = posted_hooks.lock().unwrap();
+    let hooks = posted_hooks.lock().unwrap().clone();
     assert_eq!(hooks.len(), 2, "create disabled then enable");
     for (i, expected_on) in [(0, false), (1, true)] {
         let obj = hooks[i].as_object().unwrap();

@@ -226,7 +226,7 @@ async fn compatibility_sides_require_permanent_links_and_keep_unlisted_items() {
                 .await
                 .is_ok()
         );
-        assert!(db.owners(arr.id).await.unwrap().is_empty());
+        assert_eq!(db.owners(arr.id).await.unwrap().len(), 0);
         assert!(
             discovery
                 .reconcile_requests
@@ -238,7 +238,7 @@ async fn compatibility_sides_require_permanent_links_and_keep_unlisted_items() {
         // Reconcile adopts permanent `/.ids` symlinks and records file ID and job stamp.
         let scan = || discovery.reconcile(vec![arr.clone()]);
         symlink(format!("/mnt/test/{}", item.id.ids_path()), &path).unwrap();
-        assert!(scan().await.is_empty());
+        assert_eq!(scan().await, Vec::<Uuid>::new());
         assert_eq!(db.owner_file(arr.id, item.id).await.unwrap(), Some(7));
         assert_eq!(db.owner_jobs(item.id).await.unwrap(), [(arr.id, job)]);
 
@@ -259,14 +259,14 @@ async fn compatibility_sides_require_permanent_links_and_keep_unlisted_items() {
         // Temporary completed-symlinks links are ignored and do not overwrite existing ownership.
         fs::remove_file(&path).unwrap();
         symlink("/mnt/test/completed-symlinks/tv/a.mkv", &path).unwrap();
-        assert!(scan().await.is_empty());
+        assert_eq!(scan().await, Vec::<Uuid>::new());
         assert_eq!(db.owner_jobs(item.id).await.unwrap(), [(arr.id, job)]);
 
         // A new permanent symlink at the reused path adopts the new item without deleting the old.
         let (next, _) = download(&db, &category, &format!("{}2", arr.name)).await;
         fs::remove_file(&path).unwrap();
         symlink(format!("/mnt/test/{}", next.id.ids_path()), &path).unwrap();
-        assert!(scan().await.is_empty());
+        assert_eq!(scan().await, Vec::<Uuid>::new());
         assert_eq!(db.owner_file(arr.id, next.id).await.unwrap(), Some(7));
         assert!(db.item(item.id).await.unwrap().is_some());
     }
