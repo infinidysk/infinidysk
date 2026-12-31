@@ -1,6 +1,6 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CircleCheck, CircleMinus, Info, Loader2, Pause, Play, Plus, RotateCcw, Search, Trash2, TriangleAlert, Upload, X } from "lucide-react";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { toast } from "sonner";
@@ -21,6 +21,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Textarea } from "@/components/ui/textarea";
 import {
   Empty,
+  Fact,
   Failure,
   Field,
   IconButton,
@@ -59,8 +60,6 @@ const running: Record<Exclude<State, "completed" | "failed" | "cancelled">, Mess
 };
 
 const isRunning = (state: State): state is keyof typeof running => state in running;
-/** Whether the job waits for a time, with a reason that says why. */
-const waits = (job: Job) => !job.paused && isRunning(job.state) && !!job.reason && job.retry_at != null;
 
 const listOf = (query: { list: "active" | "finished"; state?: State; refused?: boolean; search?: string; limit: number; offset: number }) =>
   body(api.GET("/api/v1/torrents", { params: { query } }));
@@ -104,7 +103,7 @@ export function Torrents() {
   const finished = useQuery({
     queryKey: [...TORRENTS, "finished", finishedQuery],
     queryFn: () => listOf(finishedQuery),
-    enabled: filter !== "active" && (!withRunning || active.isSuccess),
+    enabled: filter !== "active" && (!withRunning || !!active.data),
     placeholderData: keepPreviousData,
   });
   const ended = filter === "active" ? [] : (finished.data?.torrents.slice(0, limit) ?? []);
@@ -134,10 +133,13 @@ export function Torrents() {
     onSettled: refresh,
   });
   const failure = act.error ?? setPaused.error;
-  const error = active.error ?? finished.error;
-  const loading = (withRunning && active.isPending) || (filter !== "active" && finished.isPending);
+  // A failed poll keeps what is there; only a list that never came gives way to its failure.
+  const error = (withRunning && !active.data ? active.error : null) ?? (filter !== "active" && !finished.data ? finished.error : null);
+  const loading = !error && ((withRunning && active.isPending) || (filter !== "active" && finished.isPending));
   const nothing = jobs.length === 0 && ended.length === 0;
-  const noAccount = !!settings && settings.debrid.accounts.length === 0;
+  const accounts = settings?.debrid.accounts;
+  // Torrents can be added to an account that is switched on.
+  const noAccount = !!accounts && !accounts.some((a) => a.enabled !== false);
   const clearFilters = () => {
     setSearch("");
     setFilter("any");
@@ -176,7 +178,7 @@ export function Torrents() {
           <AlertDescription>
             <p>
               <Trans
-                i18nKey="torrents.no_account"
+                i18nKey={accounts.length === 0 ? "torrents.no_account" : "torrents.all_disabled"}
                 components={{ settings_link: <Link to="/settings/debrid" state={TO_TITLE} className={inlineLink} /> }}
               />
             </p>
@@ -184,11 +186,9 @@ export function Torrents() {
         </Alert>
       )}
       {failure && <Failure error={failure} className="mb-6" />}
-      {error ? (
-        <Failure error={error} />
-      ) : loading ? (
+      {loading && !filtered ? (
         <Loading />
-      ) : nothing && !filtered && offset === 0 ? (
+      ) : !error && nothing && !filtered && offset === 0 ? (
         <Empty title={t("torrents.empty.title")} action={!noAccount && addButton("outline")}>
           {t("torrents.empty.description")}
         </Empty>
@@ -227,7 +227,11 @@ export function Torrents() {
               </SelectContent>
             </Select>
           </div>
-          {nothing ? (
+          {error ? (
+            <Failure error={error} />
+          ) : loading ? (
+            <Loading />
+          ) : nothing ? (
             <div className="rounded-lg border border-dashed px-6 py-10 text-center">
               <p className="font-medium">{t("common.no_results")}</p>
               <p className="text-muted-foreground mt-1">{term ? t("queue.no_results.search", { term }) : t("torrents.no_results")}</p>
@@ -264,7 +268,7 @@ export function Torrents() {
               </Table>
             </Panel>
           )}
-          <Pager offset={offset} more={offset + PAGE < total} onChange={setOffset} />
+          {!error && <Pager offset={offset} more={offset + PAGE < total} onChange={setOffset} />}
         </>
       )}
       {settings && <AddTorrents open={adding} settings={settings} onClose={() => setAdding(false)} onAdded={refresh} />}
@@ -297,7 +301,8 @@ function Row({ job, busy, onAct, onDetails }: { job: Job; busy: boolean; onAct: 
         name={job.name}
         href={job.state === "completed" && job.path ? `/explorer?${new URLSearchParams({ search: `${job.path}/` })}` : undefined}
         // Under a running job only while it waits: an old reason says nothing about what it does now.
-        reason={job.state === "failed" || waits(job) ? (job.reason ?? undefined) : undefined}
+        reason={job.state === "failed" || job.waiting ? (job.reason ?? undefined) : undefined}
+        onReason={onDetails}
         status={<JobStatus job={job} />}
         meta={
           <>
@@ -360,7 +365,7 @@ function JobStatus({ job }: { job: Job }) {
     // Refusing is what the login was told to do, so it is no problem to solve.
     return job.refused ? <Status tone="muted" compact>{t("torrents.state.refused")}</Status> : <Status tone="destructive" compact>{t("torrents.state.failed")}</Status>;
   if (job.paused) return <Status tone="muted" compact>{t("queue.status.paused")}</Status>;
-  if (waits(job))
+  if (job.waiting)
     return (
       <span title={job.retry_at ? t("queue.status.retrying", { time: stamp(job.retry_at) }) : undefined}>
         <Status tone="warning" compact>{t("queue.status.waiting")}</Status>
@@ -386,17 +391,6 @@ function JobStatus({ job }: { job: Job }) {
         ? t("torrents.checking", { done: job.checked_files, count: job.files_to_check })
         : t(running[job.state])}
     </span>
-  );
-}
-
-function Fact({ label, children, title }: { label: string; children: ReactNode; title?: string }) {
-  return (
-    <>
-      <dt className="text-muted-foreground">{label}</dt>
-      <dd className="min-w-0 wrap-anywhere" title={title}>
-        {children}
-      </dd>
-    </>
   );
 }
 
@@ -429,6 +423,9 @@ function Details({ id, onClose }: { id: string; onClose: () => void }) {
                     {job.reason}
                   </div>
                   {job.refused && job.added_by === "client" && <p className="text-muted-foreground text-xs">{t("torrents.details.refused_client")}</p>}
+                  {job.state === "failed" && !job.refused && job.added_by === "client" && (
+                    <p className="text-muted-foreground text-xs">{t("torrents.details.failed_client")}</p>
+                  )}
                   {job.refused && !job.downloads && job.added_by === "client" && (
                     <p className="text-muted-foreground text-xs">
                       <Trans
@@ -526,11 +523,14 @@ function AddTorrents({ open, settings, onClose, onAdded }: { open: boolean; sett
   const [files, setFiles] = useState<File[]>([]);
   const [account, setAccount] = useState<string>();
   const [category, setCategory] = useState<string>();
-  // Never more than the user allowed: a download can cost a slot and quota.
-  const [policy, setPolicy] = useState<Policy>("strict");
+  const [choice, setChoice] = useState<{ account?: string; policy: Policy }>();
   const input = useRef<HTMLInputElement>(null);
   const chosen = accounts.find((a) => a.id === account) ?? (accounts.length === 1 ? accounts[0] : undefined);
   const service = chosen?.service;
+  // A choice holds for the account it was made for: another one can be another service, where it means something else.
+  // Without one, never more than the user allowed: a download can cost a slot and quota. Real-Debrid refuses nearly
+  // everything then, so there a person has to choose.
+  const policy = choice && choice.account === chosen?.id ? choice.policy : service === "torbox" ? "strict" : null;
   const magnets = links.split("\n").map((line) => line.trim()).filter(Boolean);
   const count = magnets.length + files.length;
   const add = useMutation({
@@ -557,11 +557,21 @@ function AddTorrents({ open, settings, onClose, onAdded }: { open: boolean; sett
     onClose();
     setLinks("");
     setFiles([]);
+    setChoice(undefined);
     reset();
   };
-  // Another account can be another service, whose choice means something else.
-  useEffect(() => setPolicy("strict"), [service]);
   const results = add.data;
+  const ready = !!chosen && !!policy && count > 0 && count <= MAX_ADDED && !add.isPending;
+  /** Back to the form with what is not in the list yet. The results come in the order of the request. */
+  const back = () => {
+    const open = (i: number) => {
+      const result = results?.[i];
+      return result?.outcome !== "added" && !(result?.outcome === "existing" && !result.error);
+    };
+    setLinks(magnets.filter((_, i) => open(i)).join("\n"));
+    setFiles(files.filter((_, i) => open(magnets.length + i)));
+    reset();
+  };
 
   return (
     <Dialog open={open} onOpenChange={(next) => !next && !add.isPending && close()}>
@@ -595,7 +605,7 @@ function AddTorrents({ open, settings, onClose, onAdded }: { open: boolean; sett
               ))}
             </ul>
             <DialogFooter>
-              <Button variant="outline" onClick={reset}>
+              <Button variant="outline" onClick={back}>
                 {t("torrents.add.back")}
               </Button>
               <Button onClick={close}>{t("common.close")}</Button>
@@ -606,7 +616,7 @@ function AddTorrents({ open, settings, onClose, onAdded }: { open: boolean; sett
             className="grid min-w-0 gap-4"
             onSubmit={(e) => {
               e.preventDefault();
-              if (chosen && count > 0 && count <= MAX_ADDED && !add.isPending) add.mutate();
+              if (ready) add.mutate();
             }}
           >
             <fieldset disabled={add.isPending} className="min-w-0 space-y-4">
@@ -685,23 +695,27 @@ function AddTorrents({ open, settings, onClose, onAdded }: { open: boolean; sett
                 </Field>
               </div>
               {service && (
-                <OptionCards
-                  label={t("torrent_clients.sheet.policy", { service: serviceNames[service] })}
-                  value={policy}
-                  disabled={add.isPending}
-                  className="@xl:grid-cols-1"
-                  options={(["strict", "downloads"] as const).map((value) => ({
-                    value,
-                    title: (
-                      <>
-                        {t(policyTitles[policyId(service, value)])}
-                        {suggestedPolicy(service, false) === value && <Badge variant="secondary">{t("torrent_clients.sheet.suggested")}</Badge>}
-                      </>
-                    ),
-                    description: t(addBlurbs[policyId(service, value)]),
-                  }))}
-                  onChange={setPolicy}
-                />
+                <div className="space-y-2">
+                  <p className="text-sm leading-none font-medium">{t("torrent_clients.sheet.policy", { service: serviceNames[service] })}</p>
+                  {!policy && <p className="text-muted-foreground text-xs">{t("torrents.add.choose", { service: serviceNames[service] })}</p>}
+                  <OptionCards
+                    label={t("torrent_clients.sheet.policy", { service: serviceNames[service] })}
+                    value={policy ?? ("" as Policy)}
+                    disabled={add.isPending}
+                    className="@xl:grid-cols-1"
+                    options={(["strict", "downloads"] as const).map((value) => ({
+                      value,
+                      title: (
+                        <>
+                          {t(policyTitles[policyId(service, value)])}
+                          {suggestedPolicy(service, false) === value && <Badge variant="secondary">{t("torrent_clients.sheet.suggested")}</Badge>}
+                        </>
+                      ),
+                      description: t(addBlurbs[policyId(service, value)]),
+                    }))}
+                    onChange={(next) => setChoice({ account: chosen.id, policy: next })}
+                  />
+                </div>
               )}
             </fieldset>
             {count > MAX_ADDED && (
@@ -714,7 +728,7 @@ function AddTorrents({ open, settings, onClose, onAdded }: { open: boolean; sett
               <Button type="button" variant="outline" disabled={add.isPending} onClick={close}>
                 {t("common.cancel")}
               </Button>
-              <Button disabled={!chosen || count === 0 || count > MAX_ADDED || add.isPending}>
+              <Button disabled={!ready}>
                 {add.isPending ? <Loader2 className="animate-spin" /> : <Plus />}
                 {add.isPending && service ? t("torrents.add.asking", { service: serviceNames[service] }) : t("torrents.add.button")}
               </Button>

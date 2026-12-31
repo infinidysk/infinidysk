@@ -47,8 +47,60 @@ export const accountTones: Record<AccountState, Tone> = {
 /** Whether the files of an account in this state play. A spent allowance only holds new torrents. */
 export const serves = (state: AccountState) => state === "ready" || state === "quota";
 
-/** Whether trying the account again can bring it back without a change to its settings. */
-export const canReconnect = (state: AccountState) => state === "checking" || state === "unauthorized" || state === "plan";
+/** Whether trying the account again can bring it back without a change to its settings. A rejected token stays rejected. */
+export const canReconnect = (state: AccountState) => state === "checking" || state === "plan";
+
+export type AccountHealth = Schemas["HostedAccountHealth"];
+type FileState = Schemas["HostedFileState"];
+
+/** Files that an account cannot be relied on for. One that nobody has checked yet is no trouble. */
+export const inTrouble = (files: AccountHealth["files"]) => files.total - files.available - files.unchecked;
+
+/** How many files of serving accounts are lost, failing or in doubt. An account that serves nothing says so itself. */
+export const troubledFiles = (accounts: AccountView[] | undefined) =>
+  accounts?.reduce((n, a) => n + (serves(a.state) ? a.troubled_files : 0), 0) ?? 0;
+
+/** Whether the next step for an account is on the Debrid page. */
+export const needsSettings = (action: Schemas["HostedAction"]) => action === "reconnect" || action === "enable_account" || action === "add_account";
+
+export function accountTone(account: Pick<AccountHealth, "serves" | "files" | "failed">): Tone {
+  const { missing, read_failed } = account.files;
+  if (!account.serves || missing + read_failed > 0) return "destructive";
+  return inTrouble(account.files) > 0 || account.failed != null ? "warning" : "success";
+}
+
+export const fileStates: Record<FileState, MessageKey> = {
+  available: "hosted.state.available",
+  unchecked: "hosted.state.unchecked",
+  unknown: "hosted.state.unknown",
+  unavailable: "hosted.state.unavailable",
+  returned: "hosted.state.returned",
+  read_failed: "hosted.state.read_failed",
+  suspected: "hosted.state.suspected",
+  missing: "hosted.state.missing",
+  account_down: "hosted.state.account_down",
+};
+
+export const fileTones: Record<FileState, Tone> = {
+  available: "success",
+  unchecked: "muted",
+  unknown: "warning",
+  unavailable: "warning",
+  returned: "warning",
+  read_failed: "destructive",
+  suspected: "warning",
+  missing: "destructive",
+  account_down: "destructive",
+};
+
+export const checkTones: Record<Schemas["AccessResult"], Tone> = {
+  works: "success",
+  partial: "warning",
+  read_failed: "destructive",
+  not_there: "destructive",
+  unknown: "warning",
+  account_down: "destructive",
+};
 
 /** What a service may do with a torrent it does not hold: refuse it, or download it. */
 export type Policy = "strict" | "downloads";

@@ -193,3 +193,17 @@ export async function savedSettings(page: Page): Promise<Schemas["SettingsView"]
   expect(answer.status).toBe(200);
   return answer.json<Schemas["SettingsView"]>().settings;
 }
+
+/** Adds a magnet link through the API, in the session of the browser. */
+export async function addMagnet(page: Page, account: string, magnet: string, downloads = false): Promise<Schemas["AddOutcome"]> {
+  // The request below is relative to a page of the server.
+  if (page.url() === "about:blank") await page.goto("/queue/torrents");
+  return page.evaluate(
+    async (fields) => {
+      const form = new FormData();
+      for (const [name, value] of Object.entries(fields)) form.append(name, value);
+      return (await (await fetch("/api/v1/torrents", { method: "POST", body: form })).json())[0].outcome;
+    },
+    { account, magnet, downloads: String(downloads) },
+  );
+}

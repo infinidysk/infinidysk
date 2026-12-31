@@ -679,7 +679,7 @@ export const rows: Record<RowKey, Row | Slug | RowKey | null> = {
     id: "manual-category",
     label: "settings.sab.default_category",
     panel: "settings.sab.categories_scope",
-    match: ["settings.sab.default_category_hint"],
+    match: ["settings.sab.default_category_about"],
   },
   "torrents.clients": {
     category: "download-client",

@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { TOKENS } from "./debrid";
-import { type Schemas, api, expect, settled, test } from "./fixtures";
+import { type Schemas, addMagnet, api, compact, expect, settled, test } from "./fixtures";
 import { msg } from "./messages";
 import { MAIN } from "./routes";
 
@@ -25,7 +25,17 @@ const row = (page: Page, name: string) => page.getByRole("row").filter({ hasText
 const status = (page: Page, name: string, key: string) => row(page, name).getByText(msg(key), { exact: true }).filter({ visible: true });
 const files = (name: string) => ({ name, files: [{ path: "one.mkv", size: 3_000_000 }, { path: "notes/two.mkv", size: 2_000_000 }] });
 
-test("a Usenet-only install has no Torrents tab", async ({ signedIn: page }) => {
+test("a Usenet-only install has no Torrents tab and asks nothing about torrents", async ({ signedIn: page }) => {
+  const asked: string[] = [];
+  page.on("request", (request) => {
+    const { pathname } = new URL(request.url());
+    if (/^\/api\/v1\/(torrents|debrid)/.test(pathname)) asked.push(pathname);
+  });
+  for (const route of [MAIN.overview, MAIN.stats, MAIN.explorer]) {
+    await page.goto(route.path);
+    await settled(page);
+  }
+  expect(asked).toEqual([]);
   await page.goto(MAIN.queue.path);
   await settled(page);
   await expect(page.getByRole("navigation", { name: msg("queue.tabs.label") })).toHaveCount(0);
@@ -84,9 +94,8 @@ test("links and files are added together, and each says what became of it", asyn
   const sheet = page.getByRole("dialog", { name: "by-link" });
   await expect(sheet.getByRole("link", { name: "notes/two.mkv" })).toBeVisible();
   await sheet.getByRole("link", { name: "notes/two.mkv" }).click();
-  // A name as short as this one takes the name of its folder.
-  const file_sheet = page.getByRole("dialog", { name: "by-link.mkv" });
-  await expect(file_sheet).toContainText("/content/uncategorized/by-link/notes/by-link.mkv");
+  const file_sheet = page.getByRole("dialog", { name: "two.mkv" });
+  await expect(file_sheet).toContainText("/content/uncategorized/by-link/notes/two.mkv");
   await expect(file_sheet).toContainText(msg("explorer.hosted.source", { service: "TorBox" }));
   await expect(file_sheet.getByRole("link", { name: "Main account" })).toHaveAttribute("href", "/settings/debrid");
   // Nothing about articles, PAR2, NZBs or the article cache fits this file.
@@ -98,13 +107,153 @@ test("links and files are added together, and each says what became of it", asyn
   }
   await expect(file_sheet.getByRole("alert")).toHaveCount(0);
 
-  // The token stops working: the file says why it cannot be played, and how to go on.
+  // Check access reads a little of it and says so. The server writes the answer.
+  const check = file_sheet.getByRole("button", { name: msg("hosted.check.button") });
+  await check.click();
+  await expect(file_sheet.getByRole("status")).toContainText("This file can be read");
+  await expect(file_sheet.getByText(msg("hosted.state.available"), { exact: true })).toBeVisible();
+
+  // The plan ends: the file says why it cannot be played, and offers nothing that cannot work.
+  const actions = ["explorer.action.play", "explorer.action.download"].map((key) => file_sheet.getByRole("button", { name: msg(key), exact: true }));
+  for (const action of actions) await expect(action).toBeEnabled();
+  await simulator.run("torbox", { subscribed: false });
+  // Any request to the service tells it.
+  await check.click();
+  const reason = file_sheet.getByText(msg("explorer.hosted.down_plan", { service: "TorBox" }));
+  await expect(reason).toBeVisible();
+  for (const action of actions) await expect(action).toBeDisabled();
+  await expect(check).toHaveCount(0);
+  await expect(file_sheet.getByRole("link", { name: msg("torrent_clients.account_link") })).toHaveAttribute("href", "/settings/debrid");
+  await simulator.run("torbox", { subscribed: true });
+  await file_sheet.getByRole("button", { name: msg("debrid.reconnect") }).click();
+  await expect(reason).toHaveCount(0);
+  for (const action of actions) await expect(action).toBeEnabled();
+});
+
+test("what was added leaves the form, and Real-Debrid waits for a choice", async ({ signedIn: page, simulator }) => {
+  const first = await simulator.pack(files("first"));
+  await connect(page, "real_debrid");
+  await page.goto(PATH);
+  await page.getByRole("button", { name: msg("torrents.add.button") }).first().click();
+  const dialog = page.getByRole("dialog", { name: msg("torrents.add.title") });
+  const submit = dialog.getByRole("button", { name: msg("torrents.add.button") });
+  await dialog.getByLabel(msg("torrents.add.links"), { exact: true }).fill(`${first.magnet}\nmagnet:?xt=urn:btih:broken`);
+  for (const choice of await dialog.getByRole("radio").all()) await expect(choice).not.toBeChecked();
+  await expect(dialog.getByText(msg("torrents.add.choose"))).toBeVisible();
+  await expect(submit).toBeDisabled();
+  await dialog.getByRole("radio", { name: msg("torrent_clients.policy.downloads") }).click();
+  await submit.click();
+  await expect(dialog.getByRole("listitem")).toHaveCount(2, { timeout: 15_000 });
+  await dialog.getByRole("button", { name: msg("torrents.add.back") }).click();
+  await expect(dialog.getByLabel(msg("torrents.add.links"), { exact: true })).toHaveValue("magnet:?xt=urn:btih:broken");
+  // The choice belonged to that visit of the dialog.
+  await dialog.getByRole("button", { name: msg("common.cancel") }).click();
+  await page.getByRole("button", { name: msg("torrents.add.button") }).first().click();
+  for (const choice of await dialog.getByRole("radio").all()) await expect(choice).not.toBeChecked();
+});
+
+test("the tab stays with its jobs when the account is gone, and one switched off is named", async ({ signedIn: page, simulator }) => {
+  const pack = await simulator.pack(files("kept"));
+  await connect(page);
+  expect(await addMagnet(page, ACCOUNT, pack.magnet)).toBe("added");
+  await expect.poll(async () => (await jobs(page, "finished"))[0]?.state).toBe("completed");
+  const store = async (accounts: object[]) => {
+    const { revision } = (await api(page).get("/api/v1/settings")).json<Schemas["SettingsView"]>();
+    expect((await api(page).patch("/api/v1/settings", { data: { revision, changes: { debrid: { accounts } } } })).status).toBe(200);
+  };
+  await store([{ id: ACCOUNT, name: "Main account", service: "torbox", token: "********", enabled: false }]);
+  await page.goto(PATH);
+  const link = page.getByRole("main").getByRole("link", { name: msg("settings.category.debrid.title"), exact: true });
+  await expect(page.getByText("Every debrid account is disabled")).toBeVisible();
+  await expect(link).toHaveAttribute("href", "/settings/debrid");
+  await expect(page.getByRole("button", { name: msg("torrents.add.button") }).first()).toBeDisabled();
+  await store([]);
+  await page.goto(MAIN.queue.path);
+  await tab(page, msg("queue.tabs.torrents")).click();
+  await expect(row(page, "kept")).toBeVisible();
+});
+
+test("a failed poll keeps the list, and a failed search keeps the box", async ({ signedIn: page, simulator }) => {
+  const pack = await simulator.pack({ name: "slow", files: [{ path: "one.mkv", size: 50_000_000 }] });
+  await simulator.run("torbox", { hold: { hash: pack.hash, supply: { download: { rate: 100_000 } } } });
+  await connect(page);
+  expect(await addMagnet(page, ACCOUNT, pack.magnet, true)).toBe("added");
+  await page.goto(PATH);
+  await expect(row(page, "slow")).toBeVisible();
+  let failed = 0;
+  await page.route((url) => url.pathname === "/api/v1/torrents", (route) => {
+    failed++;
+    return route.fulfill({ status: 500, json: { error: "placeholder-failure" } });
+  });
+  await expect.poll(() => failed, { timeout: 10_000 }).toBeGreaterThan(0);
+  await expect(row(page, "slow")).toBeVisible();
+  const search = page.getByRole("textbox", { name: msg("queue.search") });
+  await search.fill("slo");
+  await expect(page.getByRole("alert")).toContainText("placeholder-failure");
+  await expect(search).toBeFocused();
+  await expect(search).toHaveValue("slo");
+  await page.unrouteAll();
+  await search.fill("slow");
+  await expect(row(page, "slow")).toBeVisible();
+});
+
+test("the reason of a torrent that waits or failed opens its details", async ({ signedIn: page, simulator }) => {
+  const pack = await simulator.pack(files("waits"));
+  await connect(page);
+  await page.goto(PATH);
+  await page.getByRole("button", { name: msg("torrents.pause_all") }).click();
+  await expect(page.getByText(msg("torrents.paused.title"), { exact: true })).toBeVisible();
+  // Overview tells it too.
+  await page.goto(MAIN.overview.path);
+  await expect(page.getByRole("link", { name: msg("overview.attention.torrents_paused") })).toHaveAttribute("href", "/queue/torrents");
+  await page.goto(PATH);
+  expect(await addMagnet(page, ACCOUNT, pack.magnet)).toBe("added");
+  await expect(status(page, "waits", "queue.status.waiting")).toBeVisible();
+  const reason = row(page, "waits").getByRole("button", { name: "All torrents are paused." });
+  // On a phone, the status above the reason opens the details as well.
+  if (compact(page)) {
+    const box = (await status(page, "waits", "queue.status.waiting").boundingBox())!;
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  } else await reason.click();
+  await expect(page.getByRole("dialog", { name: "waits" })).toContainText("All torrents are paused.");
+});
+
+test("Health lists a torrent file that cannot be read once, with Check access as its next step", async ({ signedIn: page, simulator }) => {
+  const pack = await simulator.pack(files("broken"));
+  await connect(page);
+  expect(await addMagnet(page, ACCOUNT, pack.magnet)).toBe("added");
+  await expect.poll(async () => (await jobs(page, "finished"))[0]?.state).toBe("completed");
+  await page.goto(MAIN.health.path);
+  await settled(page);
+  const section = page.getByRole("region", { name: msg("hosted.title") });
+  await expect(section).toContainText("Main account");
+  await expect(section.getByRole("table")).toHaveCount(0);
+  // Nothing on this page is about articles without a Usenet provider.
+  await expect(page.getByRole("heading", { name: msg("health.schedule.title") })).toHaveCount(0);
+
+  const [file] = (await api(page).get("/api/v1/files?kind=torrent_file")).json<Schemas["FilePage"]>().entries;
+  await simulator.run("torbox", { file_fault: { when: "always", fault: { wrong_total: 7 } } });
+  const report = (await api(page).post(`/api/v1/files/${file!.item_id}/check-access`)).json<Schemas["AccessReport"]>();
+  expect(report.result, report.message).toBe("read_failed");
+  await page.goto(MAIN.health.path);
+  const item = section.getByRole("row").filter({ hasText: file!.name });
+  await expect(item.getByText(msg("hosted.state.read_failed"), { exact: true }).filter({ visible: true })).toBeVisible();
+  await expect(item).toContainText(report.health.summary);
+  await page.goto(MAIN.overview.path);
+  await expect(page.getByRole("link", { name: msg("overview.attention.torrent_files", { count: 1 }) })).toHaveAttribute("href", "/health");
+
+  await simulator.run("torbox", "clear_faults");
+  await page.goto(MAIN.health.path);
+  await item.getByRole("button", { name: msg("hosted.check.button") }).click();
+  await expect(page.getByText("This file can be read").first()).toBeVisible();
+  await expect(item).toHaveCount(0);
+
+  // An account that stops is told once, not for each of its files.
   await simulator.run("torbox", "revoke_token");
   expect((await api(page).post(`/api/v1/debrid/accounts/${ACCOUNT}/reconnect`)).status).toBe(409);
-  await expect(file_sheet.getByText(msg("explorer.hosted.down", { name: "Main account" }))).toBeVisible();
-  await simulator.run("torbox", { log_in: { token: TOKENS.torbox, user_id: 1 } });
-  await file_sheet.getByRole("button", { name: msg("debrid.reconnect") }).click();
-  await expect(file_sheet.getByText(msg("explorer.hosted.down", { name: "Main account" }))).toHaveCount(0);
+  await expect(section.getByRole("link", { name: msg("torrent_clients.account_link") })).toBeVisible();
+  await expect(section.getByRole("listitem")).toHaveCount(1);
+  await expect(section.getByRole("table")).toHaveCount(0);
 });
 
 test("a running torrent shows its progress, and only its own pause holds it", async ({ signedIn: page, simulator }) => {
@@ -113,7 +262,7 @@ test("a running torrent shows its progress, and only its own pause holds it", as
   await connect(page);
   await page.goto(PATH);
   await page.getByRole("button", { name: msg("torrents.pause_all") }).click();
-  await expect(page.getByText(msg("torrents.paused.title"))).toBeVisible();
+  await expect(page.getByText(msg("torrents.paused.title"), { exact: true })).toBeVisible();
   // The NZB queue goes on.
   expect((await api(page).get("/api/v1/queue/paused")).json()).toEqual({ paused: false });
   await page.getByRole("button", { name: msg("torrents.resume_all") }).click();
@@ -162,15 +311,9 @@ test("the Torrents tab leaves the seen marker of the Usenet tab alone", async ({
 test("an install without Usenet counts what comes from debrid, apart from providers", async ({ signedIn: page, simulator }) => {
   const pack = await simulator.pack({ name: "played", files: [{ path: "played.mkv", size: 4_000_000 }] });
   await connect(page);
-  const form = { account: ACCOUNT, magnet: pack.magnet };
   await page.goto(MAIN.overview.path);
   // Any page of the server can add it: the browser holds the session.
-  const outcome = await page.evaluate(async (fields) => {
-    const body = new FormData();
-    for (const [name, value] of Object.entries(fields)) body.append(name, value);
-    return (await (await fetch("/api/v1/torrents", { method: "POST", body })).json())[0].outcome;
-  }, form);
-  expect(outcome).toBe("added");
+  expect(await addMagnet(page, ACCOUNT, pack.magnet)).toBe("added");
   await expect.poll(async () => (await jobs(page, "finished"))[0]?.state).toBe("completed");
   const [file] = (await api(page).get("/api/v1/files?kind=torrent_file")).json<Schemas["FilePage"]>().entries;
   const { url } = (await api(page).post("/api/v1/links", { data: { path: file!.path } })).json<Schemas["LinkView"]>();
@@ -203,6 +346,7 @@ test("running and finished torrents page as one list, which stays in view when i
     category: "tv",
     state,
     paused: false,
+    waiting: false,
     refused: false,
     attempts: 0,
     added_by: "person",

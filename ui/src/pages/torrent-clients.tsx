@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { Copy, Info, Pencil, Plus, Trash2, TriangleAlert } from "lucide-react";
+import { Copy, Info, KeyRound, Pencil, Plus, Trash2, TriangleAlert } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
@@ -71,7 +71,7 @@ async function passwordOf(id: string | undefined): Promise<string> {
 }
 
 /** How apps send torrents here: the address, and one login for each app. Each change saves at once, like Arr instances. */
-export function TorrentClients({ address, connection }: { address: URL; connection: (urlBase: string) => ReactNode }) {
+export function TorrentClients({ first, address, connection }: { /** Nothing is above it on the page. */ first: boolean; address: URL; connection: (urlBase: string) => ReactNode }) {
   const { t } = useTranslation();
   const settings = useSettings();
   const save = usePatchSettings();
@@ -105,7 +105,6 @@ export function TorrentClients({ address, connection }: { address: URL; connecti
         saved = true;
         const stored = list.find((c) => c.id === client.id);
         if (stored) setEditing((current) => (current && current.initial.id === stored.id ? { initial: stored, saved: true, revision: answer.revision } : current));
-        client = { ...client, password: MASK };
       }
       setEditing((current) => (current?.initial.id === open.initial.id ? null : current));
     } catch (error) {
@@ -131,7 +130,7 @@ export function TorrentClients({ address, connection }: { address: URL; connecti
 
   return (
     <SettingGroup id="torrent-clients" className="max-w-3xl space-y-6">
-      <header className="border-t pt-6">
+      <header className={first ? undefined : "border-t pt-6"}>
         <h2 id="torrent-clients-label" className="font-medium">
           {t("torrent_clients.title")}
         </h2>
@@ -250,9 +249,12 @@ function PolicyLine({ client, account }: { client: TorrentClient; account?: Acco
   const policy = policyOf(client);
   if (refused || !policy || !account)
     return (
-      <Status tone="warning" wrap className="text-xs">
-        {refused === "no_choice" ? t("torrent_clients.refuses.no_choice") : t("torrent_clients.refuses.no_account")}
-      </Status>
+      <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+        <Status tone="warning" wrap>
+          {refused === "no_choice" ? t("torrent_clients.refuses.no_choice") : t("torrent_clients.refuses.no_account")}
+        </Status>
+        {account && <span className="text-muted-foreground min-w-0 break-words">{account.name}</span>}
+      </p>
     );
   return (
     <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
@@ -289,7 +291,7 @@ function Login({ client }: { client: TorrentClient }) {
         <span className="min-w-0 truncate font-mono" title={client.username}>
           {client.username}
         </span>
-        <IconButton size="icon-xs" label={t("torrent_clients.copy_username", { name: client.name })} onClick={() => done(copyText(client.username))}>
+        <IconButton size="icon-xs" className="max-sm:size-9" label={t("torrent_clients.copy_username", { name: client.name })} onClick={() => done(copyText(client.username))}>
           <Copy />
         </IconButton>
       </span>
@@ -300,7 +302,7 @@ function Login({ client }: { client: TorrentClient }) {
           ••••••••
         </span>
         {/* The clipboard write starts inside the click (copyPending), so Safari accepts it. */}
-        <IconButton size="icon-xs" label={t("torrent_clients.copy_password", { name: client.name })} onClick={() => done(copyPending(passwordOf(client.id)))}>
+        <IconButton size="icon-xs" className="max-sm:size-9" label={t("torrent_clients.copy_password", { name: client.name })} onClick={() => done(copyPending(passwordOf(client.id)))}>
           <Copy />
         </IconButton>
       </span>
@@ -433,6 +435,13 @@ function ClientSheet({
                   {t("torrent_clients.sheet.policy", { service: serviceNames[account.service] })}
                 </p>
                 {moved && !policy && <p className="text-muted-foreground text-xs">{t("torrent_clients.sheet.choose_again")}</p>}
+                {/* Above the choice, so a phone shows it before the Save button. */}
+                {!policy && (
+                  <p className="flex items-start gap-2 text-xs text-warning-text">
+                    <TriangleAlert className="mt-px size-3.5 shrink-0" />
+                    {t("torrent_clients.sheet.no_choice")}
+                  </p>
+                )}
                 <OptionCards
                   label={t("torrent_clients.sheet.policy", { service: serviceNames[account.service] })}
                   // Nothing is chosen until someone does.
@@ -446,18 +455,6 @@ function ClientSheet({
                   }))}
                   onChange={(value) => set({ downloads: value === "downloads" })}
                 />
-                {!policy && (
-                  <p className="flex items-start gap-2 text-xs text-warning-text">
-                    <TriangleAlert className="mt-px size-3.5 shrink-0" />
-                    {t("torrent_clients.sheet.no_choice")}
-                  </p>
-                )}
-                {account.service === "real_debrid" && policy === "strict" && (
-                  <p className="flex items-start gap-2 text-xs text-warning-text">
-                    <TriangleAlert className="mt-px size-3.5 shrink-0" />
-                    {t("torrent_clients.sheet.real_debrid_strict")}
-                  </p>
-                )}
               </div>
             )}
           </FieldGroup>
@@ -501,7 +498,14 @@ function Password({ existing, saved, value, onChange }: { existing: boolean; sav
       />
       {existing && (
         <Button type="button" variant="outline" size="sm" onClick={() => onChange(renewed || !kept ? MASK : "")}>
-          {renewed || !kept ? t("torrent_clients.sheet.password_keep") : t("torrent_clients.sheet.password_renew")}
+          {renewed || !kept ? (
+            t("torrent_clients.sheet.password_keep")
+          ) : (
+            <>
+              <KeyRound />
+              {t("settings.secret.generate")}
+            </>
+          )}
         </Button>
       )}
     </Field>

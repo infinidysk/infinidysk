@@ -107,6 +107,18 @@ export function Empty({ title, action, children }: { title: string; action?: Rea
   );
 }
 
+/** One fact of a detail view, in a `dl` with two columns. */
+export function Fact({ label, children, title }: { label: string; children: ReactNode; title?: string }) {
+  return (
+    <>
+      <dt className="text-muted-foreground">{label}</dt>
+      <dd className="min-w-0 wrap-anywhere tabular-nums" title={title}>
+        {children}
+      </dd>
+    </>
+  );
+}
+
 /** A settings category: title, description and header actions above its fields. */
 export function SettingsSection({
   title,
