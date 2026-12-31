@@ -865,7 +865,9 @@ impl Discovery {
             let Some(item) = db.item(id).await.map_err(|e| e.to_string())? else {
                 continue;
             };
+            // Its torrent clients are not read, so nothing is known of their categories.
             if holy
+                && item.kind != ItemKind::TorrentFile
                 && let Some(folder) = item
                     .path
                     .strip_prefix("/content/")
