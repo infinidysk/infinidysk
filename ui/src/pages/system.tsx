@@ -580,13 +580,14 @@ function useReading(list: RefObject<HTMLElement | null>) {
   const [selecting, setSelecting] = useState(false);
   useEffect(() => {
     const element = list.current!;
-    // Everything below the top bar counts as in sight, however far down. A fling can carry the list's top from below the
-    // window to above it at once, and an observer of the window alone sees no change then.
-    const watch = new IntersectionObserver(([entry]) => setScrolled(!entry!.isIntersecting), { rootMargin: "-48px 0px 1000000px" });
+    // Everything further down counts as in sight. A fling can carry the marker from below the window to above it at once,
+    // and an observer of the window alone sees no change then.
+    const watch = new IntersectionObserver(([entry]) => setScrolled(!entry!.isIntersecting), { rootMargin: "0px 0px 1000000px" });
     watch.observe(element.firstElementChild!);
     const select = () => {
       const selection = getSelection();
-      setSelecting(!!selection && !selection.isCollapsed && element.contains(selection.anchorNode));
+      // Also one that starts above the list and ends in it.
+      setSelecting(!!selection && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(element));
     };
     document.addEventListener("selectionchange", select);
     return () => {
@@ -613,6 +614,8 @@ function Logs() {
     queryFn: () => body(api.GET("/api/v1/logs", { params: { query: { level, task } } })),
     refetchInterval: 3000,
     placeholderData: keepPreviousData,
+    // A level that is opened again while the list holds starts from its current entries, not from those of last time.
+    gcTime: 0,
   });
   const entries = useMemo(() => withIds(logs.data ?? []), [logs.data]);
   const matches = (e: LogRow) => !search || `${e.message} ${e.fields} ${e.target}`.toLowerCase().includes(search);
@@ -622,8 +625,8 @@ function Logs() {
   const [held, setHeld] = useState<{ view: string; entries: LogRow[] }>();
   const view = `${level} ${task ?? ""}`;
   useEffect(() => {
-    if (!hold) setHeld(undefined);
-    else if (!logs.isPlaceholderData) setHeld((h) => (h?.view === view ? h : { view, entries }));
+    if (!hold || logs.isPlaceholderData) setHeld(undefined);
+    else setHeld((h) => (h?.view === view ? h : { view, entries }));
   }, [hold, view, entries, logs.isPlaceholderData]);
   const still = hold && held?.view === view ? held.entries : undefined;
   const waiting = useMemo(() => {
@@ -648,7 +651,11 @@ function Logs() {
           size="icon"
           variant={paused ? "secondary" : "outline"}
           label={paused ? t("system.logs.follow") : t("system.logs.pause")}
-          onClick={() => setPaused(!paused)}
+          onClick={() => {
+            // Selected text holds the list as well.
+            if (paused) getSelection()?.removeAllRanges();
+            setPaused(!paused);
+          }}
         >
           {paused ? <Play /> : <Pause />}
         </IconButton>
@@ -706,7 +713,8 @@ function Logs() {
       <NotRefreshed query={logs} className="mb-3" />
       {/* The bar also shows when no held entry matches the filter, because one that came later may. */}
       <div ref={list}>
-        <div aria-hidden className="h-px" />
+        {/* The marker of `useReading`. Below `lg` it sits as much higher as the top bar covers. */}
+        <div aria-hidden className="pointer-events-none relative -top-12 h-px lg:top-0" />
         {/* It takes no height, so nothing moves when it shows, and it sits where rows are mostly empty. */}
         <div className="sticky top-14 z-10 flex h-0 justify-end pr-2 lg:top-2">
           {/* The number of new entries grows all the time, so only that the list holds is announced. */}

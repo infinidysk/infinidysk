@@ -25,6 +25,8 @@ async function openLogs(page: Page, count = WINDOW) {
     news: (n: number) => page.getByText(msg("system.logs.new", { count: n }), { exact: true }),
     latest: page.getByRole("button", { name: msg("system.logs.latest") }),
     pause: page.getByRole("button", { name: msg("system.logs.pause") }),
+    follow: page.getByRole("button", { name: msg("system.logs.follow") }),
+    title: page.getByRole("heading", { name: msg("system.logs.title"), exact: true }),
     arrive: async (more: number) => {
       count += more;
       const answer = page.waitForResponse("**/api/v1/logs?*");
@@ -35,7 +37,7 @@ async function openLogs(page: Page, count = WINDOW) {
 }
 
 test("logs hold still while someone reads or selects them, and go on when asked", async ({ signedIn: page }) => {
-  const { row, news, latest, pause, arrive } = await openLogs(page);
+  const { row, news, latest, pause, title, arrive } = await openLogs(page);
 
   // At the top, new entries come in.
   await arrive(1);
@@ -64,16 +66,26 @@ test("logs hold still while someone reads or selects them, and go on when asked"
   await expect(row(103)).toHaveCount(0);
   await latest.press("Enter");
   await expect(row(103)).toBeVisible();
-  await expect(page.getByRole("heading", { name: msg("system.logs.title"), exact: true })).toBeFocused();
+  await expect(title).toBeFocused();
+
+  // Another level starts from the entries of now, also when it was open before. Only the level on screen asks for new ones.
+  const [info, debug] = [msg("system.logs.level.info"), msg("system.logs.level.debug")].map((name) => page.getByRole("radio", { name, exact: true }));
+  await debug!.click();
+  await expect(debug!).toBeChecked();
+  await info!.click();
+  await arrive(1);
+  await pause.click();
+  await debug!.click();
+  await expect(row(104)).toBeVisible();
 });
 
 test("a list that holds says what came, also while it has no entry to show", async ({ signedIn: page }) => {
-  const { row, news, latest, pause, arrive } = await openLogs(page, 0);
+  const { row, news, latest, pause, follow, title, arrive } = await openLogs(page, 0);
   await pause.click();
   await arrive(1);
   await expect(page.getByText(msg("system.logs.empty"))).toBeVisible();
   await expect(news(1)).toBeVisible();
-  await page.getByRole("button", { name: msg("system.logs.follow") }).click();
+  await follow.click();
   await expect(row(1)).toBeVisible();
 
   // Only an entry that came later matches the filter.
@@ -87,12 +99,13 @@ test("a list that holds says what came, also while it has no entry to show", asy
   await expect(row(2)).toBeVisible();
   await expect(latest).toHaveCount(0);
 
-  // The list still holds after it was empty.
+  // Selected text holds the list too, also when the selection starts above it. "Follow" ends both.
   await filter.clear();
-  await arrive(58);
-  await row(30).scrollIntoViewIfNeeded();
-  await expect(latest).toBeVisible();
+  await title.evaluate((from, to) => getSelection()!.setBaseAndExtent(from, 0, to!, 1), await row(1).elementHandle());
   await arrive(1);
   await expect(news(1)).toBeVisible();
-  await expect(row(61)).toHaveCount(0);
+  await expect(row(3)).toHaveCount(0);
+  await pause.click();
+  await follow.click();
+  await expect(row(3)).toBeVisible();
 });
