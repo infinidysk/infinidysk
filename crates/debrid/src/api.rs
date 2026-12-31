@@ -163,7 +163,7 @@ impl Line {
         let gate = self.gate(self.rates.links.0);
         if gate.limits.every != limits.every {
             let mut paths = self.paths.lock().unwrap_or_else(PoisonError::into_inner);
-            paths.insert(self.rates.links.0, Gate::new(limits));
+            paths.insert(self.rates.links.0, gate.relimited(limits));
         }
     }
 

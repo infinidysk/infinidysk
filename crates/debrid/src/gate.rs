@@ -356,6 +356,15 @@ impl Gate {
         })
     }
 
+    /// A new gate with other `limits`. What just went through this one counts for its burst.
+    pub(crate) fn relimited(&self, limits: Limits) -> Arc<Self> {
+        let ahead = self.lock().due.saturating_duration_since(Instant::now());
+        let used = ahead.div_duration_f64(self.limits.every);
+        let gate = Self::new(limits);
+        gate.lock().due += limits.every.mul_f64(used);
+        gate
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -538,6 +547,25 @@ mod tests {
         assert!(second.is_err(), "one place stays free");
         // The one that gave up must not block the queue.
         gate.enter(&player(60)).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_of_limits_gives_no_second_burst() {
+        for (before, in_first_minute) in [(1, 28 + 60), (40, 28 + 60)] {
+            let gate = Gate::new(Limits::rate(Duration::from_secs(5), 40));
+            for _ in 0..before {
+                gate.enter(&player(600)).await.unwrap();
+            }
+            let gate = gate.relimited(Limits::rate(Duration::from_secs(1), 28));
+            let begun = Instant::now();
+            let mut sent = before;
+            while begun.elapsed() < Duration::from_mins(1) {
+                gate.enter(&player(600)).await.unwrap();
+                sent += 1;
+            }
+            assert!(sent <= in_first_minute + 1, "{before}: {sent}");
+            assert!(sent >= in_first_minute - 1, "{before}: {sent}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
