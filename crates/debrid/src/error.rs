@@ -74,10 +74,13 @@ impl Error {
 }
 
 /// Why an account serves nothing for now. Nothing else ends open readers.
+/// [`Account::resume`](crate::Account::resume) lifts `Unchecked`, `Unauthorized` and `Plan`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Suspension {
     /// Switched off in the settings.
     Disabled,
+    /// In use again, but nobody has seen yet that it still belongs to the same user.
+    Unchecked,
     /// Deleted from the settings.
     Removed,
     /// The settings now hold another token for this account.
@@ -92,6 +95,7 @@ impl fmt::Display for Suspension {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Disabled => "the debrid account is disabled",
+            Self::Unchecked => "the debrid account has not been checked yet",
             Self::Removed => "the debrid account was removed",
             Self::Replaced => "the debrid account was reconnected",
             Self::Unauthorized => "the debrid service rejected the account's token",

@@ -13,7 +13,7 @@ use infinidysk_debrid::{Account, Error, FileRef, ReadEvent, ReadMode, match_file
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
 use super::select::{fits_copy, folder};
-use super::{Phase, Step, Stop, Torrents, phase, sentence};
+use super::{Phase, SHOWING, Step, Stop, Torrents, phase, sentence};
 use crate::handoff::HandoffWriter;
 
 /// Verification reads at once, over all jobs. The file hosts advise at most four
@@ -72,7 +72,7 @@ impl Torrents {
             .await
             .map_err(Stop::End)?;
         // Every file of the torrent has to match, not only the wanted ones.
-        let ids = match_files(&remote, &layout.files).map_err(|e| self.stop(&e))?;
+        let ids = match_files(&remote, &layout.files).map_err(|e| self.on_error(&e))?;
         let mut files = Vec::with_capacity(choice.picks.len());
         for pick in choice.picks {
             let id = &ids[pick.at];
@@ -161,7 +161,7 @@ impl Torrents {
             .buffer_unordered(AT_ONCE)
             .try_collect()
             .await
-            .map_err(|e| self.unread(&e))?;
+            .map_err(|e| self.unread(job, &e))?;
         let mut copies: Copies = vec![None; draft.files.len()];
         for (at, read) in read {
             draft.files[at].proof = read.proof;
@@ -171,11 +171,15 @@ impl Torrents {
     }
 
     /// A file that cannot be read may be readable later: an item is not lost before the
-    /// service says so about the item itself.
-    fn unread(&self, error: &Error) -> Stop {
+    /// service says so about the item itself. Real-Debrid still fills in its links for a
+    /// while after it calls an item complete.
+    fn unread(&self, job: &TorrentJob, error: &Error) -> Stop {
         match error {
+            Error::Unavailable(why) if job.attempts < SHOWING => {
+                Stop::Wait(self.glance(job), format!("Waiting for the files: {why}"))
+            }
             Error::Gone | Error::NotCached => Stop::Backoff(sentence(&error.to_string())),
-            error => self.stop(error),
+            error => self.on_error(error),
         }
     }
 

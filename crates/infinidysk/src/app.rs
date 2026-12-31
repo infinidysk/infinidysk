@@ -25,6 +25,7 @@ use infinidysk_nntp::{
 };
 use infinidysk_queue::Queue;
 use infinidysk_queue::import::{self, Output, Verifier};
+use infinidysk_queue::torrents::Torrents;
 use infinidysk_stream::{Budget, Cache, CacheConfig, DiskConfig, Fault};
 use infinidysk_vfs::{ReadAhead, ReadVersion, Tracing, Vfs};
 use infinidysk_webdav::{Access, Auth as DavAuth, WebDav};
@@ -451,7 +452,7 @@ pub struct DatabaseUnreachable(String);
 ///    stored suspension holds from here on. No service is waited for.
 /// 6. The queue, restored, with its rules and categories. It does not run yet.
 /// 7. The virtual filesystem and the handoff writer.
-/// 8. The queue worker.
+/// 8. The queue worker, then the torrent worker. Without torrent jobs it sleeps.
 /// 9. Health checks, then the playback damage recorder.
 /// 10. Read recording, then the FUSE mount (Linux, when it is on).
 /// 11. The task that saves read times, then metrics.
@@ -479,7 +480,9 @@ pub struct DatabaseUnreachable(String);
 /// 2. Fire `cancel`, `WebDAV` shutdown and the write cutoff, because the server can also
 ///    end without `cancel`.
 /// 3. Wait for the repair task, at most `DRAIN`; abort it after that.
-/// 4. Abort the queue worker, the debrid task, health checks, Arr discovery, cleanup, the library,
+/// 4. Stop the torrent worker and its submissions and wait for them, at most `DRAIN`. A job
+///    goes on at the next start from what is stored.
+///    Abort the queue worker, the debrid task, health checks, Arr discovery, cleanup, the library,
 ///    maintenance, the update check, the warm task and the statistics task. An abort
 ///    asks; nothing waits for these tasks to end.
 /// 5. Stop the PostgreSQL migration worker and wait for it.
@@ -525,6 +528,18 @@ pub async fn serve_with_primary(
     vars: impl IntoIterator<Item = (String, String)>,
     cancel: CancellationToken,
     ready: impl FnOnce() + Send,
+    primary: Option<PrimaryHooks>,
+) -> anyhow::Result<Exit> {
+    Box::pin(run(listener, boot, vars, cancel, |_| ready(), primary)).await
+}
+
+/// [`serve_with_primary`], whose `ready` also gets the torrent jobs.
+pub(crate) async fn run(
+    listener: TcpListener,
+    boot: &Boot,
+    vars: impl IntoIterator<Item = (String, String)>,
+    cancel: CancellationToken,
+    ready: impl FnOnce(&Arc<Torrents>) + Send,
     primary: Option<PrimaryHooks>,
 ) -> anyhow::Result<Exit> {
     #[cfg(debug_assertions)]
@@ -637,6 +652,9 @@ pub async fn serve_with_primary(
     });
     let analyzes = crate::probe::available(&boot.ffprobe).await;
     let worker = start_worker(&queue, health_rx.clone(), analyzes);
+    let torrents = crate::torrents::start(&queue, debrid.accounts(), &vfs, &handoff)
+        .await
+        .context("loading the torrent jobs")?;
     let config = Arc::new(RwLock::new(store));
     let sab =
         Sab::new(Arc::clone(&queue), Arc::clone(&config)).context("building the NZB fetcher")?;
@@ -869,13 +887,6 @@ pub async fn serve_with_primary(
             tokio::join!(copies, trim);
         })
     });
-    let torrents = crate::torrents::load(&queue, debrid.accounts(), &vfs, &handoff)
-        .await
-        .context("loading the torrent jobs")?;
-    let torrent_task = spawn_named("torrents", {
-        let torrents = Arc::clone(&torrents);
-        async move { torrents.run().await }
-    });
     let restart = Arc::new(AtomicBool::new(false));
     let backups = Arc::new(
         crate::backup::Backups::new(crate::backup::Parts {
@@ -942,7 +953,7 @@ pub async fn serve_with_primary(
         queue: Arc::clone(&queue),
         client: Arc::clone(&client),
         debrid,
-        torrents,
+        torrents: Arc::clone(&torrents),
         vfs: Arc::clone(&vfs),
         health,
         repairs,
@@ -985,7 +996,7 @@ pub async fn serve_with_primary(
     }
     drop(unread);
     info!(addr = %listener.local_addr()?, "listening");
-    ready();
+    ready(&torrents);
     let write_cutoff = crate::listener::WriteCutoff::new();
     let listener = crate::listener::Listener::new(listener, crate::listener::WRITE_TIMEOUT)
         .with_cutoff(write_cutoff.clone());
@@ -1029,9 +1040,14 @@ pub async fn serve_with_primary(
         let _ = task.await;
     }
     pin_task.abort();
+    if tokio::time::timeout(DRAIN, torrents.stop()).await.is_err() {
+        warn!(
+            reason = "a torrent job did not stop in time",
+            "it goes on after the next start"
+        );
+    }
     worker.abort();
     debrid_task.abort();
-    torrent_task.abort();
     health_task.abort();
     discovery_task.abort();
     cleanup_task.abort();

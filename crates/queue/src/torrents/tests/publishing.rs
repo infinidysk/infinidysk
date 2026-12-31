@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
-use infinidysk_testkit::debrid::{HostFault, Stage, Target, When};
+use infinidysk_testkit::debrid::{HostFault, Shape, Stage, Target, When};
 use infinidysk_testkit::{LoopbackServer, post};
 
 use super::*;
@@ -273,6 +273,38 @@ async fn unreadable_files_are_not_published() {
         let torrents = rig.boot();
         let job = torrents.finish_job(id).await;
         assert_eq!(job.state, TorrentState::Completed, "{job:?}");
+        rig.database.close().await;
+    }
+}
+
+/// Real-Debrid calls an item complete before it has a link for every file. The job looks
+/// again soon at first, and only later as after a failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_links_are_waited_for() {
+    for rig in Rig::each(Options::real_debrid).await {
+        let mut pack = Pack::builder("Pack");
+        for name in ["One", "Two", "Three"] {
+            pack = pack.file(&format!("Part {name}.mkv"), 400_000);
+        }
+        let pack = pack.build();
+        ready(&rig, &pack, &[0, 1, 2]);
+        rig.fake.shape(&pack, Shape::LinkMissing);
+        let mut torrents = rig.boot();
+        let slow = Duration::from_mins(1);
+        let timing = &mut Arc::get_mut(&mut torrents).unwrap().timing;
+        (timing.backoff, timing.backoff_most) = (slow, slow);
+        let id = torrents.store(strict(&pack)).await.id;
+        torrents.bring_to(id, TorrentState::Verifying).await;
+        for looks in 1..=SHOWING + 1 {
+            // The way to this state ended with the first look.
+            if looks > 1 {
+                torrents.drive(rig.job(id).await, None, None).await;
+            }
+            let job = rig.job(id).await;
+            assert_eq!((job.state, job.attempts), (TorrentState::Verifying, looks));
+            let wait = job.retry_at.unwrap() - job.updated_at;
+            assert_eq!(wait == ms(slow), looks > SHOWING, "{looks}: {wait} ms");
+        }
         rig.database.close().await;
     }
 }

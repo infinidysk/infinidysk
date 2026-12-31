@@ -278,23 +278,22 @@ impl Debrid {
         &self.accounts
     }
 
-    /// Makes [`Accounts`] those of `entries`, with the ones that are `fresh` suspended from
-    /// the start unless they may serve.
+    /// Makes [`Accounts`] those of `entries`. One that is `fresh` starts unchecked. It is let
+    /// go when it may serve, or gets the suspension it was left with.
     fn set_up(&self, entries: &[Entry], fresh: impl Fn(Uuid) -> bool) {
-        let waits = |e: &Entry| fresh(e.config.id) && (e.held || e.outage.is_some());
-        // An account that starts switched off is suspended before anyone can get it.
-        self.accounts.apply(
-            entries
-                .iter()
-                .map(|e| AccountConfig {
-                    enabled: e.config.enabled && !waits(e),
-                    ..e.config.clone()
-                })
-                .collect(),
-        );
-        for entry in entries.iter().filter(|e| e.config.enabled && waits(e)) {
-            if let Some(account) = self.accounts.get(entry.config.id) {
-                account.suspend(entry.why_held());
+        self.accounts
+            .apply(entries.iter().map(|e| e.config.clone()).collect());
+        for entry in entries
+            .iter()
+            .filter(|e| e.config.enabled && fresh(e.config.id))
+        {
+            let Some(account) = self.accounts.get(entry.config.id) else {
+                continue;
+            };
+            if let Some(why) = entry.outage.as_ref().and_then(|o| suspension(o.state)) {
+                account.suspend(why);
+            } else if !entry.held {
+                account.resume();
             }
         }
     }
@@ -710,8 +709,7 @@ impl Debrid {
             return Look::Suspended(UNPAID.to_owned());
         }
         if account.suspension().is_some() {
-            account.resume();
-            if account.suspension().is_some() {
+            if !account.resume() {
                 // Only a change of the settings suspends it for good, and that look is next.
                 return Look::Outdated;
             }
@@ -761,17 +759,6 @@ impl Debrid {
         }
         entry.silence = Some(reason.clone());
         Look::Silent(reason)
-    }
-}
-
-impl Entry {
-    /// Why it serves nothing before anyone looked at it.
-    fn why_held(&self) -> Suspension {
-        // No suspension says "not confirmed yet"; this one is about the token too.
-        self.outage
-            .as_ref()
-            .and_then(|o| suspension(o.state))
-            .unwrap_or(Suspension::Replaced)
     }
 }
 

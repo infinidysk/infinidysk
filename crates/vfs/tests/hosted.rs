@@ -198,33 +198,34 @@ async fn a_file_waits_for_its_account_and_works_again_after_it_returns() {
     let mut playing = open(&library, &vfs, 0).await.unwrap();
     read(&mut playing, &library, 0, 0..MB).await.unwrap();
 
-    library.account().suspend(Suspension::Disabled);
+    library.account().suspend(Suspension::Plan);
     assert_eq!(
         revoked.next().await,
         Some(infinidysk_vfs::Revoked::Account(ACCOUNT))
     );
-    let disabled = Debrid::Suspended(Suspension::Disabled);
+    let suspended = Debrid::Suspended(Suspension::Plan);
     // Buffered bytes are not served either.
     let error = playing.read(&mut [0; 10]).await.unwrap_err();
-    assert_eq!(*hosted(&error), disabled);
+    assert_eq!(*hosted(&error), suspended);
     let refused = open(&library, &vfs, 0).await.err().unwrap();
     assert!(
-        matches!(&refused, Error::Hosted(e) if *e == disabled),
+        matches!(&refused, Error::Hosted(e) if *e == suspended),
         "{refused:?}"
     );
     assert!(vfs.open_analysis(&library.files[0]).await.is_err());
 
-    library.account().resume();
+    assert!(library.account().resume());
     let mut again = open(&library, &vfs, 0).await.unwrap();
     read(&mut again, &library, 0, 0..MB).await.unwrap();
     let error = playing.read(&mut [0; 10]).await.unwrap_err();
-    assert_eq!(*hosted(&error), disabled, "an ended reader stays ended");
+    assert_eq!(*hosted(&error), suspended, "an ended reader stays ended");
 
     // Gone from the settings, and back under the same id.
     library.accounts.apply(vec![]);
     let gone = open(&library, &vfs, 0).await.err().unwrap();
     assert!(matches!(gone, Error::Hosted(_)), "{gone:?}");
     library.accounts.apply(vec![config(&library.fake)]);
+    assert!(library.account().resume());
     let mut again = open(&library, &vfs, 0).await.unwrap();
     read(&mut again, &library, 0, 0..MB).await.unwrap();
 }

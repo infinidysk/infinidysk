@@ -488,3 +488,35 @@ async fn the_worker_finishes_what_is_submitted() {
         rig.database.close().await;
     }
 }
+
+/// The application stops while a submission waits for the service. Nothing keeps running,
+/// and the next start finds what the service made of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_ends_the_worker_and_open_submissions() {
+    for rig in Rig::all().await {
+        let torrents = rig.boot();
+        let pack = season("Pack");
+        rig.hold(&pack, FAST);
+        torrents.crash.arm(Point::AddAnswered);
+        let worker = tokio::spawn({
+            let torrents = Arc::clone(&torrents);
+            async move { torrents.run().await }
+        });
+        let submission = tokio::spawn({
+            let (torrents, pack) = (Arc::clone(&torrents), pack.clone());
+            async move { torrents.submit(grab(&pack)).await }
+        });
+        torrents.crash.reached().await;
+        let stopped = tokio::time::timeout(Duration::from_secs(5), torrents.stop());
+        stopped.await.expect("it stops at once");
+        assert_eq!(torrents.busy.ids().len(), 0);
+        worker.await.unwrap();
+        let job = submission.await.unwrap().unwrap().job;
+        assert_eq!(job.state, TorrentState::Adding, "it was not refused");
+
+        let job = rig.boot().finish_job(job.id).await;
+        assert_eq!(job.state, TorrentState::Completed, "{job:?}");
+        assert_eq!(rig.fake.created().len(), 1);
+        rig.database.close().await;
+    }
+}

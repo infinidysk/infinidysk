@@ -431,6 +431,7 @@ impl Rig {
             token: self.fake.token(),
             enabled: true,
         }]);
+        assert!(accounts.get(ACCOUNT).unwrap().resume());
         let queue = Arc::new(Queue::new(self.db().clone(), Arc::new(client)));
         queue.set_handoff(Arc::clone(&self.files) as _);
         let reader = Arc::new(Reads {
@@ -557,7 +558,13 @@ impl Torrents {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         });
-        reached.await.expect("the job gets there")
+        let Ok(job) = reached.await else {
+            panic!(
+                "not {state:?}: {:?}",
+                self.db.torrent_job(id).await.unwrap()
+            );
+        };
+        job
     }
 
     /// Waits until no task works on a job any more.

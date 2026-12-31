@@ -39,7 +39,8 @@ pub(crate) const RATES: Rates = Rates {
 /// Items per page when the whole list is read.
 const LIST: u64 = 1000;
 const TOTAL: HeaderName = HeaderName::from_static("x-total-count");
-/// Most links opened to find a file whose link is not in its place.
+/// Most links asked about to find a file whose link is not in its place, or to prove that
+/// it is lost.
 // ponytail: the place is not remembered, so each new link to such a file searches again.
 const MAX_SEARCH: usize = 64;
 /// The files that get a link of their own. One other selected file, such as a subtitle,
@@ -293,7 +294,7 @@ pub(crate) async fn list(api: Api<'_>, offset: u64, limit: u64) -> Result<Entrie
 
 /// Everything the account holds of `hash`, with details.
 pub(crate) async fn find(api: Api<'_>, hash: InfoHash) -> Result<Vec<Remote>, Error> {
-    let listed = whole(LIST, |at| Box::pin(list(api, at, LIST))).await?;
+    let listed = whole(LIST, |at, limit| Box::pin(list(api, at, limit))).await?;
     let mut found = Vec::new();
     for entry in listed.into_iter().filter_map(|l| l.remote) {
         if entry.is(hash)
@@ -405,7 +406,8 @@ fn linked<'a>(
         .iter()
         .position(|f| f.id == file.file)
         .ok_or(Error::Changed)?;
-    if links.len() == 1 && selected.len() > 1 {
+    // Only a selection with another kind of file in it becomes one archive.
+    if links.len() == 1 && selected.len() > 1 && selected.iter().any(|f| !streams(base(f))) {
         return Err(Error::Refused(
             "Real-Debrid packed several files of this torrent into one archive.".to_owned(),
         ));
@@ -425,11 +427,6 @@ fn linked<'a>(
     Ok((selected, place))
 }
 
-/// The order in which to try the links of an item for the file at `place`.
-fn likely_first(place: usize, links: usize) -> impl Iterator<Item = usize> {
-    std::iter::once(place).chain((0..links).filter(move |&i| i != place))
-}
-
 #[derive(Deserialize)]
 struct Checked {
     filename: String,
@@ -437,8 +434,41 @@ struct Checked {
     supported: u8,
 }
 
-/// Whether the file behind a link of `file`'s item is still there. Makes no delivery link
-/// and uses no traffic.
+/// Where a link of an item leads, seen from one file.
+enum Leads {
+    ToFile,
+    Elsewhere,
+    /// Nowhere now, or nobody knows, with what that says about the file it belongs to.
+    Nowhere(FileState),
+}
+
+/// Asks where `link` leads. Makes no delivery link and uses no traffic.
+async fn ask(api: Api<'_>, link: &str, file: &RemoteFile) -> Result<Leads, Error> {
+    let path = "unrestrict/check";
+    let request = api.request(Method::POST, path)?.form(&[("link", link)]);
+    let answer = api.send(path, request).await?;
+    if answer.status.is_success() {
+        let found: Checked = read(&answer)?;
+        return Ok(if found.supported == 0 || found.filesize == 0 {
+            Leads::Nowhere(FileState::Unknown)
+        } else if found.filesize == file.size && compatible(&found.filename, base(file)) {
+            Leads::ToFile
+        } else {
+            Leads::Elsewhere
+        });
+    }
+    let state = match answer.json::<Problem>().and_then(|p| p.error_code) {
+        Some(24) => FileState::Missing,
+        // Links die of age with these, but an outage sounds the same.
+        Some(7 | 19 | 35) => FileState::Unavailable,
+        Some(17 | 25) => FileState::Unknown,
+        None if answer.status != StatusCode::TOO_MANY_REQUESTS => FileState::Unknown,
+        _ => return settled(api, answer).map(|_| Leads::Nowhere(FileState::Unknown)),
+    };
+    Ok(Leads::Nowhere(state))
+}
+
+/// Whether the file behind a link of `file`'s item is still there.
 ///
 /// The order of the links is only a hint. So a dead link proves something about this very
 /// file only once every other link is known to lead to another file.
@@ -453,39 +483,29 @@ pub(crate) async fn check(api: Api<'_>, file: &FileRef) -> Result<FileState, Err
     let Ok((selected, place)) = linked(&remote, &links, file) else {
         return Ok(FileState::Unknown);
     };
-    if has_twin(selected[place], selected.iter().copied()) || links.len() > MAX_SEARCH {
+    let ours = selected[place];
+    if has_twin(ours, selected.iter().copied()) {
         return Ok(FileState::Unknown);
     }
+    let expected = match ask(api, &links[place], ours).await? {
+        Leads::ToFile => return Ok(FileState::Present),
+        Leads::Elsewhere => None,
+        Leads::Nowhere(state) => Some(state),
+    };
+    if links.len() > MAX_SEARCH {
+        // Too many calls for a proof, so it stays a suspicion.
+        return Ok(match expected {
+            Some(FileState::Missing | FileState::Unavailable) => FileState::Unavailable,
+            _ => FileState::Unknown,
+        });
+    }
     // The weakest statement about a link that may be the one of this file.
-    let mut weakest = None;
-    let path = "unrestrict/check";
-    for i in likely_first(place, links.len()) {
-        let request = api
-            .request(Method::POST, path)?
-            .form(&[("link", &links[i])]);
-        let answer = api.send(path, request).await?;
-        let state = if answer.status.is_success() {
-            let found: Checked = read(&answer)?;
-            let name = compatible(&found.filename, base(selected[place]));
-            if found.supported == 0 || found.filesize == 0 {
-                FileState::Unknown
-            } else if found.filesize == file.size && name {
-                return Ok(FileState::Present);
-            } else {
-                continue;
-            }
-        } else {
-            match answer.json::<Problem>().and_then(|p| p.error_code) {
-                Some(24) => FileState::Missing,
-                // Links die of age with these, but an outage sounds the same.
-                Some(7 | 19 | 35) => FileState::Unavailable,
-                Some(17 | 25) => FileState::Unknown,
-                None if answer.status != StatusCode::TOO_MANY_REQUESTS => FileState::Unknown,
-                _ => {
-                    settled(api, answer)?;
-                    FileState::Unknown
-                }
-            }
+    let mut weakest = expected;
+    for link in others(&links, place) {
+        let state = match ask(api, link, ours).await? {
+            Leads::ToFile => return Ok(FileState::Present),
+            Leads::Elsewhere => continue,
+            Leads::Nowhere(state) => state,
         };
         weakest = Some(match (weakest, state) {
             (Some(FileState::Unknown), _) | (_, FileState::Unknown) => FileState::Unknown,
@@ -497,6 +517,11 @@ pub(crate) async fn check(api: Api<'_>, file: &FileRef) -> Result<FileState, Err
     Ok(weakest.unwrap_or(FileState::Unknown))
 }
 
+fn others(links: &[String], place: usize) -> impl Iterator<Item = &String> {
+    let others = links.iter().enumerate().filter(move |(i, _)| *i != place);
+    others.map(|(_, link)| link)
+}
+
 #[derive(Deserialize)]
 struct Unrestricted {
     filename: String,
@@ -504,13 +529,45 @@ struct Unrestricted {
     download: String,
 }
 
+/// Makes a delivery link from `link`. `None` if it leads to another file than `file`.
+async fn unrestrict(api: Api<'_>, link: &str, file: &RemoteFile) -> Result<Option<Url>, Fault> {
+    let path = RATES.links.0;
+    let request = api.request(Method::POST, path)?.form(&[("link", link)]);
+    let answer = api.send(path, request).await?;
+    if !answer.status.is_success() {
+        // Trying again within one read is no use for these, or a media scan hangs at every
+        // such file.
+        let refused = |why: &str| Fault::Final(Error::Refused(why.to_owned()));
+        match answer.json::<Problem>().and_then(|p| p.error_code) {
+            Some(35) => {
+                return Err(refused(
+                    "Real-Debrid does not hand out this file because of its name.",
+                ));
+            }
+            Some(24) => return Err(refused("Real-Debrid no longer has this file.")),
+            Some(7 | 19) => return Err(Fault::Final(Error::unavailable(LOST))),
+            _ => {}
+        }
+    }
+    let made: Unrestricted = read(&settled(api, answer)?)?;
+    if made.filesize != file.size || !compatible(&made.filename, base(file)) {
+        return Ok(None);
+    }
+    let url = made.download.parse();
+    url.map(Some)
+        .map_err(|_| Error::Malformed("no file link").into())
+}
+
+const LOST: &str = "Real-Debrid cannot serve this file right now";
+
 /// A new delivery link for `file`, after checking that the account still holds it. The
 /// order of the item's links is a hint. Name and size decide.
 pub(crate) async fn link(api: Api<'_>, file: &FileRef) -> Result<Url, Fault> {
     let (remote, links) = info(api, &file.remote).await?.ok_or(Error::Gone)?;
     file.confirm_for_link(&remote)?;
-    let (selected, place) = linked(&remote, &links, file).map_err(Fault::Link)?;
-    if has_twin(selected[place], selected.iter().copied()) {
+    let (selected, place) = linked(&remote, &links, file).map_err(Fault::Final)?;
+    let ours = selected[place];
+    if has_twin(ours, selected.iter().copied()) {
         return Err(Error::Refused(
             "Another file of this torrent has the same name and size, and Real-Debrid gives no \
              way to tell them apart."
@@ -518,43 +575,30 @@ pub(crate) async fn link(api: Api<'_>, file: &FileRef) -> Result<Url, Fault> {
         )
         .into());
     }
-    // A dead link may be the one of another file, so it does not end the search.
-    let mut dead = None;
-    let path = RATES.links.0;
-    for i in likely_first(place, links.len()).take(MAX_SEARCH) {
-        let request = api
-            .request(Method::POST, path)?
-            .form(&[("link", &links[i])]);
-        let answer = api.send(path, request).await?;
-        let code = answer.json::<Problem>().and_then(|p| p.error_code);
-        if let (false, Some(7 | 19 | 24 | 35)) = (answer.status.is_success(), code) {
-            // Trying again within one read is no use, or a media scan hangs at every such
-            // file.
-            dead.get_or_insert_with(|| {
-                Fault::Link(match code {
-                    Some(35) => Error::Refused(
-                        "Real-Debrid does not hand out this file because of its name.".to_owned(),
-                    ),
-                    Some(24) => Error::Refused("Real-Debrid no longer has this file.".to_owned()),
-                    _ => Error::unavailable("Real-Debrid cannot serve this file right now"),
-                })
-            });
-            continue;
-        }
-        let link: Unrestricted = read(&settled(api, answer)?)?;
-        if link.filesize == file.size && compatible(&link.filename, base(selected[place])) {
-            return link
-                .download
-                .parse()
-                .map_err(|_| Error::Malformed("no file link").into());
+    // A dead link in the right place is the answer. Every pack was in order so far.
+    if let Some(url) = unrestrict(api, &links[place], ours).await? {
+        return Ok(url);
+    }
+    // It leads to another file, so the order is of no help. Ask before making links.
+    let mut lost = false;
+    for link in others(&links, place).take(MAX_SEARCH) {
+        match ask(api, link, ours).await? {
+            Leads::ToFile => {
+                if let Some(url) = unrestrict(api, link, ours).await? {
+                    return Ok(url);
+                }
+            }
+            Leads::Elsewhere => {}
+            Leads::Nowhere(_) => lost = true,
         }
     }
-    Err(dead.unwrap_or_else(|| {
+    Err(Fault::Final(if lost {
+        Error::unavailable(LOST)
+    } else {
         Error::Refused(
             "None of Real-Debrid's links for this torrent has the name and size of this file."
                 .to_owned(),
         )
-        .into()
     }))
 }
 

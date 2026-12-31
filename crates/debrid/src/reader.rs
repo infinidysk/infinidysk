@@ -22,15 +22,15 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
-use tokio::sync::{Notify, OwnedSemaphorePermit};
+use tokio::sync::Notify;
 use tokio::task::AbortHandle;
-use tokio::time::{Instant, Sleep, sleep, sleep_until};
+use tokio::time::{Instant, Sleep, sleep, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use crate::account::Inner;
+use crate::account::{Inner, Place};
 use crate::error::{Error, Suspension};
-use crate::gate::{Class, Permit, Urgency};
+use crate::gate::{Class, Urgency};
 use crate::links::{Instead, Link};
 use crate::memory::{Lease, Memory};
 use crate::net::{Body, Fault, STALL};
@@ -45,9 +45,14 @@ const STEP: u64 = 1_000_000;
 /// Room kept for the next bytes off the connection. The HTTP client never reads more than
 /// 418 KB at once.
 const CHUNK: u64 = 450_000;
-/// The window of a fresh position. It grows to 5 / 2 of the bytes delivered in sequence, as
-/// the Usenet reader's does.
-const FIRST_WINDOW: u64 = 4_000_000;
+/// The window of a fresh position. It fits into the first piece, so a scan wastes little and
+/// takes no memory from others. It grows to 5 / 2 of the bytes delivered in sequence, as the
+/// Usenet reader's does.
+const FIRST_WINDOW: u64 = PIECE;
+/// Free window at which the next request follows a complete one, and the memory that
+/// read-ahead wants before it opens a request. With less it would take a little, wait for
+/// room and start over.
+const AHEAD: u64 = 4_000_000;
 const RAMP_NUM: u64 = 5;
 const RAMP_DEN: u64 = 2;
 /// Delivered bytes kept for a reader that goes back a little: a mount can see the reads of
@@ -57,8 +62,14 @@ const BEHIND: u64 = 1_000_000;
 const SKIP: u64 = 4_000_000;
 /// How long a request waits for room before it gives its connection up.
 const PARKED: Duration = Duration::from_secs(20);
-/// An open that nobody reads for this long gives its read-ahead memory back.
-const RESTING: Duration = Duration::from_mins(1);
+/// An open that nobody reads for this long gives its read-ahead memory back: when somebody
+/// waits for memory, and in any case.
+const RESTS_FOR_OTHERS: Duration = Duration::from_secs(10);
+const RESTS: Duration = Duration::from_mins(1);
+/// How long a link that is only suspected waits for another one before it is used again.
+const SUSPICION: Duration = Duration::from_secs(3);
+/// Failures ahead of the player before read-ahead waits for the player to get there.
+const TRIES_AHEAD: u32 = 2;
 /// The longest one read waits, over every retry.
 const DEADLINE: Duration = Duration::from_mins(1);
 /// A host that sends less than [`PIECE`] in this much waiting is of no use.
@@ -120,13 +131,22 @@ impl ReadLimits {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReadEvent {
     /// The reader got these bytes. Neighboring reads come as one event of up to about 1 MB.
-    Verified { range: Range<u64>, proof: Proof },
+    Verified {
+        range: Range<u64>,
+        proof: Proof,
+        /// When the first of these bytes was requested, in Unix milliseconds. Read-ahead can
+        /// be older than something that happened since.
+        requested_at: i64,
+    },
     /// A read failed. `range` is what was to come next, at most 1 MB. Everything else is
     /// untested, not bad. Never sent for read-ahead alone, nor when the account is suspended.
     Failed {
         range: Range<u64>,
         proof: Option<Proof>,
         error: Arc<Error>,
+        /// Whether the account got bytes for any other open file while this read waited. If
+        /// not, the trouble may be with the service or the network and not with this file.
+        others_served: bool,
     },
 }
 
@@ -156,7 +176,7 @@ struct State {
     stop: Option<u64>,
 
     /// The buffer holds the file from `start` to `end` without a hole.
-    chunks: VecDeque<Bytes>,
+    chunks: VecDeque<Chunk>,
     start: u64,
     end: u64,
     /// Where the next read starts. Past `end` only while a request that covers it runs.
@@ -164,11 +184,13 @@ struct State {
     /// The end of the bytes delivered since the last jump, and how many they were.
     furthest: u64,
     run: u64,
-    /// Bytes received since the last jump.
+    /// Bytes received since the last jump, and ever.
     received: u64,
+    fetched: u64,
 
-    /// Read-ahead memory held for the buffer.
+    /// Read-ahead memory held for the buffer, and for what comes up to `reserved`.
     lease: Lease,
+    reserved: u64,
     fetch: Option<Fetch>,
     fetches: u64,
     task: Option<AbortHandle>,
@@ -185,14 +207,18 @@ struct State {
     /// The link the last bytes came from, and what its host said about the file's version.
     link: Option<Arc<Link>>,
     validator: Option<String>,
-    /// The first bytes that came, and where they start. Another link has to serve the same.
-    sample: Vec<u8>,
-    sample_at: u64,
+    /// Bytes of this file that another link has to serve too, and some from elsewhere that
+    /// may become a longer sample.
+    sample: Sample,
+    longer: Sample,
     /// A link that may be the reason for failures.
     suspect: Option<Arc<Link>>,
 
-    /// Read-ahead failed at `end`. It goes on when a read gets there.
-    stuck: bool,
+    /// How often read-ahead failed at `end`. After [`TRIES_AHEAD`] it goes on when a read
+    /// gets there.
+    stuck: u32,
+    /// The last request gave its connection up before it was complete.
+    parked: bool,
     /// One failure episode, which ends with a delivered byte or a failed read.
     episode: Episode,
     /// The waiting read failed.
@@ -200,6 +226,39 @@ struct State {
     /// Received bytes that nobody read, not yet counted for the account.
     wasted: u64,
     life: Life,
+}
+
+/// Bytes as they came off a connection.
+struct Chunk {
+    bytes: Bytes,
+    /// When their request went out, in Unix milliseconds.
+    requested_at: i64,
+}
+
+/// Up to [`SAMPLE`] bytes in a row from one place of the file.
+#[derive(Clone, Default)]
+struct Sample {
+    at: u64,
+    bytes: Vec<u8>,
+}
+
+impl Sample {
+    fn is_full(&self) -> bool {
+        self.bytes.len() == SAMPLE
+    }
+
+    /// Adds `bytes` from `offset` if they go on where this ends.
+    fn extend(&mut self, offset: u64, bytes: &[u8]) -> bool {
+        if self.bytes.is_empty() {
+            self.at = offset;
+        }
+        let next = self.at + self.bytes.len() as u64 == offset;
+        if next {
+            let more = (SAMPLE - self.bytes.len()).min(bytes.len());
+            self.bytes.extend_from_slice(&bytes[..more]);
+        }
+        next
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -231,8 +290,9 @@ struct Failure {
 /// How a request ended.
 #[derive(Debug)]
 enum Outcome {
-    /// It is complete, or it made room for something else.
-    Done,
+    Complete,
+    /// It ended early, because there was no room or somebody needed its place.
+    Parked,
     Failed(Fault),
 }
 
@@ -250,6 +310,8 @@ enum Plan {
     Fetch(Job),
     /// Look again then, unless something changes before.
     At(Instant),
+    /// Look again when nobody has read for so long that the memory should go back.
+    Hold,
     Idle,
     /// The file is done.
     End,
@@ -258,8 +320,8 @@ enum Plan {
 struct Job {
     id: u64,
     range: Range<u64>,
-    /// Wait for read-ahead memory before the request goes out.
-    memory: bool,
+    /// Read-ahead memory to wait for before the request goes out.
+    memory: u64,
     suspect: Option<Arc<Link>>,
     urgency: Urgency,
     cancel: CancellationToken,
@@ -273,6 +335,8 @@ enum Room {
     Full,
     /// The memory for read-ahead is used up.
     NoMemory,
+    /// The caller goes no further.
+    Enough,
     /// The request does not count any more.
     Gone,
 }
@@ -306,7 +370,7 @@ impl State {
             if let Some(at) = self.episode.retry_at.filter(|at| *at > now) {
                 return Plan::At(at);
             }
-            self.stuck = false;
+            self.stuck = 0;
             let asked = self.pos.saturating_add(self.want.unwrap_or(1).max(1));
             let limit = match (self.stop.filter(|stop| *stop > self.pos), self.mode) {
                 (Some(stop), _) => stop,
@@ -319,22 +383,24 @@ impl State {
             };
             (limit, most)
         } else {
-            let rests = self.read_at + RESTING;
-            if rests <= now {
+            if self.is_idle(memory) {
                 self.rest();
             }
             let limit = self.stop.unwrap_or(self.size);
-            let ahead = self.end.saturating_sub(self.pos);
+            let (window, ahead) = (self.window(full), self.end.saturating_sub(self.pos));
+            // Close behind a complete request, so that a fast player never catches up. A
+            // request that found no room would only do so again.
+            let soon = !self.parked && self.stuck == 0 && ahead + AHEAD <= window;
             if self.mode == ReadMode::Probe
                 || full == 0
-                || self.stuck
+                || self.stuck >= TRIES_AHEAD
                 || self.resting
                 || self.end >= limit.min(self.size)
                 || self.pos > self.end
-                || ahead > self.window(full) / 2
+                || !(soon || ahead <= window / 2)
             {
                 let holds = self.lease.bytes() > 0;
-                return if holds { Plan::At(rests) } else { Plan::Idle };
+                return if holds { Plan::Hold } else { Plan::Idle };
             }
             (limit, REQUEST)
         };
@@ -343,7 +409,11 @@ impl State {
         let job = Job {
             id: self.fetches,
             range: self.end..end,
-            memory: self.reserve(blocked, memory) == Room::NoMemory,
+            memory: if blocked {
+                0
+            } else {
+                self.set_aside(end, full, memory)
+            },
             suspect: self.suspect.take(),
             urgency: if blocked {
                 Urgency::read(self.class, self.deadline)
@@ -366,42 +436,91 @@ impl State {
         self.fetch.as_mut().filter(|fetch| fetch.id == job.id)
     }
 
+    /// Reserves memory for the first bytes of a request nobody waits for. Returns what is
+    /// missing.
+    fn set_aside(&mut self, end: u64, full: u64, memory: &Arc<Memory>) -> u64 {
+        let ahead = self.end.saturating_sub(self.pos);
+        let window = self.window(full);
+        if window <= FIRST_WINDOW {
+            return 0;
+        }
+        let more = AHEAD.min(window.saturating_sub(ahead));
+        self.reserved = end.min(self.end + more);
+        let missing = self.needed().saturating_sub(self.lease.bytes());
+        match memory.try_take(missing) {
+            Some(lease) => {
+                self.lease.add(lease);
+                0
+            }
+            None => missing,
+        }
+    }
+
+    /// Whether nobody has read for so long that the read-ahead memory should go back. A read
+    /// that waits is not idle before its time is up.
+    fn is_idle(&self, memory: &Memory) -> bool {
+        let since = self.idle_since().elapsed();
+        since >= RESTS || (since >= RESTS_FOR_OTHERS && memory.is_wanted())
+    }
+
+    fn idle_since(&self) -> Instant {
+        match self.want {
+            Some(_) => self.read_at.max(self.deadline),
+            None => self.read_at,
+        }
+    }
+
     /// Whether the running request may take more bytes now.
     fn room(&mut self, job: &Job, full: u64, memory: &Arc<Memory>) -> Room {
         if self.running(job).is_none() {
             return Room::Gone;
         }
         let blocked = self.is_blocked();
-        // Skipped bytes are read through and dropped.
-        let skipped = self.pos > self.end && full > 0;
-        let ahead = self.end.saturating_sub(self.pos);
-        if self.mode == ReadMode::Playback && !blocked && !skipped && ahead >= self.window(full) {
-            return Room::Full;
-        }
-        self.reserve(blocked || self.mode == ReadMode::Probe, memory)
-    }
-
-    /// Makes sure that the next bytes fit into the memory this open may hold.
-    fn reserve(&mut self, blocked: bool, memory: &Arc<Memory>) -> Room {
-        let short = |s: &Self| s.end - s.start + CHUNK > PIECE + s.lease.bytes();
-        if !short(self) {
+        if self.mode == ReadMode::Probe || blocked {
+            self.make_room(memory);
             return Room::Yes;
         }
-        if !blocked {
-            let Some(lease) = memory.try_take(STEP) else {
-                return Room::NoMemory;
-            };
+        if self.stop.is_some_and(|stop| self.end >= stop) {
+            return Room::Enough;
+        }
+        // Skipped bytes are read through and dropped.
+        let skipped = self.pos > self.end && full > 0;
+        let window = self.window(full);
+        if !skipped && self.end.saturating_sub(self.pos) >= window {
+            return Room::Full;
+        }
+        if !self.is_short() {
+            return Room::Yes;
+        }
+        if window <= FIRST_WINDOW && !skipped {
+            return Room::Full;
+        }
+        if let Some(lease) = memory.try_take(STEP) {
             self.lease.add(lease);
             return Room::Yes;
         }
-        if self.mode == ReadMode::Playback {
+        // The bytes behind the reader go first.
+        self.forget_before(self.pos);
+        if self.is_short() {
+            Room::NoMemory
+        } else {
+            Room::Yes
+        }
+    }
+
+    /// Whether the next bytes may not fit into the memory this open holds.
+    fn is_short(&self) -> bool {
+        self.end - self.start + CHUNK > PIECE + self.lease.bytes()
+    }
+
+    /// Room for a read that waits. It never fails: whatever lies behind such a read goes.
+    fn make_room(&mut self, memory: &Arc<Memory>) {
+        if self.is_short() && self.mode == ReadMode::Playback {
             self.lease.add(memory.take_some(STEP));
         }
-        if short(self) {
-            // The bytes behind the reader make room. A read that waits has none before it.
+        if self.is_short() {
             self.forget_before(self.pos);
         }
-        Room::Yes
     }
 
     /// Whether the running request may replace its refused link: once per episode.
@@ -410,45 +529,67 @@ impl State {
     }
 
     /// The bytes that `link` has to serve again before anything else from it counts.
-    fn to_prove(&self, link: &Arc<Link>) -> Option<(u64, Vec<u8>)> {
+    fn to_prove(&self, link: &Arc<Link>) -> Option<Sample> {
         let known = self
             .link
             .as_ref()
             .is_some_and(|known| known.url == link.url);
-        (!known && !self.sample.is_empty()).then(|| (self.sample_at, self.sample.clone()))
+        (!known && !self.sample.bytes.is_empty()).then(|| self.sample.clone())
     }
 
     /// Notes where the next bytes come from. `false` when the host now speaks of another
-    /// version of the file and `proven` does not say otherwise.
-    fn accept(&mut self, link: &Arc<Link>, validator: Option<&str>, proven: bool) -> bool {
-        if let Some(new) = validator {
-            let other = self.validator.as_deref().is_some_and(|old| old != new);
-            if other && !proven && !self.sample.is_empty() {
-                return false;
-            }
-            self.validator = Some(new.to_owned());
+    /// version of the file than the one that is known, or `proven` just now.
+    fn accept(
+        &mut self,
+        link: &Arc<Link>,
+        validator: Option<&str>,
+        proven: Option<&Proven>,
+    ) -> bool {
+        let known = match proven {
+            Some(proven) => proven.validator.as_deref(),
+            None if self.sample.bytes.is_empty() => None,
+            None => self.validator.as_deref(),
+        };
+        if let (Some(known), Some(new)) = (known, validator)
+            && known != new
+        {
+            return false;
+        }
+        if validator.is_some() || proven.is_some() {
+            self.validator = validator.or(known).map(str::to_owned);
         }
         self.link = Some(Arc::clone(link));
         true
     }
 
+    /// Keeps the longest sample there has been.
+    fn learn(&mut self, offset: u64, bytes: &[u8]) {
+        if self.sample.is_full() || self.sample.extend(offset, bytes) {
+            return;
+        }
+        if !self.longer.extend(offset, bytes) {
+            self.longer = Sample::default();
+            self.longer.extend(offset, bytes);
+        }
+        if self.longer.bytes.len() > self.sample.bytes.len() {
+            self.sample = std::mem::take(&mut self.longer);
+        }
+    }
+
     /// Appends received bytes.
-    fn push(&mut self, job: &Job, chunk: Bytes) {
+    fn push(&mut self, job: &Job, bytes: Bytes, requested_at: i64) {
         if self.running(job).is_none() {
             return;
         }
-        if self.sample.is_empty() {
-            self.sample_at = self.end;
-        }
-        let more = SAMPLE - self.sample.len();
-        if more > 0 && self.sample_at + self.sample.len() as u64 == self.end {
-            self.sample
-                .extend_from_slice(&chunk[..more.min(chunk.len())]);
-        }
-        let len = chunk.len() as u64;
+        self.learn(self.end, &bytes);
+        let len = bytes.len() as u64;
         self.end += len;
         self.received += len;
-        self.chunks.push_back(chunk);
+        self.stuck = 0;
+        self.chunks.push_back(Chunk {
+            bytes,
+            requested_at,
+        });
         // The reader may have skipped past these already.
         self.trim();
         if self.want.is_some() && self.pos < self.end {
@@ -461,15 +602,24 @@ impl State {
         let Some(fetch) = self.fetch.take_if(|fetch| fetch.id == job.id) else {
             return;
         };
+        self.reserved = 0;
         self.balance();
-        let Outcome::Failed(fault) = outcome else {
-            return;
+        let fault = match outcome {
+            Outcome::Complete => {
+                self.parked = false;
+                return;
+            }
+            Outcome::Parked => {
+                self.parked = true;
+                return;
+            }
+            Outcome::Failed(fault) => fault,
         };
         let range = self.end..job.range.end;
         let blocked = self.is_blocked();
         let (error, last_word, suspicious) = match fault {
             // The one new link of this episode did not help either.
-            Fault::Link(error) | Fault::Fresh(error) => (error, true, false),
+            Fault::Link(error) | Fault::Fresh(error) | Fault::Final(error) => (error, true, false),
             Fault::Host(error) => (error, false, true),
             Fault::Other(error) => {
                 let last_word = !error.is_transient();
@@ -489,7 +639,7 @@ impl State {
         }
         if !blocked {
             // Not a failure of anything a player asked for yet.
-            self.stuck = true;
+            self.stuck += 1;
             return;
         }
         self.episode.failures += 1;
@@ -515,14 +665,15 @@ impl State {
         }
     }
 
-    /// The next buffered bytes, at most `max`, as one slice of a received chunk.
-    fn take(&mut self, max: u64) -> Option<Bytes> {
+    /// The next buffered bytes, at most `max`, as one slice of a received chunk, and when
+    /// they were requested.
+    fn take(&mut self, max: u64) -> Option<(Bytes, i64)> {
         if self.pos < self.start || self.pos >= self.end {
             return None;
         }
         let mut at = self.start;
         let chunk = self.chunks.iter().find(|chunk| {
-            let next = at + chunk.len() as u64;
+            let next = at + chunk.bytes.len() as u64;
             let here = self.pos < next;
             if !here {
                 at = next;
@@ -530,8 +681,8 @@ impl State {
             here
         })?;
         let offset = to_usize(self.pos - at);
-        let len = (chunk.len() - offset).min(to_usize(max));
-        let bytes = chunk.slice(offset..offset + len);
+        let len = (chunk.bytes.len() - offset).min(to_usize(max));
+        let taken = (chunk.bytes.slice(offset..offset + len), chunk.requested_at);
         let from = self.furthest.max(self.pos);
         self.pos += len as u64;
         self.run += self.pos.saturating_sub(from);
@@ -539,7 +690,7 @@ impl State {
         self.want = None;
         self.episode = Episode::default();
         self.trim();
-        Some(bytes)
+        Some(taken)
     }
 
     /// Lets go of what lies further back than a reader goes.
@@ -549,7 +700,7 @@ impl State {
 
     fn forget_before(&mut self, offset: u64) {
         while let Some(first) = self.chunks.front() {
-            let next = self.start + first.len() as u64;
+            let next = self.start + first.bytes.len() as u64;
             if next > offset {
                 break;
             }
@@ -559,21 +710,33 @@ impl State {
         self.balance();
     }
 
-    /// Gives back the read-ahead memory that the buffer does not need, in whole steps.
+    /// The read-ahead memory for the buffer and for what is about to come, in whole steps.
+    fn needed(&self) -> u64 {
+        let coming = match self.fetch {
+            Some(_) => CHUNK.max(self.reserved.saturating_sub(self.end)),
+            None => self.reserved.saturating_sub(self.end),
+        };
+        let needed = (self.end - self.start + coming).saturating_sub(PIECE);
+        needed.next_multiple_of(STEP)
+    }
+
+    /// Gives back the read-ahead memory that is not needed.
     fn balance(&mut self) {
-        let room = if self.fetch.is_some() { CHUNK } else { 0 };
-        let needed = (self.end - self.start + room).saturating_sub(PIECE);
-        self.lease.shrink(needed.next_multiple_of(STEP));
+        self.lease.shrink(self.needed());
     }
 
     /// Lets go of everything that was read ahead, except for the first piece.
     fn rest(&mut self) {
         self.resting = true;
+        if let Some(fetch) = self.fetch.take() {
+            fetch.cancel.cancel();
+        }
+        self.reserved = 0;
         self.forget_before(self.pos);
         while self.end - self.start > PIECE
             && let Some(last) = self.chunks.pop_back()
         {
-            let len = last.len() as u64;
+            let len = last.bytes.len() as u64;
             self.end -= len;
             self.received -= len;
             self.wasted += len;
@@ -603,7 +766,7 @@ impl State {
         self.start = self.pos;
         self.end = self.pos;
         self.furthest = self.pos;
-        self.stuck = false;
+        self.stuck = 0;
     }
 
     fn abandon(&mut self) {
@@ -612,6 +775,7 @@ impl State {
         }
         self.chunks.clear();
         self.start = self.end;
+        self.reserved = 0;
         self.lease.shrink(0);
         self.wasted += self.received.saturating_sub(self.run);
         self.received = 0;
@@ -625,6 +789,7 @@ impl State {
             fetch.cancel.cancel();
             fetch.end
         });
+        self.reserved = 0;
         self.balance();
         self.episode.last.take().unwrap_or_else(|| Failure {
             error: Error::Timeout,
@@ -637,7 +802,7 @@ impl State {
         self.want = None;
         self.failure = None;
         self.episode = Episode::default();
-        self.stuck = true;
+        self.stuck = TRIES_AHEAD;
     }
 }
 
@@ -680,7 +845,9 @@ impl Open {
             furthest: 0,
             run: 0,
             received: 0,
+            fetched: 0,
             lease: Lease::none(memory),
+            reserved: 0,
             fetch: None,
             fetches: 0,
             task: None,
@@ -691,10 +858,11 @@ impl Open {
             resting: false,
             link: None,
             validator: None,
-            sample: Vec::new(),
-            sample_at: 0,
+            sample: Sample::default(),
+            longer: Sample::default(),
             suspect: None,
-            stuck: false,
+            stuck: 0,
+            parked: false,
             episode: Episode::default(),
             failure: None,
             wasted: 0,
@@ -732,6 +900,17 @@ impl Inner {
         let counter = &self.counters.abandoned;
         counter.fetch_add(std::mem::take(bytes), Ordering::Relaxed);
     }
+
+    /// Bytes that came for every open file but the one of `state`.
+    fn fetched_for_others(&self, state: &State) -> u64 {
+        let fetched = self.counters.fetched.load(Ordering::Relaxed);
+        fetched.saturating_sub(state.fetched)
+    }
+}
+
+/// The version of the file that served the sample again, if its host names any.
+struct Proven {
+    validator: Option<String>,
 }
 
 /// The task of one open file: carries out what its state asks for until the file ends.
@@ -750,7 +929,11 @@ impl Task {
         loop {
             let plan = {
                 let full = self.account.shared.window();
-                self.open.lock().plan(full, self.memory())
+                let mut state = self.open.lock();
+                let plan = state.plan(full, self.memory());
+                self.account.wasted(&mut state.wasted);
+                drop(state);
+                plan
             };
             match plan {
                 Plan::End => return,
@@ -759,9 +942,15 @@ impl Task {
                     () = sleep_until(at) => {}
                     () = self.open.wake.notified() => {}
                 },
+                Plan::Hold => tokio::select! {
+                    () = self.idles() => {}
+                    () = self.open.wake.notified() => {}
+                },
                 Plan::Fetch(job) => tokio::select! {
                     biased;
                     () = job.cancel.cancelled() => {}
+                    // Whatever the request waits for, nobody waits for it any more.
+                    () = self.idles() => self.open.lock().rest(),
                     outcome = self.fetch(&job) => {
                         if let Outcome::Failed(fault) = &outcome {
                             let account = self.account.id();
@@ -774,10 +963,29 @@ impl Task {
         }
     }
 
+    /// Completes when the read-ahead memory should go back.
+    async fn idles(&self) {
+        let idle = || self.open.lock().idle_since().elapsed();
+        loop {
+            // Never longer than this, because a read that waits now may be over at any time.
+            sleep(RESTS_FOR_OTHERS.saturating_sub(idle())).await;
+            if self.open.lock().is_idle(self.memory()) {
+                return;
+            }
+            let idle = idle();
+            if idle >= RESTS_FOR_OTHERS {
+                tokio::select! {
+                    () = sleep(RESTS.saturating_sub(idle)) => {}
+                    () = self.memory().wanted() => {}
+                }
+            }
+        }
+    }
+
     /// Carries out one request, over another link if the first is no good.
     async fn fetch(&self, job: &Job) -> Outcome {
-        if job.memory && !self.wait_for_memory(job).await {
-            return Outcome::Done;
+        if job.memory > 0 && !self.wait_for_memory(job).await {
+            return Outcome::Parked;
         }
         let mut link = match self.first_link(job).await {
             Ok(link) => link,
@@ -786,7 +994,7 @@ impl Task {
         let mut waited = false;
         loop {
             let fault = match self.request(job, &link).await {
-                Ok(()) => return Outcome::Done,
+                Ok(outcome) => return outcome,
                 Err(fault) => fault,
             };
             match fault {
@@ -806,6 +1014,7 @@ impl Task {
                         Err(Fault::Link(_)) => return Outcome::Failed(fault),
                         Err(fault) => return Outcome::Failed(fault),
                     };
+                    waited = false;
                 }
                 fault => return Outcome::Failed(fault),
             }
@@ -826,59 +1035,66 @@ impl Task {
             link: suspect,
             refused: false,
         };
-        match self.link(job, Some(instead)).await {
-            Err(Fault::Other(error))
+        let another = self.link(job, Some(instead));
+        match timeout(SUSPICION, another).await {
+            Ok(Err(Fault::Other(error)))
                 if !error.is_transient() && !matches!(error, Error::Quota { .. }) =>
             {
                 Err(error.into())
             }
-            Err(_) => Ok(Arc::clone(suspect)),
-            link => link,
+            Ok(Ok(link)) => Ok(link),
+            Ok(Err(_)) | Err(_) => Ok(Arc::clone(suspect)),
         }
     }
 
     /// Waits for memory before a request that nobody waits for. `false` when the state has
     /// to be asked again.
     async fn wait_for_memory(&self, job: &Job) -> bool {
-        let rests = self.open.lock().read_at + RESTING;
         tokio::select! {
-            lease = self.memory().take(STEP) => {
-                let mut state = self.open.lock();
-                if state.running(job).is_some() {
-                    state.lease.add(lease);
-                }
+            lease = self.memory().take(job.memory) => {
+                self.keep(job, lease);
                 true
             }
             () = job.urgency.raised() => false,
-            () = sleep_until(rests) => false,
+        }
+    }
+
+    /// Gives `lease` to the open file, unless its request does not count any more.
+    fn keep(&self, job: &Job, lease: Lease) {
+        let mut state = self.open.lock();
+        if state.running(job).is_some() {
+            state.lease.add(lease);
         }
     }
 
     /// One request over one link, after the link has proved to lead to the same file.
-    async fn request(&self, job: &Job, link: &Arc<Link>) -> Result<(), Fault> {
-        self.account.hosts.wait_for(&link.url, &job.urgency).await?;
-        let enter = self.account.files.enter(&job.urgency).await;
-        let mut turn = enter.map_err(|after| Error::Throttled { after })?;
-        if let Some(fetch) = self.open.lock().running(job) {
-            fetch.link = Some(Arc::clone(link));
-        }
-        let mut sample = self.open.lock().to_prove(link);
-        let mut proven = false;
+    async fn request(&self, job: &Job, link: &Arc<Link>) -> Result<Outcome, Fault> {
+        let mut sample = {
+            let mut state = self.open.lock();
+            if let Some(fetch) = state.running(job) {
+                fetch.link = Some(Arc::clone(link));
+            }
+            state.to_prove(link)
+        };
+        let mut proven = None;
         let body = loop {
-            if let Some((at, sample)) = sample.take() {
-                self.prove(job, link, at, &sample).await?;
-                proven = true;
+            if let Some(sample) = sample.take() {
+                proven = Some(self.prove(job, link, &sample).await?);
             }
             let body = self.get(job, link, &job.range).await?;
             let mut state = self.open.lock();
-            if state.accept(link, body.validator.as_deref(), proven) {
+            if state.accept(link, body.validator.as_deref(), proven.as_ref()) {
                 break body;
             }
+            if proven.is_some() {
+                // The bytes were right a moment ago, and these are of another version.
+                return Err(Error::Changed.into());
+            }
             // Another version, says the host. The bytes decide.
-            sample = Some((state.sample_at, state.sample.clone()));
+            sample = Some(state.sample.clone());
         };
         link.works();
-        self.receive(job, body, &mut turn).await
+        self.receive(job, body).await
     }
 
     async fn get(&self, job: &Job, link: &Link, range: &Range<u64>) -> Result<Body, Fault> {
@@ -897,17 +1113,27 @@ impl Task {
         body
     }
 
-    /// Reads the first bytes this file ever gave again over `link`. Other bytes there are
-    /// another file.
-    async fn prove(&self, job: &Job, link: &Link, at: u64, sample: &[u8]) -> Result<(), Fault> {
-        let range = at..at + sample.len() as u64;
+    /// Counts bytes that came off a connection. Under the lock of the state, so that nobody
+    /// takes them for those of another file.
+    fn count(&self, state: &mut State, len: usize) {
+        let len = len as u64;
+        state.fetched += len;
+        let fetched = &self.account.counters.fetched;
+        fetched.fetch_add(len, Ordering::Relaxed);
+    }
+
+    /// Reads bytes this file gave before again over `link`. Other bytes there are another
+    /// file.
+    async fn prove(&self, job: &Job, link: &Link, sample: &Sample) -> Result<Proven, Fault> {
+        let range = sample.at..sample.at + sample.bytes.len() as u64;
         let mut body = self.get(job, link, &range).await?;
-        let mut left = sample;
+        let mut left = sample.bytes.as_slice();
         while let Some(chunk) = body.chunk(STALL).await? {
-            let counters = &self.account.counters;
-            let len = chunk.len() as u64;
-            counters.fetched.fetch_add(len, Ordering::Relaxed);
-            counters.abandoned.fetch_add(len, Ordering::Relaxed);
+            {
+                let mut state = self.open.lock();
+                self.count(&mut state, chunk.len());
+                state.wasted += chunk.len() as u64;
+            }
             // A body never has more bytes than its range.
             let (same, rest) = left.split_at(chunk.len());
             if same != chunk {
@@ -915,15 +1141,17 @@ impl Task {
             }
             left = rest;
         }
-        Ok(())
+        Ok(Proven {
+            validator: body.validator.take(),
+        })
     }
 
     /// Takes the bytes off the connection as there is room for them.
-    async fn receive(&self, job: &Job, mut body: Body, turn: &mut Permit) -> Result<(), Fault> {
+    async fn receive(&self, job: &Job, mut body: Body) -> Result<Outcome, Fault> {
         let (mut waited, mut got) = (Duration::ZERO, 0);
         while !body.is_complete() {
-            if !self.wait_for_room(job, turn).await {
-                return Ok(());
+            if !self.wait_for_room(job, &mut body).await {
+                return Ok(Outcome::Parked);
             }
             let begun = Instant::now();
             let patience = STALL.min(CRAWL.saturating_sub(waited));
@@ -931,11 +1159,12 @@ impl Task {
                 break;
             };
             waited += begun.elapsed();
-            let len = chunk.len() as u64;
-            got += len;
-            let fetched = &self.account.counters.fetched;
-            fetched.fetch_add(len, Ordering::Relaxed);
-            self.open.lock().push(job, chunk);
+            got += chunk.len() as u64;
+            {
+                let mut state = self.open.lock();
+                self.count(&mut state, chunk.len());
+                state.push(job, chunk, body.sent_at);
+            }
             if got >= PIECE {
                 (waited, got) = (Duration::ZERO, 0);
             } else if waited >= CRAWL {
@@ -945,12 +1174,12 @@ impl Task {
         // Lets the connection serve the next request. Every byte is here, so nothing that
         // happens now is a failure.
         let _ = body.chunk(DRAIN).await;
-        Ok(())
+        Ok(Outcome::Complete)
     }
 
     /// Waits until the reader or the memory makes room. `false` when the request ends
-    /// instead: it waited too long, or another request needs its place.
-    async fn wait_for_room(&self, job: &Job, turn: &mut Permit) -> bool {
+    /// instead: it waited too long, nobody wants more, or another one needs its place.
+    async fn wait_for_room(&self, job: &Job, body: &mut Body) -> bool {
         let until = Instant::now() + PARKED;
         let mut lease = pin!(self.memory().take(STEP));
         loop {
@@ -960,17 +1189,19 @@ impl Task {
             };
             match room {
                 Room::Yes => return true,
-                Room::Gone => return false,
-                Room::Full | Room::NoMemory => {}
+                Room::Gone | Room::Enough => return false,
+                // Leaves the queue for memory, or others would wait behind this one.
+                Room::Full => lease.set(self.memory().take(STEP)),
+                Room::NoMemory => {}
             }
             tokio::select! {
                 () = self.open.wake.notified() => {}
                 more = &mut lease, if room == Room::NoMemory => {
-                    self.open.lock().lease.add(more);
+                    self.keep(job, more);
                     lease.set(self.memory().take(STEP));
                 }
                 () = sleep_until(until) => return false,
-                () = turn.wanted() => return false,
+                () = body.wanted() => return false,
             }
         }
     }
@@ -980,19 +1211,30 @@ impl Task {
 ///
 /// A read ends with the bytes of the file or with an error that carries an [`Error`]; see
 /// [`Error::of`]. It waits at most 60 seconds, counted from its first poll and only while
-/// it is polled. After most errors a later read tries again. [`Error::Changed`] and
-/// [`Error::Suspended`] are final.
+/// it is polled, or less with [`RangeReader::set_deadline`]. After most errors a later read
+/// tries again. [`Error::Changed`] and [`Error::Suspended`] are final.
 pub struct RangeReader {
     account: Arc<Inner>,
     id: u64,
     open: Arc<Open>,
     file: Arc<FileRef>,
     events: Option<ReadEvents>,
-    /// Bytes given out that no event has told of yet.
+    /// Bytes given out that no event has told of yet, and when the first was requested.
     verified: Range<u64>,
-    /// Since when a read waits, and the timer that ends it.
-    waiting: Option<(Instant, Pin<Box<Sleep>>)>,
-    _place: OwnedSemaphorePermit,
+    requested_at: i64,
+    waiting: Option<Wait>,
+    /// When the caller gives up.
+    until: Option<Instant>,
+    _place: Place,
+}
+
+/// A read that waits.
+struct Wait {
+    since: Instant,
+    /// Ends it.
+    end: Pin<Box<Sleep>>,
+    /// Bytes that had come for other open files of the account when it began.
+    others: u64,
 }
 
 impl fmt::Debug for RangeReader {
@@ -1011,7 +1253,7 @@ impl RangeReader {
         open: Arc<Open>,
         file: FileRef,
         events: Option<ReadEvents>,
-        place: OwnedSemaphorePermit,
+        place: Place,
     ) -> Self {
         Self {
             account,
@@ -1020,7 +1262,9 @@ impl RangeReader {
             file: Arc::new(file),
             events,
             verified: 0..0,
+            requested_at: 0,
             waiting: None,
+            until: None,
             _place: place,
         }
     }
@@ -1036,6 +1280,13 @@ impl RangeReader {
     pub fn set_end(&mut self, end: u64) {
         self.open.lock().stop = Some(end);
         self.open.wake.notify_one();
+    }
+
+    /// From now on a read that waits fails at `until`, if that comes before its own 60
+    /// seconds are over. The error and the event are those of any read that takes too long.
+    /// `None` leaves the 60 seconds only. Bytes that are here are given out at any time.
+    pub fn set_deadline(&mut self, until: Option<Instant>) {
+        self.until = until;
     }
 
     /// Reads up to `max` bytes without copying them. `None` is the end of the file.
@@ -1076,14 +1327,14 @@ impl RangeReader {
         state.read_at = now;
         state.resting = false;
         let from = state.pos;
-        if let Some(bytes) = state.take(max) {
+        if let Some((bytes, requested_at)) = state.take(max) {
             let to = state.pos;
             let last = to == state.size || Some(to) == state.stop;
             drop(state);
             // There may be room again.
             self.open.wake.notify_one();
             self.waited();
-            self.delivered(from..to, last);
+            self.delivered(from..to, requested_at, last);
             return Poll::Ready(Ok(Some(bytes)));
         }
         if let Some(failure) = state.failure.take() {
@@ -1092,11 +1343,17 @@ impl RangeReader {
             return Poll::Ready(Err(self.fail(failure)));
         }
         let first = self.waiting.is_none();
-        let (since, deadline) = self
-            .waiting
-            .get_or_insert_with(|| (now, Box::pin(sleep(DEADLINE))));
+        let wait = self.waiting.get_or_insert_with(|| Wait {
+            since: now,
+            end: Box::pin(sleep(DEADLINE)),
+            others: self.account.fetched_for_others(&state),
+        });
+        let limit = wait.since + DEADLINE;
         state.want = Some(max);
-        state.deadline = *since + DEADLINE;
+        state.deadline = self.until.map_or(limit, |until| until.min(limit));
+        if wait.end.deadline() != state.deadline {
+            wait.end.as_mut().reset(state.deadline);
+        }
         if !state
             .reader
             .as_ref()
@@ -1123,7 +1380,7 @@ impl RangeReader {
             waits.fetch_add(1, Ordering::Relaxed);
             self.open.wake.notify_one();
         }
-        ready!(deadline.as_mut().poll(cx));
+        ready!(wait.end.as_mut().poll(cx));
         let mut state = self.open.lock();
         if state.pos < state.end {
             // Bytes came in the last moment.
@@ -1138,14 +1395,14 @@ impl RangeReader {
 
     /// Ends the wait of a read, if it had to wait.
     fn waited(&mut self) {
-        if let Some((since, _)) = self.waiting.take() {
+        if let Some(Wait { since, .. }) = self.waiting.take() {
             let ms = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
             let waited = &self.account.counters.waited_ms;
             waited.fetch_add(ms, Ordering::Relaxed);
         }
     }
 
-    fn delivered(&mut self, range: Range<u64>, last: bool) {
+    fn delivered(&mut self, range: Range<u64>, requested_at: i64, last: bool) {
         let served = &self.account.counters.served;
         served.fetch_add(range.end - range.start, Ordering::Relaxed);
         if self.events.is_none() {
@@ -1154,6 +1411,9 @@ impl RangeReader {
         if range.start != self.verified.end {
             self.report();
             self.verified = range.start..range.start;
+        }
+        if self.verified.is_empty() {
+            self.requested_at = requested_at;
         }
         self.verified.end = range.end;
         if last || self.verified.end - self.verified.start >= EVENT {
@@ -1169,11 +1429,19 @@ impl RangeReader {
             && !range.is_empty()
         {
             let proof = self.file.proof();
-            events(ReadEvent::Verified { range, proof });
+            events(ReadEvent::Verified {
+                range,
+                proof,
+                requested_at: self.requested_at,
+            });
         }
     }
 
     fn fail(&mut self, failure: Failure) -> Error {
+        let others_served = self
+            .waiting
+            .as_ref()
+            .is_some_and(|wait| self.account.fetched_for_others(&self.open.lock()) > wait.others);
         self.waited();
         self.report();
         if let Some(events) = &self.events {
@@ -1183,13 +1451,13 @@ impl RangeReader {
                 range: start..end.min(start.saturating_add(PIECE)),
                 proof: Some(self.file.proof()),
                 error: Arc::new(failure.error.clone()),
+                others_served,
             });
         }
         failure.error
     }
 }
 
-#[allow(clippy::significant_drop_tightening)] // False positive: `this` borrows, it drops nothing.
 impl AsyncRead for RangeReader {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -1222,7 +1490,6 @@ impl RangeReader {
     }
 }
 
-#[allow(clippy::significant_drop_tightening)] // False positive: `this` borrows, it drops nothing.
 impl AsyncSeek for RangeReader {
     fn start_seek(self: Pin<&mut Self>, position: SeekFrom) -> io::Result<()> {
         let this = self.get_mut();
@@ -1317,15 +1584,22 @@ mod tests {
                         _ => return None,
                     }
                 }
-                let job = self.job.as_ref().unwrap();
-                if job.memory && state.is_blocked() {
-                    // It waited for memory, and now a read waits for it.
-                    state.finish(job, Outcome::Done);
-                    continue;
+                let job = self.job.as_mut().unwrap();
+                if job.memory > 0 {
+                    if state.is_blocked() {
+                        // It waited for memory, and now a read waits for it.
+                        state.finish(job, Outcome::Parked);
+                        continue;
+                    }
+                    let Some(lease) = self.memory.try_take(job.memory) else {
+                        return Some(Room::NoMemory);
+                    };
+                    state.lease.add(lease);
+                    job.memory = 0;
                 }
                 let left = job.range.end - state.end;
                 if left == 0 {
-                    state.finish(job, Outcome::Done);
+                    state.finish(job, Outcome::Complete);
                     continue;
                 }
                 let room = state.room(job, self.full, &self.memory);
@@ -1336,16 +1610,21 @@ mod tests {
                     self.requests.push(job.range.clone());
                 }
                 let len = to_usize(left.min(ARRIVES));
-                state.push(job, Bytes::from(vec![0; len]));
+                state.push(job, Bytes::from(vec![0; len]), 0);
                 let held = state.end - state.start;
                 assert!(held <= PIECE + state.lease.bytes(), "{held} bytes held");
                 assert!(self.memory.held() >= state.lease.bytes());
             }
         }
 
-        /// Reads up to `end` as a player does, and returns the most it was ever behind.
-        fn play(&mut self, end: u64) -> u64 {
-            let mut most = 0;
+        /// The request that runs gives its connection up.
+        fn park(&mut self) {
+            let job = self.job.as_ref().unwrap();
+            self.open.lock().finish(job, Outcome::Parked);
+        }
+
+        /// Reads up to `end` as a player does.
+        fn play(&mut self, end: u64) {
             while self.state().pos < end {
                 let bytes = self.state().take(READ);
                 if bytes.is_none() {
@@ -1357,62 +1636,96 @@ mod tests {
                     }
                 }
                 self.fill();
-                most = most.max(self.ahead());
             }
-            most
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn requests_are_long_and_the_window_grows_with_the_bytes_read_in_sequence() {
-        let mut rig = Rig::new(ReadMode::Playback, WINDOW, TOTAL);
-        let most = rig.play(READ);
-        assert!(
-            (FIRST_WINDOW..FIRST_WINDOW + ARRIVES).contains(&most),
-            "{most}"
-        );
-        let most = rig.play(300_000_000);
-        assert!((WINDOW..WINDOW + ARRIVES).contains(&most), "{most}");
-        // The next request starts when half of the window is free, so it is never late.
-        let starts: Vec<u64> = rig.requests.iter().map(|r| r.start).collect();
-        assert_eq!(
-            starts,
-            (0..starts.len() as u64)
-                .map(|n| n * REQUEST)
-                .collect::<Vec<_>>()
-        );
-        assert!(rig.requests.iter().all(|r| r.end - r.start == REQUEST));
-
-        // A jump starts small again, and drops everything at once.
-        rig.state().seek(700_000_000);
-        assert_eq!((rig.memory.held(), rig.ahead()), (0, 0));
-        let most = rig.play(700_000_000 + READ);
-        assert!(most < FIRST_WINDOW + ARRIVES, "{most}");
-        rig.state().stop = Some(800_000_000);
-        rig.play(790_000_000);
-        assert_eq!(rig.requests.last(), Some(&(764_000_000..800_000_000)));
     }
 
     #[tokio::test(start_paused = true)]
     async fn without_memory_a_read_still_gets_its_piece() {
         for (full, total) in [(WINDOW, 0), (WINDOW, STEP), (0, TOTAL)] {
             let mut rig = Rig::new(ReadMode::Playback, full, total);
-            let most = rig.play(100_000_000);
-            assert!(
-                most <= PIECE + total.min(STEP),
-                "{most} ahead with {full}, {total}"
-            );
+            rig.play(100_000_000);
             assert_eq!(rig.requests.len(), 2, "the length depends on nothing");
         }
-        // Read-ahead goes on once others let go of their memory.
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_ahead_shares_its_memory_and_opens_no_request_without_enough() {
         let mut rig = Rig::new(ReadMode::Playback, WINDOW, TOTAL);
+        rig.play(READ);
+        assert_eq!(rig.memory.held(), 0, "a scan takes nothing from others");
+        rig.play(50_000_000);
+        assert!(rig.memory.held() > 30_000_000);
+        rig.park();
         let others = rig.memory.take_some(u64::MAX);
-        rig.open.lock().want = Some(READ);
+        // The buffer runs down to half, and the next request would start.
+        while rig.ahead() > WINDOW / 2 {
+            let _ = rig.state().take(READ);
+        }
+        // What the reader gave back is not enough for a start with 4 MB.
+        let more = rig.memory.take_some(u64::MAX);
+        let requests = rig.requests.len();
         assert_eq!(rig.fill(), Some(Room::NoMemory));
-        assert!(rig.ahead() <= PIECE);
-        drop(others);
+        assert_eq!(rig.requests.len(), requests);
+        drop((others, more));
         assert_eq!(rig.fill(), Some(Room::Full));
-        assert!(rig.ahead() >= FIRST_WINDOW);
+        assert_eq!(rig.requests.len(), requests + 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_next_request_follows_a_complete_one_closely_and_a_parked_one_late() {
+        // It starts when 4 MB are free, or half of the window after there was no room.
+        for (parked, starts_at) in [(false, 28_000_000), (true, 16_000_000)] {
+            let mut rig = Rig::new(ReadMode::Playback, WINDOW, TOTAL);
+            rig.play(20_000_000);
+            let mut state = rig.state();
+            // The request ends here, one way or the other.
+            let outcome = if parked {
+                Outcome::Parked
+            } else {
+                Outcome::Complete
+            };
+            state.finish(rig.job.as_ref().unwrap(), outcome);
+            let mut ahead = state.end - state.pos;
+            while matches!(state.plan(WINDOW, &rig.memory), Plan::Hold) {
+                assert!(state.take(READ).is_some());
+                ahead = state.end - state.pos;
+            }
+            drop(state);
+            assert!(
+                (starts_at - READ..=starts_at).contains(&ahead),
+                "{parked}: {ahead}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_ahead_is_tried_once_more_before_the_player_gets_there() {
+        let mut rig = Rig::new(ReadMode::Playback, WINDOW, TOTAL);
+        rig.play(40_000_000);
+        let fail = |rig: &mut Rig| {
+            let mut state = rig.open.lock();
+            let broke = Fault::Other(Error::unavailable("placeholder"));
+            state.finish(rig.job.as_ref().unwrap(), Outcome::Failed(broke));
+        };
+        fail(&mut rig);
+        let mut state = rig.state();
+        while matches!(state.plan(WINDOW, &rig.memory), Plan::Hold) {
+            assert!(state.take(READ).is_some());
+        }
+        assert!(state.end - state.pos > 15_000_000, "half of the window");
+        let again = state.fetch.as_ref().unwrap().id;
+        drop(state);
+        rig.job.as_mut().unwrap().id = again;
+        fail(&mut rig);
+        let mut state = rig.state();
+        while state.take(READ).is_some() {
+            let plan = state.plan(WINDOW, &rig.memory);
+            assert!(!matches!(plan, Plan::Fetch(_)), "it waits for the player");
+        }
+        state.want = Some(READ);
+        assert!(matches!(state.plan(WINDOW, &rig.memory), Plan::Fetch(_)));
+        drop(state);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1437,23 +1750,58 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_open_that_nobody_reads_gives_its_memory_back_once() {
+    async fn an_open_that_nobody_reads_gives_its_memory_back() {
+        let wanted = async |rig: &Rig| {
+            let memory = Arc::clone(&rig.memory);
+            tokio::spawn(async move { memory.take(TOTAL).await });
+            rig.memory.wanted().await;
+        };
+        for others_wait in [false, true] {
+            let mut rig = Rig::new(ReadMode::Playback, WINDOW, TOTAL);
+            rig.play(50_000_000);
+            rig.park();
+            tokio::time::advance(RESTS_FOR_OTHERS).await;
+            if others_wait {
+                assert!(!rig.state().is_idle(&rig.memory));
+                wanted(&rig).await;
+            } else {
+                assert!(matches!(rig.state().plan(WINDOW, &rig.memory), Plan::Hold));
+                tokio::time::advance(RESTS).await;
+            }
+            assert!(matches!(rig.state().plan(WINDOW, &rig.memory), Plan::Idle));
+            assert_eq!(rig.state().lease.bytes(), 0);
+            assert!((1..=PIECE).contains(&rig.ahead()));
+        }
+        // A read that waits is not idle, however long ago it was polled.
         let mut rig = Rig::new(ReadMode::Playback, WINDOW, TOTAL);
-        rig.play(50_000_000);
-        assert!(rig.memory.held() > 30_000_000);
-        // The request ends first, as nobody makes room.
-        rig.state().finish(rig.job.as_ref().unwrap(), Outcome::Done);
-        assert_eq!(rig.fill(), None);
-        tokio::time::advance(RESTING).await;
-        assert_eq!(rig.fill(), None, "nothing is read ahead again");
-        assert_eq!(rig.memory.held(), 0);
-        assert!(rig.ahead() <= PIECE);
-        let requests = rig.requests.len();
-        rig.state().read_at = Instant::now();
-        rig.state().resting = false;
-        rig.play(70_000_000);
-        assert_eq!(rig.requests.len(), requests + 1);
-        assert!(rig.memory.held() > 30_000_000);
+        rig.play(READ);
+        {
+            let mut state = rig.state();
+            state.want = Some(READ);
+            state.deadline = Instant::now() + DEADLINE;
+        }
+        tokio::time::advance(DEADLINE).await;
+        assert!(!rig.state().is_idle(&rig.memory));
+    }
+
+    #[test]
+    fn the_longest_sample_is_kept() {
+        let mut rig = Rig::new(ReadMode::Playback, WINDOW, TOTAL);
+        let mut state = rig.open.lock();
+        state.learn(500, &[1; 100]);
+        state.learn(600, &[2; 100]);
+        assert_eq!((state.sample.at, state.sample.bytes.len()), (500, 200));
+        // Shorter ones from elsewhere do not count, until one of them is longer.
+        state.learn(9_000, &[3; 150]);
+        assert_eq!(state.sample.at, 500);
+        state.learn(9_150, &[3; 150]);
+        assert_eq!((state.sample.at, state.sample.bytes.len()), (9_000, 300));
+        state.learn(9_300, &vec![3; 2 * SAMPLE]);
+        assert!(state.sample.is_full());
+        state.learn(0, &vec![4; 2 * SAMPLE]);
+        assert_eq!(state.sample.at, 9_000);
+        drop(state);
+        rig.job = None;
     }
 
     #[tokio::test(start_paused = true)]
@@ -1474,30 +1822,6 @@ mod tests {
                 assert_eq!((rig.requests.len(), rig.memory.held()), (6, 0));
             }
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn another_link_or_version_has_to_serve_the_first_bytes_again() {
-        let link = |name: &str| {
-            let url = format!("https://host.invalid/{name}").parse().unwrap();
-            Arc::new(Link::to(url))
-        };
-        let (first, same, other) = (link("a"), link("a"), link("b"));
-        let mut rig = Rig::new(ReadMode::Playback, WINDOW, TOTAL);
-        assert_eq!(rig.state().to_prove(&first), None, "nothing came yet");
-        assert!(rig.state().accept(&first, Some("1"), false));
-        rig.state().seek(500);
-        rig.play(500 + READ);
-        let mut state = rig.state();
-        assert_eq!(state.sample.len(), SAMPLE);
-        assert_eq!(state.to_prove(&same), None);
-        assert_eq!(state.to_prove(&other).map(|(at, _)| at), Some(500));
-        // A host that says nothing about versions is fine. One that names another is not.
-        assert!(state.accept(&first, None, false));
-        assert!(!state.accept(&first, Some("2"), false));
-        assert!(state.accept(&other, Some("2"), true));
-        assert_eq!(state.to_prove(&other), None);
-        drop(state);
     }
 
     #[test]

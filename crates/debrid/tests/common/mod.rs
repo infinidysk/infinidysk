@@ -29,6 +29,8 @@ impl Rig {
         let accounts = Accounts::new(limits, endpoints).unwrap();
         accounts.apply(vec![config(&fake)]);
         let account = accounts.get(ID).unwrap();
+        // The application does this once it knows whose token it is.
+        assert!(account.resume());
         Self {
             fake,
             accounts,

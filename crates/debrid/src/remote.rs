@@ -187,7 +187,7 @@ pub enum Added {
 }
 
 /// Who an account belongs to and what it may do.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Profile {
     /// The service's stable id of the user. Two tokens with the same id open the same
     /// account.
@@ -202,6 +202,17 @@ pub struct Profile {
     pub cooldown_until: Option<i64>,
     /// Largest torrent the plan takes, in bytes, when the service documents it.
     pub max_torrent_bytes: Option<u64>,
+}
+
+/// Leaves out who the user is, which must not reach a log.
+impl fmt::Debug for Profile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Profile")
+            .field("plan", &self.plan)
+            .field("paid", &self.paid)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One step through the account's list.
@@ -265,7 +276,8 @@ pub struct FileRef {
     pub remote: RemoteId,
     pub file: RemoteFileId,
     /// The path of [`RemoteFile::path`], not the one in the torrent. It can also be only the
-    /// end of it, such as the file name alone.
+    /// end of it, such as the file name alone. Letter case and Unicode composition do not
+    /// count.
     pub path: Vec<String>,
     pub size: u64,
 }
@@ -310,7 +322,7 @@ impl FileRef {
     }
 
     fn is_in(&self, remote: &Remote) -> bool {
-        remote.id == self.remote && remote.hash == self.hash
+        remote.id == self.remote && remote.is(self.hash)
     }
 
     /// Names the remote file, to tell later whether two reads were of the same one.
@@ -322,7 +334,7 @@ impl FileRef {
     /// neither is waiting for them within one read.
     pub(crate) fn confirm_for_link(&self, remote: &Remote) -> Result<(), Fault> {
         self.confirm(remote).map_err(|error| match error {
-            Error::Unavailable(_) => Fault::Link(error),
+            Error::Unavailable(_) => Fault::Final(error),
             error => Fault::Other(error),
         })
     }
@@ -336,7 +348,9 @@ impl FileRef {
             ));
         }
         let file = remote.files.iter().find(|f| f.id == self.file);
-        let path = |f: &RemoteFile| !self.path.is_empty() && f.path.ends_with(&self.path);
+        let fold = |path: &[String]| Entry::new(path, 0).0;
+        let path =
+            |f: &RemoteFile| !self.path.is_empty() && fold(&f.path).ends_with(&fold(&self.path));
         match file.filter(|f| same && path(f) && f.size == self.size) {
             Some(file) if file.selected => Ok(()),
             _ => Err(Error::Changed),
@@ -531,9 +545,17 @@ mod tests {
         let mut moved = good.clone();
         moved.files.swap(0, 1);
         assert_eq!(file.confirm(&moved), Ok(()), "the order says nothing");
+        let mut renamed = good.clone();
+        renamed.hash = InfoHash([8; 20]);
+        renamed.other_hashes = vec![file.hash];
+        assert_eq!(
+            file.confirm(&renamed),
+            Ok(()),
+            "ours is still among its hashes"
+        );
         for (path, kept) in [
             ("a", true),
-            ("two/a", true),
+            ("TWO/A", true),
             ("one/two/a", false),
             ("", false),
         ] {
