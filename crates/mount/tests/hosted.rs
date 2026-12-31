@@ -253,9 +253,12 @@ async fn stalled_hosted_reads_leave_the_rest_of_the_mount_alone() {
             errno(File::open(slow).unwrap().read_at(&mut [0; 4096], 0))
         }));
     }
-    let mut killed = Command::new("cat")
-        .arg(&slow)
-        .stdout(Stdio::null())
+    // `cat` goes through the page cache on some systems. The kernel then holds up every open of
+    // the file, and its reads outlive the process.
+    let mut killed = Command::new("dd")
+        .arg(format!("if={}", slow.display()))
+        .args(["of=/dev/null", "bs=4096", "count=1"])
+        .stderr(Stdio::null())
         .spawn()
         .unwrap();
     let account = library.account();
