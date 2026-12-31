@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use infinidysk_core::{ByteRange, ItemId, format_decimal_bytes};
-use infinidysk_db::torrents::{FailedRead, FaultKind, Presence, TorrentFile, VerifiedRead};
+use infinidysk_db::torrents::{FailedRead, Presence, TorrentFile, VerifiedRead};
 use infinidysk_debrid::{Account, Error, Proof, RangeReader, ReadEvent, ReadMode};
-use infinidysk_vfs::file_ref;
+use infinidysk_vfs::{fault_kind, file_ref};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use tokio::time::{Instant, timeout_at};
@@ -110,6 +110,8 @@ enum Failure {
     Elsewhere(Error),
     /// The time was up.
     Time,
+    /// Nothing was read, because asking about the file told nothing new, for this reason.
+    Unanswered(String),
 }
 
 /// The pieces to read, and whether they are all there is to read.
@@ -149,28 +151,6 @@ fn places(size: u64) -> Vec<ByteRange> {
             end: start + PIECE,
         })
         .to_vec()
-}
-
-/// How a failed read counts against the file; `None` when it says nothing about it.
-/// `served`: another open file of the account got bytes meanwhile. When none did, a silent
-/// host can be the service's trouble as well as the file's.
-const fn fault_kind(error: &Error, served: bool) -> Option<FaultKind> {
-    match error {
-        Error::Changed => Some(FaultKind::Changed),
-        Error::Malformed(_) => Some(FaultKind::Invalid),
-        Error::Unavailable(_) | Error::Timeout if !served => None,
-        Error::NotCached
-        | Error::Refused(_)
-        | Error::Gone
-        | Error::Unavailable(_)
-        | Error::Timeout => Some(FaultKind::Unavailable),
-        Error::Unauthorized
-        | Error::Plan(_)
-        | Error::Quota { .. }
-        | Error::Throttled { .. }
-        | Error::Busy
-        | Error::Suspended(_) => None,
-    }
 }
 
 impl Checks {
@@ -229,6 +209,12 @@ impl Checks {
             }
             Err(error) => (Found::Unclear(sentence(&error.to_string())), false),
         };
+        let unanswered = match &found {
+            // Which failure it was matters less than that there is no answer.
+            Found::Unclear(_) if !answered => Some("The service did not answer".to_owned()),
+            Found::Unclear(why) => Some(why.clone()),
+            _ => None,
+        };
         let found = [(file, found)];
         self.settle(&found, started).await?;
         let [(file, found)] = found;
@@ -249,7 +235,11 @@ impl Checks {
             Found::Present | Found::Unclear(_) => Some(AccessResult::Unknown),
         };
         if let Some(result) = result {
-            return self.report(now, result, None).await;
+            let reads = unanswered.map(|why| Reads {
+                failure: Some(Failure::Unanswered(why)),
+                ..Reads::default()
+            });
+            return self.report(now, result, reads).await;
         }
         let reads = self.read(&account, &now, until).await?;
         let file = self
@@ -262,7 +252,7 @@ impl Checks {
             Some(Failure::Elsewhere(
                 Error::Suspended(_) | Error::Unauthorized | Error::Plan(_),
             )) => AccessResult::AccountDown,
-            Some(Failure::Elsewhere(_)) => AccessResult::Unknown,
+            Some(Failure::Elsewhere(_) | Failure::Unanswered(_)) => AccessResult::Unknown,
             Some(Failure::Time) if reads.done == 0 => AccessResult::Unknown,
             Some(Failure::Time) => AccessResult::Partial,
             None if !reads.whole => AccessResult::Partial,
@@ -409,6 +399,10 @@ impl Checks {
                  again later."
                     .to_owned()
             }
+            (AccessResult::Unknown, Some(Failure::Unanswered(why))) => format!(
+                "{}. Nothing new is known about this file. Try again later.",
+                why.trim_end_matches('.')
+            ),
             _ => health.summary.clone(),
         };
         Ok(AccessReport {
@@ -438,15 +432,6 @@ async fn read_piece(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_silent_host_counts_against_the_file_only_when_others_are_served() {
-        for error in [Error::Timeout, Error::Unavailable("busy".to_owned())] {
-            assert_eq!(fault_kind(&error, false), None);
-            assert_eq!(fault_kind(&error, true), Some(FaultKind::Unavailable));
-        }
-        assert_eq!(fault_kind(&Error::Changed, false), Some(FaultKind::Changed));
-    }
 
     #[test]
     fn a_file_without_bad_bytes_is_read_at_three_places() {

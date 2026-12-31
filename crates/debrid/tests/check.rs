@@ -4,7 +4,7 @@
 mod common;
 
 use common::{Rig, bind};
-use infinidysk_debrid::{Error, FileState, RemoteFile, RemoteFileId};
+use infinidysk_debrid::{Error, FileRef, FileState, RemoteFile, RemoteFileId};
 use infinidysk_testkit::debrid::{ApiFault, Call, Pack, Shape, Supply, When};
 
 fn pack(episodes: u32) -> Pack {
@@ -91,6 +91,48 @@ async fn a_dead_link_counts_only_when_every_other_leads_elsewhere() {
     let error = rig.account.check(&file).await.unwrap_err();
     assert!(matches!(error, Error::Throttled { .. }), "{error:?}");
     assert_eq!(rig.account.suspension(), None);
+}
+
+/// One scan of the links tells about every file of the item. A living link says so for its
+/// own file, whatever the others say.
+#[tokio::test]
+async fn one_scan_of_dead_links_answers_for_the_whole_item() {
+    let rig = Rig::real_debrid().await;
+    let pack = pack(4);
+    rig.fake.hold(&pack, Supply::Cached);
+    let item = rig.item(&rig.ready(&pack)).await;
+    let videos = item.files.iter().filter(|f| f.selected);
+    let files: Vec<_> = videos.map(|f| FileRef::new(&item, f)).collect();
+    assert_eq!(files.len(), 4);
+    let (present, unavailable) = (
+        Some(Ok(FileState::Present)),
+        Some(Ok(FileState::Unavailable)),
+    );
+    let asked = rig.fake.calls(Call::Check);
+    let says = rig.account.check_item(&files).await.unwrap();
+    assert_eq!(says, [present.clone(), None, None, None]);
+    assert_eq!(rig.fake.calls(Call::Check), asked + 1, "it needed no more");
+
+    // The first two links are dead, the others live.
+    rig.fake
+        .fault(Call::Check, When::Times(2), ApiFault::error("19"));
+    let says = rig.account.check_item(&files).await.unwrap();
+    let living = says.iter().filter(|s| **s == present).count();
+    let dead = says.iter().filter(|s| **s == unavailable).count();
+    assert_eq!((says[0].clone(), living, dead), (unavailable, 2, 2));
+    assert_eq!(rig.fake.calls(Call::Check), asked + 1 + 4);
+    assert_eq!(rig.fake.calls(Call::Link), 0);
+
+    // A member that the item does not have, and an item that is gone.
+    let mut strange = files.clone();
+    strange[1].file = RemoteFileId::from("99".to_owned());
+    rig.fake
+        .fault(Call::Check, When::Times(1), ApiFault::error("24"));
+    let says = rig.account.check_item(&strange).await.unwrap();
+    assert_eq!(says[1], Some(Ok(FileState::Missing)));
+    rig.fake.remove_item(files[0].remote.as_str());
+    let says = rig.account.check_item(&files).await.unwrap();
+    assert_eq!(says, vec![Some(Ok(FileState::Missing)); 4]);
 }
 
 #[tokio::test]

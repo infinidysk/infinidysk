@@ -474,10 +474,6 @@ mod tests {
                 "COVERING INDEX torrent_files_remote",
             ),
             (
-                files::OF_ACCOUNT,
-                "torrent_files_remote (account_id=? AND (remote_id,item_id)>(?,?))",
-            ),
-            (
                 jobs::OURS,
                 "torrent_jobs_remote (account_id=? AND remote_id=?)",
             ),

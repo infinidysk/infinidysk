@@ -16,7 +16,8 @@ use crate::gate::Limits;
 use crate::listing::{Entries, Listed, whole};
 use crate::net::Fault;
 use crate::remote::{
-    FileRef, FileState, Lookup, Profile, Remote, RemoteFile, RemoteId, RemoteState, split_path,
+    FileRef, FileState, Lookup, Profile, Remote, RemoteFile, RemoteId, RemoteState, Says,
+    split_path,
 };
 
 pub(crate) const ORIGIN: &str = "https://api.torbox.app/";
@@ -28,6 +29,8 @@ pub(crate) const RATES: Rates = Rates {
         every: Duration::from_millis(250),
         burst: 40,
     },
+    // Above 100 a minute for one path the service answers with 429. This starts at most 88.
+    path: Limits::rate(Duration::from_secs(1), 28),
     links: ("requestdl", Limits::rate(Duration::from_secs(5), 40)),
 };
 /// The most items a list returns by default.
@@ -466,12 +469,19 @@ pub(crate) async fn add(api: Api<'_>, source: &Source, downloads: bool) -> Resul
     }
 }
 
-/// Whether the item still has `file`. The item detail is all that `TorBox` offers for it.
-pub(crate) async fn check(api: Api<'_>, file: &FileRef) -> Result<FileState, Error> {
-    match lookup(api, &file.remote).await? {
-        Lookup::Gone => Ok(FileState::Missing),
-        Lookup::Found(remote) => file.listed(&remote),
-    }
+/// What the item says about each of `files`, all of the item `id`. Its detail is all that
+/// `TorBox` offers for them.
+pub(crate) async fn check(
+    api: Api<'_>,
+    id: &RemoteId,
+    files: &[FileRef],
+) -> Result<Vec<Option<Says>>, Error> {
+    let answer = lookup(api, id).await?;
+    let says = files.iter().map(|file| match &answer {
+        Lookup::Gone => Some(Ok(FileState::Missing)),
+        Lookup::Found(remote) => Some(file.listed(remote)),
+    });
+    Ok(says.collect())
 }
 
 /// A new delivery link for `file`, once a lookup proves it to be the bound one.

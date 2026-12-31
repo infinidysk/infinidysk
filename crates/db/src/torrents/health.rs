@@ -4,7 +4,7 @@
 use infinidysk_core::ItemId;
 use uuid::Uuid;
 
-use super::files::{FileRow, file_columns, files, select_files};
+use super::files::{FileRow, LISTED_BATCH, file_columns, files, select_files};
 use super::{Presence, TorrentFile, stored};
 use crate::{Db, Error, Item, ItemRow, Pool, on};
 
@@ -292,13 +292,29 @@ impl Db {
              WHERE item_id = $1 AND account_id = $2 \
              AND EXISTS (SELECT 1 FROM debrid_accounts a \
                  WHERE a.id = $2 AND a.listing_started_at = $3)";
+        // Bounded `IN` lists, as in `remote_torrent_files`.
+        const REMOTES: usize = 500;
         // In id order, as every writer of several files.
-        let named = self.remote_torrent_files(account, remotes).await?;
-        let items: std::collections::BTreeSet<Uuid> = named.iter().map(|f| f.item.0).collect();
+        let mut items = std::collections::BTreeSet::new();
+        for batch in remotes.chunks(REMOTES) {
+            let found: Vec<Uuid> = on!(self, pool => {
+                let mut sql =
+                    sqlx::QueryBuilder::new("SELECT item_id FROM torrent_files WHERE account_id = ");
+                sql.push_bind(account).push(" AND remote_id IN (");
+                let mut list = sql.separated(", ");
+                for &remote in batch {
+                    list.push_bind(remote);
+                }
+                sql.push(")");
+                sql.build_query_scalar().persistent(false).fetch_all(pool).await?
+            });
+            items.extend(found);
+        }
+        let items: Vec<Uuid> = items.into_iter().collect();
         let mut listed = 0;
-        on!(self, pool => {
+        on!(self, pool => for batch in items.chunks(LISTED_BATCH) {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            for item in items {
+            for item in batch {
                 listed += sqlx::query(LISTED)
                     .bind(item)
                     .bind(account)
