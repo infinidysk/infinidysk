@@ -300,14 +300,53 @@ async fn a_second_submission_gets_the_answer_of_the_first() {
     }
 }
 
-/// Notifications tell about torrents as about NZBs, but not about refused ones.
+/// The client hung up during its first submission and sends the torrent again. While the job
+/// is taken back, nobody is told yes about it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_torrent_that_is_taken_back_is_submitted_anew() {
+    for rig in Rig::each(Options::torbox).await {
+        let torrents = rig.boot();
+        let pack = season("Pack");
+        rig.hold(&pack, FAST);
+        let first = torrents.submit(grab(&pack)).await.unwrap();
+        // Something else is being published.
+        let publishing = torrents.queue.hold_publishing().await;
+        let taken_back = tokio::spawn({
+            let (torrents, first) = (Arc::clone(&torrents), first.clone());
+            async move { torrents.take_back(SONARR, &first).await }
+        });
+        let begun = tokio::time::timeout(Duration::from_secs(5), async {
+            while torrents.submissions()[&first.job.id].try_lock().is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        begun.await.expect("it waits for its turn to publish");
+        let second = tokio::spawn({
+            let (torrents, pack) = (Arc::clone(&torrents), pack.clone());
+            async move { torrents.submit(grab(&pack)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!second.is_finished(), "the first job is still there");
+        drop(publishing);
+        assert!(taken_back.await.unwrap().unwrap());
+        let second = second.await.unwrap().unwrap();
+        assert!(!second.existing && second.job.id != first.job.id);
+        let job = torrents.finish_job(second.job.id).await;
+        assert_eq!(job.state, TorrentState::Completed, "{job:?}");
+        assert!(job.client_visible);
+        rig.database.close().await;
+    }
+}
+
+/// Notifications tell about torrents as about NZBs, but not about refused ones. A retry has a
+/// result of its own, and each is told once by its id.
 #[tokio::test(flavor = "multi_thread")]
 async fn accepted_torrents_are_reported_when_they_end() {
     for rig in Rig::each(Options::torbox).await {
         let torrents = rig.boot();
         let (pack, lost) = (season("Pack"), season("Other Pack"));
         rig.hold(&pack, FAST);
-        rig.hold(&lost, Supply::Download { rate: 100_000 });
+        rig.hold(&lost, FAST);
         refused(&rig, torrents.submit(strict(&pack)).await).await;
         assert_eq!(*rig.reports.lock().unwrap(), [], "the client was told");
 
@@ -324,15 +363,22 @@ async fn accepted_torrents_are_reported_when_they_end() {
         torrents.stopped(&bad, stop, None).await;
         let stop = Stop::End("It ended already.".to_owned());
         torrents.stopped(&bad, stop, None).await;
+        let torrents = rig.boot();
+        torrents.retry(bad.id).await.unwrap().unwrap();
+        torrents.finish_job(bad.id).await;
         let reports = rig.reports.lock().unwrap().clone();
         let why = "The torrent failed. Its details in Queue say why.";
+        let told: Vec<_> = reports.iter().map(|r| (r.1.as_str(), r.2)).collect();
         assert_eq!(
-            reports,
+            told,
             [
-                (good, "Pack".to_owned(), Ok(3)),
-                (bad.id, "Unnamed import".to_owned(), Err(why))
+                ("Pack", Ok(3)),
+                ("Unnamed import", Err(why)),
+                ("Other Pack", Ok(3))
             ]
         );
+        let ids: std::collections::HashSet<_> = reports.iter().map(|r| r.0).collect();
+        assert_eq!(ids.len(), 3);
         rig.database.close().await;
     }
 }

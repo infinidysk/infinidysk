@@ -398,7 +398,11 @@ impl Summary {
         }
         let body = if completed {
             let files = self.imports.iter().filter_map(|job| job.files).sum();
-            format!("{} imported from {} NZBs.", file_count(files), self.count)
+            format!(
+                "{} imported from {} downloads.",
+                file_count(files),
+                self.count
+            )
         } else {
             format!("{} imports failed.", self.count)
         };

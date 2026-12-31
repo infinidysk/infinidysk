@@ -584,6 +584,28 @@ async fn a_grab_whose_app_hung_up_is_cancelled() {
     cancelled.await.expect("nobody waits for this torrent");
 }
 
+/// Unless the app sent the torrent again meanwhile, and was told yes the second time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grab_that_was_sent_again_survives_the_first_hang_up() {
+    let rig = Rig::new().await;
+    let sid = rig.session(2).await;
+    let pack = Pack::single("Part.mkv", 50_000);
+    rig.fake.hold(&pack, Supply::Download { rate: 100 });
+    rig.fake.fault(
+        Call::Add,
+        infinidysk_testkit::debrid::When::Once,
+        infinidysk_testkit::debrid::ApiFault::Slow(700),
+    );
+    let add = || upload(&sid, pack.torrent(), &[("category", "tv")]);
+    let sent = rig.app.clone().oneshot(add());
+    let gone = tokio::time::timeout(Duration::from_millis(300), sent).await;
+    assert!(gone.is_err(), "the app stops waiting first");
+    let again = rig.send(add()).await;
+    assert_eq!((again.status, &*again.body), (StatusCode::OK, "Ok."));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(rig.rows(&sid).await.len(), 1, "the app waits for it");
+}
+
 /// The apps ask for `Connection: close` on every call. Unless the answer repeats it, they use
 /// the closed connection once more and lose a grab.
 #[tokio::test(flavor = "multi_thread")]
