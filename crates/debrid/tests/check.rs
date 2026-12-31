@@ -5,10 +5,12 @@ mod common;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::{ID, Rig};
 use infinidysk_debrid::{
-    Account, AccountConfig, Accounts, Endpoints, Error, FileRef, FileState, ReadLimits, Service,
+    Account, AccountConfig, Accounts, Endpoints, Error, FileRef, FileState, ReadLimits, ReadMode,
+    Service,
 };
 use infinidysk_testkit::debrid::{ApiFault, Call, Pack, Shape, Stage, Supply, When};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -33,7 +35,7 @@ async fn torbox_answers_from_the_item() {
     let expired = rig.fake.users_item(&pack, Stage::Ready);
     let expired_file = common::bind(&rig.item(&expired).await, &pack, 0).unwrap();
     rig.fake.expire_item(&expired);
-    assert_eq!(health.check(&expired_file).await, Ok(FileState::Unknown));
+    assert_eq!(health.check(&expired_file).await, Ok(FileState::Missing));
 
     rig.fake.shape(&pack, Shape::Resized);
     assert_eq!(health.check(&file).await, Err(Error::Changed));
@@ -42,11 +44,12 @@ async fn torbox_answers_from_the_item() {
     assert_eq!(rig.fake.calls(Call::Link), 0);
 }
 
-/// A Real-Debrid with one item. The simulation has no `unrestrict/check` yet.
+/// A Real-Debrid with one item. The simulation has no `unrestrict/check`.
 #[derive(Clone, Default)]
 struct Fake {
-    /// What `unrestrict/check` answers for each link.
+    /// What `unrestrict` answers for each link.
     links: Arc<Mutex<HashMap<String, (u16, String)>>>,
+    /// The path of each request, with the link it was about.
     paths: Arc<Mutex<Vec<String>>>,
 }
 
@@ -101,9 +104,9 @@ impl Fake {
 
     fn answer(&self, request: &str) -> (u16, String) {
         let path = request.split(' ').nth(1).unwrap().to_owned();
-        self.paths.lock().unwrap().push(path.clone());
-        if path == "/unrestrict/check" {
+        if path.starts_with("/unrestrict/") {
             let link = request.rsplit("%2F").next().unwrap();
+            self.paths.lock().unwrap().push(format!("{path} {link}"));
             return self.links.lock().unwrap()[link].clone();
         }
         assert_eq!(path, "/torrents/info/ITEM");
@@ -128,7 +131,9 @@ impl Fake {
             let answer = match link {
                 Ok(n) => (
                     200,
-                    format!(r#"{{"filename":"{n}.mkv","filesize":{n}000,"supported":1}}"#),
+                    format!(
+                        r#"{{"filename":"{n}.mkv","filesize":{n}000,"supported":1,"download":"https://10.0.0.1/"}}"#
+                    ),
                 ),
                 Err((status, body)) => (status, body.to_owned()),
             };
@@ -149,29 +154,35 @@ async fn real_debrid_answers_from_the_link_of_the_file() {
         path: vec!["2.mkv".into()],
         size: 2000,
     };
-    let gone = Err((503, r#"{"error":"file_unavailable","error_code":24}"#));
-    let not_found = Err((404, r#"{"error":"unknown_ressource"}"#));
-    let down = Err((503, r#"{"error":"hoster_unavailable","error_code":19}"#));
-    let page = Err((404, "<html></html>"));
+    let gone = Err((503, r#"{"error":"unavailable_file","error_code":24}"#));
+    let aged = Err((503, r#"{"error":"hoster_unavailable","error_code":19}"#));
+    let blocked = Err((451, r#"{"error":"infringing_file","error_code":35}"#));
+    let no_code = Err((404, r#"{"error":"unknown_ressource"}"#));
+    let page = Err((503, "<html></html>"));
     let (present, missing, unknown) = (FileState::Present, FileState::Missing, FileState::Unknown);
+    let unavailable = FileState::Unavailable;
     for (links, state) in [
         ([Ok(1), Ok(2), Ok(3)], present),
         ([Ok(2), Ok(1), Ok(3)], present),
         ([Ok(1), gone, Ok(3)], missing),
-        ([Ok(1), not_found, Ok(3)], missing),
+        ([Ok(1), aged, Ok(3)], unavailable),
+        ([Ok(1), blocked, Ok(3)], unavailable),
+        ([Ok(1), no_code, Ok(3)], unknown),
         // Another place is dead, but the file was found.
         ([gone, Ok(2), Ok(3)], present),
         ([Ok(2), gone, Ok(3)], present),
         ([gone, Ok(3), Ok(1)], missing),
-        // The dead link may be another file's, as long as one is unclear.
-        ([down, gone, Ok(3)], unknown),
-        ([Ok(1), down, Ok(3)], unknown),
+        // Any of the dead links may be this file's, so the weakest statement counts.
+        ([aged, gone, Ok(3)], unavailable),
+        ([page, gone, aged], unknown),
         ([Ok(1), page, Ok(3)], unknown),
         // Every link lives, and none is this file.
         ([Ok(1), Ok(1), Ok(3)], unknown),
     ] {
         fake.lead(links);
         assert_eq!(account.check(&file).await, Ok(state), "{links:?}");
+        // The account may ask again.
+        common::skip(Duration::from_secs(3)).await;
     }
     let limited = Err((429, r#"{"error":"too_many_requests","error_code":34}"#));
     fake.lead([Ok(1), limited, Ok(3)]);
@@ -179,8 +190,22 @@ async fn real_debrid_answers_from_the_link_of_the_file() {
     assert!(matches!(error, Error::Throttled { .. }), "{error:?}");
     assert_eq!(account.suspension(), None);
     let paths = fake.paths.lock().unwrap().clone();
-    assert!(
-        paths.iter().all(|p| p != "/unrestrict/link"),
-        "no delivery link"
+    assert!(paths.iter().all(|p| p.starts_with("/unrestrict/check ")));
+
+    // A link is searched for in the same way: a dead one of another file ends nothing.
+    fake.paths.lock().unwrap().clear();
+    fake.lead([Ok(1), aged, Ok(2)]);
+    let mut reader = account.open(file.clone(), ReadMode::Probe, None).unwrap();
+    let error = reader.read_u8().await.unwrap_err();
+    assert_eq!(
+        *fake.paths.lock().unwrap(),
+        [
+            "/unrestrict/link 2",
+            "/unrestrict/link 1",
+            "/unrestrict/link 3"
+        ]
     );
+    // It leads to a local address, which nobody may fetch.
+    let error = Error::of(&error).unwrap();
+    assert!(matches!(error, Error::Malformed(_)), "{error:?}");
 }

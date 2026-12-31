@@ -14,13 +14,13 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, broadcast};
 use uuid::Uuid;
 
-use crate::api::Api;
+use crate::api::{Api, Line, Rates};
 use crate::error::{Error, Suspension};
 use crate::gate::{Class, Gate, Limits, Urgency};
 use crate::links::Links;
 use crate::listing::is_last;
 use crate::memory::Memory;
-use crate::net::{Hosts, api_client};
+use crate::net::{Fault, HostLimits, Hosts, api_client};
 use crate::reader::{Open, RangeReader, ReadEvents, ReadLimits, ReadMode};
 use crate::remote::{
     Added, Cursor, FileRef, FileState, Lookup, Page, Profile, RemoteFileId, RemoteId, RemoteState,
@@ -29,7 +29,7 @@ use crate::{real_debrid, torbox};
 
 /// File requests of one account at the same time.
 const FILE_LIMITS: Limits = Limits {
-    concurrent: 8,
+    concurrent: 16,
     every: Duration::ZERO,
     burst: 0,
 };
@@ -68,10 +68,20 @@ impl Service {
         }
     }
 
-    const fn limits(self) -> Limits {
+    /// Whether a file with this name can be read by itself. Real-Debrid packs everything
+    /// into one archive as soon as one selected file is not video or audio.
+    #[must_use]
+    pub fn streams(self, name: &str) -> bool {
         match self {
-            Self::TorBox => torbox::LIMITS,
-            Self::RealDebrid => real_debrid::LIMITS,
+            Self::TorBox => true,
+            Self::RealDebrid => real_debrid::streams(name),
+        }
+    }
+
+    const fn rates(self) -> Rates {
+        match self {
+            Self::TorBox => torbox::RATES,
+            Self::RealDebrid => real_debrid::RATES,
         }
     }
 }
@@ -162,6 +172,7 @@ pub struct Suspended {
 #[derive(Debug)]
 pub(crate) struct Common {
     http: Client,
+    host_limits: Arc<HostLimits>,
     endpoints: Endpoints,
     pub(crate) memory: Arc<Memory>,
     window: AtomicU64,
@@ -189,6 +200,7 @@ impl Accounts {
         Ok(Self {
             common: Arc::new(Common {
                 http: api_client()?,
+                host_limits: Arc::default(),
                 endpoints,
                 memory: Memory::new(limits.total),
                 window: AtomicU64::new(limits.window),
@@ -262,18 +274,28 @@ impl Accounts {
             Service::TorBox => &self.common.endpoints.torbox,
             Service::RealDebrid => &self.common.endpoints.real_debrid,
         };
-        let gate = Gate::new(service.limits());
-        let api = Api::new(self.common.http.clone(), base.clone(), token, gate);
+        let standing: Arc<Standing> = Arc::default();
+        let common = &self.common;
         Account {
             inner: Arc::new(Inner {
                 id,
                 service,
-                api,
-                shared: Arc::clone(&self.common),
-                hosts: Hosts::new(self.common.endpoints.loopback),
+                line: Line::new(
+                    common.http.clone(),
+                    base.clone(),
+                    token,
+                    service.rates(),
+                    Arc::clone(&standing),
+                ),
+                shared: Arc::clone(common),
+                hosts: Hosts::new(
+                    Arc::clone(&common.host_limits),
+                    service == Service::TorBox,
+                    common.endpoints.loopback,
+                ),
                 files: Gate::new(FILE_LIMITS),
                 links: Links::default(),
-                readers: Mutex::default(),
+                standing,
                 counters: Counters::default(),
             }),
             class: Class::Acquisition,
@@ -292,18 +314,33 @@ pub struct Account {
 pub(crate) struct Inner {
     id: Uuid,
     service: Service,
-    api: Api,
+    line: Line,
     pub(crate) shared: Arc<Common>,
     pub(crate) hosts: Hosts,
     /// Orders the requests to file hosts.
     pub(crate) files: Arc<Gate>,
     pub(crate) links: Links,
-    readers: Mutex<Readers>,
+    standing: Arc<Standing>,
     pub(crate) counters: Counters,
 }
 
-/// The suspension and the open readers change under one lock, so a reader that opens during
-/// a suspension either ends with the others or never starts.
+/// Whether the account may work. The suspension and the open readers change under one lock,
+/// so a reader that opens during a suspension either ends with the others or never starts.
+#[derive(Debug, Default)]
+pub(crate) struct Standing(Mutex<Readers>);
+
+impl Standing {
+    fn lock(&self) -> MutexGuard<'_, Readers> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        self.lock()
+            .suspension
+            .map_or(Ok(()), |why| Err(Error::Suspended(why)))
+    }
+}
+
 #[derive(Debug, Default)]
 struct Readers {
     suspension: Option<Suspension>,
@@ -344,32 +381,28 @@ impl Inner {
         self.id
     }
 
-    fn readers(&self) -> MutexGuard<'_, Readers> {
-        self.readers.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn allowed(&self) -> Result<(), Error> {
-        self.readers()
-            .suspension
-            .map_or(Ok(()), |why| Err(Error::Suspended(why)))
+    fn api<'a>(&'a self, urgency: &'a Urgency) -> Api<'a> {
+        Api {
+            line: &self.line,
+            urgency,
+            always: false,
+        }
     }
 
     /// Runs `call` unless the account is suspended, and suspends it when the answer says
-    /// that nothing will work any more.
-    pub(crate) async fn run<T>(
-        &self,
-        call: impl Future<Output = Result<T, Error>>,
-    ) -> Result<T, Error> {
-        self.allowed()?;
+    /// that nothing will work any more. Requests check the suspension again when they go
+    /// out.
+    async fn run<T>(&self, call: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+        self.standing.check()?;
         let result = call.await;
-        self.note(&result);
+        self.note(result.as_ref().err());
         result
     }
 
-    fn note<T>(&self, result: &Result<T, Error>) {
-        match result {
-            Err(Error::Unauthorized) => self.suspend(Suspension::Unauthorized, false),
-            Err(Error::Plan(_)) => self.suspend(Suspension::Plan, false),
+    fn note(&self, error: Option<&Error>) {
+        match error {
+            Some(Error::Unauthorized) => self.suspend(Suspension::Unauthorized, false),
+            Some(Error::Plan(_)) => self.suspend(Suspension::Plan, false),
             _ => {}
         }
     }
@@ -377,17 +410,17 @@ impl Inner {
     /// Ends every reader before it returns. A reason we found out never replaces one that
     /// is already there, such as the user's own switch.
     fn suspend(&self, why: Suspension, replace: bool) {
-        let ended = {
-            let mut readers = self.readers();
+        {
+            // Held to the end, so whoever suspends at the same moment waits for it too.
+            let mut readers = self.standing.lock();
             let before = readers.suspension;
             if before == Some(why) || (before.is_some() && !replace) {
                 return;
             }
             readers.suspension = Some(why);
-            std::mem::take(&mut readers.open)
-        };
-        for open in ended.values() {
-            open.suspend(self, why);
+            for (_, open) in readers.open.drain() {
+                open.suspend(self, why);
+            }
         }
         self.links.clear();
         self.hosts.close();
@@ -400,29 +433,31 @@ impl Inner {
 
     /// Forgets a reader that closes.
     pub(crate) fn closed(&self, id: u64) {
-        self.readers().open.remove(&id);
+        self.standing.lock().open.remove(&id);
     }
 
     /// Asks the service for a new link, once it proved that `file` is still the same.
-    pub(crate) async fn service_link(
-        &self,
-        urgency: &Urgency,
-        file: &FileRef,
-    ) -> Result<Url, Error> {
-        match self.service {
-            Service::TorBox => torbox::link(&self.api, urgency, file).await,
-            Service::RealDebrid => real_debrid::link(&self.api, urgency, file).await,
+    pub(crate) async fn new_link(&self, urgency: &Urgency, file: &FileRef) -> Result<Url, Fault> {
+        self.standing.check()?;
+        let api = self.api(urgency);
+        let link = match self.service {
+            Service::TorBox => torbox::link(api, file).await,
+            Service::RealDebrid => real_debrid::link(api, file).await,
+        };
+        if let Err(Fault::Other(error)) = &link {
+            self.note(Some(error));
         }
+        link
     }
 }
 
 impl Account {
     fn is(&self, config: &AccountConfig) -> bool {
-        self.inner.service == config.service && self.inner.api.token() == config.token
+        self.inner.service == config.service && self.inner.line.token() == config.token
     }
 
     fn urgency(&self) -> Urgency {
-        Urgency::new(self.class)
+        Urgency::call(self.class)
     }
 
     #[must_use]
@@ -447,24 +482,29 @@ impl Account {
     /// Who the token belongs to. Works on a suspended account too, to find out whether it
     /// can be resumed.
     pub async fn profile(&self) -> Result<Profile, Error> {
-        let (api, urgency) = (&self.inner.api, self.urgency());
-        let profile = match self.inner.service {
-            Service::TorBox => torbox::profile(api, &urgency).await,
-            Service::RealDebrid => real_debrid::profile(api, &urgency).await,
+        let urgency = self.urgency();
+        let api = Api {
+            always: true,
+            ..self.inner.api(&urgency)
         };
-        self.inner.note(&profile);
+        let profile = match self.inner.service {
+            Service::TorBox => torbox::profile(api).await,
+            Service::RealDebrid => real_debrid::profile(api).await,
+        };
+        self.inner.note(profile.as_ref().err());
         profile
     }
 
     /// Everything the account holds of the torrent right now. Empty means that the whole
     /// list was read and does not have it.
     pub async fn find(&self, hash: InfoHash) -> Result<Vec<crate::Remote>, Error> {
-        let (api, urgency) = (&self.inner.api, self.urgency());
+        let urgency = self.urgency();
+        let api = self.inner.api(&urgency);
         self.inner
             .run(async {
                 match self.inner.service {
-                    Service::TorBox => torbox::find(api, &urgency, hash).await,
-                    Service::RealDebrid => real_debrid::find(api, &urgency, hash).await,
+                    Service::TorBox => torbox::find(api, hash).await,
+                    Service::RealDebrid => real_debrid::find(api, hash).await,
                 }
             })
             .await
@@ -475,22 +515,20 @@ impl Account {
     ///
     /// After [`Error::Timeout`], [`Error::Unavailable`] or [`Error::Malformed`] the torrent
     /// may have been added. The same goes for a call that is dropped before it answers. Call
-    /// [`Self::find`] before trying again.
+    /// [`Self::find`] before trying again. Real-Debrid takes one add every 20 seconds, and an
+    /// earlier one is [`Error::Throttled`] without being sent.
     pub async fn add(&self, source: &Source, downloads: bool) -> Result<Added, Error> {
-        let (api, urgency) = (&self.inner.api, self.urgency());
+        let urgency = self.urgency();
+        let api = self.inner.api(&urgency);
         self.inner
             .run(async {
                 match (self.inner.service, downloads) {
-                    (Service::TorBox, _) => torbox::add(api, &urgency, source, downloads)
-                        .await
-                        .map(Added::Item),
-                    (Service::RealDebrid, true) => real_debrid::add(api, &urgency, source)
-                        .await
-                        .map(Added::Item),
+                    (Service::TorBox, _) => self.item(torbox::add(api, source, downloads).await),
+                    (Service::RealDebrid, true) => self.item(real_debrid::add(api, source).await),
                     // The service has no add that promises not to download.
                     (Service::RealDebrid, false) => {
                         let hash = source.magnet().hash;
-                        let mut held = real_debrid::find(api, &urgency, hash).await?;
+                        let mut held = real_debrid::find(api, hash).await?;
                         held.retain(|r| r.state == RemoteState::Complete);
                         if held.is_empty() {
                             return Err(Error::NotCached);
@@ -502,14 +540,22 @@ impl Account {
             .await
     }
 
+    /// The item an add made. The service may need a moment until it knows it itself.
+    fn item(&self, added: Result<RemoteId, Error>) -> Result<Added, Error> {
+        let id = added?;
+        self.inner.line.added(&id);
+        Ok(Added::Item(id))
+    }
+
     /// Asks the service about one exact item. Never answers from memory.
     pub async fn remote(&self, id: &RemoteId) -> Result<Lookup, Error> {
-        let (api, urgency) = (&self.inner.api, self.urgency());
+        let urgency = self.urgency();
+        let api = self.inner.api(&urgency);
         self.inner
             .run(async {
                 match self.inner.service {
-                    Service::TorBox => torbox::lookup(api, &urgency, id).await,
-                    Service::RealDebrid => real_debrid::lookup(api, &urgency, id).await,
+                    Service::TorBox => torbox::lookup(api, id).await,
+                    Service::RealDebrid => real_debrid::lookup(api, id).await,
                 }
             })
             .await
@@ -520,12 +566,13 @@ impl Account {
     ///
     /// It fails with [`Error::Changed`] when the item holds another file in its place.
     pub async fn check(&self, file: &FileRef) -> Result<FileState, Error> {
-        let (api, urgency) = (&self.inner.api, self.urgency());
+        let urgency = self.urgency();
+        let api = self.inner.api(&urgency);
         self.inner
             .run(async {
                 match self.inner.service {
-                    Service::TorBox => torbox::check(api, &urgency, file).await,
-                    Service::RealDebrid => real_debrid::check(api, &urgency, file).await,
+                    Service::TorBox => torbox::check(api, file).await,
+                    Service::RealDebrid => real_debrid::check(api, file).await,
                 }
             })
             .await
@@ -539,7 +586,8 @@ impl Account {
         files: &[RemoteFileId],
         downloads: bool,
     ) -> Result<(), Error> {
-        let (api, urgency) = (&self.inner.api, self.urgency());
+        let urgency = self.urgency();
+        let api = self.inner.api(&urgency);
         self.inner
             .run(async {
                 match self.inner.service {
@@ -548,7 +596,7 @@ impl Account {
                         "Selecting files would start a download, which is not allowed here."
                             .to_owned(),
                     )),
-                    Service::RealDebrid => real_debrid::select(api, &urgency, id, files).await,
+                    Service::RealDebrid => real_debrid::select(api, id, files).await,
                 }
             })
             .await
@@ -558,14 +606,15 @@ impl Account {
     /// answer with a list that is up to 10 minutes old, so only [`Self::remote`] can settle
     /// whether an item is there now.
     pub async fn page(&self, cursor: Option<Cursor>) -> Result<Page, Error> {
-        let (api, urgency) = (&self.inner.api, self.urgency());
+        let urgency = self.urgency();
+        let api = self.inner.api(&urgency);
         let (offset, last) = cursor.map_or((0, None), |c| (c.offset, Some(c.last)));
         let (mut listed, total) = self
             .inner
             .run(async {
                 match self.inner.service {
-                    Service::TorBox => torbox::list(api, &urgency, offset, PAGE, true).await,
-                    Service::RealDebrid => real_debrid::list(api, &urgency, offset, PAGE).await,
+                    Service::TorBox => torbox::list(api, offset, PAGE, true).await,
+                    Service::RealDebrid => real_debrid::list(api, offset, PAGE).await,
                 }
             })
             .await?;
@@ -594,7 +643,7 @@ impl Account {
         events: Option<ReadEvents>,
     ) -> Result<RangeReader, Error> {
         let place = Arc::clone(&self.inner.shared.open).try_acquire_owned();
-        let mut readers = self.inner.readers();
+        let mut readers = self.inner.standing.lock();
         if let Some(why) = readers.suspension {
             return Err(Error::Suspended(why));
         }
@@ -621,12 +670,12 @@ impl Account {
     /// Lets the account work again. Readers that ended stay ended.
     pub fn resume(&self) {
         self.inner.links.clear();
-        self.inner.readers().suspension = None;
+        self.inner.standing.lock().suspension = None;
     }
 
     #[must_use]
     pub fn suspension(&self) -> Option<Suspension> {
-        self.inner.readers().suspension
+        self.inner.standing.lock().suspension
     }
 
     #[must_use]
@@ -637,9 +686,9 @@ impl Account {
             fetched_bytes: read(&c.fetched),
             served_bytes: read(&c.served),
             abandoned_bytes: read(&c.abandoned),
-            api_requests: self.inner.api.requests(),
+            api_requests: self.inner.line.requests(),
             file_requests: read(&c.file_requests),
-            open_reads: self.inner.readers().open.len(),
+            open_reads: self.inner.standing.lock().open.len(),
             waits: read(&c.waits),
             waited: Duration::from_millis(read(&c.waited_ms)),
         }
