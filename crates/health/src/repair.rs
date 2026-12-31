@@ -98,7 +98,8 @@ impl Health {
             }
             // An Arr that already deleted its file still needs the search it was not sent.
             // One that already imported another file ends this repair below.
-            match self.released(writing, self.owner(item)).await? {
+            let instances = self.arr.borrow().clone();
+            match self.released(writing, self.owner(item, &instances)).await? {
                 Lookup::Found { owner, .. } if !owner.holds_file() || owner.replaced() => {}
                 Lookup::Failed {
                     message,
@@ -128,7 +129,7 @@ impl Health {
         }
         let instances = self.arr.borrow().clone();
         let claims = self.db.item_claims(item.id).await?;
-        let lookup = self.released(writing, self.owner(item)).await?;
+        let lookup = self.released(writing, self.owner(item, &instances)).await?;
         if !matches!(lookup, Lookup::Unowned(_) | Lookup::Unrepairable(_))
             && let Some(until) = self.playback_retry(item, status)
         {
@@ -898,7 +899,7 @@ impl Health {
         };
         let instances = self.arr.borrow().clone();
         let claims = self.db.item_claims(item.id).await?;
-        let lookup = self.released(writing, self.owner(item)).await?;
+        let lookup = self.released(writing, self.owner(item, &instances)).await?;
         let again = match &lookup {
             Lookup::Found {
                 arr, owner, job, ..
@@ -1193,7 +1194,7 @@ impl Health {
     }
 
     /// Finds the Arr instance and media that imported this item.
-    async fn owner(&self, item: &Item) -> Result<Lookup, Error> {
+    async fn owner(&self, item: &Item, configured: &[Arr]) -> Result<Lookup, Error> {
         // `/content/<category>/<job>/<file…>`; the Arr saw it under `<category>/<job>/<file…>`.
         let Some(dropped) = item.path.strip_prefix("/content") else {
             return Ok(Lookup::Unowned("not part of a download".to_owned()));
@@ -1220,15 +1221,13 @@ impl Health {
             None => self.db.owner_jobs(item.id).await?,
         };
         let recorded = self.db.owner_instances(item.id).await?;
-        let (mut instances, unrepairable): (Vec<Arr>, Vec<Arr>) = self
-            .arr
-            .borrow()
+        let (mut instances, skipped): (Vec<Arr>, Vec<Arr>) = configured
             .iter()
             .filter(|a| a.profile.repairs() || recorded.contains(&a.id))
             .cloned()
             .partition(|a| a.profile.repairs() && (self.eligible)(a));
         // A recorded owner that cannot repair still owns it, so it is never unowned.
-        let unrepairable = unrepairable
+        let unrepairable = skipped
             .iter()
             .filter(|a| recorded.contains(&a.id))
             .map(|a| {
@@ -1301,7 +1300,16 @@ impl Health {
         if let Some(result) = self.category_fallback(item) {
             return Ok(result);
         }
-        if self.arr.borrow().is_empty() {
+        // Discovery may have finished during another Arr's history lookup.
+        // An eligible Arr now bypasses the category fallback, but we never
+        // checked its history. Retry before declaring this download unowned.
+        if let Some(arr) = skipped.iter().find(|a| a.profile.repairs()) {
+            return Ok(Lookup::Failed {
+                message: format!("waiting to check {} import history", arr.name),
+                transient: true,
+            });
+        }
+        if configured.is_empty() {
             return Ok(Lookup::Unowned(
                 "no Arr instance is configured to replace it".to_owned(),
             ));

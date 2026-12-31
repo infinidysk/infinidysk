@@ -5555,3 +5555,63 @@ async fn new_damage_waits_for_the_repair_cooldown_or_a_free_slot() {
         }
     }
 }
+
+/// Sonarr is skipped while its identity is checked. It becomes eligible
+/// before Radarr returns, so the category fallback no longer covers it.
+#[tokio::test]
+async fn discovery_finishing_during_another_lookup_retries_before_deletion() {
+    let (articles, len) = mkv("identity");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import(&server, &articles, len).await;
+    let (log, sonarr) = fake_sonarr().await;
+    let (ready, identified) = watch::channel(false);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let radarr = Arr {
+        id: uuid::Uuid::now_v7(),
+        profile: Profile::Radarr,
+        name: "other".into(),
+        api_key: "placeholder-key".into(),
+        url: format!("http://{}", listener.local_addr().unwrap()),
+    };
+    let api = axum::Router::new().fallback(move || {
+        ready.send_replace(true);
+        async { Json(json!({"records":[]})) }
+    });
+    tokio::spawn(async move { axum::serve(listener, api).await });
+    let (_tx, arr) = watch::channel(vec![radarr, sonarr.borrow()[0].clone()]);
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let verified = identified.clone();
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_arr_identity(
+            move |a| a.profile == Profile::Radarr || *verified.borrow(),
+            |_| Some(Box::new(())),
+        )
+        .with_category_owner(|_, _| CategoryMatch::Owned)
+        .with_arr_wait(Duration::ZERO);
+    assert!(health.request_repair(item.id).await.unwrap());
+    assert!(health.step().await.unwrap());
+    assert!(*identified.borrow());
+    assert_eq!(log.0.lock().unwrap().len(), 0);
+    let (_, held) = db
+        .health(item.id)
+        .await
+        .unwrap()
+        .expect("kept pending lookup");
+    assert_eq!(
+        (held.state, held.repair_attempts),
+        (HealthState::Repairing, 0)
+    );
+    assert!(held.next_check.unwrap() > infinidysk_db::now_ms());
+
+    due(&db, &item).await;
+    assert!(health.step().await.unwrap());
+    assert!(
+        log.0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call.starts_with("GET /api/v3/history"))
+    );
+    assert!(db.item(item.id).await.unwrap().is_some());
+}
