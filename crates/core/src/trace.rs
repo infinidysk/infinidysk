@@ -1053,6 +1053,7 @@ impl Summary {
         let mut asked = None;
         let mut requests = Requests::default();
         let mut ended = false;
+        let mut last_at: u64 = 0;
         for record in records {
             match record.event {
                 Event::Opened { before_ns, .. } => {
@@ -1074,9 +1075,10 @@ impl Summary {
                 }
                 Event::Dropped { .. } => {
                     requests.cut();
-                    // The steps that followed are gone.
+                    // The steps after the last kept event are gone. The mark has the time of
+                    // the next kept one.
                     if let Some(timeline) = steps.get_mut(&HOSTED) {
-                        timeline.push((record.at_ns, Cause::Other));
+                        timeline.push((record.at_ns.min(last_at + 1), Cause::Other));
                     }
                 }
                 Event::Segment {
@@ -1170,6 +1172,7 @@ impl Summary {
                 | Event::Candidate { .. }
                 | Event::Rescue { .. } => {}
             }
+            last_at = record.at_ns;
         }
         if let Some(now) = now_ns.filter(|_| !ended) {
             requests.snapshot(&mut summary, now);
@@ -1366,6 +1369,7 @@ mod tests {
             hosted(75, waited(75, None)),
             // What ended the transfer was not kept.
             at(95, Event::Dropped { events: 3 }),
+            hosted(95, waited(10, None)),
             hosted(100, HostedStep::Waiting { offset: 9 }),
             hosted(110, waited(10, Some("timeout"))),
         ];
@@ -1376,11 +1380,11 @@ mod tests {
                 link: 30,
                 latency: 10 + 20,
                 transfer: 7,
-                other: 5 + 1 + 2 + 10,
+                other: 5 + 1 + 2 + 10 + 10,
                 ..Causes::default()
             }
         );
-        assert_eq!((s.stalls, s.stall_ns, s.longest_stall_ns), (2, 85, 75));
+        assert_eq!((s.stalls, s.stall_ns, s.longest_stall_ns), (3, 95, 75));
         assert_eq!((s.first_byte_ns, s.attempts, s.failed), (Some(75), 1, 1));
     }
 
