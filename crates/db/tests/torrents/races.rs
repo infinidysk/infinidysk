@@ -316,8 +316,8 @@ async fn owners_and_deletes_do_not_deadlock() {
                 }
             };
             let (first, second, deleted, (), ()) = tokio::join!(
-                db.forget_owners(arr, &under),
-                db.forget_owners(other, &under),
+                db.forget_owners(arr, &under, None),
+                db.forget_owners(other, &under, None),
                 db.delete_item(out.dir().id),
                 import(arr, [0, 1, 2, 3]),
                 import(other, [3, 2, 1, 0]),
@@ -456,7 +456,7 @@ async fn owners_and_holds_wait_for_the_item_and_leave_newcomers_alone() {
             .expect("owner");
         let which = OwnedFile::Path("/tv/x".to_owned());
         let tx = hold_item(first, "FOR UPDATE").await;
-        let (forgotten, ()) = tokio::join!(db.forget_owners(arr, &which), async {
+        let (forgotten, ()) = tokio::join!(db.forget_owners(arr, &which, None), async {
             blocked(&raw).await;
             sqlx::query(own)
                 .bind(arr)

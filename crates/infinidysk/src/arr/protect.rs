@@ -20,7 +20,7 @@ use infinidysk_db::{ArrOwner, Db, HELD_BY_REPAIR, OwnedFile, ReplacementHold, Su
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-use super::reconcile::{Linked, made_by};
+use super::reconcile::{Linked, made_by, root_populated};
 use super::webhook::Failure;
 use super::{Discovery, MISSING, UPGRADE, downloads};
 use crate::config::Settings;
@@ -65,6 +65,17 @@ impl Links<'_> {
             Ok(None) | Err(_) => Pointer::Unreadable,
         });
         read.await.map_err(|e| Failure::Retry(e.to_string()))
+    }
+
+    /// Whether nothing is at `path`, in a library folder that is there.
+    pub(super) async fn is_gone(&self, path: &str) -> bool {
+        let dirs = &self.settings.imports.library_dirs;
+        let Some(local) = library::local(dirs, path) else {
+            return false;
+        };
+        let found = tokio::fs::symlink_metadata(&local).await;
+        found.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && root_populated(dirs, &local).await
     }
 }
 
@@ -170,6 +181,7 @@ impl Discovery {
         whole: bool,
     ) -> Result<(), Failure> {
         for file in files {
+            self.unmix(db, arr, file.id, &file.path).await?;
             let which = super::webhook::which(file.id, &file.path);
             for (owner, job) in db.owners_named(arr.id, &which).await? {
                 if job.is_some() && job == new {

@@ -473,12 +473,13 @@ impl Db {
         Ok(recorded)
     }
 
-    /// Forgets the files of Arr `instance` matching `which`; returns their items no Arr
-    /// owns anymore.
+    /// Forgets the files of Arr `instance` matching `which`, but none it recorded from
+    /// download `but`; returns their items no Arr owns anymore.
     pub async fn forget_owners(
         &self,
         instance: Uuid,
         which: &OwnedFile,
+        but: Option<JobId>,
     ) -> Result<Vec<ItemId>, Error> {
         // The owners `which` names, for a statement that starts with a condition on `$1`, an
         // item id.
@@ -487,29 +488,34 @@ impl Db {
                 match which {
                     OwnedFile::File { id, path } => sqlx::query_scalar(concat!(
                         $start,
-                        " AND instance_id = $2 \
-                         AND (file_id = $3 OR (file_id IS NULL AND path = $4))",
+                        " AND instance_id = $2 AND ($3 IS NULL OR job_id IS NULL OR job_id <> $3) \
+                         AND (file_id = $4 OR (file_id IS NULL AND path = $5))",
                         $end
                     ))
                     .bind($item)
                     .bind(instance)
+                    .bind(but.map(|job| job.0))
                     .bind(*id)
                     .bind(path.as_str()),
                     OwnedFile::Path(p) => sqlx::query_scalar(concat!(
                         $start,
-                        " AND instance_id = $2 AND path = $3",
+                        " AND instance_id = $2 AND ($3 IS NULL OR job_id IS NULL OR job_id <> $3) \
+                         AND path = $4",
                         $end
                     ))
                     .bind($item)
                     .bind(instance)
+                    .bind(but.map(|job| job.0))
                     .bind(p.as_str()),
                     OwnedFile::Under(p) => sqlx::query_scalar(concat!(
                         $start,
-                        " AND instance_id = $2 AND substr(path, 1, length($3)) = $3",
+                        " AND instance_id = $2 AND ($3 IS NULL OR job_id IS NULL OR job_id <> $3) \
+                         AND substr(path, 1, length($4)) = $4",
                         $end
                     ))
                     .bind($item)
                     .bind(instance)
+                    .bind(but.map(|job| job.0))
                     .bind(under(p)),
                 }
                 .fetch_all(&mut *$tx)

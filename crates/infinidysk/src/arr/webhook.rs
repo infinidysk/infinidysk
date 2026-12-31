@@ -562,6 +562,54 @@ impl Discovery {
         Ok(followed)
     }
 
+    /// Takes file id `id` from the records of files that are still in the library elsewhere
+    /// than at `path`, where `arr` says that file was. An Arr with a new or restored database
+    /// numbers its files anew, so an event can name the id we know another file by. A link
+    /// that cannot be read now keeps its file too: the daily look has the last word.
+    pub(super) async fn unmix(
+        &self,
+        db: &Db,
+        arr: &Arr,
+        id: Option<i64>,
+        path: &str,
+    ) -> Result<(), Failure> {
+        let Some(id) = id else { return Ok(()) };
+        let mut owners = db.owners_named(arr.id, &which(Some(id), path)).await?;
+        owners.retain(|(owner, _)| owner.path != path);
+        if owners.is_empty() {
+            return Ok(());
+        }
+        let links = self.links(db).await;
+        for (owner, _) in owners {
+            let in_use = match links.at(&owner.path).await? {
+                Pointer::Leads(item) => item == owner.item,
+                // Nothing is left there after a rename we missed.
+                Pointer::Unreadable => !links.is_gone(&owner.path).await,
+                Pointer::Unmapped | Pointer::Foreign => false,
+            };
+            if in_use {
+                let _writing = db.write_permit().await;
+                db.clear_owner_file(arr.id, id).await?;
+                tracing::info!(arr = %arr.name, item = %owner.item, file = id, "kept a file whose id its Arr uses for another one now");
+            }
+        }
+        Ok(())
+    }
+
+    /// Lets go of `file`, which `arr` deleted, and deletes its item if nobody owns it anymore.
+    /// Leaves out what download `new` brought: by the time an event is worked off, the daily
+    /// look can have recorded the new file at the same path.
+    async fn release(
+        &self,
+        db: &Db,
+        arr: &Arr,
+        file: &File,
+        new: Option<JobId>,
+    ) -> Result<(), Failure> {
+        self.unmix(db, arr, file.id, &file.path).await?;
+        forget(db, arr, &which(file.id, &file.path), new).await
+    }
+
     fn delivered(&self, instance: Uuid, error: Option<String>) {
         if let Some(k) = self.lock().get_mut(&instance) {
             k.delivery_at_ms = Some(now_ms());
@@ -628,7 +676,7 @@ impl Discovery {
                         .await?;
                 } else {
                     for file in &replaced {
-                        release(db, arr, which(file.id, &file.path)).await?;
+                        self.release(db, arr, file, job).await?;
                     }
                 }
                 let links = self.links(db).await;
@@ -653,7 +701,7 @@ impl Discovery {
             // A delete by hand, or our own repair's: that one held its item before it asked.
             Event::Deleted { files, .. } => {
                 for file in &files {
-                    release(db, arr, which(file.id, &file.path)).await?;
+                    self.release(db, arr, file, None).await?;
                 }
             }
             Event::Reassigned { files, within } => {
@@ -673,13 +721,14 @@ impl Discovery {
                 if protects {
                     self.drop_holds_under(db, arr, &folder).await?;
                 }
-                release(db, arr, OwnedFile::Under(folder)).await?;
+                forget(db, arr, &OwnedFile::Under(folder), None).await?;
             }
             Event::Reconcile => self.request_reconcile(arr.id),
             Event::Renamed(moves) => {
                 // An owner whose id a reassignment cleared moves without taking the id;
                 // the rebind lookup or daily reconciliation checks the import history first.
                 for (file, previous) in moves {
+                    self.unmix(db, arr, file.id, &previous).await?;
                     let _writing = db.write_permit().await;
                     db.rename_owner(arr.id, file.id, &previous, &file.path)
                         .await?;
@@ -873,10 +922,11 @@ fn locked<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Forgets `arr`'s files matching `which` and deletes the items nobody owns anymore.
-async fn release(db: &Db, arr: &Arr, which: OwnedFile) -> Result<(), Failure> {
+/// Forgets `arr`'s files matching `which`, but none of download `but`, and deletes the items
+/// nobody owns anymore.
+async fn forget(db: &Db, arr: &Arr, which: &OwnedFile, but: Option<JobId>) -> Result<(), Failure> {
     let _writing = db.write_permit().await;
-    for item in db.forget_owners(arr.id, &which).await? {
+    for item in db.forget_owners(arr.id, which, but).await? {
         if db.delete_unowned(item).await? {
             tracing::info!(arr = %arr.name, item = %item, "deleted a file its Arr deleted");
         }

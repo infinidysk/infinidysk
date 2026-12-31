@@ -813,7 +813,8 @@ async fn exercise(db: &Db) {
         .await
         .expect("rename");
     assert!(!db.item_remap_pending(ep.id).await.expect("renamed"));
-    let forget = |arr, which| async move { db.forget_owners(arr, &which).await.expect("forget") };
+    let forget =
+        |arr, which| async move { db.forget_owners(arr, &which, None).await.expect("forget") };
     assert_eq!(forget(a, OwnedFile::Path("/tv/S/e.mkv".into())).await, []);
     let mut owners = db.owner_instances(ep.id).await.expect("query");
     owners.sort_unstable();
