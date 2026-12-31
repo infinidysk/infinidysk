@@ -23,9 +23,23 @@ pub struct RefusedTorrents {
     pub last: i64,
 }
 
+/// Deletes the earlier refusals of the torrent that the client of job `$1` was just refused:
+/// an app sends a release again with every look at its feed. Nothing needs them, except one
+/// that still tells which item of the account is ours. A person's jobs have no client.
+pub(super) const FORGET_REFUSED: &str = "DELETE FROM torrent_jobs WHERE id <> $1 \
+     AND client_id = (SELECT n.client_id FROM torrent_jobs n WHERE n.id = $1) \
+     AND info_hash = (SELECT n.info_hash FROM torrent_jobs n WHERE n.id = $1) \
+     AND state = 7 AND NOT client_visible AND finished_at = updated_at \
+     AND download_dir IS NULL AND reserved_parent IS NULL AND intent IS NULL \
+     AND NOT EXISTS (SELECT 1 FROM torrent_files f WHERE f.job_id = torrent_jobs.id) \
+     AND NOT EXISTS (SELECT 1 FROM handoff_files h WHERE h.job_id = torrent_jobs.id) \
+     AND (remote_id IS NULL OR EXISTS (SELECT 1 FROM torrent_jobs n WHERE n.id = $1 \
+         AND n.account_id = torrent_jobs.account_id AND n.remote_id = torrent_jobs.remote_id))";
+
 impl Db {
     /// Keeps a torrent that was refused before it became a job, in the history with `reason`:
-    /// the app that sent it shows none. No client sees it, and no worker takes it.
+    /// the app that sent it shows none. No client sees it, and no worker takes it. It takes
+    /// the place of what its client was refused before, see [`FORGET_REFUSED`].
     pub async fn refuse_torrent(&self, new: &NewTorrentJob<'_>, reason: &str) -> Result<(), Error> {
         const INSERT: &str = "INSERT INTO torrent_jobs (id, created_at, updated_at, finished_at, \
              origin, client_id, arr_instance, info_hash, generation, account_id, downloads, \
@@ -58,6 +72,7 @@ impl Db {
                 .bind(new.source)
                 .execute(&mut *tx)
                 .await?;
+            sqlx::query(FORGET_REFUSED).bind(new.id.0).execute(&mut *tx).await?;
             tx.commit().await?;
         });
         self.notify(Change::Torrents);

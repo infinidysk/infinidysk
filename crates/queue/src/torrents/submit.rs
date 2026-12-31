@@ -281,7 +281,8 @@ impl Torrents {
         let torrents = Arc::clone(self);
         let task = Arc::clone(&asked);
         let work = async move {
-            working.run(torrents.ask(job, layout, &task, until)).await;
+            let ask = Box::pin(torrents.ask(job, layout, &task, until));
+            working.run(ask).await;
             drop(working);
             task.accept();
             torrents.wake.notify_one();

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use infinidysk_core::{InfoHash, ItemId, JobId, name::fold};
 use uuid::Uuid;
 
+use super::clients::FORGET_REFUSED;
 use super::{
     JobRow, TorrentIntent, TorrentJob, TorrentOrigin, TorrentStamp, TorrentState, account_held,
     account_out_of_quota, info_hash, job_columns, select_jobs, stamped, stored_selection,
@@ -599,9 +600,9 @@ impl Db {
     }
 
     /// Ends a job as failed. With `refused`, its client no longer sees it: only the call that
-    /// submitted it may ask for that, as it answers with the refusal. A reservation and an
-    /// unanswered change stay for whoever settles them. `false`, changing nothing, when the
-    /// job moved on.
+    /// submitted it may ask for that, as it answers with the refusal, which then takes the
+    /// place of earlier ones, see [`FORGET_REFUSED`]. A reservation and an unanswered change
+    /// stay for whoever settles them. `false`, changing nothing, when the job moved on.
     pub async fn fail_torrent(
         &self,
         stamp: &TorrentStamp,
@@ -615,15 +616,23 @@ impl Db {
             stamped!(),
             " AND state < 6 RETURNING download_dir IS NOT NULL"
         );
-        let published: Option<bool> = on!(self, pool => sqlx::query_scalar(FAIL)
-            .bind(stamp.id.0)
-            .bind(stamp.state as i16)
-            .bind(stamp.generation)
-            .bind(now)
-            .bind(reason)
-            .bind(refused)
-            .fetch_optional(pool)
-            .await?);
+        let published: Option<bool> = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let published = sqlx::query_scalar(FAIL)
+                .bind(stamp.id.0)
+                .bind(stamp.state as i16)
+                .bind(stamp.generation)
+                .bind(now)
+                .bind(reason)
+                .bind(refused)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if refused && published.is_some() {
+                sqlx::query(FORGET_REFUSED).bind(stamp.id.0).execute(&mut *tx).await?;
+            }
+            tx.commit().await?;
+            published
+        });
         if published == Some(true) {
             // Its folder is listed only while it publishes or once it completed.
             self.listing_changed(|| ListingChange::Completed);
