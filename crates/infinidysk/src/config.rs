@@ -37,6 +37,7 @@ mod webdav;
 
 pub use self::arr::{ArrInstance, ArrOptions, ArrProfile};
 pub use self::auth::{Auth, AuthMode, Oidc};
+pub(crate) use self::debrid::check_token;
 pub use self::debrid::{Debrid, DebridAccount, DebridService, TorrentClient, Torrents};
 pub(crate) use self::experiments::promoted_experiment;
 pub use self::experiments::{EXPERIMENTS, Experiment};
@@ -288,8 +289,9 @@ impl Settings {
         out
     }
 
-    /// Replaces [`MASK`] placeholders with the secrets in `current`.
-    fn restore_secrets(&mut self, current: &Self) -> Result<(), Error> {
+    /// Replaces [`MASK`] placeholders with the secrets in `current`. `owned_clients`: a
+    /// variable defines the torrent clients.
+    fn restore_secrets(&mut self, current: &Self, owned_clients: bool) -> Result<(), Error> {
         for (i, d) in self.notification_destinations.iter_mut().enumerate() {
             d.restore_at(current, Some(i))?;
         }
@@ -324,8 +326,7 @@ impl Settings {
         }
         self.debrid.restore(&current.debrid)?;
         self.torrents
-            .follow(&current.torrents, &self.debrid.accounts);
-        Ok(())
+            .follow(&current.torrents, &self.debrid.accounts, owned_clients)
     }
 
     /// On load: resets out-of-range numbers and a blank manual category to their defaults,
@@ -780,6 +781,14 @@ const GENERATED: [[&str; 2]; 6] = [
     ["webdav", "download_key"],
     ["imports", "strm_key"],
 ];
+
+/// The variable that fixes the setting at a dotted `path`.
+pub(crate) fn variable(path: &str) -> String {
+    format!(
+        "{ENV_PREFIX}{}",
+        path.replace('.', "__").to_ascii_uppercase()
+    )
+}
 
 fn input(path: impl Into<String>, reason: &'static str) -> Error {
     Error::Input {
@@ -1287,10 +1296,12 @@ impl ConfigStore {
         self.env.iter().map(|o| o.path.join("."))
     }
 
-    /// Whether variables define the debrid accounts, so that a token can change without a
-    /// save that asks whose it is.
-    pub(crate) fn owns_debrid_accounts(&self) -> bool {
-        self.env_owns(["debrid", "accounts"])
+    /// The setting a variable fixes, when one defines the debrid accounts.
+    pub(crate) fn locked_debrid_accounts(&self) -> Option<String> {
+        self.env
+            .iter()
+            .find(|o| overrides_path(std::slice::from_ref(o), &["debrid", "accounts"]))
+            .map(|o| o.path.join("."))
     }
 
     fn env_sets<const N: usize>(&self, path: [&str; N]) -> bool {
@@ -1492,7 +1503,7 @@ impl ConfigStore {
         )?;
         let bucket_entered = [&bucket.access_key_id, &bucket.secret_access_key]
             .map(|key| key.0 != MASK && !key.0.is_empty());
-        new.restore_secrets(&self.settings)?;
+        new.restore_secrets(&self.settings, self.env_owns(["torrents", "clients"]))?;
         new.validate_in(&self.default_cache_dir)?;
         if new.mount.dir != self.settings.mount.dir
             && let Some(old) = self.stored.get(DECYPHARR_MIXED_MOUNT)

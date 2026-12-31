@@ -13,9 +13,9 @@ use uuid::Uuid;
 
 use super::{account_held, info_hash, lock_owned, stored};
 use crate::{
-    Change, DELETE_UNUSED_BLOB, Db, EMPTY_DIR, Error, Item, ItemRow, LOCK_SUBTREE, ListingChange,
-    Pool, RELEASE_NZB, SUBTREE_BLOBS, delete_subtree, item_columns, now_ms, on, release_nzb,
-    select_items,
+    Change, DELETE_UNUSED_BLOB, Db, EMPTY_DIR, Error, Item, ItemRow, ListingChange, Pool,
+    RELEASE_NZB, SUBTREE_BLOBS, delete_subtree, item_columns, lock_subtree, now_ms, on,
+    release_nzb, select_items,
 };
 
 /// Two lookups at least this far apart must find a file absent before it counts as missing.
@@ -88,9 +88,9 @@ pub struct Access {
     pub checked_at: Option<i64>,
     /// Why the last lookup proved nothing.
     pub check_reason: Option<String>,
-    /// When the next lookup is due.
+    /// When the next lookup is due. A confirmed loss and a file closed as unowned have none.
     pub next_check_at: Option<i64>,
-    /// When verified bytes were last read, to the hour.
+    /// When verified bytes were last read, to the hour; `None` when they never were.
     pub read_ok_at: Option<i64>,
     /// What that read was proved by.
     pub proof: Option<String>,
@@ -150,7 +150,11 @@ pub enum CheckResult<'a> {
     /// The account has this item with this file.
     Present,
     /// The account has it, but the service says that it cannot serve it now.
-    Unavailable { reason: &'a str },
+    Unavailable {
+        reason: &'a str,
+        /// When to look again, to spread the lookups over [`HOSTED_UNAVAILABLE_MS`].
+        retry_at: Option<i64>,
+    },
     /// The service answered that the account does not have it.
     Absent,
     /// Anything else, such as a timeout or a partial answer.
@@ -175,7 +179,8 @@ pub struct VerifiedRead<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct FailedRead<'a> {
     pub generation: i64,
-    /// Only what was asked for and not verified; `None` when the read never got that far.
+    /// Only what was asked for and not verified; `None` when the read never got that far. An
+    /// empty range is no failure.
     pub range: Option<ByteRange>,
     /// The validator of the bytes read before it, if any.
     pub proof: Option<&'a str>,
@@ -206,6 +211,10 @@ impl Access {
             next_check_at: None,
             unavailable_at: None,
             ..self.clone()
+        };
+        let wait = |retry_at: Option<i64>| {
+            let least = check.ended_at.saturating_add(HOSTED_RETRY_MS);
+            Some(retry_at.map_or(least, |at| at.max(least)))
         };
         match check.result {
             CheckResult::Present => {
@@ -238,7 +247,7 @@ impl Access {
                     }
                 }
             }
-            CheckResult::Unavailable { reason } => {
+            CheckResult::Unavailable { reason, retry_at } => {
                 let since = self.unavailable_at.unwrap_or(check.ended_at);
                 next.unavailable_at = Some(since);
                 next.check_reason = Some(reason.to_owned());
@@ -247,13 +256,14 @@ impl Access {
                     next.presence_at = Some(check.ended_at);
                     next.missed_at = next.missed_at.or(Some(since));
                 } else if self.presence != Presence::Missing {
-                    next.next_check_at = Some(check.ended_at.saturating_add(HOSTED_RETRY_MS));
+                    next.next_check_at = wait(retry_at);
                 }
             }
             CheckResult::Unclear { reason, retry_at } => {
-                let wait = check.ended_at.saturating_add(HOSTED_RETRY_MS);
                 next.check_reason = Some(reason.to_owned());
-                next.next_check_at = Some(retry_at.map_or(wait, |at| at.max(wait)));
+                if self.presence != Presence::Missing {
+                    next.next_check_at = wait(retry_at);
+                }
             }
         }
         Some(next)
@@ -263,7 +273,7 @@ impl Access {
 impl Fault {
     /// The fault of a file that had none.
     fn first(failed: &FailedRead<'_>) -> Self {
-        let found: Vec<ByteRange> = failed.range.filter(|r| !r.is_empty()).into_iter().collect();
+        let found: Vec<ByteRange> = failed.range.into_iter().collect();
         Self {
             kind: failed.kind,
             reason: failed.reason.to_owned(),
@@ -289,7 +299,7 @@ impl Fault {
             failed.reason.clone_into(&mut self.reason);
             self.seen_at = failed.at;
         }
-        match failed.range.filter(|r| !r.is_empty()) {
+        match failed.range {
             // Without ranges already, one more says nothing about the rest.
             Some(_) if self.found.is_empty() => {}
             Some(range) => {
@@ -487,7 +497,8 @@ pub(super) const OF_ACCOUNT: &str = select_files!(
 
 /// Up to `$2` files whose own lookup is due at `$1`.
 pub(super) const DUE: &str = select_files!(concat!(
-    "WHERE f.next_check_at IS NOT NULL AND f.next_check_at <= $1 AND NOT ",
+    "WHERE f.next_check_at IS NOT NULL AND f.next_check_at <= $1 AND f.handoff_state <> 3 \
+     AND NOT ",
     account_held!("f.account_id"),
     " ORDER BY f.next_check_at, f.item_id LIMIT $2"
 ));
@@ -636,8 +647,9 @@ impl Db {
     }
 
     /// Records what a page of account `account`'s listing begun at `started` named. It shows
-    /// a file present that nothing was known about; it never ends an absence. Returns how
-    /// many files it named; none once another listing replaced it.
+    /// a file present that nothing was known about, as of `started`, so a lookup that ran
+    /// meanwhile still counts; it never ends an absence. Returns how many files it named;
+    /// none once another listing replaced it.
     pub async fn note_torrents_listed(
         &self,
         account: Uuid,
@@ -648,7 +660,7 @@ impl Db {
         const NAMED: &str = "SELECT item_id FROM torrent_files \
              WHERE account_id = $1 AND remote_id = $2 AND ($3 IS NULL OR remote_file_id = $3)";
         const LISTED: &str = "UPDATE torrent_files SET listed_at = $4, \
-             presence_at = CASE WHEN presence = 0 THEN $4 ELSE presence_at END, \
+             presence_at = CASE WHEN presence = 0 THEN $3 ELSE presence_at END, \
              presence = CASE WHEN presence = 0 THEN 1 ELSE presence END \
              WHERE item_id = $1 AND account_id = $2 \
              AND EXISTS (SELECT 1 FROM debrid_accounts a \
@@ -682,11 +694,12 @@ impl Db {
         Ok(named)
     }
 
-    /// Makes the lookup of hosted item `id` due at `at`, unless it is due before.
+    /// Makes the lookup of hosted item `id` due at `at`, unless it is due before. `false`
+    /// when there is no such file, or it is closed as unowned.
     pub async fn request_torrent_check(&self, id: ItemId, at: i64) -> Result<bool, Error> {
         Ok(on!(self, pool => sqlx::query(
             "UPDATE torrent_files SET next_check_at = CASE WHEN next_check_at < $2 \
-             THEN next_check_at ELSE $2 END WHERE item_id = $1",
+             THEN next_check_at ELSE $2 END WHERE item_id = $1 AND handoff_state <> 3",
         )
         .bind(id.0)
         .bind(at)
@@ -710,13 +723,15 @@ impl Db {
                 .fetch_optional(&mut *tx)
                 .await?;
             let file = row.map(TorrentFile::try_from).transpose()?;
-            let next = file
-                .filter(|f| f.generation == check.generation)
-                .and_then(|f| f.access.after(check));
-            let Some(next) = next else {
+            let file = file.filter(|f| f.generation == check.generation);
+            let closed = file.as_ref().is_some_and(|f| f.handoff == HandoffState::Unowned);
+            let Some(mut next) = file.and_then(|f| f.access.after(check)) else {
                 tx.rollback().await?;
                 return Ok(None);
             };
+            if closed {
+                next.next_check_at = None;
+            }
             sqlx::query(SET_ACCESS)
                 .bind(id.0)
                 .bind(next.presence as i16)
@@ -812,12 +827,16 @@ impl Db {
     }
 
     /// Records a range of hosted item `id` that a reader waited for and did not get. One
-    /// without a range makes the whole fault one without ranges. `false`, changing nothing, when the file is gone or bound anew.
+    /// without a range makes the whole fault one without ranges. `false`, changing nothing, when the file is gone or bound anew, or the
+    /// range is empty.
     pub async fn record_torrent_fault(
         &self,
         id: ItemId,
         failed: &FailedRead<'_>,
     ) -> Result<bool, Error> {
+        if failed.range.is_some_and(ByteRange::is_empty) {
+            return Ok(false);
+        }
         on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             let row: Option<FileRow> = sqlx::query_as(self.file_for_update())
@@ -869,7 +888,8 @@ impl Db {
 
     /// Closes hosted items no Arr will take as unowned: those still pending without an
     /// owner, a link hold or a replacement hold, whose job ended and is no longer offered.
-    /// Their lookups stop; a later proved import resumes them. Returns how many it closed.
+    /// Their lookups stop; after a later proved import the next listing resumes them.
+    /// Returns how many it closed.
     pub async fn close_torrent_handoffs(&self, ids: &[ItemId]) -> Result<u64, Error> {
         const CLOSE: &str = "UPDATE torrent_files SET handoff_state = 3, next_check_at = NULL \
              WHERE item_id = $1 AND handoff_state = 0 \
@@ -912,14 +932,9 @@ impl Db {
              AND NOT EXISTS (SELECT 1 FROM arr_owners o WHERE o.item_id = $1) \
              AND NOT EXISTS (SELECT 1 FROM arr_link_holds h WHERE h.item_id = $1) \
              AND NOT EXISTS (SELECT 1 FROM replacement_holds h WHERE h.item_id = $1))";
-        let postgres = self.is_postgres();
         let deleted = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            if postgres {
-                sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                    .execute(&mut *tx).await?;
-                sqlx::query(LOCK_SUBTREE).bind(id.0).execute(&mut *tx).await?;
-            }
+            lock_subtree!(self, tx, id.0);
             let free: bool = sqlx::query_scalar(FREE)
                 .bind(id.0)
                 .bind(generation)

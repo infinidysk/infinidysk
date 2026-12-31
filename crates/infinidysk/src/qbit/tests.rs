@@ -67,6 +67,7 @@ impl Rig {
             token: fake.token(),
             enabled: true,
         }]);
+        assert!(accounts.get(ACCOUNT).unwrap().resume());
         let usenet = Arc::new(Client::new([]));
         let vfs = Vfs::new(
             db.clone(),
@@ -93,13 +94,9 @@ impl Rig {
         let handoff = Arc::new(handoff);
         let queue = Arc::new(Queue::new(db.clone(), usenet));
         queue.set_handoff(Arc::clone(&handoff) as _);
-        let torrents = crate::torrents::load(&queue, &accounts, &vfs, &handoff)
+        let torrents = crate::torrents::start(&queue, &accounts, &vfs, &handoff)
             .await
             .unwrap();
-        tokio::spawn({
-            let torrents = Arc::clone(&torrents);
-            async move { torrents.run().await }
-        });
         let config = Arc::new(RwLock::new(store));
         let discovery = Discovery::new(Arc::clone(&config), Arc::default(), Arc::clone(&queue));
         let discovery = Arc::new(discovery.unwrap().with_torrents(Arc::clone(&torrents)));

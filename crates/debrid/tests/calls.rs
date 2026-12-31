@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use common::{ID, Rig, bind, config, hash, id, layout, magnet, skip, torrent};
 use infinidysk_debrid::{
-    Added, Cursor, Error, Lookup, ReadLimits, ReadMode, RemoteState, Suspended, Suspension,
-    match_files,
+    Account, Added, Cursor, Error, Lookup, ReadLimits, ReadMode, RemoteState, Suspended,
+    Suspension, match_files,
 };
 use infinidysk_testkit::debrid::{
     ApiFault, Call, ListChange, Options, Pack, RepeatAdd, Shape, Stage, Supply, When,
@@ -262,10 +262,7 @@ async fn a_lost_add_reply_is_reported_once_and_found_by_hash() {
                     .add(&magnet(&pack), downloads)
                     .await
                     .unwrap_err();
-                assert!(
-                    matches!(lost, Error::Unavailable(_) | Error::Malformed(_)),
-                    "{fault:?}: {lost:?}"
-                );
+                assert!(matches!(lost, Error::Unavailable(_)), "{fault:?}: {lost:?}");
                 assert_eq!(rig.account.find(hash(&pack)).await, Ok(vec![]), "not yet");
                 rig.fake.advance(delay);
                 let found = rig.account.find(hash(&pack)).await.unwrap();
@@ -392,12 +389,12 @@ async fn an_item_that_is_not_the_torrent_is_refused() {
             let item = rig.item(&rig.fake.users_item(&pack, Stage::Ready)).await;
             let matched = match_files(&item, &layout(&pack));
             if !rig.is_torbox() && matches!(shape, Shape::Zipped | Shape::Rar) {
-                // The files still look right here. Their one link gives the archive away.
+                // The files still look right here. One link is all they have.
                 let file = bind(&item, &pack, 0).unwrap();
                 let mut reader = rig.account.open(file, ReadMode::Probe, None).unwrap();
                 let error = reader.read_u8().await.unwrap_err();
                 assert!(
-                    matches!(Error::of(&error), Some(Error::Refused(_))),
+                    matches!(Error::of(&error), Some(Error::Unavailable(_))),
                     "{error}"
                 );
                 assert_eq!(rig.fake.calls(Call::Link), 0);
@@ -440,6 +437,13 @@ async fn a_selection_that_gives_no_usable_links_is_refused() {
         .select(&item.id, &ids(&[0, 2]), true)
         .await
         .unwrap();
+
+    // Somebody selected everything, and got one archive for it.
+    let packed = rig.fake.users_item_with(&pack, Stage::Ready, &[0, 1, 2, 3]);
+    let video = bind(&rig.item(&packed).await, &pack, 2).unwrap();
+    let mut reader = rig.account.open(video, ReadMode::Probe, None).unwrap();
+    let error = reader.read_u8().await.unwrap_err();
+    assert!(error.to_string().contains("archive"), "{error}");
 
     // In an account that selected twins before, only they are out of reach.
     let twin = rig.file(&pack, 0).await;
@@ -711,20 +715,12 @@ async fn the_list_is_paged_and_shows_when_it_moved() {
 
 #[tokio::test]
 async fn an_empty_account_is_empty_and_a_broken_list_is_not() {
-    for as_404 in [true, false] {
-        for options in [Options::torbox(), Options::real_debrid()] {
-            let options = Options {
-                empty_list_is_404: as_404,
-                empty_list_is_204: as_404,
-                ..options
-            };
-            let rig = Rig::new(options, ReadLimits::BALANCED).await;
-            assert_eq!(rig.account.find(hash(&pack())).await, Ok(vec![]));
-            assert_eq!(rig.account.page(None).await.unwrap().items, []);
-            for fault in [ApiFault::Status(404), ApiFault::Empty, ApiFault::NoWork] {
-                rig.fake.fault(Call::List, When::Once, fault.clone());
-                assert!(rig.account.find(hash(&pack())).await.is_err(), "{fault:?}");
-            }
+    for rig in Rig::both().await {
+        assert_eq!(rig.account.find(hash(&pack())).await, Ok(vec![]));
+        assert_eq!(rig.account.page(None).await.unwrap().items, []);
+        for fault in [ApiFault::Status(404), ApiFault::Empty, ApiFault::NoWork] {
+            rig.fake.fault(Call::List, When::Once, fault.clone());
+            assert!(rig.account.find(hash(&pack())).await.is_err(), "{fault:?}");
         }
     }
 }
@@ -778,7 +774,7 @@ async fn a_rejected_token_suspends_the_account_until_it_is_resumed() {
 }
 
 #[tokio::test]
-async fn settings_replace_disable_and_remove_accounts() {
+async fn no_token_serves_before_somebody_confirmed_it() {
     let rig = Rig::torbox().await;
     let mut told = rig.accounts.suspensions();
     let file = {
@@ -786,36 +782,51 @@ async fn settings_replace_disable_and_remove_accounts() {
         rig.fake.hold(&pack, Supply::Cached);
         rig.file(&pack, 0).await
     };
-    let open = |rig: &Rig| rig.account.open(file.clone(), ReadMode::Probe, None);
-    let mut reader = open(&rig).unwrap();
-    rig.accounts.apply(vec![config(&rig.fake)]);
-    reader
-        .read_u8()
-        .await
-        .expect("the same settings change nothing");
+    let open = |account: &Account| account.open(file.clone(), ReadMode::Probe, None);
+    let suspended = |why| Err(Error::Suspended(why));
+    let mut reader = open(&rig.account).unwrap();
+    let on = || config(&rig.fake);
+    rig.accounts.apply(vec![on()]);
+    let read = reader.read_u8().await;
+    read.expect("the same settings change nothing");
 
-    let mut off = config(&rig.fake);
+    let mut off = on();
     off.enabled = false;
     rig.accounts.apply(vec![off]);
-    let disabled = Error::Suspended(Suspension::Disabled);
     let error = reader.read_u8().await.unwrap_err();
+    let disabled = Error::Suspended(Suspension::Disabled);
     assert_eq!(Error::of(&error), Some(&disabled));
-    assert_eq!(open(&rig).unwrap_err(), disabled);
-    rig.accounts.apply(vec![config(&rig.fake)]);
-    assert_eq!(open(&rig).unwrap_err(), disabled, "only after a check");
-    rig.account.resume();
-    let mut reader = open(&rig).unwrap();
+    assert!(!rig.account.resume(), "only the settings enable it");
+    rig.accounts.apply(vec![on()]);
+    assert_eq!(rig.account.suspension(), Some(Suspension::Unchecked));
+    assert_eq!(
+        open(&rig.account).map(drop),
+        suspended(Suspension::Unchecked)
+    );
+    rig.accounts.apply(vec![on()]);
+    assert_eq!(rig.account.suspension(), Some(Suspension::Unchecked));
+    rig.account
+        .profile()
+        .await
+        .expect("a check works before that");
+    assert!(rig.account.resume());
+    let mut reader = open(&rig.account).unwrap();
     reader.read_u8().await.unwrap();
 
-    let mut other = config(&rig.fake);
+    // Another token is another account behind the same id. The old handle stays out.
+    let mut other = on();
     other.token = "placeholder-other-token".into();
     rig.accounts.apply(vec![other]);
     let error = reader.read_u8().await.unwrap_err();
     let replaced = Error::Suspended(Suspension::Replaced);
     assert_eq!(Error::of(&error), Some(&replaced));
-    assert!(rig.accounts.get(ID).is_some());
+    rig.account.suspend(Suspension::Disabled);
+    assert!(!rig.account.resume());
+    assert_eq!(rig.account.suspension(), Some(Suspension::Replaced));
+    let new = rig.accounts.get(ID).unwrap();
+    assert_eq!(new.suspension(), Some(Suspension::Unchecked));
     rig.accounts.apply(vec![]);
-    assert!(rig.accounts.get(ID).is_none());
+    assert!(rig.accounts.get(ID).is_none() && !new.resume());
     let reasons: Vec<_> = std::iter::from_fn(|| told.try_recv().ok())
         .map(|s| s.why)
         .collect();

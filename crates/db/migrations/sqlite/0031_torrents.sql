@@ -9,6 +9,9 @@ CREATE TABLE debrid_accounts (
     service TEXT NOT NULL CHECK (length(service) > 0),
     identity TEXT NOT NULL UNIQUE CHECK (length(identity) = 64),
     verified_at BIGINT NOT NULL,
+    -- Hex SHA-256 of the token that was last confirmed as this user's. Any other token in the
+    -- settings has to be confirmed before the account serves.
+    token_digest TEXT CHECK (length(token_digest) = 64),
     state SMALLINT NOT NULL DEFAULT 0,
     state_reason TEXT,
     state_at BIGINT NOT NULL,

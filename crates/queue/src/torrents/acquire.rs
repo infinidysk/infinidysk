@@ -31,11 +31,12 @@ impl Torrents {
     /// Gets the torrent into the account, or finds it there.
     pub(super) async fn acquire(&self, job: &mut TorrentJob, layout: Option<&Manifest>) -> Step {
         let account = self.account(job)?;
+        let service = account.service();
         let source = self.source(job.id).await?;
         let layout = layout_from(layout, &source).await;
         if let Some(layout) = &layout {
             // Refused before anything is sent.
-            let choice = self.choose(job, layout, account.service()).await;
+            let choice = self.choose(job, layout, service).await;
             choice.map_err(Stop::End)?;
         }
         let sent = match job.intent {
@@ -48,13 +49,14 @@ impl Torrents {
             let found = account
                 .find(job.info_hash)
                 .await
-                .map_err(|e| self.stop(&e))?;
+                .map_err(|e| self.on_error(&e))?;
             let fitting = self.fitting(job, &account, &found, layout.as_ref(), sent.is_some());
             if let Some(remote) = fitting.await? {
                 return self.have(job, &remote.id, layout.as_ref()).await;
             }
-            if let Some(at) = sent.filter(|_| job.downloads) {
-                return Err(self.search_on(job, at, account.service()));
+            // TorBox answers a repeated add with the item it has. Real-Debrid makes another.
+            if let Some(at) = sent.filter(|_| job.downloads && service == Service::RealDebrid) {
+                return Err(self.search_on(job, at, service));
             }
             known = found.iter().map(|r| r.id.as_str().to_owned()).collect();
         }
@@ -81,7 +83,7 @@ impl Torrents {
     }
 
     /// A short wait that grows with every attempt.
-    fn glance(&self, job: &TorrentJob) -> std::time::Duration {
+    pub(super) fn glance(&self, job: &TorrentJob) -> std::time::Duration {
         const MOST: std::time::Duration = std::time::Duration::from_mins(1);
         doubled(self.timing.glance, job.attempts, MOST)
     }
@@ -117,7 +119,7 @@ impl Torrents {
         self.refused_change(job, sent, &refused).await?;
         Err(match refused {
             Error::NotCached => Stop::End(not_ready(account.service(), source)),
-            error => self.stop(&error),
+            error => self.on_error(&error),
         })
     }
 
@@ -145,9 +147,10 @@ impl Torrents {
     /// it is clear that the service did nothing.
     async fn refused_change(&self, job: &mut TorrentJob, sent: i64, error: &Error) -> Step {
         if is_unclear(error) {
-            // The change stays recorded, and the next step looks what came of it.
-            let reason = sentence(&error.to_string());
-            return Err(Stop::Wait(self.glance(job), reason));
+            // The change stays recorded, and the next step looks what came of it. That step
+            // can repeat an add, which costs some of an hourly allowance.
+            let after = doubled(self.timing.glance, job.attempts, self.timing.backoff_most);
+            return Err(Stop::Wait(after, sentence(&error.to_string())));
         }
         if !self.db.settle_torrent_change(&job.stamp()).await? {
             // The job ended while this was under way.
@@ -310,7 +313,7 @@ impl Torrents {
                     "The torrent is no longer in the {service} account."
                 )));
             }
-            Err(error) => return Err(self.stop(&error)),
+            Err(error) => return Err(self.on_error(&error)),
         };
         if let Phase::Ended(why) = phase(&remote.state) {
             return Err(Stop::Lost(sentence(&why)));
@@ -419,7 +422,7 @@ impl Torrents {
         layout: &Manifest,
         choice: &Choice,
     ) -> Step {
-        let all = match_files(remote, &layout.files).map_err(|e| self.stop(&e))?;
+        let all = match_files(remote, &layout.files).map_err(|e| self.on_error(&e))?;
         let files: Vec<RemoteFileId> = choice.fetch.iter().map(|&at| all[at].clone()).collect();
         let sent = now_ms();
         self.begin(job, TorrentChange::Select, sent).await?;
@@ -430,7 +433,7 @@ impl Torrents {
         self.crash.at(super::tests::Point::SelectAnswered).await;
         let Err(error) = answer else { return Ok(()) };
         self.refused_change(job, sent, &error).await?;
-        Err(self.stop(&error))
+        Err(self.on_error(&error))
     }
 
     /// The service is still looking for the torrent. Fails it after a day without a change.

@@ -87,8 +87,9 @@ impl Db {
         on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             let sql = if self.is_postgres() {
-                // Waits for a delete under way, and holds later ones back until the commit.
-                "SELECT 1 FROM items WHERE id = $1 FOR SHARE"
+                // Waits for a delete, an owner change or a close under way, and holds later
+                // ones back until the commit.
+                "SELECT 1 FROM items WHERE id = $1 FOR UPDATE"
             } else {
                 "SELECT 1 FROM items WHERE id = $1"
             };

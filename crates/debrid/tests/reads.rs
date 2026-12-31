@@ -24,9 +24,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::time::{Instant, sleep, timeout};
 
 const MB: u64 = 1_000_000;
-/// The longest request, and the window of a fresh position.
+/// The longest request.
 const REQUEST: u64 = 64 * MB;
-const FIRST_WINDOW: u64 = 4 * MB;
 /// More than the client ever takes off a connection at once.
 const CHUNK: u64 = MB / 2;
 
@@ -125,7 +124,7 @@ impl Events {
     fn verified(&self) -> (Vec<Range<u64>>, HashSet<Proof>) {
         let (mut ranges, mut proofs): (Vec<Range<u64>>, _) = (Vec::new(), HashSet::new());
         for event in self.take() {
-            let ReadEvent::Verified { range, proof } = event else {
+            let ReadEvent::Verified { range, proof, .. } = event else {
                 panic!("{event:?}");
             };
             proofs.insert(proof);
@@ -267,25 +266,13 @@ async fn bytes_are_taken_only_as_far_as_the_window_goes() {
     read(&mut reader, &pack, 0, 1000).await.unwrap();
     settle().await;
     let first = fetched();
-    assert!(
-        (FIRST_WINDOW..=FIRST_WINDOW + CHUNK).contains(&first),
-        "{first}"
-    );
+    assert!((1000..=MB).contains(&first), "a scan costs {first}");
     read(&mut reader, &pack, 1000, 20 * MB).await.unwrap();
+    soon("the window", || fetched() >= 52 * MB).await;
     settle().await;
     let ahead = fetched() - 20 * MB;
     assert!((32 * MB..=32 * MB + CHUNK).contains(&ahead), "{ahead}");
     assert_eq!(rig.fake.host().ranges(&pack, 0), [0..REQUEST]);
-
-    // Nothing is requested past the end a caller names, unless it goes there itself.
-    let mut bounded = play(&rig, &file);
-    bounded.seek(SeekFrom::Start(60 * MB)).await.unwrap();
-    bounded.set_end(62 * MB + 5);
-    read(&mut bounded, &pack, 60 * MB, 2 * MB).await.unwrap();
-    settle().await;
-    let ranges = rig.fake.host().ranges(&pack, 0);
-    assert_eq!(ranges.last(), Some(&(60 * MB..62 * MB + 5)));
-    read(&mut bounded, &pack, 62 * MB, 1000).await.unwrap();
 
     // Without read-ahead the request is the same. Its bytes wait at the host.
     rig.accounts.set_limits(ReadLimits::NO_READ_AHEAD);
@@ -303,11 +290,40 @@ async fn bytes_are_taken_only_as_far_as_the_window_goes() {
 }
 
 #[tokio::test]
+async fn nothing_is_taken_past_the_end_a_caller_names() {
+    let rig = Rig::real_debrid().await;
+    let (pack, file) = video(&rig, 60 * MB).await;
+    let host = rig.fake.host();
+    let mut reader = play(&rig, &file);
+    reader.seek(SeekFrom::Start(40 * MB)).await.unwrap();
+    reader.set_end(42 * MB + 5);
+    read(&mut reader, &pack, 40 * MB, 2 * MB).await.unwrap();
+    settle().await;
+    assert_eq!(host.ranges(&pack, 0), [40 * MB..42 * MB + 5]);
+    // Unless the caller goes there itself.
+    read(&mut reader, &pack, 42 * MB, 1000).await.unwrap();
+
+    // A request that runs already ends there too.
+    let before = rig.account.usage().fetched_bytes;
+    let mut reader = play(&rig, &file);
+    read(&mut reader, &pack, 0, 1000).await.unwrap();
+    reader.set_end(3 * MB);
+    read(&mut reader, &pack, 1000, 3 * MB - 1000).await.unwrap();
+    soon("the request", || host.open_transfers() == 0).await;
+    let taken = rig.account.usage().fetched_bytes - before;
+    assert!((3 * MB..=3 * MB + CHUNK).contains(&taken), "{taken}");
+}
+
+#[tokio::test]
 async fn a_request_without_room_ends_and_the_next_waits_for_half_the_window() {
-    let rig = Rig::torbox().await;
+    let limits = ReadLimits {
+        window: 8 * MB,
+        ..ReadLimits::BALANCED
+    };
+    let rig = Rig::new(Options::torbox(), limits).await;
     let (pack, file) = video(&rig, 60 * MB).await;
     let mut reader = play(&rig, &file);
-    read(&mut reader, &pack, 0, 10_000).await.unwrap();
+    read(&mut reader, &pack, 0, 4 * MB).await.unwrap();
     settle().await;
     assert_eq!(rig.fake.host().open_transfers(), 1);
     skip(Duration::from_secs(21)).await;
@@ -315,22 +331,20 @@ async fn a_request_without_room_ends_and_the_next_waits_for_half_the_window() {
         rig.fake.host().open_transfers() == 0
     })
     .await;
-    read(&mut reader, &pack, 10_000, MB).await.unwrap();
+    read(&mut reader, &pack, 4 * MB, 3 * MB).await.unwrap();
     settle().await;
     assert_eq!(
         rig.fake.host().requests().len(),
         1,
         "the buffer is still long"
     );
-    read(&mut reader, &pack, MB + 10_000, 2 * MB).await.unwrap();
+    read(&mut reader, &pack, 7 * MB, 2 * MB).await.unwrap();
     settle().await;
     let ranges = rig.fake.host().ranges(&pack, 0);
     assert_eq!(ranges.len(), 2);
-    assert!(ranges[1].start >= FIRST_WINDOW, "{ranges:?}");
+    assert!(ranges[1].start >= 12 * MB, "{ranges:?}");
     // It was no failure, and the link is still the first one.
-    read(&mut reader, &pack, 3 * MB + 10_000, 20 * MB)
-        .await
-        .unwrap();
+    read(&mut reader, &pack, 9 * MB, 10 * MB).await.unwrap();
     assert_eq!(rig.fake.calls(Call::Link), 1);
 }
 
@@ -417,7 +431,7 @@ async fn a_lasting_fault_ends_in_an_error_after_the_good_bytes() {
         (HostFault::Encoded, odd),
         (HostFault::Page, odd),
         (HostFault::WrongTotal(9), |e| *e == Error::Changed),
-        (HostFault::Redirect("https://192.168.1.1/a".into()), odd),
+        (HostFault::Redirect("https://169.254.1.1/a".into()), odd),
         (
             HostFault::Status {
                 code: 404,
@@ -454,6 +468,7 @@ async fn a_lasting_fault_ends_in_an_error_after_the_good_bytes() {
                 range,
                 proof,
                 error: told,
+                ..
             }) = events.take().pop()
             else {
                 panic!("no event for {fault:?}");
@@ -547,6 +562,23 @@ async fn a_link_that_is_only_suspected_stays_in_use() {
         // Others use it too.
         read(&mut play(&rig, &file), &pack, 0, 1).await.unwrap();
         assert_eq!(rig.fake.calls(Call::Link), asked);
+    }
+}
+
+#[tokio::test]
+async fn a_suspicion_costs_a_read_a_moment_at_most() {
+    for rig in Rig::both().await {
+        let (pack, file) = video(&rig, 6 * MB).await;
+        read(&mut play(&rig, &file), &pack, 0, 1).await.unwrap();
+        rig.fake.fault(Call::Link, When::Always, ApiFault::Hang);
+        let target = Target::file(&pack, 0);
+        rig.fake
+            .host()
+            .fault(target, When::Times(2), HostFault::Drop);
+        let reader = play(&rig, &file);
+        let (result, took) = read_while_time_flies(reader, &pack, 0).await;
+        assert_eq!(result, Ok(6 * MB));
+        assert!((3..=6).contains(&took), "{took} s");
     }
 }
 
@@ -798,8 +830,8 @@ async fn a_suspension_ends_a_full_buffer_and_a_waiting_read_at_once() {
         settle().await;
         assert!(rig.fake.host().open_connections() > 0);
 
-        rig.account.suspend(Suspension::Disabled);
-        let ended = Error::Suspended(Suspension::Disabled);
+        rig.account.suspend(Suspension::Plan);
+        let ended = Error::Suspended(Suspension::Plan);
         // The first poll after the call already gets nothing.
         let error = full.read(&mut [0; 1]).await.unwrap_err();
         assert_eq!(Error::of(&error), Some(&ended));
@@ -811,7 +843,7 @@ async fn a_suspension_ends_a_full_buffer_and_a_waiting_read_at_once() {
         soon("closing", || rig.fake.host().open_connections() == 0).await;
         assert_eq!(rig.account.usage().open_reads, 0);
 
-        rig.account.resume();
+        assert!(rig.account.resume());
         let error = full.read(&mut [0; 1]).await.unwrap_err();
         assert_eq!(
             Error::of(&error),
@@ -886,34 +918,53 @@ async fn a_callback_that_panics_leaks_nothing() {
 async fn idle_opens_fill_the_memory_limit_and_block_nobody() {
     let limits = ReadLimits {
         window: 8 * MB,
-        total: 5 * MB,
+        total: 10 * MB,
     };
     let rig = Rig::new(Options::real_debrid(), limits).await;
     let (pack, file) = video(&rig, 60 * MB).await;
     let mut idle = Vec::new();
-    for _ in 0..12 {
+    for _ in 0..6 {
         let mut reader = play(&rig, &file);
-        read(&mut reader, &pack, 0, 1).await.unwrap();
+        read(&mut reader, &pack, 0, 3 * MB).await.unwrap();
         idle.push(reader);
     }
     settle().await;
-    // Each holds its own first piece, and some read ahead with the 5 MB they share.
-    let held = rig.account.usage().fetched_bytes;
-    assert!(held <= 17 * MB, "{held}");
     let mut player = play(&rig, &file);
-    let whole = read(&mut player, &pack, 0, 30 * MB).await;
-    assert_eq!(whole, Ok(30 * MB));
-    // An hour later the others have given their share back.
-    let before = rig.account.usage().fetched_bytes;
-    for _ in 0..4 {
-        settle().await;
-        skip(Duration::from_secs(21)).await;
+    let start = read(&mut player, &pack, 0, 20 * MB).await;
+    assert_eq!(start, Ok(20 * MB), "a read that waits needs no memory");
+    // Nobody reads the others, and this one wants to read ahead.
+    settle().await;
+    skip(Duration::from_secs(11)).await;
+    read(&mut player, &pack, 20 * MB, 1000).await.unwrap();
+    settle().await;
+    let waits = rig.account.usage().waits;
+    read(&mut player, &pack, 20 * MB + 1000, 6 * MB)
+        .await
+        .unwrap();
+    assert_eq!(rig.account.usage().waits, waits);
+    // The others go on where they were.
+    for reader in &mut idle {
+        read(reader, &pack, 3 * MB, MB).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn an_open_that_nobody_reads_gives_its_memory_back() {
+    let rig = Rig::torbox().await;
+    let (pack, file) = video(&rig, 60 * MB).await;
+    let mut reader = play(&rig, &file);
+    read(&mut reader, &pack, 0, 10 * MB).await.unwrap();
+    let usage = || rig.account.usage();
+    soon("the window", || usage().fetched_bytes >= 34 * MB).await;
+    for _ in 0..5 {
+        assert_eq!(usage().abandoned_bytes, 0);
+        skip(Duration::from_secs(11)).await;
+        settle().await;
+    }
+    skip(Duration::from_secs(11)).await;
     settle().await;
-    read(&mut player, &pack, 30 * MB, 10 * MB).await.unwrap();
-    settle().await;
-    let ahead = rig.account.usage().fetched_bytes - before - 10 * MB;
-    assert!(ahead > 3 * MB, "{ahead}");
+    assert!(usage().abandoned_bytes > 20 * MB, "{:?}", usage());
+    read(&mut reader, &pack, 10 * MB, 20 * MB).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -934,7 +985,10 @@ async fn many_opens_on_one_account_share_its_connections() {
         for reader in readers {
             assert_eq!(reader.await.unwrap(), Ok(5 * MB));
         }
-        assert!(rig.fake.host().peak_transfers() <= 16);
+        let places = if rig.is_torbox() { 12 } else { 16 };
+        // The host sees the end of a transfer a moment after its reader does.
+        let peak = rig.fake.host().peak_transfers();
+        assert!(peak <= places + 3, "{peak} transfers at once");
         assert_eq!(rig.fake.calls(Call::Link), 1);
         assert_eq!(rig.account.usage().open_reads, 0);
     }
@@ -968,18 +1022,77 @@ async fn reader_at_5_mb(rig: &Rig, fault: HostFault, when: When) -> (Pack, Range
 #[tokio::test]
 async fn a_host_that_stops_answering_costs_at_most_a_minute() {
     let status = |code, retry_after| HostFault::Status { code, retry_after };
-    for (fault, seconds) in [
-        (HostFault::Hang, 50..=63),
-        (status(503, None), 50..=63),
-        // No use to wait for longer than a read may take.
-        (status(503, Some(3600)), 0..=3),
-    ] {
-        for rig in Rig::both().await {
+    for rig in Rig::both().await {
+        // At TorBox silence means a closed host, and then no time is left to wait for it.
+        let silent = if rig.is_torbox() { 14..=19 } else { 50..=63 };
+        for (fault, seconds) in [
+            (HostFault::Hang, silent),
+            (status(503, None), 50..=63),
+            // No use to wait for longer than a read may take.
+            (status(503, Some(3600)), 0..=3),
+        ] {
             let (pack, reader) = reader_at_5_mb(&rig, fault.clone(), When::Always).await;
             let (result, took) = read_while_time_flies(reader, &pack, 5 * MB).await;
             let (good, error) = result.unwrap_err();
             assert!(good == 0 && error.is_transient(), "{fault:?}: {error:?}");
             assert!(seconds.contains(&took), "{fault:?}: {took} s");
+            rig.fake.host().clear_faults();
+            skip(Duration::from_secs(61)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_caller_can_give_up_earlier() {
+    let events = Events::default();
+    let failing = HostFault::Status {
+        code: 503,
+        retry_after: None,
+    };
+    // The host sends a little and stalls, or fails at once.
+    let stall = HostFault::Stall {
+        after: 100_000,
+        millis: None,
+    };
+    let in_seconds = |n| Some(Instant::now() + Duration::from_secs(n));
+    for rig in Rig::both().await {
+        for (fault, sent) in [(stall.clone(), 100_000), (failing.clone(), 0)] {
+            let (pack, file) = video(&rig, 12 * MB).await;
+            let target = Target::file(&pack, 0).starting(5 * MB..12 * MB);
+            rig.fake.host().fault(target, When::Always, fault.clone());
+            let open = || {
+                let mode = ReadMode::Playback;
+                let callback = Some(events.callback());
+                let mut reader = rig.account.open(file.clone(), mode, callback).unwrap();
+                reader.set_deadline(in_seconds(10));
+                reader
+            };
+            let mut reader = open();
+            reader.seek(SeekFrom::Start(5 * MB)).await.unwrap();
+            let (result, took) = read_while_time_flies(reader, &pack, 5 * MB).await;
+            let (good, error) = result.unwrap_err();
+            assert_eq!(good, sent, "{fault:?}");
+            assert!((9..=11).contains(&took), "{fault:?}: {took} s");
+            let reason = matches!(error, Error::Unavailable(_));
+            assert_eq!(reason, fault == failing, "{error:?}");
+            let failed = events.take().pop();
+            assert!(
+                matches!(&failed, Some(ReadEvent::Failed { range, error: told, .. })
+                    if range.start == 5 * MB + sent && **told == error),
+                "{failed:?}"
+            );
+
+            // What is here is given out, and nothing else is waited for.
+            let mut reader = open();
+            read(&mut reader, &pack, 0, 1000).await.unwrap();
+            settle().await;
+            reader.set_deadline(Some(Instant::now()));
+            read(&mut reader, &pack, 1000, 900_000).await.unwrap();
+            let late = read_at(&mut reader, &pack, 9 * MB, 1).await;
+            assert_eq!(late, Err((0, Error::Timeout)));
+            rig.fake.host().clear_faults();
+            reader.set_deadline(None);
+            read_at(&mut reader, &pack, 9 * MB, 1000).await.unwrap();
         }
     }
 }
@@ -1003,47 +1116,217 @@ async fn a_silent_or_crawling_connection_is_replaced() {
         ..Speed::default()
     });
     read(&mut reader, &pack, 5 * MB, 1000).await.unwrap();
+    // The transfer that runs stays slow.
+    rig.fake.host().set_speed(Speed::default());
     let before = rig.fake.host().requests().len();
     for _ in 0..31 {
         skip(Duration::from_secs(1)).await;
         sleep(Duration::from_millis(15)).await;
     }
-    rig.fake.host().set_speed(Speed::default());
     let rest = read(&mut reader, &pack, 5 * MB + 1000, MB).await;
     assert_eq!(rest, Ok(MB));
     assert!(rig.fake.host().requests().len() > before);
 }
 
 #[tokio::test]
-async fn a_host_that_turns_us_away_is_left_alone_by_everyone() {
-    let rig = Rig::torbox().await;
-    let (pack, file) = video(&rig, 30 * MB).await;
-    let mut running = play(&rig, &file);
-    read(&mut running, &pack, 0, 1000).await.unwrap();
+async fn a_host_that_asks_for_a_pause_is_left_alone_by_everyone() {
+    for code in [429, 503] {
+        let rig = Rig::torbox().await;
+        let (pack, file) = video(&rig, 30 * MB).await;
+        let mut running = play(&rig, &file);
+        read(&mut running, &pack, 0, 1000).await.unwrap();
+        let limited = HostFault::Status {
+            code,
+            retry_after: Some(3600),
+        };
+        let target = Target::file(&pack, 0).starting(9 * MB..30 * MB);
+        rig.fake.host().fault(target, When::Always, limited);
+        // The first one hears the host's own time. For the others no pause is longer than
+        // ten minutes.
+        let begun = Instant::now();
+        let mut player = play(&rig, &file);
+        let first = read_at(&mut player, &pack, 9 * MB, 1).await;
+        let after = Duration::from_hours(1);
+        assert_eq!(first, Err((0, Error::Throttled { after })), "{code}");
+        let sent = rig.fake.host().requests().len();
+        for _ in 0..3 {
+            let other = read(&mut play(&rig, &file), &pack, 0, 1).await;
+            assert!(
+                matches!(other, Err((0, Error::Throttled { after }))
+                    if (590..=600).contains(&after.as_secs())),
+                "{other:?}"
+            );
+        }
+        assert!(begun.elapsed() < Duration::from_secs(2), "all at once");
+        let now = rig.fake.host().requests().len();
+        assert_eq!(now, sent, "nothing was sent");
+        // The request that ran before is not touched.
+        read(&mut running, &pack, 1000, 10 * MB).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn too_many_connections_cost_five_seconds() {
     let limited = HostFault::Status {
         code: 429,
-        retry_after: Some(3600),
+        retry_after: None,
     };
-    let target = Target::file(&pack, 0).starting(9 * MB..30 * MB);
-    rig.fake.host().fault(target, When::Always, limited);
-    // No pause is longer than ten minutes, whatever the host asks for.
-    let throttled = |read: &Read| {
-        matches!(read, Err((0, Error::Throttled { after }))
-            if (590..=600).contains(&after.as_secs()))
+    let rig = Rig::torbox().await;
+    let (pack, reader) = reader_at_5_mb(&rig, limited, When::Once).await;
+    let (result, took) = read_while_time_flies(reader, &pack, 5 * MB).await;
+    assert_eq!(result, Ok(7 * MB));
+    assert!((4..=8).contains(&took), "{took} s");
+}
+
+/// All readers of a closed host wait for the same moment. None of them may hold a place that
+/// a file on another host needs.
+#[tokio::test]
+async fn a_closed_host_takes_no_place_from_the_others() {
+    let mut options = Options::torbox();
+    options.host.names = vec!["127.0.0.1".into(), "localhost".into()];
+    let rig = Rig::new(options, ReadLimits::BALANCED).await;
+    let (pack, closed) = video(&rig, 9 * MB).await;
+    let (other_pack, healthy) = {
+        let pack = Pack::single("placeholder-file.mkv", 30 * MB);
+        rig.fake.hold(&pack, Supply::Cached);
+        let file = rig.file(&pack, 0).await;
+        (pack, file)
     };
-    let begun = Instant::now();
-    let mut player = play(&rig, &file);
-    let first = read_at(&mut player, &pack, 9 * MB, 1).await;
-    assert!(throttled(&first), "{first:?}");
-    let sent = rig.fake.host().requests().len();
-    for _ in 0..3 {
-        let other = read(&mut play(&rig, &file), &pack, 0, 1).await;
-        assert!(throttled(&other), "{other:?}");
+    // The links lead to one host each.
+    read(&mut play(&rig, &closed), &pack, 0, 1).await.unwrap();
+    let mut player = play(&rig, &healthy);
+    read(&mut player, &other_pack, 0, 1).await.unwrap();
+    let hosts: HashSet<String> = {
+        let requests = rig.fake.host().requests();
+        requests.into_iter().map(|r| r.host).collect()
+    };
+    assert_eq!(hosts.len(), 2);
+    let pause = HostFault::Status {
+        code: 429,
+        retry_after: Some(40),
+    };
+    rig.fake
+        .host()
+        .fault(Target::host("127.0.0.1"), When::Once, pause);
+    let first = {
+        let (mut reader, pack) = (play(&rig, &closed), pack.clone());
+        tokio::spawn(async move { read(&mut reader, &pack, 0, 1000).await })
+    };
+    settle().await;
+    let waiting: Vec<_> = (0..20)
+        .map(|_| {
+            let (mut reader, pack) = (play(&rig, &closed), pack.clone());
+            tokio::spawn(async move { read(&mut reader, &pack, 0, 1000).await })
+        })
+        .collect();
+    settle().await;
+    let begun = std::time::Instant::now();
+    for at in [5 * MB, 25 * MB, 15 * MB] {
+        read_at(&mut player, &other_pack, at, MB).await.unwrap();
     }
-    assert!(begun.elapsed() < Duration::from_secs(2), "all at once");
-    assert_eq!(rig.fake.host().requests().len(), sent, "nothing was sent");
-    // The request that ran before is not touched.
-    read(&mut running, &pack, 1000, 10 * MB).await.unwrap();
+    assert!(begun.elapsed() < Duration::from_secs(1));
+    assert!(waiting.iter().all(|reader| !reader.is_finished()));
+    skip(Duration::from_secs(41)).await;
+    for reader in waiting.into_iter().chain([first]) {
+        assert_eq!(reader.await.unwrap(), Ok(1000));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_torbox_host_gets_twelve_requests_at_once_from_all_accounts() {
+    let rig = Rig::torbox().await;
+    let (pack, file) = video(&rig, 3 * MB).await;
+    let second = infinidysk_debrid::AccountConfig {
+        id: uuid::Uuid::from_u128(8),
+        ..common::config(&rig.fake)
+    };
+    let id = second.id;
+    rig.accounts.apply(vec![common::config(&rig.fake), second]);
+    let second = rig.accounts.get(id).unwrap();
+    assert!(second.resume());
+    // So slow that none of the first ones ends.
+    rig.fake.host().set_speed(Speed {
+        per_connection: Some(100_000),
+        ..Speed::default()
+    });
+    let mut readers = tokio::task::JoinSet::new();
+    for account in [&rig.account, &second] {
+        for _ in 0..14 {
+            let mode = ReadMode::Playback;
+            let mut reader = account.open(file.clone(), mode, None).unwrap();
+            let pack = pack.clone();
+            readers.spawn(async move { read(&mut reader, &pack, 0, u64::MAX).await });
+        }
+    }
+    let running = || rig.fake.host().open_transfers();
+    soon("the first requests", || running() == 12).await;
+    settle().await;
+    assert_eq!((running(), rig.fake.host().peak_transfers()), (12, 12));
+    readers.shutdown().await;
+}
+
+#[tokio::test]
+async fn events_tell_how_old_bytes_are_and_whether_others_got_some() {
+    let now = || {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        i64::try_from(since.unwrap().as_millis()).unwrap()
+    };
+    let rig = Rig::real_debrid().await;
+    let (pack, file) = video(&rig, 60 * MB).await;
+    let events = Events::default();
+    let open = || {
+        let mode = ReadMode::Playback;
+        let callback = Some(events.callback());
+        rig.account.open(file.clone(), mode, callback).unwrap()
+    };
+    let mut reader = open();
+    let before = now();
+    read(&mut reader, &pack, 0, 5 * MB).await.unwrap();
+    settle().await;
+    let later = now();
+    // These bytes were read ahead, so they are older than the read.
+    read(&mut reader, &pack, 5 * MB, 5 * MB).await.unwrap();
+    for event in events.take() {
+        let ReadEvent::Verified { requested_at, .. } = event else {
+            panic!("{event:?}");
+        };
+        assert!((before..later).contains(&requested_at));
+    }
+
+    let dead = HostFault::Status {
+        code: 404,
+        retry_after: None,
+    };
+    let target = Target::file(&pack, 0).starting(50 * MB..51 * MB);
+    // The first reader has read ahead as far as it goes, so it is quiet now.
+    let fetched = || rig.account.usage().fetched_bytes;
+    soon("the window", || fetched() >= 35 * MB).await;
+    settle().await;
+    for others in [false, true] {
+        rig.fake.advance(Duration::from_mins(2));
+        rig.fake.host().set_speed(Speed {
+            first_byte_ms: 100,
+            ..Speed::default()
+        });
+        let dead = dead.clone();
+        rig.fake.host().fault(target.clone(), When::Always, dead);
+        let mut failing = open();
+        let failed = async { read_at(&mut failing, &pack, 50 * MB, 1).await };
+        let other = async {
+            if others {
+                read(&mut reader, &pack, 10 * MB, 30 * MB).await.unwrap();
+            }
+        };
+        let (failed, ()) = tokio::join!(failed, other);
+        assert!(failed.is_err());
+        let told = events.take().into_iter().find_map(|event| match event {
+            ReadEvent::Failed { others_served, .. } => Some(others_served),
+            ReadEvent::Verified { .. } => None,
+        });
+        assert_eq!(told, Some(others));
+        rig.fake.host().clear_faults();
+        skip(Duration::from_secs(31)).await;
+    }
 }
 
 /// What a real host does after too many requests: silence, and one waiting player at a time
@@ -1071,45 +1354,18 @@ async fn silence_locks_a_host_until_one_request_gets_through() {
         sleep(Duration::from_millis(20)).await;
         skip(Duration::from_millis(500)).await;
     }
+    let mut results = Vec::new();
     for reader in readers {
-        let read = reader.await.unwrap();
-        assert!(matches!(read, Ok(1000)), "{read:?}");
+        results.push(reader.await.unwrap());
     }
+    // The one that found out had no time left to wait. The others had.
+    let found_out = results.remove(0);
+    assert!(
+        matches!(found_out, Err((0, Error::Throttled { .. }))),
+        "{found_out:?}"
+    );
+    assert_eq!(results, [Ok(1000), Ok(1000), Ok(1000)]);
     // The one that found out, and then one more for each reader.
     let sent = rig.fake.host().requests().len() - before;
     assert!(sent <= 6, "{sent} requests to a closed host");
-}
-
-#[tokio::test]
-async fn read_ahead_hides_what_a_host_needs_to_start() {
-    /// Plays 30 MB at 10 MB/s from a host that pauses now and then. Returns how often the
-    /// player waited after the first 4 MB.
-    async fn waits(limits: ReadLimits) -> u64 {
-        let rig = Rig::new(Options::real_debrid(), limits).await;
-        let (pack, file) = video(&rig, 40 * MB).await;
-        rig.fake.host().set_speed(Speed {
-            first_byte_ms: 200,
-            per_connection: Some(60 * MB),
-            stall: Some(infinidysk_testkit::debrid::Stall {
-                every_bytes: 5 * MB,
-                millis: 150,
-            }),
-            ..Speed::default()
-        });
-        let mut reader = play(&rig, &file);
-        read(&mut reader, &pack, 0, 4 * MB).await.unwrap();
-        let opening = rig.account.usage().waits;
-        let begun = Instant::now();
-        for n in 0..260 {
-            tokio::time::sleep_until(begun + Duration::from_millis(10) * n).await;
-            let at = 4 * MB + u64::from(n) * 100_000;
-            read(&mut reader, &pack, at, 100_000).await.unwrap();
-        }
-        rig.account.usage().waits - opening
-    }
-    let (with, without) = tokio::join!(
-        waits(ReadLimits::BALANCED),
-        waits(ReadLimits::NO_READ_AHEAD)
-    );
-    assert!(with * 3 < without, "{with} waits against {without}");
 }

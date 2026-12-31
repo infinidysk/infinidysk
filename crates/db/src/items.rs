@@ -13,8 +13,8 @@ use crate::health::{HealthCheck, INSERT_HEALTH_CHECK, bind_health_check};
 use crate::torrents::listed_torrents;
 use crate::{
     Change, DELETE_UNUSED_BLOB, Db, EMPTY_DIR, Error, Guarded, HealthState, Item, ItemRow,
-    JobStatus, KEPT_FROM_CLEANUP, KEPT_RETRY_MS, LOCK_SUBTREE, ListingChange, PUBLISHING, Pool,
-    RELEASE_NZB, SUBTREE_BLOBS, delete_subtree, insert_rows, item_columns, now_ms, on,
+    JobStatus, KEPT_FROM_CLEANUP, KEPT_RETRY_MS, ListingChange, PUBLISHING, Pool, RELEASE_NZB,
+    SUBTREE_BLOBS, delete_subtree, insert_rows, item_columns, lock_subtree, now_ms, on,
     refuse_publishing, release_nzb, select_items,
 };
 
@@ -31,8 +31,6 @@ pub(crate) const COMPLETED_DIR: &str = concat!(
     listed_torrents!(),
     " LIMIT 1"
 );
-
-const ISOLATION: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
 
 impl Db {
     pub async fn item(&self, id: ItemId) -> Result<Option<Item>, Error> {
@@ -144,13 +142,9 @@ impl Db {
     ///
     /// [`Error::Publishing`] while a torrent job writes there or reads it back.
     pub async fn delete_item(&self, id: ItemId) -> Result<(), Error> {
-        let postgres = matches!(self.pool, Pool::Postgres(_));
-        let removed = on!(self, pool => {
+        let (removed, took_hosted) = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            if postgres {
-                sqlx::query(ISOLATION).execute(&mut *tx).await?;
-                sqlx::query(LOCK_SUBTREE).bind(id.0).execute(&mut *tx).await?;
-            }
+            lock_subtree!(self, tx, id.0);
             refuse_publishing!(tx, id.0);
             let removed = delete_subtree!(self, tx, id.0);
             tx.commit().await?;
@@ -159,6 +153,9 @@ impl Db {
         if removed > 0 {
             self.legacy_paths_changed();
             self.listing_changed(|| ListingChange::Tree);
+        }
+        if took_hosted {
+            self.notify(Change::Torrents);
         }
         // A job whose download directory is gone reports as failed.
         self.notify(Change::History);
@@ -170,20 +167,16 @@ impl Db {
     /// folder a torrent job publishes stay, checked in the same transaction. Returns whether
     /// it went.
     pub async fn delete_replaced(&self, id: ItemId) -> Result<bool, Error> {
-        let postgres = matches!(self.pool, Pool::Postgres(_));
         let removed = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            if postgres {
-                sqlx::query(ISOLATION).execute(&mut *tx).await?;
-                sqlx::query(LOCK_SUBTREE).bind(id.0).execute(&mut *tx).await?;
-            }
+            lock_subtree!(self, tx, id.0);
             let kept: bool =
                 sqlx::query_scalar(KEPT_FROM_CLEANUP).bind(id.0).fetch_one(&mut *tx).await?;
             if kept {
                 tx.rollback().await?;
                 return Ok(false);
             }
-            let removed = delete_subtree!(self, tx, id.0);
+            let (removed, _) = delete_subtree!(self, tx, id.0);
             tx.commit().await?;
             removed
         });
@@ -306,7 +299,6 @@ impl Db {
     ///
     /// [`Error::Publishing`] while a torrent job writes there.
     pub async fn delete_without_files(&self, id: ItemId) -> Result<bool, Error> {
-        let postgres = matches!(self.pool, Pool::Postgres(_));
         let deleted = on!(self, pool => {
             let holds: Option<i32> = sqlx::query_scalar(HOLDS_FILES)
                 .bind(id.0)
@@ -316,19 +308,16 @@ impl Db {
                 return Ok(false);
             }
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            if postgres {
-                // As in `delete_item_holding`: a publication that commits meanwhile is seen
-                // by the check below instead of going with the folder.
-                sqlx::query(ISOLATION).execute(&mut *tx).await?;
-                sqlx::query(LOCK_SUBTREE).bind(id.0).execute(&mut *tx).await?;
-            }
+            // As in `delete_item_holding`: a publication that commits meanwhile is seen by the
+            // check below instead of going with the folder.
+            lock_subtree!(self, tx, id.0);
             refuse_publishing!(tx, id.0);
             let holds: Option<i32> = sqlx::query_scalar(HOLDS_FILES)
                 .bind(id.0)
                 .fetch_optional(&mut *tx)
                 .await?;
             let removed = if holds.is_none() {
-                let removed = delete_subtree!(self, tx, id.0);
+                let (removed, _) = delete_subtree!(self, tx, id.0);
                 tx.commit().await?;
                 removed
             } else {
@@ -361,13 +350,9 @@ impl Db {
                 UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
             SELECT CAST(COUNT(*) AS BIGINT) FROM items \
             WHERE id IN (SELECT id FROM sub) AND kind <> $2";
-        let postgres = matches!(self.pool, Pool::Postgres(_));
-        let deleted = on!(self, pool => {
+        let (deleted, took_hosted) = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            if postgres {
-                sqlx::query(ISOLATION).execute(&mut *tx).await?;
-                sqlx::query(LOCK_SUBTREE).bind(id.0).execute(&mut *tx).await?;
-            }
+            lock_subtree!(self, tx, id.0);
             refuse_publishing!(tx, id.0);
             let held: i64 = sqlx::query_scalar(COUNT)
                 .bind(id.0)
@@ -375,18 +360,22 @@ impl Db {
                 .fetch_one(&mut *tx)
                 .await?;
             let matches = held.cast_unsigned() == files;
+            let mut took_hosted = false;
             if matches {
-                delete_subtree!(self, tx, id.0);
+                (_, took_hosted) = delete_subtree!(self, tx, id.0);
                 tx.commit().await?;
             } else {
                 tx.rollback().await?;
             }
-            matches
+            (matches, took_hosted)
         });
         if deleted {
             self.legacy_paths_changed();
             self.listing_changed(|| ListingChange::Tree);
             self.notify(Change::History);
+        }
+        if took_hosted {
+            self.notify(Change::Torrents);
         }
         Ok(deleted)
     }

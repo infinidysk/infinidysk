@@ -242,16 +242,24 @@ impl Torrents {
         let until = Instant::now() + self.timing.answer;
         let torrents = Arc::clone(self);
         let task = Arc::clone(&asked);
-        infinidysk_nntp::spawn_named("torrent-submission", async move {
+        let work = async move {
             let _working = working;
             torrents.ask(job, layout, &task, until).await;
             task.accept();
             torrents.wake.notify_one();
-        });
+        };
+        let work = self.stopping.clone().run_until_cancelled_owned(work);
+        infinidysk_nntp::spawn_named("torrent-submission", self.tasks.track_future(work));
+        let given_up = async {
+            tokio::select! {
+                () = tokio::time::sleep_until(until) => {}
+                () = self.stopping.cancelled() => {}
+            }
+        };
         let refused = tokio::select! {
             // The task ended without an answer only when it crashed.
             outcome = &mut outcome => outcome.unwrap_or(Ok(())),
-            () = tokio::time::sleep_until(until) => match asked.take() {
+            () = given_up => match asked.take() {
                 Some(_) => Ok(()),
                 // A refusal is being stored right now.
                 None => outcome.await.unwrap_or(Ok(())),

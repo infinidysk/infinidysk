@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -11,12 +11,12 @@ use infinidysk_core::InfoHash;
 use infinidysk_core::torrent::Source;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::api::{Api, Line, Rates};
 use crate::error::{Error, Suspension};
-use crate::gate::{Class, Gate, Limits, Urgency};
+use crate::gate::{Class, Urgency};
 use crate::links::Links;
 use crate::listing::is_last;
 use crate::memory::Memory;
@@ -27,12 +27,6 @@ use crate::remote::{
 };
 use crate::{real_debrid, torbox};
 
-/// File requests of one account at the same time.
-const FILE_LIMITS: Limits = Limits {
-    concurrent: 16,
-    every: Duration::ZERO,
-    burst: 0,
-};
 /// Hosted files open at the same time, over all accounts.
 const MAX_OPEN: usize = 128;
 /// Items in one [`Page`].
@@ -133,8 +127,8 @@ impl fmt::Debug for AccountConfig {
 pub struct Endpoints {
     torbox: Url,
     real_debrid: Url,
-    /// Accept file links to this machine, also without TLS.
-    loopback: bool,
+    /// Accept file links to this machine and its private networks, also without TLS.
+    simulated: bool,
 }
 
 impl Default for Endpoints {
@@ -143,20 +137,20 @@ impl Default for Endpoints {
         Self {
             torbox: official(torbox::ORIGIN),
             real_debrid: official(real_debrid::ORIGIN),
-            loopback: false,
+            simulated: false,
         }
     }
 }
 
 impl Endpoints {
-    /// Simulated services on this machine, for tests. Each URL ends with `/` and stands
+    /// Simulated services on this machine or its private networks, for tests. Each URL ends with `/` and stands
     /// for the service's documented base address.
     #[must_use]
     pub const fn simulated(torbox: Url, real_debrid: Url) -> Self {
         Self {
             torbox,
             real_debrid,
-            loopback: true,
+            simulated: true,
         }
     }
 }
@@ -176,14 +170,33 @@ pub(crate) struct Common {
     endpoints: Endpoints,
     pub(crate) memory: Arc<Memory>,
     window: AtomicU64,
-    open: Arc<Semaphore>,
+    open: AtomicUsize,
     suspensions: broadcast::Sender<Suspended>,
 }
 
 impl Common {
+    /// A place for one more open file.
+    fn place(self: &Arc<Self>) -> Option<Place> {
+        let more = |open| (open < MAX_OPEN).then_some(open + 1);
+        self.open
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, more)
+            .ok()?;
+        Some(Place(Arc::clone(self)))
+    }
+
     /// The full read-ahead window of one open. 0 turns read-ahead off.
     pub(crate) fn window(&self) -> u64 {
         self.window.load(Ordering::Relaxed)
+    }
+}
+
+/// One of the [`MAX_OPEN`] files that may be open.
+#[derive(Debug)]
+pub(crate) struct Place(Arc<Common>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -204,7 +217,7 @@ impl Accounts {
                 endpoints,
                 memory: Memory::new(limits.total),
                 window: AtomicU64::new(limits.window),
-                open: Arc::new(Semaphore::new(MAX_OPEN)),
+                open: AtomicUsize::new(0),
                 suspensions: broadcast::channel(SUSPENSIONS).0,
             }),
             accounts: RwLock::default(),
@@ -220,8 +233,10 @@ impl Accounts {
     /// Makes the accounts those of the settings. An unchanged one keeps running. One that
     /// is gone, disabled or has another token ends its readers at once.
     ///
-    /// Enabling an account does not resume it, and neither does repeating its settings:
-    /// call [`Account::resume`] once [`Account::profile`] shows the same user.
+    /// No token serves before somebody confirmed it. So an account that is new, that has
+    /// another token or that was disabled before is [`Suspension::Unchecked`]. Call
+    /// [`Account::resume`] once [`Account::profile`] shows the right user. Repeating the
+    /// settings of a suspended account does not resume it.
     pub fn apply(&self, wanted: Vec<AccountConfig>) {
         let mut accounts = self
             .accounts
@@ -236,10 +251,14 @@ impl Accounts {
                     if let Some(old) = old {
                         old.suspend(Suspension::Replaced);
                     }
-                    self.account(id, config.service, config.token)
+                    let new = self.account(id, config.service, config.token);
+                    new.inner.standing.lock().suspension = Some(Suspension::Unchecked);
+                    new
                 }
             };
-            if !config.enabled {
+            if config.enabled {
+                account.inner.standing.enable();
+            } else {
                 account.suspend(Suspension::Disabled);
             }
             kept.insert(id, account);
@@ -249,7 +268,7 @@ impl Accounts {
         }
     }
 
-    /// An account for a token that is not saved yet, to look at its profile. It is not
+    /// An account for a token that is not saved yet, only to look at its profile. It is not
     /// listed here and ends with its last clone.
     #[must_use]
     pub fn unsaved(&self, service: Service, token: String) -> Account {
@@ -290,10 +309,10 @@ impl Accounts {
                 shared: Arc::clone(common),
                 hosts: Hosts::new(
                     Arc::clone(&common.host_limits),
+                    Arc::clone(&standing),
                     service == Service::TorBox,
-                    common.endpoints.loopback,
+                    common.endpoints.simulated,
                 ),
-                files: Gate::new(FILE_LIMITS),
                 links: Links::default(),
                 standing,
                 counters: Counters::default(),
@@ -317,8 +336,6 @@ pub(crate) struct Inner {
     line: Line,
     pub(crate) shared: Arc<Common>,
     pub(crate) hosts: Hosts,
-    /// Orders the requests to file hosts.
-    pub(crate) files: Arc<Gate>,
     pub(crate) links: Links,
     standing: Arc<Standing>,
     pub(crate) counters: Counters,
@@ -338,6 +355,14 @@ impl Standing {
         self.lock()
             .suspension
             .map_or(Ok(()), |why| Err(Error::Suspended(why)))
+    }
+
+    /// The settings switched the account on. That alone proves nothing about its token.
+    fn enable(&self) {
+        let mut readers = self.lock();
+        if readers.suspension == Some(Suspension::Disabled) {
+            readers.suspension = Some(Suspension::Unchecked);
+        }
     }
 }
 
@@ -414,7 +439,8 @@ impl Inner {
             // Held to the end, so whoever suspends at the same moment waits for it too.
             let mut readers = self.standing.lock();
             let before = readers.suspension;
-            if before == Some(why) || (before.is_some() && !replace) {
+            let over = matches!(before, Some(Suspension::Removed | Suspension::Replaced));
+            if over || before == Some(why) || (before.is_some() && !replace) {
                 return;
             }
             readers.suspension = Some(why);
@@ -513,10 +539,10 @@ impl Account {
     /// Adds a torrent, once. Without `downloads` the service never starts to fetch
     /// anything: the answer is [`Error::NotCached`] unless the content is there already.
     ///
-    /// After [`Error::Timeout`], [`Error::Unavailable`] or [`Error::Malformed`] the torrent
-    /// may have been added. The same goes for a call that is dropped before it answers. Call
-    /// [`Self::find`] before trying again. Real-Debrid takes one add every 20 seconds, and an
-    /// earlier one is [`Error::Throttled`] without being sent.
+    /// After [`Error::Timeout`] or [`Error::Unavailable`] the torrent may have been added. The
+    /// same goes for a call that is dropped before it answers. Call [`Self::find`] before
+    /// trying again. Real-Debrid wants 20 seconds between two adds, and an earlier one is
+    /// [`Error::Throttled`] without being sent.
     pub async fn add(&self, source: &Source, downloads: bool) -> Result<Added, Error> {
         let urgency = self.urgency();
         let api = self.inner.api(&urgency);
@@ -538,6 +564,13 @@ impl Account {
                 }
             })
             .await
+            .map_err(|error| match error {
+                // Whatever this answer was, it does not say what became of the torrent.
+                Error::Malformed(what) => {
+                    Error::Unavailable(format!("the debrid service gave an unclear answer: {what}"))
+                }
+                error => error,
+            })
     }
 
     /// The item an add made. The service may need a moment until it knows it itself.
@@ -602,9 +635,8 @@ impl Account {
             .await
     }
 
-    /// The next part of the account's list, from the start without a cursor. `TorBox` may
-    /// answer with a list that is up to 10 minutes old, so only [`Self::remote`] can settle
-    /// whether an item is there now.
+    /// The next part of the account's list, from the start without a cursor. Only
+    /// [`Self::remote`] can settle whether an item is there.
     pub async fn page(&self, cursor: Option<Cursor>) -> Result<Page, Error> {
         let urgency = self.urgency();
         let api = self.inner.api(&urgency);
@@ -642,12 +674,12 @@ impl Account {
         mode: ReadMode,
         events: Option<ReadEvents>,
     ) -> Result<RangeReader, Error> {
-        let place = Arc::clone(&self.inner.shared.open).try_acquire_owned();
+        let place = self.inner.shared.place();
         let mut readers = self.inner.standing.lock();
         if let Some(why) = readers.suspension {
             return Err(Error::Suspended(why));
         }
-        let place = place.map_err(|_| {
+        let place = place.ok_or_else(|| {
             Error::Unavailable(format!(
                 "{MAX_OPEN} files from debrid services are open already"
             ))
@@ -667,10 +699,23 @@ impl Account {
         self.inner.suspend(why, true);
     }
 
-    /// Lets the account work again. Readers that ended stay ended.
-    pub fn resume(&self) {
-        self.inner.links.clear();
-        self.inner.standing.lock().suspension = None;
+    /// Lets the account work again after a check, and returns whether it may work now. A
+    /// check changes nothing about an account that is disabled, removed or replaced. Readers
+    /// that ended stay ended.
+    pub fn resume(&self) -> bool {
+        let mut readers = self.inner.standing.lock();
+        let cleared = match readers.suspension {
+            Some(Suspension::Disabled | Suspension::Removed | Suspension::Replaced) => false,
+            None | Some(Suspension::Unchecked | Suspension::Unauthorized | Suspension::Plan) => {
+                readers.suspension = None;
+                true
+            }
+        };
+        drop(readers);
+        if cleared {
+            self.inner.links.clear();
+        }
+        cleared
     }
 
     #[must_use]

@@ -100,9 +100,9 @@ async fn stop_and_go_on(rig: Rig, point: Point, strm: bool, downloads: bool) {
 
     let second = rig.boot();
     let mut job = second.finish_job(id).await;
-    if point == Point::AddRecorded && downloads {
-        // Nothing shows whether the add was sent. Adding again could start a second
-        // download, so a person decides.
+    if point == Point::AddRecorded && downloads && !rig.is_torbox() {
+        // Nothing shows whether the add was sent. Adding again would make a second item at
+        // Real-Debrid, so a person decides.
         assert_eq!(job.state, TorrentState::Failed, "{case}: {job:?}");
         let reason = job.last_error.as_deref().unwrap();
         assert!(
@@ -173,13 +173,22 @@ async fn a_finished_real_debrid_item_survives_a_stop_at_every_point() {
 }
 
 /// The service did the work, and its answer never came. A second item would show here:
-/// Real-Debrid makes one for every add.
+/// Real-Debrid makes one for every add. A request that got lost on its way is repeated
+/// where that is harmless.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_answer_never_adds_a_second_item() {
     for call in [Call::Add, Call::Select] {
-        for fault in [ApiFault::LostReply, ApiFault::Malformed, ApiFault::Empty] {
+        for fault in [
+            ApiFault::LostReply,
+            ApiFault::Malformed,
+            ApiFault::Empty,
+            ApiFault::NoWork,
+        ] {
             for rig in Rig::all().await {
-                if rig.is_torbox() && call == Call::Select {
+                let repeats = rig.is_torbox() != (call == Call::Select);
+                if (fault == ApiFault::NoWork && !repeats)
+                    || (rig.is_torbox() && call == Call::Select)
+                {
                     rig.database.close().await;
                     continue;
                 }

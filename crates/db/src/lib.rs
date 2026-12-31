@@ -544,11 +544,11 @@ macro_rules! select_items {
 }
 pub(crate) use select_items;
 
-/// Blob ids in the subtree rooted at `$1`.
+/// Blob ids and kinds in the subtree rooted at `$1`.
 const SUBTREE_BLOBS: &str = "WITH RECURSIVE sub (id) AS ( \
         SELECT id FROM items WHERE id = $1 \
         UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
-    SELECT meta_blob, nzb_blob FROM items WHERE id IN (SELECT id FROM sub)";
+    SELECT meta_blob, nzb_blob, kind FROM items WHERE id IN (SELECT id FROM sub)";
 
 /// Locks item `$1` and its subtree (PostgreSQL). A child insert's foreign-key check
 /// share-locks its parent row, so this holds new files and owners out. Rows lock in id
@@ -557,6 +557,30 @@ const LOCK_SUBTREE: &str = "WITH RECURSIVE sub (id) AS ( \
         SELECT id FROM items WHERE id = $1 \
         UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
     SELECT id FROM items WHERE id IN (SELECT id FROM sub) ORDER BY id FOR UPDATE";
+
+/// Locks the hosted files in the subtree of item `$1`, after [`LOCK_SUBTREE`].
+const LOCK_HOSTED: &str = "WITH RECURSIVE sub (id) AS ( \
+        SELECT id FROM items WHERE id = $1 \
+        UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
+    SELECT item_id FROM torrent_files WHERE item_id IN (SELECT id FROM sub) \
+    ORDER BY item_id FOR UPDATE";
+
+/// Starts transaction `$tx`, which may delete `$id`, on PostgreSQL: each statement sees what
+/// committed before it, and nobody else changes the subtree. Takes the rows in the order
+/// every writer does, see `lock_owned`; the cascade alone would take the files in any.
+macro_rules! lock_subtree {
+    ($db:expr, $tx:ident, $id:expr) => {
+        if $db.is_postgres() {
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                .execute(&mut *$tx)
+                .await?;
+            for sql in [$crate::LOCK_SUBTREE, $crate::LOCK_HOSTED] {
+                sqlx::query(sql).bind($id).execute(&mut *$tx).await?;
+            }
+        }
+    };
+}
+pub(crate) use lock_subtree;
 
 /// `(parent, nzb, whether a torrent job published it)` of folder `$1` when nothing but `$2`
 /// is left in it.
@@ -677,7 +701,8 @@ pub(crate) use release_nzb;
 
 /// Deletes item `$id` (a `Uuid`), its subtree, the job folders this leaves empty, and the
 /// blobs nothing references anymore, in `$tx`. Evaluates to how many of `$id` and the
-/// folders above it went. With `climb = false`, folders above `$id` stay, even empty.
+/// folders above it went, and whether hosted files went with them. With `climb = false`,
+/// folders above `$id` stay, even empty.
 ///
 /// `$tx` must be started with [`Db::begin_write`]: this macro reads before deleting, so a
 /// deferred SQLite transaction can fail with `SQLITE_BUSY_SNAPSHOT` (517) when another
@@ -689,7 +714,7 @@ macro_rules! delete_subtree {
     ($db:expr, $tx:ident, $id:expr, climb = $climb:expr) => {{
         let id: Uuid = $id;
         let climb: bool = $climb;
-        let refs: Vec<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(SUBTREE_BLOBS)
+        let refs: Vec<(Option<Uuid>, Option<Uuid>, i16)> = sqlx::query_as(SUBTREE_BLOBS)
             .bind(id)
             .fetch_all(&mut *$tx)
             .await?;
@@ -710,9 +735,11 @@ macro_rules! delete_subtree {
             .await?
             .rows_affected();
         let (mut meta, mut nzbs): (Vec<Uuid>, Vec<Uuid>) = (Vec::new(), Vec::new());
-        for (m, n) in refs {
+        let mut took_hosted = false;
+        for (m, n, kind) in refs {
             meta.extend(m);
             nzbs.extend(n);
+            took_hosted |= kind == infinidysk_core::ItemKind::TorrentFile as i16;
         }
         // Climb empty folders to the job folder (the one carrying the NZB, or published by a
         // torrent job) and delete it with them; an empty chain that ends anywhere else (a
@@ -753,7 +780,7 @@ macro_rules! delete_subtree {
         for blob in nzbs {
             release_nzb!($db, $tx, blob);
         }
-        removed
+        (removed, took_hosted)
     }};
 }
 pub(crate) use delete_subtree;

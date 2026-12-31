@@ -372,7 +372,7 @@ async fn due_jobs_wait_with_their_account() {
         let db = &f.db;
         let (client, account) = (Uuid::now_v7(), Uuid::now_v7());
         assert_eq!(
-            db.verify_debrid_account(account, "torbox", &"a".repeat(64), 1)
+            db.verify_debrid_account(account, "torbox", &"a".repeat(64), &"f".repeat(64), 1)
                 .await
                 .expect("verify"),
             AccountBinding::Bound
@@ -433,7 +433,7 @@ async fn an_account_keeps_its_id_and_its_user() {
         let db = &f.db;
         let (id, user) = (Uuid::now_v7(), "a".repeat(64));
         let verify = async |id, user: &str, now| {
-            db.verify_debrid_account(id, "torbox", user, now)
+            db.verify_debrid_account(id, "torbox", user, &format!("{now:064}"), now)
                 .await
                 .expect("verify")
         };
@@ -444,6 +444,12 @@ async fn an_account_keeps_its_id_and_its_user() {
         assert_eq!(verify(id, &user, 3).await, AccountBinding::Bound);
         let account = db.debrid_account(id).await.expect("query").expect("stored");
         assert_eq!((account.verified_at, account.state_at), (3, 2));
+        let digest = format!("{:064}", 3);
+        assert_eq!(account.token_digest.as_deref(), Some(digest.as_str()));
+        assert!(
+            !format!("{account:?}").contains(&digest),
+            "it stays out of logs"
+        );
         assert_eq!(
             account.state,
             AccountState::Unauthorized,
@@ -458,7 +464,18 @@ async fn an_account_keeps_its_id_and_its_user() {
             AccountBinding::Known(id),
             "the same user under a new settings entry"
         );
-        assert_eq!(db.debrid_accounts().await.expect("query"), [account]);
+        let other = Uuid::now_v7();
+        assert_eq!(
+            verify(other, &"c".repeat(64), 6).await,
+            AccountBinding::Bound
+        );
+        assert_eq!(
+            verify(id, &"c".repeat(64), 7).await,
+            AccountBinding::OtherUser,
+            "also when that user has an account of their own"
+        );
+        let stored = db.debrid_account(id).await.expect("query");
+        assert_eq!(stored, Some(account));
         assert!(
             !db.is_fresh().await.expect("query"),
             "an account is not nothing"
@@ -686,7 +703,7 @@ async fn a_change_that_was_just_sent_is_not_sent_again() {
     for f in fixtures().await {
         let db = &f.db;
         let (client, account) = (Uuid::now_v7(), Uuid::now_v7());
-        db.verify_debrid_account(account, "torbox", &"a".repeat(64), 1)
+        db.verify_debrid_account(account, "torbox", &"a".repeat(64), &"f".repeat(64), 1)
             .await
             .expect("account");
         let due = async |now| {
@@ -763,6 +780,58 @@ async fn a_change_that_was_just_sent_is_not_sent_again() {
         assert!(
             !db.delay_torrent(&ended, 1, "late", 1).await.expect("delay"),
             "settled"
+        );
+        f.close().await;
+    }
+}
+
+/// The worker meets an empty quota at any time. That says nothing about an account someone
+/// switched off or the service refused.
+#[tokio::test]
+async fn a_quota_never_replaces_another_hold() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let id = Uuid::now_v7();
+        db.verify_debrid_account(id, "torbox", &"a".repeat(64), &"f".repeat(64), 1)
+            .await
+            .expect("account");
+        let mut changes = db.subscribe();
+        let hold = async |until, now| {
+            db.hold_account_for_quota(id, "no slots", until, now)
+                .await
+                .expect("hold")
+        };
+        let stored = async || db.debrid_account(id).await.expect("query").expect("stored");
+        assert!(hold(Some(500), 100).await);
+        assert_eq!(changes.try_recv(), Ok(Change::Torrents));
+        assert!(!hold(None, 200).await, "the same outage");
+        assert!(changes.try_recv().is_err());
+        let account = stored().await;
+        assert_eq!(
+            (account.state, account.state_at),
+            (AccountState::Quota, 100)
+        );
+        assert_eq!(
+            (account.state_reason.as_deref(), account.retry_at),
+            (Some("no slots"), None)
+        );
+        for state in [
+            AccountState::Unauthorized,
+            AccountState::Plan,
+            AccountState::Disabled,
+        ] {
+            db.set_debrid_account_state(id, state, Some("why"), Some(9), 300)
+                .await
+                .expect("state");
+            let before = stored().await;
+            assert!(!hold(Some(500), 400).await);
+            assert_eq!(stored().await, before);
+        }
+        assert!(
+            !db.hold_account_for_quota(Uuid::now_v7(), "no slots", None, 400)
+                .await
+                .expect("hold"),
+            "no such account"
         );
         f.close().await;
     }

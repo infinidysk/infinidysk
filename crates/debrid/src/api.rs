@@ -172,17 +172,13 @@ impl Line {
         let now = Instant::now();
         let mut notes = self.notes();
         let left = notes.next_add.map(|at| at.saturating_duration_since(now));
-        let after = match left.filter(|left| !left.is_zero()) {
-            None if notes.adding => BETWEEN_ADDS,
-            None => {
-                notes.adding = true;
-                notes.next_add = Some(now + BETWEEN_ADDS);
-                return Ok(AddTurn(self));
-            }
-            Some(left) => left,
-        };
+        let left = left.filter(|left| !left.is_zero());
+        if let Some(after) = left.or_else(|| notes.adding.then_some(BETWEEN_ADDS)) {
+            return Err(Error::Throttled { after });
+        }
+        notes.adding = true;
         drop(notes);
-        Err(Error::Throttled { after })
+        Ok(AddTurn(self))
     }
 
     /// The meaning of an answer that the token could not be verified: try again, unless
@@ -202,12 +198,14 @@ impl Line {
     }
 }
 
-/// A running Real-Debrid add.
+/// A running Real-Debrid add. The distance to the next one counts from its end.
 pub(crate) struct AddTurn<'a>(&'a Line);
 
 impl Drop for AddTurn<'_> {
     fn drop(&mut self) {
-        self.0.notes().adding = false;
+        let mut notes = self.0.notes();
+        notes.adding = false;
+        notes.next_add = Some(Instant::now() + BETWEEN_ADDS);
     }
 }
 
@@ -238,14 +236,15 @@ impl Api<'_> {
         request: RequestBuilder,
     ) -> Result<Answer, Error> {
         let late = |after| Error::Throttled { after };
-        drop(
-            self.line
-                .gate(path)
-                .enter(self.urgency)
-                .await
-                .map_err(late)?,
-        );
-        let _turn = self.line.total.enter(self.urgency).await.map_err(late)?;
+        let gate = self.line.gate(path);
+        let _turn = loop {
+            drop(gate.enter(self.urgency).await.map_err(late)?);
+            let turn = self.line.total.enter(self.urgency).await.map_err(late)?;
+            // The path may have closed while this waited for its place among all calls.
+            if !gate.is_paused() {
+                break turn;
+            }
+        };
         // The account may have been suspended while this waited.
         if !self.always {
             self.line.standing.check()?;
@@ -359,8 +358,8 @@ mod tests {
         let turn = line.add_turn().unwrap();
         tokio::time::advance(Duration::from_secs(30)).await;
         assert!(line.add_turn().is_err(), "one still runs");
+        // The distance counts from the end of the last one.
         drop(turn);
-        drop(line.add_turn().unwrap());
         tokio::time::advance(Duration::from_secs(5)).await;
         let after = Duration::from_secs(15);
         assert_eq!(line.add_turn().err(), Some(Error::Throttled { after }));
