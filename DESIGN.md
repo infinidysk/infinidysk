@@ -538,6 +538,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 | How much of something is used, or a share | — | `Meter` (`ui/src/progress.tsx`), with `parts` for a stacked one |
 | Color of a series in a legend | — | `Swatch` (`ui/src/ui.tsx`) |
 | Empty state | `EmptyStatePresentational` | `Empty` |
+| First steps of a new install | — | `GetStarted` (`ui/src/get-started.tsx`); First run |
 | State label | Badge states, `StatusCode` | `Status`, `CheckStatus` |
 | Metadata tag | `Badge` | `Badge` |
 | Help icon | `InfoTooltip` | `InfoTip` |
@@ -835,6 +836,13 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 
 - Say what is missing, then how to get it, and include the action (Copywriting).
 - Empty states replace content in place and keep the page header and its actions, so loading, empty and full views don't shift.
+
+### First run
+
+- Overview shows `GetStarted` above its cards until the first file is imported: what an empty install needs, in the order of the install guide. Each step says why it is needed and links to the page where it is done.
+- The server decides what is done, never a click: a provider in the settings, an Arr with a download client that is verified to be this installation, an Arr instance, a working mount. Where it cannot tell yet, the step says when it will. A step done elsewhere is ticked here too, and what shows it (the names, the path) takes the place of the reason. The block waits until every check has answered: a check that failed is a row under needs attention, never a step that is left to do.
+- Only the next step has the filled button. The others are `outline`, so there is one main action, and any order works.
+- A step that does not apply is left out (no mount step when the built-in mount is off). It never nags: the close button hides the block for this browser, and it is gone for good after the first import.
 
 ### Modality
 

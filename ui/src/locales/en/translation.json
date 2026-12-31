@@ -670,6 +670,38 @@
       "tree": "Tree"
     }
   },
+  "get_started": {
+    "arr": {
+      "action": "Add Arr instance",
+      "title": "Add your Arrs here",
+      "why": "Broken files are then replaced, and imports that got stuck are cleared."
+    },
+    "client": {
+      "action": "Show address and key",
+      "later": "infinidysk sees it after the next step.",
+      "title": "Add infinidysk to your Arrs",
+      "why": "In Sonarr, Radarr and the others, add a SABnzbd download client with the address and API key from here."
+    },
+    "dismiss": "Hide these steps",
+    "done": "{{done, number}} of {{total, number}} done",
+    "import": {
+      "action": "Open queue",
+      "title": "Import something",
+      "why": "Search for a release in an Arr, or add an NZB by hand. These steps go away once it is in."
+    },
+    "mount": {
+      "action": "Open mount settings",
+      "title": "Mount the files",
+      "why": "Your media server and the Arrs read them from the mount."
+    },
+    "provider": {
+      "action": "Add provider",
+      "title": "Add a Usenet provider",
+      "why": "Every file streams from your providers. Nothing imports or plays without one."
+    },
+    "step_done": "done",
+    "title": "Get started"
+  },
   "health": {
     "about": {
       "action_needed": "About needs action",

@@ -8,6 +8,7 @@ import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
 import { ago, bucketTime, bytes, clock, duration, fixed, lastTime, longDuration, millis, num, pct, rate, seconds, share, stamp } from "../format";
 import { useConnection, useOutdated } from "../connection";
+import { GetStarted } from "../get-started";
 import type { MessageKey } from "../i18n";
 import { parseImportReport } from "../import-report";
 import { type Live, useLive } from "../live-sample";
@@ -191,6 +192,7 @@ export function Overview() {
       <Leftovers />
       <WriterError error={live.data?.writer_error ?? history.data?.writer_error} />
       <Attention live={live.data} />
+      <GetStarted empty={history.data?.catalogue.files === 0 && history.data.lifetime.imports === 0} />
       <div className="space-y-6">
         {live.isPending ? (
           <Card title={t("overview.now.title")}>
