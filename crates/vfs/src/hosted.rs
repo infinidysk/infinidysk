@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 use std::io;
 use std::ops::Range;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -236,7 +235,8 @@ struct Report {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
-    /// No byte was requested before `since`.
+    /// The first byte was requested at `since`. Bytes read ahead can be older than a fault
+    /// that is known by now.
     Read { since: i64 },
     Fault {
         kind: FaultKind,
@@ -253,16 +253,18 @@ impl Outcome {
 }
 
 /// How `error` counts against a file. `None` for what is wrong with the account or its
-/// limits: that says nothing about any one file.
-const fn fault_kind(error: &debrid::Error) -> Option<FaultKind> {
+/// limits: that says nothing about any one file. Neither does a service that did not answer,
+/// unless others were served meanwhile: an outage must not mark a whole library.
+const fn fault_kind(error: &debrid::Error, others_served: bool) -> Option<FaultKind> {
     use debrid::Error as E;
     match error {
         E::Changed => Some(FaultKind::Changed),
         E::Malformed(_) => Some(FaultKind::Invalid),
-        E::NotCached | E::Refused(_) | E::Gone | E::Unavailable(_) | E::Timeout => {
-            Some(FaultKind::Unavailable)
-        }
-        E::Unauthorized
+        E::NotCached | E::Refused(_) | E::Gone => Some(FaultKind::Unavailable),
+        E::Unavailable(_) | E::Timeout if others_served => Some(FaultKind::Unavailable),
+        E::Unavailable(_)
+        | E::Timeout
+        | E::Unauthorized
         | E::Plan(_)
         | E::Quota { .. }
         | E::Throttled { .. }
@@ -299,29 +301,24 @@ impl Reports {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The callback of one open file, which was opened now.
+    /// The callback of one open file.
     fn events(self: &Arc<Self>, binding: Binding) -> ReadEvents {
         let (reports, binding) = (Arc::clone(self), Arc::new(binding));
-        // ponytail: bytes read ahead are newer than the open, but the event does not say
-        // when they were requested. So a file that stays open cannot end a fault another
-        // one had meanwhile; opening it again can.
-        let since = AtomicI64::new(now_ms());
         Arc::new(move |event| {
             let at = now_ms();
             let (range, proof, outcome) = match event {
-                ReadEvent::Verified { range, proof, .. } => {
-                    let since = since.load(Ordering::Relaxed);
-                    (range, Some(proof), Outcome::Read { since })
-                }
+                ReadEvent::Verified {
+                    range,
+                    proof,
+                    requested_at: since,
+                } => (range, Some(proof), Outcome::Read { since }),
                 ReadEvent::Failed {
                     range,
                     proof,
                     error,
-                    ..
+                    others_served,
                 } => {
-                    // The read that failed had used up everything read ahead.
-                    since.store(at, Ordering::Relaxed);
-                    let Some(kind) = fault_kind(&error) else {
+                    let Some(kind) = fault_kind(&error, others_served) else {
                         return;
                     };
                     let outcome = Outcome::Fault {
