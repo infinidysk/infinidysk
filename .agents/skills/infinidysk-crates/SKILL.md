@@ -17,6 +17,7 @@ Dependencies point downward only. Parsers do no I/O. No traits just for mocking.
 | | `allocator` | glibc `malloc_trim` for the idle memory trim; one `unsafe` FFI call, no dependencies |
 | L1 | `nntp` | provider pool, circuit breaker, download permits, lifecycle guards |
 | | `db` | sqlx, SQLite + PostgreSQL, per-backend migrations; one runtime SQL string per query (`$N` placeholders, portable SQL; PostgreSQL-only row locks such as `FOR UPDATE` run behind a backend check) |
+| | `debrid` | TorBox and Real-Debrid accounts, delivery links, checked range reads and their read-ahead; depends on `core` only |
 | | `arr` | Arr HTTP client: profiles, system status, SAB download-client discovery, repair calls |
 | L2 | `stream` | multi-segment seekable stream, prefetch |
 | L3 | `vfs` | tree shared by WebDAV and FUSE: lookup, listing, `/.ids`, `/completed-symlinks`, read handles |
@@ -26,7 +27,7 @@ Dependencies point downward only. Parsers do no I/O. No traits just for mocking.
 | | `mount` | FUSE mount on `infinidysk-fuse`; Linux only (`cfg(target_os = "linux")`), so macOS dev builds skip it |
 | bin | `infinidysk` | lib + thin `main.rs`: config, auth, SAB API, admin API, embedded UI |
 | side | `import` | one-time importers of a C# `/config` and of an altmount install (deletable, one module per source) |
-| | `testkit` | loopback NNTP server, seed-1025 corpus, turmoil simulation helpers (dev-dependency only) |
+| | `testkit` | loopback NNTP server, simulated debrid services, seed-1025 corpus, turmoil simulation helpers (dev-dependency only) |
 | | `bench` | benchmarks with C# scenario names |
 
 A simulation build (`--cfg turmoil`) is the one exception to "no tokio" in `core`: there `core::wait::now_ns` reads the Tokio clock, so every wait stamp follows simulated time.

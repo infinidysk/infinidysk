@@ -1783,6 +1783,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "infinidysk-debrid"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "httpdate",
+ "infinidysk-core",
+ "infinidysk-testkit",
+ "jiff 1.1.1",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-normalization",
+ "uuid",
+]
+
+[[package]]
 name = "infinidysk-fuse"
 version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1976,12 +1998,24 @@ dependencies = [
 name = "infinidysk-testkit"
 version = "0.0.0"
 dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "futures-util",
+ "httpdate",
+ "jiff 1.1.1",
  "rcgen",
+ "reqwest",
  "rustls",
+ "serde",
+ "serde_json",
+ "sha1",
  "simd-yenc",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "turmoil",
+ "url",
 ]
 
 [[package]]
@@ -3364,6 +3398,7 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
+ "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
