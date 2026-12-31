@@ -40,21 +40,26 @@ impl<'a> Raw<'a> {
         Some(std::iter::from_fn(move || items.next()))
     }
 
+    /// Every key of a dictionary with its value, in the order given.
+    pub(super) fn entries(self) -> Option<impl Iterator<Item = (&'a [u8], Self)>> {
+        let mut items = Items(self.0.strip_prefix(b"d")?);
+        Some(std::iter::from_fn(move || {
+            Some((items.next()?.bytes()?, items.next()?))
+        }))
+    }
+
     /// The values under `keys`. Other keys are skipped, and keys may come in any order. A
     /// wanted key that appears twice is refused, as another reader could take the other one.
     pub(super) fn fields<const N: usize>(
         self,
         keys: [&str; N],
     ) -> Result<[Option<Self>; N], Error> {
-        let mut items = Items(
-            self.0
-                .strip_prefix(b"d")
-                .ok_or(Error::Malformed("expected a dictionary"))?,
-        );
+        let entries = self
+            .entries()
+            .ok_or(Error::Malformed("expected a dictionary"))?;
         let mut found = [None; N];
-        while let (Some(key), Some(value)) = (items.next(), items.next()) {
-            let key = key.bytes();
-            let wanted = keys.iter().position(|k| key == Some(k.as_bytes()));
+        for (key, value) in entries {
+            let wanted = keys.iter().position(|k| key == k.as_bytes());
             if let Some(i) = wanted
                 && found[i].replace(value).is_some()
             {

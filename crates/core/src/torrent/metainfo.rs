@@ -1,5 +1,6 @@
 //! Torrent files.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use sha1::{Digest as _, Sha1};
@@ -11,6 +12,8 @@ use super::{Error, InfoHash, MAX_PATH_BYTES, MAX_PATH_DEPTH, MAX_TORRENT_BYTES};
 use super::{Magnet, Manifest, ManifestFile};
 
 const PIECE_HASH_LEN: usize = 20;
+/// Length of a v2 hash.
+const V2_HASH_LEN: usize = 32;
 
 /// A torrent file with a v1 info hash, reduced to what we keep and forward.
 #[derive(Clone, PartialEq, Eq)]
@@ -21,6 +24,8 @@ pub struct Metainfo {
     pub files: Vec<ManifestFile>,
     /// The encoded `info` dictionary exactly as received. Its SHA-1 is `hash`.
     info: Vec<u8>,
+    /// The encoded `piece layers` of a hybrid torrent, if they fit its file tree.
+    piece_layers: Option<Vec<u8>>,
     trackers: Vec<String>,
 }
 
@@ -39,8 +44,13 @@ impl Metainfo {
         if input.len() > MAX_TORRENT_BYTES {
             return Err(Error::TooLarge);
         }
-        let [info, private, announce, tiers] =
-            Raw::parse(input)?.fields(["info", "private", "announce", "announce-list"])?;
+        let [info, private, announce, tiers, layers] = Raw::parse(input)?.fields([
+            "info",
+            "private",
+            "announce",
+            "announce-list",
+            "piece layers",
+        ])?;
         let info = info.ok_or(Error::Malformed("it has no info dictionary"))?;
         let encoded = info.encoded();
         let info = Info::read(info)?;
@@ -58,6 +68,9 @@ impl Metainfo {
             name,
             files,
             info: encoded.to_vec(),
+            piece_layers: layers
+                .filter(|&layers| info.fits(layers).unwrap_or_default())
+                .map(|layers| layers.encoded().to_vec()),
             trackers: public_trackers(
                 trackers.filter_map(|url| std::str::from_utf8(url.bytes()?).ok()),
             ),
@@ -82,9 +95,8 @@ impl Metainfo {
     }
 
     /// A torrent file that is safe to forward: the untouched `info` bytes and the public
-    /// trackers. Comments, web seeds, creation data and every unknown field are gone.
-    // ponytail: a hybrid torrent also loses its `piece layers`, which only v2 needs. Copy
-    // them, checked against the file tree, if a service refuses hybrids without them.
+    /// trackers. A hybrid torrent keeps its `piece layers`, as clients refuse it without
+    /// them. Comments, web seeds, creation data and every unknown field are gone.
     pub fn sanitized(&self) -> Vec<u8> {
         let mut out = b"d".to_vec();
         if let Some(first) = self.trackers.first() {
@@ -100,6 +112,10 @@ impl Metainfo {
         }
         out.extend(b"4:info");
         out.extend(&self.info);
+        if let Some(layers) = &self.piece_layers {
+            out.extend(b"12:piece layers");
+            out.extend(layers);
+        }
         out.push(b'e');
         out
     }
@@ -121,6 +137,7 @@ struct Info<'a> {
     attr: Option<Raw<'a>>,
     pieces: Option<Raw<'a>>,
     piece_length: Option<Raw<'a>>,
+    tree: Option<Raw<'a>>,
     v2: bool,
 }
 
@@ -158,6 +175,7 @@ impl<'a> Info<'a> {
             attr,
             pieces,
             piece_length,
+            tree,
             v2: version.is_some() || tree.is_some(),
         })
     }
@@ -210,15 +228,49 @@ impl<'a> Info<'a> {
 
         // The hashes cover every byte, so their count proves that the sizes are complete.
         let piece_length = self
-            .piece_length
-            .and_then(size)
-            .filter(|&length| length > 0)
+            .piece_length()
             .ok_or(Error::Malformed("it has no piece size"))?;
         let (hashes, rest) = pieces.as_chunks::<PIECE_HASH_LEN>();
         if !rest.is_empty() || layout.size.div_ceil(piece_length) != hashes.len() as u64 {
             return Err(Error::Malformed("its file sizes do not match its pieces"));
         }
         Ok((name, layout.files))
+    }
+
+    fn piece_length(&self) -> Option<u64> {
+        self.piece_length.and_then(size).filter(|&n| n > 0)
+    }
+
+    /// Whether `layers` holds only what the v2 file tree calls for: under the root hash of
+    /// a file larger than a piece, one hash for each of its pieces. The hashes themselves
+    /// are not checked.
+    fn fits(&self, layers: Raw) -> Option<bool> {
+        let piece_length = self.piece_length()?;
+        let mut pieces = HashMap::new();
+        let mut folders = vec![self.tree?];
+        while let Some(folder) = folders.pop() {
+            for (name, below) in folder.entries()? {
+                // A file is a folder whose only entry has no name.
+                if !name.is_empty() {
+                    folders.push(below);
+                    continue;
+                }
+                let [length, root] = below.fields(["length", "pieces root"]).ok()?;
+                let length = length.and_then(size)?;
+                if length > piece_length {
+                    pieces.insert(root?.bytes()?, length.div_ceil(piece_length));
+                }
+            }
+        }
+        Some(layers.entries()?.all(|(root, hashes)| {
+            let (hashes, rest) = hashes
+                .bytes()
+                .unwrap_or_default()
+                .as_chunks::<V2_HASH_LEN>();
+            root.len() == V2_HASH_LEN
+                && rest.is_empty()
+                && pieces.remove(root) == Some(hashes.len() as u64)
+        }))
     }
 }
 
@@ -332,28 +384,75 @@ mod tests {
         );
     }
 
+    /// The v2 fields for one file under `big` and one that fits in a piece.
+    fn v2(length: i64) -> [(&'static str, Vec<u8>); 2] {
+        let file = |length, root: u8| {
+            let file = dict([("length", int(length)), ("pieces root", text([root; 32]))]);
+            dict([("", file)])
+        };
+        let tree = dict([
+            ("sub", dict([("big", file(length, 1))])),
+            ("small", file(5, 2)),
+        ]);
+        [("meta version", int(2)), ("file tree", tree)]
+    }
+
     #[test]
     fn hybrids_use_the_v1_hash_and_v2_only_is_refused() {
-        let v2 = || {
-            let file = dict([(
-                "",
-                dict([("length", int(5)), ("pieces root", text([1; 32]))]),
-            )]);
-            [
-                ("meta version", int(2)),
-                ("file tree", dict([("a.bin", file)])),
-            ]
-        };
         let mut hybrid = info(5);
         hybrid.push(("length", int(5)));
-        hybrid.extend(v2());
+        hybrid.extend(v2(5));
         let encoded = dict(hybrid.clone());
         let parsed = Metainfo::parse(&torrent(hybrid)).unwrap();
         assert_eq!(parsed.hash.0, <[u8; 20]>::from(Sha1::digest(&encoded)));
 
         let mut only = vec![("name", text("pack")), ("piece length", int(16_384))];
-        only.extend(v2());
+        only.extend(v2(5));
         assert_eq!(refusal(&torrent(only)), Error::V2Only);
+    }
+
+    #[test]
+    fn only_piece_layers_that_fit_the_file_tree_are_kept() {
+        let layers = |entries: &[(&[u8], usize)]| {
+            let entries = entries
+                .iter()
+                .flat_map(|&(root, len)| [text(root), text(vec![9; len])]);
+            [b"d", &*entries.flatten().collect::<Vec<_>>(), b"e"].concat()
+        };
+        // 40,000 bytes are three pieces of 16 KiB.
+        let kept = |hybrid: bool, layers: &[u8]| {
+            let mut fields = info(40_000);
+            fields.push(("length", int(40_000)));
+            if hybrid {
+                fields.extend(v2(40_000));
+            }
+            let info = dict(fields);
+            let input = dict([("info", info.clone()), ("piece layers", layers.to_vec())]);
+            let parsed = Metainfo::parse(&input).unwrap();
+            let clean = parsed.sanitized();
+            assert_eq!(Metainfo::parse(&clean).unwrap(), parsed);
+            assert!(clean == input || clean == dict([("info", info)]));
+            clean == input
+        };
+        assert!(kept(true, &layers(&[(&[1; 32], 96)])));
+        assert!(kept(true, b"de"));
+        for (hybrid, bad) in [
+            (false, layers(&[(&[1; 32], 96)])),
+            (false, b"de".to_vec()),
+            (true, layers(&[(&[1; 32], 64)])),
+            (true, layers(&[(&[1; 32], 97)])),
+            (true, layers(&[(&[1; 32], 0)])),
+            (true, layers(&[(&[1; 31], 96)])),
+            (true, layers(&[(&[3; 32], 96)])),
+            // A file of one piece has no layer, and no root comes twice.
+            (true, layers(&[(&[2; 32], 32)])),
+            (true, layers(&[(&[1; 32], 96), (&[1; 32], 96)])),
+            (true, layers(&[(&[1; 32], 96), (b"passkey", 32)])),
+            (true, dict([("a", int(1))])),
+            (true, b"le".to_vec()),
+        ] {
+            assert!(!kept(hybrid, &bad), "{}", bad.escape_ascii());
+        }
     }
 
     #[test]
