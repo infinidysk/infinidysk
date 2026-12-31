@@ -2,8 +2,9 @@
 //! the history row decides when a download goes for good.
 //!
 //! A hide of a known job holds until that job's history row goes or a newer job takes
-//! its folder over. One watcher task per tree lifts those hides when history changes and
-//! ends the hides that run out; it stops while nothing is hidden.
+//! its folder over. A torrent job has no history row: its hides hold while its client is
+//! offered it. One watcher task per tree lifts those hides when history or torrents change
+//! and ends the hides that run out; it stops while nothing is hidden.
 //!
 //! The job is looked up before its hide exists, so its history row may go before the
 //! watcher knows the job. The watcher therefore checks each newly hidden job once after it
@@ -254,7 +255,7 @@ async fn run(deleted: Weak<Deleted>, db: Db, changes: Receiver<Change>, wake: Ar
             () = wake.notified() => false,
             () = tokio::time::sleep_until(next.into()) => false,
             change = recv(&mut changes) => match change {
-                Ok(Change::History) | Err(RecvError::Lagged(_)) => true,
+                Ok(Change::History | Change::Torrents) | Err(RecvError::Lagged(_)) => true,
                 Ok(_) => false,
                 // Unreachable while `db` is held; the hides still run out.
                 Err(RecvError::Closed) => {
@@ -283,9 +284,11 @@ async fn recv(changes: &mut Option<Receiver<Change>>) -> Result<Change, RecvErro
     }
 }
 
-/// Whether `job`'s history row is still there and its folder at `dir` is still its own.
+/// Whether `job`'s history row is still there, or its client is still offered it as a
+/// torrent, and its folder at `dir` is still its own.
 async fn held(db: &Db, job: JobId, dir: &str) -> Result<bool, infinidysk_db::Error> {
-    Ok(db.history_entry(job).await?.is_some() && db.job_dir(job).await?.as_deref() == Some(dir))
+    let kept = db.history_entry(job).await?.is_some() || db.torrent_offered(job).await?;
+    Ok(kept && db.job_dir(job).await?.as_deref() == Some(dir))
 }
 
 #[cfg(test)]
