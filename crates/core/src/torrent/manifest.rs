@@ -56,7 +56,8 @@ impl Manifest {
         files: impl IntoIterator<Item = (Vec<String>, u64)>,
     ) -> Result<Self, Error> {
         let mut layout = Layout::default();
-        for (path, size) in files {
+        for (mut path, size) in files {
+            path.retain(|part| !is_blank(part));
             if is_padding_path(&path) {
                 layout.skip(size)?;
             } else {
@@ -163,14 +164,9 @@ struct Rules {
     next_index: u32,
     next_offset: u64,
     path_bytes: usize,
-    /// Every name so far, by its folder and folded spelling. Folder 0 is the root.
-    names: HashMap<(usize, String), Named>,
-}
-
-struct Named {
-    id: usize,
-    spelling: String,
-    is_file: bool,
+    /// Every name so far, by its folder and folded spelling: its own number, and whether
+    /// it is a file. Folder 0 is the root.
+    names: HashMap<(usize, String), (usize, bool)>,
 }
 
 impl Rules {
@@ -199,25 +195,21 @@ impl Rules {
             let is_file = i + 1 == file.path.len();
             let id = self.names.len() + 1;
             folder = match self.names.entry((folder, name::fold(part))) {
-                Entry::Vacant(free) => {
-                    free.insert(Named {
-                        id,
-                        spelling: part.clone(),
-                        is_file,
-                    });
-                    id
-                }
-                Entry::Occupied(taken) => {
-                    let taken = taken.get();
-                    if is_file || taken.is_file || taken.spelling != *part {
-                        return Err(Error::NameCollision);
-                    }
-                    taken.id
-                }
+                Entry::Vacant(free) => free.insert((id, is_file)).0,
+                // Spellings of one folder that differ in case are that folder.
+                Entry::Occupied(taken) => match *taken.get() {
+                    (folder, false) if !is_file => folder,
+                    _ => return Err(Error::NameCollision),
+                },
             };
         }
         Ok(())
     }
+}
+
+/// Whether a path part names nothing. Torrent clients leave such parts out.
+pub(super) fn is_blank(part: &str) -> bool {
+    matches!(part, "" | ".")
 }
 
 /// Whether a path of such names stays below its folder, read by Linux or by Windows.
@@ -228,9 +220,9 @@ fn is_safe(part: &str) -> bool {
     let mut names = part.split('\\');
     let first = names.next().unwrap_or_default();
     let drive = matches!(first.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic());
-    !first.is_empty()
+    !is_blank(part)
+        && !first.is_empty()
         && !drive
-        && part != "."
         && first != ".."
         && names.all(|name| name != "..")
         && !part.contains(['/', '\0'])
@@ -277,7 +269,7 @@ mod tests {
     #[test]
     fn unsafe_names_are_refused_anywhere_in_a_path() {
         for bad in [
-            "", ".", "..", "a\0b", "\\", "\\srv", "..\\a", "a\\..", "a\\..\\b", "C:", "c:\\a",
+            "..", "a\0b", "\\", "\\srv", "..\\a", "a\\..", "a\\..\\b", "C:", "c:\\a",
         ] {
             for path in [
                 vec![bad],
@@ -295,23 +287,28 @@ mod tests {
             let refused = Manifest::from_listing(HASH, "pack".into(), [(vec![bad.into()], 1)]);
             assert_eq!(refused, Err(Error::UnsafePath), "{bad}");
         }
-        assert_eq!(
-            Manifest::from_listing(HASH, "pack".into(), [(vec![], 1)]),
-            Err(Error::UnsafePath)
-        );
+        for nothing in ["", ".", "/.//"] {
+            assert_eq!(listing(&[(nothing, 1)]), Err(Error::UnsafePath));
+        }
         for fine in ["...", "..a", ".a", "a: b", "a\\b", "CC:", " "] {
             assert!(listing(&[(fine, 1)]).is_ok(), "{fine}");
         }
     }
 
     #[test]
-    fn names_that_fold_together_are_refused_and_equal_names_elsewhere_are_not() {
+    fn blank_path_parts_are_left_out() {
+        let manifest = listing(&[("/pack//./a.bin", 1), ("./pack/b.bin/", 1)]).unwrap();
+        assert_eq!(manifest.files[0].path, ["pack", "a.bin"]);
+        assert_eq!(manifest.files[1].path, ["pack", "b.bin"]);
+    }
+
+    #[test]
+    fn paths_that_fold_together_are_refused_and_folders_are_shared() {
         for (first, second) in [
             ("p/a.bin", "p/a.bin"),
             ("p/a.bin", "p/A.BIN"),
             ("p/ΣΑΣ", "p/σας"),
-            // Two spellings of one folder.
-            ("p/Sub/a.bin", "p/sub/b.bin"),
+            ("p/Sub/a.bin", "p/sub/A.bin"),
             // A file where a folder is, both ways round.
             ("p/a", "p/a/b"),
             ("p/a/b", "p/A"),
@@ -320,6 +317,10 @@ mod tests {
             assert_eq!(refused, Err(Error::NameCollision), "{first} {second}");
         }
         assert!(listing(&[("p/x/a.bin", 1), ("p/y/a.bin", 1), ("p/a.bin", 1)]).is_ok());
+        // One folder in two spellings, which stay as they are.
+        let shared = listing(&[("p/Sub/a.bin", 1), ("P/sub/b.bin", 1)]).unwrap();
+        assert_eq!(shared.files[0].path, ["p", "Sub", "a.bin"]);
+        assert_eq!(shared.files[1].path, ["P", "sub", "b.bin"]);
     }
 
     #[test]
@@ -405,10 +406,12 @@ mod tests {
             Err(blob::Error::WrongKind { .. })
         ));
 
-        let cases: [fn(&mut Manifest); 5] = [
+        let cases: [fn(&mut Manifest); 7] = [
             |m| m.files.clear(),
             |m| m.files[1].index = 0,
             |m| m.files[1].offset = 0,
+            |m| m.files[1].path.clear(),
+            |m| m.files[1].path[1] = ".".into(),
             |m| m.files[1].path[1] = "..".into(),
             |m| m.files[1].path[1] = "A".into(),
         ];

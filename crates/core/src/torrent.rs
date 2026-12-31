@@ -64,7 +64,7 @@ pub enum Error {
          forbidden character"
     )]
     UnsafePath,
-    #[error("two names in this torrent are the same apart from upper and lower case")]
+    #[error("two files in this torrent have the same path apart from upper and lower case")]
     NameCollision,
     #[error("this is not a magnet link")]
     NotMagnet,

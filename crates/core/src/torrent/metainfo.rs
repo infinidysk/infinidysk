@@ -7,7 +7,7 @@ use sha1::{Digest as _, Sha1};
 
 use super::bencode::Raw;
 use super::magnet::{plain_name, public_trackers};
-use super::manifest::Layout;
+use super::manifest::{Layout, is_blank};
 use super::{Error, InfoHash, MAX_PATH_BYTES, MAX_PATH_DEPTH, MAX_TORRENT_BYTES};
 use super::{Magnet, Manifest, ManifestFile};
 
@@ -199,7 +199,8 @@ impl<'a> Info<'a> {
 
         let mut layout = Layout::default();
         match (self.length, self.files) {
-            (Some(length), None) => {
+            _ if has(self.attr, b'l') => return Err(Error::Symlink),
+            (length @ Some(_), None) => {
                 add(&mut layout, || Ok(vec![name.clone()]), length, self.attr)?;
             }
             (None, Some(files)) => {
@@ -209,7 +210,6 @@ impl<'a> Info<'a> {
                 for file in files {
                     let [length, path, path_utf8, attr] =
                         file.fields(["length", "path", "path.utf-8", "attr"])?;
-                    let length = length.ok_or(Error::Malformed("a file has no size"))?;
                     let path = || {
                         let below = path_utf8
                             .and_then(|path| names(path, utf8))
@@ -279,18 +279,27 @@ impl<'a> Info<'a> {
 fn add(
     layout: &mut Layout,
     path: impl FnOnce() -> Result<Vec<String>, Error>,
-    length: Raw,
+    length: Option<Raw>,
     attr: Option<Raw>,
 ) -> Result<(), Error> {
-    let length = size(length).ok_or(Error::Malformed("a file has no size"))?;
-    let attr = attr.and_then(Raw::bytes).unwrap_or_default();
-    if attr.contains(&b'l') {
-        Err(Error::Symlink)
-    } else if attr.contains(&b'p') {
+    // A link needs no size.
+    if has(attr, b'l') {
+        return Err(Error::Symlink);
+    }
+    let length = length
+        .and_then(size)
+        .ok_or(Error::Malformed("a file has no size"))?;
+    if has(attr, b'p') {
         layout.skip(length)
     } else {
         layout.push(path()?, length)
     }
+}
+
+/// Whether BEP 47's `attr` holds `flag`.
+fn has(attr: Option<Raw>, flag: u8) -> bool {
+    attr.and_then(Raw::bytes)
+        .is_some_and(|flags| flags.contains(&flag))
 }
 
 /// Anything but a plain zero counts as private.
@@ -302,9 +311,13 @@ fn size(value: Raw) -> Option<u64> {
     value.int()?.try_into().ok()
 }
 
+/// The parts of a path, or `None` if one is not text or none names anything.
 fn names(path: Raw, decode: fn(Raw) -> Option<String>) -> Option<Vec<String>> {
+    let parts = path.list()?.map(decode);
+    let parts = parts.filter(|part| !part.as_deref().is_some_and(is_blank));
     // One name over the limit is enough for the layout to refuse the path.
-    path.list()?.take(MAX_PATH_DEPTH + 1).map(decode).collect()
+    let parts: Vec<_> = parts.take(MAX_PATH_DEPTH + 1).collect::<Option<_>>()?;
+    (!parts.is_empty()).then_some(parts)
 }
 
 fn utf8(value: Raw) -> Option<String> {
@@ -505,45 +518,49 @@ mod tests {
     }
 
     #[test]
-    fn unsafe_and_colliding_names_are_refused() {
-        let one = |path: &str| refusal(&pack(1, [file(path, 1)]));
-        for path in [
-            "../a",
-            "a/../../b",
-            "/etc/a",
-            "a//b",
-            "./a",
-            "a\0b",
-            "..\\a",
-            "C:\\a",
-        ] {
-            assert_eq!(one(path), Error::UnsafePath, "{path}");
-        }
-        let slash = dict([("length", int(1)), ("path", list([text("a/b")]))]);
-        assert_eq!(refusal(&pack(1, [slash])), Error::UnsafePath);
+    fn unsafe_and_colliding_paths_are_refused() {
+        assert_eq!(refusal(&pack(1, [file("../a", 1)])), Error::UnsafePath);
+        let mut fields = info(1);
+        fields[0].1 = text("..");
+        fields.push(("length", int(1)));
+        assert_eq!(refusal(&torrent(fields)), Error::UnsafePath);
+        let two = [file("a.bin", 1), file("A.bin", 1)];
+        assert_eq!(refusal(&pack(2, two)), Error::NameCollision);
+    }
 
-        for name in ["..", "/etc", "a\0", "a/b"] {
-            let mut fields = info(1);
-            fields[0].1 = text(name);
-            fields.push(("length", int(1)));
-            assert_eq!(refusal(&torrent(fields)), Error::UnsafePath, "{name}");
+    #[test]
+    fn a_path_that_names_nothing_counts_as_absent() {
+        let read = |paths: Vec<(&'static str, Vec<u8>)>| {
+            let file = dict([("length", int(1))].into_iter().chain(paths));
+            Metainfo::parse(&pack(1, [file])).map(|m| m.files[0].path.join("/"))
+        };
+        for nothing in [list([]), path(""), path("./")] {
+            let hidden = vec![("path", path("a")), ("path.utf-8", nothing.clone())];
+            assert_eq!(read(hidden).unwrap(), "pack/a");
+            for paths in [
+                vec![("path", nothing.clone())],
+                vec![("path", nothing.clone()), ("path.utf-8", nothing)],
+            ] {
+                assert_eq!(read(paths), Err(Error::Malformed("a file has no path")));
+            }
         }
-
-        let two = |a, b| Metainfo::parse(&pack(2, [file(a, 1), file(b, 1)]));
-        assert!(two("x/a.bin", "y/a.bin").is_ok());
-        assert_eq!(two("a.bin", "A.bin"), Err(Error::NameCollision));
-        assert_eq!(two("x/a.bin", "X/b.bin"), Err(Error::NameCollision));
+        assert_eq!(read(vec![("path", path("/x//./a"))]).unwrap(), "pack/x/a");
     }
 
     #[test]
     fn links_and_torrents_without_real_files_are_refused() {
-        let link = dict([
+        let link = [
             ("attr", text("lx")),
-            ("length", int(0)),
             ("path", path("a")),
             ("symlink path", path("etc/passwd")),
-        ]);
-        assert_eq!(refusal(&pack(1, [file("b", 1), link])), Error::Symlink);
+        ];
+        let sized = dict([("length", int(0))].into_iter().chain(link.clone()));
+        for link in [dict(link), sized] {
+            assert_eq!(refusal(&pack(1, [file("b", 1), link])), Error::Symlink);
+        }
+        let mut single = info(1);
+        single.push(("attr", text("l")));
+        assert_eq!(refusal(&torrent(single)), Error::Symlink);
         assert_eq!(refusal(&pack(6, [padding(6)])), Error::NoFiles);
         assert_eq!(refusal(&pack(0, [])), Error::NoFiles);
     }
