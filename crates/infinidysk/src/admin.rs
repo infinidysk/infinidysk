@@ -63,6 +63,7 @@ pub struct Admin {
     pub config: Arc<RwLock<ConfigStore>>,
     pub queue: Arc<Queue>,
     pub client: Arc<Client>,
+    pub debrid: Arc<crate::debrid::Debrid>,
     pub vfs: Arc<Vfs>,
     pub(crate) pins: crate::pins::Pins,
     pub health: Arc<Health>,

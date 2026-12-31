@@ -15,6 +15,7 @@ use anyhow::Context as _;
 use axum::extract::Request;
 use infinidysk_core::ItemId;
 use infinidysk_db::Db;
+use infinidysk_debrid::Endpoints;
 use infinidysk_health::{
     Arr, Health, Profile, Settings as HealthSettings, UnownedAction, Unverified,
 };
@@ -38,6 +39,7 @@ use crate::admin::{self, Admin};
 use crate::arr::{Discovery, Probe};
 use crate::auth::{self, Auth};
 use crate::config::{self, ConfigStore, Settings, Tuning};
+use crate::debrid::Debrid;
 use crate::metrics::{Metrics, Sources};
 use crate::notifications::Notifications;
 use crate::quota::Quotas;
@@ -567,6 +569,11 @@ pub async fn serve_with_primary(
     let cache = build_cache(&tuning, &client, !pin_rows.is_empty()).await;
     let notifications = Arc::new(Notifications::new(cancel.clone()));
     notifications.configure(&settings.notification_destinations);
+    // Before the queue, the filesystem and the mount: all of them use its accounts.
+    let debrid = Arc::new(
+        Debrid::new(settings.performance.preset, Endpoints::default())
+            .context("setting up debrid accounts")?,
+    );
     let queue_events = Arc::clone(&notifications);
     let queue = Arc::new(
         Queue::new(db.clone(), Arc::clone(&client))
@@ -906,6 +913,7 @@ pub async fn serve_with_primary(
         config: Arc::clone(&config),
         queue: Arc::clone(&queue),
         client: Arc::clone(&client),
+        debrid,
         vfs,
         health,
         repairs,

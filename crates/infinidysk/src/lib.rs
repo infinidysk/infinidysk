@@ -10,6 +10,7 @@ mod client_delete;
 pub mod config;
 mod confined;
 pub mod database;
+pub mod debrid;
 mod fetch;
 mod files;
 mod handoff;
