@@ -38,8 +38,9 @@ export function DurationSelect<T extends Days>({
 }) {
   const { t } = useTranslation();
   const number = useRef<HTMLInputElement>(null);
-  // The value "Custom" shows. A reset or a refresh that brings another value goes back to the list.
+  // The value "Custom" shows. A reset or a refresh that brings another value goes back to the list, and stays there.
   const [custom, setCustom] = useState<Days>();
+  if (custom !== undefined && !Object.is(custom, value)) setCustom(undefined);
   const picked = useRef(false);
   const listed = value === special?.value || (value !== null && choices.includes(value));
   const open = !listed || Object.is(custom, value);
