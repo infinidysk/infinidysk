@@ -596,6 +596,71 @@ impl Db {
         Ok(changed > 0)
     }
 
+    /// Ends a job as failed because the account lost its remote item for good, and forgets
+    /// that item, so a retry asks for the torrent anew. An unanswered change stays recorded.
+    /// `false`, changing nothing, when the job moved on or has reserved a folder.
+    pub async fn lose_torrent(
+        &self,
+        stamp: &TorrentStamp,
+        reason: &str,
+        now: i64,
+    ) -> Result<bool, Error> {
+        const LOSE: &str = concat!(
+            "UPDATE torrent_jobs SET state = 7, finished_at = $4, updated_at = $4, \
+             last_error = $5, retry_at = NULL, remote_id = NULL WHERE ",
+            stamped!(),
+            " AND state < 5"
+        );
+        let changed = on!(self, pool => sqlx::query(LOSE)
+            .bind(stamp.id.0)
+            .bind(stamp.state as i16)
+            .bind(stamp.generation)
+            .bind(now)
+            .bind(reason)
+            .execute(pool)
+            .await?
+            .rows_affected());
+        if changed > 0 {
+            self.notify(Change::Torrents);
+        }
+        Ok(changed > 0)
+    }
+
+    /// Settles the change job `id` sent at `sent_at` after the job ended: what a late reply
+    /// or a search found, with the remote item an add made. Recording that item lets a later
+    /// job of the same torrent use it. `false` when the job goes on, or that change was
+    /// settled already.
+    pub async fn settle_ended_torrent(
+        &self,
+        id: JobId,
+        sent_at: i64,
+        remote_id: Option<&str>,
+    ) -> Result<bool, Error> {
+        let changed = on!(self, pool => sqlx::query(
+            "UPDATE torrent_jobs SET intent = NULL, intent_at = NULL, intent_known = NULL, \
+             remote_id = COALESCE($3, remote_id) WHERE id = $1 AND intent_at = $2 AND state >= 6",
+        )
+        .bind(id.0)
+        .bind(sent_at)
+        .bind(remote_id)
+        .execute(pool)
+        .await?
+        .rows_affected());
+        Ok(changed > 0)
+    }
+
+    /// Starts the clocks of all remote downloads anew, after all torrent work was held: that
+    /// time does not count as a download that stands still.
+    pub async fn restart_torrent_clocks(&self, now: i64) -> Result<(), Error> {
+        on!(self, pool => {
+            sqlx::query("UPDATE torrent_jobs SET progress_at = $1 WHERE state = 3 AND NOT paused")
+                .bind(now)
+                .execute(pool)
+                .await?;
+        });
+        Ok(())
+    }
+
     /// Starts a failed job again from the furthest point it can resume at: its committed
     /// folder, its reservation or its remote item. Keeps the account, selection and
     /// permission, and starts a new generation unless its folder is committed: its files
