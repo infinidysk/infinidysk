@@ -938,7 +938,7 @@ Imports, repairs, maintenance, conversions, moves, uploads, downloads and tests 
 - On a narrow row the numbers go under the step. Neither is truncated.
 - **Standing still.** After 60 s without progress the time left is no longer true. `idleMs` replaces it with "No progress for 4 min" (`TriangleAlert`, `text-warning-text`) and turns the bar to `warning`. A job that waits for its turn says "Waiting for a free connection" in the muted color instead: nothing is wrong with it. Pass both from the server; the browser cannot tell them apart.
 - Never invent a percentage or a time left, and never let a bar run backwards within a step.
-- The bar of an unknown amount moves, so it says that work goes on. A job that waits or was stopped gets an empty bar instead, and `ProgressBar` stops the motion while the server is away.
+- The bar of an unknown amount moves, so it says that work goes on. A job that waits or was stopped gets an empty bar instead, and `ProgressBar` stops the motion while the server is away. A database switch and an upgrade are the exception, because the server restarts as part of them.
 - A screen reader hears a change of step (`role="status"` on it), never the numbers: the block marks them `aria-live="off"`, also inside a live region. In a list where several jobs run at once (Queue) the steps are not announced either. An import takes up to eight of them in a minute, and a few imports together would talk over everything else. A step that counts in its own text ("40 of 90 files") is a number too and stays silent.
 - Cancel is an `outline` button beside or below the block. The result takes the place of the block and stays: a `Status`, what was done, and when.
 
