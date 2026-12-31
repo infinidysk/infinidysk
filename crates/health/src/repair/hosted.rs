@@ -38,7 +38,10 @@ fn may_arrive(job: &TorrentJob) -> bool {
 
 /// What a person reads about a replacement that failed.
 fn why_failed(job: &TorrentJob, arr: &Arr) -> String {
-    let reason = job.last_error.as_deref().unwrap_or("it was removed");
+    // A job that a person removed can still name what it last waited for.
+    let error = job.last_error.as_deref();
+    let error = error.filter(|_| job.state == TorrentState::Failed);
+    let reason = error.unwrap_or("it was removed");
     format!(
         "the replacement torrent failed: {} Retry it, or remove it from the queue of {} and \
          choose another release",
