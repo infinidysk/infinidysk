@@ -846,6 +846,33 @@ impl Library {
         }
     }
 
+    /// Prove the reserved roots cannot also be reached through another
+    /// mapping. A stalled folder must fail this check just like a read error.
+    pub(crate) async fn reserved_roots(&self, settings: &Settings) -> Result<Vec<PathBuf>, String> {
+        let paths = self.parts.discovery.holy_roots(settings).await?;
+        if !paths.is_empty() {
+            // The settings check catches lexical overlap. Catch a second
+            // spelling of the same directory through a configured alias too.
+            let mut resolved: Vec<PathBuf> = Vec::new();
+            for dir in &settings.imports.library_dirs {
+                let raw = PathBuf::from(&dir.path);
+                let path = self
+                    .gates
+                    .run(Path::new(&dir.path), move |_| fs::canonicalize(raw))
+                    .await
+                    .map_err(|e| format!("cannot resolve library folder {}: {e}", dir.path))?;
+                if resolved
+                    .iter()
+                    .any(|p| p.starts_with(&path) || path.starts_with(p))
+                {
+                    return Err("library folder aliases overlap a second mapping".into());
+                }
+                resolved.push(path);
+            }
+        }
+        Ok(paths)
+    }
+
     /// Our pointers in the library folders, in path order; any unreadable folder or file,
     /// or a folder that stops answering, fails. A pointer left unread would pass for one
     /// that is not there. With `strict`, so does a saved key or former mount folder that
@@ -1427,11 +1454,10 @@ impl Library {
             .filter(|k| k.key != settings.imports.strm_key.0 && k.rewritten_ms.is_none())
             .collect();
         let mut pass = Pass::new(settings, known);
-        pass.reserved = self
-            .parts
-            .discovery
-            .holy_roots(settings)
+        pass.reserved = cancel
+            .run_until_cancelled(self.reserved_roots(settings))
             .await
+            .ok_or(Stop::Cancelled)?
             .map_err(Stop::Wait)?;
         if run.is_some() {
             self.progress(|p| *p = Progress::default());
@@ -2768,19 +2794,6 @@ impl Library {
         let mut known = self.known(settings).await;
         known.mount_dir.clone_from(&target.mount_dir);
         known.public_url.clone_from(&target.public_url);
-        let arrs = crate::app::arr_instances(&settings.arr_instances);
-        let http = self.parts.discovery.http();
-        let mut roots: Vec<(String, Vec<String>)> = Vec::new();
-        let reserved = self.parts.discovery.holy_roots(next).await;
-        for arr in arrs
-            .iter()
-            .filter(|a| arr_library::converts(a) && self.parts.discovery.eligible(a))
-        {
-            match arr_library::root_folders(http, arr).await {
-                Ok(list) => roots.push((arr.name.clone(), list)),
-                Err(error) => roots.push((arr.name.clone(), vec![format!("unreachable: {error}")])),
-            }
-        }
         let mut p = Preview {
             strategy: next.imports.strategy,
             public_url: next.network.public_url.clone(),
@@ -2797,6 +2810,21 @@ impl Library {
             skipped_total: 0,
             warnings: warnings(settings, next),
         };
+        let arrs = crate::app::arr_instances(&settings.arr_instances);
+        let http = self.parts.discovery.http();
+        let mut roots: Vec<(String, Vec<String>)> = Vec::new();
+        let Some(reserved) = cancel.run_until_cancelled(self.reserved_roots(next)).await else {
+            return (p, false);
+        };
+        for arr in arrs
+            .iter()
+            .filter(|a| arr_library::converts(a) && self.parts.discovery.eligible(a))
+        {
+            match arr_library::root_folders(http, arr).await {
+                Ok(list) => roots.push((arr.name.clone(), list)),
+                Err(error) => roots.push((arr.name.clone(), vec![format!("unreachable: {error}")])),
+            }
+        }
         let mut per_arr: BTreeMap<Uuid, u64> = BTreeMap::new();
         let mut stems = Stems::new(folders(next));
         // Files the walks could not read; the rest of their folders is still counted.

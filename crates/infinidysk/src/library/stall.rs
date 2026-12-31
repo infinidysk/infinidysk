@@ -273,6 +273,54 @@ impl Fixture {
         Pass::new(&settings, self.library.known(&settings).await)
     }
 
+    /// Reserve the TV folder through a real discovery pass.
+    async fn holyarrs(&self) -> uuid::Uuid {
+        use crate::config::{ArrInstance, ArrProfile, Secret};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/sonarr", listener.local_addr().unwrap());
+        let root = self.tv.clone();
+        let api = Router::new().fallback(move |uri: axum::http::Uri| {
+            let root = root.clone();
+            async move {
+                axum::Json(match uri.path() {
+                    "/sonarr/api/v3/system/status" => serde_json::json!({
+                        "appName":"Sonarr","version":"4.0","instanceName":"HolyArrs","packageAuthor":"HolyArrs"
+                    }),
+                    "/sonarr/api/v3/rootfolder" => serde_json::json!([{"path":root,"accessible":true}]),
+                    _ => serde_json::json!([]),
+                })
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, api).await });
+        let id = uuid::Uuid::now_v7();
+        let mut settings = self.library.settings().await;
+        settings.arr_instances.push(ArrInstance {
+            id,
+            name: "shows".into(),
+            profile: ArrProfile::HolyArrs,
+            url,
+            api_key: Secret("placeholder-shows".into()),
+            enabled: true,
+        });
+        let arrs = crate::app::arr_instances(&settings.arr_instances);
+        self.library
+            .parts
+            .config
+            .write()
+            .await
+            .save(settings)
+            .await
+            .unwrap();
+        let discovery = &self.library.parts.discovery;
+        let mut ready = discovery.subscribe_passes();
+        let (_tx, rx) = tokio::sync::watch::channel(arrs);
+        tokio::select! {
+            () = discovery.run(rx) => panic!("discovery stopped"),
+            result = tokio::time::timeout(LIMIT, ready.changed()) => result.unwrap().unwrap(),
+        }
+        id
+    }
+
     /// What an Arr does to grab a release: `mode=addfile`.
     async fn add(&self) -> StatusCode {
         let multipart = format!(
@@ -427,6 +475,27 @@ async fn a_run_started_while_a_pass_finishes_stays_saved() {
         .convert(&tokio_util::sync::CancellationToken::new())
         .await;
     assert!(f.library.stored::<Run>(super::RUN_KEY).await.is_none());
+}
+
+#[tokio::test]
+async fn holyarrs_alias_check_waits_for_a_stalled_folder_before_conversion() {
+    let f = Fixture::with_stall(STALL).await;
+    f.holyarrs().await;
+    let hung = Hung::new(&f.movies);
+    f.library.start(Run::default()).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let next = tokio::time::timeout(LIMIT, f.library.convert(&cancel))
+        .await
+        .unwrap();
+    assert_eq!(next, Next::Later);
+    let reason = f.job().1.expect("the alias check must wait");
+    assert!(
+        reason.contains("cannot resolve library folder") && reason.contains("movies"),
+        "{reason}"
+    );
+    drop(hung);
+    f.library.gates.settled(&f.movies).await;
+    assert_eq!(f.library.convert(&cancel).await, Next::Again);
 }
 
 /// One library folder hangs during a conversion run: the other is converted, the run

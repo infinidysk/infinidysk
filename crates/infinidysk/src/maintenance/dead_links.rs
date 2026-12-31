@@ -120,11 +120,10 @@ impl Maintenance {
             .pointers(&settings, review)
             .await
             .map_err(Stop::Reason)?;
-        let protected = self
-            .parts
-            .discovery
-            .holy_roots(&settings)
+        let protected = cancel
+            .run_until_cancelled(self.parts.library.reserved_roots(&settings))
             .await
+            .ok_or(Stop::Cancelled)?
             .map_err(Stop::Reason)?;
         report.checked = links.len() as u64;
         if cancel.is_cancelled() {

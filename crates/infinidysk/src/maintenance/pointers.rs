@@ -41,11 +41,10 @@ impl Maintenance {
             skip.push((PathBuf::from(&settings.imports.strm_dir), "the STRM folder"));
             PathBuf::new()
         };
-        let required = self
-            .parts
-            .discovery
-            .holy_roots(settings)
+        let required = cancel
+            .run_until_cancelled(self.parts.library.reserved_roots(settings))
             .await
+            .ok_or(Stop::Cancelled)?
             .map_err(Stop::Reason)?;
         let resolver = library::PointerResolver::load(&self.parts.db, settings)
             .await

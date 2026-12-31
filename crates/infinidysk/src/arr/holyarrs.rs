@@ -67,23 +67,6 @@ impl Discovery {
                 }
             }
         }
-        if !paths.is_empty() {
-            // The settings check catches lexical overlap. Catch a second
-            // spelling of the same directory through a configured alias too.
-            let mut resolved: Vec<PathBuf> = Vec::new();
-            for dir in &settings.imports.library_dirs {
-                let path = tokio::fs::canonicalize(&dir.path)
-                    .await
-                    .map_err(|e| format!("cannot resolve library folder {}: {e}", dir.path))?;
-                if resolved
-                    .iter()
-                    .any(|p| p.starts_with(&path) || path.starts_with(p))
-                {
-                    return Err("library folder aliases overlap a second mapping".into());
-                }
-                resolved.push(path);
-            }
-        }
         Ok(paths)
     }
 
