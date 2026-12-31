@@ -247,9 +247,10 @@ impl Discovery {
         let mut steps = FuturesUnordered::new();
         loop {
             let now = Instant::now();
-            let waits = self.awaits_look().await;
+            let waits = self.awaits_look();
             let mut due = BTreeMap::new();
-            let mut next = None;
+            // It can be a save of the settings that it waits for.
+            let mut next = waits.then(|| now + Duration::from_secs(1));
             if !waits {
                 due = self.lookups();
                 match db.arr_event_instances().await {
@@ -293,17 +294,15 @@ impl Discovery {
     }
 
     /// Whether no event may be applied yet: what one means depends on the torrent clients of
-    /// its Arr, and nobody has looked for those since this app started.
-    async fn awaits_look(&self) -> bool {
+    /// its Arr, and nobody has looked for those since this app started. Also while the settings
+    /// are saved: [`Discovery::apply_events`] must not wait for them, as nobody polls a lane then
+    /// that is next to read them.
+    fn awaits_look(&self) -> bool {
         !self.has_looked()
             && !self
                 .config
-                .read()
-                .await
-                .settings()
-                .torrents
-                .clients
-                .is_empty()
+                .try_read()
+                .is_ok_and(|store| store.settings().torrents.clients.is_empty())
     }
 
     /// Applies up to [`TURN`] deliveries of `instance`: finding out which instances have some
@@ -316,7 +315,7 @@ impl Discovery {
     ) -> (bool, Step) {
         let (mut applied, mut last) = (false, Step::Idle);
         for _ in 0..TURN {
-            if self.awaits_look().await {
+            if self.awaits_look() {
                 break;
             }
             // As the settings are now.

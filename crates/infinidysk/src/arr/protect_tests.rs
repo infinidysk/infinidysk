@@ -1811,7 +1811,8 @@ async fn events_wait_from_the_first_login_on() {
 }
 
 /// Without a torrent client the meaning of an event depends on no look at the Arrs, so events
-/// do not wait for one that hangs. Many are applied in one turn, as the settings are then.
+/// do not wait for one that hangs. Many are applied in one turn, as the settings are then, also
+/// while those are saved.
 #[tokio::test(flavor = "multi_thread")]
 async fn events_of_a_usenet_install_do_not_wait_for_the_first_look() {
     for rig in Rig::all(Profile::Sonarr).await {
@@ -1827,7 +1828,16 @@ async fn events_of_a_usenet_install_do_not_wait_for_the_first_look() {
             }
         }
         let (_instances, arrs) = watch::channel(vec![arr.arr.clone()]);
+        let save = async || {
+            for _ in 0..50 {
+                let saving = rig.discovery.config.write().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                drop(saving);
+                rig.discovery.wake.notify_one();
+            }
+        };
         let done = async {
+            tokio::join!(save(), save());
             while !rig.db.arr_event_instances().await.unwrap().is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
