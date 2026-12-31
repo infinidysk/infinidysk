@@ -37,6 +37,7 @@ mod webdav;
 
 pub use self::arr::{ArrInstance, ArrOptions, ArrProfile};
 pub use self::auth::{Auth, AuthMode, Oidc};
+pub(crate) use self::debrid::MAX_CLIENTS as MAX_TORRENT_CLIENTS;
 pub use self::debrid::{Debrid, DebridAccount, DebridService, TorrentClient, Torrents};
 pub(crate) use self::experiments::promoted_experiment;
 pub use self::experiments::{EXPERIMENTS, Experiment};

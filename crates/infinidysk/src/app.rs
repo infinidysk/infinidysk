@@ -693,7 +693,8 @@ pub async fn serve_with_primary(
     let (path_source, paths) = crate::upgrade::imported_paths(&db).await?;
     let (imported_paths, imported_paths_saver) = paths.unzip();
     if let Some(uses) = imported_paths {
-        vfs.set_legacy_paths(Some(uses));
+        let aliases = crate::upgrade::imported_aliases(&db).await?;
+        vfs.set_aliased_legacy_paths(Some(uses), aliases);
     }
     let fuse = fuse_enabled(settings.mount.fuse);
     // Just before the first delivery path that serves reads: FUSE here, else `WebDAV`

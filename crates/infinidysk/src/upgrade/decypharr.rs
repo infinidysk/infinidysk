@@ -19,7 +19,8 @@ fn settings(install: &Install, notes: &mut Vec<String>) -> Settings {
     let config = install.config();
     let mut settings = Settings::default();
     settings.health.unowned_action = UnownedAction::ActionNeeded;
-    if !install.survey.needs_source_mount() && !config.mount_dir().is_empty() {
+    // Decypharr can keep files without having a mount that we would take away.
+    if !install.survey.needs_source() && !config.mount_dir().is_empty() {
         config
             .mount_dir()
             .trim_end_matches('/')
@@ -77,6 +78,7 @@ fn debrid_settings(install: &Install, settings: &mut Settings, notes: &mut Vec<S
             enabled: true,
         })
         .collect();
+    let mut without_login = 0;
     for client in install.torrent_clients() {
         let name = label(&client.name);
         let clients = &mut settings.torrents.clients;
@@ -84,6 +86,10 @@ fn debrid_settings(install: &Install, settings: &mut Settings, notes: &mut Vec<S
             .iter()
             .any(|c| c.username.to_lowercase() == name.to_lowercase())
         {
+            continue;
+        }
+        if clients.len() == config::MAX_TORRENT_CLIENTS {
+            without_login += 1;
             continue;
         }
         clients.push(config::TorrentClient {
@@ -98,8 +104,13 @@ fn debrid_settings(install: &Install, settings: &mut Settings, notes: &mut Vec<S
     if !settings.torrents.clients.is_empty() {
         let names = settings.torrents.clients.iter().map(|c| c.name.as_str());
         notes.push(format!(
-            "New torrent client logins: {}. Enter each in its Arr as a qBittorrent client. A login refuses every torrent until you choose its account and whether it may download",
+            "New torrent client logins: {}. Enter each in its Arr as a qBittorrent client, instead of Decypharr. A login refuses every torrent until you choose its account and whether it may download",
             names.collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if without_login > 0 {
+        notes.push(format!(
+            "{without_login} more categories got no torrent client login, because the settings take no more. Add one for each that an Arr still uses"
         ));
     }
 
@@ -108,7 +119,7 @@ fn debrid_settings(install: &Install, settings: &mut Settings, notes: &mut Vec<S
     let left = install.config().debrids.len().saturating_sub(known);
     if left > 0 {
         notes.push(format!(
-            "{left} debrid accounts were not carried over: their service is not supported, they have no usable token in config.json, or they repeat another account"
+            "{left} debrid accounts were not carried over: their service is not supported, they have no usable token in config.json, or they repeat the token or name of another account"
         ));
     }
     let proxied = |d: &infinidysk_import::decypharr::Debrid| !d.proxy.trim().is_empty();
@@ -268,7 +279,7 @@ pub(super) async fn import(
         let _ = writeln!(report, "  - {note}");
     }
     let _ = writeln!(report, "{imported}");
-    report.push_str("Create a new admin account and check the new WebDAV credentials. Set the new SAB key in each Arr and configure the library folders before resuming automation. The pending queue is not migrated.\n");
+    report.push_str("Create a new admin account and check the new WebDAV credentials. Set the new SAB key and, for torrents, the new torrent client login in each Arr, and configure the library folders before resuming automation. The pending queue is not migrated.\n");
     let running = serde_json::to_string(crate::update::running())?;
     let mut set = vec![
         (DECYPHARR_STATE_KEY, "\"done\"".to_owned()),
@@ -304,6 +315,7 @@ pub(super) async fn import(
             DECYPHARR_PATHS_KEY,
             serde_json::to_string(&AltmountPaths {
                 mount_dir: old.to_owned(),
+                groups: install.config().mount_groups(),
                 ..AltmountPaths::default()
             })?,
         ));
@@ -332,6 +344,23 @@ mod tests {
     use infinidysk_testkit::{LoopbackServer, post};
     use std::collections::HashMap;
 
+    fn fixtures() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../import/tests/fixtures/decypharr")
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
     #[tokio::test]
     async fn decypharr_mount_over_the_new_config_falls_back_with_a_note() {
         let fixture =
@@ -341,8 +370,8 @@ mod tests {
             .unwrap();
         let mut notes = Vec::new();
         let mut saved = settings(&install, &mut notes);
-        // The fixture is mixed; a Usenet-only source carries its mount over.
-        saved.mount.dir = install.survey.mount_dir.clone();
+        // Nothing stays with Decypharr, so its mount is carried over.
+        assert_eq!(saved.mount.dir, install.survey.mount_dir);
         let cache = "/mnt/decypharr/new-config/cache";
         super::super::keep_valid(&mut saved, &mut notes, cache);
         saved.validate_in(cache).unwrap();
@@ -474,13 +503,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_debrid_library_starts_once_and_leaves_what_it_cannot_take_on_the_old_mount() {
-        let fixtures =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../import/tests/fixtures/decypharr");
-        for (version, files) in [("debrid-v25", 10), ("debrid-v272", 11)] {
+        for (version, files) in [("debrid-v25", 10), ("debrid-v272", 12)] {
             let db = Db::connect("sqlite::memory:").await.unwrap();
             let config = std::env::temp_dir().join(Uuid::new_v4().to_string());
             std::fs::create_dir_all(&config).unwrap();
-            let source = fixtures.join(version).display().to_string();
+            let source = fixtures().join(version).display().to_string();
             let vars = [(IMPORT_FROM_VAR.to_owned(), format!("decypharr:{source}"))];
             let accounts = r#"[{"name": "a", "service": "torbox", "token": "placeholder"}]"#;
             let hidden = [
@@ -506,7 +533,7 @@ mod tests {
             assert_eq!(cfg[DECYPHARR_STATE_KEY], "\"done\"");
             assert_eq!(
                 cfg.contains_key(super::super::DECYPHARR_STRM_KEY),
-                files == 11
+                files == 12
             );
             let paths: AltmountPaths = serde_json::from_str(&cfg[DECYPHARR_PATHS_KEY]).unwrap();
             assert_eq!(paths.mount_dir, "/mnt/decypharr");
@@ -533,10 +560,15 @@ mod tests {
             assert_eq!(clients[1].account, Some(settings.debrid.accounts[0].id));
 
             let report: String = serde_json::from_str(&cfg[REPORT_KEY]).unwrap();
-            assert!(
-                report.contains("debrid service is not supported"),
-                "{report}"
-            );
+            for text in [
+                "debrid service is not supported",
+                "debrid jobs that are marked bad are imported too",
+                "New torrent client logins: tv-1, movies-1.",
+                "the new torrent client login in each Arr",
+            ] {
+                assert!(report.contains(text), "{text}: {report}");
+            }
+            assert_eq!(report.matches("1 marked bad").count(), 1, "{report}");
             for secret in [
                 "realdebrid-key",
                 "torbox-key",
@@ -561,6 +593,58 @@ mod tests {
                 .unwrap();
             assert_eq!(db.legacy_path_entries().await.unwrap(), entries);
             std::fs::remove_dir_all(config).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_install_without_a_mount_imports_and_older_settings_still_name_one() {
+        let fixture = fixtures().join("debrid-v25");
+        let config = std::fs::read(fixture.join("config.json")).unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&config).unwrap();
+        let default = Settings::default().mount.dir;
+        // Some files stay with Decypharr in each case.
+        for (mount, folder, known, stays) in [
+            (serde_json::json!({}), "", "", false),
+            (
+                serde_json::json!({"type": "none", "mount_path": "/mnt/old"}),
+                "",
+                "/mnt/old",
+                false,
+            ),
+            (serde_json::json!({}), "/mnt/old/__all__/", "/mnt/old", true),
+        ] {
+            let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+            let source = dir.join("source");
+            copy_dir(&fixture, &source);
+            std::fs::create_dir(dir.join("config")).unwrap();
+            let mut config = config.clone();
+            config["mount"] = mount;
+            config["debrids"][0]["folder"] = folder.into();
+            std::fs::write(source.join("config.json"), config.to_string()).unwrap();
+
+            let db = Db::connect("sqlite::memory:").await.unwrap();
+            let from = format!("decypharr:{}", source.display());
+            let vars = [(IMPORT_FROM_VAR.to_owned(), from)];
+            import_with_progress(&db, &dir.join("config"), &vars, "/config/cache", |_| {})
+                .await
+                .unwrap();
+            let cfg: HashMap<_, _> = db.config().await.unwrap().into_iter().collect();
+            assert_eq!(
+                cfg.contains_key(config::DECYPHARR_MIXED_MOUNT),
+                stays,
+                "{known}"
+            );
+            let paths: AltmountPaths = serde_json::from_str(&cfg[DECYPHARR_PATHS_KEY]).unwrap();
+            assert_eq!(paths.mount_dir, known);
+            assert_eq!(
+                paths.groups,
+                ["__bad__", "alldebrid", "realdebrid", "tb-main", "torrents"]
+            );
+            let store = ConfigStore::load_in(db, std::iter::empty(), "/config/cache".into())
+                .await
+                .unwrap();
+            assert_eq!(store.settings().mount.dir, default);
+            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 
@@ -623,9 +707,18 @@ mod tests {
         std::fs::create_dir_all(&config).unwrap();
         // The default saved mount would hide config. The runtime override is temporary.
         let cache = "/mnt/infinidysk/config/cache".to_owned();
-        let fixture =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../import/tests/fixtures/decypharr");
-        let source = |version: &str| format!("decypharr:{}", fixture.join(version).display());
+        // An account that only Decypharr supports makes the library a mixed one.
+        for version in ["v25", "v272"] {
+            let copy = config.join(version);
+            copy_dir(&fixtures().join(version), &copy);
+            let file = copy.join("config.json");
+            let mut settings: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            let other = serde_json::json!({"name": "alldebrid", "api_key": "placeholder-other"});
+            settings["debrids"].as_array_mut().unwrap().push(other);
+            std::fs::write(file, settings.to_string()).unwrap();
+        }
+        let source = |version: &str| format!("decypharr:{}", config.join(version).display());
         let server = LoopbackServer::start(post("plain", "1.bin", &vec![5; 20440], 4096))
             .await
             .unwrap();

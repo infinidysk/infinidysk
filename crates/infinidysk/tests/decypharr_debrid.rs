@@ -203,6 +203,7 @@ async fn an_imported_library_plays_from_every_old_link_and_nothing_is_added() {
             old_mount.to_str().unwrap(),
         );
         config["strm"]["path"] = home.join("export").display().to_string().into();
+        config["virtual_folders"] = json!([{"name": "kids"}]);
         services.store.write(&home.join("source"), &config);
         let source = decypharr_store::snapshot(&home.join("source"));
 
@@ -229,9 +230,12 @@ async fn an_imported_library_plays_from_every_old_link_and_nothing_is_added() {
         // Everything came along, so the old mount path is ours now.
         assert_eq!(settings["mount"]["dir"], old_mount.to_str().unwrap());
         let clients = settings["torrents"]["clients"].as_array().unwrap();
-        assert_eq!(clients.len(), 1);
-        assert_eq!(clients[0]["username"], "tv");
-        assert_eq!(clients[0]["downloads"], Value::Null);
+        // Sonarr, and the category of a Radarr that the old settings do not name.
+        for (client, name) in clients.iter().zip(["tv", "movies"]) {
+            assert_eq!(client["username"], name);
+            assert_eq!(client["downloads"], Value::Null);
+        }
+        assert_eq!(clients.len(), 2);
 
         // The rewrite of the copy runs at startup, and pauses for a minute once a file plays.
         if !signed.is_empty() {
@@ -242,7 +246,17 @@ async fn an_imported_library_plays_from_every_old_link_and_nothing_is_added() {
                 })
                 .await;
         }
-        for (path, pack, index) in &services.played {
+        // Every folder of the old mount showed them, and no symlink is rewritten yet.
+        let groups = [
+            "__all__",
+            "torrents",
+            "__bad__",
+            "kids",
+            "torbox",
+            "realdebrid",
+        ];
+        for (n, (path, pack, index)) in services.played.iter().enumerate() {
+            let path = path.replacen("__all__", groups[n % groups.len()], 1);
             server.plays(&format!("/{path}"), true, pack, *index).await;
         }
         for (file, url, pack, index) in &signed {

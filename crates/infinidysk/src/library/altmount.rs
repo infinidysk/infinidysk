@@ -3042,6 +3042,7 @@ mod tests {
             mount_dir: h.old_mount_dir.display().to_string(),
             uses: 0,
             last_used_ms: None,
+            ..AltmountPaths::default()
         })
         .unwrap();
         let strm_json = serde_json::to_string(&AltmountStrm {
@@ -3341,6 +3342,7 @@ mod tests {
             mount_dir: h.old_mount_dir.display().to_string(),
             uses: 1,
             last_used_ms: Some(eight_days_ago),
+            ..AltmountPaths::default()
         })
         .unwrap();
         let strm_cfg = serde_json::to_string(&AltmountStrm {
@@ -3631,6 +3633,7 @@ mod tests {
             mount_dir: h.old_mount_dir.display().to_string(),
             uses: 0,
             last_used_ms: None,
+            ..AltmountPaths::default()
         })
         .unwrap();
         h.db.write_config(&[(ALTMOUNT_PATHS_KEY, &paths_json)], &[])
@@ -3673,6 +3676,7 @@ mod tests {
             mount_dir: h.old_mount_dir.display().to_string(),
             uses: 0,
             last_used_ms: None,
+            ..AltmountPaths::default()
         })
         .unwrap();
         let old_clean = 1_000_000_i64;
@@ -3736,6 +3740,7 @@ mod tests {
             mount_dir: h.old_mount_dir.display().to_string(),
             uses: 0,
             last_used_ms: None,
+            ..AltmountPaths::default()
         })
         .unwrap();
         let now = now_ms();

@@ -1179,6 +1179,7 @@ mod tests {
             mount_dir: old_mount.display().to_string(),
             uses: 0,
             last_used_ms: None,
+            ..AltmountPaths::default()
         })
         .unwrap();
         let strm_json = serde_json::to_string(&AltmountStrm {
