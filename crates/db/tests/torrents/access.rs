@@ -4,7 +4,7 @@ use super::{completed, fixtures, torrent};
 use infinidysk_core::ByteRange;
 use infinidysk_db::torrents::{
     AccessCheck, CheckResult, FailedRead, FaultKind, HOSTED_MISS_GAP_MS, HOSTED_RETRY_MS,
-    ListedMember, Presence, VerifiedRead,
+    HOSTED_UNAVAILABLE_MS, ListedMember, Presence, VerifiedRead,
 };
 use uuid::Uuid;
 
@@ -309,6 +309,59 @@ async fn a_fault_ends_when_verified_reads_of_one_version_cover_it() {
             .expect("check")
             .expect("applied");
         assert_eq!(access.next_check_at, Some(3000 + HOSTED_RETRY_MS));
+        f.close().await;
+    }
+}
+
+/// A service that cannot serve a file says the same during an outage, so only a whole day
+/// of that answer counts, and any other answer starts the day over.
+#[tokio::test]
+async fn a_file_nobody_can_serve_for_a_day_is_missing() {
+    for f in fixtures().await {
+        let db = &f.db;
+        let new = torrent(Some(Uuid::now_v7()), Uuid::now_v7(), 1, 100);
+        let (job, out) = completed(db, &new, "Pack", &["a.mkv"]).await;
+        let id = out.hosted()[0];
+        let check = async |at, result| {
+            let check = AccessCheck {
+                generation: job.generation,
+                started_at: at,
+                ended_at: at,
+                result,
+            };
+            let access = db.record_torrent_check(id, &check).await.expect("check");
+            access.expect("applied")
+        };
+        let no = CheckResult::Unavailable {
+            reason: "link refused",
+        };
+        let first = check(1000, no).await;
+        assert_eq!(
+            (first.presence, first.unavailable_at),
+            (Presence::Present, Some(1000))
+        );
+        assert_eq!(first.next_check_at, Some(1000 + HOSTED_RETRY_MS));
+        assert_eq!(first.check_reason.as_deref(), Some("link refused"));
+        let almost = 1000 + HOSTED_UNAVAILABLE_MS - 1;
+        assert_eq!(check(almost, no).await.presence, Presence::Present);
+        let unclear = CheckResult::Unclear {
+            reason: "timeout",
+            retry_at: None,
+        };
+        assert_eq!(check(almost + 1, unclear).await.unavailable_at, None);
+        let again = almost + 2;
+        assert_eq!(
+            check(again, no).await.presence,
+            Presence::Present,
+            "from the start"
+        );
+        let missing = check(again + HOSTED_UNAVAILABLE_MS, no).await;
+        assert_eq!(
+            (missing.presence, missing.next_check_at),
+            (Presence::Missing, None)
+        );
+        let back = check(again + 2 * HOSTED_UNAVAILABLE_MS, CheckResult::Present).await;
+        assert_eq!(back.presence, Presence::Returned);
         f.close().await;
     }
 }
