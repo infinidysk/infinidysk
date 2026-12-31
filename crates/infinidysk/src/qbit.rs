@@ -26,10 +26,8 @@ use axum::http::request::Parts;
 use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
-use infinidysk_core::blob;
-use infinidysk_core::torrent::{self, Magnet, Metainfo, Source};
-use infinidysk_core::{InfoHash, JobId};
-use infinidysk_db::torrents::{NewTorrentJob, TorrentJob, TorrentOrigin, TorrentState};
+use infinidysk_core::{InfoHash, JobId, torrent};
+use infinidysk_db::torrents::{TorrentJob, TorrentOrigin, TorrentState};
 use infinidysk_db::{Db, now_ms};
 use infinidysk_nntp::spawn_named;
 use infinidysk_queue::torrents::{Input, NewTorrent, SubmitError, Submitted, Torrents};
@@ -102,9 +100,9 @@ struct Calls {
 
 /// Why a torrent was not taken.
 enum Refusal {
-    /// The job worker refused it and kept the reason.
+    /// The job worker told why, see [`refusal`].
     Kept,
-    /// We cannot do what it asks for. `None` when it is not even a torrent.
+    /// The call itself makes no sense.
     Asked(String),
     Db(infinidysk_db::Error),
 }
@@ -160,9 +158,12 @@ async fn serve(State(qbit): State<Arc<Qbit>>, request: Request) -> Response {
         | "torrents/info"
         | "torrents/properties"
         | "torrents/categories" => get,
-        "torrents/createCategory" | "torrents/add" | "torrents/setCategory" | "torrents/delete" => {
-            post
-        }
+        "torrents/createCategory"
+        | "torrents/add"
+        | "torrents/setCategory"
+        | "torrents/delete"
+        | "torrents/setForceStart"
+        | "torrents/topPrio" => post,
         _ => false,
     };
     if !known {
@@ -183,6 +184,12 @@ async fn serve(State(qbit): State<Arc<Qbit>>, request: Request) -> Response {
         "torrents/properties" => qbit.properties(&client, &parts).await,
         "torrents/categories" => qbit.list_categories(&client).await,
         "torrents/add" => return qbit.add(client, parts, body).await,
+        // An app sends one of these after an add, by its setting for the priority. Nothing
+        // waits in a queue here, and a client without one answers so.
+        "torrents/setForceStart" => Ok(StatusCode::OK.into_response()),
+        "torrents/topPrio" => {
+            Ok((StatusCode::CONFLICT, "Torrents are not queued here.").into_response())
+        }
         change => match Form::read(parts, body, MAX_FORM).await {
             Ok(form) => qbit.change(change, &client, &form).await,
             Err(error) => Ok(error.into_response()),
@@ -204,14 +211,6 @@ impl IntoResponse for BadForm {
         };
         (status, self.to_string()).into_response()
     }
-}
-
-/// The value of `name` in the query string; the apps send each name once.
-fn query(parts: &Parts, name: &str) -> Option<String> {
-    query_pairs(parts)
-        .into_iter()
-        .find(|(key, _)| key == name)
-        .map(|(_, value)| value)
 }
 
 fn query_pairs(parts: &Parts) -> Vec<(String, String)> {
@@ -356,13 +355,7 @@ impl Qbit {
 
     /// The client of the session a request belongs to, as the settings are now.
     async fn session(&self, parts: &Parts) -> Option<TorrentClient> {
-        let sid = parts
-            .headers
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|cookies| cookies.split(';'))
-            .find_map(|cookie| cookie.trim().strip_prefix("SID="))?;
+        let sid = auth::cookie(&parts.headers, "SID")?;
         let store = self.config.read().await;
         self.sessions()
             .client(sid, &store.settings().torrents.clients, Instant::now())
@@ -401,7 +394,7 @@ impl Qbit {
         if asked.iter().any(|(name, _)| name != "category") {
             return Ok((StatusCode::BAD_REQUEST, "Only category can be asked for.").into_response());
         }
-        let category = query(parts, "category");
+        let category = asked.into_iter().next().map(|(_, category)| category);
         let root = self.config.read().await.settings().completed_dir();
         let rows: Vec<Value> = self
             .db()
@@ -453,7 +446,10 @@ impl Qbit {
         client: &TorrentClient,
         parts: &Parts,
     ) -> Result<Response, infinidysk_db::Error> {
-        let hash = query(parts, "hash").and_then(|hash| hash.parse().ok());
+        let hash = query_pairs(parts)
+            .into_iter()
+            .find(|(name, _)| name == "hash")
+            .and_then(|(_, hash)| hash.parse().ok());
         let job = match hash {
             Some(hash) => self.db().offered_torrent(Some(client.id), hash).await?,
             None => None,
@@ -478,14 +474,8 @@ impl Qbit {
         &self,
         client: &TorrentClient,
     ) -> Result<Response, infinidysk_db::Error> {
-        let mut categories: BTreeSet<String> = self
-            .made_categories()
-            .await?
-            .remove(&client.id)
-            .unwrap_or_default();
         let jobs = self.db().client_torrents(client.id).await?;
-        categories.extend(jobs.into_iter().map(|job| job.category));
-        categories.remove("");
+        let categories = self.categories_of(client.id, &jobs).await?;
         let root = self.config.read().await.settings().completed_dir();
         let list: serde_json::Map<String, Value> = categories
             .into_iter()
@@ -495,6 +485,19 @@ impl Qbit {
             })
             .collect();
         Ok(Json(list).into_response())
+    }
+
+    /// The categories `client` can use: those it made, and those of `jobs`, all it has.
+    async fn categories_of(
+        &self,
+        client: Uuid,
+        jobs: &[TorrentJob],
+    ) -> Result<BTreeSet<String>, infinidysk_db::Error> {
+        let made = self.made_categories().await?.remove(&client);
+        let mut categories = made.unwrap_or_default();
+        categories.extend(jobs.iter().map(|job| job.category.clone()));
+        categories.remove("");
+        Ok(categories)
     }
 
     async fn made_categories(
@@ -535,8 +538,8 @@ impl Qbit {
         let Some(hashes) = form.text("hashes").as_deref().and_then(hashes) else {
             return refuse(StatusCode::BAD_REQUEST, "Name the torrents by their hash.");
         };
-        let jobs = self.db().client_torrents(client.id).await?;
-        let jobs: Vec<&TorrentJob> = jobs
+        let all = self.db().client_torrents(client.id).await?;
+        let jobs: Vec<&TorrentJob> = all
             .iter()
             .filter(|job| hashes.contains(&job.info_hash))
             .collect();
@@ -557,11 +560,9 @@ impl Qbit {
         }
         if !category.is_empty()
             && !self
-                .made_categories()
+                .categories_of(client.id, &all)
                 .await?
-                .get(&client.id)
-                .is_some_and(|made| made.contains(&category))
-            && !jobs.iter().any(|job| job.category == category)
+                .contains(&category)
         {
             return refuse(StatusCode::CONFLICT, "This category does not exist.");
         }
@@ -659,9 +660,6 @@ impl Qbit {
         let given = given(&form)?;
         let root = self.config.read().await.settings().completed_dir();
         let own = format!("{root}/{}", folder(&category));
-        if let Some(reason) = self.shared_by(client).or_else(|| unmet(&form, &own)) {
-            return Err(self.keep(client, &given, &category, reason).await?);
-        }
         let new = NewTorrent {
             input: given.input(),
             origin: TorrentOrigin::Client,
@@ -672,17 +670,20 @@ impl Qbit {
             category: &category,
             selection: None,
         };
-        self.torrents
-            .submit(new)
-            .await
-            .map_err(|error| match error {
-                SubmitError::Refused { .. } => Refusal::Kept,
-                SubmitError::Db(error) => Refusal::Db(error),
-                // The worker logged these.
-                SubmitError::Invalid(_) | SubmitError::Conflict(_) | SubmitError::Blob(_) => {
-                    Refusal::Kept
-                }
-            })
+        if let Some(reason) = self.shared_by(client).or_else(|| unmet(&form, &own)) {
+            return Err(refusal(self.torrents.refuse(new, reason).await));
+        }
+        let taken = self.torrents.submit(new).await.map_err(refusal)?;
+        let job = &taken.job;
+        // The app looks for its download in the category it asked for, and would wait for one
+        // that is not there or never finishes.
+        if taken.existing && (job.category != category || job.state == TorrentState::Failed) {
+            let reason = "This torrent is already in another category or has failed. Remove it \
+                          there first.";
+            let refused = self.torrents.refuse(new, reason.to_owned()).await;
+            return Err(refusal(refused));
+        }
+        Ok(taken)
     }
 
     /// Why nothing is taken from a login that several Arrs use, naming them.
@@ -699,60 +700,18 @@ impl Qbit {
             )
         })
     }
-
-    /// Keeps a torrent this API refuses by itself in the history, with the reason.
-    async fn keep(
-        &self,
-        client: &TorrentClient,
-        given: &Given,
-        category: &str,
-        reason: String,
-    ) -> Result<Refusal, Refusal> {
-        let (source, name, total_bytes) = match given {
-            Given::Magnet(link) => {
-                let magnet = Magnet::parse(link).map_err(refused)?;
-                let name = magnet.name.clone();
-                (Source::from(magnet), name, 0)
-            }
-            Given::File(bytes) => {
-                let metainfo = Metainfo::parse(bytes).map_err(refused)?;
-                let size = metainfo.files.iter().map(|f| f.size).sum();
-                let source = Source::from(&metainfo);
-                (source, Some(metainfo.name), size)
-            }
-        };
-        let hash = source.magnet().hash;
-        let id = JobId::new();
-        let _writing = self.db().write_permit().await;
-        self.db()
-            .refuse_torrent(
-                &NewTorrentJob {
-                    id,
-                    created_at: now_ms(),
-                    origin: TorrentOrigin::Client,
-                    client: Some(client.id),
-                    arr_instance: self.discovery.arr_of(client.id),
-                    info_hash: hash,
-                    account: client.account.unwrap_or_default(),
-                    downloads: client.downloads == Some(true),
-                    category,
-                    name: &name.unwrap_or_else(|| hash.to_string()),
-                    selection: None,
-                    total_bytes,
-                    source: &source
-                        .encode()
-                        .map_err(|error: blob::Error| Refusal::Asked(error.to_string()))?,
-                },
-                &reason,
-            )
-            .await?;
-        tracing::warn!(job = %id, %reason, "torrent refused");
-        Ok(Refusal::Kept)
-    }
 }
 
-fn refused(error: torrent::Error) -> Refusal {
-    Refusal::Asked(error.to_string())
+/// Why the job worker did not take a torrent. It logged the reason, and kept it in the
+/// history where it could.
+fn refusal(error: SubmitError) -> Refusal {
+    match error {
+        SubmitError::Db(error) => Refusal::Db(error),
+        SubmitError::Refused { .. }
+        | SubmitError::Invalid(_)
+        | SubmitError::Conflict(_)
+        | SubmitError::Blob(_) => Refusal::Kept,
+    }
 }
 
 /// The one torrent of an add.

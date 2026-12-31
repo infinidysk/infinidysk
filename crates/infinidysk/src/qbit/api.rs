@@ -81,11 +81,22 @@ impl Qbit {
                     && users.is_empty()
                     && last_call_at.is_some_and(|at| now - at < RECENT_MS);
                 let mut warnings = warnings(&users);
+                let fault = client
+                    .account
+                    .and_then(|id| self.torrents.account_fault(id));
+                if fault.is_some() {
+                    warnings.push(
+                        "Its debrid account does not work now, so every torrent is refused. Look \
+                         at Debrid accounts."
+                            .to_owned(),
+                    );
+                }
                 warnings.extend(self.shared_by(&client));
                 if lost {
                     warnings.push(
-                        "An app uses this login, but none of the Arr instances in the settings \
-                         does. Without that infinidysk cannot follow which files it imports."
+                        "An app uses this login, but no connected Arr matched it. Add the app \
+                         under Arr instances, or check its connection there, so infinidysk can \
+                         follow its imports."
                             .to_owned(),
                     );
                 }
