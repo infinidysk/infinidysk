@@ -16,7 +16,7 @@ use tokio::time::{Instant, timeout};
 use crate::account::Standing;
 use crate::error::Error;
 use crate::gate::{Gate, Limits, Urgency};
-use crate::net::{MAX_PAUSE, failure, retry_after};
+use crate::net::{failure, retry_after};
 use crate::remote::{Lookup, RemoteId};
 
 /// One API call: connect, send and read the whole answer.
@@ -277,7 +277,7 @@ impl Api<'_> {
     /// Holds the path of `answer` back for every caller, because it gets too many calls.
     pub(crate) fn throttled(&self, answer: &Answer) -> Error {
         let after = retry_after(&answer.headers).unwrap_or(PAUSE);
-        self.line.gate(answer.path).pause(after.min(MAX_PAUSE));
+        self.line.gate(answer.path).pause(after);
         Error::Throttled { after }
     }
 }

@@ -259,6 +259,84 @@ async fn a_refusal_after_the_answer_stays_visible() {
     }
 }
 
+/// The client sends a torrent again before the service answered the first time. Told yes at
+/// once, it would wait for a job that is refused a moment later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_submission_gets_the_answer_of_the_first() {
+    for (allowed, kept) in [(false, false), (true, true)] {
+        for rig in Rig::each(Options::torbox).await {
+            let torrents = rig.boot();
+            let pack = season("Pack");
+            rig.hold(&pack, FAST);
+            torrents.crash.arm(Point::AddAnswered);
+            let submit = || {
+                let (torrents, pack) = (Arc::clone(&torrents), pack.clone());
+                tokio::spawn(async move {
+                    let downloads = Some(allowed);
+                    let new = NewTorrent {
+                        downloads,
+                        ..grab(&pack)
+                    };
+                    torrents.submit(new).await
+                })
+            };
+            let first = submit();
+            torrents.crash.reached().await;
+            let second = submit();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!second.is_finished(), "nobody knows the answer yet");
+            torrents.crash.go_on.notify_one();
+            let (first, second) = (first.await.unwrap(), second.await.unwrap());
+            if kept {
+                let (first, second) = (first.unwrap(), second.unwrap());
+                assert_eq!(first.job.id, second.job.id);
+                assert!(!first.existing && second.existing);
+            } else {
+                let why = refused(&rig, first).await;
+                assert_eq!(refused(&rig, second).await, why);
+            }
+            rig.database.close().await;
+        }
+    }
+}
+
+/// Notifications tell about torrents as about NZBs, but not about refused ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn accepted_torrents_are_reported_when_they_end() {
+    for rig in Rig::each(Options::torbox).await {
+        let torrents = rig.boot();
+        let (pack, lost) = (season("Pack"), season("Other Pack"));
+        rig.hold(&pack, FAST);
+        rig.hold(&lost, Supply::Download { rate: 100_000 });
+        refused(&rig, torrents.submit(strict(&pack)).await).await;
+        assert_eq!(*rig.reports.lock().unwrap(), [], "the client was told");
+
+        let good = torrents.submit(grab(&pack)).await.unwrap().job.id;
+        torrents.finish_job(good).await;
+        let link = format!("magnet:?xt=urn:btih:{}", lost.hash());
+        let nameless = NewTorrent {
+            input: Input::Magnet(&link),
+            ..grab(&lost)
+        };
+        let bad = torrents.store(nameless).await;
+        assert_eq!(bad.name, lost.hash());
+        let stop = Stop::End("What the service said.".to_owned());
+        torrents.stopped(&bad, stop, None).await;
+        let stop = Stop::End("It ended already.".to_owned());
+        torrents.stopped(&bad, stop, None).await;
+        let reports = rig.reports.lock().unwrap().clone();
+        let why = "The torrent failed. Its details in Queue say why.";
+        assert_eq!(
+            reports,
+            [
+                (good, "Pack".to_owned(), Ok(3)),
+                (bad.id, "Unnamed import".to_owned(), Err(why))
+            ]
+        );
+        rig.database.close().await;
+    }
+}
+
 /// The add was sent, and the client removed the job before the answer came.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_add_without_an_owner_is_found_for_the_next_job() {
@@ -405,6 +483,40 @@ async fn a_lost_item_fails_the_job_and_a_retry_adds_it_again() {
         assert_eq!(job.state, TorrentState::Completed, "{job:?}");
         assert_eq!(rig.fake.items().len(), 1);
         rig.database.close().await;
+    }
+}
+
+/// Somebody selected other files in the account. Once they removed that item, the first
+/// retry adds the torrent anew.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_selection_is_forgotten_with_its_item() {
+    for state in [TorrentState::Resolving, TorrentState::Verifying] {
+        for rig in Rig::each(Options::real_debrid).await {
+            let pack = season("Pack");
+            rig.hold(&pack, FAST);
+            let theirs = rig.fake.users_item_with(&pack, Stage::Ready, &[0]);
+            let torrents = rig.boot();
+            torrents.running_for_long();
+            // As long as this is set, one file is all that the job wants.
+            let blocked = vec!["*Two*".to_owned()];
+            torrents.queue.update_rules(|r| r.blocklist = blocked);
+            let mut job = torrents.store(grab(&pack)).await;
+            while job.state != state {
+                torrents.step(&mut job, None).await.unwrap();
+                job = rig.job(job.id).await;
+            }
+            torrents.queue.update_rules(|r| r.blocklist.clear());
+            let job = torrents.finish_job(job.id).await;
+            assert_eq!(job.state, TorrentState::Failed, "{state:?}: {job:?}");
+            assert!(job.last_error.unwrap().contains("selected"), "{state:?}");
+
+            rig.fake.remove_item(&theirs);
+            let torrents = rig.boot();
+            torrents.retry(job.id).await.unwrap().unwrap();
+            let job = torrents.finish_job(job.id).await;
+            assert_eq!(job.state, TorrentState::Completed, "{state:?}: {job:?}");
+            rig.database.close().await;
+        }
     }
 }
 

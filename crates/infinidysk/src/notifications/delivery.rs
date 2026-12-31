@@ -238,7 +238,7 @@ fn label(value: &str) -> Option<String> {
 impl From<ImportReport<'_>> for Import {
     fn from(job: ImportReport<'_>) -> Self {
         Self {
-            name: label(job.name).unwrap_or_else(|| "Unnamed NZB".into()),
+            name: label(job.name).unwrap_or_else(|| "Unnamed import".into()),
             category: label(job.category),
             total_bytes: job.total_bytes,
             files: job.result.ok(),

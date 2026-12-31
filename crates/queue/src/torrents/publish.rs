@@ -376,7 +376,9 @@ impl Torrents {
                 size: file.size,
                 range: start..file.size.min(start + READ_BACK_BYTES),
             };
-            match self.reader.read_back(committed).await {
+            let read = tokio::time::timeout(self.timing.sample, self.reader.read_back(committed));
+            let late = ReadBackError::Hosted(infinidysk_debrid::Error::Timeout);
+            match read.await.unwrap_or(Err(late)) {
                 Ok(()) => {}
                 Err(ReadBackError::Hosted(
                     error @ (infinidysk_debrid::Error::Gone | infinidysk_debrid::Error::Refused(_)),
@@ -396,6 +398,7 @@ impl Torrents {
             return Err(Stop::Stale);
         }
         tracing::info!(job = %job.id, files = count, "torrent completed");
+        self.report(job, Ok(count));
         Ok(())
     }
 

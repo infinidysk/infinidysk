@@ -845,6 +845,7 @@ pub(crate) async fn run(
         "cleanup",
         crate::cleanup::run(
             db.clone(),
+            Arc::clone(&config),
             history_days,
             Arc::clone(&discovery),
             arr_tx.subscribe(),

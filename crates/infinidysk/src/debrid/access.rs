@@ -7,12 +7,14 @@
 //! early has still made progress and the next one goes on from there.
 
 use std::io::SeekFrom;
+use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use infinidysk_core::{ByteRange, ItemId, format_decimal_bytes};
 use infinidysk_db::torrents::{FailedRead, Presence, TorrentFile, VerifiedRead};
 use infinidysk_debrid::{Account, Error, Proof, RangeReader, ReadEvent, ReadMode};
+use infinidysk_queue::torrents::places;
 use infinidysk_vfs::{fault_kind, file_ref};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
@@ -27,9 +29,6 @@ use super::verdict::{Context, HostedFileHealth, bytes};
 pub(super) const MAX_READS: usize = 8;
 /// Bytes in each, which is what one probe request asks for at most.
 pub(super) const MAX_READ: u64 = 1_000_000;
-/// Read at the head, the middle and the end of a file that has no known bad bytes, as before
-/// it was published.
-const PIECE: u64 = 64 * 1024;
 /// A proxy in front of infinidysk may give up on the answer after a minute.
 pub(super) const TIME: Duration = Duration::from_secs(45);
 /// Checks at once. Players need the connections.
@@ -118,7 +117,10 @@ enum Failure {
 fn plan(file: &TorrentFile) -> (Vec<ByteRange>, bool) {
     let left = file.fault.as_ref().map_or(&[][..], |f| &f.left);
     if left.is_empty() {
-        return (places(file.size), true);
+        // As before it was published.
+        let pieces = places(file.size).into_iter();
+        let pieces = pieces.map(|Range { start, end }| ByteRange { start, end });
+        return (pieces.collect(), true);
     }
     let mut pieces = left.iter().flat_map(|range| {
         let count = (range.end - range.start).div_ceil(MAX_READ);
@@ -132,25 +134,6 @@ fn plan(file: &TorrentFile) -> (Vec<ByteRange>, bool) {
     });
     let planned = pieces.by_ref().take(MAX_READS).collect();
     (planned, pieces.next().is_none())
-}
-
-/// The head, the middle and the end of a file of `size` bytes; all of a short one.
-fn places(size: u64) -> Vec<ByteRange> {
-    if size == 0 {
-        return Vec::new();
-    }
-    if size <= 3 * PIECE {
-        return vec![ByteRange {
-            start: 0,
-            end: size,
-        }];
-    }
-    [0, size / 2 - PIECE / 2, size - PIECE]
-        .map(|start| ByteRange {
-            start,
-            end: start + PIECE,
-        })
-        .to_vec()
 }
 
 impl Checks {
@@ -427,29 +410,4 @@ async fn read_piece(
     reader.seek(SeekFrom::Start(piece.start)).await?;
     reader.read_exact(buffer).await?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_file_without_bad_bytes_is_read_at_three_places() {
-        let at = |size| {
-            let places = places(size);
-            places.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>()
-        };
-        assert_eq!(at(0), []);
-        assert_eq!(at(1), [(0, 1)]);
-        assert_eq!(at(3 * PIECE), [(0, 3 * PIECE)]);
-        let size = 10 * PIECE + 1;
-        assert_eq!(
-            at(size),
-            [
-                (0, PIECE),
-                (size / 2 - PIECE / 2, size / 2 + PIECE / 2),
-                (size - PIECE, size)
-            ]
-        );
-    }
 }

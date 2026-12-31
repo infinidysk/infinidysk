@@ -1466,7 +1466,7 @@ mod tests {
         assert!(imports[4].get("files").is_none());
         assert_eq!(
             body["message"],
-            "5 imports failed.\n• job 1 — tv · 1.2 GB · Missing articles.\n• Unnamed NZB — tv · 1.2 GB · Missing articles.\n• job 2 — tv · 1.2 GB · Missing articles.\n… and 2 more"
+            "5 imports failed.\n• job 1 — tv · 1.2 GB · Missing articles.\n• Unnamed import — tv · 1.2 GB · Missing articles.\n• job 2 — tv · 1.2 GB · Missing articles.\n… and 2 more"
         );
         assert!(!raw.contains("placeholder-password"));
         let retry = timeout(Duration::from_secs(5), received.recv())

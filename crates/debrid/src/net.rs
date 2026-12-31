@@ -164,7 +164,7 @@ impl HostLimit {
 
     /// The host asked everyone to wait.
     fn pause(&self, host: &str, after: Duration) {
-        if self.gate.pause(after.min(MAX_PAUSE)) && after >= LONG {
+        if self.gate.pause(after) && after >= LONG {
             Self::warn(host, "it asked for a pause", after);
         }
     }
@@ -500,8 +500,8 @@ pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
         at.duration_since(std::time::SystemTime::now())
             .unwrap_or_default()
     };
-    // At once is what brought the refusal.
-    Some(after.max(Duration::from_secs(1)))
+    // At once is what brought the refusal, and a huge value overflows the clock.
+    Some(after.clamp(Duration::from_secs(1), MAX_PAUSE))
 }
 
 /// The error for a request without a usable answer. Nothing of `error` is kept, as its
@@ -601,8 +601,6 @@ fn public_v4(ip: Ipv4Addr) -> bool {
         || a >= 224
         // Shared address space (CGNAT), 100.64.0.0/10.
         || (a == 100 && b & 0xc0 == 64)
-        // Benchmarking, 198.18.0.0/15.
-        || (a == 198 && b & 0xfe == 18)
         // IETF protocol assignments, 192.0.0.0/24.
         || (a == 192 && b == 0 && c == 0))
 }
@@ -663,6 +661,8 @@ mod tests {
         for public in [
             "1.1.1.1",
             "100.128.0.1",
+            // A home proxy that answers every name with an address of its own.
+            "198.18.0.5",
             "2606:4700::1111",
             "::ffff:1.1.1.1",
         ] {
@@ -769,5 +769,6 @@ mod tests {
         let second = Some(Duration::from_secs(1));
         assert_eq!(after(httpdate::fmt_http_date(past)), second);
         assert_eq!(after("0".into()), second);
+        assert_eq!(after(u64::MAX.to_string()), Some(MAX_PAUSE));
     }
 }

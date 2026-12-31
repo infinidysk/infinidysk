@@ -924,6 +924,10 @@ async fn a_kept_file_waits_until_a_person_ends_it() {
 async fn a_file_says_which_account_serves_it_until_it_is_removed() {
     let library = hosted::Library::torbox(&[hosted::MB]).await;
     let (torbox, id) = (&library.fake, hosted::ACCOUNT);
+    // The settings lack the login of its job, so the daily cleanup would end the offer.
+    let now = infinidysk_db::now_ms().to_string();
+    let ran = [("cleanup.last_run", now.as_str())];
+    library.db.write_config(&ran, &[]).await.unwrap();
     library.db.close().await;
     let home = home();
     let server = Server::start_on(

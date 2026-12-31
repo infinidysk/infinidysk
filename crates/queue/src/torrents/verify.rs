@@ -42,7 +42,7 @@ const MAX_PAUSE: Duration = Duration::from_secs(65);
 pub(super) type Copies = Vec<Option<Vec<u8>>>;
 
 /// The head, the middle and the tail of a file of `size` bytes; all of a short one.
-fn places(size: u64) -> Vec<Range<u64>> {
+pub fn places(size: u64) -> Vec<Range<u64>> {
     if size == 0 {
         return Vec::new();
     }
@@ -87,7 +87,7 @@ impl Torrents {
             let id = &ids[pick.at];
             let found = remote.files.iter().find(|f| f.id == *id && f.selected);
             let Some(file) = found else {
-                return Err(Stop::End(format!(
+                return Err(Stop::Lost(format!(
                     "A wanted file is not selected in the {} account. If no file in your library \
                      plays from the torrent, remove it there and try again. Otherwise take another \
                      release.",
@@ -228,11 +228,18 @@ impl Torrents {
         file: FileRef,
         whole: bool,
     ) -> Result<Read, Error> {
+        // A host that sends a byte now and then would keep its place for hours.
+        let limit = if whole {
+            self.timing.copy
+        } else {
+            self.timing.sample
+        };
         let mut pauses = 0;
         loop {
             let place = self.probes.acquire().await;
-            let result = read_once(account, file.clone(), whole).await;
+            let read = tokio::time::timeout(limit, read_once(account, file.clone(), whole)).await;
             drop(place);
+            let result = read.unwrap_or(Err(Error::Timeout));
             match result {
                 Err(Error::Throttled { after }) if after <= MAX_PAUSE && pauses < PAUSES => {
                     pauses += 1;
