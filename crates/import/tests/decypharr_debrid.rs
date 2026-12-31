@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicU64;
 use infinidysk_core::torrent::{Manifest, Source};
 use infinidysk_core::{InfoHash, ItemKind};
 use infinidysk_db::torrents::{
-    AccessCheck, AccountBinding, CheckResult, HandoffState, ListedMember, Presence, TorrentFile,
+    AccessCheck, AccountBinding, Attention, CheckResult, HandoffState, Presence, TorrentFile,
     TorrentOrigin, TorrentState,
 };
 use infinidysk_db::{Db, HealthState};
@@ -767,14 +767,24 @@ async fn list(db: &Db, accounts: &Accounts, id: Uuid, now: i64) -> u64 {
     let mut cursor = None;
     loop {
         let page = account.page(cursor).await.unwrap();
-        for item in &page.items {
-            let member = ListedMember {
-                remote_id: item.id.as_str(),
-                remote_file_id: None,
-            };
-            let named = db.note_torrents_listed(id, now, &[member], now + 1).await;
-            assert!(named.unwrap() > 0, "every item is one of the library's");
+        let remotes: Vec<&str> = page.items.iter().map(|r| r.id.as_str()).collect();
+        let files = db.remote_torrent_files(id, &remotes).await.unwrap();
+        for remote in &remotes {
+            let named = files.iter().any(|f| f.remote_id == *remote);
+            assert!(named, "every item is one of the library's");
         }
+        // The list of Real-Debrid names no files.
+        let listed = if account.service() == Service::RealDebrid {
+            db.note_remotes_listed(id, now, &remotes, now + 1).await
+        } else {
+            let shown = files.iter().filter(|f| {
+                let mut remotes = page.items.iter().filter(|r| r.id.as_str() == f.remote_id);
+                remotes.any(|r| file_ref(f).listed(r) == Ok(FileState::Present))
+            });
+            let shown: Vec<_> = shown.map(|f| (f.item, f.generation)).collect();
+            db.note_torrents_listed(id, now, &shown, now + 1).await
+        };
+        assert_eq!(listed.unwrap(), files.len() as u64);
         cursor = page.next;
         if cursor.is_none() {
             break;
@@ -869,7 +879,11 @@ async fn check_playback(version: Version, other_hash: bool, db: &Db) {
         assert_eq!(access.presence, expected);
         at = access.next_check_at.unwrap_or(at);
     }
-    let (troubled, count) = db.troubled_torrent_files(10, 0).await.unwrap();
+    let query = Attention {
+        limit: 10,
+        ..Attention::default()
+    };
+    let (troubled, count) = db.hosted_attention(&query).await.unwrap();
     assert_eq!((troubled[0].1.item, count), (gone.item, 1));
     services.untouched();
 }
